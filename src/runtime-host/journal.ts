@@ -2028,7 +2028,7 @@ export class RuntimeJournal {
   }
 
   /** This bypasses slow resolution, but shares the admission/join transaction. */
-  async reconcileViewerDeployment(key: string, requestedRevision: string): Promise<ViewerDeploymentReceipt> {
+  async reconcileViewerDeployment(key: string, requestedRevision: string, refusal: Error = new DeploymentAdmissionClosedError()): Promise<ViewerDeploymentReceipt> {
     this.assertHealthy();
     await waitForStateLock("runtime.viewer-deployment-reconcile", () => {
       this.db.exec("PRAGMA busy_timeout = 0");
@@ -2048,7 +2048,7 @@ export class RuntimeJournal {
       try { this.db.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     }
-    if (!receipt) throw new DeploymentAdmissionClosedError();
+    if (!receipt) throw refusal;
     return receipt;
   }
 

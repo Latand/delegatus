@@ -39,6 +39,10 @@ import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/histo
 import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
+import { PrototypeError } from "@/lib/prototypeReview/input";
+import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
+import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
+import type { DecidePrototypeInput } from "@/lib/prototypeReview/types";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -181,7 +185,7 @@ import { agentRecordAuthors, agentRecordPartAuthors, type AgentRecordAuthor } fr
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
-import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
 import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
@@ -660,6 +664,11 @@ async function postViewerControl(
   if (deployment && ["deploy_not_green", "deploy_attempt_superseded"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
     throw new McpUnadmittedRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
+    });
+  }
+  if (deployment && response.status === 422 && result.code === "deploy_revision_refused" && result.outcome === "not-executed") {
+    throw new McpToolRefusal(controlFailureMessage(response.status, result.error), {
+      code: result.code, outcome: "not-executed", evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false,
     });
   }
   if (deployment && uncertainPriorPost && !response.ok) {
@@ -4173,11 +4182,12 @@ async function deployExactSha(
   const requestedRevision = required(args, "revision");
   if (!/^[0-9a-f]{7,40}$/i.test(requestedRevision)) throw new Error("revision must be a commit SHA or prefix of at least 7 characters");
   const actor = deployAuthority(dependencies, requestedRevision);
-  // Send the approved full SHA even when the caller supplied an accepted prefix.
-  const revision = actor.launchId ? actor.approvedRevision : requestedRevision;
+  const revision = requestedRevision.toLowerCase();
+  const target = { trackedRevision: revision, ...(actor.launchId ? { approvedRevision: actor.approvedRevision } : {}) };
   const assertActor = () => {
     const current = deployAuthority(dependencies, requestedRevision);
-    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId) {
+    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId
+      || (current.launchId && actor.launchId && current.approvedRevision !== actor.approvedRevision)) {
       if (actor.launchId) refuseDeployerGrant("retired");
       throw new McpToolRefusal("the designated deploy seat changed", { code: "deploy_caller_not_designated", retryable: false });
     }
@@ -4186,9 +4196,11 @@ async function deployExactSha(
   const idempotencyKey = requestId(args);
   const pending = { conversationId: actor.conversationId, project: actor.project,
     ...(actor.launchId ? { launchId: actor.launchId, grantedBy: actor.grantedBy } : {}),
-    revision: revision.toLowerCase(), requestedAt: new Date().toISOString(), idempotencyKey };
+    revision: actor.launchId ? actor.approvedRevision : revision, requestedAt: new Date().toISOString(), idempotencyKey };
+  const matchesRequest = (resolved: string) => resolved.toLowerCase().startsWith(revision)
+    && (!actor.launchId || resolved.toLowerCase() === actor.approvedRevision);
   const knownAccepted = callContext.priorAcceptedDeployment
-    && callContext.priorAcceptedDeployment.revision.toLowerCase().startsWith(revision.toLowerCase())
+    && matchesRequest(callContext.priorAcceptedDeployment.revision)
     ? { state: "accepted", ...callContext.priorAcceptedDeployment, replayed: true } : null;
   try {
     await (dependencies.beginSeatDeployment ?? beginSeatDeployment)(pending, assertActor);
@@ -4237,8 +4249,9 @@ async function deployExactSha(
         const found = await Promise.race([lookup, timeout]);
         if (Date.now() < lookupDeadlineAt && found && found.idempotencyKey === idempotencyKey
           && typeof found.deploymentId === "string" && found.deploymentId
-          && typeof found.revision === "string" && found.revision.toLowerCase().startsWith(revision.toLowerCase())
-          && typeof found.requestedRevision === "string" && found.requestedRevision.toLowerCase() === revision.toLowerCase()) {
+          && typeof found.revision === "string" && matchesRequest(found.revision)
+          && typeof found.requestedRevision === "string" && (found.requestedRevision.toLowerCase() === revision
+            || (actor.launchId && found.requestedRevision === actor.approvedRevision))) {
           recoveredReceipt = { state: "accepted", deploymentId: found.deploymentId,
             revision: found.revision, replayed: true };
         }
@@ -4272,7 +4285,7 @@ async function deployExactSha(
     if (!priorAdmission) return null;
     assertSettlementActor();
     if (priorAdmission.conversationId !== actor.conversationId || priorAdmission.project !== actor.project || priorAdmission.launchId !== actor.launchId
-      || !priorAdmission.revision.toLowerCase().startsWith(revision.toLowerCase())) {
+      || !matchesRequest(priorAdmission.revision)) {
       throw new McpToolRefusal("the deployment request key is attributed to a different caller or revision", {
         code: "deploy_request_key_conflict", retryable: false,
       });
@@ -4314,7 +4327,7 @@ async function deployExactSha(
       }
       dispatchStarted = true;
     } } : undefined;
-    receipt = await control.post("/api/runtime/deployments", { revision, idempotencyKey }, undefined, dispatchContext);
+    receipt = await control.post("/api/runtime/deployments", { ...target, idempotencyKey }, undefined, dispatchContext);
   } catch (error) {
     if (error instanceof McpToolRefusal || error instanceof ProactiveExecutionFenced) {
       await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
@@ -4336,8 +4349,11 @@ async function deployExactSha(
       }
     }
   }
+  if (actor.launchId && receipt.state === "accepted" && (typeof receipt.revision !== "string" || !matchesRequest(receipt.revision))) {
+    refuseDeployerGrant("revision");
+  }
   const matchingBusy = receipt.state === "busy" && typeof receipt.revision === "string"
-    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase().startsWith(revision.toLowerCase());
+    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase() === revision.toLowerCase();
   if (matchingBusy) receipt = { ...receipt, state: "accepted" };
   if (receipt.state === "busy" || receipt.state === "refused") {
     await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
@@ -9043,6 +9059,56 @@ function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | nu
   });
 }
 
+function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const caller = dependencies.attentionAuthority();
+  const conversationId = caller.kind === "unidentified" ? null : caller.conversationId;
+  const seat = currentLegatusSeat(conversationId);
+  const refused = () => new McpToolRefusal("only the current local Legatus seat can decide forms", { code: "legatus_seat_required", status: 403, retryable: false });
+  if (!conversationId || !seat || caller.kind === "unidentified") throw refused();
+  const assert = (project?: string) => {
+    context?.assertCaller?.();
+    context?.signal?.throwIfAborted();
+    assertWorkspaceMcpCall(project);
+    const current = dependencies.attentionAuthority();
+    if (current.kind !== caller.kind || current.conversationId !== conversationId
+      || current.evidence !== caller.evidence || current.nativeProof !== caller.nativeProof
+      || currentLegatusSeat(conversationId)?.seatEpoch !== seat.seatEpoch) throw refused();
+  };
+  assert();
+  return { conversationId, assert };
+}
+
+function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
+  return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
+    const { conversationId, assert } = legatusDecisionCaller(dependencies, context);
+    const reviewId = text(args.reviewId);
+    const input: DecidePrototypeInput = { reviewId, chosen: [], comment: "",
+      ...(args.skip === true ? { skip: true } : { answers: args.answers as DecidePrototypeInput["answers"] }) };
+    try {
+      const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
+        assert();
+        if (!legatusDecisionsEnabled()) throw new PrototypeError("Legatus decisions are off for this installation", 403);
+        const seatRound = findSeatRound(reviewId);
+        const taskId = seatRound ? null : legatusReviewTask(reviewId);
+        if (!seatRound && !taskId) throw new PrototypeError("no local waiting form with this review id", 404);
+        decidePrototype({ kind: "legatus", conversationId, ruleId: args.ruleId as string | undefined, authorize: assert }, taskId, input);
+        return taskId;
+      }), { signal: context?.signal });
+      void deliverPrototypeDecision(taskId, reviewId).catch(() => {
+        console.error("[prototype decision] Legatus delivery deferred to the background worker");
+      });
+      return { reviewId, state: "decided" };
+    } catch (error) {
+      if (error instanceof PrototypeError) {
+        throw new McpToolRefusal(error.message, { code: "legatus_decision_refused", status: error.status, retryable: false });
+      }
+      throw error;
+    }
+  }, {
+    authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => legatusDecisionCaller(dependencies, context).assert,
+  });
+}
+
 function bindSend(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): McpRequestBindingInput {
   const conversationId = text(args.conversationId);
   const transcriptPath = text(args.transcriptPath) || text(args.path);
@@ -9812,6 +9878,7 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    legatus_decide: legatusDecideBinding(domainDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */
     request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {

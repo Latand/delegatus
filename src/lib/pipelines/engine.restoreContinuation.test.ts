@@ -1,5 +1,5 @@
-import { expect, test, fs, path, spawn, harness, idleStageHostFixture, defaultPipelinePorts,
-  tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
+import { expect, test, fs, path, spawn, realExec, realWorktreeLane, stopFixtureProcess, harness, idleStageHostFixture, attachIdleStageHost, defaultPipelinePorts,
+  patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
 import { syntheticNoOpRecord, queueOperationRecords } from "@/lib/accounts/migration/fixtures/claudeRecoveryTail";
 import type { PipelinePorts } from "./engine";
 import { driveRuntimeSwitch, switchOperationKey } from "./runtimeSwitch";
@@ -21,9 +21,12 @@ async function saveFromPeerProcess(lane: ReturnType<typeof loadPipelines>[number
   expect(stdout).toBe("");
 }
 
-async function restoredStage(toolResultOffset = -1000) {
+async function restoredStage(toolResultOffset?: number) {
   const h = harness();
-  const f = await idleStageHostFixture(h);
+  return restoreStageTranscript(h, await idleStageHostFixture(h), toolResultOffset);
+}
+
+function restoreStageTranscript(h: ReturnType<typeof harness>, f: Awaited<ReturnType<typeof attachIdleStageHost>>, toolResultOffset = -1000) {
   let wall = Date.parse(f.attempt.startedAt!) + 60_000;
   h.ports.now = () => new Date(wall).toISOString();
   const cutAt = h.ports.now();
@@ -431,6 +434,227 @@ test("a pending delivery holds the restore continuation and cannot spend a secon
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
 });
+
+async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restoredStage>>) {
+  const lane = loadPipelines()[0]!;
+  lane.runs[0]!.attempts.at(-1)!.sessionId = r.f.key.sessionId;
+  savePipelines([lane]);
+  await tickPipelines([], r.ports);
+  r.setCompleted(false);
+  r.advance(WAIT);
+  await tickPipelines([], r.ports);
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain("continuation delivery did not complete before its deadline");
+  const registryPorts = defaultPipelinePorts();
+  r.ports.conversationGeneration = registryPorts.conversationGeneration;
+  r.ports.spawnReceipt = registryPorts.spawnReceipt;
+  r.ports.conversationHostProcess = registryPorts.conversationHostProcess;
+  r.ports.sourcePathAllowed = pathname => pathname === r.f.transcriptPath;
+  return parked;
+}
+
+test.each(["original", "replacement", "paused replacement", "pre-upgrade resume", "unknown host identity",
+  "unknown host identity on dead row", "cleared live host", "cleared unverifiable host"] as const)
+("the resumed conversation reports its saved output after retry and decision refuse (%s)", async scenario => {
+  const output = "design.md";
+  const fixture = await realWorktreeLane("restore-design-output", [
+    { id: "design", kind: "run", role: { roleId: "architect" }, engine: "claude", access: "read-only",
+      outputs: [output], prompt: "Write the design", next: null },
+  ]);
+  let host: Awaited<ReturnType<typeof attachIdleStageHost>> | undefined;
+  try {
+    const replacement = scenario === "replacement" || scenario === "paused replacement" || scenario === "pre-upgrade resume";
+    if (replacement) {
+      const lane = loadPipelines()[0]!;
+      const first = lane.runs[0]!.attempts[0]!;
+      first.paneId = null;
+      savePipelines([lane]);
+      fixture.h.durableTurns.set(first.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(first.startedAt!) + 1 });
+      const restarted: PipelinePorts = { ...fixture.h.ports,
+        restartRecoveryBootId: () => "replacement-boot",
+        restartRecoveryBootStartedAt: () => Date.parse(first.startedAt!) + 1,
+        conversationTurnInterrupted: async () => "dead",
+      };
+      await tickPipelines([entry(first.agentPath!)], restarted);
+      await tickPipelines([], restarted);
+      expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)).toMatchObject({
+        n: 2, restartRecovery: { replacedAttempt: 1 }, restartContext: { previousAttempt: 1 },
+      });
+    }
+    host = await attachIdleStageHost(loadPipelines()[0]!);
+    const r = restoreStageTranscript(fixture.h, host);
+    const filename = path.join(fixture.worktree, output);
+    const draft = "Draft retained after the restart.\n";
+    fs.writeFileSync(filename, draft);
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const attemptNumber = replacement ? 2 : 1;
+    const guard = { expectedStageId: "design", expectedAttempt: attemptNumber };
+    const stopCalls = () => r.h.calls.filter(call => call.startsWith("stop-host:"));
+    const previousStops = stopCalls();
+    if (scenario === "paused replacement") {
+      expect(lane.runs[0]!.attempts.at(-1)).toMatchObject({
+        restartRecovery: { replacedAttempt: 1 }, restoreContinuation: { conversationId: host.attempt.conversationId },
+      });
+      const paused = await patchPipeline(lane.id, { action: "pause", reason: "Wait for the design review" }, r.ports);
+      expect(paused.pipeline).toMatchObject({ state: "paused", stateDetail: "paused by operator" });
+      const resumed = await patchPipeline(lane.id, { action: "resume" }, r.ports);
+      expect(resumed.pipeline).toMatchObject({ state: "needs_decision", stateDetail: lane.stateDetail });
+    }
+    if (scenario === "pre-upgrade resume") {
+      // Load the old resume writer's record directly, before any action can repair its detail.
+      lane.pausedAt = r.ports.now();
+      r.advance(1_000);
+      lane.resumedAt = r.ports.now();
+      lane.controlGeneration = "legacy-resume";
+      lane.stateDetail = "resumed by operator";
+      await saveFromPeerProcess(lane);
+      expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)).toMatchObject({
+        restartRecovery: { replacedAttempt: 1 }, restoreContinuation: { conversationId: host.attempt.conversationId },
+        error: expect.stringContaining("continuation delivery did not complete before its deadline"),
+      });
+      expect(defaultPipelinePorts().conversationHostExited!(host.attempt.conversationId!, host.attempt.launchId)).toBe(false);
+    }
+    if (scenario === "cleared live host" || scenario === "cleared unverifiable host") {
+      host.registry.setStructuredHost(host.key, null, "dead");
+      expect(host.row()).toMatchObject({ structuredHost: null, hostExitProcess: { pid: host.hostPid } });
+      if (scenario === "cleared live host") {
+        expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!, { requireProcessEvidence: true }))
+          .toEqual({ state: "alive", pid: host.hostPid });
+      }
+    }
+    if (scenario === "unknown host identity" || scenario === "unknown host identity on dead row" || scenario === "cleared unverifiable host") {
+      if (scenario === "unknown host identity on dead row") {
+        host.registry.upsert({ ...host.row(), status: "dead" });
+        expect(host.row()).toMatchObject({ status: "dead", structuredHost: { process: { pid: host.hostPid } } });
+      }
+      r.ports.conversationHostProcess = defaultPipelinePorts({ liveness: { processIdentity: () => null } }).conversationHostProcess;
+      expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!, { requireProcessEvidence: true }))
+        .toEqual({ state: "unknown", pid: host.hostPid });
+    }
+    const resume = () => {
+      r.setCompleted(true);
+      r.setActive();
+      r.advance(1_000);
+      r.records.push({ type: "user", timestamp: r.ports.now(), origin: { kind: "human" },
+        message: { role: "user", content: "Finish the design and report it." } });
+      r.write();
+    };
+    if (scenario !== "original") resume();
+    const beforeRetry = loadPipelines()[0]!;
+    const retry = await patchPipeline(lane.id, { action: "retry-stage", ...guard }, r.ports);
+    expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
+    expect(stopCalls()).toEqual(previousStops);
+    const afterRetry = loadPipelines()[0]!;
+    expect(afterRetry.state).toBe("needs_decision");
+    expect(afterRetry.stateDetail).toBe(lane.stateDetail);
+    expect(afterRetry.cursor).toEqual(beforeRetry.cursor);
+    expect(afterRetry.runs).toEqual(beforeRetry.runs);
+    const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
+      answer: "Continue", clientRequestId: "answer-restore-timeout", expectedRevision: pipelineRevision(loadPipelines()[0]!) },
+      r.ports, { kind: "operator" });
+    expect(answer).toMatchObject({ status: 409, error: expect.stringContaining("needs_decision verdict") });
+
+    if (scenario === "original") resume();
+    expect(await fixture.git(fixture.worktree, "status", "--porcelain", "--", output)).toBe("?? design.md");
+    r.advance(1_000);
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
+      { kind: "agent", role: "architect", conversationId: host.attempt.conversationId! }, r.ports);
+    expect(report).toMatchObject({ attempt: attemptNumber, report: { verdict: { status: "pass" }, provenance: { outputs: [{ path: output }] } } });
+    expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)!.restoreContinuation).toBeUndefined();
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Design complete." }] } });
+    r.write();
+    r.ports.conversationAgentActive = async () => false;
+    await tickPipelines([], r.ports);
+    const settled = loadPipelines()[0]!;
+    expect(settled).toMatchObject({ id: fixture.id, state: "completed", worktreeDir: fixture.worktree });
+    expect(settled.runs[0]!.attempts).toHaveLength(attemptNumber);
+    expect(settled.runs[0]!.attempts.at(-1)).toMatchObject({
+      n: attemptNumber, state: "passed", conversationId: host.attempt.conversationId, verdict: { status: "pass" }, error: null,
+    });
+    expect(await fixture.git(fixture.worktree, "rev-parse", "HEAD")).toBe(settled.lastPassedCommit);
+    expect(await realExec("git", ["show", `HEAD:${output}`], fixture.worktree)).toMatchObject({ code: 0, stdout: draft });
+    expect(fs.readFileSync(filename, "utf8")).toBe(draft);
+    expect(stopCalls()).toEqual(previousStops);
+  } finally {
+    await host?.end();
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset", "no PID at reset"] as const)
+("restore retry checks host exit at the cursor reset (%s)", async scenario => {
+  const r = await restoredStage();
+  try {
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    r.setCompleted(true);
+    const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
+    if (scenario === "cleared host exits") {
+      r.f.registry.setStructuredHost(r.f.key, null, "dead");
+      expect(await patchPipeline(lane.id, request, r.ports)).toMatchObject({ status: 409 });
+      expect(loadPipelines()[0]!.cursor).toEqual(lane.cursor);
+    }
+    await stopFixtureProcess(r.f.child);
+    if (scenario === "gone on dead row") r.f.registry.upsert({ ...r.f.row(), status: "dead" });
+    expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))
+      .toEqual({ state: "gone", pid: r.f.hostPid });
+    r.ports.withRetryCut = async (_conversationId, commit) => {
+      if (scenario === "unknown at reset") r.ports.conversationHostProcess = async () => ({ state: "unknown", pid: r.f.hostPid });
+      if (scenario === "no PID at reset") {
+        const file = r.f.registry.snapshot();
+        const row = file.entries[`claude:${r.f.key.sessionId}`]!;
+        row.status = "dead";
+        row.structuredHost = null;
+        delete row.hostExitProcess;
+        fs.writeFileSync(r.f.registry.filename, JSON.stringify(file));
+      }
+      return commit(null);
+    };
+    const retry = await patchPipeline(lane.id, request, r.ports);
+    const after = loadPipelines()[0]!;
+    if (scenario !== "unknown at reset" && scenario !== "no PID at reset") {
+      expect(retry.error).toBeUndefined();
+      expect(after).toMatchObject({ state: "running", cursor: { state: "pending" } });
+    } else {
+      expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("exit is unconfirmed") });
+      expect(after.stateDetail).toBe(lane.stateDetail);
+      expect(after.cursor).toEqual(lane.cursor);
+    }
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
+  "a resumed report checks the persisted restore timeout and current owner (%s)", async scenario => {
+    const r = await restoredStage();
+    try {
+      const lane = await parkAtRestoreDeliveryDeadline(r);
+      const run = lane.runs[0]!;
+      const attempt = run.attempts[0]!;
+      if (scenario === "legacy timeout") {
+        attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
+      } else if (scenario === "successor") {
+        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
+      } else if (scenario === "other park") {
+        attempt.error = lane.stateDetail = "An operator decision is required.";
+      } else {
+        r.ports.durableTurnEvidence = async () => { r.ports.conversationGeneration = () => null; return null; };
+      }
+      savePipelines([lane]);
+      const before = loadPipelines();
+      const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
+        { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
+      if (scenario === "legacy timeout") {
+        expect(report.report?.verdict.status).toBe("pass");
+      } else {
+        expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
+        expect(loadPipelines()).toEqual(before);
+      }
+    } finally { await r.f.end(); }
+  },
+);
 
 test.each(["missing", "failed"] as const)("%s delivery proof cannot admit a second continuation", async proof => {
   const r = await restoredStage();

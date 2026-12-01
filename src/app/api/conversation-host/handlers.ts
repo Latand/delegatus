@@ -47,6 +47,8 @@ import {
 import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
 import { noteConversationImages } from "@/lib/runtime/imageProjects";
 import { admitConversationMember } from "@/lib/team/authorship";
+import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
+import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 interface SendResponse {
   ok: true;
@@ -137,14 +139,46 @@ export function conversationHostPOST(req: NextRequest, options?: { actor: TeamAc
 // HTTP mounts expose the one-argument signature; their framework context is
 // never an actor option. The explicit overload is for trusted in-process sends.
 export function conversationHostPOST(req: NextRequest): Promise<NextResponse<ConversationHostPostBody>>;
-export async function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+  return handleConversationHostPOST(req, options?.actor);
+}
+
+function legatusDeliveryRefusal() {
+  return NextResponse.json({ code: "legatus_decision_delivery_refused",
+    error: "The recorded Legatus decision or its destination is unavailable.", admission: "refused" }, { status: 409 });
+}
+
+/** The saved decision fixes the author, recipient, message key and payload.
+ * Both HTTP mounts expose only conversationHostPOST. */
+export async function sendRecordedLegatusDecision(round: PrototypeRoundRef, clientMessageId: string): Promise<NextResponse<ConversationHostPostBody>> {
+  let saved: ReturnType<typeof recordedLegatusDelivery>;
+  try { saved = recordedLegatusDelivery(round, clientMessageId); }
+  catch { return legatusDeliveryRefusal(); }
+  const { origin, delivery: { text, conversationId } } = saved;
+  const guard = () => {
+    const current = recordedLegatusDelivery(round, clientMessageId);
+    if (current.origin.conversationId !== origin.conversationId
+      || current.delivery.conversationId !== conversationId || current.delivery.text !== text) {
+      throw Object.assign(new DeliveryAdmissionRefusedError("legatus_decision_delivery_refused"), {
+        message: "The recorded Legatus decision changed before delivery.",
+      });
+    }
+  };
+  const req = new NextRequest("http://localhost/api/conversation-host", {
+    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    body: JSON.stringify({ conversationId, clientMessageId, text, policy: "steer-or-queue" }),
+  });
+  return handleConversationHostPOST(req, undefined, { origin, guard });
+}
+
+async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamActor,
+  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
   const ingressAt = new Date().toISOString();
   const dependencies = conversationHostDependencies();
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   // Only an in-process caller can supply an actor. Next's route context and
   // JSON/header claims carry no actor authority. Recheck before dispatch too.
-  const trustedActor = options?.actor;
   const actorRejection = () => {
     if (!trustedActor) return null;
     try {
@@ -419,13 +453,13 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
      delivered. The member is stamped against the client message id the feed
      already joins every delivered record to, and only once the delivery
      below admitted this submission (`claimMessageAuthor`). */
-  const sender = trustedActor ?? teamActor(req);
+  const sender = legatus ? { kind: "agent" as const, conversationId: legatus.origin.conversationId } : trustedActor ?? teamActor(req);
   const anonymousSend = refuseAnonymous(sender);
   if (anonymousSend) return anonymousSend;
   const service = internalServiceClaim(req);
   /* Only the server's caller capability can name an agent. An ordinary client
      cannot turn its own message into another seat's by supplying `origin`. */
-  const origin = relay?.origin ?? (sender.kind === "agent"
+  const origin = legatus?.origin ?? relay?.origin ?? (sender.kind === "agent"
     ? (() => {
       try { return agentMessageOrigin(agentRegistry().readOnlySnapshot(), sender.conversationId,
         service.claim === "valid" && service.service === "mcp" ? requestedOrigin?.role : null); }
@@ -442,7 +476,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   const acceptedAt = new Date();
   let operatorAction: AuthorizedOperatorAction;
   try {
-    operatorAction = await recordAuthorizedOperatorActivity(
+    operatorAction = legatus ? { byOperator: false, conversationId } : await recordAuthorizedOperatorActivity(
       dependencies,
       req,
       operatorTarget,
@@ -528,13 +562,15 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     const reason = code === "orchestrator_relay_refused" ? relay?.refusalReason?.() : undefined;
     return reason ? { reason } : {};
   };
-  try { relay?.admissionGuard?.(); }
+  const admissionGuard = legatus?.guard ?? relay?.admissionGuard;
+  try { admissionGuard?.(); }
   catch {
     await releaseAttachments("refused");
+    if (legatus) return legatusDeliveryRefusal();
     return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
   }
   const selected = await dispatchConversationMessage({
-    ...(relay?.admissionGuard ? { admissionGuard: relay.admissionGuard, recoveryAuthorityGuard: relay.admissionGuard } : {}),
+    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
     ...(typeof body.clientMessageId === "string" ? { clientMessageId: body.clientMessageId.slice(0, 128) } : {}),
@@ -546,7 +582,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     images,
     ...(origin ? { origin } : {}),
   } satisfies StructuredMessageRequest, {
-    ...(relay?.admissionGuard ? { admissionGuard: relay.admissionGuard, recoveryAuthorityGuard: relay.admissionGuard } : {}),
+    ...(admissionGuard ? { admissionGuard, recoveryAuthorityGuard: admissionGuard } : {}),
     pid: hasPid ? pid : null,
     path: filePath,
     ...(conversationId ? { conversationId } : {}),
@@ -561,8 +597,11 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     structured: request => structuredEnabled ? dependencies.enqueueStructuredMessage(request) : Promise.resolve(null),
     legacy: async (request): Promise<DeliveryOutcome | NextResponse<ApiError>> => {
       const revoked = actorRejection();
-      try { relay?.admissionGuard?.(); }
-      catch { return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 }); }
+      try { admissionGuard?.(); }
+      catch {
+        if (legatus) return legatusDeliveryRefusal();
+        return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
+      }
       return revoked ?? dependencies.deliverConversationMessage(request);
     },
   });
