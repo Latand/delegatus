@@ -1054,6 +1054,7 @@ async function driveWithController(
   h: ReturnType<typeof movingHeadHarness>,
   failing: ReadonlySet<string> | ((stageId: string, attempt: number) => boolean) = new Set(["critique"]),
   initialReviews = 0,
+  stopBeforeVerdict?: (stageId: string, attempt: number) => boolean,
 ): Promise<{ pipeline: Pipeline; reviews: number }> {
   const { FlowPipelineController } = await import("./controller");
   const answered: FileEntry[] = [];
@@ -1075,6 +1076,7 @@ async function driveWithController(
     const stageId = pipeline.cursor?.stageId;
     const attempt = stageId ? pipeline.runs.find((run) => run.stageId === stageId)?.attempts.at(-1) : undefined;
     if (!stageId || !attempt?.agentPath || seen.has(attempt.agentPath)) continue;
+    if (stopBeforeVerdict?.(stageId, attempt.n)) return { pipeline, reviews };
     seen.add(attempt.agentPath);
     if (typeof failing === "function" ? failing(stageId, attempt.n) : failing.has(stageId)) {
       reviews += 1;
