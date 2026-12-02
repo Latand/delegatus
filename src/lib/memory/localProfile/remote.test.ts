@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -75,7 +76,7 @@ test("public or unverified storage stops before any push and the owner can read 
     openOn = probes + 2;
     await bind(forgeUrl);
     await stopped("remote_public");
-    expect(await bind(forgeSshUrl)).toMatchObject({ state: "remote", profile: { storage: { visibility: "private-verified" } } });
+    expect(await bind(forgeUrl)).toMatchObject({ state: "remote", profile: { storage: { visibility: "private-verified" } } });
     const accepted = await bind(customUrl);
     expect(accepted.profile.storage).toMatchObject({ visibility: "owner-confirmed" });
     expect(Date.parse(accepted.profile.storage.confirmedAt)).toBeGreaterThan(0);
@@ -83,6 +84,21 @@ test("public or unverified storage stops before any push and the owner can read 
     expect(await api({ action: "unbind" })).toMatchObject({ state: "local" });
   } finally { mock.mockRestore(); server.stop(true); }
 }), 30_000);
+
+test("an owner-confirmed direct SSH endpoint on a custom port receives zero objects", () => inProfileInstall(async root => {
+  const unchecked = remote(root), checked = remote(root, "https.git");
+  const before = git(unchecked, "count-objects", "-v");
+  const url = "ssh://tiles.invalid:2222/trays/profile";
+  const mock = commands({ directory: unchecked, sshConfig: os.devNull,
+    route: destination => destination === customUrl ? checked : unchecked, anonymous: dir => dir === unchecked });
+  try {
+    const profile = (await createProfile("Trays", "en", [])).profile!;
+    expect(await api({ action: "bind", url, confirmAccess: true })).toMatchObject({ state: "stopped",
+      profile: { base: profile.base, lastSync: { detail: "visibility_unknown" } } });
+    expect(mock.mock.calls.some(([, args]) => args.some(arg => ["ls-remote", "fetch", "push"].includes(arg)))).toBe(false);
+    expect(git(unchecked, "count-objects", "-v")).toBe(before);
+  } finally { mock.mockRestore(); }
+}), 20_000);
 
 function tlsFixture(root: string, directory: string) {
   const openssl = (...args: string[]) => execFileSync("openssl", args, { cwd: root, stdio: "ignore" });
@@ -196,7 +212,8 @@ test("invalid transport and credential-bearing addresses cannot reach a child", 
     expect(() => remoteAddress(url)).toThrow("invalid_remote");
   for (const url of ["https://tiles/trays/profile", "ssh://tiles./trays/profile", "https://2130706433/profile",
     ["git", "tiles:trays/profile"].join("@")]) expect(() => remoteAddress(url)).toThrow("remote_host_requires_domain");
-  expect(remoteAddress(["git", "tiles.invalid:group/repo"].join("@")).https).toBe("https://tiles.invalid/group/repo");
+  const scp = ["git", "tiles.invalid:group/repo"].join("@");
+  expect(remoteAddress(scp).url).toBe(scp);
   expect(() => remoteAddress("ssh://ssh.github.com:443/trays/profile")).toThrow("remote_host_alias");
 });
 
@@ -443,13 +460,15 @@ test("a saved single-label binding stays readable and can be replaced after sync
   } finally { mock.mockRestore(); }
 }), 20_000);
 
-test("the probe and transfer share the final App URL and every noncredential environment entry", () => inProfileInstall(async root => {
+test.each([true, false])("the probe and transfer share the final App URL and environment with credential helpers configured=%s", withHelpers => inProfileInstall(async root => {
   const unchecked = remote(root), checked = remote(root, "canonical.git");
   const before = git(unchecked, "count-objects", "-v");
   const destination = FORGE_PUSH_BASE + "/trays/profile.git";
-  const vars = [FORGE_REPOSITORIES_ENV, "LOCALDOMAIN", "RES_OPTIONS", "GIT_ASKPASS", "GH_TOKEN"];
+  const vars = [FORGE_REPOSITORIES_ENV, "LOCALDOMAIN", "RES_OPTIONS", "GIT_ASKPASS", "GH_TOKEN",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_NOSYSTEM"];
   const original = vars.map(key => process.env[key]);
-  const mock = commands({ directory: unchecked, forgeRouting: { alias: forgeUrl, canonicalDirectory: checked },
+  const url = withHelpers ? forgeUrl : forgeSshUrl;
+  const mock = commands({ directory: unchecked, sshConfig: os.devNull, forgeRouting: { alias: url, canonicalDirectory: checked },
     route: url => url === destination ? checked : unchecked,
     anonymous: dir => {
       process.env.LOCALDOMAIN = "changed.invalid";
@@ -461,11 +480,15 @@ test("the probe and transfer share the final App URL and every noncredential env
   try {
     const profile = (await createProfile("Trays", "en", [])).profile!;
     Object.assign(process.env, { [FORGE_REPOSITORIES_ENV]: "trays/profile", LOCALDOMAIN: "process.invalid",
-      RES_OPTIONS: "ndots:5", GIT_ASKPASS: "fixture-ask", GH_TOKEN: "fixture-value" });
-    const helperKey = "credential.https://tiles.invalid.helper";
-    git(root, "config", "--global", "--add", helperKey, "");
-    git(root, "config", "--global", "--add", helperKey, '!f() { echo "$1" > "$HOME/helper-operation"; }; f');
-    expect(await api({ action: "bind", url: forgeUrl })).toMatchObject({ state: "remote" });
+      RES_OPTIONS: "ndots:5", GIT_ASKPASS: "fixture-ask", GH_TOKEN: "fixture-value",
+      GIT_CONFIG_COUNT: "0", GIT_CONFIG_NOSYSTEM: "1", https_proxy: new URL(customUrl).origin });
+    delete process.env.GIT_CONFIG_PARAMETERS;
+    if (withHelpers) {
+      const helperKey = "credential.https://tiles.invalid.helper";
+      git(root, "config", "--global", "--add", helperKey, "");
+      git(root, "config", "--global", "--add", helperKey, '!f() { echo "$1" > "$HOME/helper-operation"; }; f');
+    }
+    expect(await api({ action: "bind", url })).toMatchObject({ state: "remote" });
     const calls = mock.mock.calls.filter(([file, args]) => file === "git" && args.some(arg => ["ls-remote", "fetch", "push"].includes(arg)));
     const push = calls.find(([, args]) => args.includes("push"))!;
     expect(push).toBeDefined();
@@ -473,14 +496,18 @@ test("the probe and transfer share the final App URL and every noncredential env
     expect(env.GIT_ASKPASS === "fixture-ask" && env.GH_TOKEN === "fixture-value").toBe(true);
     // Git itself expands the configured helper. Its private home survives
     // even though the network children share a disposable home.
-    execFileSync("git", ["credential", "reject"], { cwd: root, env,
-      input: "protocol=https\nhost=tiles.invalid\n\n", stdio: ["pipe", "ignore", "pipe"] });
-    expect(fs.readFileSync(path.join(process.env.HOME!, "helper-operation"), "utf8").trim()).toBe("erase");
+    if (withHelpers) {
+      execFileSync("git", ["credential", "reject"], { cwd: root, env,
+        input: "protocol=https\nhost=tiles.invalid\n\n", stdio: ["pipe", "ignore", "pipe"] });
+      expect(fs.readFileSync(path.join(process.env.HOME!, "helper-operation"), "utf8").trim()).toBe("erase");
+    }
     expect(env.LOCALDOMAIN).toBe("process.invalid");
     expect(env.RES_OPTIONS).toBe("ndots:5");
+    expect(env.https_proxy).toBe(new URL(customUrl).origin);
     for (const key of ["GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN",
       "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "KRB5CCNAME", "NETRC"]) delete anonymous[key];
-    expect(Number(env.GIT_CONFIG_COUNT)).toBeGreaterThan(0);
+    if (withHelpers) expect(Number(env.GIT_CONFIG_COUNT)).toBe(2);
+    else expect(Object.hasOwn(env, "GIT_CONFIG_COUNT")).toBe(false);
     for (let i = 0; i < Number(env.GIT_CONFIG_COUNT); i++) {
       expect(env["GIT_CONFIG_KEY_" + i]?.startsWith("credential.")).toBe(true);
       delete anonymous["GIT_CONFIG_KEY_" + i];

@@ -734,7 +734,7 @@ The visibility check has two parts, and either one stops pushing with
 «Репозиторій публічний — синхронізацію зупинено»:
 
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
-   HTTPS form of the remote with every credential disabled (no credential
+   final transfer URL with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
    repository. Probe, fetch and push share one Git directory and transport
    environment for the entire sync, including TLS trust, proxy bypass and DNS
@@ -743,9 +743,8 @@ The visibility check has two parts, and either one stops pushing with
    read cannot pick up implicit HTTP credentials. Configured Git helpers run
    with their original credential home. The proxy
    must be a plain HTTP or HTTPS endpoint without embedded credentials.
-   Other proxy settings stop sync with `visibility_unknown`.
-   SSH bindings use their checked direct route. A TLS or unrecognized
-   transport error also stops sync with `visibility_unknown`.
+   Other proxy settings, TLS failures and unrecognized transport errors stop
+   sync with `visibility_unknown`.
    An access challenge, forbidden response or hidden repository proceeds
    to the second check.
 2. **Does the forge say it is private?** For a GitHub remote, the
@@ -755,9 +754,10 @@ The visibility check has two parts, and either one stops pushing with
 
 Before contacting the remote, Delegatus resolves Git's fetch and push URLs
 and the wrapper's App rewrite. A rewrite to a different repository stops sync
-with `remote_rewritten`. HTTPS probes use the final transfer URL, including
-the App repository path. SSH transfers use the HTTPS visibility check on the
-same host and repository. Binding a forge alias or single-label host returns
+with `remote_rewritten`. An SSH binding rewritten to the App's HTTPS URL uses
+that URL for the visibility check, fetch and push. If the final URL still uses
+SSH, sync stops with `visibility_unknown` before any network read or write.
+Binding a forge alias or single-label host returns
 `remote_host_alias` or `remote_host_requires_domain`. Previously saved
 bindings report the same reason on sync and the owner can replace them.
 

@@ -31,10 +31,8 @@ function parseRemoteAddress(raw: string) {
     const standardPort = !address.port || (address.protocol === "ssh:" && address.port === "22");
     if (!standardPort || !/^\/[\w.-]+\/[\w.-]+$/u.test(address.pathname)) throw invalid();
   }
-  const https = new URL("https://" + host + address.pathname);
-  if (address.protocol === "https:") https.port = address.port;
   const slug = address.pathname.slice(1).replace(/\.git$/iu, "");
-  return { host, url: scp ? scp[1].split("@")[0] + "@" + host + ":" + scp[2] : address.href, https: https.href, github, slug,
+  return { host, url: scp ? scp[1].split("@")[0] + "@" + host + ":" + scp[2] : address.href, github, slug,
     ssh: address.protocol === "ssh:" ? { host, port: address.port, user: address.username } : null };
 }
 
@@ -57,7 +55,6 @@ export function remoteAddress(raw: string) {
 interface Endpoint {
   directory: string;
   destination: string;
-  probeUrl: string;
   env: NodeJS.ProcessEnv;
   storage: RemoteStorage;
   forgeSlug: string | null;
@@ -133,7 +130,7 @@ export class ProfileTransport {
     }
     delete anonymous.GIT_CONFIG_COUNT;
     const probe = await this.command("git", [...this.gitOptions(endpoint), "-c", "credential.helper=", "ls-remote",
-      "--", endpoint.probeUrl, PROFILE_REF], anonymous, endpoint.directory);
+      "--", endpoint.destination, PROFILE_REF], anonymous, endpoint.directory);
     if (probe.code === 0) throw failure("remote_public");
     if (!probe.accessDenied) throw failure("visibility_unknown");
     if (!endpoint.forgeSlug) {
@@ -150,7 +147,7 @@ export class ProfileTransport {
     return "private-verified";
   }
 
-  private async pinSsh(address: ReturnType<typeof remoteAddress>, env: NodeJS.ProcessEnv, directory: string) {
+  private async checkSshAddress(address: ReturnType<typeof remoteAddress>, env: NodeJS.ProcessEnv) {
     if (!address.ssh) return;
     const { host, port, user } = address.ssh;
     const config = await this.command("ssh", ["-G", ...(port ? ["-p", port] : []), ...(user ? ["-l", user] : []), host], env);
@@ -158,16 +155,6 @@ export class ProfileTransport {
     if (config.code !== 0 || !options.includes("hostname " + host) || !options.includes("port " + (port || "22"))
       || !options.includes("user " + (user || os.userInfo().username))
       || options.some(line => /^proxy(?:command|jump) (?!none$)/u.test(line))) throw failure("remote_rewritten");
-    // Keep the identities and host-key policy from this lookup. SSH will
-    // read only these options when Git connects to the literal destination.
-    const settings = options.filter(line => /^(?:identitiesonly|stricthostkeychecking|hostkeyalias|userknownhostsfile|globalknownhostsfile) /u.test(line));
-    for (const line of options) {
-      const identity = /^(identityfile|certificatefile|identityagent) (.+)$/u.exec(line);
-      if (identity) settings.push(identity[1] + " " + JSON.stringify(identity[2]));
-    }
-    const file = path.join(directory, "ssh-config");
-    await writeFile(file, settings.join("\n") + "\n", { mode: 0o600, flag: "wx" });
-    return file;
   }
 
   /** Resolve both Git directions and the production push wrapper before any
@@ -190,6 +177,9 @@ export class ProfileTransport {
     const destination = pushUrl.text.startsWith(FORGE_PUSH_BASE + "/") ? pushUrl.text
       : appPushDestination(parseRepository(pushUrl.text), env) ?? pushUrl.text;
     if (!approved(destination)) throw failure("remote_rewritten");
+    await this.checkSshAddress(address, env);
+    // SSH authentication failures do not establish repository visibility.
+    if (!destination.startsWith("https://")) throw failure("visibility_unknown");
 
     // Only authentication settings cross into the transfer repository. The
     // checked URL is literal there even if an include, pushurl or rewrite
@@ -204,17 +194,17 @@ export class ProfileTransport {
       FORGE_DIR_ENV, FORGE_REPOSITORIES_ENV, FORGE_AUDIT_ENV, ...credentialKeys]) {
       if (env[key] !== undefined) pinned[key] = env[key];
     }
-    const proxy = address.ssh ? "" : env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || "";
-    const bypass = address.ssh ? "*" : env.no_proxy || env.NO_PROXY || "";
+    const proxy = env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || "";
+    const bypass = env.no_proxy || env.NO_PROXY || "";
     if (proxy && !/^(?:https?:\/\/)?(?:[\w.-]+|\[[\da-f:]+\])(?::\d+)?\/?$/iu.test(proxy))
       throw failure("visibility_unknown");
     Object.assign(pinned, { https_proxy: proxy, HTTPS_PROXY: proxy, all_proxy: "", ALL_PROXY: "", no_proxy: bypass, NO_PROXY: bypass,
       GIT_SSL_CAINFO: env.GIT_SSL_CAINFO, GIT_SSL_CAPATH: env.GIT_SSL_CAPATH, LC_ALL: "C",
-      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
-      GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", GIT_SSH_VARIANT: "ssh",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https",
+      GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1",
       GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull });
     const entries = credentials.text.split("\0").filter(Boolean);
-    pinned.GIT_CONFIG_COUNT = String(entries.length);
+    if (entries.length) pinned.GIT_CONFIG_COUNT = String(entries.length);
     entries.forEach((entry, index) => {
       const split = entry.indexOf("\n");
       const key = split < 0 ? entry : entry.slice(0, split);
@@ -224,11 +214,6 @@ export class ProfileTransport {
     });
     const directory = await mkdtemp(path.join(os.tmpdir(), "profile-transfer-"));
     try {
-      const sshConfig = await this.pinSsh(address, env, directory);
-      if (sshConfig && !destination.startsWith("https://")) {
-        pinned.LLV_PROFILE_SSH_CONFIG = sshConfig;
-        pinned.GIT_SSH_COMMAND = 'ssh -F "$LLV_PROFILE_SSH_CONFIG" -o BatchMode=yes';
-      }
       // A fresh HOME also removes implicit HTTP credentials from .netrc.
       // Keep the forge CLI's authenticated configuration available explicitly.
       pinned.GH_CONFIG_DIR ??= path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), ".config"), "gh");
@@ -236,8 +221,7 @@ export class ProfileTransport {
       const init = await this.command("git", ["init", "--bare", "--template=", "--object-format=sha1", "."], pinned, directory);
       if (init.code !== 0) throw failure("remote_command_unavailable");
       pinned.GIT_OBJECT_DIRECTORY = path.join(this.directory, "objects");
-      return await run({ directory, destination, probeUrl: destination.startsWith("https://") ? destination : remoteAddress(destination).https,
-        env: pinned, storage, forgeSlug: address.github ? address.slug : null });
+      return await run({ directory, destination, env: pinned, storage, forgeSlug: address.github ? address.slug : null });
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
