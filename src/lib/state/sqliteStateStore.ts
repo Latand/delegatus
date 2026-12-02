@@ -934,6 +934,7 @@ function openRawDatabase(filename: string): Database {
         }
         if ([...stateSchemaNames, "handoff_write_clock", "handoff_write_state_rows_insert",
           "handoff_write_state_rows_update", "handoff_write_state_rows_delete",
+          "handoff_write_state_rows_shared_insert", "handoff_write_state_rows_shared_update", "handoff_write_state_rows_shared_delete",
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
@@ -967,7 +968,11 @@ function openRawDatabase(filename: string): Database {
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
         installHandoffWriteClock(db, { state_rows: r => [r + ".collection"] },
-          r => `${r}.collection GLOB 'interruption_obligations:*'`);
+          { filter: r => `${r}.collection GLOB 'interruption_obligations:*'` });
+        // Lifecycle events and other shared collections can carry indirect
+        // recipients. One durable tick covers all such rows, including trims.
+        installHandoffWriteClock(db, { state_rows: () => ["'*'"] },
+          { filter: r => `${r}.collection NOT GLOB 'interruption_obligations:*'`, group: "_shared" });
         installTaskTimes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
         const collectionColumns = db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all();
@@ -2974,8 +2979,8 @@ export class SqliteStateCollection<T> {
   }
 
   interruptionWriteVersion() {
-    const scopes = [this.options.collection];
-    return handoffVersion(readHandoffClock(this.readDb, scopes), scopes);
+    const scopes = [this.options.collection, "*"];
+    return handoffVersion(readHandoffClock(this.readDb, scopes, ["state_rows", "state_rows_shared"]), scopes);
   }
 
   /** A complete bounded cut view, including records with no immediate work.

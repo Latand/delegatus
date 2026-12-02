@@ -658,6 +658,30 @@ measured by slice A's workflow.
     concurrency, permissions and timeouts.
 - `docs/design/candidate-performance-gate.md`: this revision.
 
+### Released writer evidence
+
+A release records one digest under the registry's writer fence. The verifier
+compares it with the versions of the same conversations, aliases, native sessions
+and processes. A committed write changes its source version even if a second
+write restores the earlier payload before the first poll. Missing evidence
+blocks settlement. The registry also retains the highest released epoch per
+session across row replacement. A restored row cannot issue a second attestation
+at that epoch. A verified live successor at a higher epoch can still count.
+
+| Durable write path | Where the release version changes |
+| --- | --- |
+| Registry entries and claims, conversation inventory and generations, aliases, launch receipts, delivery reservations and outcomes, recovery and supersedence | `src/lib/agent/registryHandoffClock.ts` advances the affected scopes in the JSON rename or in triggers on SQLite registry rows, archive, cold membership and metadata. The release accounts for its own entry update. |
+| Agent-state reconciliation, pending publication and acknowledgement, including earlier generations and Antigravity projections | The registry transaction above covers the projection, journal and metrics collections and the dedicated SQLite Antigravity table. |
+| Runtime journal appends, projection, compaction, session and attention entities, operation admission, retry, delivery actions, outbox, native queues, receipts and consumer checkpoints | `src/runtime-host/journalHandoffClock.ts` installs row triggers in the journal. `src/runtime-host/journalSessionMetadata.ts` installs the session metadata triggers with its table and on upgrade. Both the background copy and entity-triggered updates advance the conversation clock. |
+| Interruption cut admission, discharge, withdrawal and legacy pending writes | `src/lib/runtime/interruptionObligations.ts` binds the sealed source and pending file. The cut collection clock survives deletion in `src/lib/state/sqliteStateStore.ts`. |
+| Lifecycle inventory observations, trims, imports and other shared state rows | The same state-store triggers advance a conservative shared clock for non-cut collections, including indirect references and events whose recipient is unknown. |
+| Handoff queue enqueue, replay, drain, archive and deletion | `src/lib/runtime/handoffQueueStore.ts` installs triggers on the active queue, history and draining generations. |
+| Delivery progress, deferred terminal flushes, sweep checkpoints and pruning | `src/lib/runtime/deliveryProgress.ts` installs triggers on progress and checkpoint rows. Rollback also rolls back their increments. |
+| Native transcript and structured-host event writes | `src/runtime-host/candidateHandoffWork.ts` binds each contributing generation's transcript and event-file identity. Creation of a previously absent event ledger changes the directory witness. |
+| Claude queued and delivered records, native intent, consumption, result, terminal, turn boundary and no-write | The two append paths in `src/lib/runtime/claudeStreamBrokerHost.ts` change the session delivery file itself. Release binds its inode, length and timestamps, including an initially empty ledger. |
+| Process stop, withdrawal, waiter registration, exit and reclamation | `src/lib/runtime/hostExit.ts` binds the raw stop receipt and waiter for the recorded process. Exclusive creation arms an unused stop slot with an inactive request id. A stop replaces it, withdrawal changes its active byte, an exit blocks credit, and reclamation removes the witness. |
+| Antigravity delivery acceptance, restore and fingerprint synchronization | `src/lib/runtime/antigravityAcpHost.ts` installs session-scoped triggers on acceptance, sync and fingerprint rows in the transcript owner's index. Replaying identical entries advances that session's version in the index transaction. |
+
 ### Slice B: installs consume evidence
 
 - `src/runtime-host/candidateArtifactEvidence.ts` (new): the §2 reads and

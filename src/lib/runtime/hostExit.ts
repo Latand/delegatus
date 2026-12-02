@@ -25,9 +25,9 @@ export function withHostStopOrigin<T>(source: HostStopOrigin, run: () => T): T {
 /** A host owns two bounded receipts and a transient waiter identity. Separate slots keep an exit
  * observer and a signal sender from overwriting each other's evidence. They
  * require no registry lock, including at the synchronous signal boundary. */
-function slot(process: ProcessIdentity, kind: "stop" | "exit" | "writer"): string {
+function slot(process: ProcessIdentity, kind: "stop" | "exit" | "writer", directory = statePath("host-exits")): string {
   const key = createHash("sha256").update(JSON.stringify([process.pid, process.startIdentity, process.bootEpoch ?? null])).digest("hex");
-  return statePath("host-exits", `${key}.${kind}.json`);
+  return path.join(directory, `${key}.${kind}.json`);
 }
 
 /** The independent native waiter receives only its own immutable output slot. */
@@ -115,6 +115,26 @@ function record(file: string, value: unknown, replace = false): void {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
+/** The stop slot is also the process release witness. A sender replaces it,
+ * withdrawal changes the raw active byte, and all reclamation removes it.
+ * An initially unused slot is armed exclusively with an inactive receipt.
+ * Even a predecessor deleting every receipt cannot recreate that request id. */
+export function hostExitHandoffVersion(directory: string, process: ProcessIdentity, prepare: boolean) {
+  if (!process.startIdentity) return null;
+  const stopFile = slot(process, "stop", directory);
+  if (prepare && !fs.existsSync(stopFile)) {
+    record(stopFile, { active: 0, prior: null, requestId: randomUUID() });
+  }
+  const stop = read<StopReceipt>(stopFile);
+  // A legacy sender without a request identity cannot prove replacement.
+  if (!stop?.requestId || (stop.active !== 0 && stop.active !== 1)) return null;
+  const writer = read<ProcessIdentity>(slot(process, "writer", directory));
+  // A waiter normally removes its binding only after publishing the first
+  // exit. An already-exited process cannot attest a fresh waiter cycle.
+  if (read(slot(process, "exit", directory))) return null;
+  return [stop, writer];
+}
+
 export function recordHostStop(process: ProcessIdentity | null | undefined, signal: string, fallback: string): (() => void) | undefined {
   if (!process?.startIdentity) return;
   try {
@@ -134,7 +154,8 @@ export function recordHostStop(process: ProcessIdentity | null | undefined, sign
       try {
         const fd = fs.openSync(file, "r+");
         try {
-          if (readDescriptor<StopReceipt>(fd).requestId !== requestId) return;
+          const receipt = readDescriptor<StopReceipt>(fd);
+          if (receipt.requestId !== requestId || receipt.active === 0) return;
           fs.writeSync(fd, Buffer.from("0"), 0, 1, STOP_ACTIVE_PREFIX.length);
           fs.fsyncSync(fd);
         } finally { fs.closeSync(fd); }

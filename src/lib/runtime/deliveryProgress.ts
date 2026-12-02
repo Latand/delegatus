@@ -1,3 +1,4 @@
+import { conversationScope, installHandoffWriteClock } from "./handoffWriteClock";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -220,6 +221,29 @@ const progressIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS delivery_progress_original_key ON delivery_progress(original_key)`,
   `CREATE INDEX IF NOT EXISTS delivery_progress_terminal ON delivery_progress(terminal, updated_at)`,
 ]);
+
+export function openDeliveryProgressDatabase(filename: string): Database {
+  fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+  const Database = sqliteDatabase();
+  const db = observeSqlite(new Database(filename, { create: true, strict: true }), "delivery-progress");
+  try {
+    db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    progressIndexes.assertRepairAuthority(db, path.dirname(filename));
+    db.exec(SCHEMA);
+    installHandoffWriteClock(db, {
+      delivery_progress: row => [conversationScope(row + ".conversation_id")],
+      delivery_progress_meta: () => ["'*'"],
+    });
+    progressIndexes.install(db, path.dirname(filename));
+    for (const candidate of [filename, `${filename}-wal`, `${filename}-shm`]) {
+      try { fs.chmodSync(candidate, 0o600); } catch { /* not created yet */ }
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+}
 
 export class DeliveryProgressStore implements DeliveryProgressSink {
   private readonly records = new Map<string, DeliveryProgressRecord>();
@@ -707,21 +731,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
   private connection(): Database {
     if (this.closed) throw new Error("delivery progress owner is closed");
     if (this.db) return this.db;
-    fs.mkdirSync(path.dirname(this.filename!), { recursive: true, mode: 0o700 });
-    const Database = sqliteDatabase();
-    const db = observeSqlite(new Database(this.filename!, { create: true, strict: true }), "delivery-progress");
-    try {
-      db.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-      progressIndexes.assertRepairAuthority(db, path.dirname(this.filename!));
-      db.exec(SCHEMA);
-      progressIndexes.install(db, path.dirname(this.filename!));
-      for (const candidate of [this.filename!, `${this.filename}-wal`, `${this.filename}-shm`]) {
-        try { fs.chmodSync(candidate, 0o600); } catch { /* not created yet */ }
-      }
-    } catch (error) {
-      db.close();
-      throw error;
-    }
+    const db = openDeliveryProgressDatabase(this.filename!);
     this.db = db;
     return db;
   }

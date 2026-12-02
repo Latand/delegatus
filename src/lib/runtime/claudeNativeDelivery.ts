@@ -1,6 +1,11 @@
+import path from "node:path";
 import { normalizeQueueEntry, type NormalizedQueueEntry, type QueueEntry } from "./engineHost";
 import type { ClaudeDeliveryRecord, ClaudeDeliveryState, ClaudeTranscriptUser } from "./claudeStreamBrokerHost";
 import { structuredContent } from "./structuredContent";
+
+export function claudeDeliveryFile(directory: string, sessionId: string): string {
+  return path.join(directory, `${encodeURIComponent(sessionId)}.jsonl`);
+}
 
 export interface ClaudeNativeWriter {
   sessionId: string;

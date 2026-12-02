@@ -8,13 +8,22 @@ import type { RegistryFile } from "./registry";
  * release attempts that are subsequently retried under the write lock. */
 const readers = new WeakMap<RegistryFile, (scopes: string[]) => HandoffClock>();
 export function bindRegistryHandoffClock(file: RegistryFile, db: Database) {
-  readers.set(file, scopes => readHandoffClock(db, scopes));
+  readers.set(file, scopes => readHandoffClock(db, scopes, ["registry_rows_releases"]));
 }
 export function registryHandoffClock(file: RegistryFile, scopes: string[]) {
   const read = readers.get(file);
   const clock = read ? read(scopes) : file._handoffClock;
   if (!clock) throw new Error("missing registry handoff write history");
   return clock;
+}
+
+/** A second release in one epoch cannot replace the first writer's verdict. */
+export function freshReleaseEpoch(file: RegistryFile, key: string, epoch: number): boolean {
+  if (!readers.has(file) && file._handoffClock?.tracksReleaseEpochs !== true) return false;
+  const scope = "released:" + key;
+  const stored = registryHandoffClock(file, [scope]).ticks[scope];
+  const floor = stored === undefined ? 0 : stored;
+  return Number.isSafeInteger(floor) && floor >= 0 && floor <= epoch;
 }
 
 const deliveries = ["heldDeliveries", "deliveryOperationOwners"];
@@ -54,14 +63,30 @@ export function registryEntryScopes(key: string, entry: RegistryFile["entries"][
  * which drops this field loses the lineage; the next import starts a new one. */
 export function advanceJsonRegistryClock(beforePayload: string | null, payload: string): string {
   const after = JSON.parse(payload);
-  // Most JSON mutations have no outstanding release. Renew the lineage in
-  // constant bookkeeping space until a writer actually installs one.
-  if (!Object.values(after.entries as RegistryFile["entries"]).some(entry => entry.structuredHost?.releasedWriter?.settlement)) {
-    after._handoffClock = { lineage: randomBytes(16).toString("hex"), ticks: {} };
-    return JSON.stringify(after) + "\n";
-  }
   const before = JSON.parse(beforePayload ?? "{}");
   const clock: HandoffClock = before._handoffClock ?? { lineage: randomBytes(16).toString("hex"), ticks: {} };
+  let attested = false;
+  // An epoch floor survives clearing the last release, row deletion and
+  // compaction. One integer per session also covers releases without proof.
+  for (const snapshot of [before, after]) {
+    for (const [key, entry] of Object.entries((snapshot.entries ?? {}) as RegistryFile["entries"])) {
+      const released = entry.structuredHost?.releasedWriter;
+      // A predecessor can drop or reinitialize JSON bookkeeping. It cannot
+      // certify that an epoch already present in its snapshot never released.
+      const epoch = snapshot === before && before._handoffClock?.tracksReleaseEpochs !== true
+        ? entry.claimEpoch : released?.epoch;
+      if (epoch !== undefined && Number.isSafeInteger(epoch)) {
+        const scope = "released:" + key;
+        clock.ticks[scope] = Math.max(clock.ticks[scope] ?? 0, epoch + 1);
+      }
+      if (snapshot === after && released?.settlement) attested = true;
+    }
+  }
+  if (!attested) {
+    after._handoffClock = { lineage: randomBytes(16).toString("hex"), tracksReleaseEpochs: true,
+      ticks: Object.fromEntries(Object.entries(clock.ticks).filter(([scope]) => scope.startsWith("released:"))) };
+    return JSON.stringify(after) + "\n";
+  }
   const advance = (scopes: Iterable<string>) => {
     for (const scope of new Set(scopes)) clock.ticks[scope] = (clock.ticks[scope] ?? 0) + 1;
   };
@@ -75,7 +100,7 @@ export function advanceJsonRegistryClock(beforePayload: string | null, payload: 
       advance([oldRows[key], newRows[key]].flatMap(row => row ? rowScopes(name, key, row) : []));
     }
   }
-  after._handoffClock = clock;
+  after._handoffClock = { ...clock, tracksReleaseEpochs: true };
   return JSON.stringify(after) + "\n";
 }
 
@@ -106,4 +131,9 @@ export function installRegistryHandoffClock(db: Database) {
     registry_meta: r => [`CASE WHEN ${r}.key <> 'revision' THEN '*' END`],
     registry_antigravity_agent_states: () => ["'*'"],
   });
+  const epoch = (row: string) => `json_extract(${row}.value_json,'$.structuredHost.releasedWriter.epoch')`;
+  installHandoffWriteClock(db, {
+    registry_rows: row => [`CASE WHEN ${row}.collection='entries' THEN 'released:' || ${row}.row_key END`],
+  }, { group: "_releases", filter: row => `${row}.collection='entries' AND ${epoch(row)} IS NOT NULL`,
+    floor: row => `${epoch(row)} + 1` });
 }

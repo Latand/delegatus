@@ -1,4 +1,4 @@
-import { advanceJsonRegistryClock } from "./registryHandoffClock";
+import { advanceJsonRegistryClock, freshReleaseEpoch } from "./registryHandoffClock";
 import type { HandoffClock } from "@/lib/runtime/handoffWriteClock";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
@@ -11072,7 +11072,9 @@ export class AgentRegistry {
       const native = entry.structuredHost.process;
       if (hasCompleteProcessIdentity(native)) {
         let settlement: string | null = null;
-        try { settlement = attest?.(file, entry) ?? null; }
+        try {
+          if (attest && freshReleaseEpoch(file, sessionKeyId(key), claimEpoch)) settlement = attest(file, entry);
+        }
         catch { /* Unreadable evidence leaves this writer unsettled. Release still proceeds. */ }
         entry.structuredHost = { ...entry.structuredHost, releasedWriter: { owner, epoch: claimEpoch, process: native, settlement } };
       }

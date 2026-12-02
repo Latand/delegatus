@@ -19,6 +19,14 @@ import type { HostState, RuntimeEvent } from "@/lib/runtime/engineHost";
 import { projectEngineHostEvent } from "@/lib/runtime/engineHostEvents";
 import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
 import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
+import { AntigravityDeliveryIndex } from "@/lib/runtime/antigravityAcpHost";
+import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { observeCodexSubagentTranscripts } from "@/lib/runtime/codexSubagentDetection";
+import { DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
+import { readHostExit, reclaimHostExit, recordHostExit, recordHostStop } from "@/lib/runtime/hostExit";
+import { importLegacyLifecycleJournal, queryLifecycleEvents } from "@/lib/lifecycle/journal";
+import type { FileEntry } from "@/lib/types";
+import { SessionHostMetadata } from "./journalSessionMetadata";
 import { RuntimeJournal } from "./journal";
 import { readCandidateHandoffWork, prepareReleaseAttestation } from "./candidateHandoffWork";
 import { candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, handoffSettlementVeto, isCandidateHandoffCensus, mayBeIncumbentClaim, readCandidateHandoffRows, type CandidateHandoffCensus, type CandidateHandoffRow } from "./candidateLiveHandoff";
@@ -68,16 +76,17 @@ const host = (pid: number, claimEpoch = 3) => ({
 });
 
 // The baseline observation predates any work a case adds to the registry or ledger.
-function storeQuietObservation(registry: AgentRegistry, key: RuntimeWriterStatus["sessionKey"], conversationId: string) {
+function storeQuietObservation(registry: AgentRegistry, key: RuntimeWriterStatus["sessionKey"], conversationId: string, records: readonly unknown[] = []) {
   const entry = registry.hostEntry(key)!;
   const artifact = entry.artifactPath!;
-  writeTranscript(artifact, []);
+  writeTranscript(artifact, records);
+  const size = fs.statSync(artifact).size;
   const signature = fileSignature(fs.statSync(artifact, { bigint: true }));
   const subject = subjectId(entry);
   const at = Date.parse(fenceStartedAt);
   const evidence = { source: "native-transcript" as const, subjectRevision: entryRevision(entry), observedAt: at, ref: signature };
   const transcript = fact({ artifact: createHash("sha256").update(artifact).digest("hex").slice(0, 24), signature,
-    size: 0, bytesRead: 0, coveredFrom: 0, mtimeMs: at }, evidence);
+    size, bytesRead: size, coveredFrom: 0, mtimeMs: at }, evidence);
   const facts: AgentFacts = {
     subject, transcript, engine: key.engine, revision: entryRevision(entry),
     process: fact({ status: "alive", identity: entry.structuredHost!.process! }, { ...evidence, source: "proc" }),
@@ -215,14 +224,17 @@ test.each(["off", "sqlite"] as const)("the %s census retains terminal streams an
   } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<CandidateHandoffRow["structuredHost"]>> = {}, owner = incumbent, ownerAlive = () => true) {
+function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<CandidateHandoffRow["structuredHost"]>> = {}, owner = incumbent, ownerAlive = () => true, sessionId = "fixture-host") {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-work-"));
   const filename = path.join(directory, "agent-registry.json");
-  const key: RuntimeWriterStatus["sessionKey"] = { engine: runtimeEngineForHostKind(fields.kind) ?? "codex", sessionId: "fixture-host" };
+  const key: RuntimeWriterStatus["sessionKey"] = { engine: runtimeEngineForHostKind(fields.kind) ?? "codex", sessionId };
   const hostKey = `${key.engine}:${key.sessionId}`;
   const conversationId = "conversation_fixture";
   const alias = "conversation_fixture_alias";
-  const artifactPath = path.join(directory, "fixture-host.jsonl");
+  const artifactPath = key.engine === "antigravity"
+    ? path.join(directory, "sessions", sessionId, "events.jsonl")
+    : path.join(directory, `${sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
   const sqlite = mode === "sqlite";
   fs.writeFileSync(filename, JSON.stringify({
     version: 2, entries: {}, receipts: {},
@@ -785,5 +797,182 @@ test.each(["off", "sqlite"] as const)("an aborted %s registry write preserves a 
       throw new Error("aborted inventory write");
     })).toThrow("aborted inventory write");
     expect(f.report()).toEqual({ completed: 1, total: 1 });
+  } finally { f.close(); }
+});
+
+for (const write of [false, true]) {
+  test.each(["off", "sqlite"] as const)(`the %s release tracks Claude native delivery (write=${write})`, async mode => {
+    const sessionId = "00000000-0000-0000-0000-000000000011";
+    const f = handoffFixture(mode, { kind: "claude-broker" }, incumbent, () => true, sessionId);
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, sessionId, { sessionKey: f.key, hostKind: "claude-broker" });
+      const ledger = new FileClaudeDeliveryLedger(path.join(f.directory, "claude-delivery-ledger"));
+      expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+      if (!write) {
+        expect(f.report()).toEqual({ completed: 1, total: 1 });
+        return;
+      }
+      const input = { version: 1, sessionId, process: identity(100), intent: "may-have-written",
+        writerId: "00000000-0000-0000-0000-000000000012", inputUuid: "00000000-0000-0000-0000-000000000013" } as const;
+      await ledger.recordNativeIntent(sessionId, { id: "late-input", text: "fixture" }, "turn-started", input);
+      await ledger.recordNativeNoWrite(sessionId, "late-input", input.inputUuid);
+      expect(ledger.load(sessionId)[0]?.nativeNoWrite).toBe(true);
+      expectRevokedUntilAdoption(f);
+    } finally { f.close(); }
+  });
+}
+
+for (const disposition of ["withdraw", "reclaim", "exit-and-reclaim"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s release remembers process receipt writes through ${disposition}`, async mode => {
+    const f = handoffFixture(mode);
+    const previous = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = f.directory;
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId);
+      expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+      const processId = identity(100);
+      expect(readHostExit(processId)?.stop).toBeNull();
+      if (disposition === "exit-and-reclaim") {
+        expect(recordHostExit(processId, 0, null)).toBe(true);
+        expect(readHostExit(processId)?.exit?.code).toBe(0);
+      } else {
+        const withdraw = recordHostStop(processId, "SIGTERM", "refused-stop");
+        expect(readHostExit(processId)?.stop?.signal).toBe("SIGTERM");
+        withdraw!();
+      }
+      if (disposition !== "withdraw") reclaimHostExit(processId);
+      expect(readHostExit(processId)).toMatchObject({ exit: null, stop: null });
+      expectRevokedUntilAdoption(f);
+    } finally {
+      if (previous === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previous;
+      f.close();
+    }
+  });
+}
+
+test.each(["off", "sqlite"] as const)("a deferred terminal progress commit revokes the %s release", async mode => {
+  const f = handoffFixture(mode);
+  const progress = new DeliveryProgressStore(path.join(f.directory, "delivery-progress.sqlite"), () => Date.parse(fenceStartedAt));
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    progress.note("late-progress", f.conversationId, { waitReason: "dispatching" });
+    expect(progress.flush()).toBe(true);
+    progress.settle("late-progress", "delivered", null);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    expect(progress.flush()).toBe(true);
+    expectRevokedUntilAdoption(f);
+  } finally { progress.close(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("an inventory scan of pre-release evidence revokes the %s release", async mode => {
+  const f = handoffFixture(mode);
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = f.directory;
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    importLegacyLifecycleJournal();
+    fs.writeFileSync(path.join(f.directory, "codex-subagent-observation.json"), JSON.stringify({ startedAt: fenceStartedAt }));
+    const receipt = f.registry.beginSpawn("codex", f.directory, { allowSubagents: false });
+    f.registry.agentStateWrite(file => {
+      Object.assign(file.receipts[receipt.launchId]!, { key: f.key, artifactPath: f.artifactPath, state: "completed", createdAt: fenceStartedAt });
+    });
+    storeQuietObservation(f.registry, f.key, f.conversationId, [{ timestamp: fenceStartedAt, type: "response_item",
+      payload: { type: "function_call", name: "spawn_agent", call_id: "preexisting-call" } }]);
+    const stat = fs.statSync(f.artifactPath);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    observeCodexSubagentTranscripts(f.registry, [{ engine: "codex", path: f.artifactPath, size: stat.size, mtime: stat.mtimeMs / 1000 } as FileEntry]);
+    expect(queryLifecycleEvents({ conversationId: f.conversationId }).events.map(event => event.type)).toContain("subagent_policy_violation");
+    expectRevokedUntilAdoption(f);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    f.close();
+  }
+});
+
+test.each(["off", "sqlite"] as const)("a metadata-only backfill revokes the %s release", async mode => {
+  const f = handoffFixture(mode);
+  const db = new Database(path.join(f.directory, "runtime-events.sqlite"));
+  const migration = new SessionHostMetadata(db);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    migration.step();
+    if (!migration.ready) migration.step();
+    expect(migration.ready).toBe(true);
+    db.exec("DELETE FROM journal_meta WHERE key IN ('session_host_metadata_ready', 'session_host_metadata_cursor')");
+    const schema = db.query("PRAGMA schema_version").get();
+    const prior = db.query("SELECT * FROM session_host_metadata WHERE id=?").get(f.conversationId);
+    expect(prior).toBeTruthy();
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    migration.step();
+    expect(db.query("SELECT * FROM session_host_metadata WHERE id=?").get(f.conversationId)).toEqual(prior);
+    expect(db.query("PRAGMA schema_version").get()).toEqual(schema);
+    expectRevokedUntilAdoption(f);
+  } finally { migration.close(); db.close(); f.close(); }
+});
+
+for (const replay of [false, true]) {
+  test.each(["off", "sqlite"] as const)(`the %s release tracks Antigravity acceptance (replay=${replay})`, async mode => {
+    const f = handoffFixture(mode, { kind: "antigravity-acp", eventCursor: 1 });
+    const index = AntigravityDeliveryIndex.open(f.directory)!;
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: "antigravity-acp" });
+      const deliveryId = "retained-delivery";
+      const turnId = "completed-turn";
+      f.ledger.append(f.key.sessionId, { kind: "item", seq: 1, phase: "completed", turnId,
+        item: { type: "message" }, deliveryEcho: { operationId: deliveryId, at: fenceStartedAt } });
+      const accepted = new Map([[deliveryId, { seq: 1, record: { state: "accepted", turnId, acceptedAt: fenceStartedAt } as const }]]);
+      index.syncSession(f.key.sessionId, 1, accepted, 1);
+      expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+      if (!replay) {
+        expect(f.report()).toEqual({ completed: 1, total: 1 });
+        return;
+      }
+      index.syncSession(f.key.sessionId, 1, accepted, 1);
+      expectRevokedUntilAdoption(f);
+    } finally { index.close(); f.close(); }
+  });
+}
+
+test.each(["off", "sqlite"] as const)("rolling back a progress update preserves the quiet %s release", async mode => {
+  const f = handoffFixture(mode);
+  const filename = path.join(f.directory, "delivery-progress.sqlite");
+  const progress = new DeliveryProgressStore(filename, () => Date.parse(fenceStartedAt));
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    progress.note("settled-progress", f.conversationId, { waitReason: "queued" });
+    progress.settle("settled-progress", "delivered", null);
+    expect(progress.flush()).toBe(true);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    const db = new Database(filename);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      expect(db.query("DELETE FROM delivery_progress WHERE operation_id=?").run("settled-progress").changes).toBe(1);
+      db.exec("ROLLBACK");
+    } finally { db.close(); }
+    expect(f.report()).toEqual({ completed: 1, total: 1 });
+  } finally { progress.close(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("restoring a writer row cannot mint a second %s attestation at the same epoch", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const held = f.registry.hostEntry(f.key)!;
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    f.registry.upsert(held);
+    storeQuietObservation(f.registry, f.key, f.conversationId);
+    expect(f.registry.hostEntry(f.key)?.claimOwner).toBe(incumbent);
+    expect(f.release()).toBeNull();
+    expectRevokedUntilAdoption(f);
   } finally { f.close(); }
 });

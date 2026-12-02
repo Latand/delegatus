@@ -1,3 +1,7 @@
+import { antigravityHomeFromArtifactPath } from "@/lib/accounts/antigravity";
+import { hostExitHandoffVersion } from "@/lib/runtime/hostExit";
+import { claudeDeliveryFile } from "@/lib/runtime/claudeNativeDelivery";
+import { openDeliveryProgressDatabase } from "@/lib/runtime/deliveryProgress";
 import { registryEntryScopes, registryHandoffClock } from "@/lib/agent/registryHandoffClock";
 import { handoffVersion, readHandoffClock } from "@/lib/runtime/handoffWriteClock";
 import { createHash } from "node:crypto";
@@ -138,6 +142,8 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
   const db = openHandoffDatabase(filename);
   try {
     db.transaction(() => {
+      const metadataSources = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_host_metadata'").get()
+        ? ["session_host_metadata"] : [];
       // An incumbent journal may predate recipient admission tracking.
       if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_operation_admissions'").get()) return;
       const admission = db.query<{ event_seq: number }, [string]>(
@@ -236,7 +242,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
         });
         if (quiet && matched) {
           const scopes = workScopes(candidate.ids, sessions.keys());
-          clear.set(key, { sessions, admissionSeq, version: handoffVersion(readHandoffClock(db, scopes), scopes) });
+          clear.set(key, { sessions, admissionSeq, version: handoffVersion(readHandoffClock(db, scopes, metadataSources), scopes) });
         }
       }
     })();
@@ -404,9 +410,41 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
   return reread.state === "read" && reread.complete === true && reread.identity === ledger.identity && !replay.unresolved().size;
 }
 
+function databaseClock(db: Database, scopes: string[], sources: string[]) {
+  try { return db.transaction(() => readHandoffClock(db, scopes, sources))(); }
+  finally { db.close(); }
+}
+
+function nativeDeliveryVersion(directory: string, engine: AgentRegistryEntry["key"]["engine"], sessionId: string,
+  artifactPath: string, prepare: boolean) {
+  if (engine === "claude") {
+    const ledger = path.join(directory, "claude-delivery-ledger");
+    const filename = claudeDeliveryFile(ledger, sessionId);
+    // Seed the append-only file so its first append advances the very same
+    // inode/length witness as all subsequent delivery records and tail repairs.
+    if (prepare && !fs.existsSync(filename)) {
+      fs.mkdirSync(ledger, { recursive: true, mode: 0o700 });
+      fs.closeSync(fs.openSync(filename, "a", 0o600));
+    }
+    const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+    if (!stat?.isFile()) return null;
+    return fileSignature(stat);
+  }
+  if (engine === "antigravity") {
+    const home = antigravityHomeFromArtifactPath(artifactPath);
+    if (!home || path.basename(path.dirname(artifactPath)) !== sessionId) return null;
+    const filename = path.join(home, "delivery-acceptance.sqlite");
+    if (!fs.lstatSync(filename, { throwIfNoEntry: false })?.isFile()) return null;
+    const scopes = ["session:" + sessionId];
+    return handoffVersion(databaseClock(openHandoffDatabase(filename), scopes, ["antigravity_delivery_acceptance",
+      "antigravity_delivery_ledger_sync", "antigravity_delivery_ledger_fingerprint"]), scopes);
+  }
+  return [];
+}
+
 /** Bind every checked native generation to the artifact and ledger the releasing
  * writer verified. Later reads may veto that immutable evidence. */
-function generationEvidence(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork,
+function generationEvidence(directory: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork,
   candidate: CandidateGenerations, checkLedger: boolean, work?: FencedWork): string | null {
   const subject = subjectId(entry);
   const observation = registryAgentProjection(file, subject);
@@ -439,6 +477,19 @@ function generationEvidence(events: string, file: RegistryFile, entry: AgentRegi
   if (cursor === undefined && (turn.evidence.source === "host-memory"
     || (owner.value === "held" && observation.observedEventCursor === undefined))) return null;
   session.cursor = Math.max(session.cursor, observation.observedEventCursor ?? 0, cursor ?? 0);
+  const receipts = [];
+  const processes = [identity, entry.structuredHost?.exitProcess, entry.hostExitProcess];
+  for (const [index, process] of processes.entries()) {
+    if (!process) continue;
+    if (!process.startIdentity || !process.bootEpoch) return null;
+    if (processes.slice(0, index).some(prior => prior && sameRecordedProcessIdentity(prior, process))) continue;
+    const version = hostExitHandoffVersion(path.join(directory, "host-exits"), process, checkLedger);
+    if (!version) return null;
+    receipts.push(version);
+  }
+  const deliveryVersion = nativeDeliveryVersion(directory, entry.key.engine, session.sessionId, entry.artifactPath, checkLedger);
+  if (deliveryVersion === null) return null;
+  const events = path.join(directory, "structured-host-events");
   const identityBefore = hostTurnRecordIdentity(session.sessionId, events);
   if (identityBefore === "unreadable") return null;
   if (checkLedger && (!ledgerSettled(events, session, work)
@@ -446,7 +497,7 @@ function generationEvidence(events: string, file: RegistryFile, entry: AgentRegi
   // If the ledger was absent, creating and then retiring it must still
   // invalidate the release. Both name changes update the directory inode.
   const ledgerVersion = identityBefore === "absent" ? fileSignature(fs.statSync(events, { bigint: true })) : identityBefore;
-  return JSON.stringify([session.hostKey, transcript.value.artifact, transcript.value.signature, ledgerVersion,
+  return JSON.stringify([session.hostKey, transcript.value.artifact, transcript.value.signature, ledgerVersion, deliveryVersion, receipts,
     entry.claimEpoch, identity.pid, identity.startIdentity, identity.bootEpoch, work, session.cursor, [...session.writerTurns].sort()]);
 }
 
@@ -470,7 +521,9 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
     owedKeys.add(record.hostKey);
     owedIds.add(record.conversationId);
   });
-  const events = path.join(directory, "structured-host-events");
+  const progressPath = path.join(directory, "delivery-progress.sqlite");
+  const progress = databaseClock(checkLedger ? openDeliveryProgressDatabase(progressPath) : openHandoffDatabase(progressPath), queueScopes,
+    ["delivery_progress", "delivery_progress_meta"]);
   const clear = new Map<string, string>();
   for (const [key, candidate] of candidates) {
     const journal = journalClear.get(key);
@@ -488,7 +541,7 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
         if (!work && (host?.signalDomain?.retired || (!host && entry.hostExitProcess))) return false;
         if (host) work = fencedWork(hostWorkCheckpoint(host), work);
       }
-      const version = generationEvidence(events, file, entry, session, candidate, checkLedger, work);
+      const version = generationEvidence(directory, file, entry, session, candidate, checkLedger, work);
       if (!version) return false;
       versions.push(version);
       return true;
@@ -506,7 +559,7 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
     const registryVersion = handoffVersion(registryHandoffClock(file, registryScopes), registryScopes, advancing);
     const signature = createHash("sha256").update(JSON.stringify([
       candidate.ids.slice().sort(), candidate.deliveryAdmissionSeq, journal.admissionSeq, versions.sort(),
-      registryVersion, journal.version, cutVersion, handoffVersion(queueClock, scopes),
+      registryVersion, journal.version, cutVersion, handoffVersion(queueClock, scopes), handoffVersion(progress, scopes),
     ])).digest("hex");
     clear.set(key, signature);
   }
