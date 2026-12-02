@@ -1070,7 +1070,8 @@ test("hints alone retain locations without retaining draft text", async () => {
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain(match);
   } finally { database.close(); }
-  const files = fs.readdirSync(sandbox);
+  const files = fs.readdirSync(sandbox, { recursive: true, encoding: "utf8" })
+    .filter(entry => !fs.lstatSync(path.join(sandbox, entry)).isDirectory());
   expect(files).toEqual([issueReportDigest(report) + ".privacy-review.json"]);
   const retained = fs.readFileSync(path.join(sandbox, files[0]!), "utf8");
   expect(retained).not.toContain(match);
