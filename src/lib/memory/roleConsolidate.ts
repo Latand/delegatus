@@ -24,7 +24,7 @@ export function scopeChars(rules: readonly Pick<RoleMemoryRule, "id" | "rule" | 
 
 /** The text two rules are compared by: lower case, each word and each symbol
     one token whatever the spacing around it, a closing full stop dropped. */
-function canonical(text: string): string {
+export function canonicalRuleText(text: string): string {
   const tokens = text.normalize("NFKC").toLocaleLowerCase().match(/[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu) ?? [];
   while (tokens.length && /^[.!。]$/u.test(tokens.at(-1)!)) tokens.pop();
   return tokens.join(" ");
@@ -32,7 +32,7 @@ function canonical(text: string): string {
 
 /** Two rules are one rule only when they say the same words and symbols in the same order. */
 export function sameRule(a: string, b: string): boolean {
-  return canonical(a) === canonical(b);
+  return canonicalRuleText(a) === canonicalRuleText(b);
 }
 
 export interface AppendOutcome {

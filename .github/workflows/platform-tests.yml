@@ -156,6 +156,8 @@ jobs:
             src/lib/runtime/deliveryProgress.test.ts
             src/lib/runtime/deploymentLedger.test.ts
             src/lib/runtime/runtimeImageStore.test.ts
+            src/lib/memory/localProfile/merge.test.ts
+            src/lib/memory/localProfile/sync.test.ts
             src/lib/memory/index.test.ts
             src/lib/memory/deliveryLedger.test.ts
             src/lib/pipelines/legacyReviewConversion.test.ts

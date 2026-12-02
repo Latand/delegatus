@@ -14,6 +14,7 @@ import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { GET, POST } from "./route";
 import { GET as rules } from "./rules/route";
 import { GET as history } from "./history/route";
+import { GET as conflicts, POST as resolve } from "./conflicts/route";
 import { POST as download } from "./export/route";
 
 const origin = "http://127.0.0.1:8898";
@@ -40,6 +41,8 @@ test("every operation checks the caller before reading or creating a private pro
     const check = async () => {
       for (const headers of denied) {
         for (const response of [
+          await conflicts(request(headers, "GET", undefined, "/conflicts")),
+          await resolve(request(headers, "POST", { id: "r_" + "1".repeat(16), choice: "remote", review: "a".repeat(64) }, "/conflicts")),
           await rules(request(headers, "GET", undefined, "/rules?kind=excluded")),
           await GET(request(headers)), await history(request(headers, "GET", undefined, "/history")),
           await download(request(headers, "POST", undefined, "/export")), await POST(request(headers, "POST", create)),

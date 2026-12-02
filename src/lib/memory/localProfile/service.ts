@@ -13,7 +13,7 @@ import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
 import { blobId, ProfileRepository } from "./repository";
 
-interface Binding {
+export interface Binding {
   kind: "binding";
   profileId: string;
   name: string;
@@ -30,18 +30,43 @@ interface Binding {
   acknowledgements?: Record<string, string>;
   excluded: string[];
   heldBack: string[];
-  autoApply: false;
+  autoApply: boolean;
+  lastMerge?: string;
+  conflictCount?: number;
+  keptBoth?: Record<string, string>;
+  sharedRuleCount?: number;
+  pendingPush?: boolean;
   folderMap: Record<string, string>;
   lastSync: SyncOutcome | null;
   projection: Projection;
 }
 // Keep the most recent accepted delta under its own key. Panel polls never load it.
 interface AcceptedPack { kind: "pack"; base: string; data: string }
-type ProfileRow = Binding | IndexRow | AcceptedPack;
-const key = (row: ProfileRow) => row.kind === "entry" ? "r:" + row.id : row.kind === "membership" ? "s:" + row.scope : row.kind;
+export interface SyncRecord {
+  kind: "sync";
+  id: string;
+  at: string;
+  operation: "apply" | "resolve";
+  base: string | null;
+  fetched: string;
+  pushed?: string;
+  scopes: string[];
+  conflicts: string[];
+  automatic: string[];
+  resolution?: { id: string; choice: import("./sync").Resolution };
+}
+type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict;
+function key(row: ProfileRow) {
+  switch (row.kind) {
+    case "sync": case "conflict": return row.kind + ":" + row.id;
+    case "entry": return "r:" + row.id;
+    case "membership": return "s:" + row.scope;
+    default: return row.kind;
+  }
+}
 const seed = { collection, schemaVersion: 1, migrationId: "local-memory-profile-v2", key, loadRecords: () => [] };
 let handle: { file: string; store: SqliteStateCollection<ProfileRow> } | undefined;
-async function bindings(create = false) {
+export async function bindings(create = false) {
   const file = statePath("state.sqlite");
   if (handle?.file === file) return handle.store;
   if (!stateCollectionsInitialized(file, [seed])) {
@@ -54,6 +79,7 @@ async function bindings(create = false) {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
     decode: raw => {
       const row = raw as ProfileRow;
+      if (row?.kind === "sync" || row?.kind === "conflict") return typeof row.id === "string" ? row : null;
       if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
       if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
       if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;
@@ -82,13 +108,13 @@ async function save(prior: Binding | null, next: Binding, options: {
   } }), { subject: collection });
   return next;
 }
-async function getBinding() {
+export async function getBinding() {
   const row = bindingRow(await bindings());
   if (!row) throw new ProfileError("no_profile", 404);
   return row;
 }
 function dirty(row: Binding) {
-  return Boolean(row.pendingIds?.length) || row.projection.revision !== memoryRevision()
+  return Boolean(row.pendingPush || row.pendingIds?.length) || row.projection.revision !== memoryRevision()
     || row.projection.manifestBlob !== blobId(manifestText(row.name, row.language, row.projection.projectCounts));
 }
 function machineLabel() {
@@ -143,7 +169,7 @@ function panel(row: Binding | null): ProfilePanel {
   return {
     state: row.base ? "local" : creating(row) ? "creating" : "retryable", pausedBy,
     profile: { profileId: row.profileId, name: row.name, language: row.language, visibility: "private" as const,
-      storage: row.storage, base: row.base, commitCount: row.commitCount, ruleCount: counts?.ruleCount ?? null,
+      storage: row.storage, base: row.base, commitCount: row.commitCount, ruleCount: row.sharedRuleCount ?? counts?.ruleCount ?? null, conflictCount: row.conflictCount ?? 0,
       heldBackCount: counts ? heldBack.length : null,
       excluded: row.excluded, heldBack,
       lastSync: row.lastSync, dirty: dirty(row) },
@@ -192,6 +218,7 @@ export async function createProfile(name: string, language: ProfileLanguage, exc
 }
 export async function recordChanges() {
   const row = await getBinding();
+  if (row.lastMerge) throw new ProfileError("shared_sync_required", 409);
   if (row.base) return record(row);
   if (creating(row)) throw new ProfileError("profile_changed", 409);
   return record(await save(row, { ...row, generation: randomUUID(), creator: creatorClaim(), plan: undefined, lastSync: null }));

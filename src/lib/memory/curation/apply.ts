@@ -314,6 +314,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const edited = next.rule !== rule || next.why !== why;
       const saved = edited ? versionedRule(tx, row, next, { by: "curator", at: now }) : null;
       tx.put({ ...next, versions: saved?.updated.versions ?? row.versions,
+        wordingRevision: saved?.updated.wordingRevision ?? next.wordingRevision,
         revisedBy: saved?.updated.revisedBy ?? (touched.has(id) && row.revisedBy?.by !== "agent" ? { by: "curator", at: now } : row.revisedBy),
         changedAt: now, curatedAt: now });
       prior.set(id, { id, version: saved?.version ?? null, fields });
