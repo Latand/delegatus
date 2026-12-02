@@ -83,6 +83,7 @@ export const WORKSPACE_ROUTES = {
   "/api/secret-requests/read": "project",
   "/api/secret-requests/[id]/value": "owner",
   "/api/secret-requests/[id]/decline": "owner",
+  "/api/legatus": "collection",
   "/api/lifecycle/reaper": "owner",
   "/api/limits": "owner",
   "/api/limits/history": "owner",
