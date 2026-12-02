@@ -1314,6 +1314,9 @@ export function importStateCollection(filename: string, input: {
     if (!row.key || seen.has(row.key)) throw new Error(`duplicate or empty ${input.collection} import key: ${row.key}`);
     seen.add(row.key);
   }
+  // The initial import must reproduce the source rows, including legacy rows
+  // with no edit history. Verify against the input independently of the hook.
+  const expectedDigest = stateRowDigest(encoded.map(row => row.valueJson));
   const db = openDatabase(filename);
   try {
     const outcome = withImmediateTransaction(db, `${input.collection} import is busy`, () => {
@@ -1326,7 +1329,6 @@ export function importStateCollection(filename: string, input: {
       if (input.beforeUpsert) {
         for (const row of encoded) row.valueJson = encodedUpsert(row.value, null, input.beforeUpsert);
       }
-      const expectedDigest = stateRowDigest(encoded.map(row => row.valueJson));
       const revision = encoded.length > 0 ? 1 : 0;
       const importedAt = new Date().toISOString();
       db.query(`

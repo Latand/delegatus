@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { firstLineTitle } from "./helpers";
 import type { BoardTask } from "./types";
 
 export type EditAuthor = "operator" | "agent" | "system" | "linked" | "unknown";
@@ -40,7 +41,7 @@ export function taskFields(task: BoardTask): FieldValues {
     dueAt: task.dueAt ?? null,
     priority: task.priority ?? null,
     chosen: task.chosen === true,
-    title: fieldHash(task.text),
+    title: fieldHash(firstLineTitle(task.text)),
   };
 }
 

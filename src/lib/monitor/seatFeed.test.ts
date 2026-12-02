@@ -75,6 +75,17 @@ test("task writes retain the field author through a clear, another seat's edit, 
   expect(renderFeed(check.units, seat).text).toContain("priority edited and restored (author unknown)");
 });
 
+test("a card body refresh preserves title provenance and a renamed heading produces one change", () => {
+  const f = fixture();
+  const task = f.create("notice");
+  f.observe();
+  f.patch(task.id, { text: task.text + "\nUpdated observation" });
+  expect(loadTasks(f.file)[0]!.fieldEdits).toEqual(task.fieldEdits);
+  expect(f.observe().units).toEqual([]);
+  f.patch(task.id, { text: "New heading\nUpdated observation" }, { actor: "operator" });
+  expect(f.observe().units).toMatchObject([{ field: "title", value: fieldHash("New heading"), edit: { by: "operator" } }]);
+});
+
 test("settings authors survive reload and only the active seat's own field is self", () => {
   const f = fixture();
   const file = path.join(f.dir, "settings.json");

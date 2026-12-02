@@ -559,7 +559,11 @@ export function taskLegacyCollection(filePath = TASKS_FILE): LegacyCollectionSpe
     collection: TASK_COLLECTION,
     schemaVersion: 1,
     migrationId: "tasks-json-v1",
-    beforeUpsert: beforeTaskUpsert,
+    beforeUpsert(previous, next) {
+      // Copy a legacy row with its original provenance. A reimport can also
+      // replace a held row, in which case its field changes need attribution.
+      if (previous !== null) beforeTaskUpsert(previous, next);
+    },
     legacyPath: filePath,
     parse: parseLegacyBody,
     toRows: (body): StateImportRow[] => stateRows(
