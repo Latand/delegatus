@@ -92,7 +92,7 @@ export function withWorkspaceMcpFence(
       replayed: false, code: "workspace_forbidden", error: `workspace access denied (${check})`, retryable, details: { check, retryable } });
     const boardRead = tool === "list_tasks" || tool === "list_pipelines";
     try {
-      if (ROUTE_FENCED_TOOLS.has(tool)) {
+      if (ROUTE_FENCED_TOOLS.has(tool) && !(tool === "read_prototype_review" && input.reviewId !== undefined)) {
         const replay = await service.replayTool?.(tool, input, context);
         if (replay) return replay;
       }

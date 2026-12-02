@@ -1,4 +1,7 @@
 import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
+import { PrototypeError } from "@/lib/prototypeReview/input";
+import { redactMonitorText } from "./redact";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -52,6 +55,32 @@ function readableAgenda() {
   return db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get() ? db : null;
 }
 
+/** Render submitted text as JSON strings on one physical line. Clip after
+ * redaction and count escaped units so quotes cannot inflate the wake. */
+function formPreview(entry: SeatAgendaEntry, recipient: string): string {
+  let target;
+  try { target = legatusFormTarget(recipient, entry.ref, entry.task_id); }
+  catch (error) { if (error instanceof PrototypeError) return ""; throw error; }
+  if (target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
+  const submitted = target.round.questions!;
+  let shortened = submitted.length > 7;
+  const quote = (value: string, limit: number) => {
+    const clean = redactMonitorText(value).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+    let result = "";
+    for (const char of clean) {
+      // Escape markup delimiters too: Delegatus also recognizes bracketed
+      // references and HTML comments outside the form.
+      const escaped = "<>[]`".includes(char) ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : JSON.stringify(char).slice(1, -1);
+      if (result.length + escaped.length > limit) { shortened = true; result += "…"; break; }
+      result += escaped;
+    }
+    return `"${result}"`;
+  };
+  const questions = submitted.slice(0, 7).map(q =>
+    `question ${quote(q.text, 80)}, recommended ${quote(q.options.find(option => option.recommended)?.label ?? "", 48)}`);
+  return `Form content${shortened ? " (shortened; read_prototype_review has the full form)" : ""}: ${questions.join(" | ")}`;
+}
+
 export function pendingSeatAgenda(project: string, limit: number, excluded: readonly string[] = [], holdUrgent = false): SeatAgendaEntry[] {
   const db = readableAgenda();
   if (!db) return [];
@@ -74,8 +103,11 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
       AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5))) ORDER BY urgent DESC, seq LIMIT ?6`);
   const excludedIds = JSON.stringify(agendaIds(excluded));
   const scope = reachable ? JSON.stringify(reachable) : null;
-  return keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
+  const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
+  if (!legatus || !seat?.conversationId) return entries;
+  const recipient = seat.conversationId;
+  return entries.map(entry => entry.kind === "legatus-question" ? { ...entry, text: formPreview(entry, recipient) } : entry);
 }
 
 const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1

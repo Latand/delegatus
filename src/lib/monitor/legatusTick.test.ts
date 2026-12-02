@@ -23,6 +23,9 @@ import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pending
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
+import { GET as imageGET } from "@/app/api/image/route";
+import { POST as formReadPOST } from "@/app/api/prototype-reviews/read/route";
 import { decisionsPOST } from "@/lib/prototypeReview/http";
 import { prototypeDelivery } from "@/lib/prototypeReview/decision";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
@@ -458,15 +461,70 @@ test("a retired urgent operation settles its original receipt across a project a
   }
 }));
 
+test("Legatus reads a reachable form by id, including media, and loses both the read and its receipt on revocation", () => isolated(async project => {
+  const { grant, revoke } = memberSeat(project);
+  let caller = LEGATUS;
+  setCallerConversationResolverForTests(() => caller);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
+  const receipts = new MemoryMcpReceiptStore();
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), receipts), dependencies);
+  const source = { conversationId: destinationWorker };
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const frame = path.join(process.env.TMPDIR!, "legatus-form.png");
+  fs.writeFileSync(frame, png);
+  const input = { title: "Choose a layout", questions, clientRequestId: "read-layout",
+    variants: [{ number: 1, name: "Layout", description: "Preview", frames: [{ path: frame, caption: "Preview" }] }] };
+  const form = await publishPrototype(input, null, source, DESTINATION);
+  const outside = await publishPrototype({ ...input, clientRequestId: "outside-layout" }, null, source, "agenda-outside");
+  const read = (reviewId: string) => service.callTool("read_prototype_review", { reviewId, clientRequestId: "read-form" });
+  const headers = { host: "localhost", "content-type": "application/json", "x-llv-spawn-capability": ensureOperatorSpawnCapability() };
+  const http = () => formReadPOST(new NextRequest("http://localhost/api/prototype-reviews/read", {
+    method: "POST", headers, body: JSON.stringify({ reviewId: form.id }),
+  }));
+  const result = await http();
+  expect(result.status).toBe(200);
+  const { rounds } = await result.json();
+  expect(rounds).toMatchObject([{ id: form.id, questions }]);
+  const image = () => imageGET(new NextRequest(new URL(rounds[0].variants[0].frames[0].image.url, "http://localhost"), { headers }));
+  expect(Buffer.from(await (await image()).arrayBuffer())).toEqual(png);
+  expect(await read(form.id)).toMatchObject({ ok: true, rounds: [{ id: form.id, questions }] });
+  expect(await read(form.id)).toMatchObject({ ok: true, replayed: true });
+  expect(await read(outside.id)).toMatchObject({ ok: false });
+  const claim = receipts.claim.bind(receipts);
+  const duringReplay = spyOn(receipts, "claim").mockImplementationOnce((...args) => {
+    const held = claim(...args);
+    revoke();
+    return held;
+  });
+  try {
+    expect(await read(form.id)).toMatchObject({ ok: false });
+    expect(duringReplay).toHaveBeenCalledTimes(1);
+  } finally { duringReplay.mockRestore(); }
+  expect(await read(form.id)).toMatchObject({ ok: false });
+  expect((await http()).status).toBe(403);
+  expect((await image()).status).toBe(403);
+  grant();
+  caller = destinationWorker;
+  expect(await read(form.id)).toMatchObject({ ok: false });
+  caller = LEGATUS;
+  designate(project, "conversation_form_successor");
+  expect(await read(form.id)).toMatchObject({ ok: false });
+  expect((await image()).status).toBe(403);
+}));
+
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {
   const seat = designate(project, LEGATUS);
-  const formInput = { clientRequestId: "choose-release", title: "Choose next steps", questions };
+  const longQuestions = Array.from({ length: 7 }, (_, index) => ({
+    id: `choice-${index}`, text: `Question ${index}\n"Items:" ${"detail ".repeat(35)}`,
+    options: [{ label: "Later" }, { label: `Choice ${index} ${"recommended ".repeat(8)}`, recommended: true }],
+  }));
+  const formInput = { clientRequestId: "choose-release", title: "Choose next steps", questions: longQuestions };
   const source = { conversationId: destinationWorker };
   const taskId = "task-agenda-form";
   saveTasks([{ id: taskId, project: "another-project", status: "inbox", placement: "unplaced", text: "Review next steps",
     assignments: [], createdAt: AT, updatedAt: AT }]);
   const taskRound = await publishPrototype(formInput, taskId, source);
-  const seatRound = await publishPrototype({ ...formInput, clientRequestId: "choose-layout" }, null, source, DESTINATION);
+  const seatRound = await publishPrototype({ ...formInput, questions, clientRequestId: "choose-layout" }, null, source, DESTINATION);
   expect((await publishPrototype(formInput, taskId, source)).id).toBe(taskRound.id);
   seedOperatorLaunch(DESTINATION, destinationWorker);
   expect(pendingSeatAgenda(project, 10).map(row => row.kind)).toEqual(["legatus-question", "legatus-question", "operator-launch"]);
@@ -492,6 +550,15 @@ test("forms from different projects and an operator launch coalesce behind one L
   expect(first.rig.sent).toHaveLength(1);
   expect(first.rig.sent[0]!.text).toContain(taskRound.id);
   expect(first.rig.sent[0]!.text).toContain(seatRound.id);
+  const wake = first.rig.sent[0]!.text;
+  const preview = wake.split("\n").find(line => line.includes(taskRound.id))!;
+  for (const [index] of longQuestions.entries()) {
+    expect(preview).toContain(`question "Question ${index}`);
+    expect(preview).toContain(`recommended "Choice ${index}`);
+  }
+  expect(preview).toContain("Form content (shortened; read_prototype_review");
+  expect(preview.length).toBeLessThan(1600);
+  expect(wake).not.toContain('\n"Items:"');
   expect(first.rig.sent[0]!.text).toContain(destinationWorker);
   expect((await check()).rig.sent).toHaveLength(0);
 
@@ -648,6 +715,13 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect(send.mock.calls.filter(([decision]) => decision.decidedBy?.kind === "legatus")).toHaveLength(2);
     for (const headers of [{ "x-llv-spawn-capability": "unknown" }, { "x-llv-spawn-capability": "a".repeat(43) }]) {
       expect((await decisionLogGET(browser("/api/legatus/decisions", "GET", undefined, headers))).status).toBe(403);
+    }
+    await form("Next task form", task.id);
+    const historical = await service.callTool("read_prototype_review", { reviewId: taskRound.id });
+    expect(historical).toMatchObject({ ok: true, taskId: task.id, waitingReviewId: null,
+      rounds: [{ id: taskRound.id, questions, decision: { answers: answer.answers, comment: "" } }] });
+    for (const id of [native.id, foreign.id, closed.id, `sr_${"1".repeat(32)}`]) {
+      expect(await service.callTool("read_prototype_review", { reviewId: id })).toMatchObject({ ok: false });
     }
     const page = await log("?limit=1");
     expect(page.decisions).toMatchObject([{ reviewId: taskRound.id, decidedBy: author }]);

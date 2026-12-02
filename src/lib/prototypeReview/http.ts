@@ -1,3 +1,4 @@
+import { legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -11,7 +12,7 @@ import { refuseAnonymous, teamActor } from "@/lib/team";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
-import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds, readFormRound } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
@@ -157,6 +158,11 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   try {
     const body = await request.json();
+    if (body?.reviewId !== undefined) {
+      const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+      const { round } = legatusFormTarget(world.caller(request).conversationId, body.reviewId, body.taskId);
+      return NextResponse.json(readFormRound(round), { headers: { "cache-control": "private, no-store" } });
+    }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
       await refreshSeatDeliveries(target.seat!,delivery);

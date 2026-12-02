@@ -30,6 +30,12 @@ export function legatusSeatProjectAccess(seat: NonNullable<ReturnType<typeof cur
   return seat.workspace ? workspacePrincipalAccess(seat.workspace) : () => true;
 }
 
+/** Resolve both the designation and its current grant at the point of use. */
+export function legatusSeatForProject(conversationId: string | null, project: string) {
+  const seat = currentLegatusSeat(conversationId);
+  return seat && legatusSeatProjectAccess(seat)(project) ? seat : null;
+}
+
 /** Candidate project keys for a bounded agenda query; null means installation-wide. */
 export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof currentLegatusSeat>>): readonly string[] | null {
   if (!seat.workspace) return null;

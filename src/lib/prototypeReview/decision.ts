@@ -35,11 +35,10 @@ import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
-import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
-import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
-import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
 import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
@@ -283,13 +282,11 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     if (inProcess(request)) {
       request.authorize(project);
       if (request.kind === "legatus") {
-        const seat = currentLegatusSeat(request.conversationId);
-        if (!legatusDecisionsEnabled() || !seat || !legatusSeatProjectAccess(seat)(project)) {
+        if (!legatusDecisionsEnabled() || !legatusSeatForProject(request.conversationId, project)) {
           throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
         }
         if (round.nativeAssociation || isLegatusProject(project) || !round.questions?.length || round.variants.length
-          || (taskId === null && round.questions.some(question => question.skippable === false
-            || question.id === APP_CONNECT_QUESTION || question.id === ISSUE_REPORT_QUESTION_ID))
+          || operatorOnlySeatQuestions(round)
           || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }

@@ -1172,15 +1172,24 @@ export function seatTickDecision(input: SeatTickCheckInput): SeatTickDecision {
 }
 
 function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract<SeatTickVerdict, { kind: "wake" }> {
-  const items = entries.slice(0, limit).map((entry): SeatTickItem => ({
+  // Defer complete items when previews fill the page. Only rendered items
+  // earn delivery credit and the next wake resumes with the deferred form.
+  let previewUnits = 0;
+  const page = [];
+  for (const entry of entries.slice(0, limit)) {
+    if (entry.kind === "legatus-question") previewUnits += entry.text.length;
+    if (previewUnits > 1600) break;
+    page.push(entry);
+  }
+  const items = page.map((entry): SeatTickItem => ({
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
     label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
-      : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}`
+      : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
     itemVersion: agendaVersionFor(entry),
   }));
-  const reasons = [...new Set(entries.slice(0, limit).map(entry => entry.kind))]
+  const reasons = [...new Set(page.map(entry => entry.kind))]
     .map(kind => ({ kind, detail: kind === "legatus-message" ? "Legatus sent a message for the seat"
       : kind === "legatus-question" ? "A form started waiting" : "The operator launched an agent" }));
   return { kind: "wake", items, reasons, deferred: entries.length - items.length, gaps: [],
