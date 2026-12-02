@@ -124,55 +124,65 @@ The Docker setup is how the maintainer runs Delegatus as a long-running
 service. [docs/docker.md](docs/docker.md) is the runbook for a pinned
 deployment, with a runtime host that owns releases and the listening port.
 
-## How it works
+<a id="how-it-works"></a>
 
-Each project gets one orchestrator: the agent you talk to about that project.
-You ask it for something in its chat. It opens a task on the project's board
-and, for work that needs agents, starts a pipeline for it: one agent builds the
-change, another reviews it, and the builder fixes what the review found. The pipeline ends with its pull
-request open for you to merge, or merged for you once you turn on **Merge when
-the review passes**. The orchestrator files a short report each time a piece
-lands, and the task's card says so when it needs a decision from you. Pipeline
-stages run on Claude Code, Codex or Antigravity, on your own accounts; you and
-the orchestrator can also start single agents, Copilot included.
-[Core concepts](docs/guide/concepts.md) explains each part.
+## How Delegatus works
 
 ### The orchestrator
 
-Write to it the way you would message a colleague: "take issues 12 and 14",
-"fix the flaky test in the scanner", "review PR 30". For each piece of work it
-opens a task, starts a pipeline in a worktree of its own for work that needs
-agents and keeps the task's card up to date. You can state only an outcome: it
-checks the scope first and chooses direct work, a pipeline or research itself.
-A decision it cannot make alone reaches you as a form with a recommended answer
-for each question, in the **Needs you** tab beside its chat
-(the **Reports** tab sits next to it) and in the board's **Needs you** queue.
+Connect an agent account, open your code folder, and create an orchestrator for
+the project. The orchestrator is the agent you talk to about that project. It
+plans the work, coordinates other agents, and keeps you up to date.
 
-![A project's orchestrator: its chat with you, its worker count against the limit, and beside it a task's three-question decision form waiting for your answer, already sent to Telegram with a link to send it again](docs/media/readme/orchestrator.svg)
-
-More: [The orchestrator in depth](docs/guide/orchestrator.md).
+<img src="docs/assets/how-it-works/01-project.svg" width="896" alt="Setup checklist for connecting an account, opening the shop project, and creating its orchestrator">
 
 ### Tasks and the board
 
-Each task is a card in one of four columns: Inbox, In progress, Waiting and
-Done. A card shows the agents working on it, each pipeline with its stages and
-pull request, a short bar with the agent's progress estimate once it has given
-one, and, when it needs you, what it is waiting for. **Timeline** draws the
-tasks in progress and their stages over time.
+Say you ask the orchestrator to add search to a shop. It splits the request
+into two tasks, one for the search field and one for finding products in the
+catalog. Both appear on the board, where you can follow their progress.
 
-![Three columns of a project's board: a task in Inbox; In progress with its working agents, a running pipeline's stages and a card that needs your answer, counted in the column's head; Waiting with a card that names what it waits for](docs/media/readme/board.svg)
+<img src="docs/assets/how-it-works/02-tasks.svg" width="896" alt="The shop project board turns a request for search into two cards, Search field and Catalog search">
 
-More: [A tour of the interface](docs/guide/interface.md).
+### Decisions and Legatus
+
+Should the shop search product titles only or include descriptions too? The
+orchestrator puts the question in **Needs you**, where you can answer it yourself.
+If you allow Legatus to answer for you, it can use past decisions to answer
+questions across your projects. In this example, Legatus chooses titles only.
+
+<img src="docs/assets/how-it-works/03-legat.svg" width="896" alt="A decision form asks which fields to search, and Legatus chooses Titles only based on a past decision and the owner's permission">
 
 ### Pipelines and review loops
 
-A pipeline runs one task through up to eight agent stages in a git worktree of
-its own. Every review round starts a fresh reviewer, within a budget fixed when
-the pipeline is created. Merging is off until you turn on **Merge when the
-review passes**; until then the pipeline ends with its pull request open. The
-picture at the top shows one.
+The developer adds search in the pipeline's Git worktree, a separate copy of the
+code. An independent reviewer tries it as a shopper and finds that typing
+`Lamp` returns no results even though the catalog has a desk lamp. The
+developer fixes the case-sensitive search. A fresh reviewer repeats the search
+and confirms that the lamp appears.
 
-More: [Pipelines in depth](docs/guide/pipelines.md).
+<img src="docs/assets/how-it-works/04-review.svg" width="896" alt="A fresh reviewer searches for Lamp and finds a desk lamp after the developer fixes the case-sensitive search">
+
+### The ticker
+
+The ticker checks the project's state periodically. When the review has passed
+and a report is due, the ticker wakes the orchestrator so it can report back.
+
+<img src="docs/assets/how-it-works/05-ticker.svg" width="896" alt="The ticker sees a passed review and a pending report in the project log and wakes the orchestrator">
+
+### The report and merge
+
+The orchestrator reports back with a link to the pull request so you can see the
+reviewed changes. By default, you decide when to merge them into your main
+branch. Turn on **Merge when the review passes** for the project if you want
+Delegatus to merge after review and the required checks pass.
+
+<img src="docs/assets/how-it-works/06-orchestrator-map.svg" width="896" alt="Workflow map from your request through the orchestrator, task board, development, and review, with Legatus and the ticker helping the orchestrator report back">
+
+Read more in the guides to the [orchestrator](docs/guide/orchestrator.md),
+[board and Legatus](docs/guide/interface.md), and [pipelines](docs/guide/pipelines.md).
+
+## Explore the interface
 
 <a id="agents-and-accounts"></a>
 
