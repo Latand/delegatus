@@ -56,7 +56,7 @@ export function controllerCapacityAvailable(id: string, kind: JobKind): boolean 
 
 export function waitForControllerCapacity(id: string, kind: HandoffPool): boolean {
   if (jobs.has(key(id, kind))) return false;
-  removeWaiter(id, kind === "settlement" ? "publication" : "settlement");
+  forgetControllerCapacityWait(id, kind === "settlement" ? "publication" : "settlement");
   const root = statePath("pipelines");
   const pools = waiters.get(root) ?? new Map<JobKind, Set<string>>();
   const queued = pools.get(kind) ?? new Set<string>();
@@ -67,7 +67,7 @@ export function waitForControllerCapacity(id: string, kind: HandoffPool): boolea
   return true;
 }
 
-function removeWaiter(id: string, kind: JobKind): void {
+export function forgetControllerCapacityWait(id: string, kind: JobKind): void {
   const pools = localPools();
   const queued = pools?.get(kind);
   if (queued?.delete(id) && !queued.size) pools!.delete(kind);
@@ -140,7 +140,7 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   // provisioning each retain their own bounded capacity while they wait.
   if (jobs.has(identity) || !controllerCapacityAvailable(id, kind)) return false;
   grants.delete(identity);
-  removeWaiter(id, kind);
+  forgetControllerCapacityWait(id, kind);
   active.add(identity);
   const waitOutsideCapacity = async (wait: Promise<void>) => {
     // Keep scheduling custody while a repository predecessor owns the work.

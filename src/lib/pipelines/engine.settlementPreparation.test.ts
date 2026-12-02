@@ -7,7 +7,7 @@ import { patchPipeline, settlePendingStageGit } from "./engine";
 import { publishPipelineBranch } from "./git";
 import { takeoverPipelineDelivery, withPipelineMutation } from "./store";
 import { tickPipelinesController } from "./controllerPass";
-import { settlePipelineControllerJobs, startPipelineControllerJob, PIPELINE_CONTROLLER_MAX_JOBS } from "./controllerJobs";
+import { waitForPipelineControllerJob, settlePipelineControllerJobs, startPipelineControllerJob, PIPELINE_CONTROLLER_MAX_JOBS } from "./controllerJobs";
 import { realExec } from "@/lib/workflows/provision";
 
 test.each(["clean merge", "paused", "extra lane work"] as const)(
@@ -754,7 +754,8 @@ test("post-preparation invalidation cannot dispatch a pending publication", asyn
   ], "remote-branch");
   let clock = Date.parse(box.h.ports.now()), pushes = 0;
   box.h.ports.now = () => new Date(clock).toISOString();
-  const held = Promise.withResolvers<void>(), execute = box.h.ports.exec;
+  const firstSlot = Promise.withResolvers<void>(), held = Promise.withResolvers<void>();
+  const execute = box.h.ports.exec;
   box.h.ports.exec = (...args) => {
     if (args[0] === "git" && args[1][0] === "push") pushes++;
     return execute(...args);
@@ -764,10 +765,13 @@ test("post-preparation invalidation cannot dispatch a pending publication", asyn
   try {
     fs.writeFileSync(path.join(box.worktree, "change.txt"), "accepted output\n");
     for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++)
-      expect(startPipelineControllerJob(`ownership-capacity-${n}`, () => held.promise, async () => "held")).toBe(true);
+      expect(startPipelineControllerJob(`ownership-capacity-${n}`, () => n === 0 ? firstSlot.promise : held.promise, async () => "held")).toBe(true);
     await tickPipelinesController([finishReported(box.h, "/codex/stage-1.jsonl", "pass", "Finished")], box.h.ports);
-    held.resolve(); await settlePipelineControllerJobs();
+    firstSlot.resolve(); await waitForPipelineControllerJob("ownership-capacity-0", "settlement");
+    expect(startPipelineControllerJob("next-settlement", () => held.promise, async () => "held")).toBe(false);
     await settlePendingStageGit(box.h.ports);
+    expect(startPipelineControllerJob("next-settlement", () => held.promise, async () => "held")).toBe(true);
+    held.resolve(); await settlePipelineControllerJobs();
     const publication = structuredClone(current().delivery!.operation!);
     expect(publication.state).toBe("pending");
     race = await raceAfterPreparation(box);
@@ -782,7 +786,7 @@ test("post-preparation invalidation cannot dispatch a pending publication", asyn
     expect(current().delivery!.operation).toEqual(publication);
     expect(current().runs[1]!.attempts).toHaveLength(0);
     expect(pushes).toBe(0);
-  } finally { race?.restore(); held.resolve(); await settlePipelineControllerJobs(); fs.rmSync(box.root, { recursive: true, force: true }); }
+  } finally { race?.restore(); firstSlot.resolve(); held.resolve(); await settlePipelineControllerJobs(); fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
 test.each(["pause", "close", "owner", "epoch", "head", "reservation"] as const)("post-preparation %s changes supersede the old accounting selection", async change => {
