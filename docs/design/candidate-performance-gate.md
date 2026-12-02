@@ -1,10 +1,787 @@
 # Candidate performance gate
 
-Status: correctness checks remain enforced. Duration thresholds are diagnostic
-warnings and do not block a deployment. The report retains measured values and
-thresholds, including observations from older candidate images. Missing or
-malformed measurements, failed operations, lost sessions or receipts and
-induced faults still refuse promotion.
+Status: revised 2026-12-01 for #4286. The full synthetic scenario runs once per
+release artifact, in CI, under recorded conditions. Each managed install checks
+that artifact's evidence and runs five local checks before it promotes. Every
+install whose runtime host predates the change that carries this revision
+keeps the per-machine run described in earlier revisions of this document,
+until its runtime host moves past that change (§8).
+
+## Originating requirement
+
+- **Operator order, 2026-11-22** (paraphrased; step 3 of a cost series that
+  follows #4282): run the synthetic candidate performance check once per
+  release artifact, and stop repeating it on every managed install. The pull
+  request shows CPU-seconds per release before and after.
+- **Operator instruction, 2026-11-30, about 23:10 UTC** (paraphrased): do not
+  wait for the operator's own earlier decision on this gate. Decide on the
+  project seat's recommendation under the latency rule: a latency change blocks
+  only when it at least doubles against its base or a person would feel it.
+  Record the decision with a way to undo it, and queue the work.
+- **Seat decision, 2026-11-30 23:15 UTC**, adopting the proposal in #4286:
+  1. The full synthetic candidate load runs once per release artifact under
+     reproducible conditions. Its evidence is bound to the exact image digest
+     and the scenario version.
+  2. Each target machine keeps only the local checks: storage compatibility,
+     candidate readiness, live-work handoff, one real board read and rollback
+     availability.
+  3. A measurement spoiled by outside load (host load, pressure stall
+     information or memory pressure over a recorded threshold) is classified as
+     spoiled and measured again. Outside load alone never grants promotion and
+     never counts as a regression.
+  4. A regression blocks only at twice the artifact's own base or more, or when
+     a person would feel it. Smaller misses are notes.
+  5. This document is revised in the same change. It required a passing
+     per-machine report before promotion, partly because an empty registry once
+     hid a regression; a check that catches that class stays.
+
+  Undo: the per-machine gate stays in force until the change merges. Reverting
+  the change restores it (§8).
+- **Sources:** issue #4286; the evidence in #4263 (a 16-core, 31 GB desktop
+  install refused four update targets in a row on 19–20 November); related
+  #4248 and #4241. The task record that carries the decision is private to the
+  installation that made it.
+- **Acceptance (from the task):** evidence bound to image digest and scenario
+  version, and a missing or mismatched artifact report refuses promotion with
+  a clear reason; incompatible storage, small-machine-only degradation, loss of
+  a live session and a broken rollback are each checked locally and
+  separately; outside load alone never grants promotion, and spoiled
+  measurements are labelled and measured again; this document is updated; the
+  pull request shows CPU-seconds per release before and after, from repeated
+  runs on recorded data.
+
+## Decision in brief
+
+1. A new workflow, `.github/workflows/candidate-performance.yml`, measures every
+   main tip and every `v*` tag on GitHub's standard hosted Linux runner. It
+   builds the `candidate-gate` image from that commit, runs the unchanged
+   scenario in it under a fixed 4-CPU, 12 GiB quota with no network, samples
+   outside load, measures again when the run was spoiled, compares the result
+   with the nearest measured ancestor, and publishes one evidence envelope as
+   a check run named `candidate-performance-evidence` on that commit (§1, §2).
+2. A managed install no longer builds the gate image and no longer runs the
+   scenario. Its deploy adapter reads the envelope for the exact revision,
+   checks that it names the same commit and tree, an accepted scenario version
+   and the expected producer, and recomputes the verdict with its own rules.
+   Missing, pending, mismatched or refused evidence refuses the candidate
+   with a reason that names the cause and the remedy (§2).
+3. The install keeps five local checks: candidate readiness (unchanged), a
+   real-state rehearsal that opens a backup copy of this install's registry
+   and state database with the candidate's code and reads the board once
+   (storage compatibility, one real board read, small-machine degradation),
+   rollback availability before promotion, and live-work handoff after it. Each
+   reports its own outcome (§3).
+4. Every measurement records outside load. A spoiled run is measured again; a
+   run that stays spoiled is inconclusive, never a pass and never a
+   regression. Failures that are deadlines expiring are separated from
+   failures that lose or corrupt state, so load can excuse only the first kind
+   and only by a repeat (§4).
+5. A timing reading blocks only when it rises by a perceptible step and either
+   doubles against its base or crosses the metric's felt line, and a repeat
+   reproduces it. Everything else is a note (§5).
+6. The empty-registry class stays caught three ways: the scenario's
+   sufficiency minimums, a minimum scenario version the deploying release
+   accepts, and the real-state rehearsal over this install's own history
+   (§6).
+
+## Deployment path before #4286
+
+`verify-candidate` runs the scenario on every managed install, for every
+attempt. `buildCandidate` builds the candidate image and, beside it, the
+`candidate-gate` image (`scripts/runtime-host-viewer-adapter.ts:352`, `:380`,
+`:392`). `verify()` then runs the scenario in a container from that image after
+the readiness probes and the two image rehearsals
+(`scripts/runtime-host-viewer-adapter.ts:954`, `:1000`), with a 480 s limit
+(`:869`) inside the 600 s action limit
+(`src/runtime-host/deploymentAdapter.ts:52`). The runtime host refuses a
+candidate answer that carries no performance report
+(`src/runtime-host/deploymentAdapter.ts:316`), and the coordinator retires a
+refused candidate while the serving release keeps serving
+(`src/runtime-host/deployment.ts:373`). Any failed managed deployment switches
+automatic updates off (`src/lib/selfUpdate/service.ts:931`). Checkout installs
+(`scripts/deploy-checkout.py` and the self-update's checkout mode) never ran
+this gate, and nothing here changes them.
+
+Duration thresholds have been diagnostic warnings since #3058 (2026-10-18;
+`docs/investigations/latency-overblocking.md`). The four refusals in #4263 came
+from the other kind of breach: "successor release activation did not
+complete; 7 scope request(s) failed; projection queue refused 0 and discarded
+13 build(s); 201 board answers compared over 26 rounds of 8 scopes". Each of
+those is a deadline that expired while the serving release's own workers held
+the machine (load average 11 on 16 cores, 26 GB of swap in use). The gate
+records no machine baseline and does not tell outside load from an unfit
+candidate, so a slow old release on a loaded machine could refuse every
+successor, including those that carry the fix.
+
+Two facts about the code shape the design:
+
+- **Each install builds its own image.** The build passes
+  `--build-arg LLV_RUNTIME_HOME=<the install's home>` and `--pull`
+  (`scripts/runtime-host-viewer-adapter.ts:380`); the runtime stage bakes that
+  home into its environment and user (`Dockerfile:43`, `:52`, `:62`). Two
+  installs that deploy the same commit therefore promote images with different
+  digests, and neither equals an image CI could measure. §2 says how evidence
+  is bound under that constraint.
+- **The deploying release judges.** `verify-candidate` runs in the adapter that
+  ships in the serving runtime host's image (`docker-compose.yml:84`,
+  `src/runtime-host/main.ts:174`), and that release recomputes the verdict with
+  its own bounds (`src/runtime-host/candidatePerformance.ts:501`). A change to
+  the gate reaches an install only once its runtime host runs it (§8).
+
+## 1. Where the full scenario runs
+
+**On GitHub's standard hosted Linux runner, once per measured commit.** Managed
+installs update to the green tip of `main` (`src/lib/selfUpdate/git.ts:71`),
+so every main tip is a potential release artifact. Main received 10 to 42
+commits a day between 2026-11-17 and 2026-11-30.
+
+Workflow `.github/workflows/candidate-performance.yml`:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Triggers | `push` to `main`; `push` of `v*` tags; `workflow_dispatch` with a `revision` input (a full SHA reachable from `main`); `pull_request` into `main` limited to the workflow, its driver and the harness files | Every deployable tip, every release tag, a way to measure a tip that was skipped, and a dry run for changes to the harness itself |
+| Concurrency | main pushes, tags and dispatches share a group keyed by the full commit SHA, with `queue: max` and `cancel-in-progress: false`; pull requests group by ref and cancel | Every distinct main tip is eligible for measurement. A tag or dispatch waits for a measurement of the same commit and reuses its passing evidence |
+| Runner | `ubuntu-24.04` (GitHub publishes the standard public-repository runner as 4 vCPUs and 16 GB; the job records what it got) | A fixed, small, ephemeral machine with no other tenant job; small machines are where degradations show |
+| Container | `candidatePerformanceDockerArgs` plus `--cpus 4 --memory 12g --memory-swap 12g`, `--network none`, `--init`, no mounts; the report comes back on standard output as it does today | The quota fixes the reference even if GitHub enlarges the runner; no swap means the container's own memory overrun fails the run and every swap-in on the host is outside load |
+| Image | `docker buildx build --target candidate-gate` from that commit's tree, default `LLV_RUNTIME_HOME`, GitHub Actions cache; the measured image's ID and its `dev.live-log-viewer.revision` label go into the envelope | The scenario runs the candidate's own code, as it does today |
+| Token | the job's `GITHUB_TOKEN` with `contents: read`, `actions: read`, `checks: write`, used only by the driver outside the container | The candidate's code never sees a credential |
+| Timeout | 150 minutes; each container run is bounded at 10 minutes | Worst case in the budget below |
+
+The driver, `scripts/candidate-artifact-evidence.ts`, does this in order:
+
+1. **Preflight.** Read `/proc/pressure/cpu`. If `some avg10` is at or above
+   30 %, wait until it stays below 20 % for 10 s, as the existing CPU
+   admission does (`src/lib/runtime/cpuPressure.ts:24`), for at most
+   10 minutes. A preflight that never clears is a spoiled attempt with no
+   measurement.
+2. **Measure.** Run the scenario container. The runner samples load every
+   second (§4) and reports its own container's CPU time
+   (`/sys/fs/cgroup/cpu.stat`) at its start and end.
+3. **Classify.** Apply the load rule and the breach kinds (§4). A spoiled
+   attempt is measured again, at most three attempts in all.
+4. **Compare.** Find the base: the nearest of up to 20 first-parent ancestors
+   on `main` whose evidence verdict is `pass`, with the same scenario version
+   and the same runner class (CPU count, memory rounded to GiB,
+   architecture). Apply the rule in §5. With no such ancestor the comparison
+   is empty and every timing is a note. A GitHub read failure leaves the
+   comparison unresolved and fails the job for retry.
+5. **Confirm.** When §5 flags a metric, build the base commit's gate image
+   and run base and candidate once more, back to back. The regression stands
+   only if this paired run flags the same metric.
+6. **Publish.** On push and dispatch events, create the
+   `candidate-performance-evidence` check run on the measured commit with the
+   envelope as its `output.text` and a readable summary; upload the full
+   reports, logs included, as a workflow artifact for people. Pull request runs
+   publish nothing. The job fails for every verdict other than `pass`.
+
+Budget, worst case: image build 25 min, three attempts 30 min, two preflight
+waits 20 min, then a confirmation with a base build of 25 min and two runs of
+10 min: 120 min, under the 150-minute timeout. The usual path is one build and
+one run. Unauthenticated limits do not apply here; the base lookup makes at
+most 20 authenticated reads.
+
+**Calibration before relying on it.** The scenario passed every correctness
+check on three CPUs and 8 GiB in the RG2 adoption runs
+(`evidence/candidate-state-history.json`, both reports `ok: true`, with
+timing warnings). For #4286 the seat runs the three-pair calibration in §9
+once the comparison workflow is available for dispatch. A clean run that
+exceeds the deadline shows that the scenario does not fit the reference
+machine. A larger runner class costs money and is the operator's call.
+
+## 2. The evidence envelope and what binds it
+
+### What the envelope carries
+
+`CandidateArtifactEvidence`, schema version 1, at most 60,000 characters of
+JSON (the documented check-run `output.text` limit is 65,535). The driver
+refuses to publish a larger one; nothing is truncated.
+
+| Field | Content |
+| --- | --- |
+| `artifact` | `revision` (40 hex), `tree` (the commit's tree id), `image.id` (`sha256:…` of the measured gate image), `image.revisionLabel`, `arch` |
+| `scenario` | `id` (`retained-history`), `version` (integer), `harnessDigest` (SHA-256 over the sorted harness files, for provenance) |
+| `producer` | workflow path, run id, run attempt, event, ref |
+| `conditions` | runner image version, CPU count and model, memory, kernel, Docker, Bun and Chromium versions, the container quota |
+| `attempts` | each attempt's start, duration, load summary, spoiled flag and signals, breaches with their kinds (at most five attempts, at most 20 breach lines each) |
+| `final` | the accepted attempt's runner report without its log, and its load summary |
+| `base` | base revision, its run id and scenario version, and its timing vector; `null` when none was comparable |
+| `confirmation` | the paired base and candidate timing vectors and their load, or `null` |
+| `comparison` | regressions (metric, class, base, candidate, ratio, increase) and notes |
+| `verdict` | `pass`, `regression`, `failed` (a correctness or sufficiency breach) or `spoiled` (inconclusive after three attempts), with a one-line `detail` |
+| `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job |
+
+The envelope names no person, account, host name or local path. Logs stay in
+the workflow artifact.
+
+### What "bound to the image digest" means here
+
+CI cannot measure the image an install promotes, because every install builds
+its own (see "Deployment path before #4286"). The binding has two parts:
+
+- **The artifact key** is the commit and its tree. Every input the image is
+  built from is in that tree: the source, the Dockerfile, the lockfile and the
+  Bun pin. An install accepts evidence only for the exact revision it built,
+  and checks the tree against its own mirror.
+- **The measured image** is named by digest in the envelope, with the label
+  that proves which commit it was built from. That is the exact image the
+  scenario ran in, and anyone can rebuild and measure it again. The install
+  records its own candidate image beside the evidence in the deployment
+  record, so the record shows which local build of which measured artifact was
+  promoted.
+
+Inputs outside the tree (the base image fetched by tag, Debian packages)
+can drift between the CI build and an install's build. The design accepts
+that; pinning them is in "Deferred".
+
+### Scenario version
+
+`CANDIDATE_PERFORMANCE_SCENARIO` in `src/runtime-host/candidatePerformance.ts`
+holds `{ id: "retained-history", version: 1 }`. The version rises with any
+change to the generated data, the phases, their rates, intervals or
+concurrency, or what a measurement means. Two envelopes are compared only
+when their versions are equal. Each release also holds
+`CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION`; evidence from an older scenario
+is refused. The scenario always runs from the measured commit's own image, so
+evidence for a commit is evidence for that commit's scenario.
+
+### How an install reads and checks it
+
+`src/runtime-host/candidateArtifactEvidence.ts` reads GitHub without a token.
+Each read has a 15 s timeout shared across up to three 301, 307 or 308
+redirects within `https://api.github.com`.
+The runtime-host service configuration supplies the repository. Its build
+adapter reads `LLV_VIEWER_CANONICAL_REMOTE`; self-update resolves `deps.remote`
+from `LLV_SELF_UPDATE_REMOTE`, then `LLV_VIEWER_CANONICAL_REMOTE`, then its
+built-in canonical remote. The runtime-host reads these values when its
+container starts, so an installed service needs a new runtime-host generation
+after its remote configuration changes. The checkout's Git origin has no
+effect on this lookup.
+
+Evidence is **expected** for a revision when the remote is a GitHub repository
+and the revision's tree contains `.github/workflows/candidate-performance.yml`.
+A revision older than that workflow, or a remote that is not on GitHub, keeps
+the per-machine measurement. The load rule of §4 applies when the report
+contains load readings. Older images supply their complete scenario verdict
+through the original report format. The deployment record says which path ran.
+
+When evidence is expected, the adapter checks, in order, and refuses with the
+reason in the right-hand column:
+
+| Check | Refusal |
+| --- | --- |
+| A `candidate-performance-evidence` check run exists on the revision from the GitHub Actions app (id 15368, the app `green.ts:205` already binds `runtime-gate` to) | pending when a producer run for the revision is queued or running: "artifact evidence for `<sha>` is still being measured (run `<id>`)"; otherwise "no artifact evidence for `<sha>`; dispatch the candidate-performance workflow for it" |
+| Its producer run has the workflow path above, event `push` or `workflow_dispatch`, and ref `main` or a `v*` tag | "artifact evidence for `<sha>` came from an unexpected producer (`<path>`, `<event>`, `<ref>`)" |
+| The envelope parses, is schema version 1 and is within size | "artifact evidence for `<sha>` is malformed: `<first field>`" |
+| `artifact.revision` and `artifact.image.revisionLabel` equal the revision, and `artifact.tree` equals the revision's tree in the mirror | "artifact evidence names `<revision>`/`<tree>`; the candidate is `<sha>`/`<tree>`" |
+| `scenario.version` is at least this release's minimum | "artifact evidence measured scenario `<n>`; this release accepts `<min>` or later" |
+| `verdict` is `pass` | the verdict's detail: the regressions, the failed checks, or "artifact measurement inconclusive: spoiled by outside load three times (`<signal>`); re-run the workflow" |
+| Recomputed here: `candidatePerformanceEvidence(final.report)` passes, the load rule finds `final` clean, and §5 against `base` and `confirmation` finds no regression | the recomputed reason; this release's rules win |
+
+The whole list runs at the start of `build-candidate`, before any image is
+built, so a missing or refused artifact costs no build. The adapter keeps the
+envelope it read in `state/deployments/artifact-evidence/`, keyed by the
+candidate's container identity. `verify-candidate` checks it again against the
+built candidate's digest, revision and tree. GitHub being unreachable or
+rate-limited is "artifact evidence unavailable (`<cause>`, retry after
+`<time>`)".
+
+The evidence lookup reads check runs, then the producer run or, when there
+is no check run, the pending workflow runs. Redirects add requests to each read.
+GitHub allows 60 per hour per address without a token. Self-update backs off
+until the reported reset time.
+
+Assumptions to confirm on the first published run, from the run itself:
+check runs created with `GITHUB_TOKEN` carry the GitHub Actions app id, and
+`check_name` and `filter=latest` select them. If the app id differs, the
+constant changes to what the run shows; nothing else does.
+
+## 3. What each install still checks
+
+| Failure class (acceptance) | Local check | When | Code today | Outcome on failure |
+| --- | --- | --- | --- | --- |
+| Incompatible storage | Real-state rehearsal: the candidate's own code opens and migrates a backup copy of this install's agent registry and state database | `verify-candidate`, before promotion | new | refused: "storage incompatible: `<store>`: `<reason>`" |
+| One real board read | The same rehearsal reads the board once, cold, and once more, warm, from the copied history and file-scan snapshot | `verify-candidate` | new | refused: "board read over this install's history failed: `<status>`" or "…answered no rows while the snapshot holds `<n>` entries" |
+| Small-machine-only degradation | The rehearsal's timings against the serving release's own rehearsal on an identical copy, on this machine, in the same minute, under §5 | `verify-candidate` | new | refused: "small-machine degradation: `<metric>` `<c>` ms against `<b>` ms for the serving release on this machine"; spoiled: retryable |
+| Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing, unchanged | as today |
+| Broken rollback | Rollback preflight: the serving release's identity is readable, its image is present, its container passes `inspectRollbackIncumbent` or its compose snapshot can re-create it, and the state volume has room for the rollback mirrors (`priorRollbackMirrorSizes`) | `verify-candidate` | the functions exist (`scripts/runtime-host-viewer-adapter.ts:470`, `:1024`, `:1331`); running them before promotion is new | refused: "rollback unavailable: `<which part>`" |
+| Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback, as today, with "live-work handoff incomplete: adopted `<a>` of `<t>` live hosts" |
+
+### The real-state rehearsal
+
+1. **Copy.** The adapter writes `VACUUM INTO` copies of `agent-registry.sqlite`
+   and `state.sqlite` (and a byte copy of `agent-registry.json` when an older
+   install still has one), plus `files-scan-snapshot.json`, which is written by
+   rename and so is consistent as a byte copy. Copies go to
+   a private directory under `state/deployments/artifact-evidence/` and are removed when the check ends,
+   whatever the outcome. The adapter first checks that the state volume has
+   room for two copies plus 1 GiB; with room for one it runs the candidate
+   alone, and with none it refuses as retryable: "storage compatibility
+   unverified: the rehearsal copy needs `<x>`, `<y>` free". One copy is made
+   from the live stores; the second is a byte copy of the first, so both
+   releases read identical data.
+2. **Run.** `src/runtime-host/candidateStateRehearsal.ts` runs in a
+   `docker run --rm --init --network none` container from the candidate image,
+   with its copy mounted as `LLV_STATE_DIR`, an empty private `HOME`, a memory
+   limit with no swap, and no other mount. It opens the registry with
+   `prepareAgentRegistry`, opens the state database with the production
+   opener in `src/lib/state/sqliteStateStore.ts`, takes the read-only
+   snapshot, then answers `/api/files?view=summary` for the default scope
+   through the production handler twice, watching its event loop throughout.
+   It starts no runtime host, no structured-host startup and no engine. Each
+   run is bounded at 90 s. It prints one report line with per-store open and
+   migration results, schema errors, row and project counts, the timings and
+   its load and CPU.
+3. **Pair.** When the serving release's image contains the same entry, the
+   adapter runs it the same way on the second copy. The pair runs in
+   alternating order on a repeat. A serving release older than this change
+   has no entry; the candidate then runs alone, its correctness still gates,
+   and its timings are notes.
+
+The rehearsal state is an operator-chosen sandbox under the rules in
+`src/lib/stateOwnership.ts`: it is the container's own `LLV_STATE_DIR`, and no
+container sees the live state directory.
+
+Budget inside the 600 s `verify-candidate` limit: the scenario's own limit was
+480 s, which left 120 s for every other part of the action. The rehearsal takes
+over 420 s of the scenario's share. Copying a 2 GB registry at 100 MB/s takes
+20 s; four boots of at most 90 s each take 360 s in the worst case, so a
+second pair is started only when the measured duration of the first pair fits
+the time left. A repeat that does not fit leaves the outcome inconclusive and
+retryable.
+
+## 4. Outside load: spoiled measurements
+
+Every measured window (a CI attempt, a rehearsal run) samples once a second,
+from inside its container: host CPU from `/proc/stat` (including steal),
+swap-in from `/proc/vmstat`, host pressure from `/proc/pressure/{cpu,memory}`
+when present, and the container's own `cpu.stat` and `memory.pressure` from
+`/sys/fs/cgroup`. `/proc/stat`, `/proc/vmstat` and the container's `cpu.stat`
+are required; a run without them is spoiled as "load not measured". Pressure
+files are optional, so a kernel without them still classifies.
+
+The thresholds live in `CANDIDATE_LOAD_LIMITS` in
+`src/runtime-host/candidateLoadSampler.ts` and are copied into every envelope:
+
+| Signal | Spoiled when | Reason it is outside load |
+| --- | --- | --- |
+| Outside CPU (host busy CPU-seconds minus the container's own, over the window) | CI: 0.5 core or more on average. Rehearsal pair: the two runs differ by at least max(1 core, a quarter of the host's CPUs) | The container's own CPU is subtracted. A steady load that both runs of a pair share cancels in their ratio |
+| CPU steal | 10 % of host CPU time or more | The hypervisor gave the time to another tenant |
+| Swap-in | 1 MiB/s or more averaged over the window | The measured container has no swap, so the pages belong to other processes |
+| Memory stall | host `full avg10` of 10 % or more in any sample while the container's own `memory.pressure` `full avg10` stays under 1 % | Pressure the container did not cause; when its own is high, the candidate caused it and the run stands |
+| CPU pressure before the start | `some avg10` of 30 % or more that does not fall below 20 % for 10 s within the preflight wait (10 min in CI, 2 min locally) | Nothing of the measurement runs yet |
+
+Breaches get a kind where they are computed (`candidatePerformanceBreaches`,
+`candidateBrowserBreaches`), through an optional collector beside the existing
+`timingWarnings` one. `breaches` stays a list of strings, so older incumbents
+still read new reports.
+
+| Kind | Breaches | In a clean run | In a spoiled run |
+| --- | --- | --- | --- |
+| `scenario` | scale below 1, registry rows, cold share, receipt and census minimums, generated state history | refuse | refuse |
+| `state` | grant decisions that differ, board rows missing, added or reattributed, missing pins, empty answers, lost or repeated worker progress, workers not answering at the end, a successor or demotion exit with a non-zero code, runtime-host socket failures or exit, changed delivery or launch evidence, the resident projection worker not staying up, lost selections, missing-conversation notices, malformed host-loop records | refuse | refuse |
+| `deadline` | an activation that did not complete, failed scope requests, refused or discarded projection builds, timeout retirements, a successor that never reported, a target that never moved, workers not re-hosted in time, unanswered pings, runtime timeouts, `SQLITE_BUSY` and failed writes, a board that never drew, unfinished or failed browser requests, views with no answer during writes | refuse | measure again |
+| `measurement` | too few writes, reads, builds, requests, rounds, calls, inputs, views or loop samples, a serving window under 75 s, a missing first build, browser or server-loop reading | refuse | measure again |
+
+A spoiled attempt never passes and is never compared for regressions. After
+three spoiled attempts in CI the verdict is `spoiled`. Locally, after two
+spoiled pairs, the deployment is refused as retryable (§7).
+
+Examples:
+
+- CI, a quiet runner: outside CPU 0.2 core, steal 3 %, no swap-in. Clean.
+- CI, a noisy neighbour: steal 14 %. Spoiled; the driver waits for the
+  preflight to clear and measures again.
+- The #4263 desktop, under the old per-machine scenario: with 26 GB of swap in
+  use, a sustained swap-in would have marked each attempt spoiled. Its
+  breaches were all `deadline` or `measurement` kinds, so they would have
+  become repeats and then an inconclusive, retryable outcome, with no refusal
+  of the candidate. Under this design that machine runs only the rehearsal
+  pair. The serving release's own workers load both runs of the pair alike,
+  so they spoil nothing unless the two runs differ by 4 cores or more (a
+  quarter of 16); a sustained swap-in still spoils the pair.
+
+## 5. When a regression blocks
+
+Each timing metric has a felt line `L` (the existing bound,
+`CANDIDATE_PERFORMANCE_BOUNDS` at `src/runtime-host/candidatePerformance.ts:61`
+and `CANDIDATE_BROWSER_BOUNDS`) and a class with a perceptible step `Δ`. The
+classes follow the usual response-time limits of 0.1 s, 1 s and 10 s (Nielsen,
+*Usability Engineering*, 1993):
+
+| Class | Δ | Metrics |
+| --- | ---: | --- |
+| interaction | 100 ms | runtime-host loop gap outside boot; curator and rules-window loop gaps; grant-bearing and concurrent write p95 and max; Viewer event loop p95 and max while serving; runtime-host call p95; browser main-thread p95 and max; browser input answer; server loop p95 and max under the views |
+| wait | 1 s | registry open, first snapshot, first usable board and event loop at first boot; cold and warm projection builds; scope request p95 and max; the successor's first projection; runtime-host call max; browser board drawn, `/api/files` p95 and max, slowest other API request, main thread before the board drew; server loop while the views opened; the rehearsal's snapshot, cold and warm board reads and boot loop |
+| transition | 5 s | each release activation and its event loop; successor ready; re-hosting every live worker; longest worker progress gap; the rehearsal's registry open, which includes migrating this install's history and is paid once, while the activation holds agents |
+
+A metric with candidate value `c` and base value `b` is **flagged** when
+`c − b ≥ Δ` and either `c ≥ 2b` or `c > L`. A flag blocks only when the
+confirmation run (CI) or the second pair (rehearsal) flags the same metric.
+Every other reading, an over-line reading included, is a note in the
+envelope or the deployment record and in the pull request where it matters.
+The rule never blocks below the latency rule's two conditions: the increase
+must be perceptible, and then it must double or cross the line a person feels.
+
+Examples:
+
+- Viewer event loop max while serving, base 180 ms, candidate 420 ms: +240 ms
+  and 2.3×. Flagged; the confirmation reads 200 and 410 ms, so it blocks.
+- First-boot event loop 1,032 ms against its 1,000 ms line (a refusal in
+  October, `docs/investigations/latency-overblocking.md`), base 900 ms:
+  +132 ms is under the 1 s step. Note.
+- Concurrent writer max 539.9 ms against 500 ms, base 480 ms: +60 ms. Note.
+  With a base of 300 ms it is +240 ms over the line: flagged, and it blocks
+  only if the confirmation repeats it.
+- Keyed write p95 from 4 ms to 9 ms: 2.25×, +5 ms. Note.
+- Successor activation from 6 s to 13 s: 2.2×, +7 s. Flagged although it is
+  under the 15 s line.
+- Browser board drawn 11.9 s, then 17.0 s (the RG2 pair in
+  `evidence/candidate-state-history.json`, different code, three CPUs): +5.1 s
+  and over 10 s. Flagged; the paired confirmation decides whether a person
+  will wait five more seconds.
+- Rehearsal on a 30,000-row install: registry open 0.4 s for the serving
+  release and 3.9 s for the candidate, which migrates. +3.5 s is under the
+  5 s step: note. First usable board 6.0 s against 13.0 s, then 6.5 s against
+  12.8 s on the repeat: blocks as small-machine degradation.
+
+Base rules. CI compares with the nearest passing ancestor of the same scenario
+version and runner class (§1). The rehearsal compares with the serving release
+on the same machine. With no comparable base, timings are notes. A metric the
+base lacks is a note. Regressions that each stay under twice their base can
+add up over many commits; the felt lines catch the sum once a person would
+feel it, and comparing against the release an install actually serves is in
+"Deferred".
+
+## 6. Keeping the empty-registry class caught
+
+Release 05d66b73 (#2714) passed every deployment probe because every probe ran
+against an empty registry ("What went wrong" below). Three checks keep that
+class out:
+
+1. **The scenario's minimums travel with the evidence.** The deploying release
+   recomputes `candidatePerformanceBreaches` from `final.report`: at least
+   53,000 rows, 90 % cold, the retained receipts and the generated state
+   history, the browser views and a 75 s serving window. An envelope measured
+   on an empty or scaled-down registry is refused as a `scenario` breach,
+   whatever its verdict says.
+2. **A weaker scenario is refused.** `CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION`
+   rises when the scenario grows, so evidence from an older, smaller scenario
+   does not satisfy a release that knows better.
+3. **This install's own history is read.** The real-state rehearsal opens a
+   copy of the install's retained registry and state with the candidate's
+   code and reads the board from it. A release that is unusable over real
+   history, as #2714 was, fails here even if a synthetic shape missed the
+   cause.
+
+Controls (§10): an envelope whose report counts 0 rows is refused naming the
+row minimum; an envelope with `dataset.scale` 0.1 is refused; a rehearsal over
+a copy whose snapshot holds entries but answers no rows is refused.
+
+## 7. Automatic updates, exact deploys and retries
+
+- **Automatic updates wait for evidence before they drain.** The green check
+  for a managed install (`src/lib/selfUpdate/green.ts`) also requires, when
+  evidence is expected, a `candidate-performance-evidence` check run on the
+  target that passes the producer and verdict checks of §2. Until it exists
+  the target is pending; a refused artifact is not green, and the update waits
+  for a newer tip. No drain, launch hold or build happens for an artifact
+  without passing evidence.
+- **Exact deploys** (`scripts/rebuild.sh`, `deploy_exact_sha`) get the §2
+  refusals at once, before a build, with the remedy in the reason.
+- **Retryable outcomes.** Evidence pending or unavailable, a spoiled
+  rehearsal, a rehearsal that did not fit its budget, and too little disk for
+  the copy end the deployment as failed with `retryReason` and `retryAfter`
+  (30 minutes) on its record. The self-update keeps automatic updates on and
+  sets `deferred` with reason `candidate-retry` until that time, at most three
+  times for one target; the fourth switches automatic updates off with the
+  last reason, as any failure does today. A refused candidate (regression,
+  failed checks, incompatible storage, rollback unavailable) switches them off
+  as today.
+- **No visible change.** The update dialog already shows the deployment's
+  error text. If the builder adds text to the dialog, it owes rendered
+  evidence in English and Ukrainian, light and dark.
+
+## 8. Transition and undo
+
+- **Old runtime hosts keep the old gate.** An install whose runtime host
+  predates slice B builds the gate image and runs the scenario for every
+  update, including the update to slice B. An install stuck behind that gate,
+  as in #4263, can first move its runtime host with
+  `scripts/bootstrap-runtime-host.ts --hand-over <sha>` (`docs/docker.md`),
+  which deploys no Viewer and runs no gate; its next update then uses evidence.
+- **New candidates must stay measurable by old incumbents.** The Dockerfile
+  keeps its `candidate-gate` stage, and the runner keeps its report prefix and
+  every measurement field. New fields (`cpu`, `load`) are optional in the
+  validator, so old incumbents ignore them and new incumbents still read old
+  reports.
+- **Undo.** Until slice B merges, the per-machine gate is in force everywhere.
+  Reverting slice B restores it: an install already on slice B judges the
+  revert commit by its evidence (slice A still produces it), and the reverted
+  runtime host it then runs goes back to the per-machine gate. Reverting slice
+  A as well removes the workflow, so evidence is no longer expected and the
+  slice B rule itself falls back to the per-machine gate.
+
+## 9. CPU-seconds per release: the before and after method
+
+**What is counted.** CPU-seconds (user plus system) of the work that this
+change adds or removes. Unchanged work is listed once and left out of both
+sides: the candidate image build, the readiness probes, the MCP probe, the
+runtime-host and provisioning rehearsals, promotion and the post-promotion
+wait.
+
+- Before, per install and attempt: `B = C(gate image build) + C(scenario container)`.
+- After, per install and attempt: `A = C(evidence reads) + C(rehearsal copies and containers) + C(rollback preflight)`.
+- After, per artifact: `A_ci =` the runner's whole-machine busy CPU-seconds for
+  the job (the build, every attempt and any confirmation), from `/proc/stat`
+  read at the job's first step and at publication.
+- Per release, for `N` installs with `a` attempts each:
+  before `N·a·B`; after `A_ci + N·a·A`. The pull request shows both the total
+  and the part spent on the operator's machines (`N·a·A`).
+
+**How each term is measured.**
+
+- `C(scenario container)`: the container's own cgroup, read inside it before
+  the runner starts and after it exits. For the current main image, which
+  lacks the runner's own reading, wrap the production arguments:
+  `docker run --rm --init --network none -e LLV_CANDIDATE_PERFORMANCE_BIN=/usr/local/bin/bun-container -v "$OUT:/out" --entrypoint sh <gate image> -c 'cat /sys/fs/cgroup/cpu.stat >/out/start; bun-container run src/runtime-host/candidatePerformanceRun.ts >/out/report 2>/out/stderr; rc=$?; cat /sys/fs/cgroup/cpu.stat >/out/end; exit $rc'`.
+  The runner kills its children before it exits and Docker's init reaps
+  them, so the final reading covers the releases, workers and Chromium.
+- `C(gate image build)`: build `--target candidate-gate` of revision R1 right
+  after R0 was built on the same `docker-container` buildx builder, as a deploy
+  does. Count the builder container's `cpu.stat` delta plus the Docker
+  service's `CPUUsageNSec` delta for the `--load` import, with no other build
+  running.
+- `C(rehearsal)`: each rehearsal container reports its own cgroup CPU; the
+  adapter's copy step is timed with `process.cpuUsage()` around it.
+- `A_ci`: from the envelope's `cpu` field of three runs (the pull request's
+  dry run and two re-runs of it).
+
+**Recorded data and conditions.** One census dataset from
+`bun src/runtime-host/candidatePerformanceRun.ts --seed-census <dir>`, seeded
+once and copied fresh for every run, serves as the rehearsal's state on both
+sides; the scenario generates the same dataset itself. Same machine, same
+images, same Docker, nothing else building, load recorded by the new sampler
+for every run. At least three runs per term, reported as median and range.
+The before and after install terms run on an isolated Docker host that the
+stage is authorized to use. Attempt counts `a` come from
+the deployment journals of the installs in question (the #4263 install made
+four attempts in two days, one for each of four targets, and promoted none).
+Recorded wall times so far: refused attempts of 3.9, 4.5 and 11.4 minutes in
+October (`docs/investigations/latency-overblocking.md`). No CPU was ever
+recorded, so the "before" column is measured by this method.
+
+For #4286 the seat dispatches
+`.github/workflows/candidate-performance-comparison.yml` with the base and head
+refs once the workflow is available on the default branch. The standard
+`ubuntu-24.04` runner builds each gate image once with a fresh Buildx cache and
+runs three pairs in alternating order. Each run regenerates the same census
+from matching generator sources and records the census counts, CPU-seconds
+and wall time. The summary and JSON artifact retain the runner resources,
+observed spread and fit verdict. The calibration reports poor repeatability
+when the range of the three head/base wall-time ratios exceeds 20% of their
+median. The release gate continues to use its own thresholds.
+
+For this comparison the release figure covers one cold gate-image build
+plus one scenario. The build is timed using the runner CPU counter so that
+BuildKit and the Docker image import are included. The report gives the
+container's CPU separately. The install-side rehearsal, retries and
+warm-cache install build in the full cost model require separate
+measurements.
+
+**The full release cost model.**
+
+| Term | Before | After |
+| --- | --- | --- |
+| Gate image build, per install and attempt | median (range) | 0 |
+| Scenario, per install and attempt | median (range) | 0 |
+| Local checks, per install and attempt | 0 | median (range) |
+| Per artifact in CI | 0 | median (range) |
+| One release, one install, one attempt | `B` | `A_ci + A` |
+| The #4263 sequence: one install, four targets, one attempt each | `4B` on the install | `4A` on the install, plus each artifact's `A_ci`, which CI pays once for every install |
+| One release, `N` installs, `a` attempts each | `N·a·B` | `A_ci + N·a·A` |
+
+## 10. Implementation plan, file by file
+
+Two slices. Slice A produces evidence and changes nothing on installs. Slice B
+makes installs use it. Both can be one pull request with two commits; two pull
+requests keep the deploy-path review smaller, and the runtime host and deploy
+path take three review rounds under `AGENTS.md`. Slice B's own merge commit is
+measured by slice A's workflow.
+
+### Slice A: per-artifact evidence
+
+- `src/runtime-host/candidatePerformance.ts`
+  - `CANDIDATE_PERFORMANCE_SCENARIO` and
+    `CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION`.
+  - One table of timing metrics, each with its reader, felt line, class and
+    the exact label the warning uses today; `candidatePerformanceBreaches`
+    builds its timing warnings from it, so the old-report recognition in
+    `candidatePerformanceEvidence` keeps matching the same strings.
+  - An optional breach-kind collector for `candidatePerformanceBreaches` and
+    `candidateBrowserBreaches`, filled at each push site.
+  - `CANDIDATE_LOAD_LIMITS`, the load summary type, and
+    `candidateLoadVerdict(summary, mode)`.
+  - `candidatePerformanceRegressions(candidate, base, confirmation)`
+    implementing §5.
+  - `CandidateArtifactEvidence`, its validator with the size cap, and
+    `candidateArtifactVerdict(envelope, binding)` returning pass, refused,
+    pending or unavailable with the §2 reasons.
+  - `candidatePerformanceDockerArgs(image, quota?)` accepts the CPU and memory
+    quota; with no quota it returns today's arguments.
+  - `cpu` and `load` become optional fields of the report shape.
+- `src/runtime-host/candidateLoadSampler.ts` (new): reads the files of §4
+  through ports, one sample a second, and summarizes a window.
+- `src/runtime-host/candidatePerformanceRun.ts`: starts the sampler before
+  dataset generation, records the container's `cpu.stat` at start and end,
+  attaches `load` and `cpu` to the report, and fills the breach-kind
+  collector. The verdict on load is left to the reader.
+- `scripts/candidate-artifact-evidence.ts` (new): the CI driver of §1. Its
+  GitHub reads and writes go through injectable ports.
+- `.github/workflows/candidate-performance.yml` (new): §1.
+- `scripts/verify-viewer-runtime.ts --performance`: prints the load summary,
+  the spoiled verdict and the CPU-seconds with the report.
+- Tests (each file run by path, alone, with isolated `HOME`, `XDG_CONFIG_HOME`,
+  `TMPDIR` and `LLV_STATE_DIR`):
+  - `src/runtime-host/candidatePerformance.test.ts`: every breach kind; the
+    timing table reproduces today's warning strings; the load verdict on
+    recorded sample files for each signal, including absent pressure files and
+    a missing required source; every §5 example as a case; envelope
+    validation, size cap and each §2 refusal.
+  - `src/runtime-host/candidateLoadSampler.test.ts` (new): parsing and windows
+    over fixture files.
+  - `scripts/candidate-artifact-evidence.test.ts` (new): base selection
+    (scenario mismatch, runner-class mismatch, failed ancestor skipped, none
+    found), confirmation that does and does not reproduce, three spoiled
+    attempts, publication payload and exit codes, all against a fake fetch and
+    a fake container runner.
+  - `scripts/local-gate.workflows.test.ts`: the new workflow's triggers,
+    concurrency, permissions and timeouts.
+- `docs/design/candidate-performance-gate.md`: this revision.
+
+### Slice B: installs consume evidence
+
+- `src/runtime-host/candidateArtifactEvidence.ts` (new): the §2 reads and
+  checks, with fetch and git as ports.
+- `src/runtime-host/candidateStateRehearsal.ts` (new): the §3 rehearsal entry.
+- `scripts/runtime-host-viewer-adapter.ts`
+  - `buildCandidate`: decide whether evidence is expected; when it is, run the
+    §2 checks before `docker build`, keep the envelope in the deployment
+    directory, and skip the `candidate-gate` build.
+  - `verify`: when evidence is expected, replace `measureCandidatePerformance`
+    with the evidence check, the rollback preflight and the real-state
+    rehearsal, and return `artifactPerformance` and `localChecks`. When it is
+    not, keep `measureCandidatePerformance`, now with the load rule and up to
+    three spoiled attempts.
+  - `verify-promoted`: return `localChecks.handoff` from the fenced host census
+    and the promoted registry's writer claims. The check runs when the
+    promoted release reports readiness.
+  - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
+    rollback preflight reports "not applicable" there because the legacy
+    Viewer keeps the listener until publication, and the rehearsal runs the
+    candidate alone.
+- `src/runtime-host/deploymentAdapter.ts`: `evidence()` requires every
+  candidate answer to carry `artifactPerformance` and `localChecks`.
+  `artifactPerformance` states whether evidence was expected; when it was
+  not, the answer must also carry `performance`, the per-machine report. A
+  missing part refuses with a named reason, in the way
+  `CANDIDATE_REHEARSALS_MISSING` does today.
+- `src/lib/runtime/contracts.ts`: `ViewerHealthEvidence.artifactPerformance`
+  and `.localChecks`; `ViewerDeploymentStatus.retryReason` and `.retryAfter`.
+- `src/runtime-host/deployment.ts`: carry `retryReason` and `retryAfter` from
+  the evidence into the failed record.
+- `src/lib/selfUpdate/green.ts`: the managed-mode requirement of §7.
+- `src/lib/selfUpdate/managed.ts`, `auto.ts`, `service.ts`: the retryable
+  outcome of §7 (`deferred` reason `candidate-retry`, three per target).
+- `AGENTS.md`: the paragraph that says `verify-candidate` runs the scenario
+  describes the new split and points here.
+- `CHANGELOG.md`: a maintainer note.
+- Tests (by path, one at a time, isolated as above):
+  - `src/runtime-host/candidateArtifactEvidence.test.ts` (new): each §2 row,
+    pending and unavailable answers, rate-limit backoff, and the
+    expected-evidence rule for old revisions and non-GitHub remotes.
+  - `src/runtime-host/candidateStateRehearsal.test.ts` (new): on a seeded
+    census copy with an empty `HOME` it answers rows; a copy whose registry
+    carries a schema object this SQLite cannot compile is refused as
+    incompatible storage; an empty-registry copy passes storage and reports
+    zero rows without a refusal; it opens no socket and starts no engine.
+  - `scripts/runtime-host-viewer-adapter.test.ts`: the rollback preflight's
+    refusals (missing image, changed container identity, short disk); the
+    pairing and its absence for an old serving image; the budget skip of the
+    second pair; the gate image is not built when evidence is expected.
+  - `src/runtime-host/deploymentAdapter.test.ts` and
+    `src/runtime-host/deployment.test.ts`: a candidate answer without
+    `artifactPerformance` or `localChecks` is refused and retired with the
+    serving release current; a retryable answer carries its reason.
+  - `src/lib/selfUpdate/green.test.ts` and `src/lib/selfUpdate/managedAuto.test.ts`:
+    the managed target waits for evidence; a retryable failure keeps
+    automatic updates on with `deferred`; the fourth turns them off.
+- Checks the brief names: touched test files by path, one at a time, under
+  `flock /var/tmp/llv-heavy-gate.lock` with the pinned Bun first on `PATH`;
+  no full typecheck or build in the stage. Docker work for §9 runs only on the
+  isolated host.
+
+## 11. Options considered
+
+| Question | Options | Chosen and why |
+| --- | --- | --- |
+| Where the scenario runs | (a) hosted CI on every main tip and tag; (b) release tags only; (c) a self-hosted runner on an operator machine; (d) keep it per machine and quiet the serving release's workers (#4263, proposal 1) | (a). Installs update to main tips, so tags alone leave most deployable artifacts unmeasured. (c) spends the operator's CPU and puts a self-hosted runner on a public repository. (d) keeps a run per install, which the order removes |
+| Where the evidence lives | (a) a check run with the envelope in its text; (b) git notes pushed by CI; (c) an OCI artifact on the container registry; (d) a workflow artifact | (a). Installs already read check runs without a token and bind them to the Actions app; no ref races; visible on the commit. (b) races between concurrent writers. (c) needs a registry client in the adapter. (d) needs a token to download |
+| What binds evidence to the promoted image | (a) commit and tree, with the measured digest recorded; (b) promote the CI-built image by digest | (a), because installs build their own images. (b) changes the deploy model and is deferred |
+| The base | (a) the nearest passing ancestor, with a paired repeat when flagged; (b) always run base and candidate together; (c) the release each install serves | (a). (b) doubles CI for every artifact; the paired repeat buys the same protection against runner noise only when a flag needs it. (c) is deferred |
+| Small-machine degradation | (a) a paired real-state rehearsal before promotion; (b) one board read after promotion with rollback on failure; (c) absolute lines | (a). (b) turns every miss into a promotion and a rollback, a path #4241 shows is fragile. (c) is the over-blocking that `docs/investigations/latency-overblocking.md` counted |
+
+## 12. Check against the requirement
+
+| Requirement | Where |
+| --- | --- |
+| Full load once per artifact, reproducible conditions | §1 |
+| Evidence bound to image digest and scenario version; missing or mismatched refuses with a clear reason | §2 |
+| Local checks: storage, readiness, handoff, one board read, rollback; four failure classes each checked locally and separately | §3 |
+| Spoiled measurements labelled, measured again; outside load never grants promotion or counts as a regression | §4 |
+| Twice the base or felt blocks; smaller misses are notes | §5 |
+| Empty-registry class still caught | §6 |
+| This document revised in the same change | this revision |
+| CPU-seconds per release before and after, repeated runs on recorded data | §9 |
+| Undo | §8 |
+
+## Deferred — not currently justified
+
+- **Promoting the CI-built image by digest.** It would make "the exact image"
+  literal and save every install's build, but it changes how a managed install
+  obtains its release (the home path baked at build time, architecture
+  coverage, offline installs). Revisit if a performance difference between a
+  local build and the measured image is ever observed.
+- **Pinning the base image and system packages by digest** so a local build
+  and the CI build share every input. No drift has been observed.
+- **Measuring arm64 per artifact.** CI measures amd64; arm64 installs rely on
+  the rehearsal for machine-specific degradation.
+- **Reusing a parent's evidence for a commit that changes no image input**
+  (`scripts/docker-image-scope.cjs` decides that). It saves runs for
+  documentation merges only.
+- **Comparing across a scenario version change** by running the new harness
+  over the base's code. Until then the first artifact of a new version has
+  timing notes only, and the next one compares with it.
+- **Comparing with the release an install serves** to bound slow drift across
+  many commits that each stay under twice their base.
+- **An explicit per-deployment override that measures on the machine** for a
+  revision whose evidence is expected but cannot be produced (a fork with
+  Actions off). The automatic rule in §2 already covers old revisions and
+  remotes outside GitHub.
+- **Signed attestations** of the envelope. The producer check binds it to this
+  repository's own workflow, the same trust as the code on `main`.
+- **Pausing the serving release's background workers** during local checks
+  (#4263, proposal 1). The heavy load no longer runs on the install.
+- **A larger CI runner class.** Only if calibration (§1) shows the scenario
+  cannot pass cleanly on the standard runner; that needs the operator.
+
+---
+
+## The scenario
+
+Everything below describes the scenario itself: what it measures, the
+incident it exists for, and how its refusals are proven. Since #4286 it runs
+once per artifact in CI (§1), and per machine only where evidence is not
+expected (§2).
 
 Both release activations carry explicit completion flags. An incomplete
 activation refuses at any duration. An older report without these flags can
@@ -14,7 +791,7 @@ requests at the window boundary and drains the captured in-flight requests for
 up to 30 seconds before deciding whether any went unanswered. Young in-flight
 requests in older reports retain their former within-budget result.
 
-## State-history and minute-timer coverage (RG2)
+### State-history and minute-timer coverage (RG2)
 
 `src/runtime-host/candidateStateDataset.ts`, called by
 `src/runtime-host/candidatePerformanceRun.ts`, generates
@@ -69,7 +846,7 @@ control, with the registry reduced to one tenth and the state history still
 full size, records a 794 ms host gap as a warning and refuses the induced run.
 The native recovery-tick test fails on the base and passes with the probe fix.
 
-## What went wrong
+### What went wrong
 
 Release 05d66b73 (#2714) moved terminal registry history into an archive
 (`registry_cold` mapping onto immutable `registry_archive` versions) and read
@@ -115,7 +892,7 @@ more than nine in ten were cold, the release was unusable:
    the incumbent's demotion took long enough per host that a working agent's
    transcript moved under it and the hand-over was refused.
 
-## What changed
+### What changed
 
 - `registry_records` joins a cold mapping to its archive version on the
   version id **and** the identity, so a field lookup starts from the
@@ -209,7 +986,6 @@ more than nine in ten were cold, the release was unusable:
   a turn of the event loop of its own. A row the incumbent hands over while
   the successor's pass runs makes that pass retry instead of leaving the row
   to on-demand hosting.
-
 - The requests a board page makes while it is open read by index or from the
   rows the archive cannot hold. Eight browser views over the history showed
   what the HTTP measurements had not: `/api/accounts` enumerated every
@@ -230,37 +1006,37 @@ more than nine in ten were cold, the release was unusable:
   than a minute. A registry that has run it, as every installation with this
   much history has, skips it, and the synthetic dataset carries its marker.
 
-## The gate
+### How the scenario runs
 
-`verify-candidate` now runs two rehearsals inside throwaway containers from
-the candidate image, without network or mounts: the runtime-host rehearsal
-(#1254) and this gate (`src/runtime-host/candidatePerformanceRun.ts`). The
-gate's container runs under Docker's init (`--init`): as the entrypoint
-itself the gate was PID 1, its runtime host refused that owner, and every
-candidate was refused before anything was measured; an init also reaps what
-the gate's releases, workers and browser orphan. PID 1 is accepted as an
-owner all the same. Both rehearsals must complete successfully. Duration
-overruns are recorded as `timingWarnings`; actual failed checks still refuse.
-A refused candidate is retired before
-anything is switched, and the release that was serving keeps serving
-(`ViewerDeploymentCoordinator`, phase `candidate-health`). The adapter
-computes the verdict again from the measurements against the bounds the
-deploying release holds. Missing or garbled measurements and failed operations
-refuse promotion. Duration observations become warnings. For older reports,
-only exact duration strings recomputed from complete measurements, with no
-independent failure detail, can become warnings. A `verify-candidate`
-answer that carries no performance report, or no runtime-host rehearsal, is
-refused too: it reads exactly like an adapter that skipped them. Only
-`verify-promoted`, which reads the release already serving, owes neither.
+The scenario runs inside a throwaway container from the measured commit's
+`candidate-gate` image, without network or mounts: in CI for every measured artifact (§1), and in `verify-candidate`
+only on an install where evidence is not expected (§2). The runtime-host
+rehearsal (#1254) stays in every install's `verify-candidate`. The container
+runs under Docker's init (`--init`): as the entrypoint itself the gate was PID
+1, its runtime host refused that owner, and every candidate was refused before
+anything was measured; an init also reaps what the gate's releases, workers and
+browser orphan. PID 1 is accepted as an owner all the same. Duration overruns
+are recorded as `timingWarnings` and judged under §5; failed checks are judged
+under §4. The deploying release computes the verdict again from the
+measurements against the bounds it holds. Missing or garbled measurements and
+failed operations refuse. For older reports, only exact duration strings
+recomputed from complete measurements, with no independent failure detail, can
+become warnings. A `verify-candidate` answer must carry the artifact evidence
+outcome, the local checks, the runtime-host rehearsal and, where evidence was
+not expected, the per-machine performance report. An answer that lacks one is
+refused: it reads exactly like an adapter that skipped it. Only
+`verify-promoted`, which reads the release already serving, owes none of them.
 
-The gate runs in the candidate's gate image: the `candidate-gate` stage of the
-`Dockerfile`, which is the runtime image plus Debian's Chromium. The deploy
-adapter builds it beside the candidate from the same source and cache and
-removes it once the gate ran or the candidate is retired. Chromium sits on the
-runtime's system stage, which no source change touches, so the browser layer
-is built once and a deploy only copies the application over it. The serving
-image carries no browser. A revision whose `Dockerfile` has no such stage runs
-the gate in its own image, finds no browser and is refused.
+The gate image is the `candidate-gate` stage of the `Dockerfile`
+(`Dockerfile:216`, `:225`): the runtime image plus Debian's Chromium. CI builds
+it from the measured commit. An install builds it beside the candidate only
+when evidence is not expected, and removes it once the gate ran or the
+candidate is retired. Chromium sits on the runtime's system stage, which no
+source change touches, so the browser layer is built once and a build only
+copies the application over it. The serving image carries no browser. A
+revision whose `Dockerfile` has no such stage runs the gate in its own image,
+finds no browser and is refused. The stage stays in the `Dockerfile` for as
+long as installs that predate #4286 may judge a new candidate (§8).
 
 The runner builds a synthetic registry (`registryPerformanceDataset.ts`):
 53,299 rows over eight working directories, the newest 2,200 terminal
@@ -356,9 +1132,12 @@ Run it locally with `bun scripts/verify-viewer-runtime.ts --performance`
 after `bun run build`, with `CHROME_BIN` naming a Chromium; without a build or
 a browser the board is not measured and the run is refused. `--scale 0.1` is a
 quick structural run and is always refused, because only the full dataset is a
-verdict; it skips the browser, as does a run under an induced fault.
+verdict; it skips the browser, as does a run under an induced fault. A local
+run is a developer's measurement; deployments read the artifact's evidence.
 
 ### Bounds and why
+
+These are the felt lines `L` of §5 and the sufficiency minimums of §6.
 
 | Bound | Limit | Why |
 | --- | --- | --- |
@@ -377,9 +1156,10 @@ verdict; it skips the browser, as does a run under an induced fault.
 | Browser views | each of eight views: board drawn ≤ 10 s from navigation; `/api/files` p95 ≤ 5 s, max ≤ 10 s; any other ordinary API request ≤ 10 s whether answered, failed or still open, and none answered 5xx or failed; main thread ≤ 1 s before the board drew, p95 ≤ 50 ms and max ≤ 500 ms after; a wheel answered ≤ 500 ms; selection held, no missing-conversation notice, a board answer while the writers ran; ≥ 50 writes, none failed; the serving process's own event loop ≤ 1 s while the views opened, p95 ≤ 50 ms and max ≤ 500 ms while they operated, with ≥ 300 samples, and a run that did not read it is refused | What the operator sees is the page, not the handler. The HTTP bounds above held while the page took 15-19 s to draw: `/api/accounts` enumerated every conversation of the history once per completed account migration, through a lazy reader that stats the database twice per row, and held the server's thread for two thirds of a minute-long run ("What changed" lists the page's other whole-history reads). |
 | Sufficiency | full dataset (≥ 53,000 rows, ≥ 90 % cold; ≥ 10,971 receipts with 892 structured failures, 122 legacy failures and 133 conflicts; 20 pending launches and 666 retained deliveries preserved); ≥ 50 writes per writer, ≥ 20 keyed reads, ≥ 8 warm builds, ≥ 64 board requests, ≥ 8 compared rounds, ≥ 2 workers, pending and uncertain deliveries present | A run that measured nothing passes nothing. |
 
-The latency numbers are diagnostic reference values from the post-incident
-audit. The table retains them for comparison; they do not refuse a deployment.
-The non-timing requirements in the table remain mandatory.
+The latency numbers are reference values from the post-incident audit. Alone
+they refuse nothing; §5 decides when a reading over one of them blocks. The
+non-timing requirements in the table remain mandatory, with load judged under
+§4.
 
 ### Proving the gate refuses
 
@@ -409,6 +1189,13 @@ host-command adapter, to be retired the same way. The full pass runs with
 measurements, without the browser views, or under an induced fault is read as
 a refusal.
 
+Since #4286 the controls also cover the new paths (§10): each §2 refusal of an
+envelope, including one measured on 0 rows or at scale 0.1; each §4 signal
+spoiling a recorded window and each breach kind deciding between a repeat and
+a refusal; each §5 example; the rehearsal's storage refusal on a schema this
+SQLite cannot compile; the rollback preflight's refusals; and a promoted
+release whose startup is ready with fewer hosts adopted than it counts.
+
 ### Rendered evidence
 
 The board driver's case `BOARD_CAPTURE_CASE=registry-history` in
@@ -425,8 +1212,9 @@ Through `scripts/gate-slot.sh` the whole case shares one scope's CPU quota,
 and the driver on three CPUs. The renderers' script work then delays the
 server's own answers and the board draws at about ten seconds, at its bound.
 Give the scope room for eight browsers, `LLV_WORK_SCOPE_CPU_QUOTA=1200`, to
-measure the server rather than the quota; the gate's container has no such
-quota.
+measure the server rather than the quota. The CI gate container's quota is
+four CPUs (§1), so CI evidence and a three-CPU local capture are not
+comparable readings.
 
 The managed-update census, added on 2026-10-15, contains 11,870 conversations,
 8,428 entries, 10,971 receipts, 14,218 delivery owners and 666 delivery rows.

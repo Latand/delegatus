@@ -1,4 +1,7 @@
-import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { MEMBER_WORKSPACE_SET, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { existingTeamStore } from "@/lib/team/store";
+import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { TeamError } from "@/lib/team/members";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { reportHeaderName } from "@/lib/projects/settings";
@@ -219,6 +222,7 @@ function recordTerminalization(
     subsequent canonical reads see one active seat and the former one in the
     ordinary previous-seat history. */
 export function reconcileOrchestratorSeatSuccession(sourceInput: string, targetInput: string, revokedAt: string): boolean {
+  if (isLegatusProject(sourceInput.trim()) || isLegatusProject(targetInput.trim())) return false;
   return withAccountMutationLock(() => {
     /* Validate every strict migration field first, then retain fields such as
        provisional rollback custody that the strict retirement projection does
@@ -632,7 +636,12 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput & { repl
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent;
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent {
   return withAccountMutationLock(() => {
-    if (input.workspace && !workspacePrincipalAllows(input.workspace, input.project)) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    const store = input.workspace?.workspaceId === MEMBER_WORKSPACE_SET ? existingTeamStore() : null;
+    const memberLegatusDesignation = !!store && input.workspace?.workspaceId === MEMBER_WORKSPACE_SET && isLegatusProject(input.project)
+      && store.member(input.workspace.memberId)?.status === "active"
+      && workspaceScope(store, input.workspace.memberId).projectFilter.allowed.length > 0;
+    if (input.workspace && !memberLegatusDesignation && !workspacePrincipalAllows(input.workspace, input.project))
+      throw new TeamError("workspace_forbidden", "workspace access denied", 403);
     return mutateSeats<BeginSeatIntentResult | NotReplayedSeatIntent>((file) => {
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];

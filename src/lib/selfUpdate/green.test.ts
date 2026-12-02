@@ -5,6 +5,25 @@ const SHA = "a".repeat(40);
 const HEAD = "b".repeat(40);
 const TREE = "c".repeat(40);
 
+test("the managed artifact read checks the exact target and leaves older revisions eligible", async () => {
+  let contains = true;
+  const calls: string[] = [];
+  const subject = new GreenReader({
+    fetch: (async (url: string) => { calls.push(url); return Response.json({ check_runs: [] }); }) as typeof fetch,
+    treeOf: async (_repo, revision) => { expect(revision).toBe(SHA); return TREE; },
+    containsArtifactWorkflow: async (_repo, revision) => { expect(revision).toBe(SHA); return contains; },
+    now: () => 0,
+  });
+  expect(await subject.readArtifact("https://github.com/example/project", SHA, "mirror")).toMatchObject({
+    state: "pending", detail: expect.stringContaining("no artifact evidence"),
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain(`/commits/${SHA}/check-runs`);
+  contains = false;
+  expect(await subject.readArtifact("https://github.com/example/project", SHA, "mirror")).toEqual({ state: "green" });
+  expect(calls).toHaveLength(1);
+});
+
 function reader(options: { runs?: Record<string, unknown>[]; targetRuns?: Record<string, unknown>[]; statuses?: Record<string, unknown>[]; required?: string[]; requiredChecks?: { context: string; app_id: number }[]; workflowRuns?: Record<string, unknown>[]; pull?: boolean; mergeSha?: string; tree?: string; response?: number; invalidBranch?: boolean; unprotected?: boolean; branchStatus?: number; rules?: unknown; rulesStatus?: number; statusChecks?: unknown } = {}) {
   let reads = 0;
   let now = 1_000;

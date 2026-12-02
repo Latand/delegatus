@@ -147,7 +147,7 @@ function readImage(file: File): Promise<DecodedImage> {
       const base64 = dataUrl.slice(comma + 1);
       resolve({ base64, mime: file.type || "image/png", dataUrl });
     };
-    reader.onerror = () => reject(reader.error ?? new Error(translate(getLocale(), "img.readFailed")));
+    reader.onerror = () => reject(new Error(translate(getLocale(), "img.readFailed")));
     reader.onabort = () => reject(new Error(translate(getLocale(), "img.readAborted")));
     reader.readAsDataURL(file);
   });

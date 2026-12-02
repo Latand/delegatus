@@ -2,12 +2,16 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 /* An exact-tree, merged-PR check for unattended checkout updates. */
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { rollupLatestChecksByName } from "@/lib/forge/checkRollup";
+import {
+  CANDIDATE_ARTIFACT_WORKFLOW, expectedCandidateArtifactRepository, readCandidateArtifactEvidence,
+} from "@/runtime-host/candidateArtifactEvidence";
 import { runGit } from "./git";
 
 export type GreenVerdict = { state: "green" | "red" | "pending" | "checks-timeout" | "no-checks" | "no-pull-request" | "untested-tree" | "unknown" | "unavailable"; detail?: string; checks?: string[]; optionalCheckFailures?: string[]; done?: number; total?: number; nextAt?: string; firstReadAt?: string };
 export interface GreenPorts {
   fetch: typeof fetch;
   treeOf(repo: string, sha: string): Promise<string>;
+  containsArtifactWorkflow?(repo: string, sha: string): Promise<boolean>;
   now(): number;
 }
 const defaultPorts: GreenPorts = {
@@ -16,6 +20,11 @@ const defaultPorts: GreenPorts = {
     const result = await runGit(["rev-parse", "--verify", `${sha}^{tree}`], repo);
     if (result.code !== 0) throw new Error("target tree is unreadable");
     return result.stdout.trim();
+  },
+  async containsArtifactWorkflow(repo, sha) {
+    const result = await runGit(["ls-tree", sha, "--", CANDIDATE_ARTIFACT_WORKFLOW], repo);
+    if (result.code !== 0) throw new Error("could not read the target's artifact workflow");
+    return Boolean(result.stdout.trim());
   },
   now: Date.now,
 };
@@ -31,6 +40,24 @@ export class GreenReader {
   private readonly firstPending = new Map<string, number>();
   private readonly required = new Map<string, { at: number; checks: RequiredCheck[] }>();
   constructor(private readonly ports: GreenPorts = defaultPorts) {}
+
+  async readArtifact(remote: string, target: string, checkout: string): Promise<GreenVerdict> {
+    if (!/^[a-f0-9]{40}$/.test(target)) return { state: "unknown", detail: "artifact revision is not an exact commit" };
+    try {
+      const contains = this.ports.containsArtifactWorkflow ?? defaultPorts.containsArtifactWorkflow!;
+      const repository = await expectedCandidateArtifactRepository(remote, () => contains(checkout, target));
+      if (!repository) return { state: "green" };
+      const verdict = await readCandidateArtifactEvidence(repository, {
+        revision: target, tree: await this.ports.treeOf(checkout, target),
+      }, this.ports.fetch, { pendingLookup: false });
+      return verdict.state === "pass" ? { state: "green" } : {
+        state: verdict.state === "refused" ? "red" : verdict.state === "unavailable" ? "unknown" : "pending",
+        detail: verdict.detail, ...(verdict.retryAfter ? { nextAt: verdict.retryAfter } : {}),
+      };
+    } catch {
+      return { state: "unknown", detail: "artifact evidence could not be checked against the target tree" };
+    }
+  }
 
   private async page(url: string): Promise<{ body: unknown; next: string | null }> {
     const response = await this.ports.fetch(url, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });

@@ -1108,7 +1108,7 @@ Tests: in Delegatus mode an operator root conversation is spawned with
 under its own notice; "not chosen" spawns none; an external root of the same
 shape gets no selector and no `leave_lesson` across resume, restart and a
 record without the stamp; its `leave_lesson` writes
-origin `operator` at project or machine and is refused at role scope; a stage
+origin `operator` at project or machine. The operator may also amend a Legatus rule adopted from a form in the conversation's project. A stage
 without a request and a clean role are still refused; the seat's block
 carries the Delegatus-mode pointer only in that mode.
 

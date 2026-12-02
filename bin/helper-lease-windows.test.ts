@@ -3,6 +3,7 @@ import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_p
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { windowsJobSetup } from "./helper-lease-windows.mjs";
 
 // Run the production setup boundary with a delayed subprocess receipt. The
@@ -15,7 +16,7 @@ test("Windows containment accepts a setup receipt after the former five-second c
     expect(command).toBe("powershell.exe");
     expect(args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
     const script = Buffer.from(args[3], "base64").toString("utf16le");
-    expect(script).toContain("[HelperJob]::Install($guardian)");
+    expect(script).toContain("[HelperJob]::Install($guardian, $null)");
     return spawnSync(process.execPath, ["-e", `setTimeout(() => process.stdout.write(${JSON.stringify(`${handle}:${start}`)}), 6000);`], options);
   };
   expect(windowsJobSetup(run)).toEqual({ handle, start });
@@ -61,3 +62,26 @@ test.if(process.platform === "win32")("native Windows setup retains containment 
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 25_000);
+
+test.if(process.platform === "win32")("an occupied sweep job prevents a second guardian from starting a worker", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-job-slot-"));
+  const entry = fileURLToPath(new URL("./helper-lease.mjs", import.meta.url));
+  const worker = `require("node:fs").appendFileSync(${JSON.stringify(path.join(root, "starts"))}, process.pid + "\\n");
+    process.stdout.write("ready\\n"); setInterval(() => {}, 1000);`;
+  const start = () => Bun.spawn([process.execPath, entry, "worktree-sweep", "--", process.execPath, "-e", worker],
+    { env: { ...process.env, LLV_HELPER_LEASE_STATE: root }, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  const first = start();
+  try {
+    const reader = first.stdout.getReader();
+    try { expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n"); }
+    finally { reader.releaseLock(); }
+    const second = start();
+    try { expect(await second.exited).toBe(75); }
+    finally { second.stdin.end(); }
+    expect(fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n")).toHaveLength(1);
+  } finally {
+    first.stdin.end();
+    await first.exited;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

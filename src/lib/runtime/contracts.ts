@@ -1,7 +1,9 @@
+import { runtimeControlFacts } from "@/lib/agentState/control";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
 import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
@@ -496,13 +498,14 @@ export function runtimeIdleKillMatches(
   key: RuntimeKillCommand["sessionKey"],
   fence: RuntimeIdleKillFence,
 ): boolean {
-  if (!session || session.activeTurnId !== null || session.attentionIds.length !== 0
-    || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
+  if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
     || session.revision !== fence.revision || session.retirementBlocked === true) return false;
+  const control = runtimeControlFacts(session);
+  if (control.attentionPending) return false;
   return fence.releasedSession === true
     ? fence.writerClaim === "released-session" && session.writerClaim === null
-      && (session.host === "dead" || session.host === "unhosted") && session.turn === "unknown"
-    : session.host === "hosted" && session.turn === "idle" && session.writerClaim === fence.writerClaim;
+      && (session.host === "dead" || session.host === "unhosted") && control.turn === "unknown" && control.turnId === null
+    : session.host === "hosted" && control.idle && session.writerClaim === fence.writerClaim;
 }
 
 export interface RuntimeKillCommand extends RuntimeCommandBase {
@@ -826,6 +829,8 @@ export interface ViewerReleaseIdentity {
   revision: string;
   hotStateBackend?: "sqlite-v1";
   mcpRuntime?: ViewerMcpRuntimeIdentity;
+  /** The candidate was built under the per-artifact evidence protocol. */
+  artifactEvidence?: boolean;
 }
 
 /** What one refused probe read actually answered. `calls` says which read
@@ -1010,8 +1015,31 @@ export interface ViewerHealthEvidence {
   /** The candidate's registry and projection performance against retained
       history, measured before promotion (#2761). */
   performance?: CandidatePerformanceEvidence;
+  artifactPerformance?: { expected: false } | {
+    expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
+    scenarioVersion: number; producerRunId: number;
+  };
+  localChecks?: {
+    readiness?: CandidateLocalCheck;
+    storage?: CandidateLocalCheck;
+    board?: CandidateLocalCheck | null;
+    timing?: CandidateLocalCheck | null;
+    rollback?: CandidateLocalCheck;
+    handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
+    rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };
+  };
+  retry?: ViewerDeploymentRetry;
   ok: boolean;
   detail?: string;
+}
+
+export interface ViewerDeploymentRetry {
+  reason: "artifact-evidence" | "candidate-rehearsal";
+  after: string;
+}
+
+export class CandidateBuildRefusal extends Error {
+  constructor(message: string, readonly retry?: ViewerDeploymentRetry) { super(message); }
 }
 
 export interface ViewerDeploymentOwner {
@@ -1041,6 +1069,8 @@ export interface ViewerDeploymentStatus {
   candidateLogError?: string;
   runtimeHostHandoff?: ViewerRuntimeHostHandoffEvidence;
   error: string | null;
+  retryReason?: ViewerDeploymentRetry["reason"];
+  retryAfter?: string;
   owner: ViewerDeploymentOwner;
   createdAt: string;
   updatedAt: string;
@@ -1056,6 +1086,10 @@ export class DeploymentAdmissionClosedError extends Error {
 export interface ViewerDeploymentRequest {
   /** Settle the original key without ever starting a deployment. */
   reconcileOnly?: boolean;
+  /** Resolve this SHA on the tracked branch, including full-length requests. */
+  trackedRevision?: string;
+  /** A deployer launch can admit only its granted immutable commit. */
+  approvedRevision?: string;
   revision?: string;
   /** A branch of the canonical repository (`refs/heads/<branch>`), resolved to
       its exact commit by the host adapter (#1033). Takes precedence over
@@ -1157,7 +1191,7 @@ export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 

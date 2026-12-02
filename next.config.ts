@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants";
+import { MAX_ATTACHMENT_JSON_BYTES } from "./src/lib/filePolicy";
 
 /* DELEGATUS_STANDALONE and DELEGATUS_DEV_ORIGINS fold into the LLV_ names
    read below (docs/design/rename-delegatus.md §5). */
@@ -21,10 +22,7 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: process.env.LLV_DEV_ORIGINS ? process.env.LLV_DEV_ORIGINS.split(",") : undefined,
   images: { unoptimized: true },
   experimental: {
-    // A send can carry 24 MiB of encoded images plus 40 MiB of files
-    // (about 54 MiB after base64). Keep room for its JSON envelope so the
-    // proxy forwards complete bodies to the existing attachment validators.
-    proxyClientMaxBodySize: 80 * 1024 * 1024,
+    proxyClientMaxBodySize: MAX_ATTACHMENT_JSON_BYTES,
   },
   outputFileTracingExcludes: {
     "*": ["node_modules/@img/**", "node_modules/sharp/**"],

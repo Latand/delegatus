@@ -1054,6 +1054,7 @@ async function driveWithController(
   h: ReturnType<typeof movingHeadHarness>,
   failing: ReadonlySet<string> | ((stageId: string, attempt: number) => boolean) = new Set(["critique"]),
   initialReviews = 0,
+  stopBeforeVerdict?: (stageId: string, attempt: number) => boolean,
 ): Promise<{ pipeline: Pipeline; reviews: number }> {
   const { FlowPipelineController } = await import("./controller");
   const answered: FileEntry[] = [];
@@ -1075,6 +1076,7 @@ async function driveWithController(
     const stageId = pipeline.cursor?.stageId;
     const attempt = stageId ? pipeline.runs.find((run) => run.stageId === stageId)?.attempts.at(-1) : undefined;
     if (!stageId || !attempt?.agentPath || seen.has(attempt.agentPath)) continue;
+    if (stopBeforeVerdict?.(stageId, attempt.n)) return { pipeline, reviews };
     seen.add(attempt.agentPath);
     if (typeof failing === "function" ? failing(stageId, attempt.n) : failing.has(stageId)) {
       reviews += 1;
@@ -1913,16 +1915,18 @@ function cutByRestart(h: ReturnType<typeof harness>, ports: PipelinePorts, attem
   });
 }
 
-/** A Claude stage whose host is a real row in a private registry: a launch
-    receipt, a live process the test owns, and the product's own persistence
-    binding writing that row. */
 async function idleStageHostFixture(h: ReturnType<typeof harness>) {
-  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
-  const { captureProcessIdentity } = await import("@/lib/processIdentity");
-  const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
   await create(h.ports, [{ id: "build", kind: "run", engine: "claude", model: "fable", prompt: "Build", next: null }] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
+  return attachIdleStageHost(loadPipelines()[0]!);
+}
+
+/** Bind the running stage to a launch receipt and a live process owned by the test. */
+export async function attachIdleStageHost(lane: Pipeline) {
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
   const directory = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "idle-stage-host-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
   const sessionId = crypto.randomUUID();
@@ -1943,8 +1947,7 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
     claimEpoch: 1, claimOwner, pendingAction: null,
   });
   if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
-  const lane = loadPipelines()[0]!;
-  const attempt = lane.runs[0]!.attempts[0]!;
+  const attempt = lane.runs[0]!.attempts.at(-1)!;
   attempt.paneId = null;
   attempt.conversationId = begun.receipt.conversationId;
   attempt.agentPath = transcriptPath;
@@ -1990,7 +1993,7 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
       ? fs.readFileSync(filename, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { event: string; source: string; key: string })
       : [];
   };
-  const target = { stageId: "build", attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
+  const target = { stageId: lane.runs[0]!.stageId, attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
     agentPath: transcriptPath, paneId: null };
   const snapshot = () => ({ runtime: { hostEpoch: 7 }, sessions: [
     { conversationId: begun.receipt.conversationId, host: "hosted", turn: "idle", attentionIds: [] },

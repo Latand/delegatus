@@ -18,9 +18,10 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion } from "@/lib/pipelines/failEdgeBudget";
+import { isReviewGate } from "@/lib/roles/sizing";
 import { loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
-import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage } from "@/lib/pipelines/types";
+import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
 import { patchTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } from "@/lib/tasks/store";
@@ -126,18 +127,27 @@ export type TaskFinishOutcome = "moved" | "already-done" | "missing" | "refused"
 
 /* ── Eligibility (§4.2) ─────────────────────────────────────────────────── */
 
-/** Review loops, reviewer-role runs, read-only runs, and legacy named gates. */
+/** Review loops, reviewer-role runs, read-only checks, and legacy named gates. */
 export function isReviewStage(pipeline: Pipeline, stage: PipelineStage): boolean {
   if (pipeline.proactiveTaskIds?.length) return pipeline.stages[0]?.id !== stage.id && proactiveResultReview(stage);
+  const latest = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
+  return ordinaryReviewStage(stage, latest);
+}
+
+function ordinaryReviewStage(stage: PipelineStage, attempt?: PipelineStageAttempt): boolean {
   if (stage.kind === "review-loop") return true;
   if (stage.kind !== "run") return false;
-  const latest = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
+  const role = attempt?.effectiveRole ?? stage.effectiveRole;
+  // An architect can produce declared files under read-only access. Its
+  // outputBaseHead identifies the input to the controller's output commit.
+  const outputs = attempt?.definition ? attempt.definition.outputs : stage.outputs;
+  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && !attempt?.reviewHeadSha) return false;
   /* Older creator plans used a writable `review` run stage with a fail edge.
      Its passed verdict is still the review gate; excluding it stranded
      completed lanes before they could acquire a merge record. */
   return (!!stage.onFail && /(?:^|[-_])review$/.test(stage.id))
-    || (latest?.effectiveRole ?? stage.effectiveRole)?.roleId === "reviewer"
-    || (latest?.effectiveRole?.access ?? stage.effectiveRole?.access ?? stage.access ?? "read-write") === "read-only";
+    || role?.roleId === "reviewer"
+    || (role?.access ?? stage.effectiveRole?.access ?? stage.access) === "read-only";
 }
 
 /** An explicit exception covers the final implementation only when its pass
@@ -156,21 +166,22 @@ function reviewHasReadOnlySuffix(pipeline: Pipeline, stage: PipelineStage): bool
 }
 
 /**
- * Whether a completed lane's reviews passed: at least one review stage ran,
+ * For a graph with review stages, at least one review stage must have run,
  * and every one that ran ended passed, was accepted by the operator (skipped,
  * or its unreviewed head accepted with `accept-head`), or spent its budget
  * with the fix of its last findings passed. Refresh lanes require passed
  * reviews because their resolution has not been reviewed by the original lane.
+ * An ordinary PR can also enter the queue when its graph has no review gate.
  */
-export function mergeEligible(pipeline: Pipeline): boolean {
+export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipeline.merge?.prNumber)): boolean {
   if (pipeline.state !== "completed") return false;
-  let reviewed = 0;
+  let reviewed = false;
   let implementedHeadCovered = !pipeline.proactiveTaskIds?.length;
   for (const stage of pipeline.stages) {
     if (!isReviewStage(pipeline, stage)) continue;
     const latest = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
     if (!latest) continue;
-    reviewed += 1;
+    reviewed = true;
     if (latest.state === "passed") {
       // Proactive grants never infer head coverage from completion timestamps.
       const head = latest.reviewHeadSha ?? latest.outputBaseHead ?? latest.report?.provenance.head;
@@ -201,7 +212,9 @@ export function mergeEligible(pipeline: Pipeline): boolean {
     }
     return false;
   }
-  return reviewed > 0 && implementedHeadCovered;
+  if (reviewed) return implementedHeadCovered;
+  return hasPullRequest && !pipeline.refreshOf && !pipeline.proactiveTaskIds?.length
+    && pipeline.stages.length > 0 && !pipeline.stages.some(stage => isReviewGate(stage) || ordinaryReviewStage(stage));
 }
 
 /** Git landing needs explicit evidence that the published commit is covered
@@ -1524,8 +1537,8 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   if (!setting.changedAt || !(Date.parse(pipeline.closedAt ?? "") >= Date.parse(setting.changedAt)))
     return { reason: "lane did not complete after the merge setting was enabled" };
   if (!pipeline.lastPassedCommit) return { reason: "lane has no passed commit" };
-  if (!mergeEligible(pipeline)) return { reason: "lane has not met the review merge bar" };
   const pr = ports.pullRequestOf(pipeline);
+  if (!mergeEligible(pipeline, Boolean(pr))) return { reason: "lane has not met the review merge bar" };
   if (!pr && laneNeedsNoPr(pipeline, ports)) return { reason: "no pull request is required" };
   if (pr && hasExplicitReviewHeadMismatch(pipeline)) return { reason: "review evidence does not bind the published commit" };
   if (pipeline.delivery?.disposition === "comparison") return { reason: "comparison lane does not own publication" };

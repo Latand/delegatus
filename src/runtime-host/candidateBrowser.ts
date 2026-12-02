@@ -1,3 +1,5 @@
+import { addCandidateBreach, candidateTimingWarning, type CandidateBreach, type CandidateBreachKind, type CandidateTiming } from "./candidatePerformanceMetrics";
+
 /* #2761: the browser half of the candidate gate.
 
    The board's HTTP answers can be fast while the page an operator opens is
@@ -137,53 +139,77 @@ export function summarizeBrowserViews(
   };
 }
 
+export function candidateBrowserTimings(
+  measured: CandidateBrowserMeasurements,
+  bounds = CANDIDATE_BROWSER_BOUNDS,
+): CandidateTiming[] {
+  return [
+    { label: "browser board drawn", value: measured.readyMaxMs, line: bounds.readyMs, step: "wait" },
+    { label: "browser /api/files p95", value: measured.filesP95Ms, line: bounds.filesP95Ms, step: "wait" },
+    { label: "browser /api/files max", value: measured.filesMaxMs, line: bounds.filesMaxMs, step: "wait" },
+    { label: "browser other API request", warningLabel: `browser ${measured.apiMaxRoute ?? "API request"}`, value: measured.apiMaxMs, line: bounds.apiMaxMs, step: "wait" },
+    { label: "browser main-thread delay before the board drew", value: measured.bootLagMaxMs, line: bounds.bootLagMaxMs, step: "wait" },
+    { label: "browser main-thread delay p95", value: measured.lagP95Ms, line: bounds.lagP95Ms, step: "interaction" },
+    { label: "browser main-thread delay max", value: measured.lagMaxMs, line: bounds.lagMaxMs, step: "interaction" },
+    { label: "browser input answer", value: measured.inputMaxMs, line: bounds.inputMs, step: "interaction" },
+    ...(measured.server ? [
+      { label: "server event-loop delay while the browser views opened", value: measured.server.bootMaxMs, line: bounds.serverBootLoopMaxMs, step: "wait" as const },
+      { label: "server event-loop delay p95 under the browser views", value: measured.server.p95Ms, line: bounds.serverLoopP95Ms, step: "interaction" as const },
+      { label: "server event-loop delay max under the browser views", value: measured.server.maxMs, line: bounds.serverLoopMaxMs, step: "interaction" as const },
+    ] : []),
+  ];
+}
+
 /** Every bound the views breached, one sentence each, worst view first. */
 export function candidateBrowserBreaches(
   measured: CandidateBrowserMeasurements,
   bounds: CandidateBrowserBounds = CANDIDATE_BROWSER_BOUNDS,
   timingWarnings?: string[],
+  kinds?: CandidateBreach[],
 ): string[] {
   const breaches: string[] = [];
-  const over = (label: string, value: number, limit: number) => {
-    if (value > limit) (timingWarnings ?? breaches).push(`${label} ${value}ms exceeds ${limit}ms`);
+  const breach = (kind: CandidateBreachKind, text: string) => addCandidateBreach(breaches, kinds, kind, text);
+  const timings = new Map(candidateBrowserTimings(measured, bounds).map(metric => [metric.label, metric]));
+  const over = (label: string) => {
+    const metric = timings.get(label);
+    const warning = metric && candidateTimingWarning(metric);
+    if (warning) (timingWarnings ?? breaches).push(warning);
   };
   const minimum = CANDIDATE_BROWSER_MINIMUMS;
-  if (measured.views < minimum.views) breaches.push(`browser views: measured ${measured.views}, at least ${minimum.views} required`);
+  if (measured.views < minimum.views) breach("measurement", `browser views: measured ${measured.views}, at least ${minimum.views} required`);
   // summarizeBrowserViews encodes a view whose board never drew (Infinity)
   // as this finite sentinel. Treat it as missing readiness.
-  if (measured.readyMaxMs === Number.MAX_SAFE_INTEGER) breaches.push("a browser board did not finish drawing");
-  if (measured.writes.count < minimum.writes) breaches.push(`browser writers: measured ${measured.writes.count} writes, at least ${minimum.writes} required`);
-  if (measured.writes.failures) breaches.push(`${measured.writes.failures} browser writer write(s) failed`);
-  over("browser board drawn", measured.readyMaxMs, bounds.readyMs);
-  over("browser /api/files p95", measured.filesP95Ms, bounds.filesP95Ms);
-  over("browser /api/files max", measured.filesMaxMs, bounds.filesMaxMs);
-  if (measured.apiMaxMs > bounds.apiMaxMs) {
-    (timingWarnings ?? breaches).push(`browser ${measured.apiMaxRoute ?? "API request"} ${measured.apiMaxMs}ms exceeds ${bounds.apiMaxMs}ms`);
-  }
-  over("browser main-thread delay before the board drew", measured.bootLagMaxMs, bounds.bootLagMaxMs);
-  over("browser main-thread delay p95", measured.lagP95Ms, bounds.lagP95Ms);
-  over("browser main-thread delay max", measured.lagMaxMs, bounds.lagMaxMs);
-  over("browser input answer", measured.inputMaxMs, bounds.inputMs);
-  if (measured.inputsMin < minimum.inputsPerView) breaches.push(`a browser view answered ${measured.inputsMin} input(s), at least ${minimum.inputsPerView} required`);
-  if (measured.filesErrors) breaches.push(`${measured.filesErrors} browser /api/files request(s) failed`);
-  if (measured.apiErrors) breaches.push(`${measured.apiErrors} other browser API request(s) failed, first ${measured.apiFirstError ?? "unnamed"}`);
+  if (measured.readyMaxMs === Number.MAX_SAFE_INTEGER) breach("deadline", "a browser board did not finish drawing");
+  if (measured.writes.count < minimum.writes) breach("measurement", `browser writers: measured ${measured.writes.count} writes, at least ${minimum.writes} required`);
+  if (measured.writes.failures) breach("deadline", `${measured.writes.failures} browser writer write(s) failed`);
+  over("browser board drawn");
+  over("browser /api/files p95");
+  over("browser /api/files max");
+  over("browser other API request");
+  over("browser main-thread delay before the board drew");
+  over("browser main-thread delay p95");
+  over("browser main-thread delay max");
+  over("browser input answer");
+  if (measured.inputsMin < minimum.inputsPerView) breach("measurement", `a browser view answered ${measured.inputsMin} input(s), at least ${minimum.inputsPerView} required`);
+  if (measured.filesErrors) breach("deadline", `${measured.filesErrors} browser /api/files request(s) failed`);
+  if (measured.apiErrors) breach("deadline", `${measured.apiErrors} other browser API request(s) failed, first ${measured.apiFirstError ?? "unnamed"}`);
   // Older reports counted young requests at the window boundary. Their
   // maximum age bounds every unfinished request, so retain those healthy
   // observations. Current runs drain the boundary requests before reporting.
   if (measured.apiUnfinished && measured.apiMaxMs > bounds.apiMaxMs) {
-    breaches.push(`${measured.apiUnfinished} browser API request(s) did not finish`);
+    breach("deadline", `${measured.apiUnfinished} browser API request(s) did not finish`);
   }
-  if (measured.viewsWithoutAnswerDuringWrites) breaches.push(`${measured.viewsWithoutAnswerDuringWrites} browser view(s) received no board answer while the writers ran`);
-  if (measured.selectionsLost) breaches.push(`${measured.selectionsLost} browser view(s) lost their selected conversation`);
-  if (measured.staleNotices) breaches.push(`browser views showed the missing-conversation notice ${measured.staleNotices} time(s)`);
-  if (!measured.server) breaches.push("the server's event loop was not measured while the browser views ran");
+  if (measured.viewsWithoutAnswerDuringWrites) breach("deadline", `${measured.viewsWithoutAnswerDuringWrites} browser view(s) received no board answer while the writers ran`);
+  if (measured.selectionsLost) breach("state", `${measured.selectionsLost} browser view(s) lost their selected conversation`);
+  if (measured.staleNotices) breach("state", `browser views showed the missing-conversation notice ${measured.staleNotices} time(s)`);
+  if (!measured.server) breach("measurement", "the server's event loop was not measured while the browser views ran");
   else {
     if (measured.server.samples < minimum.serverLoopSamples) {
-      breaches.push(`server event loop under the browser views: measured ${measured.server.samples} samples, at least ${minimum.serverLoopSamples} required`);
+      breach("measurement", `server event loop under the browser views: measured ${measured.server.samples} samples, at least ${minimum.serverLoopSamples} required`);
     }
-    over("server event-loop delay while the browser views opened", measured.server.bootMaxMs, bounds.serverBootLoopMaxMs);
-    over("server event-loop delay p95 under the browser views", measured.server.p95Ms, bounds.serverLoopP95Ms);
-    over("server event-loop delay max under the browser views", measured.server.maxMs, bounds.serverLoopMaxMs);
+    over("server event-loop delay while the browser views opened");
+    over("server event-loop delay p95 under the browser views");
+    over("server event-loop delay max under the browser views");
   }
   return breaches;
 }

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
+import { procBackend } from "../src/lib/proc";
 import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 
 const guardian = path.join(import.meta.dir, "test-child-guardian.ts");
@@ -36,6 +37,41 @@ test.skipIf(process.platform !== "linux")("a restarted guardian replays the same
       }
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 15_000);
+
+test.skipIf(process.platform !== "linux")("an unreaped zombie does not refuse owned-child cleanup", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-zombie-"));
+  const worker = spawn("python3", ["-I", "-c", `import os, signal, time
+pid = os.fork()
+if pid == 0: os._exit(0)
+print(pid, flush=True)
+def stop(*_):
+    os.waitpid(pid, 0)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+while True: time.sleep(1)
+`], { stdio: ["ignore", "pipe", "ignore"] });
+  const ledger = path.join(root, "children.jsonl");
+  let output = "";
+  worker.stdout!.on("data", value => { output += String(value); });
+  try {
+    await until(() => output.includes("\n"));
+    const identity = captureProcessIdentity(Number(output.trim()));
+    await until(() => procBackend.processExited(identity.pid));
+    expect(processIdentityStatus(identity)).toBe("alive");
+    fs.writeFileSync(ledger, `${JSON.stringify(identity)}\n`);
+    fs.writeFileSync(`${ledger}.done`, "done");
+    const monitor = spawn(process.execPath, [guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid))], { stdio: ["ignore", "ignore", "pipe"] });
+    let diagnostic = ""; monitor.stderr!.on("data", value => { diagnostic += String(value); });
+    try {
+      expect(await new Promise<number | null>(resolve => monitor.once("close", resolve)), diagnostic).toBe(0);
+      expect(diagnostic).not.toContain("surviving owned processes");
+      expect(fs.existsSync(`${ledger}.cleanup.json`)).toBe(false);
+    } finally { await stopFixtureProcess(monitor); }
+  } finally {
+    await stopFixtureProcess(worker);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }, 15_000);
 
 for (const round of [1, 2]) for (const malformed of [false, true]) test.skipIf(process.platform !== "linux")(`guardian restart ${round} consumes appended records and retires completed history malformed=${malformed}`, async () => {
