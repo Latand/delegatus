@@ -19,7 +19,7 @@ process.env.LLV_STATE_DIR = state;
 seedForgeCommitAccount();
 const { pipelineCorpus } = await import("./fixtures/corpus");
 const { savePipelines, findPipelineRecord } = await import("./store");
-const { defaultPipelinePorts, patchPipeline, tickPipelines } = await import("./engine");
+const { defaultPipelinePorts, patchPipeline, settlePendingStageGit, tickPipelines } = await import("./engine");
 const { realExec } = await import("@/lib/workflows/provision");
 const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
 const { agentPublicationIdentityEnv } = await import("@/lib/git/agentPublicationIdentity");
@@ -412,6 +412,71 @@ for (const action of ["publish", "retry-stage"] as const) for (const suffix of [
     expect(h.git("rev-parse", "HEAD")).toBe(head);
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
+
+test.each(["unchanged", "undeclared edit", "new commit", "named candidate"] as const)(
+  "read-only review after accepting and publishing a custody-parked builder head (%s)", async (shape) => {
+    const h = fixture();
+    const launchId = `published-review-${shape.replaceAll(" ", "-")}`;
+    const branch = "adopted-review";
+    const ref = `refs/heads/${branch}`;
+    const now = "2026-10-20T11:00:00.000Z";
+    const ports = { ...h.ports, now: () => now };
+    try {
+      const review = pipelineCorpus(2, 1)[1]!.stages[1]!;
+      h.lane.stages[0]!.next = "review";
+      h.lane.stages.push({ ...review, kind: "run" });
+      h.lane.runs[0]!.attempts[0]!.state = "needs_decision";
+      h.lane.runs[0]!.attempts[0]!.completedAt = null;
+      h.lane.baseRef = h.git("rev-parse", "origin/main");
+      h.lane.stateDetail = `settling the stage push: commit ${h.passed} does not descend from the pipeline base; both tips are preserved`;
+      h.lane.delivery!.target = { ...h.lane.delivery!.target, branch: ref, pr: 17 };
+      h.git("branch", "-m", branch);
+      h.git("push", "-q", "origin", `${h.passed}:${ref}`);
+      savePipelines([h.lane]);
+
+      expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: h.head }, ports)).error).toBeUndefined();
+      const { publishPipelineBranch } = await import("./git");
+      expect(await publishPipelineBranch(h.current(), ports.exec, { acceptedSha: h.head, now: ports.now }))
+        .toMatchObject({ ok: true, sha: h.head, remote: "published" });
+      await settlePendingStageGit(ports);
+      const published = h.current();
+      expect(published).toMatchObject({ state: "running", lastPassedCommit: h.head, publishedCommit: h.head,
+        cursor: { stageId: "review", state: "pending" } });
+      const publicationId = published.delivery!.operation!.id;
+      expect(h.pushes()).toBe(1);
+
+      const attempt = { ...structuredClone(published.runs[0]!.attempts[0]!), effectiveRole: review.effectiveRole,
+        launchId, startedAt: now, completedAt: null, state: "committing" as const,
+        activatedBy: published.cursor!.activatedBy, reviewedHead: h.head };
+      published.runs.push({ stageId: "review", attempts: [attempt] });
+      published.cursor!.state = "committing";
+      await prepareStageGitGuard(launchId, h.repo, realExec, now, async () => {});
+      const candidate = shape === "named candidate" ? h.passed : "unknown";
+      fs.writeFileSync(path.join(stageGitReceiptDirectory(launchId), "refused"),
+        `stage push refused: commit ${candidate} was not created in the attempt worktree during this attempt; commit in the lane worktree and let Delegatus publish\n`);
+      if (shape === "undeclared edit") fs.writeFileSync(path.join(h.repo, "unapproved.txt"), "unapproved edit\n");
+      if (shape === "new commit") h.git("commit", "--allow-empty", "-m", "unapproved commit");
+      const checkout = h.git("rev-parse", "HEAD");
+      savePipelines([published]);
+
+      await settlePendingStageGit(ports);
+      const settled = h.current();
+      if (shape === "unchanged") {
+        expect(settled.state).toBe("completed");
+        expect(settled.runs[1]!.attempts[0]).toMatchObject({ state: "passed", completedAt: now, error: null });
+      } else {
+        expect(settled.state).toBe("needs_decision");
+        expect(settled.runs[1]!.attempts[0]!.error).toContain(`stage push refused: commit ${candidate}`);
+      }
+      expect(settled.lastPassedCommit).toBe(h.head);
+      expect(settled.publishedCommit).toBe(h.head);
+      expect(settled.delivery!.operation!.id).toBe(publicationId);
+      expect(h.git("rev-parse", "HEAD")).toBe(checkout);
+      expect(h.git("ls-remote", "--heads", "origin", ref)).toBe(`${h.head}\t${ref}`);
+      expect(h.pushes()).toBe(1);
+    } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
+  },
+);
 
 // A refused foreign push parks a lane whose own HEAD never moved past the
 // passed commit. Accepting that unchanged head is the same in-place recovery.

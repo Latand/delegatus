@@ -827,13 +827,14 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
 async function changedWorktreePaths(
   exec: ExecPort,
   cwd: string,
-): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+): Promise<{ ok: true; paths: string[]; untrackedPaths: string[] } | { ok: false; error: string }> {
   const tracked = (await exec("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], cwd));
   if (tracked.code !== 0) return failure("checking tracked stage output paths", tracked);
   const untracked = (await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], cwd));
   if (untracked.code !== 0) return failure("checking untracked stage output paths", untracked);
-  const paths = `${tracked.stdout}\0${untracked.stdout}`.split("\0").filter(Boolean);
-  return { ok: true, paths: [...new Set(paths)] };
+  const untrackedPaths = untracked.stdout.split("\0").filter(Boolean);
+  const paths = new Set([...tracked.stdout.split("\0").filter(Boolean), ...untrackedPaths]);
+  return { ok: true, paths: [...paths], untrackedPaths };
 }
 
 type StageCommitReceipt = { version: 1; id: string; parent: string; tree: string; paths: string[] };
@@ -1091,6 +1092,7 @@ export async function commitPipelineStage(
     error: `${failure("staging the passed stage", result).error}\nWorktree changes:\n${status.stdout.trimEnd()}`,
   });
   let changedOutputPaths: string[] = [];
+  let untrackedOutputPaths: string[] = [];
   if (!allowCommit) {
     if (declaredOutputs.length === 0) {
       if (!status.stdout.trim()) return settleWithoutCommit();
@@ -1104,6 +1106,7 @@ export async function commitPipelineStage(
     }
     if (changed.paths.length === 0) return settleWithoutCommit();
     changedOutputPaths = changed.paths;
+    untrackedOutputPaths = changed.untrackedPaths;
   } else if (!status.stdout.trim()) {
     return settleWithoutCommit();
   }
@@ -1122,14 +1125,15 @@ export async function commitPipelineStage(
       if (add.code !== 0) return stagingFailure(add);
     }
   } else {
-    const tracked = await exec("git", ["add", "-u", "--", ...changedOutputPaths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
-    const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
-    if (untracked.code !== 0) return stagingFailure(untracked);
-    const outputPaths = new Set(changedOutputPaths);
-    const eligibleUntracked = untracked.stdout.split("\0").filter((candidate) => candidate && outputPaths.has(candidate));
-    for (let start = 0; start < eligibleUntracked.length; start += 100) {
-      const add = await exec("git", ["add", "--", ...eligibleUntracked.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+    // New outputs have no index entry for add -u to update.
+    const untracked = new Set(untrackedOutputPaths);
+    const trackedPaths = changedOutputPaths.filter(file => !untracked.has(file));
+    if (trackedPaths.length) {
+      const tracked = await exec("git", ["add", "-u", "--", ...trackedPaths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+      if (tracked.code !== 0) return stagingFailure(tracked);
+    }
+    for (let start = 0; start < untrackedOutputPaths.length; start += 100) {
+      const add = await exec("git", ["add", "--", ...untrackedOutputPaths.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
       if (add.code !== 0) return stagingFailure(add);
     }
   }
