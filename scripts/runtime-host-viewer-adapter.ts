@@ -1143,6 +1143,7 @@ async function verifyArtifactCandidate(
     artifactPerformance = {
       expected: true, revision: candidate.revision, tree, candidateImage: image.id,
       measuredImage: envelope.artifact.image.id, scenarioVersion: envelope.scenario.version, producerRunId: envelope.producer.runId,
+      notes: verdict.notes,
     };
   } catch (error) {
     const cause = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "the saved envelope is missing" : error instanceof Error ? error.message : "the saved envelope is invalid";

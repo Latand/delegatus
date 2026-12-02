@@ -792,7 +792,7 @@ test("a later answer to an adopted form appears once with a distinct evidence ID
   patchPass(first.id, { state: "succeeded", endedAt: at(4) });
   const amended = "Use the separate review surface for this form.";
   setSystemTime(START + 5);
-  expect(decidePrototype(new NextRequest("http://localhost/api/projects/decisions"), null,
+  expect(decidePrototype(new NextRequest("http://localhost/api/projects/decisions", { headers: { cookie: `llv_operator=${soloBrowserSession()}` } }), null,
     { reviewId: round.id, chosen: [], answers: [{ questionId: "place", options: [1] }], comment: amended },
     { ...prototypeWorld, orchestrator: () => null })).toBe(true);
   expect(findSeatRound(round.id)?.decision?.revision).toBe(2);

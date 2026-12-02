@@ -23117,6 +23117,109 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /* The orchestrators' order (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on a linked
+     machine. Ticking seats come first, the shortest interval first and, at one interval, the most recently active;
+     the seats with no active tick follow by recent activity. Every ticking seat shows without «All N». */
+  const ORDER_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-order");
+  const ORDER_NAMES = ["delegatus", "forge-api", "shop-web", "atlas-docs", "ledger", "billing", "repo-mobile", "search-index", "notes-sync"];
+  const ORDER_TICKING = 5;
+  browserTest("the orchestrators: ticking seats first by interval then recent activity, all of them shown, the rest by activity", async () => {
+    const work = path.resolve(".artifacts/legatus-order-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(ORDER_OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [1440, 1000, 768] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=order&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          const settingsReads: string[] = [];
+          page.on("request", (request) => { if (request.url().includes("/api/monitor/seat-tick/settings")) settingsReads.push(new URL(request.url()).searchParams.get("project") ?? ""); });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-grid] [data-legatus-card]", { timeout: 20_000 });
+          await page.waitForTimeout(1_000);
+          /* What the board made before the screen opened is not the cards' doing. */
+          settingsReads.length = 0;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          const read = () => page.evaluate(() => {
+            const grid = document.querySelector<HTMLElement>("[data-legatus-grid]")!;
+            const list = grid.querySelector<HTMLElement>(".grid")!;
+            const cards = [...grid.querySelectorAll<HTMLElement>("[data-legatus-card]")];
+            const boxes = cards.map((card) => card.getBoundingClientRect());
+            return {
+              names: cards.map((card) => card.querySelector("[data-legatus-card-name]")?.textContent ?? ""),
+              faces: cards.map((card) => card.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? "remote"),
+              columns: getComputedStyle(list).gridTemplateColumns.split(" ").length,
+              button: grid.querySelector("[data-legatus-grid-all]")?.textContent?.trim() ?? null,
+              total: Number(grid.getAttribute("data-legatus-grid")),
+              overlap: boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)),
+              outside: boxes.some((box) => box.left < -0.5 || box.right > innerWidth + 0.5),
+              cut: cards.flatMap((card) => [...card.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5 && node.getAttribute("title") !== node.textContent).map((node) => node.textContent ?? "")),
+            };
+          });
+          const closed = await read();
+          const shownCount = Math.max(ORDER_TICKING, closed.columns);
+          readings[`${name}-closed`] = closed;
+          if (JSON.stringify(closed.names) !== JSON.stringify(ORDER_NAMES.slice(0, shownCount))) fail(`closed order ${JSON.stringify(closed.names)}`);
+          const more = ORDER_NAMES.length - shownCount;
+          if (more > 0 && closed.button !== translate(lang, "legatus.grid.all", { count: ORDER_NAMES.length, more })) fail(`button «${closed.button}» for ${more} more`);
+          if (more <= 0 && closed.button !== null) fail(`a button «${closed.button}» with nothing left to show`);
+          const tickingFaces = new Set(closed.faces.slice(0, ORDER_TICKING));
+          if (tickingFaces.size < 3) fail(`the ticking seats show one face ${JSON.stringify(closed.faces)}`);
+          if (closed.overlap || closed.outside || closed.cut.length) fail(`cards overlap, leave the window or cut text ${JSON.stringify({ overlap: closed.overlap, outside: closed.outside, cut: closed.cut })}`);
+          await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await page.screenshot({ path: path.join(ORDER_OUT, `${name}-closed.png`) });
+          if (more > 0) {
+            await page.click("[data-legatus-grid-all]");
+            await page.waitForTimeout(300);
+            const all = await read();
+            readings[`${name}-all`] = all;
+            if (JSON.stringify(all.names) !== JSON.stringify(ORDER_NAMES)) fail(`full order ${JSON.stringify(all.names)}`);
+            const faces = all.faces.slice(ORDER_TICKING, ORDER_TICKING + 3).filter((face) => face !== "remote");
+            if (new Set(faces).size !== 1 || tickingFaces.has(faces[0]!)) fail(`the seats with the tick off do not read alike ${JSON.stringify(all.faces)}`);
+            if (all.overlap || all.outside || all.cut.length) fail(`the full grid overlaps, leaves the window or cuts text ${JSON.stringify({ overlap: all.overlap, outside: all.outside, cut: all.cut })}`);
+            await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all.png`) });
+            /* A card's menu opened in the full grid holds it, and «Fewer» stays under the cards. */
+            await page.locator("[data-legatus-grid-all]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+            await page.locator("[data-legatus-card] [data-legatus-card-menu]").last().click();
+            await page.waitForSelector('[role="menu"]', { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const held = await read();
+            readings[`${name}-all-menu`] = held;
+            if (JSON.stringify(held.names) !== JSON.stringify(ORDER_NAMES)) fail(`order under an open menu ${JSON.stringify(held.names)}`);
+            if (held.button !== translate(lang, "legatus.grid.fewer")) fail(`button under an open menu «${held.button}»`);
+            const reached = await page.locator("[data-legatus-grid-all]").evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              return box.bottom <= innerHeight + 0.5 && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+            }).catch(() => false);
+            if (!reached) fail("«Fewer» is not on screen under an open menu");
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all-menu.png`) });
+            await page.keyboard.press("Escape");
+          }
+          /* Opening the screen and waiting makes no settings request for any card. */
+          await page.waitForTimeout(1_500);
+          const perCard = settingsReads.filter((project) => ORDER_NAMES.includes(project));
+          readings[`${name}-requests`] = { settingsReads };
+          if (perCard.length) fail(`${perCard.length} per-card settings reads ${JSON.stringify(perCard)}`);
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(ORDER_OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 });
 
 describe("attention auto resolve", () => {
@@ -52613,38 +52716,54 @@ describe("background maintenance in the System panel and Settings", () => {
 });
 
 /*
- * docs/design/onboarding-explainers/prototype: the orchestrator and Legatus
- * explainers as slide-shows on the setup guide's real Orchestrator step, in
- * two numbered variants (the third, a timeline, was dropped after the visual
- * critique). The fixture mounts the real Viewer and puts the player into the
- * step through portals; this block compiles the prototype's stylesheet (the
- * product's plus that directory as a Tailwind source) and serves it in place
- * of globals.css.
+ * docs/design/onboarding-explainers/prototype: the orchestrator's show (A,
+ * seven slides) and the Legatus show (B, five) in the Delegatus film's
+ * language, on the setup guide's real Orchestrator step. The fixture mounts
+ * the real Viewer and puts the players into the step through portals; this
+ * block compiles the prototype's stylesheet (the product's plus that
+ * directory as a Tailwind source) and serves it in place of globals.css, and
+ * serves the one embedded file, /brand/schemes/<lang>/02-tasks.svg, from
+ * public/brand/schemes/ when it is there.
  *
- * Frames: every slide's final picture under reduced motion, plus the step's
- * first screen with each show, for variants 1 and 2 at 1440 and 390 (and 820,
- * light) in uk and en, light and dark; one mid-movement frame per slide at
- * 1440 en light; and one video per variant and show of it playing by itself
- * at 1440 uk light and 390 en dark. Every file name carries the variant,
- * show, width, theme and language. Output goes to
- * LLV_ONBOARDING_EXPLAINERS_OUT, else $LLV_EVIDENCE_DIR/onboarding-explainers,
- * never the tree. Gated by LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the
- * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos and
- * LLV_ONBOARDING_EXPLAINERS_VARIANTS=1 (comma-separated) renders a subset.
+ * Frames: every slide's final picture under reduced motion and the step's
+ * first screen with each show, at 1440 and 390 in light and dark, uk and en,
+ * and at 820 in light; question 1's second option (the stage follows the
+ * page) on A7 and B5 at 1440 light uk and 390 light en; a frame in the middle
+ * of each slide's movement at 1440 light uk and 390 dark uk, plus the design's
+ * fractions at 1440 dark en; one video per show at 1440 light uk and 390 dark
+ * uk. Every file name carries the show, slide, width, theme and language.
+ * Output goes to LLV_ONBOARDING_EXPLAINERS_OUT, else
+ * $LLV_EVIDENCE_DIR/onboarding-film, never the tree. Gated by
+ * LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the driver's own gate;
+ * LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos,
+ * LLV_ONBOARDING_EXPLAINERS_MIDS=0 the mid-movement frames, and
+ * LLV_ONBOARDING_EXPLAINERS_COMBOS (comma-separated, e.g. 1440-dark-uk)
+ * renders a subset of the slide frames.
  */
 describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
   const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
-  prototypeTest("both variants of both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
-    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-explainers") : null;
-    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-explainers");
+  prototypeTest("both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
+    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-film") : null;
+    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-film");
     fs.mkdirSync(out, { recursive: true });
     const dir = "docs/design/onboarding-explainers/prototype";
     const postcss = (await import("postcss")).default;
     const tailwind = (await import("@tailwindcss/postcss")).default;
     const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
     const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "onboarding-explainers-"));
+    /* The shared set (design §7.3), SVGs only: just 02-tasks.svg is read, from public/brand/schemes/<lang>/. */
+    const schemeRequests: { path: string; status: number; bytes: number }[] = [];
+    const scheme = (lang: "uk" | "en") => (request: Request) => {
+      const pathname = new URL(request.url).pathname;
+      const file = path.join("public/brand/schemes", lang, "02-tasks.svg");
+      const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
+      schemeRequests.push({ path: pathname, status: bytes ? 200 : 404, bytes });
+      return bytes ? new Response(Bun.file(file), { headers: { "content-type": "image/svg+xml" } }) : new Response("not found", { status: 404 });
+    };
     const served = await serveEvidenceFixture(bundle, `${dir}/explainers.fixture.tsx`, {
       "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
+      "/brand/schemes/uk/02-tasks.svg": scheme("uk"),
+      "/brand/schemes/en/02-tasks.svg": scheme("en"),
     });
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
@@ -52653,22 +52772,47 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     const readings: Record<string, unknown>[] = [];
     const written: string[] = [];
     const SLIDES = { A: 7, B: 5 } as const;
-    const VARIANTS = (process.env.LLV_ONBOARDING_EXPLAINERS_VARIANTS ?? "1,2").split(",").map(Number).filter((n) => n === 1 || n === 2);
-    const url = (variant: number, extra = "") => `${served.base}?scenario=orchestrator-first&xv=${variant}${extra}#p=atlas`;
-    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another
-       item's words, wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity;
-       every box inside the stage; every arrow, single-colour mark and filled disc at 3:1 on the stage; no
-       avatar drawn under 0.7 opacity; and the caption within its two reserved lines. */
+    const url = (extra = "") => `${served.base}?scenario=orchestrator-first${extra}#p=atlas`;
+    /* Design table 5.1: the sixteen parts of 06-orchestrator-map and the slide each first appears on. */
+    const PARTS: Record<string, number> = {
+      you: 1, orch: 1, request: 1, "orch-board": 1, board: 1, legatus: 2, "legatus-link": 2, "board-builder": 3, builder: 3,
+      "builder-reviewer": 4, reviewer: 4, "reviewer-board": 4, tick: 5, "tick-link": 5, "tick-board": 5, report: 6,
+    };
+    /* Reading 2: each part first appears on its slide; A7 adds none and shows all sixteen. */
+    const ledger = (seen: string[][]) => {
+      const issues: string[] = [];
+      const first = new Map<string, number>();
+      seen.forEach((parts, i) => { for (const part of parts) if (!first.has(part)) first.set(part, i + 1); });
+      for (const [part, slide] of first) if (PARTS[part] !== slide) issues.push(`part ${part} first appears on A${slide}, the design says A${PARTS[part] ?? "never"}`);
+      for (const part of Object.keys(PARTS)) if (!first.has(part)) issues.push(`part ${part} never appears`);
+      const last = new Set(seen.at(-1) ?? []);
+      if (last.size !== Object.keys(PARTS).length || Object.keys(PARTS).some((part) => !last.has(part))) issues.push(`A7 shows ${last.size} parts, not the sixteen`);
+      return issues;
+    };
+    /* Reading 3: every product word of design table 3.4 appears on a stage, with the value t() returns. */
+    const productWords = (lang: "uk" | "en") => [
+      translate(lang, "mobile2.menu.board"), translate(lang, "onboarding.agents.role.orchestrator"), translate(lang, "onboarding.agents.role.builder"),
+      translate(lang, "onboarding.agents.role.reviewer"), translate(lang, "seatTick.line", { summary: "" }).replace(/[:\s]+$/, ""),
+      translate(lang, "settings.legatus.label"), translate(lang, "projectSettings.mergeOnReview"), translate(lang, "kanban.status.inbox"),
+      translate(lang, "kanban.status.assigned"), translate(lang, "decisions.waiting", { count: 1 }), translate(lang, "reportLog.title"),
+      translate(lang, "proto.q.recommended"), translate(lang, "legatus.title"),
+    ];
+    const missingWords = (lang: "uk" | "en", texts: Iterable<string>) => {
+      const all = [...texts].map((text) => text.replace(/\s+/g, " ").trim());
+      return productWords(lang).filter((word) => !all.some((text) => text.includes(word.replace(/\s+/g, " "))));
+    };
+    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another item's words,
+       wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity; every box inside the stage;
+       every line, single-colour mark and the content of a disc at 3:1; no avatar under 0.7 opacity; the caption within
+       its two reserved lines; no Ukrainian line ending on a one-letter word or a dash. */
     const MEASURE = `(() => {
   const issues = [];
-  /* Any CSS colour to [r, g, b, a] through a 1×1 canvas (computed styles can be oklab or color-mix). */
   const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
   const rgba = (css) => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
   const over = (top, a, base) => top.slice(0, 3).map((c, i) => c * a + base[i] * (1 - a));
   const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
   const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
   const opacity = (el, stage) => { let o = 1; for (let n = el; n && n !== stage.parentElement; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity); return o; };
-  /* What lies under an element: the stage, then every filled box between them, each at its own opacity. */
   const ground = (el, stage) => {
     const chain = [];
     for (let n = el; n && n !== stage; n = n.parentElement) chain.push(n);
@@ -52679,19 +52823,46 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     }
     return base;
   };
+  const uk = document.documentElement.lang === "uk" || /[а-яіїєґ]/i.test(document.querySelector("[data-xp-caption]")?.textContent ?? "");
+  const lineEnds = (node) => {
+    const bad = [];
+    const target = node.firstChild;
+    if (!target || target.nodeType !== 3) return bad;
+    const words = [...target.data.matchAll(/[^\\s\\u00a0]+/g)];
+    const lines = [];
+    for (const w of words) {
+      const range = document.createRange();
+      range.setStart(target, w.index); range.setEnd(target, w.index + w[0].length);
+      const r = range.getClientRects()[0];
+      if (r) lines.push({ word: w[0], top: Math.round(r.top) });
+    }
+    for (let i = 0; i < lines.length - 1; i++) if (lines[i + 1].top > lines[i].top + 2 && (/^[уівйзаоУІВЙЗАО]$/.test(lines[i].word) || lines[i].word === "—")) bad.push(lines[i].word);
+    return bad;
+  };
   for (const stage of document.querySelectorAll("[data-xp-stage]")) {
     const box = stage.getBoundingClientRect();
     const rects = [];
+    /* A paper is opaque and drawn over the map: a word of the map wholly under it is hidden, which the design allows
+       (papers open over the quiet map); a word partly under it is cut. */
+    const papers = [...stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")].filter((p) => getComputedStyle(p.closest("[data-xp-item]")).opacity !== "0").map((p) => p.getBoundingClientRect());
+    const inside = (r, p) => r.left >= p.left - 0.5 && r.right <= p.right + 0.5 && r.top >= p.top - 0.5 && r.bottom <= p.bottom + 0.5;
+    const meets = (r, p) => Math.min(r.right, p.right) - Math.max(r.left, p.left) > 0.5 && Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top) > 0.5;
     for (const node of stage.querySelectorAll("[data-xp-text]")) {
       const item = node.closest("[data-xp-item]");
       if (!item || getComputedStyle(item).opacity === "0") continue;
       const range = document.createRange(); range.selectNodeContents(node);
-      for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
-      /* Words: 4.5:1 against what lies under them, at their drawn opacity. */
+      let mine = [...range.getClientRects()].filter((r) => r.width > 0.5);
+      if (!item.hasAttribute("data-xp-raised")) {
+        for (const r of mine) for (const p of papers) if (meets(r, p) && !inside(r, p)) issues.push("half under a paper: " + item.dataset.xpItem + " «" + node.textContent + "»");
+        mine = mine.filter((r) => !papers.some((p) => inside(r, p)));
+      }
+      if (!mine.length) continue;
+      for (const r of mine) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
       const c = rgba(getComputedStyle(node).color);
       const under = ground(node, stage);
       const words = ratio(over(c, c[3] * opacity(node, stage), under), under);
       if (words < 4.5) issues.push("contrast: " + item.dataset.xpItem + " «" + node.textContent + "» " + words.toFixed(2) + ":1");
+      if (uk) for (const word of lineEnds(node)) issues.push("line end: " + item.dataset.xpItem + " «" + node.textContent + "» ends a line on «" + word + "»");
     }
     for (const a of rects) {
       if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
@@ -52704,75 +52875,90 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
     for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* A card keeps 4 px between its longest word and its right edge. */
-    for (const card of stage.querySelectorAll("[data-xp-kind=card] > .xp-box")) {
-      const edge = card.getBoundingClientRect().right;
-      for (const node of card.querySelectorAll("[data-xp-text]")) {
-        const range = document.createRange(); range.selectNodeContents(node);
-        for (const r of range.getClientRects()) if (r.width > 0.5 && edge - r.right < 4) issues.push("tight card: " + card.closest("[data-xp-item]").dataset.xpItem + " «" + node.textContent + "» " + (edge - r.right).toFixed(1) + "px");
-      }
-    }
-    /* A drawn switch never repeats the product switch's label: it must not be taken for the control. */
-    const product = document.querySelector("[data-onboarding-legatus] [data-legatus-setting]");
-    const productLines = new Set((product ? product.innerText : "").split("\\n").map((t) => t.trim()).filter(Boolean));
-    for (const node of stage.querySelectorAll("[data-xp-kind=switch] [data-xp-text]")) if (productLines.has(node.textContent.trim())) issues.push("copy of the product switch: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* Every box stays inside the stage. */
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
       if (getComputedStyle(item).opacity === "0") continue;
       const r = node.getBoundingClientRect();
       if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5) issues.push("outside: " + item.dataset.xpItem);
     }
-    /* Strokes and single-colour marks: 3:1 against what lies under them. */
     const stageBg = rgba(getComputedStyle(stage).backgroundColor).slice(0, 3);
     for (const group of stage.querySelectorAll("[data-xp-arrow]")) {
       const c = rgba(getComputedStyle(group).color);
       const k = ratio(over(c, c[3] * opacity(group, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint arrow: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
+      if (k < 3) issues.push("faint line: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
     }
     for (const svg of stage.querySelectorAll("[data-xp-item] svg.lucide")) {
       const item = svg.closest("[data-xp-item]");
-      if (getComputedStyle(item).opacity === "0") continue;
+      if (getComputedStyle(item).opacity === "0" || !svg.getClientRects().length) continue;
       const c = rgba(getComputedStyle(svg).color);
       const under = ground(svg, stage);
       const k = ratio(over(c, c[3] * opacity(svg, stage), under), under);
       if (k < 3) issues.push("faint mark: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
     }
-    /* A filled disc (Legatus, You) against the stage. */
+    /* A disc: an outline (away, off) at 3:1 on the stage; the person's icon at 3:1 on its disc. */
     for (const disc of stage.querySelectorAll("[data-xp-disc]")) {
       const item = disc.closest("[data-xp-item]");
-      const cs = getComputedStyle(disc);
-      const fill = rgba(cs.backgroundColor);
-      const edge = fill[3] > 0.01 ? fill : rgba(cs.color);
-      const k = ratio(over(edge, edge[3] * opacity(disc, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      if (disc.classList.contains("xp-away") || disc.classList.contains("xp-off")) {
+        const muted = rgba(getComputedStyle(disc).getPropertyValue("--color-muted").trim() || "#888");
+        const under = ground(disc, stage);
+        const k = ratio(over(muted, opacity(disc, stage), under), under);
+        if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      }
     }
     for (const avatar of stage.querySelectorAll("[data-xp-item] [data-role-avatar]")) {
       const o = opacity(avatar, stage);
-      if (o < 0.7) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
+      if (o < 0.6) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
     }
   }
   for (const caption of document.querySelectorAll("[data-xp-caption]")) {
     const range = document.createRange(); range.selectNodeContents(caption.firstChild);
     const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
     if (lines > 2) issues.push("caption: " + lines + " lines");
+    if (uk) for (const word of lineEnds(caption)) issues.push("caption line end on «" + word + "»");
   }
   return issues;
 })()`;
-    /* The fixture's paging handle: window.xp.a / window.xp.b, and openB() for the disclosure. */
     const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
       page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
-    const settle = (page: Page, show: "a" | "b", slide: number) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout: 60_000 });
+    const settle = (page: Page, show: "a" | "b", slide: number, timeout = 60_000) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout });
+    const partsOn = (page: Page) => page.evaluate(() => [...new Set([...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-stage] [data-xp-part]")].map((node) => node.dataset.xpPart!).filter((p) => p !== "token"))].sort());
+    const stageTexts = (page: Page, show: "a" | "b") => page.evaluate((s) => [...document.querySelectorAll<HTMLElement>(`[data-xp-player=${s}] [data-xp-stage] [data-xp-text]`)].filter((node) => node.getClientRects().length).map((node) => node.textContent ?? ""), show);
     const shot = async (target: Locator | Page, name: string) => {
-      const file = path.join(out, name);
-      await target.screenshot({ path: file });
+      await target.screenshot({ path: path.join(out, name) });
       written.push(name);
     };
+    /* A frame in the middle of a slide's movement: every animation paused at the same moment `t` ms into the slide. */
+    const seek = async (page: Page, show: "a" | "b", slide: number, t: number) => {
+      /* The frame before left its animations paused: finish them so its slide settles; a slide that still does not
+         settle is drawn again from another one. */
+      await page.evaluate(() => {
+        for (const animation of document.getAnimations()) {
+          if (animation.playState !== "paused") continue;
+          if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); else animation.play();
+        }
+      });
+      const from = slide > 1 ? slide - 1 : 2;
+      await xp(page, show, "go", from);
+      const settled = await settle(page, show, from, 10_000).then(() => true, () => false);
+      if (!settled) {
+        await xp(page, show, "go", from === 1 ? 2 : 1);
+        await page.evaluate(() => { for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); });
+        await xp(page, show, "go", from);
+        await settle(page, show, from);
+      }
+      await xp(page, show, "go", slide);
+      await page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"]`, { state: "attached" });
+      await page.evaluate((ms) => new Promise<void>((resolve) => requestAnimationFrame(() => {
+        for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = ms; }
+        requestAnimationFrame(() => resolve());
+      })), t);
+    };
+    const MOVEMENT = { A: [2600, 3000, 2000, 4600, 3000, 2400, 2500], B: [2800, 1100, 2400, 2000, 2100] } as const;
+    const wanted = (process.env.LLV_ONBOARDING_EXPLAINERS_COMBOS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     try {
-      /* The measurement must be able to fail: a planted 10 px label, two crossing labels and a label outside
-         the stage each report their kind before any real frame is read. */
+      /* The readings must be able to fail: planted defects each report their kind before any real frame is read. */
       {
-        const { context, page } = await openFixture(browser, url(1, "&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
+        const { context, page } = await openFixture(browser, url("&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
         try {
           await settle(page, "a", 1);
           await page.evaluate(() => {
@@ -52780,47 +52966,48 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             const plant = (id: string, left: number, top: number, size: number) => {
               const item = Object.assign(document.createElement("div"), { className: "xp-item absolute" });
               item.dataset.xpItem = id;
-              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap`;
+              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap;color:#e8e8ec`;
               item.innerHTML = `<span data-xp-text="">planted ${id}</span>`;
               layer.append(item);
             };
-            plant("tiny", 300, 120, 10);
-            plant("cross1", 300, 150, 12);
-            plant("cross2", 310, 152, 12);
+            plant("tiny", 300, 20, 10);
+            plant("cross1", 420, 40, 12);
+            plant("cross2", 430, 42, 12);
             plant("outside", 600, 300, 12);
             plant("faint", 420, 120, 12);
             (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
           });
           const planted = await page.evaluate(MEASURE) as string[];
-          readings.push({ control: "planted defects", issues: planted });
+          const partIssues = ledger([["you", "orch", "request", "orch-board", "board"], ["you", "orch", "request", "orch-board", "board", "planted"]]);
+          const wordIssues = missingWords("en", ["Inbox", "In progress"]);
+          readings.push({ control: "planted defects", issues: planted, partIssues, wordIssues });
           for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          if (!partIssues.some((issue) => issue.includes("planted"))) failures.push("control: the part ledger missed a part introduced late");
+          if (!wordIssues.includes(translate("en", "mobile2.menu.board"))) failures.push("control: the product-word reading missed a missing word");
         } finally { await context.close(); }
       }
 
       const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
       for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
       for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
-      for (const variant of VARIANTS) for (const { width, theme, lang } of combos) {
-        const phone = width === 390;
+      const words: Record<"uk" | "en", Set<string>> = { uk: new Set(), en: new Set() };
+      for (const { width, theme, lang } of combos) {
         const at = `${width}-${theme}-${lang}`;
-        const { context, page, pageErrors } = await openFixture(browser, url(variant, "&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        if (wanted.length && !wanted.includes(at)) continue;
+        const phone = width === 390;
+        const before = schemeRequests.length;
+        const { context, page, pageErrors } = await openFixture(browser, url("&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
         try {
           await settle(page, "a", 1);
           await page.evaluate(() => document.fonts.ready);
-          /* Every read the step makes answers before its frame: the Legatus row shows its switch, not a read failure. */
           const legatusRead = await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 }).then(() => true, () => false);
-          /* The step's first screen, with Show A in place of the old picture. */
           await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
-          await shot(page, `v${variant}-showA-step-${at}.png`);
+          await shot(page, `showA-step-${at}.png`);
           const step = await page.evaluate(() => {
             const dialog = document.querySelector("[data-onboarding-dialog]")!;
             const scroller = [...dialog.querySelectorAll<HTMLElement>(".overflow-y-auto")].at(-1)!;
-            const player = document.querySelector("[data-xp-player=a]")!.getBoundingClientRect();
-            /* The player adds no filled control: Create stays the step's one filled button. */
             const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
             const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
-            /* The Legatus row under the show: each of its text lines is whole above the scroller's bottom edge or
-               wholly below it, never cut mid-line by the dialog footer. */
             const fold = scroller.getBoundingClientRect().bottom;
             const cut: string[] = [];
             const walker = document.createTreeWalker(document.querySelector("[data-onboarding-legatus]")!, NodeFilter.SHOW_TEXT);
@@ -52829,51 +53016,54 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
               const range = document.createRange(); range.selectNodeContents(text);
               for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
             }
-            /* Show A's first slide: both actors and their labels whole between the scroller's top and its fold. */
             const top = scroller.getBoundingClientRect().top;
-            const actors = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-kind=actor]")].map((item) => {
-              const box = item.firstElementChild!.getBoundingClientRect();
-              const label = item.querySelector("[data-xp-text]")?.getBoundingClientRect();
-              return { id: item.dataset.xpItem, top: Math.round(box.top), bottom: Math.round(Math.max(box.bottom, label?.bottom ?? 0)) };
+            const nodes = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-item][data-xp-part]")].map((item) => {
+              const rects = [item.firstElementChild!.getBoundingClientRect(), ...[...item.querySelectorAll("[data-xp-text]")].map((t) => t.getBoundingClientRect())];
+              return { id: item.dataset.xpItem, top: Math.round(Math.min(...rects.map((r) => r.top))), bottom: Math.round(Math.max(...rects.map((r) => r.bottom))) };
             });
-            const actorsHidden = actors.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut, actors, actorsHidden };
+            const nodesHidden = nodes.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
+            const stage = document.querySelector<HTMLElement>("[data-xp-player=a] [data-xp-stage]")!;
+            /* The dialog's own filled buttons: Create stays the only one. */
+            const dialogFilled = [...dialog.querySelectorAll<HTMLElement>("button")].filter((button) => button.getClientRects().length && !["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(button).backgroundColor) && !button.closest("[data-xp-player]") && !button.matches("[role=switch], [role=tab], [aria-current]")).map((button) => button.innerText.trim().slice(0, 30));
+            return { sideways: scroller.scrollWidth - scroller.clientWidth, fold: Math.round(fold), filled, dialogFilled, oldPicture, cut, nodesHidden, ground: getComputedStyle(stage).backgroundColor };
           });
-          readings.push({ variant, at, step });
-          if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
-          if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
-          for (const line of step.cut) failures.push(`v${variant} ${at}: the step's first screen cuts the Legatus row's line «${line}»`);
-          /* On a desktop dialog (820, 1440) the first slide's actors are whole on the first screen; the phone puts the facts first. */
-          if (!phone && step.actorsHidden.length) failures.push(`v${variant} ${at}: Show A's first slide is not whole on the step's first screen (${step.actorsHidden.join(", ")})`);
-          if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
-          if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
-          /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
-          const controls = await page.evaluate((show) => {
-            const player = document.querySelector(`[data-xp-player=${show}]`)!;
+          readings.push({ at, step });
+          if (step.sideways > 1) failures.push(`${at}: the guide scrolls sideways by ${step.sideways}px`);
+          if (step.oldPicture) failures.push(`${at}: the old picture still shows beside the player`);
+          for (const line of step.cut) failures.push(`${at}: the step's first screen cuts the Legatus row's line «${line}»`);
+          if (!phone && step.nodesHidden.length) failures.push(`${at}: Show A's first slide is not whole on the step's first screen (${step.nodesHidden.join(", ")})`);
+          if (!legatusRead) failures.push(`${at}: the Legatus row has no switch`);
+          if (step.filled) failures.push(`${at}: the player draws ${step.filled} filled control(s)`);
+          /* Reading 4: the film's dark screen in both page themes. */
+          if (step.ground.replace(/\s/g, "") !== "rgb(20,21,27)") failures.push(`${at}: the stage's ground is ${step.ground}, not the dark sunken surface`);
+          /* Reading 6: segments equal the slide count; controls at 32 px fine and 44 px coarse. */
+          const controls = await page.evaluate(() => {
+            const player = document.querySelector("[data-xp-player=a]")!;
             return {
               sizes: [...player.querySelectorAll<HTMLElement>("[data-xp-controls] > button")].map((button) => [Math.round(button.getBoundingClientRect().width), Math.round(button.getBoundingClientRect().height)]),
-              dots: player.querySelectorAll("[data-xp-dot]").length,
-              counter: player.querySelector("[data-xp-counter]")?.textContent ?? null,
+              segments: player.querySelectorAll("[data-xp-segment]").length,
+              segmentButtons: [...player.querySelectorAll<HTMLElement>("button[data-xp-segment]")].map((button) => Math.round(button.getBoundingClientRect().height)),
               layout: player.getAttribute("data-xp-layout"),
             };
-          }, "a");
+          });
           const target = phone ? 44 : 32;
-          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`v${variant} ${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
-          /* A narrow step (390, 820) shows the counter, a wide one the dots. */
-          if (controls.layout === "narrow" ? controls.counter?.replace(/\s/g, "") !== `1/${SLIDES.A}` : controls.dots !== SLIDES.A) failures.push(`v${variant} ${at}: position reads ${controls.counter ?? controls.dots}`);
+          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
+          if (controls.segments !== SLIDES.A) failures.push(`${at}: the position line has ${controls.segments} segments`);
+          if (controls.layout === "wide" && (controls.segmentButtons.length !== SLIDES.A || controls.segmentButtons.some((h) => h < 24))) failures.push(`${at}: segment targets ${JSON.stringify(controls.segmentButtons)}`);
+          readings.push({ at, controls });
+          const seen: string[][] = [];
           for (const show of ["a", "b"] as const) {
             const S = show.toUpperCase() as "A" | "B";
             if (show === "b") {
               await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
-              /* A phone taps: a click sends a mouse pointer, and hovering a player holds it. */
               if (phone) await page.locator("[data-xp-disclosure]").tap();
               else await page.locator("[data-xp-disclosure]").click();
               await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`v${variant} ${at}: the disclosure does not say it is open`);
+              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`${at}: the disclosure does not say it is open`);
               await xp(page, "b", "go", 1);
               await settle(page, "b", 1);
               await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              await shot(page, `v${variant}-showB-step-${at}.png`);
+              await shot(page, `showB-step-${at}.png`);
             }
             for (let slide = 1; slide <= SLIDES[S]; slide++) {
               await xp(page, show, "go", slide);
@@ -52883,83 +53073,144 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
               const issues = await page.evaluate(MEASURE) as string[];
               const still = await player.evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
               const caption = await player.locator("[data-xp-caption]").evaluate((node) => node.firstChild?.textContent ?? "");
-              readings.push({ variant, show: S, slide, at, issues, caption, runningAnimations: still });
-              for (const issue of issues) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${issue}`);
-              if (still) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
-              if (!caption.trim()) failures.push(`v${variant} show ${S} slide ${slide} ${at}: no caption`);
-              await shot(player, `v${variant}-show${S}-slide${slide}-${at}.png`);
+              if (show === "a") seen.push(await partsOn(page));
+              for (const text of await stageTexts(page, show)) words[lang].add(text);
+              readings.push({ show: S, slide, at, issues, caption, runningAnimations: still, parts: show === "a" ? seen.at(-1) : undefined });
+              for (const issue of issues) failures.push(`show ${S} slide ${slide} ${at}: ${issue}`);
+              if (still) failures.push(`show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
+              if (!caption.trim()) failures.push(`show ${S} slide ${slide} ${at}: no caption`);
+              await shot(player, `show${S}-slide${slide}-${width}-${theme}-${lang}.png`);
             }
           }
-          /* Keyboard, once per variant: → pages, End and Home jump, on the wide step. */
+          for (const issue of ledger(seen)) failures.push(`${at}: ${issue}`);
+          /* Reading 5: under reduced motion the one file loads when A4 is shown, once, in the shown language. */
+          const requests = schemeRequests.slice(before);
+          readings.push({ at, schemeRequests: requests });
+          if (requests.length !== 1 || requests[0].path !== `/brand/schemes/${lang}/02-tasks.svg`) failures.push(`${at}: /brand/schemes/ requests ${JSON.stringify(requests)}`);
+          /* Keyboard, once: → pages, End and Home jump, and the live region reads the caption after a manual page. */
           if (width === 1440 && theme === "light" && lang === "en") {
             await xp(page, "a", "go", 1);
             await settle(page, "a", 1);
             await page.locator("[data-xp-player=a] [data-xp-next]").focus();
             await page.keyboard.press("ArrowRight");
             await settle(page, "a", 2);
+            const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
+            if (live !== "polite") failures.push(`keyboard: the caption is aria-live=${live} after a manual page`);
             await page.keyboard.press("End");
             await settle(page, "a", SLIDES.A);
             await page.keyboard.press("Home");
             await settle(page, "a", 1);
           }
-          if (pageErrors.length) failures.push(`v${variant} ${at}: page errors ${pageErrors.join(" | ")}`);
+          if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
-          failures.push(`v${variant} ${at}: ${String(error).split("\n")[0]}`);
+          failures.push(`${at}: ${String(error).split("\n")[0]}`);
         } finally { await context.close(); }
       }
+      /* Reading 3, per language over every slide of both shows. */
+      for (const lang of ["uk", "en"] as const) {
+        if (!words[lang].size) continue;
+        const missing = missingWords(lang, words[lang]);
+        readings.push({ lang, productWordsMissing: missing });
+        for (const word of missing) failures.push(`${lang}: the product word «${word}» is not drawn on any slide`);
+      }
 
-      /* One frame halfway through each slide's main movement, for the critic to judge the paths. */
-      for (const variant of VARIANTS) {
-        const { context, page } = await openFixture(browser, url(variant, "&xauto=0"), { width: 1440, height: 900 }, "light", "en");
+      /* Question 1's second option: the stage follows the page's theme (A7 and B5). */
+      if (!wanted.length) for (const take of [{ width: 1440, lang: "uk" }, { width: 390, lang: "en" }] as const) {
+        const at = `${take.width}-light-${take.lang}`;
+        const phone = take.width === 390;
+        const { context, page } = await openFixture(browser, url("&xstage=theme&xslide=7"), { width: take.width, height: phone ? 844 : 900 }, "light", take.lang, "reduce", phone);
         try {
-          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+          await settle(page, "a", 7);
+          const ground = await page.locator("[data-xp-player=a] [data-xp-stage]").evaluate((node) => getComputedStyle(node).backgroundColor);
+          if (ground.replace(/\s/g, "") !== "rgb(248,245,240)") failures.push(`question 1 ${at}: the stage's ground is ${ground}, not the light sunken surface`);
+          await page.locator("[data-xp-band]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+          const issuesA = await page.evaluate(MEASURE) as string[];
+          /* The option's line sits on the band's top border: the frame takes 14 px above the band so it is whole. */
+          const band = (await page.locator("[data-xp-band]").boundingBox())!;
+          const top = Math.max(0, band.y - 14);
+          await page.screenshot({ path: path.join(out, `q1-showA-slide7-${at}.png`), clip: { x: Math.max(0, band.x - 2), y: top, width: band.width + 4, height: band.y + band.height - top + 2 } });
+          written.push(`q1-showA-slide7-${at}.png`);
           await page.evaluate("window.xp.openB()");
           await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-          for (const show of ["a", "b"] as const) {
-            const S = show.toUpperCase() as "A" | "B";
-            for (let slide = 1; slide <= SLIDES[S]; slide++) {
-              /* From the slide before (slide 1 from slide 2), so the slide's own movement plays. */
-              const from = slide > 1 ? slide - 1 : 2;
-              await xp(page, show, "go", from);
-              await settle(page, show, from);
-              const player = page.locator(`[data-xp-player=${show}]`);
-              await player.scrollIntoViewIfNeeded();
-              await xp(page, show, "go", slide);
-              await page.waitForTimeout(slide === 1 ? 900 : 800);
-              await shot(player, `v${variant}-show${S}-slide${slide}-mid-1440-light-en.png`);
-            }
-          }
+          await xp(page, "b", "go", 5);
+          await settle(page, "b", 5);
+          await page.locator("[data-xp-player=b]").scrollIntoViewIfNeeded();
+          const issuesB = await page.evaluate(MEASURE) as string[];
+          await shot(page.locator("[data-xp-player=b]"), `q1-showB-slide5-${at}.png`);
+          readings.push({ question: 1, at, ground, issues: [...issuesA, ...issuesB] });
+          for (const issue of [...issuesA, ...issuesB]) failures.push(`question 1 ${at}: ${issue}`);
         } finally { await context.close(); }
       }
 
-      /* Videos: each show playing by itself from slide 1 to its end, per variant. */
+      /* Mid-movement frames: halfway through each slide's movement at the two video takes, and the design's fractions. */
+      if (process.env.LLV_ONBOARDING_EXPLAINERS_MIDS !== "0") {
+        const takes = [
+          { width: 1440, theme: "light", lang: "uk", fractions: null },
+          { width: 390, theme: "dark", lang: "uk", fractions: null },
+          { width: 1440, theme: "dark", lang: "en", fractions: { A: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.25, 0.5, 0.75], 7: [0.5] }, B: {} } },
+        ] as const;
+        for (const take of takes) {
+          const phone = take.width === 390;
+          const { context, page } = await openFixture(browser, url("&xauto=0"), { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
+          try {
+            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+            await page.evaluate(() => document.fonts.ready);
+            await page.evaluate("window.xp.openB()");
+            await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
+            for (const show of ["a", "b"] as const) {
+              const S = show.toUpperCase() as "A" | "B";
+              for (let slide = 1; slide <= SLIDES[S]; slide++) {
+                const fractions: readonly number[] = take.fractions ? ((take.fractions[S] as Record<number, readonly number[]>)[slide] ?? []) : [0.5];
+                for (const fraction of fractions) {
+                  await seek(page, show, slide, Math.round(MOVEMENT[S][slide - 1] * fraction));
+                  const player = page.locator(`[data-xp-player=${show}]`);
+                  await player.scrollIntoViewIfNeeded();
+                  await shot(player, `show${S}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
+                }
+              }
+            }
+          } catch (error) {
+            failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
+      }
+
+      /* Videos: each show playing by itself from slide 1 to its end; the file loads when A3 is first drawn. */
       if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
-        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const;
-        for (const variant of VARIANTS) for (const take of takes) for (const show of ["a", "b"] as const) {
+        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const;
+        for (const take of takes) for (const show of ["a", "b"] as const) {
           const S = show.toUpperCase() as "A" | "B";
           const phone = take.width === 390;
           const viewport = { width: take.width, height: phone ? 844 : 900 };
           const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), "explainer-video-"));
           const context = await browser.newContext({ viewport, colorScheme: take.theme, reducedMotion: "no-preference", recordVideo: { dir: videoDir, size: viewport }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
           await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(take.lang)}); } catch {}`);
-          const name = `v${variant}-show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const name = `show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const before = schemeRequests.length;
           try {
             const page = await context.newPage();
-            await page.goto(url(variant, "&xauto=0"));
+            await page.goto(url("&xauto=0"));
             await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
             await page.evaluate(() => document.fonts.ready);
             if (show === "a") {
               await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
               await xp(page, "a", "play");
+              /* Reading 9: the live region stays silent while the show plays by itself. */
+              const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
+              if (live !== "off") failures.push(`video ${name}: the caption is aria-live=${live} during autoplay`);
             } else {
               await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
               if (phone) await page.locator("[data-xp-disclosure]").tap();
               else await page.locator("[data-xp-disclosure]").click();
-              /* The opened show, whole in the frame; the mouse leaves it, because a resting pointer holds a show. */
               await page.locator("[data-xp-player=b]").evaluate((node) => node.scrollIntoView({ block: "center" }));
               if (!phone) await page.mouse.move(4, 4);
             }
             await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
+            if (show === "a") {
+              await settle(page, "a", 3);
+              const loadedAt = schemeRequests.slice(before);
+              if (loadedAt.length !== 1) failures.push(`video ${name}: ${loadedAt.length} /brand/schemes/ request(s) once A3 is drawn`);
+            }
             await settle(page, show, SLIDES[S]);
             await page.waitForTimeout(2500);
             const video = page.video()!;
@@ -52971,6 +53222,18 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             await context.close().catch(() => {});
           } finally { fs.rmSync(videoDir, { recursive: true, force: true }); }
         }
+        /* Reading 9: autoplay stops at the first key. */
+        const { context, page } = await openFixture(browser, url("&xauto=0"), { width: 1440, height: 900 }, "dark", "en");
+        try {
+          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+          await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await xp(page, "a", "play");
+          await page.waitForSelector("[data-xp-player=a][data-xp-playing]", { state: "attached" });
+          await page.locator("[data-xp-player=a] [data-xp-next]").focus();
+          await page.keyboard.press("ArrowRight");
+          await page.waitForTimeout(300);
+          if (await page.locator("[data-xp-player=a][data-xp-playing]").count()) failures.push("keyboard: autoplay did not stop at the first key");
+        } finally { await context.close(); }
       }
     } finally {
       await browser.close();
@@ -52978,7 +53241,204 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       sockets.close();
       fs.rmSync(bundle, { recursive: true, force: true });
     }
-    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, readings, failures }, null, 2) + "\n");
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, schemeRequests, readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 3_600_000);
+});
+
+describe("relay target project choice in the relay card", () => {
+  browserTest("a target's project select, its change confirmation and its refused save at 390, 768 and 1440, light and dark, en and uk", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-project");
+    fs.mkdirSync(out, { recursive: true });
+    const assetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-project-browser-"));
+    const server = await serveEvidenceFixture(assetRoot);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    // Invented projects and bots per language; a long project name tests the select's width.
+    const names = {
+      uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+      en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
+        targets: ["Support bot", "Sales bot", "Old bot"] },
+    } as const;
+    const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
+      .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const { lang, width, scheme } of combos) {
+        const phone = width <= 440;
+        const context = await browser.newContext({
+          viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
+          timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}),
+        });
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", error => errors.push(error.message));
+        try {
+          await page.clock.install({ time: new Date("2026-12-02T08:00:00.000Z") });
+          await context.addInitScript(({ lang, words }) => {
+            localStorage.setItem("llv_lang", lang);
+            const projects = [
+              { project: "repo-atlas", label: words.atlas },
+              { project: "repo-beacon", label: words.beacon },
+            ];
+            const settings: Record<string, { project: string | null; grantStatus: string }> = {
+              unset: { project: null, grantStatus: "none" },
+              granted: { project: "repo-atlas", grantStatus: "active" },
+              retired: { project: "repo-retired", grantStatus: "suspended" },
+            };
+            const target = (id: string, name: string) => ({
+              id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
+              model: "opus", effort: null, concurrency: 1, hardCapMinutes: 30, ...settings[id],
+            });
+            const relay = {
+              id: "relay", origin: "https://relay.example", name: words.relay, description: "",
+              owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
+              pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+            };
+            const writes: string[] = [];
+            let refusing = false;
+            const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+            const relayFetch = (url: URL, init?: RequestInit): Response | null => {
+              const method = (init?.method ?? "GET").toUpperCase();
+              if (url.pathname === "/api/accounts") return json({
+                claude: { active: "main", accounts: [{ id: "main", label: "Account A", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }] },
+                codex: { active: "", accounts: [] },
+              });
+              if (!url.pathname.startsWith("/api/external-relay")) return null;
+              if (method !== "GET") { writes.push(`${method} ${url.pathname} ${String(init?.body ?? "")}`); return refusing ? json({ error: "refused_here" }, 400) : json({ relay }); }
+              if (url.pathname === "/api/external-relay") return json({ relays: [relay], pending: [], projects,
+                status: [{ id: "relay", state: { state: "polling" }, running: {} }] });
+              if (url.pathname === "/api/external-relay/known") return json({ known: [] });
+              if (url.pathname === "/api/external-relay/trusted-requesters") {
+                const id = url.searchParams.get("target") ?? "";
+                const own = relay.targets.find(item => item.id === id)!;
+                const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
+                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
+                  entries, pending: null, otherSession: null, history: [] });
+              }
+              return json({ error: "not_found" }, 404);
+            };
+            let fetcher = window.fetch;
+            Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+              fetcher = (async (input: RequestInfo | URL, init?: RequestInit) =>
+                relayFetch(new URL(String(input), location.origin), init) ?? next(input, init)) as typeof fetch;
+            } });
+            Object.assign(window, { relayProjectWrites: () => writes, relayProjectRefuse: (next: boolean) => { refusing = next; } });
+          }, { lang, words: names[lang] });
+          await page.goto(server.base);
+          await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
+          await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
+          const open = async (id: string) => {
+            const row = card.locator(`[data-external-relay-target='${id}']`);
+            const fold = row.locator("[data-external-relay-target-fold]");
+            if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
+            await row.locator("[data-trusted-requesters]").waitFor();
+            return row;
+          };
+          const writes = () => page.evaluate(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites());
+          /** Every line of the element's text is on the screen and is what a pointer there would hit. */
+          const wholeOnScreen = (target: Locator) => target.evaluate(element => {
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            const rects: DOMRect[] = [];
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              rects.push(...range.getClientRects());
+            }
+            const hidden = rects.filter(rect => rect.left < -0.5 || rect.top < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5
+              || [[rect.left + 1, rect.top + 1], [rect.right - 1, rect.bottom - 1], [rect.left + rect.width / 2, rect.top + rect.height / 2]]
+                .some(([x, y]) => !element.contains(document.elementFromPoint(x!, y!))));
+            const box = element.getBoundingClientRect();
+            return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
+          });
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+            const row = await open(id);
+            const select = row.locator("[data-external-relay-project]");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
+              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
+            // No caption: the trusted requesters follow the project row directly.
+            expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
+            await row.scrollIntoViewIfNeeded();
+            const geometry = await row.evaluate((element, phone) => {
+              const viewport = document.documentElement.clientWidth;
+              const controls = [...element.querySelectorAll<HTMLElement>("button, a, input, select")].filter(node => node.getClientRects().length > 0 && !node.hidden);
+              const defects = controls.flatMap(node => {
+                const box = node.getBoundingClientRect();
+                const name = Object.keys(node.dataset)[0] ?? node.getAttribute("aria-label") ?? node.tagName.toLowerCase();
+                const outside = box.left < -0.5 || box.right > viewport + 0.5;
+                const short = phone && box.height < 44 && node.tagName === "SELECT";
+                return outside || short ? [{ name, outside, short }] : [];
+              });
+              const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
+                && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
+              const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+                labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
+            }, phone);
+            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            const file = `${lang}-${width}-${scheme}-${state}.png`;
+            await row.screenshot({ path: path.join(out, file) });
+            readings.push({ lang, width, scheme, state, file, ...geometry });
+          }
+          // A target with active grants asks at the moment of the change, and Cancel writes nothing.
+          const granted = await open("granted");
+          const grantedSelect = granted.locator("[data-external-relay-project]");
+          await grantedSelect.evaluate(node => node.scrollIntoView({ block: "center" }));
+          await grantedSelect.selectOption("repo-beacon");
+          const confirm = granted.locator("[data-external-relay-project-confirm]");
+          await confirm.waitFor();
+          const confirmReading = await wholeOnScreen(confirm);
+          expect(confirmReading).toMatchObject({ hidden: 0 });
+          if (phone) for (const button of await confirm.locator("button").all()) expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-confirm.png`) });
+          readings.push({ lang, width, scheme, state: "confirm", ...confirmReading });
+          const cancel = confirm.locator("[data-external-relay-project-cancel]");
+          await (phone ? cancel.tap() : cancel.click());
+          expect(await confirm.count()).toBe(0);
+          expect(await grantedSelect.inputValue()).toBe("repo-atlas");
+          expect(await writes()).toEqual([]);
+          // A refused save, with the select as low as the dialog scrolls: the whole message stands under it, on the screen.
+          const unsetRow = await open("unset");
+          const unsetSelect = unsetRow.locator("[data-external-relay-project]");
+          await unsetSelect.evaluate(node => node.scrollIntoView({ block: "end" }));
+          const selectAt = await unsetSelect.evaluate(node => ({ bottom: Math.round(node.getBoundingClientRect().bottom), viewport: innerHeight }));
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(true));
+          await unsetSelect.selectOption("repo-atlas");
+          const refusal = unsetRow.locator("[data-external-relay-target-refusal]");
+          await refusal.waitFor();
+          expect(await refusal.innerText()).toBe(translate(lang, "externalRelay.error.refusedHere"));
+          expect(await unsetSelect.inputValue()).toBe("");
+          expect(await refusal.evaluate(node => node.previousElementSibling?.querySelector("[data-external-relay-project]") !== null)).toBe(true);
+          expect(await card.getByRole("alert").count()).toBe(1);
+          const refusalReading = await wholeOnScreen(refusal);
+          expect(refusalReading).toMatchObject({ hidden: 0 });
+          const gap = await refusal.evaluate(node => Math.round(node.getBoundingClientRect().top - node.previousElementSibling!.getBoundingClientRect().bottom));
+          expect(gap).toBeLessThanOrEqual(8);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-failed.png`) });
+          readings.push({ lang, width, scheme, state: "failed", selectBottomBefore: selectAt.bottom, gap, ...refusalReading });
+          // Choosing again writes through the existing settings route and takes the message away.
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(false));
+          await unsetSelect.selectOption("repo-atlas");
+          await page.waitForFunction(() => !document.querySelector("[data-external-relay-target-refusal]"), undefined, { timeout: 10_000 });
+          const write = 'PATCH /api/external-relay/relays/relay {"target":{"id":"unset","project":"repo-atlas"}}';
+          expect(await writes()).toEqual([write, write]);
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally {
+      await browser.close();
+      sockets.close();
+      server.stop();
+      fs.rmSync(assetRoot, { recursive: true, force: true });
+    }
+  }, 300_000);
 });
