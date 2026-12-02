@@ -25,6 +25,7 @@ import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { CandidateBuildRefusal } from "@/lib/runtime/contracts";
 
 import type { ViewerDeploymentAdapter } from "./deployment";
+import { MAX_REHEARSAL_ATTEMPTS } from "./candidatePerformanceMetrics";
 import { candidatePerformanceDetail, candidatePerformanceEvidence, type CandidatePerformanceEvidence } from "./candidatePerformance";
 import { adapterFailureReason } from "./deploymentFailureReport";
 import { candidateLogExcerpt } from "./deploymentHealth";
@@ -354,7 +355,7 @@ function localChecksEvidence(value: unknown): ViewerHealthEvidence["localChecks"
   }
   if (item.rehearsal !== undefined) {
     const rehearsal = object(item.rehearsal);
-    if (!Array.isArray(rehearsal.attempts) || rehearsal.attempts.length > 2 || typeof rehearsal.copyCpuSeconds !== "number"
+    if (!Array.isArray(rehearsal.attempts) || rehearsal.attempts.length > MAX_REHEARSAL_ATTEMPTS || typeof rehearsal.copyCpuSeconds !== "number"
       || !Number.isFinite(rehearsal.copyCpuSeconds) || rehearsal.copyCpuSeconds < 0) throw new Error("deployment adapter returned invalid rehearsal measurements");
   }
   return item as ViewerHealthEvidence["localChecks"];
