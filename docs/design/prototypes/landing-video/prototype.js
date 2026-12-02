@@ -1,3 +1,15 @@
+const player = document.querySelector("video");
+let chapterStart = 0;
+function selectTime(stamp) {
+  const [minutes, seconds] = stamp.split(":").map(Number);
+  chapterStart = minutes * 60 + seconds;
+  if (player.readyState >= 1) player.currentTime = chapterStart;
+}
+
+for (const link of document.querySelectorAll("[data-seek]")) {
+  link.addEventListener("click", () => selectTime(link.textContent));
+}
+
 // Keep the illustrated chapters readable in order when scripting is unavailable.
 const chapterLinks = [...document.querySelectorAll("[data-chapter]")];
 if (chapterLinks.length) {
@@ -11,6 +23,7 @@ if (chapterLinks.length) {
       if (link === active) link.setAttribute("aria-current", "step");
       else link.removeAttribute("aria-current");
     }
+    if (selected) selectTime(selected.querySelector(".stamp").textContent);
     for (const link of languageLinks) link.hash = active.hash;
   }
   for (const link of chapterLinks) {
@@ -26,8 +39,10 @@ if (chapterLinks.length) {
 }
 
 // Selecting the local film gives the native player a source for this visit.
-const picker = document.querySelector(".file-action input");
-const player = document.querySelector("video");
+const picker = document.querySelector(".screen input");
+const play = document.querySelector(".play");
+play.addEventListener("click", () => picker.click());
+player.addEventListener("loadedmetadata", () => { player.currentTime = chapterStart; });
 let filmUrl;
 picker.addEventListener("change", () => {
   const file = picker.files[0];
@@ -43,6 +58,26 @@ picker.addEventListener("change", () => {
     captions.src = URL.createObjectURL(new Blob([window.filmCaptions], { type: "text/vtt" }));
     player.append(captions);
   }
+  play.hidden = true;
   player.controls = true;
   player.play().catch(() => player.focus());
+});
+
+const copyButton = document.querySelector("[data-copy]");
+const initialLabel = copyButton.textContent;
+let resetLabel;
+copyButton.addEventListener("click", async () => {
+  const command = document.querySelector(".command code");
+  try {
+    await navigator.clipboard.writeText(command.textContent);
+    copyButton.textContent = copyButton.dataset.done;
+    clearTimeout(resetLabel);
+    resetLabel = setTimeout(() => { copyButton.textContent = initialLabel; }, 1800);
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(command);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 });

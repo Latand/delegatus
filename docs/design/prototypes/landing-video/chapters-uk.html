@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Хто створює пошук? · Delegatus</title>
+  <title>Як агенти додають пошук · Delegatus</title>
   <link rel="icon" href="assets/delegatus-mark.svg">
   <link rel="stylesheet" href="styles.css">
   <script defer src="assets/uk/captions.js"></script>
@@ -13,12 +13,16 @@
   <a class="skip" href="#main">До вмісту</a>
   <header class="mast wrap">
     <a class="brand" href="#top"><img src="assets/delegatus-mark.svg" alt="" width="32" height="32">Delegatus</a>
-    <nav aria-label="Головна навігація"><a href="#film">Відео</a><a href="#install">Встановлення</a>
+    <nav aria-label="Головна навігація">
       <div class="languages" aria-label="Мова"><a href="chapters.html" lang="en" hreflang="en">EN</a><a href="chapters-uk.html" lang="uk" hreflang="uk" aria-current="page">UK</a></div></nav>
   </header>
   <main id="main">
   <div class="wrap reader">
-    <h1>Хто створює пошук?</h1>
+    <div class="reader-intro">
+      <div><h1>Як агенти додають пошук</h1><p>Оркестратор Delegatus координує агентів, які працюють із вашим кодом. Тут вони виконують запит на пошук у магазині.</p></div>
+      <div class="intro-actions"><a class="action" href="#install">Встановити Delegatus ↓</a>
+        <a href="#film" class="film-link"><span aria-hidden="true">▶</span> Дивитися відео · 1:21</a></div>
+    </div>
     <div class="reader-grid">
       <nav class="contents" aria-label="Розділи ролика"><a href="#scene-project" data-chapter><span class="stamp">0:00</span>Проєкт</a>
         <a href="#scene-tasks" data-chapter><span class="stamp">0:11</span>Дошка</a>
@@ -28,27 +32,32 @@
         <a href="#scene-orchestrator-map" data-chapter><span class="stamp">1:08</span>Звіт</a></nav>
       <div class="panels">
         <section id="scene-project" class="chapter">
-        <img class="diagram" src="assets/uk/01-project.svg" alt="Кроки налаштування поруч із папкою магазину й активним оркестратором." width="1440" height="660">
+        <div class="project-art"><img class="diagram" src="../../../../public/brand/schemes/uk/01-project.svg" alt="Кроки налаштування поруч із папкою магазину й активним оркестратором." width="1440" height="660">
+          <svg viewBox="0 0 1440 660" aria-hidden="true" focusable="false">
+            <rect x="820" y="530" width="243" height="31" rx="15" fill="#39314b"/>
+            <circle cx="838" cy="545" r="4" fill="#77d59b"/>
+            <text x="852" y="552" font-size="16" font-weight="600" fill="#fbefde">Оркестратор на зв’язку</text>
+          </svg></div>
         <div class="chapter-copy"><h2>Створіть оркестратора проєкту.</h2><p>Під’єднайте свій обліковий запис і відкрийте папку з кодом магазину. Створіть у ній оркестратора. Він координуватиме агентів цього проєкту.</p></div>
       </section>
       <section id="scene-tasks" class="chapter">
-        <img class="diagram" src="assets/uk/02-tasks.svg" alt="Дві картки завдань поруч із вітриною, на якій є лампа та стілець." width="1440" height="660">
-        <div class="chapter-copy"><h2>Одне прохання — два завдання.</h2><p>Магазину потрібне поле пошуку, а каталогу — спосіб знаходити товари за запитом. Оркестратор додає обидва завдання на дошку.</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/uk/02-tasks.svg" alt="Дві картки завдань поруч із вітриною, на якій є лампа та стілець." width="1440" height="660">
+        <div class="chapter-copy"><h2>На дошці з’являються два завдання.</h2><p>Магазину потрібне поле пошуку, а каталогу — спосіб знаходити товари за запитом. Оркестратор додає обидва завдання на дошку.</p></div>
       </section>
       <section id="scene-legat" class="chapter">
-        <img class="diagram" src="assets/uk/03-legat.svg" alt="На запитання можете відповісти ви або Легат. Попередній вибір підказує шукати в назвах." width="1440" height="660">
-        <div class="chapter-copy"><h2>Де саме шукати товари?</h2><p>Ви можете відповісти оркестратору самі. З вашого дозволу Легат, помічник для всіх проєктів, згадає попереднє рішення й відповість «лише в назвах».</p></div>
+        <img class="diagram" src="../../../../public/brand/schemes/uk/03-legat.svg" alt="На запитання можете відповісти ви або Легат. Попередній вибір підказує шукати в назвах." width="1440" height="660">
+        <div class="chapter-copy"><h2>Легат пам’ятає ваш вибір.</h2><p>Ви можете відповісти оркестратору самі. З вашого дозволу Легат, помічник для всіх проєктів, згадає попереднє рішення й відповість «лише в назвах».</p></div>
       </section>
       <section id="scene-review" class="chapter">
-        <img class="diagram" src="assets/uk/04-review.svg" alt="Після виправлення пошук ігнорує регістр. У результатах з’явилася одна лампа." width="1440" height="660">
+        <img class="diagram" src="../../../../public/brand/schemes/uk/04-review.svg" alt="Після виправлення пошук ігнорує регістр. У результатах з’явилася одна лампа." width="1440" height="660">
         <div class="chapter-copy"><h2>Покупець вводить «Лампа».</h2><p>Розробник додає пошук в окремій копії коду. Незалежний рецензент вводить слово з великої літери й нічого не знаходить. Розробник виправляє код. Новий рецензент повторює запит і бачить лампу.</p></div>
       </section>
       <section id="scene-ticker" class="chapter">
-        <img class="diagram" src="assets/uk/05-ticker.svg" alt="Годинник і журнал проєкту. Перевірку пройдено, звіт ще не надіслано." width="1440" height="660">
+        <img class="diagram" src="../../../../public/brand/schemes/uk/05-ticker.svg" alt="Годинник і журнал проєкту. Перевірку пройдено, звіт ще не надіслано." width="1440" height="660">
         <div class="chapter-copy"><h2>Хто нагадає про звіт?</h2><p>Тікер періодично перевіряє стан проєкту. Він бачить, що перевірку пройдено, а звіт ще чекає на відправлення, і будить оркестратора.</p></div>
       </section>
       <section id="scene-orchestrator-map" class="chapter">
-        <img class="diagram" src="assets/uk/06-orchestrator-map.svg" alt="Від вас запит іде до оркестратора, дошки, розробника й рецензента. Звіт повертається до вас." width="1440" height="660">
+        <img class="diagram" src="../../../../public/brand/schemes/uk/06-orchestrator-map.svg" alt="Від вас запит іде до оркестратора, дошки, розробника й рецензента. Звіт повертається до вас." width="1440" height="660">
         <div class="chapter-copy"><h2>Ви обираєте, коли зливати зміни.</h2><p>Оркестратор надсилає звіт із посиланням на перевірений, відкритий pull request. Ви вирішуєте, коли додати зміни до основної гілки. Автоматичне злиття можна ввімкнути окремо.</p></div>
       </section>
       </div>
@@ -58,17 +67,50 @@
     <div><h2>Від прохання до звіту.</h2>
     <p class="lede">Простежте в короткому ролику, як агенти додають пошук у магазині.</p></div>
     <figure class="player" id="film">
-        <video aria-label="Пошук у магазині" poster="assets/uk/poster.svg" preload="none" playsinline></video>
-        <figcaption>
-          <label class="file-action"><span aria-hidden="true">▶</span> Відкрити файл відео<input type="file" accept="video/mp4" aria-label="Відкрити файл відео українською"></label>
-          <span class="runtime">Українською · 1:21</span>
-        </figcaption>
+        <div class="screen">
+          <video aria-label="Дивитися відео" poster="assets/uk/poster.svg" preload="none" playsinline></video>
+          <button type="button" class="play" aria-label="Дивитися відео · Українською · 1:21"><span aria-hidden="true">▶</span> Дивитися відео</button>
+          <!-- The offline prototype opens the selected local film in the native player. -->
+          <input type="file" accept="video/mp4" hidden>
+        </div>
+        <figcaption><span>Пошук у магазині</span><span class="runtime">Українською · 1:21</span></figcaption>
       </figure>
   </div></section>
+  <section class="wrap lower" id="views">
+    <h2>Усередині Delegatus</h2>
+    <div class="views">
+        <details name="view" open><summary>Пайплайн</summary>
+          <div class="view-sample"><h3>Пошук у каталозі</h3><dl><div><dt>Розробка</dt><dd>Поле пошуку готове</dd></div><div><dt>Перевірка</dt><dd>Велику «Л» пропущено</dd></div><div><dt>Виправлення</dt><dd>Ігнорувати регістр</dd></div><div><dt>Нова перевірка</dt><dd>Лампу знайдено</dd></div></dl></div></details>
+        <details name="view"><summary>Автономність</summary>
+          <div class="view-sample"><h3>Налаштування проєкту</h3><dl><div><dt>Повна автономність</dt><dd>Вимкнено</dd></div><div><dt>Злиття після перевірки</dt><dd>Запитати мене</dd></div></dl></div></details>
+        <details name="view"><summary>Правила</summary>
+          <div class="view-sample"><h3>Пам’ять проєкту</h3><dl><div><dt>Область дії</dt><dd>Проєкт магазину</dd></div><div><dt>Правило перевірки</dt><dd>Спробувати велику літеру</dd></div></dl></div></details>
+        <details name="view"><summary>Розмови</summary>
+          <div class="view-sample"><h3>Пошук в історії проєкту</h3><dl><div><dt>Запит</dt><dd>Назви товарів</dd></div><div><dt>Рішення</dt><dd>Шукати лише в назвах</dd></div></dl></div></details>
+        <details name="view"><summary>Витрати</summary>
+          <div class="view-sample"><h3>Оцінка частки тижневих лімітів</h3><dl><div><dt>Поле пошуку</dt><dd>Claude Code · 2%</dd></div><div><dt>Пошук у каталозі</dt><dd>Codex · 1%</dd></div></dl></div></details>
+        <details name="view"><summary>Звіти</summary>
+          <div class="view-sample"><h3>Готово до злиття</h3><dl><div><dt>Перевірка</dt><dd>Пройдено</dd></div><div><dt>Pull request</dt><dd>Відкритий</dd></div></dl></div></details>
+    </div>
+  </section>
+  <section class="wrap lower" id="faq">
+    <h2>Запитання</h2>
+    <div class="faq">
+        <details><summary>Він сам мерджить pull request’и?</summary><p>Лише якщо ти це ввімкнеш. Мердж після успішного рев’ю за замовчуванням вимкнений: пайплайн завершується з відкритим pull request’ом, і оркестратор каже, що все готово.</p></details>
+        <details><summary>Чи потрібні і Claude Code, і Codex?</summary><p>Ні. Будь-який із них веде оркестратора й розробників. З обома один рушій пише код, а інший перевіряє. GitHub Copilot теж може вести окремих агентів.</p></details>
+        <details><summary>Що залишає мою машину?</summary><p>Дошка й усі розмови лишаються на твоїй машині, а агенти звертаються до своїх провайдерів як завжди. Сам Delegatus раз на добу надсилає анонімний сигнал встановлення: випадковий id, версію, ОС, архітектуру й тип встановлення. Вимикається в Налаштуваннях або через DELEGATUS_TELEMETRY=0.</p></details>
+        <details><summary>Скільки це коштує?</summary><p>Delegatus безкоштовний, з відкритим кодом під ліцензією MIT. Агенти працюють під твоїми власними акаунтами Claude, Codex і Copilot, у межах планів, які в тебе вже є.</p></details>
+        <details><summary>Це обхід умов Anthropic чи OpenAI?</summary><p>Ні. Delegatus запускає офіційні CLI Claude Code і Codex під твоїми власними акаунтами, так само як ти запустив би їх у терміналі. Він не ділиться доступом і не перепродує його. Умови й ліміти провайдера діють як завжди.</p></details>
+        <details><summary>Це Claude Code з новим обличчям?</summary><p>Роботу всередині роблять Claude Code і Codex. Delegatus додає те, що навколо них: оркестратора, який веде дошку задач, окремий worktree для кожної задачі, нового рев’юера лише для читання на кожен раунд, рішення, що чекають тебе на картці, і кожну розмову відкритою, з пошуком.</p></details>
+    </div>
+  </section>
   <section id="install" class="wrap install">
-    <div><h2>Встановити Delegatus</h2><p>Встановіть CLI через Bun і запустіть <code>delegatus</code>.</p></div>
-    <pre><code>bun add -g delegatus-cli</code></pre>
+    <div><h2>Встановити Delegatus</h2><p>Безкоштовно, з відкритим кодом. Офіційні CLI працюють на вашому комп’ютері під вашими обліковими записами.</p><p>Встановіть CLI через Bun і запустіть <code>delegatus</code>.</p></div>
+    <div class="command"><code>bun add -g delegatus-cli</code><button type="button" data-copy data-done="Скопійовано">Копіювати</button></div>
   </section>
   </main>
+  <footer class="wrap foot"><a class="brand" href="#top">Delegatus ↑</a>
+    <nav aria-label="Ресурси"><a href="https://ghub.io/delegatus-cli">GitHub</a>
+      <a href="../../../guide/README.md">Документація</a></nav></footer>
 </body>
 </html>
