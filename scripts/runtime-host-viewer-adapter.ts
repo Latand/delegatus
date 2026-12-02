@@ -1828,10 +1828,19 @@ async function promoteTarget(
   }
   if (handoff?.predecessor !== undefined && !(handoff.fenced && published)
     && !targetMatches(handoff.predecessor, current)) throw new Error("the predecessor changed after the host census");
+  const savedEpoch = handoff?.fenceEpoch;
+  if (savedEpoch !== undefined) {
+    const matches = published
+      ? initialAuthority?.epoch === savedEpoch + 1 && authorityMatchesRelease(initialAuthority, candidate)
+      : initialAuthority?.epoch === savedEpoch && initialAuthority.mode === "fencing" && initialAuthority.checkpoint
+        && initialAuthority.releaseRevision === current?.revision;
+    if (!matches) throw new Error("the saved host census belongs to another promotion fence");
+  }
   phase("fencing the current SQLite release");
-  const fence = current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
-    ? await fenceCurrentSqliteRelease(current.revision, candidate)
-    : null;
+  let fence: HotStateAuthority | null = null;
+  if (current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision) {
+    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate) : initialAuthority;
+  }
   if (handoff && current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     && (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint)) {
     throw new Error("the predecessor has no acknowledged host census fence");
@@ -1846,10 +1855,6 @@ async function promoteTarget(
     ) : handoff.census;
     handoff = { ...handoff, predecessor: current, census, fenced: true, ...(fence?.mode === "fencing" ? { fenceEpoch: fence.epoch } : {}) };
     writeDurableJson(handoffFile(candidate.container), handoff);
-  }
-  if (handoff?.fenceEpoch !== undefined && !published
-    && (fence?.mode !== "fencing" || fence.epoch !== handoff.fenceEpoch)) {
-    throw new Error("the saved host census belongs to another promotion fence");
   }
   const { publication } = switchTarget(candidate, "activate", undefined, fence, phase,
     handoff ? { previousTarget: current, previousAuthority: fence ?? initialAuthority } : undefined);

@@ -1122,6 +1122,14 @@ exit 1
     const recovered = await promote();
     expect(recovered.code, recovered.stderr).toBe(0);
     expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({
+      ...JSON.parse(saved), predecessor: { ...incumbent, hotStateBackend: HOT_STATE_BACKEND }, fenceEpoch: 17,
+    }));
+    const superseded = await promote();
+    expect(superseded.code).toBe(1);
+    expect(superseded.stderr).toContain("another promotion fence");
+    expect(superseded.authority).toEqual(recovered.authority);
+    expect(superseded.target).toEqual(recovered.target);
     fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ ...JSON.parse(saved), census: { hosts: {} } }));
     const refused = await promote();
     expect(refused.code).toBe(1);
