@@ -82,10 +82,12 @@ for file do
   fi
 done`;
 
-async function runHostReader(args: string[], signal: AbortSignal) {
+async function runHostReader(args: string[], signal: AbortSignal): Promise<string> {
+  // Next.js requires NODE_ENV on ProcessEnv, but this shell gets only PATH and LC_ALL.
+  const env: Record<string, string> = { PATH: "/usr/bin:/bin", LC_ALL: "C" };
   const { stdout } = await exec("/usr/bin/nsenter",
     ["--cgroup", "--no-fork", ...hostCommandArgs(1, "/bin/sh", args)],
-    { signal, encoding: "utf8", maxBuffer: 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } });
+    { signal, encoding: "utf8", maxBuffer: 1024 * 1024, env: env as NodeJS.ProcessEnv });
   return stdout;
 }
 
