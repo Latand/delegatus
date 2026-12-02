@@ -6,7 +6,7 @@ import path from "node:path";
 import { createManualProject } from "@/lib/projects/curation";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { resetProjectDirectoryCacheForTests } from "@/lib/scanner/projectDirectories";
-import { resolveSecretDestination } from "./destination";
+import { resolveSecretDestination, SecretDestinationOutsideRoots } from "./destination";
 import type { SecretRefusal } from "./types";
 
 let root: string;
@@ -186,6 +186,38 @@ function git(...args: string[]) {
   const result = Bun.spawnSync(["git", ...args], { cwd: folder, stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error("fixture Git command failed");
 }
+
+async function outsideRootsMessage(callerProject: string) {
+  try {
+    await resolveSecretDestination(callerProject, { kind: "file", path: "relative" });
+  } catch (error) {
+    if (error instanceof SecretDestinationOutsideRoots) return error.retryMessage();
+    throw error;
+  }
+  throw new Error("expected an outside-roots refusal");
+}
+
+test("the refusal scopes its example to the caller's repository and explains any required ignore rule", async () => {
+  git("init");
+  resetProjectDirectoryCacheForTests();
+  project = projectForCwd(folder)!;
+  const message = await outsideRootsMessage(project);
+  expect(message).toContain(JSON.stringify(folder));
+  expect(message).not.toContain(other);
+  expect(message).toContain('Add ".env.local"');
+  const filename = path.join(folder, ".env.local");
+  expect(message).toContain(JSON.stringify(filename));
+  await rejects(filename, "secret_destination_not_ignored");
+  fs.writeFileSync(path.join(folder, ".gitignore"), ".env.local\n");
+  expect((await file(filename)).destination.git).toBe("ignored");
+});
+
+test("a caller without a destination root gets the setup step and no other project's paths", async () => {
+  const message = await outsideRootsMessage("unregistered-project");
+  expect(message).toContain("Ask the operator to allow an existing folder");
+  expect(message).not.toContain(folder);
+  expect(message).not.toContain(other);
+});
 
 test("allows only ignored untracked files inside a worktree and never runs fsmonitor", async () => {
   git("init");
