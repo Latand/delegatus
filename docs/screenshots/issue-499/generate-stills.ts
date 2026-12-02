@@ -177,6 +177,28 @@ function msg(lang: StillLocale, key: keyof typeof en): string {
 }
 
 /**
+ * The dead-host recovery banner's copy as it last shipped. The banner was
+ * retired on 2026-12-01 and its strings left the dictionaries, so these
+ * historical frames keep their own frozen copy of it.
+ */
+export const RETIRED_DEAD_HOST_BANNER: Record<StillLocale, { title: string; body: string; respawn: string; attach: string; recheck: string }> = {
+  en: {
+    title: "Agent inactive · {since} — sending brings it back",
+    body: "Write and send as usual. Your message is saved first, text and images together, then the agent is started again and the message is delivered. Pending approvals expired. The controls below are optional.",
+    respawn: "Respawn conversation",
+    attach: "Open in terminal",
+    recheck: "Re-check",
+  },
+  uk: {
+    title: "Агент неактивний · {since} — надсилання поверне його",
+    body: "Пишіть і надсилайте як завжди. Повідомлення спершу зберігається цілком — і текст, і зображення, — потім агент запускається знову й повідомлення доставляється. Очікувані підтвердження застаріли. Елементи керування нижче — необовʼязкові.",
+    respawn: "Відновити розмову",
+    attach: "Відкрити в терміналі",
+    recheck: "Перевірити знову",
+  },
+};
+
+/**
  * The exact fixture shapes the browser harness mounts (harness.tsx): a
  * Viewer-launched codex conversation whose structured session is hosted,
  * dead, or not yet resolved. `evidence.test.ts` resolves these through
@@ -307,7 +329,7 @@ export function stillSvg(spec: StillSpec, manifest: CaptureManifest): string {
 
   // The banner and status copy come from the production dictionaries so the
   // committed frames can only show what the shipped UI says.
-  const bannerBody = wrap(msg(lang, "deadHost.body"), budget);
+  const bannerBody = wrap(RETIRED_DEAD_HOST_BANNER[lang].body, budget);
   const imagesReason = caps.controls.images.state === "disabled"
     ? wrap(msg(lang, caps.controls.images.reason as keyof typeof en), Math.max(20, Math.floor((cardWidth - 32) / 5.4)))
     : [];
@@ -341,7 +363,7 @@ export function stillSvg(spec: StillSpec, manifest: CaptureManifest): string {
   if (state === "dead-recovery") {
     rect(cardLeft, y, cardWidth, bannerH, dangerSoft);
     const since = lang === "en" ? "5m ago" : "5 хв тому";
-    text(cardLeft + 16, y + 22, msg(lang, "deadHost.title").replace("{since}", since), danger, 14, FONT, 700);
+    text(cardLeft + 16, y + 22, RETIRED_DEAD_HOST_BANNER[lang].title.replace("{since}", since), danger, 14, FONT, 700);
     let lineY = y + 42;
     for (const line of bannerBody) {
       text(cardLeft + 16, lineY, line, ink, 11, FONT, 500);
@@ -359,9 +381,9 @@ export function stillSvg(spec: StillSpec, manifest: CaptureManifest): string {
       return w;
     };
     // The three recovery controls the production banner offers (§5).
-    button(cardLeft + 16, lineY + 1, msg(lang, "deadHost.respawn"), true);
-    const attachW = button(cardLeft + 16, lineY + 39, msg(lang, "deadHost.attach"), false);
-    button(cardLeft + 16 + attachW + 10, lineY + 39, msg(lang, "deadHost.recheck"), false);
+    button(cardLeft + 16, lineY + 1, RETIRED_DEAD_HOST_BANNER[lang].respawn, true);
+    const attachW = button(cardLeft + 16, lineY + 39, RETIRED_DEAD_HOST_BANNER[lang].attach, false);
+    button(cardLeft + 16 + attachW + 10, lineY + 39, RETIRED_DEAD_HOST_BANNER[lang].recheck, false);
     y += bannerH;
   }
 

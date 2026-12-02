@@ -5675,14 +5675,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      never disagree about what the conversation is doing. Desktop passes no slot
      and keeps its plain send. */
   const phoneState = chatState(file);
-  /* Respawn answers to the HOST, not to the turn (#1487). A host stopped after
-     its turn settled is not a killed conversation — the bar reads «done» — but
-     it is still a conversation with nobody to send to, and its way back is the
-     same resume. */
-  const hostGone = file.proc === "killed";
   const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
   const slotKind = composerSlotKind({
-    killed: hostGone,
     offline: runtimeOffline && !contextOffline,
     working: phoneState === "working",
     hasDraft: composerHasDraft,
@@ -5714,47 +5708,19 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
   };
 
-  /* Respawn, the killed conversation's way back (§4.2). The conversation menu
-     leaves it here deliberately: with no agent there is nothing to send to, so
-     the send slot IS the recovery. Same durable `resume` the dead-host banner
-     uses, followed by the snapshot refresh that clears the killed state. */
-  const respawnAgent = async () => {
-    if (slotBusy) return;
-    setSlotBusy(true);
-    setStatus(null);
-    try {
-      const response = await fetch("/api/conversation-host", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "resume", path: file.path }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string };
-        setStatus({ kind: "err", text: body.error ?? t("deadHost.respawnFailed") });
-      } else {
-        await runtimeDependencies.refreshRuntime();
-      }
-    } catch {
-      setStatus({ kind: "err", text: t("deadHost.respawnFailed") });
-    } finally {
-      setSlotBusy(false);
-    }
-  };
-
   const SLOT: Record<ComposerSlotKind, { label: string; text?: string; onAct?: () => void }> = {
     /* `send` keeps the bar's own idle label — the surface decides whether this
        composer sends to an agent or launches one. */
     send: { label: spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent") },
     stop: { label: t("mobile2.composer.stop"), onAct: () => void stopTurn() },
     queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-    respawn: { label: t("mobile2.composer.respawnAria"), text: t("mobile2.composer.respawn"), onAct: () => void respawnAgent() },
   };
 
   /* The placeholder says what happens to what is typed, in the same words the
-     bar's meta line uses (§4.2's state table). */
-  const phonePlaceholder = hostGone
-    ? t(phoneState === "killed" ? "mobile2.composer.placeholderKilled" : "mobile2.composer.placeholderStopped")
-    : runtimeOffline
+     bar's meta line uses (§4.2's state table). A host that has gone keeps the
+     ordinary placeholder: the bar already says «done» or «stopped», and the
+     message is what brings the agent back (operator, 2026-12-01). */
+  const phonePlaceholder = runtimeOffline
       ? t(contextShown ? "composer.context.placeholderOffline" : "mobile2.composer.placeholderOffline")
       : phoneState === "held"
         ? t("mobile2.composer.placeholderHeld")
