@@ -13,6 +13,7 @@ import {
   keyboardInset,
   MOBILE_COMPOSER_CHROME_PX,
   MOBILE_COMPOSER_UNIT_CHROME_PX,
+  MOBILE_STAGED_STRIP_PX,
   mobileComposerCeiling,
   mobileComposerUnitMax,
   SEAT_TRANSCRIPT_FLOOR_PX,
@@ -123,6 +124,20 @@ describe("mobileComposerCeiling — the phone grow ceiling against the visible v
     /* Below ~200px visible the bar plus the unit's chrome is what binds, and
        the field gives up the difference. */
     expect(mobileComposerCeiling(180, 390)).toBe(180 - MOBILE_COMPOSER_CHROME_PX);
+  });
+
+  test("staged pictures in a box grown by their row leave the field its height; only the keyboard's edge takes the row off", () => {
+    /* 320 x 568 and 390 x 844, keyboard down: the box grows by the strip, so
+       the field's ceiling is what it was without pictures. */
+    for (const height of [568, 844]) {
+      expect(mobileComposerCeiling(height, height, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(mobileComposerCeiling(height, height));
+    }
+    /* A visible area too short for the field, the unit and the strip: the
+       strip sits above the keyboard too, so the field gives up that row. */
+    expect(mobileComposerCeiling(240, 568, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(240 - MOBILE_COMPOSER_CHROME_PX - MOBILE_STAGED_STRIP_PX);
+    expect(mobileComposerCeiling(240, 568)).toBe(240 - MOBILE_COMPOSER_CHROME_PX);
+    /* A strip never takes the field below one row. */
+    expect(mobileComposerCeiling(180, 390, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(44);
   });
 
   test("never collapses below one 44px tap-target row", () => {

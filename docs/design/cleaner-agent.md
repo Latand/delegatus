@@ -13,7 +13,13 @@ before the pressure observer finishes measuring its largest consumers. One
 async lease serializes passes across Viewer generations. A pass starts at
 most once per 15 minutes after the preceding pass finishes, including empty
 or interrupted passes. `LLV_CLEANER=dry-run` previews eligibility and
-`LLV_CLEANER=off` stops scheduling.
+`LLV_CLEANER=off` stops scheduling. Settings → General switches the cleaner off
+and on while the Viewer runs; the environment overrides the switch.
+
+A pass first reads the process inventory. When it cannot read every owner, it
+walks nothing further. A pass that removed nothing and failed waits 1 h, then
+4 h, 16 h and once a day; see
+[background maintenance](background-maintenance.md#back-off).
 
 The standing November 23 operator instruction grants automatic removal for
 three classes:

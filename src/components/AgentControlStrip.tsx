@@ -79,18 +79,19 @@ function StripButton({
 /** The mode chip — where the message goes (design §2 item 1). The `structured`
     surface renders no chip (issue #390): a structured host is the normal
     conversation shape, so the badge carried no routing information — the
-    remaining chips all do. */
+    remaining chips all do. A finished agent's (`dead`) neither: a message
+    goes to the same agent and brings it back by itself, and the header
+    already says it finished (operator, 2026-12-01). */
 function ModeChip({ t, surface }: { t: TFunction; surface: StripSurface }) {
   const face = (() => {
     switch (surface) {
       case "structured":
+      case "dead":
         return null;
       case "live-subagent":
         return { icon: <ArrowUpToLine className="h-3 w-3 shrink-0" aria-hidden />, label: t("composer.root"), title: t("composer.titleRelay") };
       case "resume":
         return { icon: <Play className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.resume"), title: t("composer.titleSpawnResumed") };
-      case "dead":
-        return { icon: <SquareTerminal className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.deadMode"), title: t("deadHost.body") };
       default:
         return { icon: <SquareTerminal className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.live"), title: t("branch.live") };
     }
@@ -588,13 +589,12 @@ export function useAgentControlActionsWith(
 function modeWord(t: TFunction, surface: StripSurface): string | null {
   switch (surface) {
     case "structured":
+    case "dead":
       return null;
     case "live-subagent":
       return t("composer.root");
     case "resume":
       return t("strip.resume");
-    case "dead":
-      return t("strip.deadMode");
     default:
       return t("strip.live");
   }

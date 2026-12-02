@@ -25,6 +25,7 @@ import path from "node:path";
 
 import type { Database as BunDatabase } from "bun:sqlite";
 
+import memoryProfileFormat from "../../../bin/memory-profile-format.json";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -137,9 +138,11 @@ export const MCP_TOOL_NAMES = [
   "publish_prototype_review",
   "resend_prototype_review_telegram",
   "read_prototype_review",
+  "legatus_decide",
   "request_secret",
   "read_secret_request",
   "dismiss_attention",
+  "set_form_deadline",
   "bridge_report",
   "bridge_directive",
   "get_orchestrator",
@@ -214,6 +217,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "request_attention",
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  "legatus_decide",
   /* Creates or withdraws a secret request the operator answers in Delegatus.
      A replayed clientRequestId answers the request the first call made. */
   "request_secret",
@@ -221,6 +225,8 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
      replayed clientRequestId must answer with the first result rather than
      clear again something that asked anew since. */
   "dismiss_attention",
+  /* Moves a form's answer deadline; a replay must answer the first write. */
+  "set_form_deadline",
   /* Appends to the durable bridge log, so a replayed clientRequestId must return
      the original receipt rather than append the report a second time. */
   "bridge_report",
@@ -4002,7 +4008,7 @@ export function createMcpToolService(
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
-              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
+              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4270,7 +4276,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "When an operator corrects a result or reveals a misunderstood task, call in that same turn with correction:true and lesson, naming the misread in why and the preventing practice in rule at the narrowest true level. This includes seat-relayed corrections. Any recorded stage conversation, including a clean or review role, may leave corrections before stage_report or after settlement; each call is independent of the closing request. A registered role conversation outside a pipeline may also leave corrections, using its server-attributed role and project. Correction calls carry no applied/misled measurements. New work alone needs no correction lesson.",
     "Rule: 20–300 normalized Unicode code points; why/none: 1–160. Rule and why each need at least 16 letters or digits after NFKC matching normalization (this counter does not rewrite stored Unicode spelling). Recommended rule/why targets: 240/120; hard maxima: 300/160. Whitespace is trimmed and collapsed. Omit unused role; null is invalid. A length refusal names the field and actual length: rewrite without losing provenance, then submit the corrected payload with a new key after the no-effect refusal.",
     "Any stage answer may include applied and misled, each up to five distinct exact ids of rules this attempt received: applied changed what you did; misled was wrong or stale. An id may appear in only one field. These measurements are optional and may accompany none, lesson, rewrite or problem.",
-    "A project's designated orchestrator seat may also call unasked, with lesson or rewrite, for a practice that can come back; a defect goes to a board task (create_task). While Delegatus memory is on, the operator's own root conversation may call unasked too, with lesson at scope project or machine or with rewrite of a rule it reads. Write no names of people, accounts, emails, tokens, ids or absolute paths.",
+    "A project's designated orchestrator seat may also call unasked, with lesson or rewrite, for a practice that can come back; a defect goes to a board task (create_task). While Delegatus memory is on, the operator's own root conversation may call unasked too, with lesson at scope project or machine or with rewrite of a rule it reads or a Legatus rule adopted from an operator form in this project. Write no names of people, accounts, emails, tokens, ids or absolute paths.",
     "Answer the lesson request after stage_report exactly once with rewrite {id, rule, why}, lesson {scope, role?, rule, why}, problem {statement, evidence}, or none (usual for a stage handed no findings; on a fix round, say why the class cannot recur).",
     "A new lesson must change what this role does on a different task and use the narrowest true level: own-role work here; every role in this project; or every role in every project on this machine. The curator alone widens role rules across projects.",
     "Rewrite an active rule this stage reads, keeping its id and level and a reversible version. A lesson is active immediately. Task narration belongs only in the stage report: a fixed identifier check refuses it and stores nothing.",
@@ -4306,12 +4312,14 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "A conversation target takes either its durable conversationId (resolved server-side to that conversation's current transcript, and the form to prefer because it survives resume and migration) or that transcript's path.",
     "A draft target also needs the top-level project argument; region and point accept intent \"show\" only. A rejected target names the kind it read and the fields that kind expects.",
   ].join(" "),
+  set_form_deadline: "For the current Legatus seat only. Set or move the answer deadline of a waiting local form Legatus can settle: questions only, exactly one recommended option per question, no native association and no question that needs the operator's own answer, while the installation's Legatus switch is on. at is an ISO 8601 instant between 5 minutes and 7 days from now; basis says in 1–300 characters why this deadline. At the deadline Legatus takes the recommended answers under its own name, unless the operator answered first. A timer the operator cancelled is refused until the operator restores it. The operator can add 30 minutes, cancel and restore.",
   publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Only the caller’s project is readable, as with read_prototype_review. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
   /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
   "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. path is absolute (~/ expands) and lies inside this project's folders or an operator-allowed folder; the parent directory must exist; inside a git work tree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
   read_secret_request: "Read secret requests: requestId reads one, otherwise your own requests newest first (state filter, limit 1–20). The project's orchestrator reads every request of its project. Answers carry the state, destination, purpose, times and, once saved, the value's length; never the value. A pending request past its expiry is recorded as expired by the read.",
-  read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id; decision.skipped:true means the operator took the recommendations, and an answer's skipped:true (no options) means the operator set that question aside as already decided or no longer relevant: do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact operator comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
+  read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id. Local decisions expose decision.decidedBy.kind (operator, member, agent, or legatus). decision.skipped:true means the author took the recommendations. An answer's skipped:true (no options) means the author set that question aside as already decided or no longer relevant; do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
+  legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Pass the full reviewId from the wake, with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
   dismiss_attention: [
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
     "Omit target to read exactly this project's Waiting-for-you panel, with each row's clear target and server evidence as hints. project defaults to your seat or maintenance run; the operator names one. Compact by default: 40 rows, 24 KB, nextCursor for more; kinds selects sources before reading; counts describe matching kinds. Reads use a 3.5-second gathering budget within the caller's deadline. partial:true names omissions, and countIsLowerBound means missing sources may add rows. Full evidence is available. Use a fresh clientRequestId for each observation.",
@@ -4637,9 +4645,22 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   github_app_connect: z.object({ clientRequestId: clientRequestIdSchema, repository: z.string().min(1).max(1024), owner: z.string().min(1).max(39).optional(),
     permissions: z.record(z.string().regex(/^[a-z][a-z_]{0,63}$/), z.enum(["read", "write"])).optional() }).strict(),
   pipeline_checks: z.object({ clientRequestId: clientRequestIdSchema, pipelineId: entityIdSchema, stageId: entityIdSchema.optional(), scope: z.enum(["stage", "lane", "project"]), execution: z.enum(["cloud", "local"]).nullable() }),
+  set_form_deadline: z.object({
+    clientRequestId: clientRequestIdSchema,
+    reviewId: z.string().regex(/^pr_[a-f0-9]{32}$/),
+    at: z.string().datetime({ offset: true }),
+    basis: z.string().min(1).max(1200),
+  }).strict(),
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
   read_prototype_review: z.object({ clientRequestId: clientRequestIdSchema.optional(), taskId: z.string().min(1).optional() }).strict(),
+  legatus_decide: z.object({
+    clientRequestId: clientRequestIdSchema,
+    reviewId: z.string().regex(/^pr_[a-f0-9]{32}$/),
+    answers: z.array(z.object({ questionId: z.string().min(1).max(40), options: z.array(z.number().int().min(0).max(5)).min(1).max(6) }).strict()).min(1).max(7).optional(),
+    skip: z.literal(true).optional(),
+    ruleId: z.string().regex(/^r_[a-f0-9]{16}$/).optional(),
+  }).strict().refine(value => (value.answers !== undefined) !== (value.skip === true), "provide either answers or skip:true"),
   request_secret: z.object({
     clientRequestId: clientRequestIdSchema,
     purpose: z.string().min(1).max(1200).optional().describe("What the secret is for, 1–300 characters, shown to the operator as your words. Required unless cancelRequestId."),
@@ -5672,6 +5693,9 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
     } },
     capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...MCP_TOOL_NAMES] } } },
   });
+  server.registerResource("memory-profile-format", "delegatus://memory-profile/format", {
+    mimeType: "application/json", description: "File layout and bounds for a private Delegatus memory profile.",
+  }, uri => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(memoryProfileFormat) }] }));
   // Codex code mode can forward the whole envelope to its model. Claude
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.

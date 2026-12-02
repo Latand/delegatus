@@ -7,7 +7,10 @@ import {
   candidatePerformanceTimings,
   type CandidatePerformanceEvidence,
 } from "./candidatePerformance";
-import { candidateTimingComparison, candidateTimingVector, type CandidateBreach, type CandidateTimingChange, type CandidateTimingVector } from "./candidatePerformanceMetrics";
+import {
+  CANDIDATE_CONFIRMATION_PAIRS, candidateTimingComparison, candidateTimingVector,
+  type CandidateBreach, type CandidateTimingChange, type CandidateTimingPair, type CandidateTimingVector,
+} from "./candidatePerformanceMetrics";
 
 export const CANDIDATE_ARTIFACT_CHECK = "candidate-performance-evidence";
 export const CANDIDATE_ARTIFACT_WORKFLOW = ".github/workflows/candidate-performance.yml";
@@ -78,7 +81,7 @@ interface CandidateArtifactRefusal {
   detail: string;
   retryAfter?: string;
 }
-export type CandidateArtifactVerdict = { state: "pass"; evidence: CandidateArtifactEvidence } | CandidateArtifactRefusal;
+export type CandidateArtifactVerdict = { state: "pass"; evidence: CandidateArtifactEvidence; notes: CandidateTimingChange[] } | CandidateArtifactRefusal;
 
 type Fields = Record<string, unknown>;
 function fields(value: unknown): Fields {
@@ -128,7 +131,7 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
     || quota.cpus !== 4 || quota.memoryGiB !== 12 || quota.network !== "none"
     || ["runnerImage", "cpuModel", "kernel", "docker", "bun", "chromium"].some(key => typeof conditions[key] !== "string")) malformed("conditions");
   const attempts = evidence.attempts;
-  if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 5 || attempts.some(value => {
+  if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 3 + CANDIDATE_CONFIRMATION_PAIRS * 4 || attempts.some(value => {
     const item = fields(value);
     return !["initial", "confirmation-base", "confirmation-candidate"].includes(String(item.phase))
       || typeof item.startedAt !== "string" || !finite(item.durationMs)
@@ -196,6 +199,27 @@ export function candidateArtifactAttemptBreaches(report: CandidatePerformanceEvi
   return kinds;
 }
 
+/** A spoiled member discards its entire pair. Adjacent phases bind each
+ * candidate reading to a distinct measurement of the base on the same runner. */
+export function artifactTimingPairs(attempts: readonly CandidateArtifactAttempt[]): CandidateTimingPair[] {
+  const clean = (attempt: CandidateArtifactAttempt) => !attempt.spoiled && !attempt.breaches.length
+    && attempt.load && !candidateLoadSignals(attempt.load, "ci").length;
+  const pairs: CandidateTimingPair[] = [];
+  for (let index = 1; index < attempts.length; index++) {
+    const base = attempts[index - 1]!;
+    const candidate = attempts[index]!;
+    if (base.phase === "confirmation-base" && candidate.phase === "confirmation-candidate"
+      && base.timings && candidate.timings && clean(base) && clean(candidate)) {
+      pairs.push({ base: base.timings, candidate: candidate.timings });
+    }
+  }
+  return pairs;
+}
+
+export function candidateArtifactRegressionDetail(regressions: readonly CandidateTimingChange[]): string {
+  return `confirmed artifact regression: ${regressions.map(({ metric, base, candidate }) => `${metric} ${candidate}ms against ${base}ms`).join(", ")}`;
+}
+
 export function candidateArtifactVerdict(
   evidence: CandidateArtifactEvidence, binding: CandidateArtifactBinding,
 ): CandidateArtifactVerdict {
@@ -209,8 +233,8 @@ export function candidateArtifactVerdict(
   if (scenario.version < CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION) {
     return refuse(`artifact evidence measured scenario ${scenario.version}; this release accepts ${CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION} or later`);
   }
-  if (verdict !== "pass") return refuse(evidence.detail);
-  if (!final) return refuse("passing artifact evidence has no final measurement");
+  if (verdict !== "pass" && verdict !== "regression") return refuse(evidence.detail);
+  if (!final) return refuse("artifact evidence has no final measurement");
   const report = candidatePerformanceEvidence(final.report);
   if (!report.ok || !report.measurements) return refuse(report.detail ?? "the artifact scenario refused the release");
   if (report.scenario?.id !== scenario.id || report.scenario.version !== scenario.version
@@ -225,17 +249,32 @@ export function candidateArtifactVerdict(
     return refuse("artifact final measurement has no matching clean attempt");
   }
   const metrics = candidatePerformanceTimings(report.measurements);
-  const { flags, regressions } = candidateTimingComparison(metrics, base?.timings ?? null, confirmation ? {
-    base: confirmation.base.timings, candidate: confirmation.candidate.timings,
-  } : undefined);
-  if (flags.length && (!confirmation || [confirmation.base, confirmation.candidate].some(run => candidateLoadSignals(run.load, "ci").length)
-    || flags.some(({ metric }) => !Object.hasOwn(confirmation.base.timings, metric) || !Object.hasOwn(confirmation.candidate.timings, metric)))) {
-    return refuse("artifact timing flags lack a clean paired confirmation");
+  const pairs = artifactTimingPairs(evidence.attempts);
+  const { flags, regressions, notes } = candidateTimingComparison(metrics, base?.timings ?? null, pairs);
+  if (flags.length && (!confirmation || pairs.length !== CANDIDATE_CONFIRMATION_PAIRS
+    || pairs.some(pair => flags.some(({ metric }) => !Object.hasOwn(pair.base, metric) || !Object.hasOwn(pair.candidate, metric))))) {
+    return refuse("artifact timing flags lack three clean paired measurements");
   }
   if (regressions.length) {
     return refuse(`artifact timing regression: ${regressions.map(item => `${item.metric} ${item.candidate} ms against ${item.base} ms`).join(", ")}`);
   }
-  return { state: "pass", evidence: { ...evidence, final: { ...final, report } } };
+  if (verdict === "regression") {
+    for (const attempt of evidence.attempts) {
+      const breach = attempt.breaches.find(({ kind }) => !attempt.spoiled || kind === "state" || kind === "scenario");
+      if (breach) return refuse(breach.text);
+    }
+    // An older producer could refuse an absolute-line overrun after one clean pair.
+    // Only reconsider timing observations traceable to the raw readings.
+    if (!confirmation || !pairs.some(pair =>
+      JSON.stringify(pair.base) === JSON.stringify(confirmation.base.timings)
+      && JSON.stringify(pair.candidate) === JSON.stringify(confirmation.candidate.timings))) return refuse(evidence.detail);
+    const stored = evidence.comparison.regressions;
+    const backedByReadings = stored.every(change => change && change.base !== null
+      && Object.hasOwn(confirmation.base.timings, change.metric) && Object.hasOwn(confirmation.candidate.timings, change.metric)
+      && notes.some(note => note.metric === change.metric && note.base === change.base && note.candidate === change.candidate));
+    if (!stored.length || !backedByReadings || evidence.detail !== candidateArtifactRegressionDetail(stored).slice(0, 2_000)) return refuse(evidence.detail);
+  }
+  return { state: "pass", evidence, notes };
 }
 
 export function candidateArtifactExternalId(producer: CandidateArtifactProducer): string {
@@ -252,8 +291,9 @@ export async function candidateArtifactGitHub(
   fetcher: typeof fetch, repository: string, route: string, token?: string, body?: object,
 ): Promise<unknown> {
   if (!/^[a-z\d_.-]+\/[a-z\d_.-]+$/i.test(repository) || !route.startsWith("/")) throw new Error("invalid artifact repository");
-  const response = await fetcher(`https://api.github.com/repos/${repository}${route}`, {
-    redirect: "error",
+  let url = `https://api.github.com/repos/${repository}${route}`;
+  const options: RequestInit = {
+    redirect: body ? "error" : "manual",
     signal: AbortSignal.timeout(15_000),
     headers: {
       accept: "application/vnd.github+json",
@@ -262,7 +302,19 @@ export async function candidateArtifactGitHub(
       ...(body ? { "content-type": "application/json" } : {}),
     },
     ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
-  });
+  };
+  let response = await fetcher(url, options);
+  for (let hops = 0; !body && [301, 302, 303, 307, 308].includes(response.status); hops++) {
+    const location = response.headers.get("location");
+    const target = location ? URL.parse(location, url) : null;
+    await response.body?.cancel();
+    if (hops >= 3 || ![301, 307, 308].includes(response.status) || !target
+      || target.protocol !== "https:" || target.host !== "api.github.com" || target.username || target.password) {
+      throw new Error("GitHub artifact redirect refused");
+    }
+    url = target.href;
+    response = await fetcher(url, options);
+  }
   if (!response.ok) {
     const reset = Number(response.headers.get("x-ratelimit-reset"));
     const retryAfter = (response.status === 403 || response.status === 429) && reset > 0 && reset < 8.64e12
@@ -332,6 +384,9 @@ export async function readCandidateArtifactEvidence(
     if (workflow.status !== "completed") return { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${producer.runId})` };
     if (evidence.verdict === "pass" && (check.conclusion !== "success" || workflow.conclusion !== "success")) {
       return refusal("claimed a pass without a successful producer run");
+    }
+    if (evidence.verdict === "regression" && (check.conclusion !== "failure" || workflow.conclusion !== "failure")) {
+      return refusal("reported a regression with inconsistent producer conclusions");
     }
     return candidateArtifactVerdict(evidence, binding);
   } catch (error) {
