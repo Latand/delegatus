@@ -150,7 +150,7 @@ export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, lead, c
           {lead}
           <span className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
         </span>
-      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
+      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
       {children}
       <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
     </button>

@@ -34,6 +34,7 @@ function denied(check: string): never {
 // member's reach. Project tools resolve every supplied identity before receipts.
 const PROJECT_TOOLS = new Set([
   "grant_agent_browser_access",
+  "set_form_deadline",
   "spawn_agent", "send_message", "message_receipt", "create_task", "update_task", "create_pipeline", "pipeline_action", "pipeline_checks",
   "stage_report", "leave_lesson", "link_task_to_pipeline", "list_conversations", "search_transcripts", "search_memory", "get_conversation", "conversation_deliverability",
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
@@ -92,7 +93,7 @@ export function withWorkspaceMcpFence(
       replayed: false, code: "workspace_forbidden", error: `workspace access denied (${check})`, retryable, details: { check, retryable } });
     const boardRead = tool === "list_tasks" || tool === "list_pipelines";
     try {
-      if (ROUTE_FENCED_TOOLS.has(tool)) {
+      if (ROUTE_FENCED_TOOLS.has(tool) && !(tool === "read_prototype_review" && input.reviewId !== undefined)) {
         const replay = await service.replayTool?.(tool, input, context);
         if (replay) return replay;
       }

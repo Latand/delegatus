@@ -3,7 +3,8 @@ import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { orchestratorSeatFor } from "./seats";
 import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { existingTeamStore } from "@/lib/team/store";
-import { workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
+import { agentRegistry } from "@/lib/agent/registry";
+import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { projectAliasKeys } from "@/lib/projects/aliases";
 
 export function localLegatusProject(): string | null {
@@ -30,15 +31,32 @@ export function legatusSeatProjectAccess(seat: NonNullable<ReturnType<typeof cur
   return seat.workspace ? workspacePrincipalAccess(seat.workspace) : () => true;
 }
 
+/** Resolve both the designation and its current grant at the point of use. */
+export function legatusSeatForProject(conversationId: string | null, project: string) {
+  const seat = currentLegatusSeat(conversationId);
+  return seat && legatusSeatProjectAccess(seat)(project) ? seat : null;
+}
+
+/** An adopted conversation may retain a launch restriction of its own. */
+export function legatusConversationPrincipal(seat: NonNullable<ReturnType<typeof currentLegatusSeat>>, store = existingTeamStore()) {
+  return conversationWorkspacePrincipal(id => id.startsWith("conversation_")
+    ? agentRegistry().conversation(id as `conversation_${string}`) : agentRegistry().conversationForPath(id), seat.conversationId, store);
+}
+
 /** Candidate project keys for a bounded agenda query; null means installation-wide. */
 export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof currentLegatusSeat>>): readonly string[] | null {
-  if (!seat.workspace) return null;
   const store = existingTeamStore();
-  if (!store) return [];
-  const member = store.member(seat.workspace.memberId);
-  if (member?.status !== "active") return [];
-  if (member.role === "owner") return null;
-  const access = workspacePrincipalAccess(seat.workspace, store);
-  return [...new Set(workspaceScope(store, seat.workspace.memberId).projectFilter.allowed
-    .filter(access).flatMap(projectAliasKeys))];
+  const principal = legatusConversationPrincipal(seat, store);
+  let reachable: Set<string> | null = null;
+  for (const binding of [principal, seat.workspace]) {
+    if (!binding) continue;
+    if (!store) return [];
+    const scope = workspaceScope(store, binding.memberId);
+    if (binding.workspaceId === MEMBER_WORKSPACE_SET && scope.owner) continue;
+    const projects = binding.workspaceId === MEMBER_WORKSPACE_SET ? scope.projectFilter.allowed
+      : scope.workspaces.find(workspace => workspace.id === binding.workspaceId)?.projects ?? [];
+    const allowed: string[] = projects.filter(project => scope.canAct(project) && (!reachable || reachable.has(project)));
+    reachable = new Set(allowed);
+  }
+  return reachable ? [...new Set([...reachable].flatMap(projectAliasKeys))] : null;
 }

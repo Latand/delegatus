@@ -42,7 +42,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "done.sweep" | "done.media" | "done.frame-source" | "secret-requests.sweep"
   | "seat-tick.prepare" | "seat-tick.liveness" | "seat-tick.children" | "seat-tick.reports" | "seat-tick.worker-asks" | "seat-tick.rule-reports" | "seat-tick.check" | "seat-tick.payload" | "seat-tick.audit"
   | "state.document" | "tasks.proactive.admission"
-  | "memory.search" | "memory.open" | "memory.local-profile"
+  | "memory.search" | "memory.open" | "memory.local-profile" | "memory.profile.sync"
   | "codex.protocol-admission" | "codex.cli-update" | "mcp.page-cursors"
   | "worktrees.discovery" | "worktrees.candidate" | "worktrees.accounting"
   | "pipelines.controller-job" | "pipelines.provisioning" | "pipelines.controller-lane" | "pipelines.controller-schedule" | "pipelines.publication-recovery"

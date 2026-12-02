@@ -817,8 +817,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       const repoStripe = provisioningStripe(commonDir);
       const repository = checkout && await lock("repo", repoStripe);
       const checkoutResource = `checkout:${checkoutStripe}`, repoResource = `repo:${repoStripe}`;
-      const queuedProvisioningOwner = (tx: StateBoundedTransaction<Pipeline>, resource: string) => {
-        const head = tx.provisioningWaitHead(resource);
+      const queuedProvisioningOwner = (tx: StateBoundedTransaction<Pipeline>, head: string | undefined) => {
         if (!head || head === id) return undefined;
         const owner = tx.get(head)?.provisioningJob;
         if (!validProvisioningRecord(owner)) return undefined;
@@ -839,7 +838,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       };
       if (!repository) {
         const resource = checkout ? repoResource : checkoutResource;
-        const owner = await withProvisioningCheckpoint(tx => queuedProvisioningOwner(tx, resource), 500);
+        const owner = await withProvisioningCheckpoint(tx => queuedProvisioningOwner(tx, tx.provisioningWaitHead(resource)), 500);
         throw waitTurn(resource, owner);
       }
       const admitted = { ...slot, executionDeadlineAt: clock.wallMs() + EXECUTION_MS,
@@ -847,7 +846,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       await write((current, tx) => {
         for (const resource of [checkoutResource, repoResource]) {
           const head = tx.provisioningWaitHead(resource);
-          if (head && head !== id) throw waitTurn(resource, queuedProvisioningOwner(tx, resource));
+          if (head && head !== id) throw waitTurn(resource, queuedProvisioningOwner(tx, head));
         }
         const now = clock.wallMs();
         executionStop = clock.monotonicMs() + EXECUTION_MS;

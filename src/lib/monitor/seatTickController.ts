@@ -1804,8 +1804,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     }) };
   const text = payload.text;
   if (renderedVerdict.kind === "wake") {
+    renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
-      renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
       renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true,
         after: seatTickCatchUpItemCursor(payload.items.at(-1)!) };
     }

@@ -123,7 +123,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v72 routes bounded operations directly and gives urgent work a supported speed.
 // v73 also records that the release switch pauses queued requests.
 // v74 asks for secrets with request_secret and never in chat.
-export const ORCHESTRATOR_PROMPT_VERSION = 74;
+// v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
+export const ORCHESTRATOR_PROMPT_VERSION = 75;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -326,7 +327,7 @@ Each time you are seated, Delegatus sends a read-only board pass after your firs
 export const ORCHESTRATOR_REPORTS_AND_PROJECTS_HEADING = "## Delegatus bug reports, and work for another project";
 
 /** Prepare automatically; ask once for approval of the exact public text. */
-const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
+const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
 
 /**
  * Two rules every seat carries (#2518), delivered like the sections above so
@@ -351,6 +352,8 @@ export const ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE = `${ORCHESTRATOR_REPOR
 ${ORCHESTRATOR_BUG_REPORT_RULE}
 Other projects: send_message_to_orchestrator; tasks, pipelines, spawns and worker messages need an explicit operator request quoted in crossProjectRequest.
 get_orchestrator lists linkedSeats. Coordinate production and shared locks via send_message_to_orchestrator with machine named.`;
+
+const SHIPPED_OPERATOR_REPORT_RULE = ORCHESTRATOR_BUG_REPORT_RULE.replace("After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link.", "Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link.");
 
 /** The v56-v60 rule upgrades before a new intent; pending retries retain it. */
 const SHIPPED_PREPARATION_CONSENT_RULE = "When a Delegatus tool misbehaves (an error, tools that contradict each other, a launch refused for a reason that looks wrong), ask the operator in a decision form (publish_prototype_review, no taskId) whether you may file an issue. On yes: spawn_agent role issue-reporter with what you saw, read its preview back (issue_report show), put that exact title and body in chat and ask in a form whether to publish it, passing the approvalForm show answers unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option, then give the link. A no or an edit returns to the reporter and needs a new yes. Never file one another way.";
@@ -784,7 +787,7 @@ const DELIVERED_DIRECTIVES: readonly { markers: readonly string[]; directive: st
   { markers: [ORCHESTRATOR_BOARD_REPORT_HEADING], directive: ORCHESTRATOR_BOARD_REPORT_DIRECTIVE },
   /* These rules are required for every seat. A heading or partial custom
      wording cannot establish that both contracts were delivered. */
-  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
+  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE), ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_OPERATOR_REPORT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
   { markers: [ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE], directive: ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE },
 ];
 
@@ -880,6 +883,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   const rule13 = WORKING_RULES_SHORT.split("\n").find((line) => line.startsWith("13. "))!;
   mandate = mandate.split(`${oldRule13} ${OPERATOR_CORRECTION_RULE}`).join(rule13);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = mandate.split(oldRule13).join(rule13);
+  mandate = mandate.split(SHIPPED_OPERATOR_REPORT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_PREPARATION_CONSENT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_WORKING_RULE_16).join(WORKING_RULE_16);
   for (const previous of SHIPPED_HOW_WORK_RUNS_OPENINGS) {

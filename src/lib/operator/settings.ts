@@ -4,7 +4,7 @@ import path from "node:path";
 import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
-import { FileTransactionBusyError, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, withFileTransaction, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 
 /*
  * The operator's own settings, installation-wide (docs/design/orchestrator-reports.md §4.2).
@@ -251,11 +251,22 @@ export interface OperatorSettingsUpdate {
 export function updateOperatorSettings(update: OperatorSettingsUpdate, now: string = new Date().toISOString()): OperatorSettings | null {
   /* Under the file's lock, which an install transfer holds while it writes
      the same file, so neither loses the other's value. */
-  try { return withFileTransactionSync(settingsFile(), "operator settings are busy", () => { cache.invalidate(); return updateLocked(update, now); }); }
+  try { return withFileTransactionSync(settingsFile(), "operator settings are busy", () => updateLocked(update, now)); }
   catch (error) { if (error instanceof FileTransactionBusyError) return null; throw error; }
 }
 
+/** Browser writes can queue behind a transfer. Resolve the update and its author after admission. */
+export async function updateOperatorSettingsFromRequest(resolve: () => OperatorSettingsUpdate): Promise<OperatorSettings | null> {
+  try {
+    return await withFileTransaction(settingsFile(), "operator settings are busy", () => updateLocked(resolve(), new Date().toISOString()));
+  } catch (error) {
+    if (error instanceof FileTransactionBusyError) return null;
+    throw error;
+  }
+}
+
 function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSettings | null {
+  cache.invalidate();
   let parsed: Partial<OperatorSettingsFile>;
   try { parsed = readCurrentSettingsFile(); }
   catch { return null; }
