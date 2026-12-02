@@ -35,6 +35,7 @@ import { requestRestart } from "./launcher";
 import { detectMode, productionModePorts } from "./mode";
 import { sameProcess } from "./pid";
 import { procBackend } from "@/lib/proc";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 import { SelfUpdateService, type ServiceDeps } from "./service";
 import { registryAdmissionEvidence, sessionClaimsOpenTurn, type OwnerlessReading, type OwnerReading, type QuietPorts, type TailReading } from "./quiet";
 import { readWorkOffThread } from "./workReads";
@@ -597,6 +598,7 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
   const port = Number(env.PORT);
   return {
     now: () => Date.now(),
+    protectedWork: checkoutWorkEvidence(),
     env,
     dir,
     remote,

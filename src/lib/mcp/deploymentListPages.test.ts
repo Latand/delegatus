@@ -219,6 +219,22 @@ test("a checkout install's named lookup keeps answering from its ledger", async 
     .toEqual({ deploymentId: "checkout-2", deployment: expect.objectContaining({ deploymentId: "checkout-2", phase: "succeeded" }) });
 });
 
+test("named and listed compact native receipts preserve serving success and the separate work verdict", async () => {
+  const state = await installViewer("checkout");
+  const row = checkoutRow(1);
+  row.protectedWork = { state: "needs_decision", owed: 1, givenUp: 0, recovered: 2, cutAt: row.createdAt,
+    deadlineAt: row.updatedAt, settledAt: row.updatedAt, inventory: "self-update/protected-work/checkout-1.json",
+    items: [{ conversationId: "conversation_owed", hostKey: "codex:owed", stage: null, state: "owed",
+      owner: "structured startup", reason: "Continuation still owed" }] };
+  writeCheckoutLedger(state, [row]);
+  const bindings = viewerMcpBindings();
+  const expected = { deploymentId: row.deploymentId, phase: "succeeded", terminal: true, protectedWork: row.protectedWork };
+  expect(await bindings.deployment_status({ deploymentId: row.deploymentId, compact: true, clientRequestId: "work-named" }))
+    .toMatchObject({ deployment: expected });
+  expect(await bindings.deployment_status({ compact: true, clientRequestId: "work-list" }))
+    .toMatchObject({ deployments: [expected] });
+});
+
 test("an unreadable checkout ledger is named as unavailable, never as malformed pagination", async () => {
   const state = await installViewer("checkout");
   fs.writeFileSync(path.join(state, "self-update", "deployments.json"), "{ torn");

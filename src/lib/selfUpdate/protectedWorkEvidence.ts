@@ -1,0 +1,169 @@
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
+import { agentRegistry } from "@/lib/agent/registry";
+import { loadFlow } from "@/lib/flows/store";
+import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
+import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
+import { redactBounded } from "@/lib/monitor/redact";
+import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
+  type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
+import type { WorkEvidence, WorkObservation } from "./protectedWork";
+import type { CutIdentity, WorkRow } from "./protectedWorkInventory";
+
+type EvidencePorts = {
+  hosts(): CutIdentity[];
+  pipelines(): readonly Pipeline[];
+  pipeline(id: string): Pipeline | null;
+  flow?: typeof loadFlow;
+  cuts(conversation: string): InterruptionObligation[];
+  delivered(conversation: string, key: string): boolean;
+  recognitionComplete(hostKey: string): boolean;
+  retained?(row: Readonly<WorkRow>): boolean;
+};
+
+const durable: EvidencePorts = {
+  hosts: () => agentRegistry().deploymentHostTurns(),
+  pipelines: loadPipelinesForList,
+  pipeline: findPipelineRecord,
+  flow: loadFlow,
+  cuts: conversation => recipientInterruptionEvidence(interruptionObligationDirectory(agentRegistry().filename), [conversation]).records,
+  delivered: (conversation, key) => {
+    const receipt = agentRegistry().deliveryAdmissionForKey(conversation, key);
+    return receipt.outcome === "admitted" && receipt.state === "delivered";
+  },
+  retained: row => {
+    if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
+    const entry = agentRegistry().hostEntry(row.hostKey);
+    const host = entry?.structuredHost;
+    return !!entry && !!host?.process?.startIdentity && host.kind === "codex-app-server"
+      && (entry.status === "live" || entry.status === "idle") && codexSocketPath(host.endpoint) !== null
+      && entry.claimEpoch > row.claimEpoch && host.writerClaimEpoch === entry.claimEpoch
+      && sameRecordedProcessIdentity(host.process, row.process);
+  },
+  recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
+};
+
+function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
+  let identities: CutIdentity[] = [];
+  const errors: string[] = [];
+  try { identities = ports.hosts(); }
+  catch { errors.push("Host cut inventory is unreadable"); }
+  try {
+    const hosts = new Map(identities.filter(item => item.conversationId).map(item => [item.conversationId, item]));
+    for (const lane of ports.pipelines()) {
+      if (lane.state !== "running" || !lane.cursor) continue;
+      const run = lane.runs.find(run => run.stageId === lane.cursor!.stageId);
+      const attempt = run?.attempts.findLast(candidate => !candidate.historical);
+      if (!run || !attempt || attempt.paneId || attempt.executionRuntime === "cloud"
+        || !["running", "reviewing"].includes(attempt.state) || attempt.report) continue;
+      const stage = { pipelineId: lane.id, stageId: run.stageId, attempt: attempt.n };
+      const host = attempt.conversationId ? hosts.get(attempt.conversationId) : undefined;
+      if (host && (!host.stage || host.stage.pipelineId === stage.pipelineId && host.stage.stageId === stage.stageId
+        && (host.stage.attempt === null || host.stage.attempt === stage.attempt))) {
+        host.stage = stage;
+        host.owner = "pipeline controller";
+        host.watching = false;
+      } else {
+        identities.push({ conversationId: attempt.conversationId, stage, hostKey: null, claimEpoch: null,
+          turnRef: null, watching: false, owner: "pipeline controller" });
+      }
+    }
+  } catch { errors.push("Stage cut inventory is unreadable"); }
+  identities.sort((a, b) => JSON.stringify([a.conversationId, a.hostKey, a.stage]).localeCompare(JSON.stringify([b.conversationId, b.hostKey, b.stage])));
+  return { identities, ...(errors.length ? { inventoryError: errors.join(". ") } : {}) };
+}
+
+const recovered = (reason: string) => ({ state: "recovered" as const, reason, watching: false });
+const givenUp = (reason: string) => ({ state: "given_up" as const, reason, watching: false });
+
+function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number): WorkObservation | null {
+  const stage = row.stage!;
+  const lane = ports.pipeline(stage.pipelineId);
+  const attempts = lane?.runs.find(run => run.stageId === stage.stageId)?.attempts;
+  const attempt = attempts?.find(candidate => candidate.n === stage.attempt);
+  if (!attempt || row.conversationId && attempt.conversationId !== row.conversationId) return null;
+  const inWindow = (at?: string | null) => !!at && Date.parse(at) >= cutAt && Date.parse(at) < next;
+  if (inWindow(attempt.report?.at) || attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt reported its outcome");
+  const delivered = (candidate: PipelineStageAttempt, key?: string) =>
+    !!key && !!candidate.conversationId && ports.delivered(candidate.conversationId, key);
+  for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
+    const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
+    if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
+  }
+  const link = attempt.restartRecovery;
+  if (link?.replacementAttempt != null && inWindow(link.requestedAt)) {
+    const successor = attempts?.find(candidate => candidate.n === link.replacementAttempt
+      && candidate.restartRecovery?.replacedAttempt === attempt.n && candidate.restartRecovery.bootId === link.bootId);
+    if (successor?.report || successor?.launchId && delivered(successor, `spawn_${successor.launchId}`)) {
+      return recovered(`Replacement attempt ${successor.n} received its turn`);
+    }
+    return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
+  }
+  if (lane?.state === "closed" || attempt.state === "needs_decision") return givenUp("The stage controller requires an operator decision");
+  return null;
+}
+
+function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number, successor: boolean): WorkObservation {
+  const stage = row.stage && stageOutcome(ports, row, cutAt, next);
+  if (stage?.state) return stage;
+  if (row.reviewer && row.reviewer.round !== null) {
+    const round = ports.flow?.(row.reviewer.flowId)?.rounds.find(candidate => candidate.n === row.reviewer!.round);
+    if (round?.verdict && round.reviewedAt && Date.parse(round.reviewedAt) >= cutAt && Date.parse(round.reviewedAt) < next) {
+      return recovered("The review flow recorded the interrupted round's verdict");
+    }
+  }
+  if (!row.conversationId) return stage ?? { reason: "No conversation binding for the captured work" };
+  const sameTurn = ports.cuts(row.conversationId).filter(cut => cut.reason !== "account-guard"
+    && cut.conversationId === row.conversationId
+    && (row.hostKey ? cut.hostKey === row.hostKey && cut.claimEpoch === row.claimEpoch
+      : !!row.stage && cut.stage?.pipelineId === row.stage.pipelineId
+        && cut.stage.stageId === row.stage.stageId && cut.stage.attempt === row.stage.attempt)
+    && (!row.process || !cut.owner || sameRecordedProcessIdentity(row.process, cut.owner))
+    && (!row.stage || !cut.stage || row.stage.pipelineId === cut.stage.pipelineId
+      && row.stage.stageId === cut.stage.stageId && row.stage.attempt === cut.stage.attempt)
+    && (!row.turnRef || !cut.turnRef || cut.turnRef === row.turnRef));
+  const atCut = sameTurn.filter(cut => Date.parse(cut.recordedAt) >= cutAt && Date.parse(cut.recordedAt) < next);
+  let matching = row.obligationId ? sameTurn.filter(cut => cut.id === row.obligationId) : atCut;
+  // Startup can explicitly hand a release obligation to the checkout merger
+  // cut for that same process. Follow that recorded handoff only in this cut.
+  if (matching.some(cut => cut.resolution === "the checkout cut accounts for this predecessor")) {
+    const checkout = atCut.filter(cut => cut.boundary.startsWith("checkout-merger:") && !!cut.owner && !!row.process
+      && sameRecordedProcessIdentity(row.process, cut.owner));
+    if (checkout.length === 1) matching = checkout;
+  }
+  if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
+  const cut = matching[0];
+  if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
+  if (!cut && row.watching && successor && row.hostKey && ports.recognitionComplete(row.hostKey)) {
+    return { state: "not_interrupted", reason: "Startup found no interruption for the idle predecessor" };
+  }
+  if (!cut) return stage ?? { reason: row.obligationId ? "The bound interruption record is unavailable"
+    : row.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn" };
+  const identity = { obligationId: cut.id, watching: false, stage: row.stage ?? cut.stage ?? null,
+    owner: cut.stage ? "pipeline controller" as const : row.owner };
+  if (cut.state === "delivered" && !cut.resolution?.includes("compacted")) {
+    return { ...identity, ...recovered("The interruption continuation was delivered") };
+  }
+  if (cut.state === "failed") return { ...identity, ...givenUp(redactBounded(cut.resolution ?? "The interruption continuation failed", 160)) };
+  if (cut.state === "discharged") {
+    if (cut.resolution === STAGE_CUT_RESOLUTION) return { ...identity, owner: "pipeline controller", reason: stage?.reason ?? "Awaiting the stage controller's replacement" };
+    if (cut.resolution === REVIEWER_CUT_RESOLUTION) return { ...identity, owner: "review flow", reason: "Awaiting the review flow's replacement" };
+    if (["a newer message already resumed the conversation", "the captured merger turn settled", "its pipeline stage is already settled"].includes(cut.resolution ?? "")) {
+      return { ...identity, ...recovered(cut.resolution!) };
+    }
+    if (cut.resolution === "a newer cut of this conversation owes its one continuation" || cut.resolution === "the checkout cut accounts for this predecessor") {
+      return { ...identity, reason: cut.resolution };
+    }
+    // Discharge can mean expiration, an explicit stop or a superseded generation.
+    return { ...identity, ...givenUp(redactBounded(cut.resolution ?? "", 160) || "The recovery owner discharged the interruption") };
+  }
+  if (ports.delivered(row.conversationId, cut.id)) return { ...identity, ...recovered("The interruption continuation was delivered") };
+  if (cut.state === "delivered") return { ...identity, reason: "Delivery evidence was compacted before arrival could be confirmed" };
+  return { ...identity, reason: stage?.reason ?? (cut.state === "submitted" ? "Continuation queued without confirmed delivery" : "Continuation still owed") };
+}
+
+export function checkoutWorkEvidence(ports = durable): WorkEvidence {
+  return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor) };
+}

@@ -3348,6 +3348,34 @@ test("a seat's settled deploy is gathered, and one requested past the backlog bo
   expect(ledgerReads).toEqual(["deploy-fresh"]);
 });
 
+test("the requesting seat receives one deploy wake with the separate protected-work decision", async () => {
+  const id = "checkout-seat-work";
+  const revision = "c".repeat(40);
+  const at = new Date(NOW - 60_000).toISOString();
+  const work: import("@/lib/runtime/contracts").DeploymentWorkVerdict = {
+    state: "observing", cutAt: at, deadlineAt: at, settledAt: null, owed: 2, recovered: 1, givenUp: 0,
+    items: [], inventory: `self-update/protected-work/${id}.json`,
+  };
+  const ports = sources({ pipelines: [], seatDeployments: caller => caller === CONVERSATION
+    ? [{ deploymentId: id, project: PROJECT, conversationId: caller, requestedAt: at, revision }] : [],
+    deployment: () => ({ state: "ok", value: { deploymentId: id, phase: "succeeded", terminal: true,
+      protectedWork: work, error: null, revision, updatedAt: at } as import("@/lib/runtime/contracts").ViewerDeploymentStatus }),
+  });
+  const state = withCursor(0, { lastWakeAt: new Date(NOW - 10 * 60_000).toISOString() });
+  const check = (current: SeatTickProjectState) => gatherSeatTickInput(PROJECT, current, DEFAULT_SEAT_TICK_POLICY, ports);
+  expect((await check(state)).settledDeploys).toEqual([]);
+  work.state = "needs_decision";
+  work.settledAt = at;
+  const input = await check(state);
+  const decision = seatTickDecision(input);
+  expect(decision.verdict).toMatchObject({ kind: "wake", items: expect.arrayContaining([expect.objectContaining({
+    kind: "deploy", id, label: expect.stringContaining("2 still owed"), deploy: expect.objectContaining({ phase: "succeeded", error: null }),
+  })]) });
+  const plan = seatTickWakeCommitPlan(decision.verdict, { fingerprint: input.changeFingerprint, eventsThrough: 0 })!;
+  expect(plan.announcedDeploys).toEqual([id]);
+  expect((await check(seatTickWakeCommit(decision.state, plan, NOW))).settledDeploys).toEqual([]);
+});
+
 test("a child this seat launched with notices on is marked, one launched by someone else or opted out is not (spawn-completion-notice §6)", async () => {
   const fixture = childRegistry("launcher-notice");
   const launch = (title: string, launcher: { conversationId: string; notify: boolean } | null, transport: "structured" | "tmux" = "structured") => {

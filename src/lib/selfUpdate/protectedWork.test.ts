@@ -1,0 +1,337 @@
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { compactDeployment } from "@/lib/mcp/compactAnswers";
+import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
+import { structuredRestartFixture } from "@/lib/runtime/startupRecipient.fixture";
+import { initializeRecipientInterruptionIndex, interruptionObligationStore, recipientInterruptionEvidence,
+  STAGE_CUT_RESOLUTION } from "@/lib/runtime/interruptionObligations";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { ApplyController } from "./apply";
+import { checkoutDeployments, saveCheckoutDeployment } from "./deployments";
+import type { LauncherRecord } from "./launcher";
+import { CheckoutWorkObserver, type WorkEvidence } from "./protectedWork";
+import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
+
+const start = Date.parse("2026-12-01T10:00:00Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+const roots: string[] = [];
+const observers: CheckoutWorkObserver[] = [];
+// The real journal uses wall time when pruning settled interruption records.
+beforeEach(() => setSystemTime(new Date(start)));
+afterEach(() => {
+  setSystemTime();
+  for (const observer of observers.splice(0)) observer.stop();
+  for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
+});
+
+function host(n: number): CutIdentity {
+  return { conversationId: `conversation_worker_${n}`, hostKey: `codex:host-${n}`, turnRef: `turn-${n}`,
+    claimEpoch: 5, stage: null, owner: "structured startup", watching: false };
+}
+
+function fixture(hosts: CutIdentity[], clock = { now: start }) {
+  const root = mkdtempSync(join(tmpdir(), "deploy-work-"));
+  roots.push(root);
+  const dir = join(root, "self-update"), cuts = join(root, "interruption-obligations");
+  mkdirSync(dir);
+  const deliveries = new Set<string>();
+  const stages: Pipeline[] = [];
+  const evidence = checkoutWorkEvidence({
+    hosts: () => structuredClone(hosts), pipelines: () => stages,
+    pipeline: id => stages.find(row => row.id === id) ?? null,
+    cuts: conversation => recipientInterruptionEvidence(cuts, [conversation]).records,
+    delivered: (conversation, key) => deliveries.has(JSON.stringify([conversation, key])),
+    recognitionComplete: () => true,
+  });
+  const reader = (source = evidence) => {
+    const observer = new CheckoutWorkObserver(dir, source, () => clock.now);
+    observers.push(observer);
+    return observer;
+  };
+  const writer = reader();
+  const status = (id: string) => checkoutDeployments(dir, clock.now).find(row => row.deploymentId === id)!;
+  const inventory = (id: string): WorkInventory => JSON.parse(readFileSync(join(root, status(id).protectedWork!.inventory), "utf8"));
+  const deploy = (id: string, rollback = false) => {
+    const apply = new ApplyController(dir, (deployment, mode) => writer.capture(deployment, mode));
+    const revision = "a".repeat(40);
+    saveCheckoutDeployment(dir, { deploymentId: id, idempotencyKey: id, requestedRevision: revision, revision, revisionNumber: 1,
+      phase: "admitted", terminal: false, error: null, health: [], candidate: null, previous: null, owner: { pid: 1, startIdentity: "start" },
+      createdAt: iso(clock.now), updatedAt: iso(clock.now), mcpRuntime: { candidate: null, previous: null, health: [], publications: [] } });
+    const launcher = { launcher: { pid: 5, startIdentity: "7", relaunch: 1, state: "healthy" }, releasePointer: join(dir, "pointer.json"),
+      requestFile: join(dir, "request-install.json"), web: { state: "healthy", revision: "aaaaaaa" },
+      runtimeHost: { state: "healthy", revision: "aaaaaaa" } } as LauncherRecord;
+    apply.begin(launcher, revision, "seat", id);
+    apply.patch({ state: "switching", switchedAt: iso(clock.now) });
+    const successor = new ApplyController(dir);
+    const error = rollback ? { kind: "fell-back" as const, revision: "aaaaaaa", detail: "The candidate failed to start" } : null;
+    expect(successor.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId, error } }, true, clock.now))
+      .toBe(rollback ? "failed" : "done");
+  };
+  const record = (n: number, patch: { claimEpoch?: number; answeredBy?: string; stage?: CutIdentity["stage"]; boundary?: string } = {}) => {
+    const item = host(n);
+    return interruptionObligationStore(cuts).record({
+      engine: "codex", conversationId: `conversation_worker_${n}`, path: join(root, `host-${n}.jsonl`),
+      hostKey: item.hostKey!, claimEpoch: item.claimEpoch, turnRef: item.turnRef, owner: null, seat: null,
+      checkpoint: { lastEventAt: clock.now, lastEventKind: "item" }, boundary: `cut-${clock.now}`,
+      reason: "viewer-restart", recordedAt: iso(clock.now), ...patch,
+    }).obligation;
+  };
+  return { hosts, clock, root, dir, cuts, record, evidence, writer, reader, status, inventory, deploy, stages,
+    deliver: (conversation: string, key: string) => deliveries.add(JSON.stringify([conversation, key])) };
+}
+
+test("a native switch with no interrupted turns carries an empty inventory through serving settlement", () => {
+  const f = fixture([]);
+  f.deploy("checkout-empty");
+  const receipt = f.status("checkout-empty");
+  expect(receipt).toMatchObject({ phase: "succeeded", terminal: true,
+    protectedWork: { state: "recovered", owed: 0, recovered: 0, givenUp: 0, items: [] } });
+  expect(f.inventory(receipt.deploymentId).rows).toEqual([]);
+  expect(compactDeployment(receipt).protectedWork).toEqual(viewerDeploymentSummary(receipt).protectedWork);
+});
+
+test("the cut reads a live registry generation and retains a separate stage with no registered host", () => {
+  const f = fixture([]);
+  const { registry, sessionId, conversation } = structuredRestartFixture(f.root, "claude");
+  try {
+    const key = `claude:${sessionId}`;
+    const before = registry.hostEntry(key)!;
+    registry.upsert({ ...before, status: "live", structuredHost: { ...before.structuredHost!, activeTurnRef: "active-turn" } });
+    f.hosts.push(...registry.deploymentHostTurns());
+    f.stages.push({ id: "missing-host", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
+      { stageId: "build", attempts: [{ n: 1, state: "running", conversationId: "conversation_lost" }] },
+    ] } as Pipeline);
+    f.deploy("checkout-identities");
+    const rows = f.inventory("checkout-identities").rows;
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual(expect.objectContaining({ conversationId: conversation.id, hostKey: key,
+      claimEpoch: before.claimEpoch, turnRef: "active-turn", watching: false }));
+    expect(rows).toContainEqual(expect.objectContaining({ conversationId: "conversation_lost", hostKey: null,
+      stage: { pipelineId: "missing-host", stageId: "build", attempt: 1 }, owner: "pipeline controller" }));
+    expect(registry.hostEntry(key)?.structuredHost?.activeTurnRef).toBe("active-turn");
+  } finally { registry.close(); }
+});
+
+test("several agents recover through their own delivered obligations and same-key receipts", async () => {
+  const f = fixture([host(1), host(2), host(3)]);
+  const id = "checkout-recovered";
+  f.deploy(id);
+  f.clock.now += 100;
+  const first = f.record(1), second = f.record(2), third = f.record(3);
+  const store = interruptionObligationStore(f.cuts);
+  store.update(first.id, { state: "delivered", resolvedAt: iso(f.clock.now), resolution: "delivered" });
+  store.update(second.id, { state: "submitted", operationId: "continuation-two" });
+  store.update(third.id, { state: "discharged", resolution: "a newer message already resumed the conversation", resolvedAt: iso(f.clock.now) });
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.deliver(first.conversationId, second.id);
+  const observer = f.reader();
+  observer.start();
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "observing", recovered: 2, owed: 1 });
+  f.deliver(second.conversationId, second.id);
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 3, owed: 0, settledAt: iso(f.clock.now) });
+  expect(f.inventory(id).rows.map(row => row.obligationId)).toEqual([first.id, second.id, third.id]);
+});
+
+test("seven pending hosts share one deadline, with a bounded receipt and every identity retained", async () => {
+  const f = fixture(Array.from({ length: 8 }, (_, n) => host(n)));
+  const id = "checkout-census";
+  f.deploy(id);
+  const finishedAt = f.status(id).updatedAt;
+  f.clock.now += 1;
+  for (let n = 0; n < 8; n++) {
+    const cut = f.record(n);
+    if (!n) f.deliver(cut.conversationId, cut.id);
+  }
+  await initializeRecipientInterruptionIndex(f.cuts);
+  let reads = 0;
+  const observer = f.reader({ ...f.evidence, read(...args) { reads++; return f.evidence.read(...args); } });
+  observer.start();
+  await observer.sample();
+  f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+  const deadlineRead = f.status(id);
+  expect(deadlineRead.protectedWork?.state).toBe("needs_decision");
+  await observer.sample();
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", updatedAt: finishedAt, terminal: true,
+    protectedWork: { recovered: 1, owed: 7, givenUp: 0, settledAt: iso(f.clock.now) } });
+  expect(f.status(id).protectedWork).toEqual(deadlineRead.protectedWork);
+  expect(reads).toBe(8);
+  expect(f.status(id).protectedWork?.items).toHaveLength(4);
+  expect(f.inventory(id).rows.map(row => row.conversationId)).toEqual(f.hosts.map(row => row.conversationId));
+  expect(f.inventory(id).rows.slice(1).every(row => row.state === "owed" && row.reason === "Continuation still owed")).toBe(true);
+});
+
+test("an agent and a pending replacement remain named with reasons and recovery owners at the deadline", async () => {
+  const f = fixture([host(1), host(2)]);
+  const stage = { pipelineId: "lane", stageId: "build", attempt: 1 };
+  const attempt = { n: 1, state: "running", conversationId: host(2).conversationId } as PipelineStageAttempt;
+  const replacement = { n: 2, state: "pending", restartRecovery: { bootId: "boot", requestedAt: iso(start + 1), lastRecordAt: null, replacedAttempt: 1 } } as PipelineStageAttempt;
+  const run = { stageId: "build", attempts: [attempt] };
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [run] } as Pipeline);
+  f.deploy("checkout-owed");
+  f.clock.now++;
+  f.record(1);
+  f.record(2, { stage, answeredBy: STAGE_CUT_RESOLUTION });
+  await initializeRecipientInterruptionIndex(f.cuts);
+  attempt.restartRecovery = { bootId: "boot", requestedAt: iso(f.clock.now), lastRecordAt: null, replacementAttempt: 2 };
+  run.attempts.push(replacement);
+  const observer = f.reader();
+  observer.start();
+  await observer.sample();
+  f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+  await observer.sample();
+  expect(f.status("checkout-owed").protectedWork).toMatchObject({ state: "needs_decision", owed: 2, items: [
+    { conversationId: host(1).conversationId, owner: "structured startup", reason: "Continuation still owed" },
+    { conversationId: host(2).conversationId, stage, owner: "pipeline controller", reason: "Replacement attempt 2 has no confirmed delivery" },
+  ] });
+  replacement.conversationId = "conversation_successor";
+  replacement.launchId = "successor";
+  f.deliver(replacement.conversationId, "spawn_successor");
+  await observer.sample();
+  expect(f.status("checkout-owed").protectedWork?.owed).toBe(2);
+});
+
+test("a later switch cannot claim the earlier cut or donate its replacement to the first inventory", async () => {
+  const f = fixture([host(1)]);
+  const first = "checkout-first", next = "checkout-next";
+  f.deploy(first);
+  f.clock.now++;
+  const firstCut = f.record(1);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.clock.now++;
+  f.hosts[0] = { ...host(1), claimEpoch: 6 };
+  f.deploy(next);
+  f.clock.now++;
+  const later = f.record(1, { claimEpoch: 6 });
+  f.deliver(later.conversationId, later.id);
+  const cold = f.reader();
+  cold.start();
+  await cold.sample();
+  expect(f.status(first).protectedWork).toMatchObject({ state: "observing", owed: 1 });
+  expect(f.inventory(first).rows[0].obligationId).toBe(firstCut.id);
+  expect(f.status(next).protectedWork).toMatchObject({ state: "recovered", recovered: 1 });
+  f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+  await cold.sample();
+  expect(f.status(first).protectedWork?.state).toBe("needs_decision");
+});
+
+test("a switch admitted during an observation fences the stale result even with the same host and turn", async () => {
+  const f = fixture([host(1)]);
+  const first = "checkout-incumbent", next = "checkout-successor";
+  f.deploy(first);
+  f.clock.now++;
+  await initializeRecipientInterruptionIndex(f.cuts);
+  let admitNext = true;
+  const reader = f.reader({ ...f.evidence, read(...args) {
+    if (admitNext) {
+      admitNext = false;
+      f.deploy(next);
+      f.clock.now++;
+      const later = f.record(1);
+      f.deliver(later.conversationId, later.id);
+    }
+    return f.evidence.read(...args);
+  } });
+  reader.start();
+  await reader.sample();
+  expect(f.inventory(first).rows[0]).toMatchObject({ state: "owed", obligationId: null });
+  await reader.sample();
+  expect(f.status(next).protectedWork?.state).toBe("recovered");
+  expect(f.inventory(first).rows[0]).toMatchObject({ state: "owed", obligationId: null });
+});
+
+test("a confirmed replacement and a permanently refused continuation retain distinct outcomes", async () => {
+  const f = fixture([host(1), host(2)]);
+  const stage = { pipelineId: "lane", stageId: "build", attempt: 1 };
+  const attempt = { n: 1, state: "running", conversationId: host(2).conversationId } as PipelineStageAttempt;
+  const run = { stageId: "build", attempts: [attempt] };
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [run] } as Pipeline);
+  f.deploy("checkout-mixed");
+  f.clock.now++;
+  const refused = f.record(1);
+  interruptionObligationStore(f.cuts).update(refused.id, { state: "failed", resolution: "Recipient refused the continuation", resolvedAt: iso(f.clock.now) });
+  f.record(2, { stage, answeredBy: STAGE_CUT_RESOLUTION });
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const link = { bootId: "boot", requestedAt: iso(f.clock.now), lastRecordAt: null };
+  attempt.restartRecovery = { ...link, replacementAttempt: 2 };
+  run.attempts.push({ n: 2, conversationId: "conversation_replacement", launchId: "replacement",
+    restartRecovery: { ...link, replacedAttempt: 1 } } as PipelineStageAttempt);
+  f.deliver("conversation_replacement", "spawn_replacement");
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status("checkout-mixed")).toMatchObject({ phase: "succeeded", protectedWork: { state: "needs_decision", recovered: 1,
+    owed: 0, givenUp: 1, items: [
+      { conversationId: host(1).conversationId, state: "given_up", owner: "structured startup", reason: "Recipient refused the continuation" },
+      { stage, state: "recovered", owner: "pipeline controller", reason: "Replacement attempt 2 received its turn" },
+    ] } });
+});
+
+test("a replacement observer in a new process resumes the saved census and exhausts only the remaining time", async () => {
+  const f = fixture([host(1), host(2)]);
+  const id = "checkout-reboot";
+  f.deploy(id);
+  f.clock.now += PROTECTED_WORK_BUDGET_MS / 2;
+  const recovered = f.record(1), lost = f.record(2);
+  f.deliver(recovered.conversationId, recovered.id);
+  interruptionObligationStore(f.cuts).update(lost.id, { state: "submitted", operationId: "queued" });
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const observer = f.reader();
+  observer.start();
+  await observer.sample();
+  observer.stop();
+  // Recover the durable detail write even if the previous Viewer exited before
+  // publishing its compact verdict.
+  writeFileSync(join(f.dir, "protected-work.json"), "{}");
+  expect(checkoutDeployments(f.dir, start + PROTECTED_WORK_BUDGET_MS)[0].protectedWork)
+    .toMatchObject({ state: "needs_decision", recovered: 1, owed: 1 });
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    const { CheckoutWorkObserver } = await import("./src/lib/selfUpdate/protectedWork");
+    const dir = process.argv[1], now = Number(process.argv[2]);
+    const observer = new CheckoutWorkObserver(dir, {
+      capture() { throw Error("unexpected second capture"); },
+      read() { throw Error("unexpected late sample"); }
+    }, () => now);
+    observer.start(); await observer.sample(); observer.stop();
+  `, f.dir, String(start + PROTECTED_WORK_BUDGET_MS)], { cwd: join(import.meta.dir, "../../.."),
+    env: { ...process.env, HOME: f.root, XDG_CONFIG_HOME: f.root, LLV_STATE_DIR: dirname(f.dir), TMPDIR: f.root }, timeout: 10_000 });
+  expect(child.stderr.toString()).toBe("");
+  expect(child.exitCode).toBe(0);
+  expect(f.inventory(id)).toMatchObject({ settledAt: iso(start + PROTECTED_WORK_BUDGET_MS), rows: [
+    { obligationId: recovered.id, state: "recovered" }, { obligationId: lost.id, state: "owed" },
+  ] });
+  expect(f.status(id).protectedWork).toMatchObject({ state: "needs_decision", recovered: 1, owed: 1 });
+});
+
+test("a failed census is a decision, and a late observation cannot certify recovery", async () => {
+  const f = fixture([host(1)]);
+  const unreadable = f.reader({ ...f.evidence, capture() { throw Error("unavailable"); } });
+  expect(unreadable.capture("checkout-unreadable")).toMatchObject({ state: "needs_decision", inventoryError: expect.any(String) });
+  f.deploy("checkout-late");
+  const late: WorkEvidence = { ...f.evidence, read() {
+    f.clock.now += PROTECTED_WORK_BUDGET_MS;
+    return { state: "recovered", reason: "delivered" };
+  } };
+  const reader = f.reader(late);
+  reader.start();
+  await reader.sample();
+  expect(f.status("checkout-late")).toMatchObject({ phase: "succeeded", protectedWork: { state: "needs_decision", owed: 1 } });
+});
+
+test("a rollback keeps its original serving verdict and still settles its interrupted turn", async () => {
+  const f = fixture([host(1)]);
+  f.deploy("checkout-rollback", true);
+  f.clock.now++;
+  const cut = f.record(1);
+  f.deliver(cut.conversationId, cut.id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status("checkout-rollback")).toMatchObject({ phase: "rolled-back", terminal: true,
+    error: "The candidate failed to start", protectedWork: { state: "recovered", recovered: 1 } });
+});

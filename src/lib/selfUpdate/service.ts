@@ -63,6 +63,7 @@ import { checkoutDeploymentByIdempotencyKey, checkoutDeployments, saveCheckoutDe
 import { firstError, runGit } from "./git";
 import { comparePackageVersions, manualInstallRoot, PackageRunner, packageRoot, packageVersion, registryRevision } from "./package";
 import { installAction, launcherService, runInstallAction, type ServiceRecovery } from "./actions";
+import { CheckoutWorkObserver, type WorkEvidence } from "./protectedWork";
 import { ApplyController, writeAtomic } from "./apply";
 import { rememberedStartIdentity } from "./pid";
 import { LAUNCHER_RECORD_ENV, type ModeDecision } from "./mode";
@@ -96,6 +97,7 @@ export interface RunnerPort {
 
 export interface ServiceDeps {
   now(): number;
+  protectedWork?: WorkEvidence;
   env: Readonly<Record<string, string | undefined>>;
   /** `<state>/self-update`. */
   dir: string;
@@ -258,11 +260,13 @@ export class SelfUpdateService {
   private admittedWork: { gateId: string; ids: Set<string> } | null = null;
   private autoBlockers: QuietBlockers | null = null;
   private readonly greenReader: NonNullable<ServiceDeps["green"]>;
+  private readonly protectedWork?: CheckoutWorkObserver;
   private observedWork: ObservedWork | null = null;
 
   constructor(private readonly deps: ServiceDeps) {
     this.disabledByAdmin = (deps.env.DELEGATUS_DISABLE_SELF_UPDATE ?? deps.env.LLV_DISABLE_SELF_UPDATE) === "1";
-    this.apply = new ApplyController(deps.dir);
+    this.protectedWork = deps.protectedWork && new CheckoutWorkObserver(deps.dir, deps.protectedWork, deps.now);
+    this.apply = new ApplyController(deps.dir, this.protectedWork && ((id, mode) => this.protectedWork!.capture(id, mode)));
     this.recoverReadyApply = this.apply.current?.state === "ready";
     this.auto = readAuto(join(deps.dir, "auto.json"));
     this.greenReader = deps.green ?? new GreenReader();
@@ -326,6 +330,7 @@ export class SelfUpdateService {
 
   /** Called only by the release-owning web process after its fence is active. */
   startAuto(): void {
+    this.protectedWork?.start();
     this.stopPressureSweep ??= registerDiskPressureSweep("releases", () => { void this.retentionTick(); });
     this.stopCleanerSweep ??= registerCleanerReleaseSweep(id => this.retainForCleaner(id));
     if (this.autoTimer) return;
@@ -2187,7 +2192,8 @@ export class SelfUpdateService {
         const at = new Date(this.deps.now()).toISOString();
         saveCheckoutDeployment(this.deps.dir, { deploymentId, idempotencyKey: request.idempotencyKey, requestedRevision: requestedRevision ?? target, revision: target,
           phase: alreadyServing ? "succeeded" : "admitted", terminal: alreadyServing, candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
-          health: [], error: null, ...(alreadyServing ? { servingProgress: "Already serving the requested revision; nothing was restarted." } : {}),
+          health: [], error: null, ...(alreadyServing && this.protectedWork ? { protectedWork: this.protectedWork.capture(deploymentId, "no-restart") } : {}),
+          ...(alreadyServing ? { servingProgress: "Already serving the requested revision; nothing was restarted." } : {}),
           owner: { pid: record.launcher.pid, startIdentity: record.launcher.startIdentity }, createdAt: at, updatedAt: at, revisionNumber: 1 });
         try { if (!alreadyServing) {
           const started = this.startCheckout(record, revision, "seat", deploymentId);
@@ -2682,6 +2688,7 @@ export class SelfUpdateService {
   }
 
   stop(): void {
+    this.protectedWork?.stop();
     this.stopPressureSweep?.(); this.stopPressureSweep = undefined;
     this.stopCleanerSweep?.(); this.stopCleanerSweep = undefined;
     this.stopped = true;

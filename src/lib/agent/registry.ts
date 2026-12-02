@@ -7715,6 +7715,29 @@ export class AgentRegistry {
     });
   }
 
+  /** Native switch inventory. Read host generations, turns and membership in
+      one indexed snapshot while the old Viewer still owns the apply. */
+  deploymentHostTurns() {
+    return this.readKeyed(file => registryRowsMatching(file, "entries", "status", [...LIVE_CHILD_HOST_STATES])
+      .filter(entry => entry.structuredHost)
+      .map(entry => {
+        const hostKey = sessionKeyId(entry.key);
+        const conversation = registryConversationsForEntryKey(file, hostKey).find(row =>
+          !row.supersededBy && row.engine === entry.key.engine && row.generations.at(-1)?.id === entry.key.sessionId);
+        const membership = conversation && file.memberships[conversation.id];
+        const pipeline = membership?.find(row => row.kind === "pipeline");
+        const reviewer = membership?.find(row => row.kind === "flow" && row.role === "reviewer");
+        const stage = pipeline ? { pipelineId: pipeline.containerId, stageId: pipeline.stageId, attempt: pipeline.round } : null;
+        return { conversationId: conversation?.id ?? null, hostKey, claimEpoch: entry.claimEpoch,
+          process: entry.structuredHost!.process ? { ...entry.structuredHost!.process } : null,
+          turnRef: entry.structuredHost!.activeTurnRef, stage,
+          ...(reviewer ? { reviewer: { flowId: reviewer.containerId, round: reviewer.round } } : {}),
+          watching: !!conversation && conversation.turn.state !== "busy" && !entry.structuredHost!.activeTurnRef,
+          owner: stage ? "pipeline controller" as const : reviewer
+            ? "review flow" as const : ["codex", "claude"].includes(entry.key.engine) ? "structured startup" as const : "operator" as const };
+      }), { skipColdKeyInitialization: true });
+  }
+
   /** Current credential identity for the seat's stdio MCP heartbeat. */
   seatMcpReceipt(conversationId: string): { spawnCapabilityDigest: string; createdAt: string; viewerMcpTransport: "stdio" | "http" | null } | null {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) {
