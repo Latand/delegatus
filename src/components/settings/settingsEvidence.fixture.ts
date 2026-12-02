@@ -159,12 +159,12 @@ if (SETTINGS_SCENE === "voice-tools-one") tools = { ...tools, servers: { drive: 
 const keyed = voice.keySource !== "missing";
 const feature = (name: string, effective: string, ids: string[], over: Record<string, unknown> = {}) => ({
   feature: name, requested: effective, effective, held: false, available: true, lockedBy: null,
-  options: ids.map((id) => ({ id, available: id === "openai" || id === "api" ? keyed : id !== "soniox" })), ...over,
+  options: ids.map((id) => ({ id, available: id === "openai" || id === "api" ? keyed : id !== "soniox" && id !== "chatgpt-plan" })), ...over,
 });
 let services = [
-  feature("asks", "openrouter", ["openrouter", "openai"]),
-  feature("memory", "openrouter", ["openrouter", "openai"]),
-  feature("rules", "openrouter", ["openrouter", "openai"]),
+  feature("asks", "openrouter", ["openai", "chatgpt-plan", "openrouter"]),
+  feature("memory", "openrouter", ["openai", "chatgpt-plan", "openrouter"]),
+  feature("rules", "openrouter", ["openai", "chatgpt-plan", "openrouter"]),
   feature("dictation", "chatgpt", ["local", "chatgpt", "elevenlabs", "soniox", "openai"]),
   feature("read", "elevenlabs", ["elevenlabs", "soniox", "fishaudio", "openai"]),
   feature("voice", String(voice.backend === "api" ? "api" : "codex"), ["codex", "api"]),
@@ -263,7 +263,7 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     if (write) services = services.map((state) => state.feature === body.feature ? { ...state, requested: String(body.provider), effective: String(body.provider), held: false } : state);
     return json({ openaiKey: voice.keySource, features: services });
   }
-  if (url.pathname === "/api/memory/settings") return json({ enabled: true, reasons: [], capUsd: 5, spentUsd: 1.2, month: "2026-11", counts: { delivered: 8, decisions: 12 } });
+  if (url.pathname === "/api/memory/settings") return json({ enabled: true, reasons: [], provider: "openrouter", keySource: "file", capUsd: 5, spentUsd: 1.2, month: "2026-11", counts: { delivered: 8, decisions: 12 } });
   if (url.pathname === "/api/operator/worker-limit") return json({ machine: { value: 12 }, project: { key: "atlas", value: null, effective: 12, source: "machine" }, running: { here: 2, machine: 5 } });
   return null;
 }

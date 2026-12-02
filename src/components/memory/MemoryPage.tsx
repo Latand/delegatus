@@ -5,13 +5,16 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { memoryBlocked, memoryTone, money, monthName, monthResets, type MemoryTone, type MemoryView } from "@/components/headerMenu/headerMenuModel";
 import { onServiceSettled, openKeys } from "@/components/keys/openKeys";
 import { SwitchRow } from "@/components/settings/settingsRows";
-import { useLocale } from "@/lib/i18n";
+import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
+import { KEY_PROVIDER_NAME } from "@/lib/keys/shared";
+import type { MemoryTurnReason } from "@/lib/memory/viewTypes";
 
 /* Shared memory as a row of the header's menu
    (docs/design/header-menu.md): the row says its state as a word beside a
    coloured dot, and one step in is a page with the per-project switch, what
    blocks memory and how to lift that, and the month in three numbers with the
-   rest behind Details. A missing OpenRouter key opens «Keys» on that key
+   rest behind Details. Any usable key or sign-in serves memory; only when
+   there is none does one quiet line name the choices, with the way to «Keys»
    (docs/design/keys-settings.md §4). Everything is read from and written to
    the product's own `/api/memory/settings`. */
 
@@ -140,13 +143,31 @@ export function MemoryStateWord({ short = false, size = "menu" }: { short?: bool
 }
 
 
-const ACT = {
-  menu: "h-7 rounded-[7px] border border-border bg-card px-2.5 text-[11.5px] font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
-  sheet: "min-h-11 rounded-[8px] border border-border bg-card px-3.5 text-body font-semibold text-primary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
-} as const;
 /* The Settings window's rows: 20 px in from the window's edge, 16 on the sheet, the muted line at the rows' size. */
 const PAD = { menu: "px-5", sheet: "px-4" } as const;
 const LINE = { menu: "text-ui leading-snug", sheet: "text-label leading-snug" } as const;
+
+/* What the page says about the last message. The other reasons are either
+   said by the page's own state (off, nothing set up, the cap, another
+   release) or old news by now, so they draw nothing. */
+const LAST_TURN: Partial<Record<MemoryTurnReason, MessageKey>> = {
+  delivered: "memory.last.delivered", prepared: "memory.last.prepared", unconfirmed: "memory.last.unconfirmed",
+  noCandidates: "memory.last.noCandidates", noMatches: "memory.last.noMatches",
+  timeout: "memory.last.timeout", candidateTimeout: "memory.last.candidateTimeout",
+  failed: "memory.last.failed", cancelled: "memory.last.cancelled", invalidTurn: "memory.last.invalidTurn",
+  unprovenOrigin: "memory.last.unprovenOrigin", ledgerPending: "memory.last.ledgerPending", memorySource: "memory.last.memorySource",
+};
+
+/** The switch's line names who the next message goes to; before that is known, only what memory does. */
+function explains(t: TFunction, provider: MemoryView["provider"]): string {
+  if (provider === "chatgpt-plan") return t("memoryPage.plan.explains");
+  return provider ? t("memoryPage.explains", { provider: KEY_PROVIDER_NAME[provider] }) : t("openaiServices.what.memory");
+}
+
+const LINK = {
+  menu: "min-h-6 self-start font-semibold text-primary underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+  sheet: "min-h-11 self-start text-body font-semibold text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40",
+} as const;
 
 /** One step in from the memory row. */
 export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
@@ -160,10 +181,10 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
   const tone = readFailed ? "unknown" : memoryTone(memory);
   const blocked = memoryBlocked(tone);
   const staging = Boolean(memory?.staging);
-  const reason = tone === "noKey" ? t(staging ? "memoryPage.reason.noKeyStaging" : "memoryPage.reason.noKey")
-    : tone === "capped" ? t("memoryPage.reason.capped", { cap: money(memory?.capUsd ?? 0), date: monthResets(memory?.month, lang) })
+  const reason = tone === "capped" ? t("memoryPage.reason.capped", { cap: money(memory?.capUsd ?? 0), date: monthResets(memory?.month, lang) })
     : tone === "notOwner" ? t("memoryPage.reason.notOwner")
     : tone === "unknown" && (memory || readFailed) ? t("memoryPage.reason.unknown") : null;
+  const lastTurn = tone === "working" && memory?.lastTurn ? LAST_TURN[memory.lastTurn] : undefined;
   const counts = memory?.counts;
   /* While memory is blocked, a month of zeros says nothing. */
   const numbers = tone !== "unknown" && counts && memory?.spentUsd !== undefined && memory.capUsd !== undefined
@@ -180,7 +201,7 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
       <SwitchRow
         label={t("memoryPage.forProject")}
         hint={memoryError === "save" ? <span role="status" className="text-danger">{t("memory.save.failed")}</span>
-          : blocked ? undefined : <span role="status">{t(memory?.provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains")}</span>}
+          : blocked ? undefined : <span role="status">{explains(t, memory?.provider)}</span>}
         enabled={Boolean(memory?.enabled)}
         disabled={!memory}
         blocked={Boolean(memory?.enabled) && blocked}
@@ -188,16 +209,21 @@ export function MemoryPanel({ size = "menu" }: { size?: MemorySize }) {
         switchAttrs={{ "data-memory-switch": "" }}
         onToggle={() => { if (memory) setEnabled(!memory.enabled); }}
       />
-      {!readFailed && memory?.lastTurn ? (
+      {lastTurn ? (
         <p role="status" data-memory-status data-memory-setting data-settings-unit="" className={`${PAD[size]} ${LINE[size]} text-muted`}>
-          <span data-memory-last-turn>{t(`memory.last.${memory.lastTurn}`)}</span>
+          <span data-memory-last-turn>{t(lastTurn)}</span>
         </p>
+      ) : null}
+      {tone === "noKey" ? (
+        <div role="status" data-memory-reason="noKey" data-settings-unit="" className={`flex flex-col ${PAD[size]} ${LINE[size]} text-secondary`}>
+          <span>{t(staging ? "memoryPage.reason.noKeyStaging" : "memoryPage.reason.noKey")}</span>
+          {staging ? null : <button type="button" data-memory-enter-key="" className={LINK[size]} onClick={() => openKeys()}>{t("keys.open")}</button>}
+        </div>
       ) : null}
       {reason ? (
         <div data-settings-unit="" className={PAD[size]}>
-          <div role={readFailed ? "alert" : "status"} data-memory-reason={tone} className={`flex flex-col items-start gap-1.5 rounded-[8px] bg-warning-soft ${sheet ? "px-3 py-2.5 text-body" : "px-2 py-1.5 text-body"} leading-snug text-primary`}>
-            <span>{reason}</span>
-            {tone === "noKey" && !staging ? <button type="button" data-memory-enter-key="" className={ACT[size]} onClick={() => openKeys(memory?.provider === "chatgpt-plan" ? null : memory?.provider ?? "openrouter")}>{t("keys.open")}</button> : null}
+          <div role={readFailed ? "alert" : "status"} data-memory-reason={tone} className={`rounded-[8px] bg-warning-soft ${sheet ? "px-3 py-2.5 text-body" : "px-2 py-1.5 text-body"} leading-snug text-primary`}>
+            {reason}
           </div>
         </div>
       ) : null}

@@ -4840,6 +4840,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* What the OpenAI key serves (docs/design/openai-key-services.md): `&openai=1` hands the provider routes to the driver's real handlers. */
   if (SCENARIO === "keys" && new URLSearchParams(location.search).has("openai")
     && (url.pathname === "/api/openai-services" || url.pathname === "/api/voice-companion/settings" || url.pathname === "/api/asks-you")) return serverFetch(url.pathname + url.search, init);
+  /* `&chatgpt=1` hands the ChatGPT plan's status to the driver's real handler too. */
+  if (SCENARIO === "keys" && new URLSearchParams(location.search).has("chatgpt") && url.pathname === "/api/chatgpt-plan") return serverFetch(url.pathname + url.search, init);
   /* Role memory (docs/design/role-memory.md §3.1): `&rolememory=1` hands the rules window and the card's lesson line to the driver's real routes. */
   if (ROLE_MEMORY && url.pathname.startsWith("/api/role-memory")) return serverFetch(url.pathname + url.search, init);
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);

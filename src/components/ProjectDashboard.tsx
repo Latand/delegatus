@@ -2213,7 +2213,7 @@ function ProjectDashboardView({
               </BarMenuSection>
               <BarMenuSection id="seat" title={t("dash.menu.seat")} icon={<Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
                 <BridgeReportsRow project={project} variant="menu" />
-                <AsksYouRow variant="menu" />
+                <AsksYouRow variant="menu" onLeave={close} />
               </BarMenuSection>
               <BarMenuSection id="project" title={t("dash.menu.project")} icon={<Archive className="h-[15px] w-[15px] shrink-0" aria-hidden />}>
                 {archived ? (

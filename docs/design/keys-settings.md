@@ -189,7 +189,9 @@ from every child, so the catalog stays closed (Deferred).
 `MemoryPage.tsx:208-209`; the setup guide's voice step; the voice companion
 dialog) keep their state line and replace their own field with a button that
 opens **Ключі** at that row. That is R1's ask for a single place: one field, one
-validator, one writer. Q6.
+validator, one writer. Q6. Since 2026-12-02 memory and «Asks you» ask for no
+particular key: they say so only when no key and no ChatGPT sign-in is usable,
+and open **Ключі** on no row.
 
 Staging keeps today's rule: a staging Viewer shares production's files and
 refuses writes (`asks-you/key/route.ts:20`); the section shows

@@ -12973,9 +12973,10 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
             await capture(page, at, "desktop", `memory-${now}-details`, now);
           }
           if (now === "noKey") {
-            /* «Open Keys» turns the menu to «Keys» with the OpenRouter key's field open: one place keys are entered. */
+            /* «Open Keys» turns the menu to «Keys», on no particular key: one place keys are entered. */
             await page.locator("[data-memory-enter-key]").click();
-            if (!await page.locator(`${WINDOW} [data-header-menu-page='keys'] [data-keys-field='openrouter'] input`).waitFor({ timeout: 5_000 }).then(() => true, () => false)) failures.push(`${tag}: «Open Keys» did not open «Keys» on the OpenRouter key`);
+            if (!await page.locator(`${WINDOW} [data-header-menu-page='keys'] [data-keys-add='openrouter']`).waitFor({ timeout: 5_000 }).then(() => true, () => false)) failures.push(`${tag}: «Open Keys» did not open «Keys»`);
+            await page.locator(`${WINDOW} [data-keys-add='openrouter']`).click();
             await capture(page, at, "desktop", "memory-noKey-keys", now);
             await refuseKey(page, tag, lang);
             await capture(page, at, "desktop", "keys-invalid", now);
@@ -13073,7 +13074,8 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
           await capture(page, at, "phone", `memory-${now}`, now);
           if (now === "noKey") {
             await page.locator("[data-memory-enter-key]").click();
-            if (!await page.locator(`${WINDOW_SHEET} [data-keys-field='openrouter'] input`).waitFor({ timeout: 5_000 }).then(() => true, () => false)) failures.push(`${tag}: «Open Keys» did not open «Keys» on the OpenRouter key`);
+            if (!await page.locator(`${WINDOW_SHEET} [data-keys-add='openrouter']`).waitFor({ timeout: 5_000 }).then(() => true, () => false)) failures.push(`${tag}: «Open Keys» did not open «Keys»`);
+            await page.locator(`${WINDOW_SHEET} [data-keys-add='openrouter']`).click();
             await capture(page, at, "phone", "memory-noKey-keys", now);
             await refuseKey(page, tag, lang);
             await capture(page, at, "phone", "keys-invalid", now);
@@ -21341,7 +21343,7 @@ describe("asks you: an agent that asked the operator, on its card, in the report
               inside: hint.getBoundingClientRect().right <= menu.right + 1 && toggle.getBoundingClientRect().right <= menu.right + 1,
             };
           });
-          if (row.checked !== "true" || row.label !== t("asksYou.label") || !row.hint.includes("Jev") || !row.hint.includes("0,19") && !row.hint.includes("0.19") || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
+          if (row.checked !== "true" || row.label !== t("asksYou.label") || !row.hint.includes("OpenRouter") || !row.hint.includes("0,19") && !row.hint.includes("0.19") || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
           await page.keyboard.press("Escape");
           if (await page.locator("[data-bar-menu-group]").count()) await page.locator('[data-bar-group="more"] button').first().click();
           await page.waitForFunction(() => !document.querySelector("[data-bar-menu-group]"), undefined, { timeout: 10_000 });
@@ -52981,4 +52983,318 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 3_600_000);
+});
+
+/*
+ * «Any key or sign-in serves memory and Asks you»: the memory page, «Keys» with
+ * its services list, one feature's choice and the «Asks you» row, over the real
+ * keys, services, plan, memory and «Asks you» routes in a throw-away state
+ * directory, in uk and en, light and dark, at 1440, 820 and 390 (touch).
+ *
+ *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… LLV_EVIDENCE_DIR=<dir> bun test \
+ *     src/components/kanban/kanbanBoard.browser.test.tsx -t "any key or sign-in"
+ *
+ * `LLV_ANY_KEY_ONLY` narrows the run to frames whose name holds one of its
+ * comma-separated parts. Every reading is taken from rendered text ranges.
+ */
+describe("any key or sign-in", () => {
+  browserTest("any key or sign-in: memory, Keys and «Asks you» in each state, and the last message's line", async () => {
+    const { NextRequest } = await import("next/server");
+    const keysList = await import("@/app/api/keys/route");
+    const services = await import("@/app/api/openai-services/route");
+    const planRoute = await import("@/app/api/chatgpt-plan/route");
+    const asksRoute = await import("@/app/api/asks-you/route");
+    const memoryRoute = await import("@/app/api/memory/settings/route");
+    const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+    const { configFilePath } = await import("@/lib/configDir");
+    const { CLASSIFIER_MODEL, chooseService } = await import("@/lib/openaiServices/policy");
+    const { PlanSession } = await import("@/lib/chatgptPlan/session");
+    const { planFixture, clientId, now: planNow } = await import("@/lib/chatgptPlan/plan.fixture");
+    const { LIVE_BACKEND_MODEL } = await import("@/lib/voiceCompanion/sessionConfig");
+    const { writeAsksYouSettings } = await import("@/lib/asks/settings");
+    const { mutateOperatorAsks } = await import("@/lib/asks/store");
+    const { setSharedMemoryEnabled } = await import("@/lib/memory/settings");
+    const { memoryIndex } = await import("@/lib/memory/service");
+
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "any-key");
+    fs.mkdirSync(out, { recursive: true });
+    const only = process.env.LLV_ANY_KEY_ONLY?.split(",") ?? null;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-any-key-browser-"));
+    const DIRS = ["XDG_CONFIG_HOME", "LLV_STATE_DIR", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME"];
+    const VARIABLES = ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "SONIOX_API_KEY", "FISH_AUDIO_API_KEY", "LLV_CHATGPT_PLAN_CLIENT_ID", "LLV_STAGING", "PORT"];
+    const previous = Object.fromEntries([...DIRS, ...VARIABLES].map((name) => [name, process.env[name]]));
+    const setEnv = (name: string, value: string | undefined) => { if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+    for (const name of DIRS) setEnv(name, path.join(root, name));
+    for (const name of VARIABLES) setEnv(name, undefined);
+    setEnv("LLV_CHATGPT_PLAN_CLIENT_ID", clientId);
+    const plan = planFixture(() => new Response(null, { status: 200 }));
+    const globals = globalThis as typeof globalThis & { __delegatusChatGPTPlan?: InstanceType<typeof PlanSession> };
+    const priorPlan = globals.__delegatusChatGPTPlan;
+    globals.__delegatusChatGPTPlan = new PlanSession(plan.store, plan.oidc, () => planNow);
+    /* Placeholders built at run time from runs of one character; a frame shows only a masked tail. */
+    const value = { openai: ["sk", "proj", `${"2".repeat(44)}a91e`].join("-"), openrouter: ["sk", "or", "v1", `${"0".repeat(60)}7f3c`].join("-") };
+    const put = (name: string, text: string) => { const file = configFilePath(name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `${text}\n`, { mode: 0o600 }); };
+    type Scene = "openai" | "chatgpt" | "openrouter" | "held" | "none";
+    const SCENES: Scene[] = ["openai", "chatgpt", "openrouter", "held", "none"];
+    const seed = async (scene: Scene, asksOn = scene !== "openai" && scene !== "none") => {
+      for (const name of ["openai-api-key", "openrouter-api-key", "openai-services.json"]) fs.rmSync(configFilePath(name), { force: true });
+      fs.rmSync(path.join(plan.directory, "credentials.json"), { force: true });
+      if (scene === "openai" || scene === "held") put("openai-api-key", value.openai);
+      if (scene === "openrouter" || scene === "held") put("openrouter-api-key", value.openrouter);
+      if (scene === "chatgpt") plan.seed({ models: [CLASSIFIER_MODEL, LIVE_BACKEND_MODEL], acknowledged: true });
+      if (scene === "held") {
+        for (const feature of ["asks", "memory", "rules"] as const) await chooseService(feature, "openai");
+        fs.rmSync(configFilePath("openai-api-key"));
+      }
+      writeAsksYouSettings({ enabled: asksOn, capUsd: 5 });
+    };
+    setSharedMemoryEnabled("atlas", true);
+    mutateOperatorAsks((file) => { file.spend.usd = 1.214; });
+    for (let index = 0; index < 14; index++) memoryIndex().recordInjectionActivity(index < 9 ? "decisions" : index < 12 ? "prepared" : "noMatches");
+
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/keys": (request: Request) => keysList.GET(new NextRequest(request)),
+      "/api/openai-services": (request: Request) => request.method === "PUT" ? services.PUT(new NextRequest(request)) : services.GET(new NextRequest(request)),
+      "/api/chatgpt-plan": (request: Request) => planRoute.GET(new NextRequest(request)),
+      "/api/asks-you": (request: Request) => request.method === "PUT" ? asksRoute.PUT(new NextRequest(request)) : asksRoute.GET(),
+      "/api/memory/settings": (request: Request) => memoryRoute.GET(new NextRequest(request)),
+      "/api/memory/source": { choice: null, phase: null },
+      "/api/asks-you/key": { present: false, source: null },
+      "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
+      "/api/team": { mode: "solo" },
+    });
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const failures: string[] = [];
+    const readings: { key: string; text: string }[] = [];
+    const LAST = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 820, 390] as const) {
+        const phone = width === 390;
+        const combo = `${lang}-${theme}-${width}`;
+        const wanted = (name: string) => !only || only.some((part) => `${name}-${combo}`.includes(part));
+        const base = `${server.base}?scenario=keys&header=1&openai=1&chatgpt=1`;
+        const say = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(lang, key, params);
+        await seed("openai");
+        const { context, page, pageErrors } = await openFixture(browser, base, phone ? { width: 390, height: 844 } : { width, height: 900 }, theme, lang, "reduce", phone, 2);
+        await context.addCookies([{ name: "llv_operator", value: soloBrowserSession(), url: server.base }]);
+        const surface = phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]";
+        const tap = async (selector: string) => { const target = page.locator(selector).first(); await target.scrollIntoViewIfNeeded(); await target.click(); };
+        const dismiss = async () => { for (let n = 0; n < 4 && await page.locator("[data-attention-toast-dismiss]:visible").count(); n++) await page.locator("[data-attention-toast-dismiss]:visible").first().click(); };
+        const openSettings = async (section: "memory" | "keys") => {
+          await page.goto(base);
+          await page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().waitFor({ timeout: 60_000 });
+          await dismiss();
+          await tap(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]");
+          await tap(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]");
+          await tap(phone ? `[data-settings-section-row="${section}"]` : `[data-rail-menu-${section}]`);
+          await page.locator(section === "memory" ? `${surface} [data-memory-page] [data-memory-switch]` : `${surface} [data-openai-services] [data-openai-service="rules"]`).first().waitFor();
+        };
+        /* «Asks you» sits on the board menu's «Orchestrator» page on the desktop and under «Rules» in the phone's ⋯ sheet. */
+        const asksMenu = phone ? "[data-mobile2-sheet='menu']" : "[data-bar-more-menu]";
+        const openAsks = async () => {
+          await page.goto(base);
+          await page.locator(phone ? '[data-mobile2-open="menu"]' : '[data-bar-group="more"] button').first().waitFor({ timeout: 60_000 });
+          if (phone) {
+            await dismiss();
+            await tap('[data-mobile2-open="menu"]');
+            await tap('[data-mobile2-menu-row="rules"]');
+          } else {
+            const seat = page.locator('[data-bar-more-menu][data-bar-menu-view="seat"]');
+            for (let tries = 0; tries < 8 && !(await seat.isVisible() && !(await page.locator("[data-attention-toast-dismiss]:visible").count())); tries++) {
+              await dismiss();
+              const head = page.locator('[data-bar-menu-head="seat"]');
+              if (!(await head.isVisible())) await page.locator('[data-bar-group="more"] button').first().click();
+              await head.click({ timeout: 3_000 }).catch(() => undefined);
+              await page.waitForTimeout(200);
+            }
+          }
+          await page.locator(`${asksMenu} [data-asks-you="on"], ${asksMenu} [data-asks-you="off"]`).first().waitFor();
+          await page.locator(`${asksMenu} [data-asks-you]`).first().scrollIntoViewIfNeeded();
+        };
+        /* One frame: the defining words visible whole with readable contrast, no text over other text, no sideways scroll, targets at their floor. */
+        const frame = async (name: string, host: string, area: string, defining: { selector: string; words: string }[]) => {
+          if (!wanted(name)) return;
+          await page.mouse.move(0, 0);
+          await page.evaluate(() => document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+          await page.waitForTimeout(150);
+          /* A surface taller than the window settles where its edges fall between text lines and the defining words stay whole. */
+          await page.evaluate(({ host, defining }) => {
+            const surface = document.querySelector<HTMLElement>(host)!;
+            const first = surface.querySelector<HTMLElement>(defining[0]!.selector);
+            const scroller = first && (() => { for (let node = first.parentElement; node && node !== document.body; node = node.parentElement) if (/auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1) return node; return null; })();
+            if (!first || !scroller) return;
+            first.scrollIntoView({ block: "nearest" });
+            const lines = () => { const all: DOMRect[] = []; const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT); for (let node = walker.nextNode(); node; node = walker.nextNode()) { if (!node.textContent?.trim()) continue; const range = document.createRange(); range.selectNodeContents(node); all.push(...[...range.getClientRects()].filter((rect) => rect.height)); } return all; };
+            const clean = () => {
+              const edge = scroller.getBoundingClientRect(), top = edge.top, bottom = Math.min(edge.bottom, innerHeight);
+              if (lines().some((rect) => (rect.top < top - 0.5 && rect.bottom > top + 0.5) || (rect.top < bottom - 0.5 && rect.bottom > bottom + 0.5))) return false;
+              return defining.every(({ selector }) => [...(surface.querySelector(selector)?.getClientRects() ?? [])].every((rect) => rect.top >= top - 0.5 && rect.bottom <= bottom + 0.5));
+            };
+            const start = scroller.scrollTop;
+            for (let step = 0; step <= 200; step++) for (const at of [start + step, start - step]) {
+              if (at < 0 || at > scroller.scrollHeight - scroller.clientHeight) continue;
+              scroller.scrollTop = at; if (clean()) return;
+            }
+            scroller.scrollTop = start;
+          }, { host, defining });
+          const read = await page.evaluate(({ host, area, defining, phone }) => {
+            const surface = document.querySelector<HTMLElement>(host)!;
+            const problems: string[] = [];
+            const box = surface.getBoundingClientRect();
+            const rects = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
+            const shown = (parent: Element) => {
+              let top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight), left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
+              for (let clip: Element | null = parent; clip && clip !== document.body; clip = clip.parentElement) {
+                const style = getComputedStyle(clip);
+                if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+                const r = clip.getBoundingClientRect();
+                top = Math.max(top, r.top); bottom = Math.min(bottom, r.bottom); left = Math.max(left, r.left); right = Math.min(right, r.right);
+              }
+              return { top, bottom, left, right };
+            };
+            const ink: { rect: DOMRect; node: Node; text: string }[] = [];
+            const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const parent = node.parentElement;
+              if (!node.textContent?.trim() || !parent || !parent.checkVisibility({ visibilityProperty: true })) continue;
+              const view = shown(parent);
+              for (const rect of rects(node)) {
+                if (!(rect.top < view.bottom - 0.5 && rect.bottom > view.top + 0.5)) continue;
+                if (rect.top < view.top - 0.5 || rect.bottom > view.bottom + 0.5) problems.push(`cut by an edge: ${node.textContent!.trim().slice(0, 40)}`);
+                else ink.push({ rect, node, text: node.textContent!.trim().slice(0, 40) });
+              }
+            }
+            for (let i = 0; i < ink.length; i++) for (let j = i + 1; j < ink.length; j++) {
+              const a = ink[i]!, b = ink[j]!;
+              if (a.node === b.node) continue;
+              const wide = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left), tall = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+              if (wide > 1.5 && tall > 3) problems.push(`text over text: ${a.text} | ${b.text}`);
+            }
+            const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const rgb = (css: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = css; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data]; };
+            const lum = ([r, g, b]: number[]) => [r!, g!, b!].map((c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i]!, 0);
+            for (const { selector, words } of defining) {
+              const element = surface.querySelector(selector);
+              const text = (element?.textContent ?? "").replace(/\s+/g, " ").trim();
+              if (!element) { problems.push(`${selector}: missing`); continue; }
+              if (!text.includes(words.replace(/\s+/g, " "))) { problems.push(`${selector}: "${text.slice(0, 80)}" lacks "${words}"`); continue; }
+              const nodes: Text[] = []; const inner = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              for (let node = inner.nextNode(); node; node = inner.nextNode()) if (node.textContent?.trim()) nodes.push(node as Text);
+              for (const node of nodes) {
+                const view = shown(node.parentElement!);
+                if (rects(node).some((rect) => rect.top < view.top - 0.5 || rect.bottom > view.bottom + 0.5 || rect.left < view.left - 0.5 || rect.right > view.right + 0.5)) { problems.push(`${selector}: not whole on the screen`); break; }
+                const color = rgb(getComputedStyle(node.parentElement!).color);
+                let background: number[] | null = null;
+                for (let at: Element | null = node.parentElement; at; at = at.parentElement) { const found = rgb(getComputedStyle(at).backgroundColor); if (found[3]! > 128) { background = found; break; } }
+                background ??= rgb(getComputedStyle(document.body).backgroundColor);
+                const [high, low] = [lum(color), lum(background)].sort((x, y) => y - x);
+                const ratio = (high! + 0.05) / (low! + 0.05);
+                if (ratio < 4.5) problems.push(`${selector}: contrast ${ratio.toFixed(2)}`);
+              }
+            }
+            for (const control of surface.querySelectorAll<HTMLElement>(`${area} button, ${area} [role=switch]`)) {
+              /* The memory page's «Details» ends a sentence as an inline link, as it did before this change. */
+              if (control.matches("[data-memory-details]")) continue;
+              const r = control.getBoundingClientRect();
+              if (!r.width) continue;
+              const floor = phone ? 43.5 : 23.5;
+              if (r.height < floor || r.width < floor) problems.push(`small target: ${(control.getAttribute("aria-label") ?? control.textContent ?? "").trim().slice(0, 30)} ${Math.round(r.width)}×${Math.round(r.height)}`);
+              if (r.left < -0.5 || r.right > innerWidth + 0.5) problems.push(`control outside the window: ${(control.textContent ?? "").trim().slice(0, 30)}`);
+            }
+            if (document.documentElement.scrollWidth > innerWidth + 1) problems.push("the page scrolls sideways");
+            return { problems, text: [...surface.querySelectorAll<HTMLElement>(area)].map((node) => node.innerText).join(" ").replace(/\s+/g, " ").trim() };
+          }, { host, area, defining, phone });
+          const key = `${name}-${combo}`;
+          await page.screenshot({ path: path.join(out, `${key}.png`) });
+          readings.push({ key, text: read.text.slice(0, 700) });
+          failures.push(...read.problems.map((problem) => `${key}: ${problem}`));
+          if (/memory\.last|memoryPage\.|asksYou\.|openaiServices\./.test(read.text)) failures.push(`${key}: a message key is on screen`);
+        };
+
+        try {
+          const memoryArea = "[data-memory-page]";
+          for (const scene of SCENES) {
+            if (!["memory", "keys", "feature", "asks"].some((part) => wanted(`${scene}-${part}`))) continue;
+            await seed(scene);
+            const name = scene === "openai" ? "OpenAI" : scene === "chatgpt" ? "ChatGPT" : "OpenRouter";
+            const row = scene === "chatgpt" ? say("chatgptPlan.title") : scene === "none" ? say("openaiServices.notSetUp") : name;
+            const explains = scene === "chatgpt" ? say("memoryPage.plan.explains") : say("memoryPage.explains", { provider: name });
+            await openSettings("memory");
+            if (scene === "none") await page.locator(`${surface} [data-memory-reason="noKey"]`).waitFor();
+            else await page.locator(`${surface} [data-memory-setting]`).filter({ hasText: explains }).first().waitFor();
+            await frame(`${scene}-memory`, surface, memoryArea, scene === "none"
+              ? [{ selector: "[data-memory-reason] > span", words: say("memoryPage.reason.noKey") }, { selector: "[data-memory-enter-key]", words: say("keys.open") }]
+              : [{ selector: "[data-memory-setting] [role=status]", words: explains }]);
+            const boxes = await page.locator(`${surface} [data-memory-page] .bg-warning-soft`).count();
+            if (boxes) failures.push(`${scene}-memory-${combo}: an amber box is drawn`);
+            if (scene !== "none" && await page.locator(`${surface} [data-memory-enter-key]`).count()) failures.push(`${scene}-memory-${combo}: «Open Keys» is offered while a provider serves`);
+            if (scene === "openai") {
+              for (const reason of LAST) {
+                if (!wanted(`last-${reason}`)) continue;
+                memoryIndex().recordLastTurn("atlas", "conversation_fixture", `fixture-${reason}`, Date.now(), reason, reason === "prepared" ? Date.now() + 600_000 : null);
+                await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
+                await page.waitForFunction((text) => document.querySelector("[data-memory-last-turn]")?.textContent?.trim() === text, say(`memory.last.${reason}`), { timeout: 10_000 });
+                await frame(`last-${reason}`, surface, memoryArea, [{ selector: "[data-memory-last-turn]", words: say(`memory.last.${reason}`) }]);
+              }
+              /* A line left from a state that has passed draws nothing. */
+              memoryIndex().recordLastTurn("atlas", "conversation_fixture", "fixture-stale", Date.now(), "noKey");
+              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
+              await page.waitForFunction(() => !document.querySelector("[data-memory-last-turn]"), undefined, { timeout: 10_000 });
+              await frame("last-stale", surface, memoryArea, [{ selector: "[data-memory-setting] [role=status]", words: explains }]);
+              memoryIndex().recordLastTurn("atlas", "conversation_fixture", "fixture-after", Date.now(), "delivered");
+            }
+
+            await openSettings("keys");
+            await page.waitForFunction(({ words }) => document.querySelector('[data-openai-service="memory"] [data-openai-service-now]')?.textContent?.trim() === words, { words: row }, { timeout: 10_000 });
+            await frame(`${scene}-keys`, surface, "[data-openai-services]", (["asks", "memory", "rules"] as const).map((feature) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words: row })));
+            await tap(`${surface} [data-openai-service="memory"]`);
+            await page.locator(`${surface} [data-openai-feature-page="memory"] [data-openai-option="chatgpt-plan"]`).waitFor();
+            const selected = scene === "chatgpt" ? "chatgpt-plan" : scene === "openai" ? "openai" : "openrouter";
+            await frame(`${scene}-feature`, surface, "[data-openai-feature-page]", scene === "none"
+              ? (["openai", "chatgpt-plan", "openrouter"] as const).map((id) => ({ selector: `[data-openai-option="${id}"] [data-openai-option-reason]`, words: say("openaiServices.notSetUp") }))
+              : scene === "held" ? [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: '[data-openai-option="openai"] [data-openai-option-reason="held"]', words: say("openaiServices.savedAway") }]
+              : [{ selector: "[data-openai-feature-now]", words: scene === "chatgpt" ? say("chatgptPlan.title") : name }]);
+            const checked = await page.locator(`${surface} [data-openai-option] input:checked`).evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).value));
+            if (checked.join() !== (scene === "none" ? "" : selected)) failures.push(`${scene}-feature-${combo}: checked ${checked.join() || "nothing"}`);
+            const asking = await page.locator(`${surface} [data-openai-add-key]`).count();
+            if ((scene !== "none") !== (asking === 0)) failures.push(`${scene}-feature-${combo}: ${asking} «Add the key» buttons`);
+
+            for (const on of scene === "none" ? [false, true] : [scene !== "openai"]) {
+              await seed(scene, on);
+              const hint = scene === "none" ? say("asksYou.noKey")
+                : !on ? say("asksYou.off", { provider: name })
+                : scene === "chatgpt" ? say("asksYou.onPlan")
+                : say("asksYou.on", { provider: name, spent: new Intl.NumberFormat(lang, { style: "currency", currency: "USD" }).format(1.214), cap: new Intl.NumberFormat(lang, { style: "currency", currency: "USD" }).format(5) });
+              const label = `${scene}-asks${scene === "none" && on ? "-on" : ""}`;
+              if (!wanted(label)) continue;
+              await openAsks();
+              await page.locator(`${asksMenu} [data-asks-you] [role="status"]`).filter({ hasText: hint }).waitFor({ timeout: 10_000 });
+              await frame(label, asksMenu, "[data-asks-you]", [{ selector: '[data-asks-you] [role="status"]', words: hint }, ...(scene === "none" ? [{ selector: "[data-asks-you-keys]", words: say("keys.open") }] : [])]);
+              if (scene !== "none" && await page.locator(`${asksMenu} [data-asks-you-keys]`).count()) failures.push(`${label}-${combo}: «Open Keys» is offered while a provider serves`);
+              if (scene === "none" && !on) {
+                await tap(`${asksMenu} [data-asks-you-keys]`);
+                await page.locator(`${surface} [data-keys-page] [data-keys-row="openai"]`).waitFor({ timeout: 10_000 });
+                if (!phone) await page.locator(asksMenu).waitFor({ state: "detached", timeout: 5_000 }).catch(() => failures.push(`none-asks-opens-keys-${combo}: the ⋯ menu stays over Settings`));
+                await frame("none-asks-opens-keys", surface, "[data-openai-services]", [{ selector: '[data-keys-row="openrouter"]', words: "OpenRouter" }]);
+              }
+            }
+          }
+          if (pageErrors.length) failures.push(`${combo}: page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${combo}: ${String(error).split("\n").slice(0, 3).join(" ")}`);
+          await page.screenshot({ path: path.join(out, `failed-${combo}.png`) }).catch(() => {});
+        } finally { await context.close(); }
+        fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2) + "\n");
+      }
+    } finally {
+      await browser.close(); server.stop(); sockets.close(); memoryIndex().close();
+      globals.__delegatusChatGPTPlan = priorPlan; plan.dispose();
+      for (const [name, was] of Object.entries(previous)) setEnv(name, was);
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
 });
