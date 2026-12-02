@@ -966,18 +966,19 @@ It uses the existing `KeyRow` layout and the row menu of
 | State | Row text | Action |
 | --- | --- | --- |
 | Not connected | What the sign-in is for: Voice Delegatus's text turns run on the ChatGPT plan instead of the OpenAI API key. It names no other feature while only Voice reaches `src/lib/chatgptPlan/session.ts`; memory and Asks you still need a key. The row says nothing about the agents' Codex accounts: the line under the OpenAI services list says it once, when a key is saved. | **Continue with ChatGPT** |
-| Connecting | "Finish signing in in the browser tab." | Cancel |
-| Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field, **Finish sign-in** |
+| Connecting | "Finish sign-in in the browser tab." | Cancel |
+| Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field with **Finish sign-in** under it, at every size |
 | Pasted address refused | the reason in words, with what to do next | the same field |
 | Pasted address refused because no attempt waits (`paste_no_attempt`) | the status read that follows ends the attempt and the field goes; the reason stays in the row until the next action | **Continue with ChatGPT** |
 | Connected | email (owner only) and "Using ChatGPT plan" | Menu: Manage usage (opens `https://chatgpt.com/settings/usage`), Sign out |
 | Connected, model not offered | "Your plan does not offer the voice backend model; voice keeps the API key." | Manage usage, Sign out |
 | Plan use not enabled | "Signed in. ChatGPT plan use is not enabled." | **Enable ChatGPT plan use** (sends `prompt=consent`) |
 | Reconnect needed | "Sign in again to keep using your ChatGPT plan." | **Continue with ChatGPT** |
-| Staging | "Not available on a staging Viewer." | none |
-| Windows | "Sign-in is off on Windows: Delegatus cannot yet keep the sign-in private there." | none |
+| Reconnect needed, registration rejected (`client_rejected`) | "OpenAI no longer accepts this sign-in. Press “Sign in again”.", said once in the row's status line | one button, **Sign in again**: it sends `replace-registration`, then `sign-in`. An `invalid_request` answer to the first means no rejected registration is saved, and the sign-in still starts |
+| Staging | "Unavailable in a test installation of Delegatus. Sign in on your main installation." | none |
+| Windows | "Sign-in is off on Windows: Delegatus cannot yet keep the sign-in private there. Voice Delegatus can still run on the OpenAI API key." | none |
 | Turned off (`off`) | no row | none |
-| Team member | "The ChatGPT plan is available to the owner." | none |
+| Team member | "The person who runs this Delegatus installation can connect the plan. Your Voice Delegatus calls do not use it." | none |
 
 - **First use.** After the first successful connection, the row shows once:
   "You're using your ChatGPT plan. Eligible requests in Delegatus use your
@@ -1161,9 +1162,10 @@ Unless `LLV_CHATGPT_PLAN_CLIENT_ID` names an issued ID or `off`, the first
 authorize request carries the bootstrap value `dynamic_agent_client` and
 `agent_name_hint=Delegatus`.
 OpenAI shows the operator the agent name and permissions. The callback returns
-the issued client ID, which Delegatus retains for reauthorization. An owner can
-replace a rejected saved registration from Settings after configuring its
-replacement client ID; the stable installation host ID remains in place.
+the issued client ID, which Delegatus retains for reauthorization. When OpenAI
+rejects a saved registration, the owner's **Sign in again** in Settings replaces
+it with the configured client ID (the bootstrap value, or an issued override)
+and starts the sign-in; the stable installation host ID remains in place.
 
 ### 10.2 Commercial interest form reference
 

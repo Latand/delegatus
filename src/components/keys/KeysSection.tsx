@@ -633,14 +633,26 @@ function useChatGPTPlan(open: boolean) {
     next();
     return () => { stopped = true; window.clearTimeout(timer); generation.current++; };
   }, [open, busy, connecting, load]);
-  const action = async (action: "sign-in" | "enable-plan" | "cancel" | "acknowledge" | "sign-out" | "replace-registration") => {
+  const post = (body: Record<string, string>) => fetch(planEndpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  /*
+   * Drops the saved registration OpenAI rejected, ahead of a new sign-in. The
+   * server refuses with `invalid_request` when it holds no such registration
+   * (a first sign-in was the rejected one), and the sign-in then starts as is.
+   */
+  const dropRejectedRegistration = async () => {
+    const response = await post({ action: "replace-registration" });
+    if (response.ok) return;
+    const { reason } = await response.json().catch(() => ({})) as { reason?: unknown };
+    if (reason !== "invalid_request") throw new Error("action refused");
+  };
+  const action = async (action: "sign-in" | "sign-in-again" | "enable-plan" | "cancel" | "acknowledge" | "sign-out") => {
     if (writing.current) return;
     writing.current = true;
     setBusy(true);
     setActionFailed(false);
     setManualUrl(undefined);
     setPasteRefusal(undefined);
-    const signingIn = action === "sign-in" || action === "enable-plan";
+    const signingIn = action === "sign-in" || action === "sign-in-again" || action === "enable-plan";
     // Open from the click itself so the asynchronous request survives popup blockers.
     let tab: Window | null = null;
     try {
@@ -648,9 +660,9 @@ function useChatGPTPlan(open: boolean) {
         tab = window.open("about:blank", "_blank");
         if (tab) tab.opener = null;
       }
-      const response = await fetch(planEndpoint, action === "sign-out" ? { method: "DELETE" } : {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }),
-      });
+      if (action === "sign-in-again") await dropRejectedRegistration();
+      const response = await (action === "sign-out" ? fetch(planEndpoint, { method: "DELETE" })
+        : post({ action: action === "sign-in-again" ? "sign-in" : action }));
       if (!response.ok) throw new Error("action refused");
       if (signingIn) {
         const url = authorizeLink((await response.json()).authorizeUrl);
@@ -659,8 +671,6 @@ function useChatGPTPlan(open: boolean) {
         setStatus({ state: "connecting", awaitingCallback: true });
       } else if (action === "acknowledge") {
         setStatus(previous => previous && { ...previous, acknowledged: true });
-      } else if (action === "replace-registration") {
-        await load();
       } else setStatus(null);
     } catch {
       tab?.close();
@@ -719,10 +729,11 @@ function PlanAddressPaste({ size, plan: { busy, paste, pasteRefusal: refusal, cl
     <div data-chatgpt-plan-paste="" className="flex w-full flex-col gap-1">
       <p className="text-ui text-secondary">{t("chatgptPlan.paste.hint")}</p>
       <label htmlFor={fieldId} className="text-ui font-semibold text-primary">{t("chatgptPlan.paste.label")}</label>
-      <form className={`flex w-full gap-1 ${size === "menu" ? "flex-wrap items-center" : ""}`} onSubmit={(event) => { event.preventDefault(); void send(); }}>
-        <ValueField ref={input} id={fieldId} maxLength={PASTE_LIMIT} disabled={busy} placeholder="http://127.0.0.1:…/auth/callback?…"
+      {/* An address is long: the field takes the whole line at every size and its button goes under it. */}
+      <form className="flex w-full flex-wrap items-center gap-1" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+        <ValueField ref={input} id={fieldId} maxLength={PASTE_LIMIT} disabled={busy} placeholder="http://127.0.0.1:…"
           onChange={(event) => { setHas(Boolean(event.target.value.trim())); clearPasteRefusal(); }}
-          className={`${control} min-w-0 flex-1 ${size === "menu" ? "basis-full" : ""} rounded-control border bg-canvas px-2 font-mono text-primary placeholder:text-muted ${FOCUS} ${refusal ? "border-danger" : "border-border"}`} />
+          className={`${control} min-w-0 flex-1 basis-full rounded-control border bg-canvas px-2 font-mono text-primary placeholder:text-muted ${FOCUS} ${refusal ? "border-danger" : "border-border"}`} />
         <button type="submit" disabled={!has || busy} data-chatgpt-plan-paste-submit=""
           className={`${control} shrink-0 whitespace-nowrap rounded-control border border-border bg-card px-2.5 font-semibold text-primary hover:bg-sunken disabled:opacity-45 ${FOCUS}`}>{t("chatgptPlan.paste.submit")}</button>
       </form>
@@ -738,7 +749,7 @@ function PasteRefusalLine({ refusal }: { refusal: PasteRefusal | "failed" }) {
   </p>;
 }
 
-const visiblePlanReasons = ["declined", "client_rejected", "account_mismatch", "registration_incomplete",
+const visiblePlanReasons = ["declined", "account_mismatch", "registration_incomplete",
   "credential_file", "host_file", "expired", "retry_later", "busy", "not_eligible", "request_invalid", "policy_denied"] as const;
 
 function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; plan: ReturnType<typeof useChatGPTPlan> }) {
@@ -751,6 +762,8 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
   const { reason } = status;
   const state: Exclude<PlanStatus["state"], "off"> = status.state;
   const explanation = visiblePlanReasons.find(candidate => candidate === reason);
+  // A rejected registration says its one sentence in place of the state, and its one button replaces it and signs in.
+  const rejected = state === "reconnect_required" && reason === "client_rejected";
   const sheet = size === "sheet";
   const connected = state === "connected";
   const modelMissing = connected && status.planModels?.voiceBackend === false;
@@ -762,14 +775,16 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
     { label: t("chatgptPlan.manage"), data: "plan-usage", run: () => openPlanLink(PLAN_USAGE_URL) },
     { label: t("chatgptPlan.signOut"), data: "plan-sign-out", run: () => void action("sign-out") },
   ];
+  /* On a touch screen the key rows lead with a 44 px status cell; this row has none and starts where their names do. */
+  const box = sheet ? `gap-2 py-2 pr-4 ${coarse ? "pl-[52px]" : "pl-4"}` : `gap-1 rounded-control py-1 pr-2 ${coarse ? "pl-11" : "pl-2"}`;
   return (
-    <div data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${sheet ? "gap-2 px-4 py-2" : "gap-1 rounded-control px-2 py-1"}`}>
+    <div data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${box}`}>
       <div className={`flex items-center gap-1 ${sheet ? "min-h-11" : "min-h-[34px]"}`}>
         <div className="flex min-w-0 flex-1 flex-col gap-px">
           <span className="font-semibold text-body text-primary">{t("chatgptPlan.title")}</span>
-          <span className={`break-words font-medium leading-4 text-muted ${sheet ? "text-label" : "text-ui"}`} role="status">
-            {!owner ? t("chatgptPlan.ownerOnly") : modelMissing ? t("chatgptPlan.modelMissing") : t(`chatgptPlan.state.${state}`)}
-            {owner && status.account?.email ? <> · {status.account.email}</> : null}
+          <span className={`break-words font-medium leading-4 ${owner && rejected ? "text-warning" : "text-muted"} ${sheet ? "text-label" : "text-ui"}`} role="status">
+            {!owner ? t("chatgptPlan.ownerOnly") : rejected ? t("chatgptPlan.reason.client_rejected") : modelMissing ? t("chatgptPlan.modelMissing") : t(`chatgptPlan.state.${state}`)}
+            {owner && !rejected && status.account?.email ? <> · {status.account.email}</> : null}
           </span>
         </div>
         {owner && canSignOut ? <IconButton label={t("chatgptPlan.menu")} coarse={coarse} disabled={busy}
@@ -783,13 +798,9 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         <p role="status" className="text-ui text-warning">{t(`chatgptPlan.reason.${explanation}`)}</p> : null}
       {/* The attempt ended under the field: the reason stays above the button that starts a new one. */}
       {owner && canStart && pasteRefusal === "paste_no_attempt" ? <PasteRefusalLine refusal={pasteRefusal} /> : null}
-      {owner && state === "reconnect_required" && reason === "client_rejected" ?
-        <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("replace-registration")}>
-          {t("chatgptPlan.replaceRegistration")}
-        </button> : null}
       {owner && canStart ? <button data-chatgpt-plan-start="" type="button" className={`${button} bg-brand text-on-brand`} disabled={busy}
-        onClick={() => void action(state === "plan_disabled" ? "enable-plan" : "sign-in")}>
-        {t(state === "plan_disabled" ? "chatgptPlan.enable" : "chatgptPlan.continue")}
+        onClick={() => void action(state === "plan_disabled" ? "enable-plan" : rejected ? "sign-in-again" : "sign-in")}>
+        {t(state === "plan_disabled" ? "chatgptPlan.enable" : rejected ? "chatgptPlan.signInAgain" : "chatgptPlan.continue")}
       </button> : null}
       {owner && state === "connecting" ? (
         <div className="flex flex-wrap gap-1">
