@@ -26,9 +26,10 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
   }
   const db = new Database(file, { readonly: true });
   try {
+    // The host-row SELECT must see claims released after schema discovery.
+    const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get();
+    const table = hot ? "registry_hot_rows" : "registry_rows";
     return db.transaction(() => {
-      const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get();
-      const table = hot ? "registry_hot_rows" : "registry_rows";
       // Decode every eligible hot row during verification. Only fence observations
       // may add obligations from other processes, handoff markers or cold rows.
       const additionalCensusRows = selection.purpose === "census" ? `OR json_type(value_json, '$.structuredHost.process')='object'

@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AgentRegistry } from "@/lib/agent/registry";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows } from "./candidateLiveHandoff";
 
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
@@ -53,6 +55,48 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     put("ended", 8, "successor", 13);
     expect(report()).toEqual({ total: 3, completed: 3 });
   } finally { db?.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.each(["sqlite", "off"] as const)("adoption sees a claim released just before reading host rows (%s)", sqliteMode => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-release-"));
+  const writer = new AgentRegistry(path.join(directory, "agent-registry.json"), () => true, undefined, { sqliteMode });
+  const key = { engine: "codex" as const, sessionId: "fenced-writer" };
+  const owner = 'structured-host:{"pid":16,"startIdentity":"fixture-owner"}';
+  const sqlite = sqliteMode === "sqlite";
+  try {
+    writer.upsert({
+      key, artifactPath: path.join(directory, "fenced-writer.jsonl"), cwd: directory, accountId: null,
+      host: null, status: "idle", claimOwner: owner, claimEpoch: 4, pendingAction: null,
+      structuredHost: {
+        kind: "codex-app-server", endpoint: "stdio:fixture", process: { pid: 17, startIdentity: "fixture-process" },
+        writerClaimEpoch: 4, eventCursor: 0, protocolVersion: null, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+      },
+    });
+    const report = () => candidateHandoffAdopted(
+      { [sessionKeyId(key)]: 3 }, readCandidateHandoffRows(directory, sqlite, { purpose: "adoption" }),
+      (claimOwner, process) => claimOwner === owner && process.pid === 17,
+    );
+    expect(report()).toEqual({ total: 1, completed: 1 });
+    const release = () => expect(writer.releaseStructuredHostClaim(key, owner, 4)).toBe(true);
+    if (sqlite) {
+      // Commit on the WAL writer after schema discovery, before the reader selects the host.
+      const query = Database.prototype.query;
+      const reads = spyOn(Database.prototype, "query");
+      try {
+        reads.mockImplementation(function (this: Database, sql: string) {
+          if (sql.includes("FROM registry_hot_rows")) {
+            reads.mockRestore();
+            release();
+          }
+          return query.call(this, sql);
+        } as typeof query);
+        expect(report()).toEqual({ total: 1, completed: 0 });
+      } finally { reads.mockRestore(); }
+    } else {
+      release();
+      expect(report()).toEqual({ total: 1, completed: 0 });
+    }
+  } finally { writer.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test.each(["registry_hot_rows", "registry_rows"])("adoption decodes all SQL-eligible rows in %s", table => {
