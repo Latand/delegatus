@@ -1,290 +1,518 @@
-import { expect, test } from "bun:test";
-import { rmSync, existsSync, readFileSync } from "node:fs";
+import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
+import { writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { report, batchMessage, git, MergeBatch, commandRunner, candidateOf, type Candidate } from "./merge-batch";
-import { extendPr, landingFixture, realTests, reviewedDetectorsGreen, successfulCommand, testResult, unchangedCulprit, installMergeBatchFixtures } from "./merge-batch.fixture";
+import { git, MergeBatch, commandRunner, type CommandRunner, candidateOf, requiredVerdict } from "./merge-batch";
+import { isolatedEnvironment } from "./local-gate";
+import { batchView, cleanupBatchFixtures, extendPr, isolateBatchGateLocks, landingFixture, restartBatch, review, unchangedCulprit } from "./merge-batch.fixture";
 
-installMergeBatchFixtures();
+afterEach(cleanupBatchFixtures);
+let restoreGateLocks: () => void;
+beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
+afterAll(() => restoreGateLocks());
 
-test("round 1 landing confirms a newly discovered failure before publishing a fresh remainder", async () => {
-  let runs = 0;
-  const f = landingFixture("green", async (cwd, args, env) => {
-    if (args[2] === "bun" && args[3] === "test") {
-      const bad = existsSync(join(cwd, "check.js"));
-      return realTests(cwd, args, { ...(env ?? process.env), SAMPLE: bad && ++runs === 1 ? "first" : "later" });
-    }
-    return successfulCommand(args);
-  });
-  f.seed("check.test.ts", "const { test, expect } = require('bun:test');\nconst fs = require('node:fs');\n"
-    + "test('initial intermittent', () => expect(process.env.SAMPLE).not.toBe('first'));\n"
-    // A skipped initial observation keeps this an attribution case; a pass would make it intermittent.
-    + "test.skipIf(process.env.SAMPLE === 'first')('later regression', () => expect(fs.existsSync('check.js')).toBe(false));\n");
-  const healthy = f.addPr(12, "healthy.txt", "healthy");
-  const bad = f.addPr(13, "check.js", "regression");
-  await f.batch.build(`12@${healthy},13@${bad}`);
-  await f.batch.gate();
+test("one batch rebase-merges without a local receipt with exact head, closes originals with landed SHAs and keeps branches", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "good");
+  const built = await f.batch.build(`12@${a},13@${b}`);
   const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(state.attributionLog[0]!.test.name).toBe("later regression");
-  expect(state.attributionLog[0]!.confirmation).toEqual(["fail", "fail", "fail"]);
-  unchangedCulprit(f, 13, bad);
-  await reviewedDetectorsGreen(f, [healthy, bad]);
-}, 30_000);
+  expect(state.rows.map((row) => row.status)).toEqual(["merged", "merged"]);
+  expect(state.rows[0]!.commit).not.toBe(built.rows[0]!.commit);
+  expect(state.gated).toBeNull();
+  expect(f.commands).toHaveLength(2);
+  expect(f.commands[0]).toContain("--check-commits");
+  expect(f.commands[1]).toContain("--paths");
+  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter((args) => args[1] === "close").map((args) => args[args.indexOf("--comment") + 1]))
+    .toEqual(state.rows.map((row) => `Landed on main as ${row.commit} through #99. https://github.com/example/fixture/pull/99`));
+  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-12"])).toContain(a);
+  for (let index = 0; index < state.rows.length; index++) {
+    const landed = state.rows[index]!.commit, original = built.rows[index]!.commit;
+    expect(git(f.repo, ["show", "-s", "--format=%an%n%ae", landed]))
+      .toBe(git(built.work, ["show", "-s", "--format=%an%n%ae", original]));
+    expect(git(f.repo, ["show", "-s", "--format=%cn%n%ce", landed]))
+      .toBe(`${f.forge.committerName}\n${f.forge.committerEmail}`);
+    expect(git(f.repo, ["show", "-s", "--format=%B", landed]))
+      .toBe(git(built.work, ["show", "-s", "--format=%B", original]));
+  }
+});
 
-test("round 2 landing retains a healthy new feature detector through native absence probes", async () => {
-  const f = landingFixture("green", realTests);
-  f.seed("config.js", "exports.factor = 2;\n");
-  const feature = f.addPr(12, "feature.js", "const { factor } = require('./config.js');\nexports.double = x => x * factor;\n");
-  const bad = f.addPr(13, "config.js", "exports.factor = 3;\n");
-  const detector = f.addPr(14, "feature.test.ts", "const { test, expect } = require('bun:test');\n"
-    + "const fs = require('node:fs');\nconst double = fs.existsSync('feature.js') ? require('./feature.js').double : undefined;\n"
-    + "test('double', () => expect(double?.(2)).toBe(4));\n");
-  const healthy = f.addPr(15, "healthy.txt", "healthy");
-  await f.batch.build(`12@${feature},13@${bad},14@${detector},15@${healthy}`);
-  await f.batch.gate();
+test("an attributed red required check drops its PR and lands the remainder", async () => {
+  const f = landingFixture("attributed");
+  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "bad");
+  f.views.get(12)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
+  f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
+  await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
   const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged", "merged"]);
-  unchangedCulprit(f, 13, bad);
-  expect(git(f.repo, ["log", "--reverse", "--format=%s", `${state.base}..HEAD`]).split("\n"))
-    .toEqual(["Feature 12 (#12)", "Feature 14 (#14)", "Feature 15 (#15)"]);
-  await reviewedDetectorsGreen(f, [feature, bad, detector, healthy]);
-}, 30_000);
+  expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
+  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain("b.txt");
+});
 
-test("(b) round 4 main refresh skips a withheld PR's reviewed detector with a note and lands the rest", async () => {
-  const f = landingFixture("green", realTests);
-  f.seed("config.js", "exports.adjust = x => x;\n");
-  f.seed("b.js", "const { adjust } = require('./config.js');\nexports.value = adjust(1);\n");
-  f.addPr(12, "config.js", "exports.adjust = x => x / 2;\n");
-  const detector = extendPr(f, 12, { "b.test.ts": "const { test, expect } = require('bun:test');\nconst b = require('./b.js');\ntest('B', () => expect(b.value).toBe(1));\n" });
-  const bad = f.addPr(13, "b.js", "const { adjust } = require('./config.js');\nexports.value = adjust(2);\n");
-  const healthy = f.addPr(14, "healthy.txt", "healthy");
-  let refreshed = false;
-  const gh = async (args: string[]): Promise<string> => {
-    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && !refreshed) {
-      refreshed = true;
-      f.seed("main.txt", "advanced");
-      f.views.get(12)!.headRefOid = f.base;
-      return JSON.stringify({ state: "OPEN", headRefOid: batch.read().tip, mergeStateStatus: "BEHIND" });
-    }
-    if (args[0] === "pr" && args[1] === "edit") {
-      const state = batch.read();
-      expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([13, 14]);
-      expect(state.gated!.notApplicable).toEqual([{ source: `#12@${detector}`, file: "b.test.ts",
-        reason: "#12 is not in this candidate; its reviewed detector is skipped" }]);
-    }
-    return f.batch.gh(args);
-  };
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, realTests, gh, async () => {});
-  await batch.build(`12@${detector},13@${bad},14@${healthy}`);
-  await batch.gate();
-  const state = await batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["head-moved", "merged", "merged"]);
-  expect(state.rows[0]!.head).toBe(detector);
-  expect(state.attributionLog).toEqual([]);
-  expect(report(state)).toContain(`Skipped test files:\n- #12@${detector}: b.test.ts: #12 is not in this candidate`);
-}, 30_000);
+test("an unattributable red merges nothing", async () => {
+  const f = landingFixture("unknown");
+  const a = f.addPr(12, "a.txt", "good");
+  await f.batch.build(`12@${a}`); await f.batch.gate();
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
+  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(0);
+});
 
-test("reviewed patch scope survives main incorporating and then deleting its detector", async () => {
-  const f = landingFixture("green", realTests);
-  f.seed("config.js", "exports.adjust = x => x;\n");
-  f.seed("b.js", "const { adjust } = require('./config.js');\nexports.value = adjust(1);\n");
-  f.addPr(12, "config.js", "exports.adjust = x => x / 2;\n");
-  const detector = extendPr(f, 12, { "reviewed.test.ts": "const { test, expect } = require('bun:test');\n"
-    + "const b = require('./b.js');\ntest('B', () => expect(b.value).toBe(1));\n" });
-  const bad = f.addPr(13, "b.js", "const { adjust } = require('./config.js');\nexports.value = adjust(2);\n");
-  const healthy = f.addPr(14, "healthy.txt", "healthy");
-  let refreshed = false;
-  const gh = async (args: string[]): Promise<string> => {
-    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && !refreshed) {
-      refreshed = true;
-      git(f.repo, ["merge", "--ff-only", detector]);
-      rmSync(join(f.repo, "reviewed.test.ts"));
-      f.seed("config.js", "exports.adjust = x => x;\n");
-      f.views.get(12)!.isDraft = true;
-      return JSON.stringify({ state: "OPEN", headRefOid: batch.read().tip, mergeStateStatus: "BEHIND" });
-    }
-    return f.batch.gh(args);
-  };
-  const batch = new MergeBatch(f.repo, f.batch.stateFile, realTests, gh, async () => {});
-  await batch.build(`12@${detector},13@${bad},14@${healthy}`);
-  const originalBase = batch.read().rows[0]!.reviewBase;
-  await batch.gate();
-  const state = await batch.land();
-  // The withheld PR's detector stays in scope and is named as skipped.
-  expect(state.rows.map(row => row.status)).toEqual(["head-moved", "merged", "merged"]);
-  expect(state.rows[0]!.reviewBase).toBe(originalBase);
-  expect(git(f.repo, ["merge-base", state.base, detector])).toBe(detector);
-  expect(state.gated!.notApplicable.map(entry => [entry.source, entry.file])).toEqual([[`#12@${detector}`, "reviewed.test.ts"]]);
-}, 30_000);
+test("privacy log notices remain diagnostic when every reviewed member check is green", async () => {
+  const f = landingFixture("privacy-file");
+  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "also good");
+  f.views.get(12)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
+  f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
+  await f.batch.build(`12@${a},13@${b}`);
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
+  expect(f.batch.read().rows.map(row => row.status)).toEqual(["clean", "clean"]);
+  expect(f.batch.read().hostedAttribution?.at(-1)).toMatchObject({ check: "privacy", source: "privacy diagnostic" });
+  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.calls.some(args => args[0] === "run" && args[1] === "view")).toBeTrue();
+});
 
-test("random event sequences publish only a validated membership at its latest carried tip", async () => {
-  const totals = { culprit: 0, main: 0, head: 0, publications: 0, validations: 0 };
-  for (let seed = 1; seed <= 12; seed++) {
-    let randomState = seed;
-    const random = () => { randomState = (Math.imul(randomState, 1664525) + 1013904223) >>> 0; return randomState; };
-    const events: ("culprit" | "main" | "head" | "none")[] = ["culprit", "main", "head", "main", "none", "none"];
-    for (let index = events.length - 1; index > 0; index--) {
-      const other = random() % (index + 1);
-      [events[index], events[other]] = [events[other]!, events[index]!];
-    }
-    let failureFound = false, mainMoves = 0;
-    let lastFullyValidated: Candidate | undefined;
-    const f = landingFixture("green", async (cwd, args) => {
-      const state = batch.read();
-      if (cwd === state.work || args.includes("--paths")) event();
-      if (args[2] === "bun" && args[3] === "test") {
-        const fails = failureFound && existsSync(join(cwd, "property.js"));
-        return testResult("property.test.ts", fails ? ["regression"] : [], fails ? [] : ["regression"]);
-      }
-      return successfulCommand(args);
+test("a required check from another GitHub App stays pending and cannot merge", async () => {
+  expect(requiredVerdict([{ context: "typecheck", app_id: 17 }], [
+    { name: "typecheck", app: { id: "MDM6QXBwMTc=", databaseId: 17 }, status: "COMPLETED", conclusion: "SUCCESS" },
+  ])).toBe("green");
+  expect(requiredVerdict([{ context: "typecheck", app_id: 17 }], [
+    { name: "typecheck", app: { id: "MDM6QXBwMjM=", databaseId: 23 }, status: "COMPLETED", conclusion: "SUCCESS" },
+  ])).toBe("pending");
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`);
+  const state = f.batch.read(); state.landPolls = 239; f.batch.save(state);
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]?.endsWith("/protection")) return JSON.stringify({
+      required_status_checks: { checks: [{ context: "privacy", app_id: 17 }], strict: true },
     });
-    f.seed("property.test.ts", "synthetic detector");
-    const healthy = f.addPr(12, "healthy.txt", "healthy");
-    const moving = f.addPr(13, "moving.txt", "moving");
-    const bad = f.addPr(14, "property.js", "bad");
-    const event = () => {
-      const next = events.shift();
-      if (next === "main") { f.seed(`advance-${++mainMoves}.txt`, "main advanced"); totals.main++; }
-      if (next === "head") { f.views.get(13)!.headRefOid = f.base; totals.head++; }
-      if (next === "culprit") { failureFound = true; totals.culprit++; }
-    };
-    const gh = async (args: string[]): Promise<string> => {
-      if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && events.length) {
-        event();
-        return JSON.stringify({ state: "OPEN", headRefOid: batch.read().tip, mergeStateStatus: "BEHIND" });
-      }
-      if (args[0] === "pr" && ["create", "edit", "merge"].includes(args[1]!) && !args.includes("--help")) {
-        const state = batch.read(), published = candidateOf(state);
-        expect(published.prs).toEqual(lastFullyValidated!.prs);
-        expect(state.gated!.candidate).toEqual(lastFullyValidated!);
-        expect(state.gated!.carried?.at(-1) ?? { main: state.gated!.candidate.main, tip: state.gated!.tip })
-          .toMatchObject({ main: published.main, tip: state.tip });
-        expect(published.main).toBe(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split(/\s/)[0]!);
-        for (const pr of published.prs) expect(f.views.get(pr.number)!.headRefOid).toBe(pr.head);
-        expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`]).split(/\s/)[0]).toBe(state.tip);
-        totals.publications++;
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") return JSON.stringify({
+      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip,
+      mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMjM=", databaseId: 23 }, status: "COMPLETED", conclusion: "SUCCESS" }],
+    });
+    return f.batch.gh(args);
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("polling bound");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+});
+
+test("a red check run from the required App attributes only the member red on its reviewed head", async () => {
+  const f = landingFixture();
+  const bad = f.addPr(12, "bad.txt", "bad"), good = f.addPr(13, "good.txt", "good");
+  const built = await f.batch.build(`12@${bad},13@${good}`);
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]?.endsWith("/protection")) return JSON.stringify({
+      required_status_checks: { checks: [{ context: "typecheck", app_id: 17 }], strict: true },
+    });
+    if (args[0] === "api" && args[1]?.includes("/check-runs")) {
+      const sha = /\/commits\/([a-f0-9]+)\/check-runs/.exec(args[1])?.[1];
+      const failing = sha === built.tip || sha === bad;
+      return JSON.stringify({ name: "typecheck", status: "COMPLETED", conclusion: failing ? "FAILURE" : "SUCCESS", app_id: 17 });
+    }
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && f.batch.read().tip === built.tip) return JSON.stringify({
+      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
+      mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "typecheck", status: "COMPLETED", conclusion: "FAILURE" }],
+    });
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "12" && args[4]?.includes("statusCheckRollup")) return JSON.stringify({
+      number: 12, headRefOid: bad, statusCheckRollup: [{ name: "typecheck", status: "COMPLETED", conclusion: "FAILURE" }],
+    });
+    return f.batch.gh(args);
+  };
+  const state = await restartBatch(f, gh).land();
+  expect(state.rows.map(row => row.status)).toEqual(["culprit", "merged"]);
+  expect(state.hostedAttribution?.[0]).toMatchObject({ check: "typecheck", prs: [12], source: "reviewed head" });
+  expect(f.calls.some(args => args[1] === "merge")).toBeTrue();
+});
+
+test("same-name red check from another App cannot identify a member", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  const built = await f.batch.build(`12@${head}`);
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]?.endsWith("/protection")) return JSON.stringify({
+      required_status_checks: { checks: [{ context: "privacy", app_id: 17 }], strict: true },
+    });
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "12" && args[4]?.includes("statusCheckRollup")) return JSON.stringify({
+      number: 12, headRefOid: head,
+      statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMjM=", databaseId: 23 }, status: "COMPLETED", conclusion: "FAILURE" }],
+    });
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") return JSON.stringify({
+      state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
+      mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "privacy", app: { id: "MDM6QXBwMTc=", databaseId: 17 }, status: "COMPLETED", conclusion: "FAILURE" }],
+    });
+    return f.batch.gh(args);
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("Cannot attribute red required checks");
+  expect(f.batch.read().rows[0]!.status).toBe("clean");
+  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+});
+
+test("retargeting the batch PR during member review leaves both branches untouched", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`);
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    if (args[0] === "api" && args[1]?.includes("/12/reviews?")) f.setBatchBase("alternate");
+    return result;
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("Batch destination or head changed at merge boundary");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split(/\s/)[0]).toBe(f.base);
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${f.batch.read().branch}`]).split(/\s/)[0]).toBe(f.batch.read().tip);
+});
+
+test("a member advancing while the final snapshot is read excludes its old patch", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "first"), b = f.addPr(13, "b.txt", "second");
+  const built = await f.batch.build(`12@${a},13@${b}`);
+  let changed = false;
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    if (!changed && args[0] === "pr" && args[1] === "view" && args[2] === "13"
+      && args[4] === "number,headRefOid") {
+      changed = true;
+      const next = extendPr(f, 12, { "a.txt": "advanced" });
+      f.views.get(12)!.headRefOid = next;
+      f.views.get(12)!.headRefName = "topic-12";
+    }
+    return result;
+  };
+  const landed = await restartBatch(f, gh).land();
+  expect(landed.rows.map(row => row.status)).toEqual(["head-moved", "merged"]);
+  expect(landed.tip).not.toBe(built.tip);
+  expect(git(f.repo, ["ls-tree", "--name-only", landed.tip])).not.toContain("a.txt");
+  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(landed.tip);
+});
+
+test("a successful merge with a lost response recovers receipts without rebuilding or merging again", async () => {
+  const f = landingFixture("lost-response");
+  const a = f.addPr(12, "a.txt", "good");
+  await f.batch.build(`12@${a}`); await f.batch.gate();
+  const state = await f.batch.land();
+  expect(state.rows[0]!.status).toBe("merged");
+  expect((await f.batch.land()).rows[0]!.detail).toBe("closed");
+  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+});
+
+test("a red required check names a member only on its reviewed head, then rebuilds and waits for the remainder", async () => {
+  const f = landingFixture();
+  const healthy = f.addPr(12, "healthy.txt", "healthy");
+  const bad = f.addPr(13, "bad.txt", "bad");
+  const built = await f.batch.build(`12@${healthy},13@${bad}`);
+  let waited = 0;
+  const seen: string[] = [];
+  const gh = async (args: string[]) => {
+    if (args[1]?.endsWith("/protection")) return JSON.stringify({ required_status_checks: { contexts: ["typecheck"], strict: true } });
+    if (args[0] === "pr" && args[1] === "view" && args[3] === "--json" && args[4]?.endsWith("statusCheckRollup")) {
+      const number = Number(args[2]);
+      const conclusion = number === 13 ? "FAILURE" : "SUCCESS";
+      return JSON.stringify({ number, headRefOid: f.views.get(number)!.headRefOid,
+        statusCheckRollup: [{ name: "typecheck", status: "COMPLETED", conclusion }] });
+    }
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && args[4]?.includes("statusCheckRollup")) {
+      const state = f.batch.read();
+      seen.push(state.tip);
+      return batchView(f, state.tip === built.tip ? "FAILURE" : waited ? "SUCCESS" : "").replaceAll('"privacy"', '"typecheck"');
+    }
+    return f.batch.gh(args);
+  };
+  const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {
+    waited++;
+    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  });
+  const state = await batch.land();
+  expect(waited).toBe(1);
+  expect(seen).toEqual([built.tip, state.tip, state.tip, state.tip]);
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
+  expect(state.rows[1]!.detail).toBe("typecheck: failed on unchanged reviewed head");
+  expect(state.hostedAttribution).toEqual([{ candidate: candidateOf(built), tip: built.tip, check: "typecheck", prs: [13], source: "reviewed head" }]);
+  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(state.tip);
+  expect(state.gated).toBeNull();
+  expect(f.commands).toHaveLength(4);
+  unchangedCulprit(f, 13, bad);
+});
+
+test.each(["wrong head", "different check", "pending rerun"])("hosted attribution refuses %s evidence", async evidence => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy");
+  const built = await f.batch.build(`12@${head}`);
+  const gh = async (args: string[]) => {
+    if (args[1]?.endsWith("/protection")) return JSON.stringify({ required_status_checks: { contexts: ["typecheck"], strict: true } });
+    if (args[0] === "pr" && args[1] === "view" && args[4]?.endsWith("statusCheckRollup")) {
+      return JSON.stringify({ number: 12, headRefOid: evidence === "wrong head" ? built.base : head,
+        statusCheckRollup: [{ name: evidence === "different check" ? "runtime-gate" : "typecheck",
+          status: evidence === "pending rerun" ? "IN_PROGRESS" : "COMPLETED", conclusion: "FAILURE" }] });
+    }
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") return batchView(f, "FAILURE").replaceAll('"privacy"', '"typecheck"');
+    return f.batch.gh(args);
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow(`Cannot attribute red required checks on ${built.tip}: typecheck`);
+  expect(f.batch.read().rows[0]!.status).toBe("clean");
+  expect(f.batch.read().hostedAttribution).toBeUndefined();
+  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.commands).toHaveLength(2);
+});
+
+test("a single moved member cannot publish or merge its reviewed patch", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy");
+  const built = await f.batch.build(`12@${head}`);
+  f.views.get(12)!.headRefOid = built.base;
+  const state = await f.batch.land();
+  expect(state.rows[0]!.status).toBe("head-moved");
+  expect(state.tip).toBe(built.base);
+  expect(f.calls.some(args => ["create", "merge", "close"].includes(args[1]!) && !args.includes("--help"))).toBeFalse();
+  expect(f.commands).toEqual([]);
+});
+
+test("a failed build cannot be reported as an empty landed batch", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "healthy.txt", "healthy");
+  const broken = restartBatch(f, async args => {
+    if (args[0] === "api" && args[1] === "graphql") throw new Error("closing references unavailable");
+    return f.batch.gh(args);
+  });
+  await expect(broken.build(`12@${head}`)).rejects.toThrow("closing references unavailable");
+  await expect(restartBatch(f).land()).rejects.toThrow("Batch build did not complete");
+  expect(f.batch.read().landed).toBeFalse();
+  expect(f.commands).toEqual([]);
+});
+
+test("T6 a late human request drops its member; a bot request survives the rebuilt batch", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "healthy"), b = f.addPr(13, "b.txt", "human veto"), c = f.addPr(14, "c.txt", "bot request");
+  await f.batch.build(`12@${a},13@${b},14@${c}`); await f.batch.gate();
+  f.commands.length = 0;
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]!.includes("/reviews?")) {
+      expect(args).toContain("--paginate");
+      if (args[1]!.includes("/13/")) return review("reviewer-a", "CHANGES_REQUESTED");
+      if (args[1]!.includes("/14/")) return review("automation[bot]", "CHANGES_REQUESTED");
+      return "";
+    }
+    return f.batch.gh(args);
+  };
+  const state = await restartBatch(f, gh).land();
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged"]);
+  expect(state.rows[1]!.detail).toBe("review: human change request outstanding");
+  expect(state.refreshes).toBe(1);
+  expect(f.commands.filter(args => args.includes("tsc"))).toHaveLength(0);
+  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(b);
+});
+
+test.each([
+  { name: "paginated late human", reviews: [...Array.from({ length: 100 }, () => review("automation[bot]", "COMMENTED")), review("reviewer-a", "CHANGES_REQUESTED")], blocked: true },
+  { name: "approval clears the same human", reviews: [review("reviewer-a", "CHANGES_REQUESTED"), review("REVIEWER-A", "APPROVED")], blocked: false },
+  { name: "dismissal clears the same human", reviews: [review("reviewer-a", "CHANGES_REQUESTED"), review("reviewer-a", "DISMISSED")], blocked: false },
+  { name: "comment leaves a human request standing", reviews: [review("reviewer-a", "CHANGES_REQUESTED"), review("reviewer-a", "COMMENTED")], blocked: true },
+  { name: "pending leaves a human request standing", reviews: [review("reviewer-a", "CHANGES_REQUESTED"), review("reviewer-a", "PENDING")], blocked: true },
+  { name: "another human cannot clear a request", reviews: [review("reviewer-a", "CHANGES_REQUESTED"), review("reviewer-b", "APPROVED")], blocked: true },
+  { name: "unknown author cannot be cleared by another", reviews: [review(null, "CHANGES_REQUESTED"), review("reviewer-a", "APPROVED")], blocked: true },
+  { name: "typed bot request", reviews: [review("automation", "CHANGES_REQUESTED", true)], blocked: false },
+  { name: "bot suffix request", reviews: [review("automation[bot]", "CHANGES_REQUESTED")], blocked: false },
+  { name: "aggregate request without proof", reviews: [], blocked: true, decision: "CHANGES_REQUESTED" },
+  { name: "aggregate request proven to be a bot", reviews: [review("automation[bot]", "CHANGES_REQUESTED")], blocked: false, decision: "CHANGES_REQUESTED" },
+])("pre-merge review rule: $name", async ({ reviews, blocked, decision }) => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  f.views.get(12)!.reviewDecision = decision;
+  let reads = 0;
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]!.includes("/12/reviews?")) {
+      reads++; expect(args).toContain("--paginate");
+      expect(args.at(-1)).toBe('.[] | {reviewer: .user.login, isBot: (.user.type == "Bot"), state} | @json');
+      return reviews.join("\n");
+    }
+    return f.batch.gh(args);
+  };
+  const state = await restartBatch(f, gh).land();
+  expect(reads).toBe(1);
+  expect(state.rows[0]!.status).toBe(blocked ? "culprit" : "merged");
+  expect(f.calls.filter(args => args[1] === "merge")).toHaveLength(blocked ? 0 : 1);
+});
+
+test.each([false, true])("the batch PR itself observes the human rule, bot=%s", async bot => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]!.includes("/99/reviews?")) return review(bot ? "automation[bot]" : "reviewer-a", "CHANGES_REQUESTED");
+    return f.batch.gh(args);
+  };
+  if (bot) expect((await restartBatch(f, gh).land()).landed).toBeTrue();
+  else {
+    await expect(restartBatch(f, gh).land()).rejects.toThrow("Batch review: human change request outstanding");
+    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  }
+});
+
+test.each([12, 99])("unreadable or malformed reviews for PR %s fail closed", async number => {
+  for (const raw of [undefined, "{", "null", '{}', review("reviewer-a", "unknown")]) {
+    const f = landingFixture();
+    const head = f.addPr(12, "a.txt", "healthy");
+    await f.batch.build(`12@${head}`); await f.batch.gate();
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && args[1]!.includes(`/${number}/reviews?`)) {
+        if (raw === undefined) throw new Error("review read unavailable");
+        return raw;
       }
       return f.batch.gh(args);
     };
-    class ObservedBatch extends MergeBatch {
-      override async gate() {
-        const state = await super.gate();
-        lastFullyValidated = structuredClone(state.gated!.candidate);
-        totals.validations++;
-        return state;
-      }
-    }
-    const batch = new ObservedBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {});
-    await batch.build(`12@${healthy},13@${moving},14@${bad}`);
-    await batch.gate();
-    const state = await batch.land();
-    expect(events).toEqual([]);
-    expect(state.rows.map(row => row.status)).toEqual(["merged", "head-moved", "culprit"]);
-    unchangedCulprit(f, 14, bad);
+    await expect(restartBatch(f, gh).land()).rejects.toThrow();
+    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+    expect(f.batch.read().mergeIntent).toBeUndefined();
   }
-  expect(totals.culprit).toBe(12); expect(totals.main).toBe(24); expect(totals.head).toBe(12);
-  expect(totals.publications).toBeGreaterThanOrEqual(24);
-  expect(totals.validations).toBeGreaterThanOrEqual(12);
-}, 120_000);
-
-test("(b) a withheld reviewed detector with a missing module is skipped with a note", async () => {
-  let moved = false;
-  const f = landingFixture("green", async (cwd, args, env) => {
-    if (!moved && args[2] === "bun" && args[3] === "test") {
-      moved = true; f.views.get(12)!.headRefOid = f.base;
-    }
-    return realTests(cwd, args, env);
-  });
-  f.addPr(12, "feature.js", "exports.value = 1;\n");
-  const reviewed = extendPr(f, 12, { "feature.test.ts": "const { test, expect } = require('bun:test');\n"
-    + "const feature = require('./feature.js');\ntest('feature', () => expect(feature.value).toBe(1));\n" });
-  const healthy = f.addPr(13, "healthy.txt", "healthy");
-  await f.batch.build(`12@${reviewed},13@${healthy}`);
-  const gated = await f.batch.gate();
-  expect(gated.gated!.notApplicable).toEqual([{ source: `#12@${reviewed}`, file: "feature.test.ts",
-    reason: "#12 is not in this candidate; its reviewed detector is skipped" }]);
-  expect(report(gated)).toContain("Skipped test files:");
-  const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["head-moved", "merged"]);
-  expect(state.rows[0]!.head).toBe(reviewed);
 }, 30_000);
 
-for (const fault of ["package", "runtime", "export"] as const) {
-  test(`(b) a withheld detector's ${fault} load error is skipped with a note and the healthy PR lands`, async () => {
-    const f = landingFixture("green", realTests);
-    f.seed("feature.js", "exports.present = 1;\n");
-    const contents = "const { test, expect } = require('bun:test');\n"
-      + (fault === "package" ? "require('fixture-package-that-does-not-exist');\n"
-        : fault === "runtime" ? "throw new Error('fixture runtime error');\n"
-          : "const { absent } = require('./feature.js');\nif (!absent) throw new Error('export absent from the candidate');\n")
-      + "test('fixture', () => expect(1).toBe(1));\n";
-    const detector = f.addPr(12, "fault.test.ts", contents);
-    const healthy = f.addPr(13, "healthy.txt", "healthy");
-    f.views.get(12)!.isDraft = true;
-    await f.batch.build(`12@${detector},13@${healthy}`);
-    const gated = await f.batch.gate();
-    expect(gated.gated!.notApplicable).toEqual([{ source: `#12@${detector}`, file: "fault.test.ts",
-      reason: "#12 is not in this candidate; its reviewed detector is skipped" }]);
-    const state = await f.batch.land();
-    expect(state.rows.map(row => row.status)).toEqual(["head-moved", "merged"]);
-  }, 30_000);
-}
+test.each([0, 3])("a later review-read failure preserves membership and its cap across a process restart (%s spent)", async spent => {
+  const f = landingFixture();
+  const vetoed = f.addPr(12, "vetoed.txt", "human vetoed patch"), healthy = f.addPr(13, "healthy.txt", "healthy");
+  await f.batch.build(`12@${vetoed},13@${healthy}`); await f.batch.gate();
+  const state = f.batch.read(); state.refreshes = spent; f.batch.save(state);
+  let unreadable = true;
+  const gh = async (args: string[]) => {
+    if (args[0] === "api" && args[1]?.includes("/12/reviews?")) return review("reviewer-a", "CHANGES_REQUESTED");
+    if (unreadable && args[0] === "api" && args[1]?.includes("/13/reviews?")) throw new Error("review read unavailable");
+    return f.batch.gh(args);
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("review read unavailable");
+  const interrupted = f.batch.read();
+  expect(interrupted.rows.map(row => row.status)).toEqual(["clean", "clean"]);
+  expect(interrupted.refreshes).toBe(spent);
+  expect(interrupted.gated).toEqual(state.gated);
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  // A new process runs the real gate state machine with isolated fixture
+  // command results and the same forge heads. Its receipt must include both
+  // patches still present in the tip; no partial removal may be certified.
+  const source = `import { MergeBatch } from ${JSON.stringify(join(import.meta.dir, "merge-batch.ts"))};
+    const views = new Map(${JSON.stringify([...f.views])});
+    await new MergeBatch(${JSON.stringify(f.repo)}, ${JSON.stringify(f.batch.stateFile)},
+      async () => ({code: 0, output: ""}), async args => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          const number = Number(args.find(arg => arg.startsWith("number=")).slice(7));
+          return views.get(number).closingIssuesReferences.map(issue => issue.number).join("\\n");
+        }
+        return JSON.stringify(views.get(Number(args[2])));
+      }).gate();`;
+  const result = await commandRunner(f.repo, [process.execPath, "-e", source], {
+    ...isolatedEnvironment(join(f.root, "restart-gate"), process.env), TMPDIR: f.root,
+    LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9",
+  });
+  expect(result.code).toBe(0);
+  expect(f.batch.read().gated!.members!.map(member => member.number)).toEqual([12, 13]);
+  unreadable = false;
+  if (spent === 0) {
+    const landed = await restartBatch(f, gh).land();
+    expect(landed.refreshes).toBe(1);
+    expect(landed.rows.map(row => row.status)).toEqual(["culprit", "merged"]);
+    expect(existsSync(join(f.repo, "vetoed.txt"))).toBeFalse();
+    expect(existsSync(join(f.repo, "healthy.txt"))).toBeTrue();
+  } else {
+    await expect(restartBatch(f, gh).land()).rejects.toThrow("Membership revalidation required more than three times");
+    expect(f.batch.read().revalidationExhausted).toBeTrue();
+    expect(f.batch.read().gated).toBeNull();
+    const retry = await commandRunner(f.repo, [process.execPath, join(import.meta.dir, "merge-batch.ts"), "gate", "--local"], {
+      ...isolatedEnvironment(join(f.root, "exhausted-gate"), process.env), TMPDIR: f.root,
+      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9",
+    });
+    expect(retry.code).toBe(1); expect(retry.output).toContain("Membership revalidation required more than three times");
+    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  }
+}, 30_000);
 
-test("a receipt for another tuple cannot publish even when the built tip matches", async () => {
-  const f = landingFixture("green");
-  const healthy = f.addPr(12, "healthy.txt", "healthy");
-  await f.batch.build(`12@${healthy}`);
-  const state = await f.batch.gate();
-  state.gated!.candidate.prs[0]!.head = state.base;
+test("a restarted gate refuses partial persisted membership while its removed patch remains in the tip", async () => {
+  const f = landingFixture();
+  const vetoed = f.addPr(12, "vetoed.txt", "human vetoed patch"), healthy = f.addPr(13, "healthy.txt", "healthy");
+  await f.batch.build(`12@${vetoed},13@${healthy}`); await f.batch.gate();
+  const state = f.batch.read();
+  state.rows[0]!.status = "culprit";
+  state.rows[0]!.detail = "review: human change request outstanding";
+  state.gated = null; state.refreshes = 1; f.batch.save(state);
+  const result = await commandRunner(f.repo, [process.execPath, join(import.meta.dir, "merge-batch.ts"), "gate", "--local"], {
+    ...isolatedEnvironment(join(f.root, "partial-gate"), process.env), TMPDIR: f.root,
+    LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9",
+  });
+  expect(result.code).toBe(1); expect(result.output).toContain("tip does not match its clean membership");
+  expect(f.batch.read().gated).toBeNull();
+  await expect(restartBatch(f).land()).rejects.toThrow("Batch tip does not match its clean membership");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+});
+
+test("authority changing while reviews await prevents the exact-tip merge", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    if (args[0] === "api" && args[1]!.includes("/99/reviews?")) f.forge.credential = "personal";
+    return result;
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("verified machine principal");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+});
+
+test.each(["publication", "merge"])("the final %s guard refuses worktree changes after an awaited check", async boundary => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  const tamper = () => writeFileSync(join(f.batch.read().work, "unreviewed.txt"), "unreviewed change");
+  const run: CommandRunner = async (cwd, args, env) => {
+    const result = await f.batch.run(cwd, args, env);
+    if (boundary === "publication" && args.includes("--paths")) tamper();
+    return result;
+  };
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    if (boundary === "merge" && args[1]?.includes("/99/reviews?")) tamper();
+    return result;
+  };
+  await expect(restartBatch(f, gh, run).land()).rejects.toThrow("Batch worktree changed outside this run");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  if (boundary === "publication") expect(f.batch.read().published).toBeNull();
+});
+
+test.each([false, undefined])("missing strict protection refuses every publication effect: %j", async strict => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  const gh = async (args: string[]) => args[0] === "api" && args[1]!.endsWith("/protection")
+    ? JSON.stringify({ required_status_checks: { contexts: ["privacy"], strict } }) : f.batch.gh(args);
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("strict required checks");
+  expect(f.batch.read().published).toBeNull();
+  expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+});
+
+test("membership revalidation cap remains durable and does not certify an exhausted candidate", async () => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "healthy"), b = f.addPr(13, "b.txt", "moving");
+  await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
+  const state = f.batch.read(); state.refreshes = 3; f.batch.save(state);
+  f.views.get(13)!.isDraft = true;
+  await expect(restartBatch(f).land()).rejects.toThrow("Membership revalidation required more than three times");
+  expect(f.batch.read().gated).toBeNull();
+  expect(f.batch.read().refreshes).toBe(3);
+  expect(f.batch.read().revalidationExhausted).toBeTrue();
+  await expect(restartBatch(f).land()).rejects.toThrow("Membership revalidation required more than three times");
+  const result = await commandRunner(f.repo, [process.execPath, join(import.meta.dir, "merge-batch.ts"), "gate", "--local"], {
+    ...isolatedEnvironment(join(f.root, "restart-gate"), process.env), TMPDIR: f.root,
+    LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9",
+  });
+  expect(result.code).toBe(1);
+  expect(result.output).toContain("Membership revalidation required more than three times");
+  expect(f.batch.read().gated).toBeNull();
+  expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+});
+
+test.each(["patch", "order", "head"])("landing refuses changed immutable membership %s", async change => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "healthy"), b = f.addPr(13, "b.txt", "other");
+  await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
+  const state = f.batch.read();
+  if (change === "patch") state.rows[0]!.patch = "bad";
+  else if (change === "head") state.rows[0]!.head = b;
+  else state.rows.reverse();
+  state.gated = null;
   f.batch.save(state);
-  await expect(f.batch.land()).rejects.toThrow("exact candidate has not completed full validation");
-  expect(f.calls.some(args => args[0] === "pr" && ["create", "merge"].includes(args[1]!))).toBeFalse();
-}, 30_000);
-
-test("(c) a retained PR deleting a module a native test loads is the only culprit; the rest lands", async () => {
-  const f = landingFixture("green", realTests);
-  f.seed("feature.js", "exports.value = 1;\n");
-  f.seed("feature.test.ts", "const { test, expect } = require('bun:test');\n"
-    + "const feature = require('./feature.js');\ntest('feature', () => expect(feature.value).toBe(1));\n");
-  const healthy = f.addPr(12, "healthy.txt", "healthy");
-  const deletion = f.addPr(13, "other.txt", "other");
-  extendPr(f, 13, { "feature.js": null });
-  const head = f.views.get(13)!.headRefOid as string;
-  await f.batch.build(`12@${healthy},13@${head}`);
-  const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
-  expect(gated.attributionLog.map(entry => [entry.test.kind, entry.test.file, entry.prs])).toEqual([["error", "feature.test.ts", [13]]]);
-  const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(deletion).not.toBe(head);
-  unchangedCulprit(f, 13, head);
-}, 30_000);
-
-test("a scoped batch lands in order despite an unrelated test load error on main", async () => {
-  const sampled: string[] = [];
-  const f = landingFixture("green", async (cwd, args, env) => {
-    if (args[2] === "bun" && args[3] === "test") sampled.push(args[4]!);
-    return realTests(cwd, args, env);
-  });
-  f.seed("unrelated.test.ts", "throw new Error('unrelated fixture load error');\n");
-  f.seed("healthy.test.ts", "const { test, expect } = require('bun:test');\ntest('healthy', () => expect(1).toBe(1));\n");
-  const first = f.addPr(12, "healthy.test.ts", readFileSync(join(f.repo, "healthy.test.ts"), "utf8") + "// reviewed detector\n");
-  const second = f.addPr(13, "healthy.js", "exports.healthy = true;\n");
-  await f.batch.build(`12@${first},13@${second}`);
-  await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "merged"]);
-  expect(git(f.repo, ["log", "--reverse", "--format=%s", `${state.base}..HEAD`]).split("\n"))
-    .toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
-  expect(sampled.length).toBeGreaterThan(0);
-  expect(new Set(sampled)).toEqual(new Set(["./healthy.test.ts"]));
-  expect((await commandRunner(f.repo, [process.execPath, "test", "./healthy.test.ts"])).code).toBe(0);
-}, 30_000);
-
-test("batch commit subjects and copied summaries use publication prose", () => {
-  expect(batchMessage(12, "Виправити публікацію", "Fix GitHub publication text", []))
-    .toBe("Fix GitHub publication text (#12)\n\nFix GitHub publication text\n");
-  const message = batchMessage(12, "Виправити публікацію", "Виправлено публікацію", []);
-  expect(message).toStartWith("Implement project changes (#12)");
-  expect(message).not.toContain("публікацію");
+  await expect(restartBatch(f).land()).rejects.toThrow(change === "order" ? "tip does not match its clean membership" : "does not match its reviewed head");
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
 });

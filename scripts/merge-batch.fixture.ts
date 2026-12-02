@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
+
 import type { TestRun, TestSite } from "./local-gate-tests";
 
 export const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
@@ -23,13 +24,13 @@ export function testResult(file: string, failures: string[] = [], passed: string
   return { code: failures.length ? 1 : 0, output: "", report: `<testsuites tests="${cases.length}" failures="${failures.length}">
     ${cases.map(test => `<testcase file="${escape(file)}" classname="suite" name="${escape(test.name)}">${test.failed ? '<failure message="assertion"/>' : ""}</testcase>`).join("")}</testsuites>` };
 }
+
 export function successfulCommand(args: string[]) {
   return args[2] === "bun" && args[3] === "test" ? testResult(args[4]!.replace(/^\.\//, "")) : { code: 0, output: "" };
 }
 
 export function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "merge-batch-test-"));
-  roots.push(root);
+  const root = fixtureRoot("merge-batch-test-");
   const remote = join(root, "origin.git"), repo = join(root, "repo");
   mkdirSync(repo);
   git(root, ["init", "--bare", remote]);
@@ -88,7 +89,8 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   const forge = { credential: "installation" as "installation" | "personal" | "app-user", unavailable: false,
     installationResponse: "example/fixture",
     committerName: "Forge Automation", committerEmail: ["noreply", "forge.example.invalid"].join("@") };
-  let merged = false, mergedTip = "", reds = 0, refreshes = 0;
+  let merged = false, mergedTip = "", reds = 0, refreshes = 0, batchBase = "main";
+  let batchChecks: Record<string, unknown>[] = [];
   const commands: string[][] = [];
   const defaultRun: CommandRunner = async (_cwd, args, env) => {
     commands.push(args);
@@ -119,6 +121,14 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     if (args[0] === "repo") return "example/fixture";
     if (args[0] === "api" && args[1]!.endsWith("branches/main")) return JSON.stringify({ protection: { required_status_checks: { contexts: ["privacy"] } } });
     if (args[0] === "api" && args[1]!.endsWith("branches/main/protection")) return JSON.stringify({ required_status_checks: { contexts: ["privacy"], strict: true } });
+    if (args[0] === "api" && args[1]!.includes("/commits/") && args[1]!.includes("/check-runs")) {
+      const sha = /\/commits\/([a-f0-9]+)\/check-runs/.exec(args[1]!)?.[1];
+      const member = [...f.views.values()].find(view => view.headRefOid === sha);
+      const checks = member ? (member.statusCheckRollup as Record<string, unknown>[] | undefined) ?? [] : sha === batch.tip ? batchChecks : [];
+      return checks.map(check => JSON.stringify({ name: check.name, status: check.status, conclusion: check.conclusion,
+        detailsUrl: check.detailsUrl, app_id: (check.app as { databaseId?: number; id?: number } | undefined)?.databaseId
+          ?? ((check.app as { id?: number } | undefined)?.id), })).join("\n");
+    }
     if (args[0] === "api" && args[1]!.includes("/reviews?")) {
       expect(args).toContain("--paginate");
       return "";
@@ -138,9 +148,10 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
         git(f.repo, ["commit", "--allow-empty", "-m", `Main movement ${++refreshes}`]); git(f.repo, ["push", "origin", "main"]);
       }
       const red = (mode === "attributed" || mode === "unknown" || mode === "privacy-file") && reds++ === 0;
-      return JSON.stringify({ state: "OPEN", headRefOid: batch.tip, mergeStateStatus: mode === "behind" ? "BEHIND" : "CLEAN",
-        statusCheckRollup: [{ name: "privacy", status: "COMPLETED", conclusion: red ? "FAILURE" : "SUCCESS", detailsUrl: "https://github.com/example/fixture/actions/runs/123" },
-          { name: "optional", conclusion: "FAILURE", status: "COMPLETED" }] });
+      batchChecks = [{ name: "privacy", status: "COMPLETED", conclusion: red ? "FAILURE" : "SUCCESS", detailsUrl: "https://github.com/example/fixture/actions/runs/123" },
+        { name: "optional", conclusion: "FAILURE", status: "COMPLETED" }];
+      return JSON.stringify({ state: "OPEN", baseRefName: batchBase, headRefName: batch.branch, headRefOid: batch.tip, mergeStateStatus: mode === "behind" ? "BEHIND" : "CLEAN",
+        statusCheckRollup: batchChecks });
     }
     if (args[0] === "run") {
       if (mode === "unknown") return "infrastructure unavailable";
@@ -187,7 +198,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   };
   git(f.repo, ["config", `url.${join(f.root, "origin.git")}.insteadOf`, "https://github.com/example/fixture.git"]);
   const batch = new MergeBatch(f.repo, stateFile, run, gh, async () => {});
-  return { ...f, batch, calls, commands, forge };
+  return { ...f, batch, calls, commands, forge, setBatchBase: (base: string) => { batchBase = base; } };
 }
 
 export function seedTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void {
@@ -236,6 +247,19 @@ export function trustedPrivacyRunner(f: ReturnType<typeof fixture>, rejectedIden
     if (args[0] === "git" && args[1] === "bisect") return commandRunner(cwd, args, env);
     return { code: 0, output: "" };
   };
+}
+
+export const FIXED_CARRY_TIME = "2030-01-01T00:00:00.000Z";
+
+export const review = (reviewer: string | null, state: string, isBot = false) => JSON.stringify({ reviewer, state, isBot });
+
+export const batchView = (f: ReturnType<typeof landingFixture>, conclusion = "SUCCESS", mergeStateStatus = "CLEAN") => JSON.stringify({
+  state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: f.batch.read().tip, mergeStateStatus,
+  statusCheckRollup: [{ name: "privacy", status: "COMPLETED", conclusion, detailsUrl: "https://github.com/example/fixture/actions/runs/123" }],
+});
+
+export function restartBatch(f: ReturnType<typeof landingFixture>, gh = f.batch.gh, run = f.batch.run) {
+  return new MergeBatch(f.repo, f.batch.stateFile, run, gh, async () => {}, () => FIXED_CARRY_TIME);
 }
 
 export function realBodyPrivacyRunner(results: { code: number; output: string }[] = []): CommandRunner {
@@ -308,15 +332,30 @@ export function unchangedCulprit(f: ReturnType<typeof landingFixture>, number: n
   expect(f.calls.some(args => args[0] === "pr" && args[1] === "close" && args[2] === String(number))).toBeFalse();
 }
 
-export function installMergeBatchFixtures() {
-  const gateLocks = mkdtempSync(join(tmpdir(), "merge-batch-gate-locks-"));
+export function fixtureRoot(prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(root);
+  return root;
+}
+
+export function cleanupBatchFixtures() {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+}
+
+export function isolateBatchGateLocks() {
+  // Nested checks need private slots when a publication check owns the machine's slots.
   const previous = process.env.LLV_GATE_LOCK_DIR;
-  // Nested gates in these tests use the fixture queue while the hook holds a machine slot.
-  process.env.LLV_GATE_LOCK_DIR = gateLocks;
-  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-  afterAll(() => {
+  const directory = mkdtempSync(join(tmpdir(), "merge-batch-gate-locks-"));
+  process.env.LLV_GATE_LOCK_DIR = directory;
+  return () => {
     if (previous === undefined) delete process.env.LLV_GATE_LOCK_DIR;
     else process.env.LLV_GATE_LOCK_DIR = previous;
-    rmSync(gateLocks, { recursive: true, force: true });
-  });
+    rmSync(directory, { recursive: true, force: true });
+  };
+}
+
+export function installMergeBatchFixtures() {
+  const restoreGateLocks = isolateBatchGateLocks();
+  afterEach(cleanupBatchFixtures);
+  afterAll(restoreGateLocks);
 }
