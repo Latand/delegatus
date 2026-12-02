@@ -5,6 +5,7 @@ import { activeClaudeAccountId, setActiveClaudeAccount } from "@/lib/accounts/cl
 import { activeCodexAccountId, codexAccountsMutationLocked, listCodexAccounts, setActiveCodexAccount, setCodexAccountLoginPane } from "@/lib/accounts/codex";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { reapCodexAppServersOnExit } from "@/lib/accounts/codexAppServer";
 import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyFromTranscript } from "@/lib/agent/sessionKey";
 import { yieldToRuntime } from "@/lib/cooperative";
@@ -75,7 +76,10 @@ export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result:
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred"> };
+type QuotaPort = {
+  tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred">;
+  unsettledForMs?(): number;
+};
 type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
@@ -542,8 +546,24 @@ export function pollAccountMigrationInventory(
  * restarting or waiting for the transcript catalog. Request-driven passes
  * coalesce with this poll on the same quota owner. */
 export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
-  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS): () => void {
-  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota, deadlineMs); } }, schedule);
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS,
+  onStuck: (unsettledMs: number) => void = endStuckQuotaWorker): () => void {
+  return pollAccountMigrationInventory({ poll: async () => {
+    const unsettled = quota.unsettledForMs?.() ?? 0;
+    if (unsettled >= QUOTA_STUCK_MS) onStuck(unsettled);
+    else ownedQuotaTick(registry, quota, deadlineMs);
+  } }, schedule);
+}
+
+/** Every read ends within its 20-second engine deadline unless something under
+ * it never answers. Such a read holds its engine or account for the life of
+ * the process, so the second poll that still finds it ends the worker. */
+export const QUOTA_STUCK_MS = 1.5 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+
+/** The Viewer starts a fresh quota worker, which reads every account again. */
+function endStuckQuotaWorker(unsettledMs: number): void {
+  console.error("[account migration controller] quota read never settled; restarting the quota worker", { unsettledMs: Math.round(unsettledMs) });
+  process.exit(75);
 }
 
 /** A poll still running after this long ends the sidecar. */
@@ -751,6 +771,7 @@ export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
   if (process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER === "1") {
+    reapCodexAppServersOnExit();
     globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, new QuotaController(registry));
     return;
   }

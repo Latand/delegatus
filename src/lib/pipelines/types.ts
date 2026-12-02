@@ -444,8 +444,11 @@ export type PipelineRuntimeSwitch = {
 
 /** A confirmed usage exhaustion of one account. It stands while later reads
     only age that reading, and ends at its reset (unix seconds) or when a
-    reading newer than `observedAt` shows capacity (issue #3158). */
-export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
+    reading newer than `observedAt` shows capacity (issue #3158). A Codex hold
+    also ends by age, unless the account's last known balance is paid and its
+    spending is not approved; `paidBalance` keeps that for readings that carry
+    no balance. */
+export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null; paidBalance?: true };
 
 export type PipelineStageAttempt = {
   /** A fresh start that has not launched: it reads the role table until it does.

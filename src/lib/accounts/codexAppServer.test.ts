@@ -1,8 +1,10 @@
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
-import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { expect, spyOn, test } from "bun:test";
 
@@ -881,3 +883,51 @@ test("migration client rechecks caller custody after protocol preparation before
   })).rejects.toThrow("launch owner changed");
   expect(spawned).toBe(false);
 });
+
+/** A killed process whose new parent has not reaped it yet is dead too. */
+const pidAlive = (pid: number) => {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return !/^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && fs.existsSync("/proc/self/stat")) return false;
+  }
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+test("a process that opted in ends a wedged app-server group as it exits", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "app-server-reap-"));
+  const pidFile = path.join(root, "app-server.pid");
+  const appServer = JSON.stringify(fileURLToPath(new URL("./codexAppServer.ts", import.meta.url)));
+  // Ignores stdin EOF and SIGTERM, and never answers initialize.
+  const wedged = "process.on('SIGTERM', () => {}); process.stdin.resume(); process.stdin.on('end', () => {}); setInterval(() => {}, 60000);";
+  const owner = `
+    import { spawn } from "node:child_process";
+    import fs from "node:fs";
+    import { CodexAppServerClient, reapCodexAppServersOnExit } from ${appServer};
+    reapCodexAppServersOnExit();
+    void CodexAppServerClient.start({ home: ${JSON.stringify(root)}, launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1",
+      requestTimeoutMs: 600000, protocolProfile: "quota",
+      spawn: () => {
+        const child = spawn(process.execPath, ["--eval", ${JSON.stringify(wedged)}], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+        // The client owns the child once this returns.
+        setTimeout(() => process.exit(75), 50);
+        return child;
+      } }).catch(() => {});
+    setInterval(() => {}, 60000);
+  `;
+  const child = spawn(process.execPath, ["--eval", owner], { stdio: ["ignore", "ignore", "inherit"] });
+  let pid = 0;
+  try {
+    expect((await once(child, "close"))[0]).toBe(75);
+    pid = Number(fs.readFileSync(pidFile, "utf8"));
+    const deadline = Date.now() + 10_000;
+    while (pidAlive(pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    expect(pidAlive(pid)).toBe(false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (pid && pidAlive(pid)) try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
