@@ -204,8 +204,8 @@ function FeedItemBody({ item: sourceItem, speakText, speakId, resumesAsk, proven
      up with one — the `ml-9` chrome indent goes with it. */
   const indent = isMobile ? "" : "ml-9 ";
   if (item.kind === "image") {
-    const { kind: _kind, ...source } = item;
-    return <ImageCard {...source} />;
+    const { kind: _kind, own, ...source } = item;
+    return <ImageCard {...source} own={own} />;
   }
   if (item.kind === "inbox-image") return <InboxImageCard name={item.name} path={item.path} />;
   if (item.kind === "blob") return <BlobCard bytes={item.bytes} text={item.text} />;

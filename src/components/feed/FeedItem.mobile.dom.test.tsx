@@ -474,3 +474,63 @@ test("phone: a continuation fragment of an answer carries no read-aloud control 
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(host.querySelector("[data-mobile-message-actions] [data-tts-trigger]")).toBeNull();
 });
+
+/* The operator's own pictures (2026-12-01): drawn on their side at the size their
+   message may take, and a tap opens the viewer; an agent's picture keeps its
+   compact card, without the desktop's avatar indent on the phone. */
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+test("phone and desktop: the operator's own picture sits on their side, readable, and opens full size", () => {
+  for (const [name, bound] of [["narrowPhone", "max-h-[min(50dvh,420px)]"], ["desktop", "max-h-[360px]"]] as const) {
+    setViewport(name);
+    const host = mount(<FeedItem item={{ kind: "image", media: "image/png", data: PNG, own: true } as Item} />);
+    const card = host.querySelector("[data-own-picture]")!;
+    expect(classOf(card)).toContain("ml-auto");
+    expect(classOf(card)).toContain("items-end");
+    expect(classOf(card)).not.toContain("ml-9");
+    const picture = card.querySelector("img")!;
+    expect(classOf(picture)).toContain(bound);
+    expect(classOf(picture)).not.toContain("max-h-[240px]");
+    /* No pixel size or byte count under the operator's own picture. */
+    expect(card.querySelector("[data-image-caption]")).toBeNull();
+    expect(dom.document.querySelector('[role="dialog"]')).toBeNull();
+    flushSync(() => (picture as unknown as HTMLElement).click());
+    expect(dom.document.querySelector('[role="dialog"][aria-modal="true"] img')).toBeTruthy();
+    flushSync(() => root!.unmount());
+    root = null;
+    dom.document.body.replaceChildren();
+  }
+});
+
+test("phone: a picture sent through the inbox takes the operator's measure too", () => {
+  setViewport("narrowPhone");
+  const host = mount(<FeedItem item={{ kind: "inbox-image", name: "screenshot.png", path: "/inbox/screenshot.png" } as Item} />);
+  const card = host.querySelector("[data-own-picture]")!;
+  expect(classOf(card)).toContain("justify-end");
+  expect(classOf(card.firstElementChild)).toContain("max-w-[86%]");
+  expect(classOf(card.querySelector("img"))).toContain("max-h-[min(50dvh,420px)]");
+  expect(classOf(card.querySelector("img"))).toContain("max-w-full");
+  /* The inbox's stored name is in the tooltip, not a monospace caption, and
+     the full-size viewer names it without the absolute path. */
+  expect(card.querySelector(".font-mono")).toBeNull();
+  expect(card.querySelector("img")!.getAttribute("title")).toBe("screenshot.png");
+  flushSync(() => (card.querySelector("img") as unknown as HTMLElement).click());
+  const caption = dom.document.querySelector('[role="dialog"][aria-modal="true"] [data-lightbox-caption]');
+  expect(caption?.textContent).toContain("screenshot.png");
+  expect(caption?.textContent).not.toContain("/inbox/");
+});
+
+test("an agent's picture keeps its compact card; the phone drops only the avatar indent", () => {
+  for (const [name, indent] of [["narrowPhone", false], ["desktop", true]] as const) {
+    setViewport(name);
+    const host = mount(<FeedItem item={{ kind: "image", media: "image/png", data: PNG } as Item} />);
+    expect(host.querySelector("[data-own-picture]")).toBeNull();
+    const picture = host.querySelector("img")!;
+    expect(classOf(picture)).toContain("max-h-[240px]");
+    expect(host.querySelector("[data-image-caption]")).not.toBeNull();
+    expect(classOf(picture.parentElement).includes("ml-9")).toBe(indent);
+    flushSync(() => root!.unmount());
+    root = null;
+    dom.document.body.replaceChildren();
+  }
+});

@@ -559,6 +559,9 @@ interface FakeHost {
   lines: string[];
   /** Resolves the durable-preparation gate, when the driver has closed it. */
   release: (() => void) | null;
+  /** The PNG bytes (base64) a Claude record carries inline for each picture;
+      empty is the fixture's own tile. */
+  inlineImage: string;
 }
 
 const fakeHost: FakeHost = {
@@ -572,6 +575,7 @@ const fakeHost: FakeHost = {
   receipts: [],
   lines: [],
   release: null,
+  inlineImage: "",
 };
 
 const hostListeners = new Set<() => void>();
@@ -680,6 +684,11 @@ const lifeOpening = () => (fakeHost.engine === "claude" ? LIFE_CLAUDE_OPENING : 
    bubble a caption rather than a second copy of the picture. Repo-neutral by
    construction: nothing here names anyone's home. */
 const LIFE_INBOX_IMAGE = "/var/tmp/llv-evidence-home/.claude/viewer-inbox/stack-trace.png";
+
+/* One inbox path per staged picture, as the route folds them in: the first is
+   the path above, so a single-picture send journals exactly what it did. */
+const lifeInboxImages = (count: number) => Array.from({ length: count },
+  (_, index) => (index === 0 ? LIFE_INBOX_IMAGE : LIFE_INBOX_IMAGE.replace(/\.png$/, `-${index + 1}.png`)));
 
 /* Where a NON-image attachment lands, and the shape the route folds into the
    delivered text: `inbox/files/<batch>/<name>`, one path per line after the
@@ -870,6 +879,9 @@ interface LifecycleControls {
   /** Point the view at a card, so the next submission captures a reference to
       it exactly as the operator's own selection would (#844). */
   select(label: string): void;
+  /** The picture a Claude record carries inline, so a sent screenshot is drawn
+      at the size the operator's own would be. */
+  inlineImage(base64: string): void;
   reset(): void;
   /** The durable queue behind the rows, so a frame that reads oddly can be
       traced to the state the store was really in. */
@@ -954,6 +966,7 @@ function lifecycleControls(): LifecycleControls {
       announceHost();
     },
     axes: (host, turn) => { fakeHost.host = host; fakeHost.turn = turn; announceHost(); },
+    inlineImage: (base64) => { fakeHost.inlineImage = base64; },
     hold: () => { fakeHost.release = () => undefined; },
     release: () => { const release = fakeHost.release; fakeHost.release = null; release?.(); announceHost(); },
     settle: (status) => {
@@ -990,9 +1003,8 @@ function lifecycleControls(): LifecycleControls {
             role: "user",
             content: [
               { type: "text", text: entry?.text || LIFE_TEXT },
-              ...((entry?.images ?? 0) > 0
-                ? [{ type: "image", source: { type: "base64", media_type: "image/png", data: LIFE_TILE_PNG } }]
-                : []),
+              ...Array.from({ length: entry?.images ?? 0 }, () => (
+                { type: "image", source: { type: "base64", media_type: "image/png", data: fakeHost.inlineImage || LIFE_TILE_PNG } })),
             ],
           },
         })];
@@ -1033,7 +1045,7 @@ function lifecycleControls(): LifecycleControls {
         return;
       }
       const carried = [
-        ...((entry?.images ?? 0) > 0 ? [LIFE_INBOX_IMAGE] : []),
+        ...lifeInboxImages(entry?.images ?? 0),
         ...((entry?.files ?? 0) > 0 ? [LIFE_INBOX_FILE] : []),
       ];
       const delivered = entry?.textAttachment ? entry.textAttachment.text
@@ -1064,6 +1076,7 @@ function lifecycleControls(): LifecycleControls {
       fakeHost.host = "hosted";
       fakeHost.turn = "idle";
       fakeHost.release = null;
+      fakeHost.inlineImage = "";
       sessionStorage.clear();
       announceHost();
     },
@@ -1073,9 +1086,14 @@ function lifecycleControls(): LifecycleControls {
 function LifecycleFixture() {
   /* Re-renders whenever the fake host publishes anything. */
   useFakeHost();
+  /* `frame=bounded` lays the window out the way a conversation screen does:
+     one viewport-tall column whose transcript yields to the composer
+     (`data-composer-yields`), so the composer's box is measured and capped
+     exactly as it is on the phone. */
+  const bounded = params.get("frame") === "bounded";
   return (
-    <div data-evidence-case="lifecycle" className="flex min-h-dvh flex-col bg-canvas text-primary">
-      <div className="flex min-h-0 flex-1 flex-col">
+    <div data-evidence-case="lifecycle" className={`flex ${bounded ? "h-dvh" : "min-h-dvh"} flex-col bg-canvas text-primary`}>
+      <div className="flex min-h-0 flex-1 flex-col" data-composer-yields={bounded ? "" : undefined}>
         <LogFeed file={lifeFile()} showSvc={false} lineFilter="" onStatus={() => undefined}
           paused={false} follow setFollow={() => undefined} />
       </div>
@@ -2464,7 +2482,7 @@ function InboxFixture() {
   const parsed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([
     JSON.stringify({ type: "user", uuid: "inbox-render-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: data.text } }),
   ], 0, false);
-  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]?.parts);
+  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
     <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><FeedItem item={e.item} /></div>)}</MessageProvenanceProvider>
