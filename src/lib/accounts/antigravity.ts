@@ -7,15 +7,6 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 
 import type { AccountContext } from "./contracts";
 
-export function antigravityHomeFromArtifactPath(artifactPath: string | null | undefined): string | null {
-  if (!artifactPath || typeof artifactPath !== "string") return null;
-  if (path.basename(artifactPath) !== "events.jsonl") return null;
-  const sessionDir = path.dirname(artifactPath);
-  const sessionsDir = path.dirname(sessionDir);
-  if (path.basename(sessionsDir) !== "sessions") return null;
-  return path.dirname(sessionsDir);
-}
-
 /**
  * Delegatus exposes one Antigravity CLI account with sessions in `accounts/antigravity/default/sessions` beside `stateDir()`.
  *

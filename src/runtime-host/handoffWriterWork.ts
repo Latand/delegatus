@@ -12,7 +12,7 @@ export function otherAntigravityProducer(kind: string, key: string) {
   return kind === "claude-broker" ? "antigravity-acp" : null;
 }
 
-export function nativeReceiptKinds(engine: SessionKey["engine"]): string[] {
+function nativeReceiptKinds(engine: SessionKey["engine"]): string[] {
   const kind = runtimeHostKindForEngine(engine);
   return engine === "antigravity" ? [kind, "claude-broker"] : [kind];
 }
@@ -71,7 +71,7 @@ export function observeHandoffWriter(work: HandoffWriterWork, mark: RuntimeWrite
     : writerCursor(mark, producer);
   generation.cursor = Math.max(generation.cursor, cursor ?? 0);
   // A terminal receipt and the next writer observation agree on these turns.
-  // Until that next publication, the gate also checks the native ledger end.
+  // Until that next publication, retain the exact native end in the journal.
   generation.turns = generation.turns.filter(turn => turn.projectedEnd === undefined);
   if (!mark.activeTurnId && mark.turn !== "running" && mark.turn !== "interrupt_requested") return;
   const id = mark.activeTurnId;
@@ -120,14 +120,14 @@ export function observeHandoffTurnEnd(work: HandoffWriterWork, turnId: string | 
  * prefix could have named a predecessor which the current projection replaced. */
 export function recoverHandoffWriterWork(db: Database, scope: string, through: number): HandoffWriterWork {
   if (through === 0) return [];
-  if (!db.query("SELECT 1 FROM events WHERE scope=? AND revision=1").get(scope)) return null;
+  let revision = 0;
   const work: WriterGeneration[] = [];
   let key: SessionKey | undefined;
-  for (const event of db.query<Producer & { kind: string; payload_json: string }, [string, number]>(
-    `SELECT kind, producer_kind, producer_key, CASE WHEN kind IN ('session-status','turn-ended') THEN payload_json ELSE '{}' END AS payload_json
-       FROM events WHERE scope=? AND revision<=? AND (kind IN ('session-status','turn-ended')
-         OR producer_key GLOB 'engine-host:copilot:*' OR producer_key GLOB 'engine-host:antigravity:*') ORDER BY revision`,
+  for (const event of db.query<Producer & { revision: number; kind: string; payload_json: string }, [string, number]>(
+    `SELECT revision, kind, producer_kind, producer_key, CASE WHEN kind IN ('session-status','turn-ended') THEN payload_json ELSE '{}' END AS payload_json
+       FROM events WHERE scope=? AND revision<=? ORDER BY revision`,
   ).iterate(scope, through)) {
+    if (event.revision !== ++revision) return null;
     // Before receipt checkpoints existed, a complete scoped event history
     // independently identifies every ACP generation and its highest sequence.
     const native = nativeReceipt(event);
@@ -147,5 +147,5 @@ export function recoverHandoffWriterWork(db: Database, scope: string, through: n
       observeHandoffWriter(work, { ...payload, sessionKey: key }, event, payload.nativeCursor);
     }
   }
-  return work;
+  return revision === through ? work : null;
 }

@@ -3599,18 +3599,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     return normalizeViewerMcpObservation(this.viewerMcp);
   }
 
-  releaseWorkState(): HostState | null {
-    if (this.dead || this.reaped || this.released || this.releasing || this.ledgerFailed
-      || this.restoredHistoryHeld || !this.eventLedgerRestored || this.engineStatus !== "idle"
-      || this.activeTurnId !== null || this.attentions.size || this.pending.size || this.openToolItems.size
-      || this.pendingDeliveries.size || this.sendingDeliveries.size || this.pendingSteers.size || this.pendingCompactions.size
-      || this.armedTierCut || this.tierRequests || this.realtimeSessionId || this.pendingRealtimeStart
-      || this.activeRealtimeDeliveries.size || this.pendingVoiceChunks.size || this.voiceStreams.size
-      || [...this.realtimeDeliveries.values()].some(row => !row.acknowledged)
-      || this.queueCapability === "unknown" || (this.nativeQueue && !this.nativeQueue.queue.verifiedEmpty())) return null;
-    return this.currentState();
-  }
-
   async health(): Promise<HostState> {
     if (this.pendingSteers.size && !this.writerFenceAllowsActuation()) this.settleUnverifiedSteers();
     return this.currentState();
@@ -3768,10 +3756,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   /** Relinquish a Viewer connection while the native callback owner survives. */
-  detachForViewerRestart(releaseWriter?: () => boolean): boolean {
+  detachForViewerRestart(): boolean {
     if (!(this.child instanceof CodexSocketTransport) || this.dead || this.releasing || this.released
       || !this.writerFenceAllowsActuation() || this.childProcessOwnership() !== "owned") return false;
-    if (releaseWriter && !releaseWriter()) return false;
     this.disconnectSocketConnection();
     return true;
   }

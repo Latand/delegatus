@@ -129,14 +129,21 @@ test("pre-receipt journal migrates newest engine keys and preserves durable dupl
   db.close();
   const before = receiptKeys(f);
   const writes = measure(f);
+  // The old writer leaves a usable index and the completed migration marker.
+  // Reopening can write zero pages. Keep the original upper bounds on WAL work.
+  expect(writes.commits).toBeLessThanOrEqual(1);
+  expect(writes.frames).toBeLessThanOrEqual(3);
+  expect(receiptKeys(f)).toEqual(before);
   const reopened = new RuntimeJournal(f); expect(reopened.isWritable()).toBe(true);
-  expect(reopened.append({ ...baseInput, producer: { kind: "viewer", eventKey: "native:op-1" } }).seq).toBe(native.seq);
-  expect(reopened.append({ ...baseInput, producer: { kind: "codex-app-server", eventKey: "engine-host:codex:session-1:1" } }).seq).toBe(engine.seq);
+  expect(reopened.append({ ...baseInput, producer: { kind: "viewer", eventKey: "native:op-1" } })).toEqual(native);
+  expect(reopened.append({ ...baseInput, producer: { kind: "codex-app-server", eventKey: "engine-host:codex:session-1:1" } })).toEqual(engine);
   reopened.close();
-  expect(writes.commits).toBe(1);
-  expect(writes.frames).toBe(3);
   // The duplicate engine append prunes the old release's superseded receipts.
-  expect(receiptKeys(f).length).toBeLessThanOrEqual(before.length); expect(meta(f, "producer_receipts_backfill_version")).toBe("1");
+  const remaining = before.filter(key => !key.startsWith("codex-app-server/engine-host:codex:session-1:")
+    || key === "codex-app-server/engine-host:codex:session-1:2401");
+  expect(remaining.length).toBeLessThan(before.length);
+  expect(receiptKeys(f)).toEqual(remaining);
+  expect(meta(f, "producer_receipts_backfill_version")).toBe("1");
 }, 120_000);
 
 test("cooperative open yields while verifying the full large-history hash chain", async () => {

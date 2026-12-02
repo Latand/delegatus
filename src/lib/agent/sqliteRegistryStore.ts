@@ -1,4 +1,3 @@
-import { bindRegistryHandoffClock, installRegistryHandoffClock } from "./registryHandoffClock";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -57,15 +56,6 @@ export const ANTIGRAVITY_JSON_STATES = Symbol.for("delegatus.antigravityJsonStat
 export interface AntigravityAgentStatesView {
   get(subject: string): AgentProjection | undefined;
   page(after: string, limit: number): Array<[string, AgentProjection]>;
-}
-
-/** Read the subject from the same registry snapshot as its process binding. */
-export function registryAgentProjection(file: RegistryFile, subject: string): AgentProjection | undefined {
-  const view = file as RegistryFile & {
-    [ANTIGRAVITY_AGENT_STATES_ACCESS]?: AntigravityAgentStatesView;
-    [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection>;
-  };
-  return file.agentStates[subject] ?? view[ANTIGRAVITY_AGENT_STATES_ACCESS]?.get(subject) ?? view[ANTIGRAVITY_JSON_STATES]?.[subject];
 }
 
 export interface AntigravityAgentStatesMutable extends AntigravityAgentStatesView {
@@ -599,11 +589,6 @@ export function pipelineSpawnHistorySelection(base: string): { sql: string; valu
       AND (${patterns.map(() => `${id} GLOB ?`).join(" OR ")})
     LIMIT 129`, values: [base, `${prefix}0`, `${prefix}:`, ...patterns] };
 }
-
-const antigravityStateSchema = `CREATE TABLE IF NOT EXISTS registry_antigravity_agent_states (
-      subject TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL
-    )`;
 
 const ROW_COLLECTIONS = [
   "agentStates", "agentStateJournal", "agentStateMetrics",
@@ -2046,13 +2031,6 @@ export class SqliteAgentRegistryStore {
         if (options.allowArchiveMigration !== false && !registryArchiveSchemaInstalled(db, Database)) {
           assertStateStartupMutation(path.dirname(filename),"agent registry archive schema");
           withStartupTransaction(db, () => installRegistryArchiveSchema(db));
-        }
-        if (options.allowArchiveMigration !== false) {
-          if (!sqliteObjectsExist(db, ["registry_antigravity_agent_states"])) {
-            assertStateStartupMutation(path.dirname(filename), "agent registry handoff write tracking");
-            db.exec(antigravityStateSchema);
-          }
-          installRegistryHandoffClock(db);
         }
         return db;
       } catch (error) {
@@ -6607,7 +6585,6 @@ export class SqliteAgentRegistryStore {
        assembled decision before returning anything claiming more than the
        baseline. The brand is what lets `persistChanges` accept it. */
     const file = this.markDecided(this.normalize({ version: 2, entries: {}, receipts: {} }));
-    bindRegistryHandoffClock(file, this.db);
     /* The assembled origin re-decision is a PRECONDITION of observing a grant,
        not a step some paths reach later (#739). Rows are normalized one
        collection — one row, even — at a time, so a row loaded lazily has had
@@ -7563,7 +7540,10 @@ export class SqliteAgentRegistryStore {
 
   private ensureAntigravityAgentStatesTable(): void {
     if (this.antigravityStatesTableReady) return;
-    this.db.exec(antigravityStateSchema);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS registry_antigravity_agent_states (
+      subject TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL
+    )`);
     this.antigravityStatesTableReady = true;
   }
 

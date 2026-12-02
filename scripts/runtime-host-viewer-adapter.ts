@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
 import { probeHeadersFrom } from "../bin/internalService.mjs";
-import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "../src/lib/processIdentity";
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
@@ -79,7 +79,7 @@ import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtim
 import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
 import { measureLocalCandidateState } from "./candidate-state-rehearsal";
 import {
-  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, handoffSettlementVeto, isCandidateHandoffCensus, mayBeIncumbentClaim, readCandidateHandoffRows,
+  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows,
   type CandidateHandoffCensus,
 } from "../src/runtime-host/candidateLiveHandoff";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
@@ -633,7 +633,6 @@ async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   await removeCandidateGateImage(candidate.image);
   fs.rmSync(artifactFile(candidate.container), { force: true });
   fs.rmSync(handoffFile(candidate.container), { force: true });
-  fs.rmSync(`${handoffFile(candidate.container)}.veto`, { recursive: true, force: true });
   fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
   fs.rmSync(composeConfigFile(candidate.container), { force: true });
   if (candidate.mcpRuntime) mcpRuntimeStore.retire(candidate.mcpRuntime);
@@ -650,7 +649,6 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     fs.rmSync(composeConfigFile(container), { force: true });
     fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(handoffFile(container), { force: true });
-    fs.rmSync(`${handoffFile(container)}.veto`, { recursive: true, force: true });
     fs.rmSync(candidateRehearsalDirectory(container), { recursive: true, force: true });
     if (image && !retainedImages.has(image)) {
       try { await command(["docker", "image", "rm", image]); } catch { /* another container may use this image */ }
@@ -873,62 +871,43 @@ function rehearsalRegistryMode(release: ViewerReleaseIdentity) {
   return viewerRegistryBackendMode(viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(release.container), "utf8")));
 }
 
-function sqliteHandoffRegistry(release: ViewerReleaseIdentity): boolean {
+function handoffRows(release: ViewerReleaseIdentity, selection?: Parameters<typeof readCandidateHandoffRows>[2]) {
   const mode = rehearsalRegistryMode(release);
-  return mode === "read" || mode === "sqlite";
+  return readCandidateHandoffRows(stateDir, mode === "read" || mode === "sqlite", selection);
 }
 
 interface LiveHandoffRecord {
   revision: string;
   census: CandidateHandoffCensus;
   fenced: boolean;
-  startedAt?: string;
 }
 
 function readHandoff(candidate: ViewerReleaseIdentity): LiveHandoffRecord | null {
   const file = handoffFile(candidate.container);
   if (!fs.existsSync(file)) return null;
   const value = JSON.parse(fs.readFileSync(file, "utf8")) as LiveHandoffRecord;
-  if (value?.revision !== candidate.revision || typeof value.fenced !== "boolean" || !isCandidateHandoffCensus(value.census)
-    || (value.startedAt !== undefined && (typeof value.startedAt !== "string" || !Number.isFinite(Date.parse(value.startedAt))))) {
+  if (value.revision !== candidate.revision || typeof value.fenced !== "boolean" || !value.census || Array.isArray(value.census)
+    || typeof value.census !== "object" || Object.values(value.census).some(epoch => !Number.isSafeInteger(epoch) || epoch < 0)) {
     throw new Error("the saved host census does not match this release");
   }
   return value;
 }
 
-function handoffProcessStatus(process: ProcessIdentity) {
-  const status = processIdentityStatus(process);
-  return status === "alive" && !processIdentityMayRun(process) ? "dead" : status;
-}
-
-async function incumbentHandoffClaim(owner: ProcessIdentity | undefined) {
-  if (!owner) return () => true; // Legacy releases have no recorded activation owner.
-  const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
-  return (claim: string) => mayBeIncumbentClaim(structuredClaimIdentity(claim), owner);
-}
-
 async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise<NonNullable<NonNullable<ViewerHealthEvidence["localChecks"]>["handoff"]>> {
   try {
-    const [{ structuredClaimIdentity }, { readCandidateHandoffWork }] = await Promise.all([
-      import("../src/lib/agent/registry"), import("../src/runtime-host/candidateHandoffWork"),
-    ]);
     const record = readHandoff(candidate);
     if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
+    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
     const authority = readHotStateAuthority(stateDir);
     const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
-    const sqlite = sqliteHandoffRegistry(candidate);
-    const rows = readCandidateHandoffRows(stateDir, sqlite, Object.keys(record.census));
+    const rows = handoffRows(candidate, { adoptedKeys: Object.keys(record.census) });
     const report = candidateHandoffAdopted(record.census, rows, (claimOwner, process) => {
       const claimant = structuredClaimIdentity(claimOwner);
       return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
         && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
-    }, {
-      processStatus: handoffProcessStatus,
-      veto: handoffSettlementVeto(`${handoffFile(candidate.container)}.veto`, record.startedAt ?? candidate.revision),
-      withoutOutstandingWork: rows => readCandidateHandoffWork(stateDir, sqlite, rows, process.env.LLV_RUNTIME_JOURNAL || undefined),
     });
     const ok = report.completed === report.total;
-    return { ...report, ok, ...(ok ? {} : { detail: `live-work handoff incomplete: adopted or settled ${report.completed} of ${report.total} live hosts` }) };
+    return { ...report, ok, ...(ok ? {} : { detail: `live-work handoff incomplete: adopted ${report.completed} of ${report.total} live hosts` }) };
   } catch (error) {
     return { completed: null, total: null, ok: false, detail: `live-work handoff incomplete: ${error instanceof Error ? error.message : "census unavailable"}` };
   }
@@ -1844,13 +1823,7 @@ async function promoteTarget(
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
   if (candidate.artifactEvidence === true && !handoff) {
     if (current && releasesEqual(current, candidate)) throw new Error("live-work handoff census is missing after publication");
-    const authority = readHotStateAuthority(stateDir);
-    const claim = await incumbentHandoffClaim(authority?.releaseRevision === current?.revision ? authority?.activationOwner : undefined);
-    const census = current ? candidateHandoffCensus(readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current)), process => {
-      const status = handoffProcessStatus(process);
-      if (status === "unverified") throw new Error("an incumbent host's process identity could not be verified at the fence");
-      return status === "alive";
-    }, claim) : {};
+    const census = current ? candidateHandoffCensus(handoffRows(current), processIdentityStatus) : {};
     handoff = { revision: candidate.revision, census, fenced: false };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
@@ -1859,10 +1832,8 @@ async function promoteTarget(
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
   if (handoff && !handoff.fenced) {
-    const claim = await incumbentHandoffClaim(fence?.activationOwner);
     const census = current ? candidateHandoffAtFence(
-      handoff.census, readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current), { include: Object.keys(handoff.census) }),
-      handoffProcessStatus, claim,
+      handoff.census, handoffRows(current, { includeCold: Object.keys(handoff.census) }), processIdentityStatus,
     ) : handoff.census;
     writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
   }

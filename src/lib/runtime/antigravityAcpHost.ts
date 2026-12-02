@@ -1,4 +1,3 @@
-import { installHandoffWriteClock, sessionScope } from "./handoffWriteClock";
 import type { Database } from "bun:sqlite";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
@@ -10,7 +9,6 @@ import { StringDecoder } from "node:string_decoder";
 import {
   ANTIGRAVITY_DEFAULT_ACCOUNT_ID,
   antigravityDefaultHome,
-  antigravityHomeFromArtifactPath,
   isAntigravityAuthFailure,
   readAntigravityAuthState,
   recordAntigravityAuthState,
@@ -337,6 +335,15 @@ function rememberLedgerAntigravityHome(ledgerPath: string, antigravityHome: stri
   }
 }
 
+function antigravityHomeFromArtifactPath(artifactPath: string | null | undefined): string | null {
+  if (!artifactPath || typeof artifactPath !== "string") return null;
+  if (path.basename(artifactPath) !== "events.jsonl") return null;
+  const sessionDir = path.dirname(artifactPath);
+  const sessionsDir = path.dirname(sessionDir);
+  if (path.basename(sessionsDir) !== "sessions") return null;
+  return path.dirname(sessionsDir);
+}
+
 function deliveryRecordFromRow(row: DeliveryAcceptanceRow | null | undefined): DeliveryAcceptanceRecord | null {
   if (!row) return null;
   if (row.state === "accepted") {
@@ -354,7 +361,7 @@ function deliveryRecordFromRow(row: DeliveryAcceptanceRow | null | undefined): D
 /** Durable O(1) keyed index of Antigravity delivery acceptance facts by
     `(session_id, delivery_id)`, confined inside `<antigravityHome>`.
     All SQL uses SQLite 3.39-safe syntax (macOS system SQLite compatible). */
-export class AntigravityDeliveryIndex {
+class AntigravityDeliveryIndex {
   private readonly db: Database;
 
   private constructor(db: Database) {
@@ -429,12 +436,6 @@ export class AntigravityDeliveryIndex {
         if (fpColumns.length > 0 && !fpColumns.some((col) => col.name === "tail_sha256")) {
           db.exec("ALTER TABLE antigravity_delivery_ledger_fingerprint ADD COLUMN tail_sha256 TEXT NOT NULL DEFAULT '';");
         }
-        const session = (row: string) => [sessionScope(row + ".session_id")];
-        installHandoffWriteClock(db, {
-          antigravity_delivery_acceptance: session,
-          antigravity_delivery_ledger_sync: session,
-          antigravity_delivery_ledger_fingerprint: session,
-        });
       }
       return new AntigravityDeliveryIndex(db);
     } catch (error) {
@@ -1964,14 +1965,6 @@ export class AntigravityAcpHost implements EngineHost {
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
-  }
-
-  releaseWorkState(): HostState | null {
-    if (this.dead || this.reaped || this.released || this.releasing || this.ledgerFailed
-      || this.running || this.pending.size || this.attentions.size || this.failedInterrupts.size
-      || this.replaying || this.stdoutBuffer || this.ledgerReconciliationPending || this.deliveryAcceptanceEvicted
-      || [...this.deliveryAcceptance.values()].some(row => row.state === "pending" || row.state === "unavailable")) return null;
-    return this.currentState();
   }
 
   async health(): Promise<HostState> { return this.currentState(); }

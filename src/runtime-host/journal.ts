@@ -1,4 +1,3 @@
-import { installJournalHandoffClock } from "./journalHandoffClock";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -15,7 +14,6 @@ import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/pr
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
-import { journalHasPendingWork } from "./journalPendingWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
@@ -602,7 +600,6 @@ export class RuntimeJournal {
           conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
           PRIMARY KEY(conversation_id, engine, session_id)
         )`,
-        `CREATE INDEX IF NOT EXISTS handoff_native_generation ON handoff_native_cursors(engine, session_id, cursor)`,
         `CREATE TABLE IF NOT EXISTS operations (
           operation_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           request_hash TEXT NOT NULL, request_json TEXT NOT NULL,
@@ -645,7 +642,6 @@ export class RuntimeJournal {
       this.migrateLegacyEvents();
       this.migrateEntityUpdatedAt();
       installEntityWriteSchema(this.db, dirname(filename));
-      installJournalHandoffClock(this.db);
       markOwnSessionEvents(this.db);
       this.retainLegacyStopAdmissions();
       journalEventIndexes.install(this.db, dirname(filename));
@@ -3199,8 +3195,21 @@ export class RuntimeJournal {
     `).get(...ids, conversationId, revision, admission);
   }
 
+  /** Keyed, durable work evidence; the eight displayed receipts cannot prove
+      an empty queue. Unknown outcomes also retain their work obligation. */
   private retirementBlocked(conversationId: string, excludeOperationId: string | null = null): boolean {
-    return journalHasPendingWork(this.db, conversationId, { excludeKills: true, excludeOperationId });
+    const operation = this.db.query<{ present: number }, [string, string | null, string | null]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND (? IS NULL OR operation_id <> ?)
+        AND json_extract(request_json, '$.kind') <> 'kill'
+        AND json_extract(receipt_json, '$.status') IN ('pending', 'queued', 'delivering', 'applying', 'uncertain')
+      LIMIT 1
+    `).get(conversationId, excludeOperationId, excludeOperationId);
+    if (operation) return true;
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM native_queue_entries WHERE conversation_id = ?
+        AND json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused') LIMIT 1
+    `).get(conversationId);
   }
 
   private queuedSendCount(conversationId: string): number {
@@ -4204,7 +4213,7 @@ export class RuntimeJournal {
 }
 
 function presentSession(stored: JournalSession): RuntimeSession {
-  // Dispatch and handoff checks read custody evidence directly from the stored row.
+  // Custody and ordered writer observations are private to the journal.
   const { nativeTurnSeen: _custody, handoffWriterWorkV2: _handoff, ...session } = stored;
   void _custody;
   void _handoff;

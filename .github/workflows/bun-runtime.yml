@@ -273,7 +273,7 @@ jobs:
           trap - EXIT
           cat "$RUNNER_TEMP/red-controls.log"
 
-      - name: Verify deployment handoff settlement
+      - name: Verify deployment handoff adoption
         shell: bash
         run: |
           set -euo pipefail

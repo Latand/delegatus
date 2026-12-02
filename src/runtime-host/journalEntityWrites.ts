@@ -1,7 +1,6 @@
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import type { Database } from "bun:sqlite";
 import path from "node:path";
-import { pendingOperation } from "./journalPendingWork";
 
 /* Two companions of the entities table, kept by triggers that live in the
    database file, so they fire for every connection that writes it: this
@@ -33,20 +32,6 @@ export const IDLE_LIVE_TURN_COMPACTION_VERSION_KEY = "idle_live_turn_compaction_
 const CURSOR_KEY = "idle_live_turn_compaction_cursor";
 
 const SCHEMA: ReadonlyArray<{ name: string; sql: string }> = [
-  // Keep the newest admission for each recipient beyond receipt compaction.
-  // Persistent triggers also cover an older journal writer and in-place retries.
-  { name: "handoff_operation_admissions", sql: `CREATE TABLE IF NOT EXISTS handoff_operation_admissions (
-    conversation_id TEXT PRIMARY KEY, event_seq INTEGER NOT NULL)` },
-  ...([
-    ["handoff_operation_insert", "INSERT", pendingOperation("NEW.receipt_json")],
-    ["handoff_operation_retry", "UPDATE OF receipt_json", `${pendingOperation("NEW.receipt_json")} AND NOT (${pendingOperation("OLD.receipt_json")})`],
-  ] as const).map(([name, action, admitted]) => ({
-    name, sql: `CREATE TRIGGER IF NOT EXISTS ${name} AFTER ${action} ON operations WHEN ${admitted}
-      BEGIN
-        INSERT INTO handoff_operation_admissions(conversation_id, event_seq) VALUES (NEW.conversation_id, NEW.event_seq)
-        ON CONFLICT(conversation_id) DO UPDATE SET event_seq = MAX(event_seq, excluded.event_seq);
-      END`,
-  })),
   { name: "entity_write_ticks", sql: `CREATE TABLE IF NOT EXISTS entity_write_ticks (
     tick INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, id TEXT NOT NULL, UNIQUE(kind, id))` },
   { name: "session_live_handoffs", sql: "CREATE TABLE IF NOT EXISTS session_live_handoffs (id TEXT PRIMARY KEY, live_turn_json TEXT NOT NULL)" },

@@ -1,5 +1,3 @@
-import { advanceJsonRegistryClock, freshReleaseEpoch } from "./registryHandoffClock";
-import type { HandoffClock } from "@/lib/runtime/handoffWriteClock";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
@@ -147,7 +145,6 @@ import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
 import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
-import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
@@ -233,9 +230,6 @@ export interface StructuredHostColumns {
   /** Writer epoch that announced a release hand-off. Incumbent state writes at
       this epoch retain the marker; only a later claimant can complete it. */
   releaseHandoffClaimEpoch?: number;
-  /** Only the fenced release writes a settlement digest. Null records an
-   * unsettled release and older writers omit the field. */
-  releasedWriter?: { owner: string; epoch: number; process: ProcessIdentity; settlement?: string | null };
 }
 
 const STRUCTURED_CLAIM_PREFIX = "structured-host:";
@@ -302,12 +296,6 @@ export interface AgentRegistryEntry {
   structuredHost?: StructuredHostColumns | null;
   /** Original identity retained after the host columns are retired. */
   hostExitProcess?: ProcessIdentity;
-  hostExitCheckpoint?: ReturnType<typeof hostWorkCheckpoint> & {
-    process: ProcessIdentity;
-    writerClaimEpoch: number;
-    /** Work observed before the terminal writer published its final cursor. */
-    beforeTerminal?: ReturnType<typeof hostWorkCheckpoint>;
-  };
   /** Replaced natives whose independent waiter has not completed yet. */
   pendingHostExits?: { process: ProcessIdentity; launchId: string | null }[];
   previousHostExit?: HostExitRecord;
@@ -1100,7 +1088,6 @@ export interface DeliveryEvidenceCompaction {
 }
 
 export interface RegistryFile {
-  _handoffClock?: HandoffClock;
   version: 2;
   /** JSON store lineage survives atomic commits; a replacement starts a new discovery owner. */
   _jsonStoreId?: string | null;
@@ -3135,21 +3122,6 @@ function normalizeProviderRetry(value: unknown): ProviderRetryEvidence | null {
   };
 }
 
-function terminalWorkCheckpoint(
-  entry: Pick<AgentRegistryEntry, "structuredHost" | "hostExitCheckpoint">,
-  nextHost?: StructuredHostColumns | null,
-): AgentRegistryEntry["hostExitCheckpoint"] {
-  if (nextHost && !nextHost.signalDomain?.retired) return undefined;
-  const host = entry.structuredHost;
-  if (!host || host.signalDomain?.retired) return entry.hostExitCheckpoint;
-  const process = host.process ?? host.exitProcess;
-  if (!process) return entry.hostExitCheckpoint;
-  const retained = entry.hostExitCheckpoint;
-  const beforeTerminal = retained && retained.writerClaimEpoch === host.writerClaimEpoch
-    && sameRecordedProcessIdentity(retained.process, process) ? retained.beforeTerminal : undefined;
-  return { ...hostWorkCheckpoint(host), process, writerClaimEpoch: host.writerClaimEpoch, ...(beforeTerminal && { beforeTerminal }) };
-}
-
 function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   if (!value || typeof value !== "object") return null;
   const host = value as Partial<StructuredHostColumns>;
@@ -3213,10 +3185,6 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     ...(memory ? { memory } : {}),
     ...(normalizeHostEndCause(host.ended) ? { ended: normalizeHostEndCause(host.ended)! } : {}),
     ...(normalizeProviderRetry(host.providerRetry) ? { providerRetry: normalizeProviderRetry(host.providerRetry) } : {}),
-    ...(host.releasedWriter && typeof host.releasedWriter.owner === "string" && host.releasedWriter.owner.length > 0
-      && host.releasedWriter.epoch === host.writerClaimEpoch && hasCompleteProcessIdentity(host.releasedWriter.process ?? null)
-      && (processIdentity ?? host.exitProcess) && sameRecordedProcessIdentity((processIdentity ?? host.exitProcess)!, host.releasedWriter.process)
-      ? { releasedWriter: host.releasedWriter } : {}),
     ...(Number.isSafeInteger(host.releaseHandoffClaimEpoch) && (host.releaseHandoffClaimEpoch ?? -1) >= 0
       ? { releaseHandoffClaimEpoch: host.releaseHandoffClaimEpoch }
       : {}),
@@ -5542,7 +5510,6 @@ export function normalizeRegistry(
       pendingSupersedence: normalizePendingSupersedence(parsed.pendingSupersedence),
   });
   const result = deferStoredGrantDecision ? normalized : reboundStoredMcpGrants(normalized, policy);
-  if (parsed._handoffClock) Object.defineProperty(result, "_handoffClock", { value: parsed._handoffClock });
   const rawAgStates = (parsed as { antigravityAgentStates?: unknown }).antigravityAgentStates;
   const entryMirroredRaw: Record<string, unknown> = {};
   for (const rawEntry of Object.values(parsed.entries)) {
@@ -5728,7 +5695,7 @@ function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string
       }];
     })),
   };
-  return JSON.stringify(sqliteRevision === undefined && value._handoffClock ? { ...storage, _handoffClock: value._handoffClock } : storage) + "\n";
+  return JSON.stringify(storage) + "\n";
 }
 
 interface AtomicWriteHooks {
@@ -5736,8 +5703,7 @@ interface AtomicWriteHooks {
   afterRename?: () => void;
 }
 
-function writeAtomicPayload(filename: string, payload: string, hooks?: AtomicWriteHooks, previousJson?: string | null): void {
-  if (previousJson !== undefined) payload = advanceJsonRegistryClock(previousJson, payload);
+function writeAtomicPayload(filename: string, payload: string, hooks?: AtomicWriteHooks): void {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   const temp = `${filename}.${process.pid}.${crypto.randomUUID()}.tmp`;
   let fd: number | null = null;
@@ -6469,10 +6435,7 @@ export class AgentRegistry {
     if (this.sqliteMode === "off" && sourceRevision === null) file._jsonStoreId ??= crypto.randomUUID();
     compactDeliveryReservations(file, undefined, this.now());
     const revision = sqliteRevision ?? sourceRevision ?? undefined;
-    const payload = serializeRegistry(file, revision);
-    if (payload !== original || (revision === undefined && !file._handoffClock)) {
-      writeAtomicPayload(this.filename, payload, undefined, revision === undefined ? original : undefined);
-    }
+    if (serializeRegistry(file, revision) !== original) writeAtomic(this.filename, file, revision);
   }
 
   private synchronizeDualWriteStartup(beforeReplace: (() => void) | undefined): void {
@@ -6920,7 +6883,7 @@ export class AgentRegistry {
       const changed = original.payload !== currentPayload;
       if (changed) {
         const payload = sqlite ? serializeRegistry(file, sqlite.revision + 1) : currentPayload;
-        writeAtomicPayload(this.filename, payload, undefined, sqlite ? undefined : original.payload);
+        writeAtomicPayload(this.filename, payload);
         this.invalidateAccountCreditGuard();
       }
       if (sqlite && !changed) this.assertSqliteParity();
@@ -10431,11 +10394,7 @@ export class AgentRegistry {
       const replacement = { ...entry, ...(requestedHost !== undefined ? { structuredHost: requestedHost } : {}) };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, entry.key.engine, changedHostPaths);
-      if (entry.structuredHost !== undefined && replacement.structuredHost?.releasedWriter) {
-        replacement.structuredHost = { ...replacement.structuredHost, releasedWriter: undefined };
-      }
       const full = { ...replacement,
-        hostExitCheckpoint: terminalWorkCheckpoint(existing ?? entry, requestedHost),
         ...(requestedHost?.exitProcess ?? requestedHost?.process ?? existing?.hostExitProcess
           ? { hostExitProcess: requestedHost?.exitProcess ?? requestedHost?.process ?? existing!.hostExitProcess } : {}),
         ...(survivors.length > 0 ? { structuredTerminationSurvivors: survivors } : {}), updatedAt: now() };
@@ -10450,7 +10409,6 @@ export class AgentRegistry {
     structuredHost: StructuredHostColumns | null,
     status?: AgentHostStatus,
   ): AgentRegistryEntry {
-    if (structuredHost?.releasedWriter) structuredHost = { ...structuredHost, releasedWriter: undefined };
     invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -10472,7 +10430,6 @@ export class AgentRegistry {
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
-      entry.hostExitCheckpoint = terminalWorkCheckpoint(entry, structuredHost);
       entry.hostExitProcess = structuredHost?.exitProcess ?? structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.structuredHost?.process ?? entry.hostExitProcess;
       entry.structuredHost = structuredHost ? normalizeStructuredHost(structuredHost) : null;
       if (status) entry.status = status;
@@ -10522,7 +10479,6 @@ export class AgentRegistry {
         ...entry,
         host: null,
         hostExitProcess: entry.structuredHost?.exitProcess ?? current ?? entry.hostExitProcess,
-        hostExitCheckpoint: terminalWorkCheckpoint(entry),
         structuredHost: domain ? { ...retiredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         structuredTerminationSurvivors: [],
@@ -10658,7 +10614,6 @@ export class AgentRegistry {
       const domain = entry.structuredHost?.signalDomain;
       if (domain) {
         if ([domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead")) return null;
-        entry.hostExitCheckpoint = terminalWorkCheckpoint(entry);
         entry.structuredHost!.signalDomain = { ...domain, retired: true };
         entry.updatedAt = now();
       }
@@ -10789,7 +10744,6 @@ export class AgentRegistry {
       const replacement = {
         ...entry,
         host: null,
-        hostExitCheckpoint: terminalWorkCheckpoint(entry),
         structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         status: "dead" as const,
@@ -10813,7 +10767,6 @@ export class AgentRegistry {
     claimEpoch: number,
     releaseClaim = false,
   ): AgentRegistryEntry | null {
-    if (structuredHost?.releasedWriter) structuredHost = { ...structuredHost, releasedWriter: undefined };
     invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -10848,22 +10801,6 @@ export class AgentRegistry {
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
-      if (normalizedHost && releaseClaim && (status === "dead" || status === "unhosted")) {
-        const prior = terminalWorkCheckpoint(entry);
-        const process = normalizedHost.process ?? normalizedHost.exitProcess ?? entry.structuredHost.process
-          ?? entry.structuredHost.exitProcess ?? normalizedHost.signalDomain?.native;
-        if (process) {
-          // Terminal transport state has already discarded the writer's live work.
-          normalizedHost.releasedWriter = { owner: claimOwner, epoch: claimEpoch, process, settlement: null };
-          const beforeTerminal = prior && prior.writerClaimEpoch === normalizedHost.writerClaimEpoch
-            && sameRecordedProcessIdentity(prior.process, process) ? {
-              eventCursor: prior.eventCursor, activeTurnRef: prior.activeTurnRef, activeFlags: prior.activeFlags,
-              pendingAttention: prior.pendingAttention, attentionVerified: prior.attentionVerified,
-            } : undefined;
-          entry.hostExitCheckpoint = { ...hostWorkCheckpoint(normalizedHost), process,
-            writerClaimEpoch: normalizedHost.writerClaimEpoch, ...(beforeTerminal && { beforeTerminal }) };
-        }
-      }
       entry.structuredHost = replacement.structuredHost;
       entry.hostExitProcess = normalizedHost?.exitProcess ?? normalizedHost?.process ?? entry.hostExitProcess;
       entry.status = status;
@@ -11060,8 +10997,7 @@ export class AgentRegistry {
   }
 
   /** Releases a structured writer only while both ownership fences still match. */
-  releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number,
-    attest?: (file: RegistryFile, entry: AgentRegistryEntry) => string | null): boolean {
+  releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
     invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
@@ -11069,15 +11005,6 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
-      const native = entry.structuredHost.process;
-      if (hasCompleteProcessIdentity(native)) {
-        let settlement: string | null = null;
-        try {
-          if (attest && freshReleaseEpoch(file, sessionKeyId(key), claimEpoch)) settlement = attest(file, entry);
-        }
-        catch { /* Unreadable evidence leaves this writer unsettled. Release still proceeds. */ }
-        entry.structuredHost = { ...entry.structuredHost, releasedWriter: { owner, epoch: claimEpoch, process: native, settlement } };
-      }
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;

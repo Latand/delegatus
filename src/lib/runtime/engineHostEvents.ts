@@ -457,13 +457,6 @@ export function createEngineHostLedgerProjection(): LedgerProjection {
   return project;
 }
 
-export function engineItemVoiceResponse(hostKey: string, event: Extract<RuntimeEvent, { kind: "item" }>) {
-  const response = "voiceResponse" in event ? event.voiceResponse
-    : engineForHostKey(hostKey) === "codex" && event.phase === "completed"
-      ? terminalVoiceResponse(event.item, `engine-host:${hostKey}:${event.seq}`) : null;
-  return response ? redactMediaProjection(response) : null;
-}
-
 export function projectEngineHostEvent(
   conversationId: string,
   hostKey: string,
@@ -508,7 +501,12 @@ export function projectEngineHostEvent(
     };
   }
   if (event.kind === "item") {
-    const safeVoiceResponse = engineItemVoiceResponse(hostKey, event);
+    const voiceResponse = "voiceResponse" in event
+      ? event.voiceResponse
+      : engine === "codex" && event.phase === "completed"
+        ? terminalVoiceResponse(event.item, `engine-host:${hostKey}:${event.seq}`)
+        : null;
+    const safeVoiceResponse = voiceResponse ? redactMediaProjection(voiceResponse) : null;
     return {
       ...base,
       kind: "item",
@@ -584,6 +582,7 @@ export function projectEngineHostEvent(
       payload: {
         conversationId,
         deliveryId: event.deliveryId,
+        digest: event.digest,
         responseIndex: event.responseIndex,
         offset: event.offset,
       },
@@ -593,7 +592,7 @@ export function projectEngineHostEvent(
     return {
       ...base,
       kind: "voice-delivery-acknowledged",
-      payload: { conversationId, deliveryId: event.deliveryId },
+      payload: { conversationId, deliveryId: event.deliveryId, digest: event.digest },
     };
   }
   return null;

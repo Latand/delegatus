@@ -476,7 +476,7 @@ export function readHostTurnRecord(
     /** False for an engine whose ledger holds no transcript frames (Codex):
         the read then stops at the newest turn's start. */
     frames?: boolean;
-    /** Visit every validated event, newest first. Only a complete, stable read proves settlement. */
+    /** Visit every validated event, newest first. Check the returned completeness and identity before using the observations. */
     visitNewestFirst?: (event: RuntimeEvent) => void;
     /** Runs between the read and the closing stats. */
     afterRead?: () => void;

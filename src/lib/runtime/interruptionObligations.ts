@@ -326,7 +326,7 @@ function recipientCutSource(directory: string): CutSource {
 /** Reads only the selected conversations, including resolved cuts used to
  * recognize a repeated restart. A persisted completeness witness is mandatory;
  * a cold recipient never imports journals or backfills other conversations. */
-function readRecipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>, visitUnresolved?: (row: InterruptionObligation) => void) {
+function readRecipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {
   const source = recipientCutSource(directory);
   const pending = `${directory}.pending.jsonl`;
   const pendingStamp = () => {
@@ -335,25 +335,20 @@ function readRecipientInterruptionEvidence(directory: string, conversationIds: I
   };
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
   let records: InterruptionObligation[];
-  let writeRevision: ReturnType<SqliteStateCollection<InterruptionObligation>["interruptionWriteVersion"]> | undefined;
   try {
-    records = withCutRows(directory, rows => {
-      if (visitUnresolved) writeRevision = rows.interruptionWriteVersion();
-      return rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT, visitUnresolved);
-    });
+    records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT));
   } catch (cause) { throw new RecipientInterruptionEvidenceError("recipient index invalid or unavailable", { cause }); }
   if (JSON.stringify(recipientCutSource(directory)) !== JSON.stringify(source)) {
     throw new RecipientInterruptionEvidenceError("source marker missing or mismatched");
   }
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
-  return { records, writeVersion: [source.epoch, source.databaseIdentity, source.pendingStamp, writeRevision],
-    revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
+  return { records, revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
 }
 
-function withRecipientEvidence(directory: string, conversationIds: Iterable<string>, visitUnresolved?: (row: InterruptionObligation) => void) {
+export function recipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {
   try {
     return withFileTransactionAttempt(`${directory}.pending.jsonl`, "recipient interruption evidence is busy", () =>
-      readRecipientInterruptionEvidence(directory, conversationIds, visitUnresolved));
+      readRecipientInterruptionEvidence(directory, conversationIds));
   } catch (cause) {
     if (cause instanceof RecipientInterruptionEvidenceError) throw cause;
     if (cause instanceof FileTransactionAdmissionError) {
@@ -362,14 +357,6 @@ function withRecipientEvidence(directory: string, conversationIds: Iterable<stri
     if (isRecipientFilesystemError(cause)) throw new RecipientInterruptionEvidenceError("journal lock setup failed", { cause });
     throw new Error(INCOMPLETE_RECIPIENT_EVIDENCE, { cause });
   }
-}
-
-export function recipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {
-  return withRecipientEvidence(directory, conversationIds);
-}
-
-export function visitUnresolvedRecipientInterruptions(directory: string, conversationIds: Iterable<string>, visit: (row: InterruptionObligation) => void) {
-  return withRecipientEvidence(directory, conversationIds, visit).writeVersion;
 }
 
 /** The same writers and journal fence, with deduplication restricted to the

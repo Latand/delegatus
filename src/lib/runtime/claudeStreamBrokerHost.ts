@@ -2,7 +2,7 @@ import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
-  claudeDeliveryFile, deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
+  deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
@@ -453,7 +453,7 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
   }
 
   private filename(sessionId: string): string {
-    return claudeDeliveryFile(this.directory, sessionId);
+    return path.join(this.directory, `${encodeURIComponent(sessionId)}.jsonl`);
   }
 }
 
@@ -2145,16 +2145,6 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         response: { subtype: "success", request_id: attentionRef, response: answer },
       });
     });
-  }
-
-  releaseWorkState(): HostState | null {
-    if (this.dead || this.reaped || this.released || this.releasing || this.ledgerFailed
-      || this.activeTurnId !== null || this.attentions.size || this.turnQueue.length || this.nativeOutstanding.size
-      || this.nativeWorkCount || this.nativeBoundaryPending || this.nativeControlPending || this.nativeObservationUncertain.size
-      || this.nativeUncertain || this.nativePersistenceUncertain || this.nativeProtocolUncertain || this.stdoutBuffer
-      || this.pendingControls.size || this.pendingAnswers.size || this.pendingDeliveries.size || this.manualCompaction
-      || this.deliveries.some(row => !row.delivered || row.confirmation === "unverified" || row.nativeUnverified)) return null;
-    return this.currentState();
   }
 
   async health(): Promise<HostState> { return this.currentState(); }

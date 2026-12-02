@@ -1,4 +1,3 @@
-import { installHandoffWriteClock, readHandoffClock, handoffVersion } from "@/lib/runtime/handoffWriteClock";
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
@@ -932,9 +931,7 @@ function openRawDatabase(filename: string): Database {
           && db.query("SELECT 1 FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') AND schema_version = 6 LIMIT 1").get()) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
-        if ([...stateSchemaNames, "handoff_write_clock", "handoff_write_state_rows_insert",
-          "handoff_write_state_rows_update", "handoff_write_state_rows_delete",
-          "handoff_write_state_rows_shared_insert", "handoff_write_state_rows_shared_update", "handoff_write_state_rows_shared_delete",
+        if ([...stateSchemaNames,
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
@@ -967,12 +964,6 @@ function openRawDatabase(filename: string): Database {
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
-        installHandoffWriteClock(db, { state_rows: r => [r + ".collection"] },
-          { filter: r => `${r}.collection GLOB 'interruption_obligations:*'` });
-        // Lifecycle events and other shared collections can carry indirect
-        // recipients. One durable tick covers all such rows, including trims.
-        installHandoffWriteClock(db, { state_rows: () => ["'*'"] },
-          { filter: r => `${r}.collection NOT GLOB 'interruption_obligations:*'`, group: "_shared" });
         installTaskTimes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
         const collectionColumns = db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all();
@@ -2978,15 +2969,10 @@ export class SqliteStateCollection<T> {
     });
   }
 
-  interruptionWriteVersion() {
-    const scopes = [this.options.collection, "*"];
-    return handoffVersion(readHandoffClock(this.readDb, scopes, ["state_rows", "state_rows_shared"]), scopes);
-  }
-
   /** A complete bounded cut view, including records with no immediate work.
    * No payload outside the selected recipients (or the one invalidity witness)
    * is decoded. A replaced/missing index cannot certify absence. */
-  interruptionRecipients(recipients: readonly string[], limit: number, visitUnresolved?: (row: T) => void): T[] {
+  interruptionRecipients(recipients: readonly string[], limit: number): T[] {
     if (!this.options.collection.startsWith("interruption_obligations:")
       || !Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new Error("invalid interruption recipient lookup");
     const context = this.refreshReadCache();
@@ -3004,27 +2990,16 @@ export class SqliteStateCollection<T> {
       if (invalid) throw new Error("interruption source contains unknown authority");
       const records: T[] = [];
       for (const recipient of new Set(recipients)) {
-        // Settlement consumes every outstanding row in the same read transaction.
-        // The ordinary recipient view retains its aggregate payload limit.
-        const query = this.readDb.query<{ row_key: string; value_json: string }, [string, string, string, number]>(`
-          SELECT row_key, value_json FROM state_rows INDEXED BY state_rows_interruption_recipient_v3
+        const rows = this.readDb.query<{ value_json: string }, [string, string, number]>(`
+          SELECT value_json FROM state_rows INDEXED BY state_rows_interruption_recipient_v3
           WHERE collection=? AND collection GLOB 'interruption_obligations:*'
-            AND ${interruptionRecipientExpression}=? AND row_key>?
-            ${visitUnresolved ? "AND json_extract(value_json,'$.state') IN ('owed','submitted')" : ""}
-          ORDER BY row_key LIMIT ?
-        `);
-        let after = "";
-        for (;;) {
-          const page = query.all(this.options.collection, recipient, after, visitUnresolved ? limit : limit + 1 - records.length);
-          if (!visitUnresolved && page.length + records.length > limit) throw new Error("interruption recipient evidence exceeds its bound");
-          for (const row of page) {
-            const record = this.decodeRow(row.value_json);
-            if (!record) throw new Error("invalid interruption source record");
-            if (visitUnresolved) visitUnresolved(record);
-            else records.push(this.options.clone(record));
-          }
-          if (!visitUnresolved || page.length < limit) break;
-          after = page[page.length - 1]!.row_key;
+            AND ${interruptionRecipientExpression}=? ORDER BY row_key LIMIT ?
+        `).all(this.options.collection, recipient, limit + 1 - records.length);
+        if (rows.length + records.length > limit) throw new Error("interruption recipient evidence exceeds its bound");
+        for (const row of rows) {
+          const record = this.decodeRow(row.value_json);
+          if (!record) throw new Error("invalid interruption source record");
+          records.push(this.options.clone(record));
         }
       }
       this.assertReadContext(context);

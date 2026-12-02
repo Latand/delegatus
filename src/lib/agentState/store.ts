@@ -191,7 +191,7 @@ function semantic(row: AgentProjection): string {
         : undefined;
       return [key, factMeaning(value, semanticValue)];
     }));
-  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.nativeTurnQuiet, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
+  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
     row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable]);
 }
 /** Inputs exposed by the board that can change even while the session stays idle. */

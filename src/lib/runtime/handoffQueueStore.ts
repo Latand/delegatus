@@ -1,4 +1,3 @@
-import { conversationScope, installHandoffWriteClock, sessionScope } from "./handoffWriteClock";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import fs from "node:fs";
@@ -14,9 +13,7 @@ import {
   type HandoffRow,
 } from "./handoffQueue";
 
-export const handoffSessionKeySql = "json_extract(value_json,'$.engine') || ':' || json_extract(value_json,'$.engineSessionId')";
 const handoffIndexes = declaredIndexes([
-  `CREATE INDEX IF NOT EXISTS handoff_active_session ON handoff_rows(${handoffSessionKeySql})`,
   `CREATE UNIQUE INDEX IF NOT EXISTS handoff_one_active_conversation
       ON handoff_rows(conversation_id)
       WHERE conversation_id IS NOT NULL`,
@@ -70,11 +67,6 @@ export class SqliteHandoffQueueStore implements HandoffQueueStore {
       if (!columns.some((column) => column.name === "conversation_id")) {
         this.db.exec("ALTER TABLE handoff_rows ADD COLUMN conversation_id TEXT");
       }
-      const rowScopes = (r: string) => [conversationScope(r + ".conversation_id"),
-        conversationScope(`json_extract(${r}.value_json,'$.parentConversationId')`),
-        sessionScope(`json_extract(${r}.value_json,'$.engine') || ':' || json_extract(${r}.value_json,'$.engineSessionId')`)];
-      installHandoffWriteClock(this.db, { handoff_rows: rowScopes, handoff_history: rowScopes,
-        handoff_draining_generations: () => ["'*'"] });
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -89,8 +81,6 @@ export class SqliteHandoffQueueStore implements HandoffQueueStore {
     catch (error) { this.db.close(); throw error; }
     try { fs.chmodSync(filename, 0o600); } catch { /* best effort */ }
   }
-
-  close(): void { this.db.close(); }
 
   load(): HandoffRow[] {
     const rows = this.db
