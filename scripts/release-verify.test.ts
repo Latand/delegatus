@@ -6,18 +6,21 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { readmeCaptureInputs, sha256, writeReadmeCaptureRecord } from "./capture-readme-media";
 import { readmeProvenance, releaseCutFromTag, releasePreflight, releasePublished, verifyRelease, type ReleasePreflight, type VerifyPorts } from "./release-verify";
 describe("README capture provenance", () => {
-  let root: string, mediaDir: string, provenance: string, record: string;
+  let scratch: string, evidenceDir: string, root: string, mediaDir: string, provenance: string, record: string;
   const runId = "llv-readme-sample";
   const time = "2026-01-01T00:00:00.000Z";
   const save = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
   const readManifest = () => JSON.parse(fs.readFileSync(provenance, "utf8"));
   function expectVerified(result: boolean) {
-    expect(readmeProvenance(root)).toBe(result);
-    expect(readmeProvenance(root, readmeCaptureInputs(root))).toBe(result);
+    expect(readmeProvenance(root, undefined, evidenceDir)).toBe(result);
+    expect(readmeProvenance(root, readmeCaptureInputs(root), evidenceDir)).toBe(result);
   }
 
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "readme-release-"));
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "readme-release-"));
+    root = path.join(scratch, "checkout");
+    evidenceDir = path.join(scratch, "retained");
+    fs.mkdirSync(evidenceDir);
     mediaDir = path.join(root, "docs/media/readme");
     provenance = path.join(mediaDir, "provenance.json");
     record = path.join(mediaDir, "capture-run.json");
@@ -31,13 +34,13 @@ describe("README capture provenance", () => {
       fs.writeFileSync(path.join(mediaDir, name), svg);
       return { path: name, sha256: sha256(svg) };
     });
-    writeReadmeCaptureRecord(root, mediaDir, runId, Date.parse(time), readmeCaptureInputs(root), assets);
+    writeReadmeCaptureRecord(evidenceDir, mediaDir, runId, Date.parse(time), readmeCaptureInputs(root), assets);
   });
-  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+  afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
   test("accepts the record emitted by a complete capture", () => {
     expect(readManifest()).toMatchObject({ runId, capturedAt: time });
-    expect(fs.readFileSync(record)).toEqual(fs.readFileSync(path.join(root, `${runId}.json`)));
+    expect(fs.readFileSync(record)).toEqual(fs.readFileSync(path.join(evidenceDir, `${runId}.json`)));
     expectVerified(true);
   });
 
@@ -46,6 +49,8 @@ describe("README capture provenance", () => {
     fs.writeFileSync(path.join(root, manifest.generator), "changed driver");
     manifest.generatorSha256 = readmeCaptureInputs(root).generatorSha256;
     save(provenance, manifest);
+    expectVerified(false);
+    save(record, manifest);
     expectVerified(false);
   });
 
@@ -57,10 +62,39 @@ describe("README capture provenance", () => {
     asset.sha256 = sha256(svg);
     save(provenance, manifest);
     expectVerified(false);
+    save(record, manifest);
+    expectVerified(false);
   });
 
   test("requires a capture record", () => {
     fs.unlinkSync(record);
+    expectVerified(false);
+  });
+
+  test("requires the independently retained record even when the checkout agrees", () => {
+    fs.unlinkSync(path.join(evidenceDir, `${runId}.json`));
+    expectVerified(false);
+  });
+
+  test("refuses a checkout used as the evidence directory", () => {
+    fs.copyFileSync(record, path.join(mediaDir, `${runId}.json`));
+    expect(readmeProvenance(root, undefined, mediaDir)).toBe(false);
+  });
+
+  test("refuses a retained filename linked to a checkout copy", () => {
+    const original = path.join(evidenceDir, `${runId}.json`);
+    fs.unlinkSync(original);
+    fs.symlinkSync(record, original);
+    expectVerified(false);
+    fs.unlinkSync(original);
+    fs.linkSync(record, original);
+    expectVerified(false);
+  });
+
+  test("refuses a run id that points outside the evidence directory", () => {
+    const manifest = { ...readManifest(), runId: "../checkout/docs/media/readme/capture-run" };
+    save(provenance, manifest);
+    save(record, manifest);
     expectVerified(false);
   });
 

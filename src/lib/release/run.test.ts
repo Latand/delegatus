@@ -965,7 +965,7 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   const { readmeProvenance } = await import("../../../scripts/release-verify");
   const ports = { now: () => 0, wait: async () => {}, registry: async () => null,
     readFileAt: async (revision: string, file: string) => execFileSync("git", ["show", `${revision}:${file}`], { cwd: root, env }),
-    provenance: (inputs?: { generatorSha256: string; seedSha256: string }) => readmeProvenance(root, inputs),
+    provenance: (inputs?: { generatorSha256: string; seedSha256: string }) => readmeProvenance(root, inputs, directory),
     command: async (file: string, args: string[]) => {
       if (file === "git") return git(...args);
       expect(args.slice(0, 3)).toEqual(["pr", "view", "7"]);

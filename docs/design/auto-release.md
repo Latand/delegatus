@@ -287,8 +287,8 @@ wait for the next deployment. A project with no deployment ledger has
 no cut, and the release setting is not offered there (Deferred).
 
 **Where the tag goes.** The controller starts the preparation branch at the
-cut. Preparation refreshes the verifier and hook with
-`scripts/bootstrap-release-tools.ts` without merging or rebasing newer product
+cut. Preparation refreshes the capture driver, verifier and hook with
+the current main copy of `scripts/bootstrap-release-tools.ts` without merging or rebasing newer product
 work into the branch. The ordinary queue can squash the PR onto a newer main
 tree. Preflight requires the merged PR number, verifies that the tagged commit
 is on current `origin/main`, checks the release PR's own delta, and verifies
@@ -453,8 +453,8 @@ reviewer checks the evidence against the final integrated checkout.
 - Run `bun run build`, then `bun scripts/capture-readme-media.ts`, one at a
   time through `scripts/gate-slot.sh`, with a private HOME, XDG, TMPDIR and
   `LLV_STATE_DIR`, the Viewer control URL on a closed port, Chrome through a
-  wrapper that records its PID, and `LLV_README_EVIDENCE_DIR` in the stage's
-  scratch so two lanes never share review frames.
+  wrapper that records its PID, and `LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/readme"`
+  so the publication lane can verify the retained capture record.
 - When the driver refuses a shot because the screen moved (a renamed label, a
   control in a new place, a panel of a new size), update that shot's definition
   or the demo seed, run `scripts/capture-readme-media.test.ts` by path, and
