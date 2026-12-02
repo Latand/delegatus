@@ -11,7 +11,7 @@ import { scopeProject } from "../roleScopes";
 import { canonicalScope, lessonKnownValuesFile, newRuleId, refreshLessonKnownValues, roleMemoryCollection } from "../roleStore";
 import { profileWrites } from "./apply";
 import { ProfileError, type ProfileRule, scopeDirectory, writeRule } from "./format";
-import { type Change, type Conflict, planProfileMerge, projectMapping, type RuleTree } from "./merge";
+import { type Change, type Conflict, type DeferredImport, planProfileMerge, projectMapping, type RuleTree } from "./merge";
 import { collection, type IndexRow, memoryRevision, privacyReview, projectChanges } from "./projection";
 import { blobId, objectId } from "./repository";
 import { bindings, getBinding, type Binding, type SyncRecord } from "./service";
@@ -102,33 +102,40 @@ async function prepare(input: MergeInput) {
   const deferredImports = binding.deferredImports ?? (binding.lastMerge ? [...base.values()]
     .filter(row => scopeProject(row.scope)?.startsWith("dir-") && !local.has(row.id) && !roleMemoryCollection()?.get("r:" + row.id))
     .map(row => row.id) : []);
+  const previousDeferred = new Map(rows<DeferredImport>("deferred:").map(row => [row.id, row]));
+  // Legacy ID-only records were written exclusively for incoming additions.
+  const deferredBases = new Map(deferredImports.map(id => [id, previousDeferred.get(id)?.before ?? null]));
   const options = { folderMap: binding.folderMap, localFolders: folders, canonicalProject: projectAliasResolver(aliases),
     excluded: binding.excluded, heldBack: [...pinned], conflicts, keptBoth: binding.keptBoth, curatorWording,
-    deferredImports, afterFirstMerge: binding.autoApply || binding.converged };
+    deferredBases, afterFirstMerge: binding.autoApply || binding.converged };
   const plan = planProfileMerge(base, local, remote, options);
   if (memoryRevision() !== delta.projection.revision) throw stale();
   const incoming = plan.changes.length > 0 || plan.conflicts.length > 0;
   const review = digest([binding.generation, delta.projection.revision, input.remote.ref, plan.changes, plan.conflicts, [...plan.tree]]);
   const previous = new Map(conflicts.map(row => [row.id, row]));
   const changedConflicts = plan.conflicts.filter(row => digest(previous.get(row.id) ?? null) !== digest(row));
-  return { plan, binding, delta, database, review, changedConflicts, aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
+  const changedDeferred = plan.deferredRows.filter(row => digest(previousDeferred.get(row.id) ?? null) !== digest(row));
+  const deferredIds = new Set(plan.deferredImports);
+  const removedDeferred = [...previousDeferred.keys()].filter(id => !deferredIds.has(id)).map(id => "deferred:" + id);
+  return { plan, binding, delta, database, review, changedConflicts, changedDeferred, removedDeferred, aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
 }
 
 export async function previewProfileMerge(input: MergeInput) {
   const { plan, review, needsReview } = await prepare(input);
-  return { ...plan, review, needsReview };
+  const { tree, changes, conflicts, automatic, deferredImports } = plan;
+  return { tree, changes, conflicts, automatic, deferredImports, review, needsReview };
 }
 
 async function commit(binding: Binding, database: string | null, revision: number, next: Binding,
-  aliases: string, record: SyncRecord, changes: Change[], conflicts: Conflict[], deleteKeys: string[], delta?: Delta) {
+  aliases: string, record: SyncRecord, changes: Change[], reviewRows: (Conflict | DeferredImport)[], deleteKeys: string[], delta?: Delta) {
   const memory = roleMemoryCollection(true)!;
   const profile = (await bindings())!;
   const writes = await profileWrites(changes, record.id, record.at);
   record.scopes = writes.scopes;
-  const refreshPrivacy = writes.records.length > 0 || conflicts.length > 0 || deleteKeys.length > 0;
+  const refreshPrivacy = writes.records.length > 0 || reviewRows.length > 0 || deleteKeys.length > 0;
   await waitForStateLock("memory.profile.apply", () => SqliteStateCollection.commitPatchesSync([
     { collection: memory as SqliteStateCollection<unknown>, records: writes.records },
-    { collection: profile as SqliteStateCollection<unknown>, records: [next, record, ...conflicts, ...(delta?.records ?? [])],
+    { collection: profile as SqliteStateCollection<unknown>, records: [next, record, ...reviewRows, ...(delta?.records ?? [])],
       deleteKeys: [...deleteKeys, ...(delta?.deleteKeys ?? [])] },
   ], { beforeMerge: read => {
     const current = profile.get("binding");
@@ -144,7 +151,7 @@ async function commit(binding: Binding, database: string | null, revision: numbe
 }
 
 export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
-  const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts } = await prepare(input);
+  const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts, changedDeferred, removedDeferred } = await prepare(input);
   if (reviewed !== undefined && reviewed !== review) throw stale();
   if (needsReview && !reviewed) throw new ProfileError("review_required", 409);
   const at = new Date().toISOString(), id = randomUUID();
@@ -161,7 +168,7 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
     deferredImports: plan.deferredImports, baseDatabase: database, projection: delta.projection, pendingIds: [],
     acknowledgements: delta.reviewed, heldBack, autoApply: binding.autoApply || needsReview,
     lastSync: { at, outcome: plan.conflicts.length ? "conflicts" : "synced" } };
-  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, changedConflicts, [], delta);
+  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, [...changedConflicts, ...changedDeferred], removedDeferred, delta);
   return { parent: input.remote.ref, tree: plan.tree, record };
 }
 
@@ -191,7 +198,10 @@ function observed(row: Conflict, binding: Binding) {
   const currentRow: Conflict = { ...row, local, reason };
   const shared = row.localId !== row.id ? store?.get("r:" + row.id) : null;
   const sharedLocal = shared?.kind === "rule" ? { ...ruleFields(shared), state: shared.state } : null;
-  return { ...currentRow, sharedLocal, review: digest([binding.profileId, currentRow, current, shared, binding.folderMap, local && mapping.storeScope(local.scope), row.remote && mapping.storeScope(row.remote.scope)]) };
+  const review = digest([binding.profileId, currentRow, current, shared, binding.folderMap,
+    local && mapping.storeScope(local.scope), row.remote && mapping.storeScope(row.remote.scope),
+    row.remoteAtLocalId && mapping.storeScope(row.remoteAtLocalId.scope)]);
+  return { ...currentRow, sharedLocal, review };
 }
 export async function profileConflicts() {
   const binding = await getBinding();
@@ -211,7 +221,7 @@ export async function resolveProfileConflict(id: string, choice: Resolution, rev
   const changes: Change[] = [];
   const aliases = projectAliasSnapshot();
   const mapping = projectMapping({ folderMap: binding.folderMap, canonicalProject: projectAliasResolver(aliases), localFolders: localFolderKeys() });
-  if (remote && mapping.waiting(remote) && (choice === "remote" || choice === "both" || choice === "keep" && !local)) {
+  if (mapping.waiting(remote ?? undefined) || mapping.waiting(row.remoteAtLocalId)) {
     throw new ProfileError("folder_mapping_required", 409);
   }
   const put = (value: ProfileRule, targetId = id, copyOf?: string) => changes.push({ kind: "put", copyOf, row: { ...value, id: targetId, scope: mapping.storeScope(value.scope) } });
@@ -232,7 +242,8 @@ export async function resolveProfileConflict(id: string, choice: Resolution, rev
     put(remote);
   } else if (choice === "remote" || choice === "keep" && !local) {
     if (remote) put(remote);
-    if (local && localId !== id) changes.push({ kind: "merge", id: localId, into: id });
+    if (row.remoteAtLocalId) put(row.remoteAtLocalId, localId);
+    else if (local && localId !== id) changes.push({ kind: "merge", id: localId, into: id });
   } else if (choice === "delete") {
     if (local) changes.push({ kind: "archive", id: localId });
     if (localId !== id && active(id)) changes.push({ kind: "archive", id });

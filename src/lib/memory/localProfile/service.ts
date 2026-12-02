@@ -57,10 +57,10 @@ export interface SyncRecord {
   automatic: string[];
   resolution?: { id: string; choice: import("./sync").Resolution };
 }
-type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict;
+type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict | import("./merge").DeferredImport;
 function key(row: ProfileRow) {
   switch (row.kind) {
-    case "sync": case "conflict": return row.kind + ":" + row.id;
+    case "sync": case "conflict": case "deferred": return row.kind + ":" + row.id;
     case "entry": return "r:" + row.id;
     case "membership": return "s:" + row.scope;
     default: return row.kind;
@@ -81,7 +81,7 @@ export async function bindings(create = false) {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
     decode: raw => {
       const row = raw as ProfileRow;
-      if (row?.kind === "sync" || row?.kind === "conflict") return typeof row.id === "string" ? row : null;
+      if (row?.kind === "sync" || row?.kind === "conflict" || row?.kind === "deferred") return typeof row.id === "string" ? row : null;
       if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
       if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
       if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;

@@ -9,7 +9,14 @@ export interface Conflict {
   localId: string;
   local: ProfileRule | null;
   remote: ProfileRule | null;
+  remoteAtLocalId?: ProfileRule;
   reason: "wording" | "level" | "removal";
+}
+export interface DeferredImport {
+  kind: "deferred";
+  id: string;
+  before: ProfileRule | null;
+  remote: ProfileRule;
 }
 export type Change =
   | { kind: "put"; row: ProfileRule; copyOf?: string }
@@ -22,7 +29,8 @@ export interface MergeOptions {
   keptBoth?: Readonly<Record<string, string>>;
   curatorWording?: ReadonlySet<string>;
   afterFirstMerge?: boolean;
-  deferredImports?: readonly string[];
+  deferredImports?: readonly string[]; // Legacy incoming additions have an absent base.
+  deferredBases?: ReadonlyMap<string, ProfileRule | null>;
   folderMap?: Readonly<Record<string, string>>;
   localFolders?: ReadonlySet<string>;
   canonicalProject?: (key: string) => string;
@@ -73,35 +81,43 @@ function identical(a?: ProfileRule, b?: ProfileRule) {
  * project keys. Transport owns commit construction and ref comparison. */
 export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTree, options: MergeOptions = {}) {
   const mapping = projectMapping(options);
-  const here = new Map([...local].map(([id, row]) => [id, { ...row, scope: mapping.treeScope(row.scope, base.get(id)) }]));
+  // Base can advance several times while a fetched folder waits for a mapping.
+  const deferredBases = options.deferredBases ?? new Map<string, ProfileRule | null>(options.deferredImports?.map(id => [id, null]));
+  const comparisonBase = (id: string) => deferredBases.has(id) ? deferredBases.get(id) ?? undefined : base.get(id);
+  const here = new Map([...local].map(([id, row]) => [id, { ...row, scope: mapping.treeScope(row.scope, comparisonBase(id)) }]));
   const tree = new Map(remote);
   const changes: Change[] = [];
   const conflicts: Conflict[] = [];
   const automatic: string[] = [];
-  const pinned = new Set([...(options.excluded ?? []), ...(options.heldBack ?? [])]);
+  const pinned = new Set<string>();
   const conflict = (id: string, localId: string) => {
     const left = here.get(localId);
     const right = remote.get(id);
+    const remoteAtLocalId = id !== localId ? remote.get(localId) : undefined;
     conflicts.push({ kind: "conflict", id, localId, local: left ?? null, remote: right ?? null,
+      ...(remoteAtLocalId && { remoteAtLocalId }),
       reason: !left || !right ? "removal" : left.scope !== right.scope ? "level" : "wording" });
     pinned.add(id);
     pinned.add(localId);
   };
   for (const open of options.conflicts ?? []) conflict(open.id, open.localId);
-  // A fetched folder can enter Base before this machine can import it.
-  // Its first mapped copy is still an incoming addition.
-  const previouslyDeferred = new Set(options.deferredImports);
-  const deferredImports: string[] = [];
+  const conflictIds = new Set(pinned);
+  for (const id of options.excluded ?? []) pinned.add(id);
+  for (const id of options.heldBack ?? []) pinned.add(id);
+  const deferredRows: DeferredImport[] = [];
   const effective = new Map<string, ProfileRule | undefined>();
   const curatorResolved = new Set<string>();
   for (const id of [...new Set([...base.keys(), ...here.keys(), ...remote.keys()])].sort()) {
     const left = here.get(id), right = remote.get(id);
-    const wasDeferred = previouslyDeferred.has(id);
-    const before = wasDeferred ? undefined : base.get(id);
-    const waiting = mapping.waiting(right);
-    if (waiting || mapping.waiting(before)) pinned.add(id);
+    const before = comparisonBase(id);
+    const waiting = mapping.waiting(right) || mapping.waiting(before);
+    // An exclusion or privacy hold may outlast the missing mapping. An
+    // open conflict already keeps both sides and owns their resolution.
+    if (waiting) pinned.add(id);
     if (pinned.has(id)) {
-      if (right && !left && (wasDeferred || (waiting && !before))) deferredImports.push(id);
+      if (right && !conflictIds.has(id) && (waiting || deferredBases.has(id))) {
+        deferredRows.push({ kind: "deferred", id, before: before ?? null, remote: right });
+      }
       continue;
     }
     let result: ProfileRule | undefined;
@@ -136,10 +152,16 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   const waitingWords = new Set(conflicts.flatMap(c => c.id !== c.localId && c.remote ? [canonicalRuleText(c.remote.rule)] : []));
   const duplicates = new Map<string, string>();
   for (const id of [...here.keys()].sort()) {
-    if (pinned.has(id) || base.has(id) || remote.has(id)) continue;
+    if (pinned.has(id)) continue;
     const row = here.get(id)!;
+    const before = comparisonBase(id);
+    const newLocal = !before && !remote.has(id);
+    // A local edit to a shared ID can coincide with an incoming addition.
+    // Only compare the wording and scope that survived the three-way merge.
+    if (!newLocal && (equivalent(row, before) || !equivalent(effective.get(id), row))) continue;
     const wording = canonicalRuleText(row.rule);
-    const matches = byText.get(wording)?.filter(other => !pinned.has(other.id) && options.keptBoth?.[id] !== other.id);
+    const matches = byText.get(wording)?.filter(other => other.id !== id && !pinned.has(other.id)
+      && (newLocal || (!here.has(other.id) && !comparisonBase(other.id))) && options.keptBoth?.[id] !== other.id);
     const sameLevel = matches?.find(other => mapping.storeScope(other.scope) === mapping.storeScope(row.scope));
     if (sameLevel) {
       duplicates.set(id, sameLevel.id);
@@ -165,7 +187,10 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   }
   for (const [id, into] of duplicates) {
     // A later level conflict can pin the proposed survivor before it arrives.
-    if (!pinned.has(into)) changes.push({ kind: "merge", id, into });
+    if (!pinned.has(into)) {
+      tree.delete(id);
+      changes.push({ kind: "merge", id, into });
+    }
   }
-  return { tree, changes, conflicts, automatic, deferredImports };
+  return { tree, changes, conflicts, automatic, deferredRows, deferredImports: deferredRows.map(row => row.id) };
 }

@@ -345,6 +345,126 @@ test.each(["map", "move"])("a deferred folder import survives the base move and 
   expect((await applyProfileMerge({ base: ready, remote: ready })).tree.has(incoming.id)).toBe(false);
 }));
 
+const waitingFolder = "dir-" + "e".repeat(32);
+const mappedProject = "repo-" + "f".repeat(32);
+async function mapWaitingFolder() {
+  const binding = await getBinding();
+  (await bindings())!.boundedPatch(1, tx => tx.put({ ...binding, folderMap: { ...binding.folderMap, [waitingFolder]: mappedProject } }));
+}
+
+test.each([false, true])("a deferred move compares with the last imported rule, intervening edit %p", edited => inProfileInstall(async () => {
+  const base = await start();
+  const moved = { ...original, scope: "project:" + waitingFolder, rule: remoteText };
+  const remote = snapshot(ref(2), moved);
+  await reviewed(base, remote);
+  expect(stored()).toEqual(original);
+  if (edited) roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  expect((await applyProfileMerge({ base: remote, remote })).tree).toEqual(remote.rules);
+  await mapWaitingFolder();
+  const applied = await reviewed(remote, remote);
+  expect(applied.tree).toEqual(remote.rules);
+  if (edited) {
+    const [open] = await profileConflicts();
+    expect(open).toMatchObject({ id: original.id, local: { rule: localText }, remote: { rule: remoteText, scope: moved.scope } });
+    expect(stored()).toMatchObject({ rule: localText, scope: "machine" });
+    await resolveProfileConflict(open.id, "remote", open.review);
+  }
+  expect(stored()).toMatchObject({ state: "active", rule: remoteText, scope: "project:" + mappedProject });
+  const revision = roleMemoryCollection()!.revision();
+  const idle = await applyProfileMerge({ base: remote, remote });
+  expect(idle.tree).toEqual(remote.rules);
+  expect(idle.record.conflicts).toEqual([]);
+  expect(await getBinding()).toMatchObject({ pendingPush: false, deferredImports: [] });
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+}));
+
+test.each(["machine", "role:*:builder"])("a remote addition matches a local rewrite at %s", level => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const added = { ...example(2, level), rule: localText };
+  const remote = snapshot(ref(2), original, added);
+  const applied = await reviewed(base, remote);
+  if (level === "machine") {
+    expect(applied.tree).toEqual(tree(added));
+    expect(scope().active).toEqual([added.id]);
+    expect(stored()).toMatchObject({ state: "merged", mergedInto: added.id });
+    expect(stored(added.id)).toMatchObject({ state: "active", mergedFrom: [original.id] });
+    expect(applied.record.conflicts).toEqual([]);
+    expect((await applyProfileMerge({ base: remote, remote })).tree).toEqual(applied.tree);
+  } else {
+    expect(applied.tree).toEqual(remote.rules);
+    const [open] = await profileConflicts();
+    expect(open).toMatchObject({ reason: "level", id: added.id, localId: original.id, local: { scope: "machine" }, remote: { scope: level } });
+    expect(stored()).toMatchObject({ rule: localText, state: "active" });
+    expect(roleMemoryCollection()!.get("r:" + added.id)).toBeNull();
+    await resolveProfileConflict(open.id, "local", open.review);
+    expect((await applyProfileMerge({ base: remote, remote })).tree).toEqual(tree({ ...added, scope: "machine", why: original.why }));
+  }
+}));
+
+test("a second fetched ID invalidates a level choice and survives the next export", () => inProfileInstall(async () => {
+  const base = await start();
+  const left = example(2, "machine");
+  seed([original, left]);
+  const right = { ...example(3, "role:*:builder"), rule: left.rule };
+  const remote = snapshot(ref(2), original, right);
+  await reviewed(base, remote);
+  const [old] = await profileConflicts();
+  const independent = { ...left, rule: remoteText };
+  const next = snapshot(ref(3), original, right, independent);
+  expect((await applyProfileMerge({ base: remote, remote: next })).tree).toEqual(next.rules);
+  await expect(resolveProfileConflict(old.id, "remote", old.review)).rejects.toThrow("review_changed");
+  expect(stored(left.id)).toEqual(left);
+  expect(roleMemoryCollection()!.get("r:" + right.id)).toBeNull();
+  expect((await applyProfileMerge({ base: next, remote: next })).tree).toEqual(next.rules);
+  const [open] = await profileConflicts();
+  expect(open).toMatchObject({ localId: left.id, remoteAtLocalId: { rule: remoteText }, remote: { id: right.id } });
+  expect(open.review).not.toBe(old.review);
+  await resolveProfileConflict(open.id, "remote", open.review);
+  expect(stored(left.id)).toMatchObject({ rule: remoteText, state: "active" });
+  expect(stored(right.id)).toMatchObject({ rule: right.rule, state: "active" });
+  expect(await profileConflicts()).toEqual([]);
+  expect((await applyProfileMerge({ base: next, remote: next })).tree).toEqual(next.rules);
+}));
+
+test("a wording choice waits for folder mapping before it can change the export", () => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const remote = snapshot(ref(2), { ...original, rule: remoteText });
+  await reviewed(base, remote);
+  const [old] = await profileConflicts();
+  const moved = snapshot(ref(3), { ...original, rule: remoteText, scope: "project:" + waitingFolder });
+  await applyProfileMerge({ base: remote, remote: moved });
+  const [open] = await profileConflicts();
+  await expect(resolveProfileConflict(open.id, "local", old.review)).rejects.toThrow("review_changed");
+  await expect(resolveProfileConflict(open.id, "local", open.review)).rejects.toThrow("folder_mapping_required");
+  expect((await applyProfileMerge({ base: moved, remote: moved })).tree).toEqual(moved.rules);
+  expect(await profileConflicts()).toEqual([open]);
+  await mapWaitingFolder();
+  const [mapped] = await profileConflicts();
+  await resolveProfileConflict(mapped.id, "local", mapped.review);
+  expect(await profileConflicts()).toEqual([]);
+  expect((await applyProfileMerge({ base: moved, remote: moved })).tree).toEqual(tree({ ...original, rule: localText }));
+}));
+
+test("a folder-only apply protects fetched text in the existing and rebuilt publication catalog", () => inProfileInstall(async () => {
+  const base = await start();
+  const file = refreshLessonKnownValues();
+  const incoming = { ...example(2, "project:" + waitingFolder), rule: remoteText, why: "A narrow rim fits each round tile." };
+  const remote = snapshot(ref(2), original, incoming);
+  const { tree: applied, record } = await reviewed(base, remote);
+  expect(applied).toEqual(remote.rules);
+  expect(record.scopes).toEqual([]);
+  expect(record.conflicts).toEqual([]);
+  expect(roleMemoryCollection()!.get("r:" + incoming.id)).toBeNull();
+  for (const rebuild of [false, true]) {
+    if (rebuild) refreshLessonKnownValues();
+    const values = fs.readFileSync(file, "utf8").split("\n");
+    expect(values).toContain(incoming.rule);
+    expect(values).toContain(incoming.why);
+  }
+}));
+
 test.each(["folder", "alias"] as const)("applies a %s under its local key and exports the edit under its original key", kind => inProfileInstall(async () => {
   const base = await start();
   const source = (kind === "folder" ? "dir-" : "repo-") + "c".repeat(32);

@@ -1036,19 +1036,24 @@ export function storedRuleTexts(): { rule: string; why: unknown }[] {
     return { rule, why };
   });
 }
-/** A waiting conflict can hold private wording that has never been a rule
- * in this store. Include both persisted sides whenever publication rebuilds. */
-export function storedProfileConflictTexts(): { rule: string; why: string }[] {
+/** Include fetched wording held outside the rule store while a review or
+ * folder mapping is pending. Publication must also cover the saved base. */
+export function storedProfileReviewTexts(): { rule: string; why: string }[] {
   const rows = reader("__llvCurationVersionReader").query<{ value_json: string }, []>(`
     SELECT value_json FROM state_rows WHERE collection='memory_profile_sync'
       AND row_key >= 'conflict:' AND row_key < 'conflict;'
+    UNION ALL
+    SELECT value_json FROM state_rows WHERE collection='memory_profile_sync'
+      AND row_key >= 'deferred:' AND row_key < 'deferred;'
   `).all();
   return rows.flatMap(row => {
-    const conflict = JSON.parse(row.value_json) as import("./localProfile/merge").Conflict;
-    if (conflict?.kind !== "conflict") throw new Error("profile conflict row is malformed");
-    return [conflict.local, conflict.remote].flatMap(side => {
+    const saved = JSON.parse(row.value_json) as import("./localProfile/merge").Conflict | import("./localProfile/merge").DeferredImport;
+    if (saved?.kind !== "conflict" && saved?.kind !== "deferred") throw new Error("profile review row is malformed");
+    const sides = saved.kind === "deferred" ? [saved.before, saved.remote]
+      : [saved.local, saved.remote, ...(saved.remoteAtLocalId ? [saved.remoteAtLocalId] : [])];
+    return sides.flatMap(side => {
       if (side === null) return [];
-      if (typeof side?.rule !== "string" || typeof side.why !== "string") throw new Error("profile conflict text is malformed");
+      if (typeof side?.rule !== "string" || typeof side.why !== "string") throw new Error("profile review text is malformed");
       return [{ rule: side.rule, why: side.why }];
     });
   });
