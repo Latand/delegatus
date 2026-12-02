@@ -69,6 +69,8 @@ test("a service is accepted on proof: the manager starts this install, or its ma
   expect(unit(shows("/usr/local/bin/start", 12), {}, null)).toBe(false);
   expect(unit(null)).toBe(false);
   expect(unit(shows(`/usr/bin/bun ${entry}`), {}, 12, "not a unit")).toBe(false);
+  const custom = () => "0::/user.slice/user-1000.slice/user@1000.service/delegatus.slice/__viewer.service";
+  expect(launcherService(12, root, custom, name => name === "_viewer.service")).toBe("_viewer.service");
   const cgroup = () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/delegatus.service";
   expect(launcherService(12, root, cgroup, (name, at, pid) => unitRunsLauncher(name, at, pid, { show: () => shows(`/usr/bin/bun ${entry}`) }))).toBe("delegatus.service");
 });

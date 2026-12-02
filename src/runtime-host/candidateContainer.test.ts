@@ -126,6 +126,8 @@ test("promoted candidate derives its runtime contract from Compose", () => {
     "type=bind,source=/home/user,target=/home/user",
   ]);
   expect(args[args.indexOf("--restart") + 1]).toBe("unless-stopped");
+  expect(args[args.indexOf("--cgroup-parent") + 1]).toBe("user.slice");
+  expect(args[args.indexOf("--cgroupns") + 1]).toBe("private");
   expect(args[args.indexOf("--cpu-shares") + 1]).toBe("51200");
   expect(args[args.indexOf("--blkio-weight") + 1]).toBe("1000");
   expect(args[args.indexOf("--network") + 1]).toBe("host");
@@ -256,6 +258,13 @@ test("managed candidate launch retains service.env telemetry opt-outs", () => {
     expect(environment[optOut.split("=", 1)[0]!], optOut).toBe(optOut.split("=", 2)[1]);
     expect(environment.DELEGATUS_TELEMETRY_OVERRIDE, optOut).toBe("");
     expect(environment.DO_NOT_TRACK_OVERRIDE, optOut).toBe("");
+  }
+});
+
+test("Compose keeps portable gates private under the shared scheduling parent", () => {
+  const { services } = resolvedCompose();
+  for (const name of ["runtime-host", "viewer-test"]) {
+    expect(services[name]).toMatchObject({ cgroup: "private", cgroup_parent: "user.slice" });
   }
 });
 

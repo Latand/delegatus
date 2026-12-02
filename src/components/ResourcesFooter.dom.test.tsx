@@ -86,6 +86,12 @@ test("System shows both effective weights and warns about missing or wrong prior
     flushSync(() => root.render(<ServicePriorityLines priority={{ viewer: { ...viewer, io: 1000 }, agents: { ...agents, io: 20 }, warning: false }} />));
     expect(element.querySelector("[role=status]")).toBeNull();
     expect(element.textContent).toContain(locale === "en" ? "CPU 20 · I/O 20" : "ЦП 20 · диск 20");
+    flushSync(() => root.render(<ServicePriorityLines priority={{ viewer, agents: { cpu: 20, io: 21, ioUnit: "bfq" }, warning: true }} />));
+    expect(element.textContent).toContain(locale === "en" ? "I/O BFQ 21" : "диск BFQ 21");
+    expect(element.querySelector("[role=status]")).not.toBeNull();
+    flushSync(() => root.render(<ServicePriorityLines priority={{ viewer, agents: null, warning: true }} />));
+    expect(element.textContent).toContain(locale === "en" ? "Viewer container weights" : "Ваги контейнера Viewer");
+    expect(element.querySelector("[role=status]")?.textContent).toContain(locale === "en" ? "disk priority" : "пріоритет ЦП і диска");
   }
   setLocale("en");
 });
