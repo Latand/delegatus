@@ -502,3 +502,12 @@ test("an ambiguous second bot keeps the first bot's refusal in the answer", asyn
   expect([count(0),count(1)]).toEqual([1,1]);
   expect(store.sendRow("text:conversation_writer","fallback-uncertain")?.state).toBe("pending");
 });
+
+test("an assigned sending bot receives the same native mention as the receiving bot", async () => {
+  await service.assignBot(String(group.id), usernames[1]);
+  fakes[1]!.script("sendMessage", sent());
+  await send("sending-mention", "[Person](tg://user?id=7)");
+  expect(fakes[1]!.callsOf("sendMessage")[0]!.params).toMatchObject({ text: "Person",
+    entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 7 } }] });
+  expect(count(0)).toBe(0);
+});

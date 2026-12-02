@@ -1,10 +1,10 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Timer } from "lucide-react";
 import { type CSSProperties } from "react";
 
 import { useKeyboardInset } from "@/hooks/useComposer";
-import { useLocale } from "@/lib/i18n";
 
 import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "../orchestrator/SeatTickBody";
 import { SeatTickSwitch } from "../orchestrator/SeatTickSwitch";
@@ -37,7 +37,7 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
   projectName: string;
   onClose: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const kbInset = useKeyboardInset();
   const read = useSeatTickSettings(project, true);
   /* One draft, read by the body's fields and by the footer's Save. */
@@ -83,7 +83,7 @@ export function MobileSeatTickSheet({ project, projectName, onClose }: {
  * target it was when it was one button.
  */
 export function MobileSeatTickRow({ project, onOpen }: { project: string; onOpen: () => void }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const read = useSeatTickSettings(project, true, "summary");
   const now = Date.now();
   const reading = seatTickReading(read, now, t);
