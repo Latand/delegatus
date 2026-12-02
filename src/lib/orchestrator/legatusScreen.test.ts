@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 
 import type { LinkedContext } from "@/lib/links/linked";
 
-import { legatusScreenRead, type LegatusScreenSources } from "./legatusScreen";
+import { defaultSeatTickSettings, type SeatTickSettings } from "@/lib/monitor/seatTickSettings";
+import { emptySeatTickState } from "@/lib/monitor/types";
+
+import { legatusScreenRead, seatTickSummaries, type LegatusScreenSources } from "./legatusScreen";
 import type { OrchestratorSeat } from "./seatRecords";
 
 /*
@@ -39,6 +42,7 @@ function sources(over: Partial<LegatusScreenSources> = {}): LegatusScreenSources
       : [peerRow("repo-private", "install-pc", "PC")],
     peerUrls: () => new Map([["install-pc", "https://pc.example.test/"]]),
     machineWorkers: () => ({ running: 14, limit: 30 }),
+    ticks: () => () => null,
     ...over,
   };
 }
@@ -90,4 +94,53 @@ test("an installation with no identity yet has no Legatus project, and still lis
   const read = legatusScreenRead(() => true, true, sources({ legatusProject: () => null, seats: () => [seat("repo-ledger")], linked: () => ({ ...context, all: new Set() }) }));
   expect(read).toMatchObject({ project: null, seat: null, pending: false });
   expect(read.orchestrators.map((card) => card.project)).toEqual(["repo-ledger"]);
+});
+
+const NOW = Date.parse("2026-12-02T08:00:00.000Z");
+const MINUTE = 60_000;
+const settings = (project: string, over: Partial<SeatTickSettings>): SeatTickSettings => ({
+  ...defaultSeatTickSettings(project), updatedAt: new Date(NOW - 5 * MINUTE).toISOString(), ...over,
+});
+const ports = { now: () => NOW, policy: () => null, readState: () => emptySeatTickState(), records: () => [] };
+
+test("the settings file is read once per request, however many seats the screen lists, and each card carries its own summary", () => {
+  let reads = 0;
+  const file = {
+    "repo-ledger": settings("repo-ledger", { wakeIntervalMinutes: 10 }),
+    "repo-private": settings("repo-private", { enabled: false }),
+  };
+  const summaries = seatTickSummaries(() => { reads += 1; return file; }, ports);
+  const read = legatusScreenRead(() => true, true, sources({ ticks: () => summaries, seats: () => [seat("repo-ledger"), seat("repo-private"), seat("repo-new")] }));
+  const local = read.orchestrators.filter((card) => !card.remote);
+  expect(reads).toBe(1);
+  expect(local.map((card) => [card.project, card.tick?.view, card.tick?.effective.enabled, card.tick?.effective.wakeIntervalMinutes]))
+    .toEqual([["repo-ledger", "summary", true, 10], ["repo-private", "summary", false, 60], ["repo-new", "summary", true, 60]]);
+  /* A remote seat carries no tick, only the activity time its machine published. */
+  const remote = read.orchestrators.filter((card) => card.remote);
+  expect(remote.every((card) => card.tick === undefined && card.at === 1)).toBe(true);
+});
+
+test("no local seat, no read: a screen of remote cards never opens the settings", () => {
+  let opened = 0;
+  legatusScreenRead(() => true, true, sources({ seats: () => [], ticks: () => { opened += 1; return () => null; } }));
+  expect(opened).toBe(0);
+});
+
+test("a tick the seat itself would read as lapsed or default shows its effective interval, the one the control shows", () => {
+  const file = {
+    /* A five-minute setting whose expiry has passed is the default again: on, at the default interval. */
+    "repo-lapsed": settings("repo-lapsed", { wakeIntervalMinutes: 5, until: new Date(NOW - MINUTE).toISOString() }),
+    "repo-quiet": settings("repo-quiet", { wakeIntervalMinutes: 5, until: new Date(NOW + 30 * MINUTE).toISOString() }),
+  };
+  const summaries = seatTickSummaries(() => file, ports);
+  expect(summaries("repo-lapsed")?.effective).toMatchObject({ enabled: true, wakeIntervalMinutes: 60, lapsed: true });
+  expect(summaries("repo-quiet")?.effective).toMatchObject({ enabled: true, wakeIntervalMinutes: 5, lapsed: false });
+  /* A seat nobody configured is on at the default. */
+  expect(summaries("repo-never")?.effective).toMatchObject({ enabled: true, wakeIntervalMinutes: 60, isDefault: true });
+});
+
+test("an unreadable settings store leaves the cards without a tick and the screen still answers", () => {
+  const summaries = seatTickSummaries(() => { throw new Error("store busy"); }, ports);
+  const read = legatusScreenRead(() => true, true, sources({ ticks: () => summaries }));
+  expect(read.orchestrators.filter((card) => !card.remote).every((card) => card.tick === undefined)).toBe(true);
 });

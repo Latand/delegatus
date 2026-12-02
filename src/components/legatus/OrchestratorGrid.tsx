@@ -1,7 +1,7 @@
 "use client";
 
 import { Lock, MoreHorizontal } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { EngineBadge } from "@/components/EngineMark";
 import { ChevronRight } from "@/components/icons";
@@ -17,8 +17,11 @@ import type { FileEntry } from "@/lib/types";
  * The orchestrators under the Legatus seat (docs/design/legatus/build-plan.md,
  * slice 4; prototype README «What Legatus adds» 6): one collapsed `.kb .card`
  * per orchestrator seat on any machine, as many 220 px columns as fit on one
- * row of a desktop and two cards on a phone, then «All N (M more)». A stalling
- * seat sorts first. A card on another machine takes the remote look; its tick
+ * row of a desktop and two cards on a phone, then «All N (M more)». Seats whose
+ * tick is on come first, the shortest wake interval first and, at one interval,
+ * the most recently active first, and every one of them is shown without
+ * «All N»; the seats with no active tick follow, most recently active first.
+ * A card on another machine takes the remote look; its tick
  * is a static face with a lock, and its › opens that machine's own Delegatus.
  * A card on this machine opens the project's board with its seat.
  */
@@ -37,7 +40,6 @@ const STATE_DOT: Record<OrchestratorCardState, string> = {
   waiting: activityDot("recent"),
   done: activityDot("idle"),
 };
-const RANK: Record<OrchestratorCardState, number> = { stalled: 0, working: 1, waiting: 2, done: 3 };
 
 /** A local seat's state from its transcript as the board read carries it; a remote one's as its machine published it. */
 export function orchestratorCardState(card: LegatusOrchestratorCard, file: FileEntry | null): OrchestratorCardState {
@@ -53,15 +55,34 @@ export interface GridCard {
   state: OrchestratorCardState;
   name: string;
   needs: number;
+  /** The wake interval in minutes while the seat's tick is on, as the tick itself reads it (expiry applied); null when it is off or unknown. */
+  every: number | null;
+  /** Epoch ms of the seat's last activity; 0 when none is known. */
+  activity: number;
 }
 
-/** Stalling first, then working, waiting and stopped; this machine before others; then by name. */
+/** The interval a seat's tick wakes it at, or null while the tick is off, lapsed to off or not read (a seat on another machine publishes none). */
+export function cardTickMinutes(card: LegatusOrchestratorCard): number | null {
+  const effective = card.tick?.effective;
+  return effective?.enabled ? effective.wakeIntervalMinutes : null;
+}
+
+/** A seat's last activity: the board read's for this machine, as published for another. */
+export function cardActivity(card: LegatusOrchestratorCard, file: FileEntry | null): number {
+  const at = card.remote ? card.at : file ? file.lastAgentWorkAt ?? file.mtime * 1000 : 0;
+  return Number.isFinite(at) ? at! : 0;
+}
+
+/** Tick on first, the shortest interval first, at one interval the most recent activity first; then the seats with no active tick by recent activity; ties by name. */
 export function sortGridCards(cards: readonly GridCard[]): GridCard[] {
-  return [...cards].sort((a, b) => RANK[a.state] - RANK[b.state]
-    || Number(a.card.remote) - Number(b.card.remote)
+  return [...cards].sort((a, b) => Number(a.every === null) - Number(b.every === null)
+    || (a.every ?? 0) - (b.every ?? 0)
+    || b.activity - a.activity
     || a.name.localeCompare(b.name)
     || (a.card.machine ?? "").localeCompare(b.card.machine ?? ""));
 }
+
+const cardKey = (entry: GridCard) => `${entry.card.install ?? "local"}:${entry.card.project}`;
 
 /** The address of a project on another machine's own Delegatus. */
 export function remoteBoardUrl(base: string, project: string): string | null {
@@ -73,11 +94,19 @@ export function remoteBoardUrl(base: string, project: string): string | null {
   } catch { return null; }
 }
 
-function OrchestratorCard({ entry, phone, onOpenProject }: { entry: GridCard; phone: boolean; onOpenProject: (project: string) => void }) {
+function OrchestratorCard({ entry, phone, onOpenProject, onHold }: { entry: GridCard; phone: boolean; onOpenProject: (project: string) => void; onHold: (id: string, held: boolean) => void }) {
   const { t } = useLocale();
   const { card, state, name, needs } = entry;
   const machine = card.machine ?? t("legatus.grid.thisMachine");
   const [menu, setMenu] = useState<HTMLElement | null>(null);
+  /* The grid keeps its order while this card's menu or tick control is open. */
+  const id = cardKey(entry);
+  const menuOpen = Boolean(menu);
+  useEffect(() => {
+    onHold(`${id}#menu`, menuOpen);
+    return () => onHold(`${id}#menu`, false);
+  }, [id, menuOpen, onHold]);
+  const tickHold = useCallback((held: boolean) => onHold(`${id}#tick`, held), [id, onHold]);
   const remoteUrl = card.remote && card.url ? remoteBoardUrl(card.url, card.project) : null;
   const openLabel = card.remote
     ? remoteUrl ? t("legatus.grid.openRemote", { project: name, machine }) : t("legatus.grid.remoteUnreachable", { machine })
@@ -164,7 +193,7 @@ function OrchestratorCard({ entry, phone, onOpenProject }: { entry: GridCard; ph
             <Lock className="h-3 w-3 shrink-0" aria-hidden />
             <span className="min-w-0">{t("legatus.grid.remoteTickShort")}</span>
           </span>
-        ) : <SeatTickChip project={card.project} projectName={name} />}
+        ) : <SeatTickChip project={card.project} projectName={name} carried={card.tick ?? null} onOpenChange={tickHold} />}
         {card.engine ? <EngineBadge engine={card.engine} className="h-6 px-2 text-caption font-semibold" title={card.model ?? undefined} /> : null}
         {/* On a phone the name's row holds only the name and ⋯; the count rides the card's last row. */}
         {needs > 0 && phone ? <span className="ml-auto">{needsMark}</span> : null}
@@ -187,13 +216,37 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
   const listRef = useRef<HTMLDivElement>(null);
   const [perRow, setPerRow] = useState(phone ? 2 : 4);
   const byPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const entries = useMemo(() => sortGridCards(cards.map((card) => ({
-    card,
-    state: orchestratorCardState(card, card.path ? byPath.get(card.path) ?? null : null),
-    name: projectName(card.project),
-    needs: card.remote ? 0 : needsByProject.get(card.project) ?? 0,
-  }))), [cards, byPath, projectName, needsByProject]);
-  /* As many 220 px columns as the row holds; the phone shows two cards. */
+  const entries = useMemo(() => sortGridCards(cards.map((card) => {
+    const file = card.path ? byPath.get(card.path) ?? null : null;
+    return {
+      card,
+      state: orchestratorCardState(card, file),
+      name: projectName(card.project),
+      needs: card.remote ? 0 : needsByProject.get(card.project) ?? 0,
+      every: cardTickMinutes(card),
+      activity: cardActivity(card, file),
+    };
+  })), [cards, byPath, projectName, needsByProject]);
+  /* While a card's menu or tick control is open nothing moves under the hand:
+     the order and the number of cards shown are held as they were when it opened,
+     the cards themselves staying live. */
+  const open = useRef(new Set<string>());
+  const layout = useRef<{ order: string[]; visible: number }>({ order: [], visible: 0 });
+  const [held, setHeld] = useState<{ order: string[]; visible: number } | null>(null);
+  const onHold = useCallback((id: string, isHeld: boolean) => {
+    const before = open.current.size;
+    if (isHeld) open.current.add(id); else open.current.delete(id);
+    if (before === 0 && open.current.size > 0) setHeld(layout.current);
+    else if (before > 0 && open.current.size === 0) setHeld(null);
+  }, []);
+  const ordered = useMemo(() => {
+    if (!held) return entries;
+    const place = new Map(held.order.map((id, index) => [id, index]));
+    return entries.map((entry, index) => ({ entry, at: place.get(cardKey(entry)) ?? held.order.length + index }))
+      .sort((a, b) => a.at - b.at).map((item) => item.entry);
+  }, [entries, held]);
+  /* As many 220 px columns as the row holds (two on a phone); a seat whose tick
+     is on is never left under «All N», so they may fill more than the first row. */
   const hasCards = entries.length > 0;
   useEffect(() => {
     const node = listRef.current;
@@ -205,8 +258,13 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
     observer.observe(node);
     return () => observer.disconnect();
   }, [phone, hasCards]);
-  const shown = all ? entries : entries.slice(0, perRow);
-  const more = entries.length - shown.length;
+  const ticking = useMemo(() => entries.reduce((count, entry) => count + (entry.every === null ? 0 : 1), 0), [entries]);
+  const base = held ? held.visible : Math.max(ticking, perRow);
+  const shown = all ? ordered : ordered.slice(0, base);
+  const more = ordered.length - shown.length;
+  useEffect(() => {
+    layout.current = { order: ordered.map(cardKey), visible: shown.length };
+  }, [ordered, shown.length]);
   return (
     <section data-legatus-grid={entries.length} aria-label={t("legatus.grid.title")} className="flex min-w-0 flex-col gap-2">
       <h2 className="m-0 flex items-baseline gap-1.5 text-ui font-bold text-secondary">
@@ -217,10 +275,10 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
         <p data-legatus-grid-empty="" className="m-0 text-ui text-muted">{t("legatus.grid.empty")}</p>
       ) : (
         <div ref={listRef} className="grid gap-3" style={{ gridTemplateColumns: phone ? "repeat(2, minmax(0, 1fr))" : "repeat(auto-fill, minmax(220px, 1fr))" }}>
-          {shown.map((entry) => <OrchestratorCard key={`${entry.card.install ?? "local"}:${entry.card.project}`} entry={entry} phone={phone} onOpenProject={onOpenProject} />)}
+          {shown.map((entry) => <OrchestratorCard key={cardKey(entry)} entry={entry} phone={phone} onOpenProject={onOpenProject} onHold={onHold} />)}
         </div>
       )}
-      {more > 0 || all && entries.length > perRow ? (
+      {ordered.length > base ? (
         <button
           type="button"
           data-legatus-grid-all={all ? "open" : "closed"}
@@ -228,7 +286,7 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
           className="min-h-9 self-start text-ui font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11"
           onClick={() => setAll((value) => !value)}
         >
-          {all ? t("legatus.grid.fewer") : t("legatus.grid.all", { count: entries.length, more })}
+          {all ? t("legatus.grid.fewer") : t("legatus.grid.all", { count: ordered.length, more })}
         </button>
       ) : null}
     </section>

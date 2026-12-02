@@ -8560,6 +8560,84 @@ describe("Legatus screen on the phone", () => {
       if (failures.length) throw new Error(failures.join("\n"));
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /* The orchestrators' order on the phone (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on
+     a linked machine, five of them with the tick on. All five show without «All N»; the four others wait under
+     «All 9 (4 more)». */
+  browserTest("the orchestrators: every seat with the tick on is visible at once, the rest under «All N (M more)»", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-order", "phone");
+    const bundle = path.resolve(".artifacts/legatus-order-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const names = ["delegatus", "forge-api", "shop-web", "atlas-docs", "ledger", "billing", "repo-mobile", "search-index", "notes-sync"];
+    const ticking = 5;
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [390, 560] as const) for (const theme of ["light", "dark"] as const) {
+        const lang = "uk" as const;
+        const base = `${width}-${lang}-${theme}`;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: "uk-UA" });
+        try {
+          const page = await context.newPage();
+          const settingsReads: string[] = [];
+          page.on("request", (request) => { if (request.url().includes("/api/monitor/seat-tick/settings")) settingsReads.push(new URL(request.url()).searchParams.get("project") ?? ""); });
+          await page.goto(`${server.base}?lang=${lang}&legatus=order&scenario=forms&forms=2`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-grid] [data-legatus-card]", { timeout: 20_000 });
+          await page.waitForTimeout(1_000);
+          settingsReads.length = 0;
+          const fail = (what: string) => failures.push(`${base}: ${what}`);
+          const read = () => page.evaluate(() => {
+            const grid = document.querySelector<HTMLElement>("[data-legatus-grid]")!;
+            const cards = [...grid.querySelectorAll<HTMLElement>("[data-legatus-card]")];
+            const boxes = cards.map((card) => card.getBoundingClientRect());
+            return {
+              names: cards.map((card) => card.querySelector("[data-legatus-card-name]")?.textContent ?? ""),
+              faces: cards.map((card) => card.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? "remote"),
+              button: grid.querySelector("[data-legatus-grid-all]")?.textContent?.trim() ?? null,
+              buttonHeight: Math.round(grid.querySelector("[data-legatus-grid-all]")?.getBoundingClientRect().height ?? 0),
+              overlap: boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)),
+              outside: boxes.some((box) => box.left < -0.5 || box.right > innerWidth + 0.5),
+              cut: cards.flatMap((card) => [...card.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5 && node.getAttribute("title") !== node.textContent).map((node) => node.textContent ?? "")),
+            };
+          });
+          const closed = await read();
+          readings[`${base}-closed`] = closed;
+          if (JSON.stringify(closed.names) !== JSON.stringify(names.slice(0, ticking))) fail(`closed order ${JSON.stringify(closed.names)}`);
+          if (closed.button !== translate(lang, "legatus.grid.all", { count: names.length, more: names.length - ticking })) fail(`button «${closed.button}»`);
+          if (closed.buttonHeight < 44) fail(`the button is ${closed.buttonHeight} px tall`);
+          if (closed.overlap || closed.outside || closed.cut.length) fail(`cards overlap, leave the window or cut text ${JSON.stringify(closed)}`);
+          await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await page.screenshot({ path: path.join(out, `${base}-closed.png`) });
+          await page.tap("[data-legatus-grid-all]");
+          await page.waitForTimeout(300);
+          const all = await read();
+          readings[`${base}-all`] = all;
+          if (JSON.stringify(all.names) !== JSON.stringify(names)) fail(`full order ${JSON.stringify(all.names)}`);
+          if (all.button !== translate(lang, "legatus.grid.fewer")) fail(`button after opening «${all.button}»`);
+          if (all.overlap || all.outside || all.cut.length) fail(`the full grid overlaps, leaves the window or cuts text ${JSON.stringify(all)}`);
+          await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await page.screenshot({ path: path.join(out, `${base}-all.png`) });
+          await page.waitForTimeout(1_500);
+          const perCard = settingsReads.filter((project) => names.includes(project));
+          readings[`${base}-requests`] = { settingsReads };
+          if (perCard.length) fail(`${perCard.length} per-card settings reads ${JSON.stringify(perCard)}`);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 });
 
 describe("agent memory isolation", () => {
