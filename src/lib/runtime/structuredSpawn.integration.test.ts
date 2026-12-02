@@ -3868,7 +3868,7 @@ test("a resume starts no host while a terminal-row orphan's writer outlives its 
   const tree = await orphanWriterTree({ toolIgnoresTerm: true });
   try {
     const resumed = await resumeOverOrphanWriterTree("resume-orphan-tree-incomplete", tree, { graceMs: 60_000, deadlineMs: 300 });
-    expect(resumed.outcome).toBe("structured resume host claim is unavailable");
+    expect(resumed.outcome).toContain("Host cleanup still holds recorded processes");
     expect(resumed.atStart).toEqual([]);
     expect(tree.toolAlive()).toBe(true);
     expect(resumed.row?.structuredHost?.process).toEqual(tree.engine);
@@ -4002,7 +4002,7 @@ test("a resume claim loser leaves the winning writer projection and ownership in
     client,
   }, {
     startHost: async () => { throw new Error("claim loser reached host adoption"); },
-  })).rejects.toThrow("structured resume host claim is unavailable");
+  })).rejects.toThrow("The recorded engine process 8765 still holds the session");
 
   expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "failed" });
   expect(registry.snapshot().entries[`codex:${sessionId}`]).toMatchObject({
@@ -4068,7 +4068,7 @@ test("a retained survivor fences resume before runtime admission even after the 
     }, {
       startHost: async () => { starts += 1; return new RoundTripHost("codex", artifactPath, sessionId); },
       processIdentity: () => captureProcessIdentity(process.pid),
-    })).rejects.toThrow("structured resume host termination still has live survivors");
+    })).rejects.toThrow("Host cleanup still holds recorded processes");
     expect(runtimeAdmissions).toBe(0);
     expect(starts).toBe(0);
     expect(await client.effectBatch(["runtime.spawn"], 0)).toEqual([]);

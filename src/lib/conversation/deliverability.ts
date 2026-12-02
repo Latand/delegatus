@@ -1,5 +1,10 @@
+import { processIdentityStatus } from "@/lib/processIdentity";
 import {
   conversationIdsResolvingTo,
+  resumeSetupCustody,
+  pendingResumeSetupReason,
+  structuredClaimIdentity,
+  structuredResumeClaimRefusal,
   readOnlyConversationLookupFromSnapshot,
   resolveConversationAlias,
   type AgentHostStatus,
@@ -146,6 +151,21 @@ export async function conversationDeliverabilityFromRecord(
   };
 
   const host = processRecorded ? registryHostEvidence(entry, livenessProbe()) : null;
+  if (entry.structuredTerminationSurvivors?.length) {
+    return { ...base, deliverable: false, condition: "synchronizing", resumeRequired: false,
+      reason: structuredResumeClaimRefusal("termination-survivors", entry) };
+  }
+  const native = entry.structuredHost?.process;
+  if (!native || processIdentityStatus(native) === "dead") {
+    const setup = resumeSetupCustody(snapshot, entry, conversation);
+    if (setup?.state === "pending") return { ...base, deliverable: false, condition: "synchronizing", resumeRequired: false,
+      reason: pendingResumeSetupReason(setup.receipt) };
+    const owner = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
+    if (!setup && entry.claimOwner && (!owner || processIdentityStatus(owner) !== "dead")) {
+      return { ...base, deliverable: false, condition: "synchronizing", resumeRequired: false,
+        reason: structuredResumeClaimRefusal("writer-owned", entry) };
+    }
+  }
   if (host?.state === "gone") {
     if (transport === "structured" && hasLiveReceiptCustody(snapshot, conversation.id, generation.path)) {
       return {
@@ -164,7 +184,7 @@ export async function conversationDeliverabilityFromRecord(
       deliverable: false,
       condition: "synchronizing",
       resumeRequired: false,
-      reason: "the durable host record is still publishing ownership",
+      reason: "Host ownership is synchronizing. Wait for publication to finish, then retry.",
     };
   }
   if (entry.status === "dead" || entry.status === "unhosted") {

@@ -335,10 +335,17 @@ test("conversation deliverability is read from the durable host record through t
   await expect(query()).resolves.toMatchObject({
     conversationId: conversation.id,
     deliverable: false,
-    condition: "reclaimed",
-    resumeRequired: true,
+    condition: "synchronizing",
+    resumeRequired: false,
+    reason: expect.stringContaining("unidentified operation"),
     processRecorded: false,
   });
+
+  const released = registry.hostEntry(key)!;
+  registry.upsert({ ...released,
+    claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`,
+  });
+  await expect(query()).resolves.toMatchObject({ deliverable: false, condition: "reclaimed", resumeRequired: true });
 
   registry.upsert({
     ...baseEntry,

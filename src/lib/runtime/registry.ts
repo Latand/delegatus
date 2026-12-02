@@ -1234,6 +1234,7 @@ export async function stopOrphanedStructuredHost(
   }
   const custody = structuredCustodyIdentity(entry);
   const now = options.now();
+  await registry.observeOrphanRecovery(entry, now);
   const inFlight = await orphanedHostInFlightWork(entry, now);
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);
@@ -1396,15 +1397,11 @@ export async function demoteSkippedStructuredRegistryHosts(
         const current = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
         if (!current?.structuredHost || shouldAdopt(current)) return;
         if (current.structuredHost.process && processIdentityStatus(current.structuredHost.process) !== "dead") return;
-        /* A PID-only claim cannot prove ownership across reboot. Runtime and
-           transcript signals already excluded this row from adoption, so the
-           startup demotion may replace that unverifiable owner and settle the
-           retained receipt through the ordinary terminal path. */
         const claimDecision: StructuredHostClaimDecision = { refusal: null };
         let claimed = await admit(entry, () => {
           const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
           if (!latest?.structuredHost || structuredCustodyIdentity(latest) !== structuredCustodyIdentity(current) || shouldAdopt(latest)) return undefined;
-          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reclaimUnverifiedOwner: true, decision: claimDecision });
+          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, decision: claimDecision });
         });
         if (claimed === undefined) return;
         if (!claimed) {
@@ -1418,7 +1415,7 @@ export async function demoteSkippedStructuredRegistryHosts(
             claimed = await admit(entry, () => {
               const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
               if (!latest?.structuredHost || structuredCustodyIdentity(latest) !== structuredCustodyIdentity(current) || shouldAdopt(latest)) return undefined;
-              return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reclaimUnverifiedOwner: true, decision: claimDecision });
+              return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, decision: claimDecision });
             });
           }
         }

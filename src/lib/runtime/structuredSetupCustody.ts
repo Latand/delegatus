@@ -14,6 +14,8 @@ interface SetupCustody {
   /** A native proxy that has not received permission to start the engine. */
   recordWaiterOffLoop?(process: ProcessIdentity): Promise<void>;
   startWithheld?(waiter: ProcessIdentity): void;
+  /** Capture setup descendants while the native roots can still identify them. */
+  captureBeforeStop?(): void;
   /** Roots whose whole tree the adapter stopped and verified gone. */
   cleanupCovered?(roots: readonly ProcessIdentity[]): void;
   /** An adapter that already awaits readiness retains the same process while
@@ -70,4 +72,9 @@ export async function retainStructuredSetupWaiterOffLoop(pid: number | undefined
   if (current.recordWaiterOffLoop) await current.recordWaiterOffLoop(identity);
   else if (current.recordOffLoop) await current.recordOffLoop(identity);
   else current.record(identity);
+}
+
+/** Bind the setup owner before native stream callbacks can leave its async context. */
+export function structuredSetupCleanupCapture(): (() => void) | undefined {
+  return activeCustody()?.captureBeforeStop;
 }

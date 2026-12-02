@@ -29,7 +29,7 @@ import {
 } from "@/lib/pipelines/controller";
 import { StructuredRuntimeRequirementError } from "@/lib/proc/darwinIdentity";
 import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
-import { didStructuredHostStartupFail, markStructuredHostStartupReady } from "@/lib/runtime/startupStatus";
+import { didStructuredHostStartupFail, markStructuredHostStartupProgress, markStructuredHostStartupReady, structuredStartupStatus } from "@/lib/runtime/startupStatus";
 import { registerNodeViewerRuntime } from "./instrumentation";
 
 test("account controller delay defaults to immediate startup and retains the explicit escape hatch", () => {
@@ -762,6 +762,25 @@ test("controller startup retries every recoverable incident class", async () => 
   } finally {
     markStructuredHostStartupReady();
   }
+});
+
+test("registry contention during the census retries and the successful pass clears the failure", async () => {
+  const callbacks: (() => void)[] = [];
+  let passes = 0;
+  const env = { LLV_STRUCTURED_HOSTS: "1" };
+  try {
+    await runStructuredHostStartup(async () => {
+      markStructuredHostStartupProgress({ phase: "reading structured startup registry", completedHosts: 0, totalHosts: null });
+      if (++passes === 1) throw Object.assign(new Error("registry busy"), { name: "FileTransactionBusyError" });
+    }, () => {}, { random: () => 0.5, schedule: callback => { callbacks.push(callback); return { unref() {} }; } });
+    expect(structuredStartupStatus(env)).toMatchObject({ state: "failed", failureCategory: "registry-contention",
+      failurePhase: "reading structured startup registry", retryDisposition: "scheduled" });
+    expect(callbacks).toHaveLength(1);
+    callbacks[0]!();
+    await Promise.resolve();
+    expect(passes).toBe(2);
+    expect(structuredStartupStatus(env)).toMatchObject({ state: "ready", failureCategory: null, failurePhase: null, nextRetryAt: null });
+  } finally { markStructuredHostStartupReady(); }
 });
 
 test("structured-host startup retries an arbitrary recoverable adoption error", async () => {

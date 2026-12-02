@@ -46,11 +46,9 @@ export const ORPHANED_HOST_REASON =
  * from the later of the durable admission of the send that needs the host and
  * the first durable observation of this orphan with work in flight, so a send
  * admitted long before recovery first sees the orphan still gets the whole
- * grace, and a restart neither resets nor extends it. When the orphan is first
- * seen soon after the send's admission, the stop and the resume fit inside the
- * send settlement window (`SEND_SETTLEMENT_WINDOW_MS`, ten minutes); a send
- * that already waited most of that window may be ended by settlement first,
- * and the next send finds the same grace record.
+ * grace, and a restart neither resets nor extends it. Settlement retains the
+ * original send across the stop and resume for one settlement window from
+ * the first recorded observation of this orphan.
  */
 export const ORPHANED_HOST_IN_FLIGHT_GRACE_MS = 3 * 60_000;
 

@@ -82,3 +82,23 @@ test.each(["claude", "codex"] as const)("a %s host whose recorded owner process 
     await Promise.all([stopFixtureTree(host), stopFixtureTree(owner)]);
   }
 });
+
+test.each([true, false])("a processless resume names its writer while its identity may own the claim, complete=%s", async complete => {
+  const identity = captureProcessIdentity(process.pid);
+  const writer = complete ? identity : { ...identity, startIdentity: null };
+  const { registry, conversation } = recordHost("claude", identity, writer);
+  const key = { engine: "claude" as const, sessionId: conversation.generations.at(-1)!.id };
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status: "dead", structuredHost: { ...entry.structuredHost!, process: null } });
+    const target = { conversationId: conversation.id };
+    const read = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(target), target);
+    const decision: import("@/lib/agent/registry").StructuredHostClaimDecision = { refusal: null };
+    expect(registry.claimStructuredHost(key, identity, { allowUnhosted: true, decision })).toBeNull();
+    expect(decision.refusal).toBe("writer-owned");
+    expect(read).toMatchObject({ condition: "synchronizing", resumeRequired: false, deliverable: false, reason: decision.detail });
+    expect(read.reason).toContain(`Viewer process ${process.pid}`);
+    expect(read.reason).toContain("retry");
+    expect(registry.hostEntry(key)?.claimEpoch).toBe(entry.claimEpoch);
+  } finally { registry.close(); }
+});

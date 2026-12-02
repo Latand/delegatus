@@ -160,7 +160,26 @@ const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing
 export type StructuredHostClaimRefusal = typeof STRUCTURED_CLAIM_REFUSALS[number];
 
 /** Optional per-attempt output, filled at the branch that refuses the claim. */
-export interface StructuredHostClaimDecision { refusal: StructuredHostClaimRefusal | null }
+export interface StructuredHostClaimDecision { refusal: StructuredHostClaimRefusal | null; detail?: string }
+
+/** Operator-facing cause from the same observation that refused the writer. */
+export function structuredResumeClaimRefusal(reason: StructuredHostClaimRefusal | null, entry?: AgentRegistryEntry | null): string {
+  const pid = entry?.structuredHost?.process?.pid;
+  switch (reason) {
+    case "writer-owned": {
+      const holder = entry?.claimOwner && structuredClaimIdentity(entry.claimOwner);
+      return holder ? `Viewer process ${holder.pid} holds the host claim at epoch ${entry!.claimEpoch}. Wait for host setup or cleanup to finish, then retry.`
+        : "An unidentified operation holds the host claim. Check the conversation's launch before retrying.";
+    }
+    case "live-native": return `The recorded engine process ${pid} still holds the session. Wait for it to finish or stop its host, then retry.`;
+    case "termination-survivors": return `Host cleanup still holds recorded processes (${entry?.structuredTerminationSurvivors?.slice(0, 8).map(p => p.pid).join(", ")}). Wait for cleanup to confirm their exit, then retry.`;
+    case "adoption-pending": return "A previous host adoption still owns setup. Wait for its cleanup to finish, then retry.";
+    case "signal-domain": return "The recorded host signal domain still holds the session. Wait for verified host cleanup, then retry.";
+    case "agent-scope": return "The recorded host process scope still holds the session. Wait for verified host cleanup, then retry.";
+    case "archived-writer": return "This host generation was retired. Send to the current conversation generation.";
+    default: return "Host ownership is unavailable for this generation. Refresh the conversation and retry.";
+  }
+}
 
 const STRUCTURED_TERMINATION_CALLERS = ["claude-adoption", "codex-adoption", "startup-demotion", "terminal-recovery"] as const;
 export interface StructuredTerminationDecisionContext {
@@ -304,6 +323,9 @@ export interface AgentRegistryEntry {
   /** Names the newest capture of those identities. A capture withdrawn after
       a later one re-captured them leaves them to that later stop. */
   structuredTerminationCaptureId?: string;
+  /** First observation of this orphan. Pending sends get a bounded window
+      across its stop and its immediate successor's publication. */
+  orphanRecovery?: { claimEpoch: number; observedAt: number; stopped?: true };
   claimEpoch: number;
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
@@ -509,6 +531,9 @@ export interface SpawnReceipt {
   queuedPinnedSpawn: QueuedPinnedSpawn | null;
   /** Cross-process CAS fence acquired before a failed launch is retried. */
   retryClaim?: { claimId: string; claimedAt: string };
+  /** The resume producer returned before staging. Only its exact writer
+      can be released when reconciliation proves its entire setup tree gone. */
+  failedResumeWriter?: { key: SessionKey; epoch: number };
 }
 
 interface StructuredSpawnFailureOptions {
@@ -517,6 +542,7 @@ interface StructuredSpawnFailureOptions {
   retainRegisteredHost?: boolean;
   /** Release this exact owner atomically after its confirmed setup cleanup. */
   releaseSetupOwner?: ProcessIdentity;
+  failedResumeWriter?: SpawnReceipt["failedResumeWriter"];
   /** Custody observed by the launch owner when the earlier cleanup write was refused. */
   setupCleanupEvidence?: StructuredSetupCleanupEvidence;
   startingRecovery?: { now: number; timeoutMs: number };
@@ -2502,6 +2528,37 @@ export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
     && unprovenSetupRoots(receipt, setup).length === 0;
 }
 
+/** An unstaged resume has no receipt key yet. Its recorded source path and
+    conversation still bind its executing native setup to this generation. */
+export function resumeSetupCustody(file: RegistryFile, entry: AgentRegistryEntry, conversation?: RegistryConversation):
+  { state: "pending" | "releasable"; receipt: SpawnReceipt } | undefined {
+  let releasable: SpawnReceipt | undefined;
+  const conversations = conversation ? [conversation] : registryConversationsForEntryKey(file, sessionKeyId(entry.key));
+  for (const candidate of conversations) {
+    const ids = conversationIdsResolvingTo(file, candidate.id);
+    const receipts = registryKeysMatchingBounded(file, "receipts", [
+      { field: "conversationId", value: ids }, { field: "state", value: ["starting", "failed", "conflicted"] },
+    ], Number.MAX_SAFE_INTEGER);
+    for (const key of receipts) {
+      const receipt = file.receipts[key]!;
+      if (receipt.engine !== entry.key.engine || receipt.purpose !== "resume-successor" || receipt.key
+        || receipt.resumeSourcePath !== entry.artifactPath || !receipt.hostSetup) continue;
+      if (!setupTreeProvenGone(receipt, receipt.hostSetup)) return { state: "pending", receipt };
+      const failedWriter = receipt.failedResumeWriter && failedResumeWriterEntry(file, receipt, receipt.failedResumeWriter);
+      if (failedWriter && sessionKeyId(failedWriter.key) === sessionKeyId(entry.key)) releasable = receipt;
+    }
+  }
+  if (releasable) return { state: "releasable", receipt: releasable };
+}
+
+export function pendingResumeSetupReason(receipt: SpawnReceipt): string {
+  const pid = receipt.admissionOwner?.pid;
+  const holder = `Resume launch ${receipt.launchId}${pid ? ` (Viewer process ${pid})` : ""}`;
+  return receipt.hostSetup?.cleanupTreeUnverified
+    ? `${holder} still holds the conversation because its process tree could not be verified. Ask the operator to inspect this launch. You can continue in a new conversation.`
+    : `${holder} still holds the conversation. Wait for process cleanup to finish, then retry.`;
+}
+
 /** The single write decision for setup cleanup confirmation. The launch owner
     reports what it observed; a dead root it could not prove is persisted as an
     unresolved, unverified tree, so no later reconciliation can confirm it. */
@@ -2542,8 +2599,10 @@ export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdent
 }
 
 function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  // Recovery reserves its existing transcript path before it starts a host.
+  const expectedResumePath = receipt.purpose === "resume-successor" && receipt.artifactPath === receipt.resumeSourcePath;
   return receipt.state === "failed" && receipt.transport === "structured"
-    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && (!receipt.artifactPath || expectedResumePath) && !receipt.completionMode
     && receipt.artifactLifecycle !== "materialized" && receipt.hostSetup?.adoptionClaimEpoch === undefined;
 }
 
@@ -2561,6 +2620,27 @@ function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
   // recorded process evidence before it writes a cleanup confirmation.
   return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
     && setupTreeProvenGone(receipt, setup);
+}
+
+function failedResumeWriterEntry(file: RegistryFile, receipt: SpawnReceipt, writer: NonNullable<SpawnReceipt["failedResumeWriter"]>) {
+  const entry = writer.key && file.entries[sessionKeyId(writer.key)];
+  return receipt.purpose === "resume-successor" && failedUnstagedStructuredSetup(receipt) && receipt.admissionOwner
+    && entry?.claimEpoch === writer.epoch && entry.structuredHost?.writerClaimEpoch === writer.epoch
+    && (!entry.structuredHost.process || !processIdentityMayOwn(entry.structuredHost.process))
+    && !entry.structuredTerminationSurvivors?.length
+    && entry.artifactPath === receipt.resumeSourcePath && entry.claimOwner === structuredClaimOwner(receipt.admissionOwner) ? entry : null;
+}
+
+function releaseFailedResumeWriter(file: RegistryFile, receipt: SpawnReceipt): void {
+  const writer = receipt.failedResumeWriter;
+  if (!writer || !receipt.hostSetup?.cleanupConfirmed || !setupTreeProvenGone(receipt, receipt.hostSetup)) return;
+  const entry = failedResumeWriterEntry(file, receipt, writer);
+  if (entry) {
+    entry.claimOwner = null;
+    entry.updatedAt = now();
+  }
+  receipt.admissionOwner = null;
+  delete receipt.failedResumeWriter;
 }
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
@@ -7265,6 +7345,11 @@ export class AgentRegistry {
     return this.scopedConversationSnapshot(target, "delivery");
   }
 
+  /** Delivery readiness also needs custody of an unpublished native resume. */
+  conversationDeliverabilitySnapshot(target: { conversationId?: string | null; path?: string }): RegistryFile {
+    return this.scopedConversationSnapshot(target, "deliverability");
+  }
+
   /** Curator authority needs one identity and its receipts, role and project.
       Keyed reads preserve alias resolution without hydrating retained history. */
   curatorConversationSnapshot(conversationId: string): RegistryFile {
@@ -7419,7 +7504,7 @@ export class AgentRegistry {
     } finally { fs.closeSync(descriptor); }
   }
 
-  private scopedConversationSnapshot(target: { conversationId?: string | null; path?: string }, mode: "delivery" | "attribution" | "custody" | "targeted-activity"): RegistryFile {
+  private scopedConversationSnapshot(target: { conversationId?: string | null; path?: string }, mode: "delivery" | "deliverability" | "attribution" | "custody" | "targeted-activity"): RegistryFile {
     const liveness = mode === "custody" || mode === "targeted-activity";
     return this.readKeyed(file => {
       const result = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
@@ -7455,6 +7540,19 @@ export class AgentRegistry {
             }
           }
         }
+      }
+      if (mode === "deliverability") {
+        if (!conversation) return result;
+        const generation = conversation.generations.at(-1);
+        const entry = generation && result.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
+        if (entry && (!entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) === "dead")) {
+          const setup = resumeSetupCustody(file, entry, conversation);
+          if (setup) result.receipts[setup.receipt.launchId] = clone(setup.receipt);
+          for (const key of registryKeysMatchingBounded(file, "receipts", [
+            { field: "conversationId", value: identities }, { field: "state", value: [...CLAIMABLE_RECEIPT_STATES] },
+          ], Number.MAX_SAFE_INTEGER)) result.receipts[key] = clone(file.receipts[key]!);
+        }
+        return result;
       }
       if (mode !== "delivery") {
         if (file.memberships[id]) result.memberships[id] = clone(file.memberships[id]!);
@@ -8071,6 +8169,7 @@ export class AgentRegistry {
         if (current.hostSetup) {
           current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
         }
+        releaseFailedResumeWriter(file, current);
         if (failedUnstagedLaunchSetup(current)
           && current.admissionOwner
           && isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)) {
@@ -9684,6 +9783,7 @@ export class AgentRegistry {
       updatedAt: createdAt,
     };
     const previous = file.entries[sessionKeyId(entry.key)];
+    if (receipt.purpose === "resume-successor" && previous?.orphanRecovery) full.orphanRecovery = previous.orphanRecovery;
     const previousProcess = previous?.hostExitProcess ?? previous?.structuredHost?.exitProcess ?? previous?.structuredHost?.process;
     const nextProcess = full.structuredHost?.exitProcess ?? full.structuredHost?.process ?? full.hostExitProcess;
     if (nextProcess) full.hostExitProcess = nextProcess;
@@ -10169,6 +10269,11 @@ export class AgentRegistry {
       && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
       && receipt.hostSetup) {
       settleSetupCleanup(receipt, receipt.hostSetup, options.setupCleanupEvidence, true);
+      const writer = options.failedResumeWriter;
+      if (writer && failedResumeWriterEntry(file, receipt, writer)) {
+        receipt.failedResumeWriter = clone(writer);
+        releaseFailedResumeWriter(file, receipt);
+      }
     }
     if (options.releaseSetupOwner && receipt.admissionOwner
       && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
@@ -10622,6 +10727,9 @@ export class AgentRegistry {
         if (entry.structuredHost.memory) entry.structuredHost.memory = { ...entry.structuredHost.memory, unit: null };
       }
       if (confirmedScope) entry.updatedAt = now();
+      if (source === "structured-orphan-owner-gone" && entry.orphanRecovery?.claimEpoch === entry.claimEpoch) {
+        entry.orphanRecovery.stopped = true;
+      }
       if (entry.structuredTerminationSurvivors === undefined) return [];
       delete entry.structuredTerminationSurvivors;
       entry.updatedAt = now();
@@ -10865,6 +10973,20 @@ export class AgentRegistry {
     });
   }
 
+  async observeOrphanRecovery(entry: AgentRegistryEntry, observedAt: number): Promise<void> {
+    if (entry.orphanRecovery?.claimEpoch === entry.claimEpoch || !entry.structuredHost?.process) return;
+    const native = entry.structuredHost.process;
+    const owner = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
+    if (!owner || this.ownerAlive(owner)) return;
+    await this.deliveryWriteOrBusy({ label: "registry.observe-orphan-recovery" }, () => this.mutate(file => {
+      const current = file.entries[sessionKeyId(entry.key)];
+      if (current?.claimOwner !== entry.claimOwner || current?.claimEpoch !== entry.claimEpoch || current.pendingAction !== null
+        || !current.structuredHost?.process || !sameRecordedProcessIdentity(current.structuredHost.process, native)
+        || current.orphanRecovery?.claimEpoch === current.claimEpoch || this.ownerAlive(owner) || !this.ownerAlive(native)) return;
+      current.orphanRecovery = { claimEpoch: current.claimEpoch, observedAt };
+    }));
+  }
+
   /** Atomically claims a stale structured row and advances its writer fence.
       Resume setup may seed a missing entry for imported history in this lock. */
   claimStructuredHost(
@@ -10874,18 +10996,13 @@ export class AgentRegistry {
       allowUnhosted?: boolean;
       /** Reattach this exact native Codex listener after its writer died. */
       reconnectCodex?: { endpoint: string; process: ProcessIdentity };
-      reclaimUnverifiedOwner?: boolean;
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
     } = {},
   ): AgentRegistryEntry | null {
     invalidateAgentState(this.filename, key);
-    if (options.decision) options.decision.refusal = null;
-    const refuse = (reason: StructuredHostClaimRefusal): null => {
-      if (options.decision) options.decision.refusal = reason;
-      return null;
-    };
+    if (options.decision) { options.decision.refusal = null; delete options.decision.detail; }
     return this.mutate((file) => {
       const keyId = sessionKeyId(key);
       const existing = file.entries[keyId];
@@ -10893,6 +11010,13 @@ export class AgentRegistry {
         ? { ...clone(options.setupEntry), key, status: "unhosted" as const, host: null,
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
+      const refuse = (reason: StructuredHostClaimRefusal): null => {
+        if (options.decision) {
+          options.decision.refusal = reason;
+          options.decision.detail = structuredResumeClaimRefusal(reason, entry);
+        }
+        return null;
+      };
       if (!entry) return refuse("missing-entry");
       if (entry.structuredWriterRetired) return refuse("archived-writer");
       // Every claimant (boot, resume and retry) must retain the predecessor's
@@ -10933,14 +11057,17 @@ export class AgentRegistry {
           || liveHost.startIdentity !== reconnect.process.startIdentity
           || liveHost.bootEpoch !== reconnect.process.bootEpoch) return refuse("live-native");
       }
+      const setup = resumeSetupCustody(file, entry);
+      if (setup && (setup.state === "pending" || !settleSetupCleanup(setup.receipt, setup.receipt.hostSetup!, undefined, false))) {
+        refuse("adoption-pending");
+        if (options.decision) options.decision.detail = pendingResumeSetupReason(setup.receipt);
+        return null;
+      }
+      if (setup) releaseFailedResumeWriter(file, setup.receipt);
       const requestedOwner = structuredClaimOwner(owner);
       if (entry.claimOwner) {
         const priorOwner = structuredClaimIdentity(entry.claimOwner);
-        const reclaimUnverifiedOwner = options.reclaimUnverifiedOwner === true
-          && structuredHost.process === null
-          && priorOwner?.startIdentity === null
-          && owner.startIdentity !== null;
-        if (!priorOwner || (this.ownerAlive(priorOwner) && !reclaimUnverifiedOwner)) return refuse("writer-owned");
+        if (!priorOwner || this.ownerAlive(priorOwner)) return refuse("writer-owned");
       }
       const claimedHost = normalizeStructuredHost({ ...structuredHost, writerClaimEpoch: entry.claimEpoch + 1 });
       if (!claimedHost) return refuse("missing-host");

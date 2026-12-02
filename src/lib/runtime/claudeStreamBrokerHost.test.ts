@@ -46,6 +46,7 @@ import {
 } from "./claudeStreamBrokerHost";
 
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
+import { withStructuredSetupCustody } from "./structuredSetupCustody";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { observeDeliveryEcho, releaseStructuredDeliveryHostsForDemotion, retainUnpublishedStructuredLaunchHost } from "./structuredDeliveryController";
@@ -544,15 +545,20 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       const child = new FakeClaude(new RecordingDeliveryLedger());
       child.viewerStatus = status;
       const store = new MemoryEventStore();
+      const captures: Array<{ ended: boolean; signals: number }> = [];
       const options: ClaudeStreamBrokerHostOptions = { cwd: home, claudeConfigDir: home, eventStore: store,
         deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
+        signalProcess: () => { throw new Error("fixture process group"); },
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}) };
       let host: ClaudeStreamBrokerHost | null = null;
-      const error = await (resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
+      const error = await withStructuredSetupCustody({ record() {}, beforeExec() {},
+        captureBeforeStop: () => { captures.push({ ended: child.stdin.writableEnded, signals: child.signals.length }); },
+      }, () => resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
         : ClaudeStreamBrokerHost.start({ ...options, sessionId: "00000000-0000-0000-0000-000000000000" }))
         .then(value => { host = value; return null; }, reason => reason);
       try {
         expect(String(error)).toContain("Viewer MCP launch failed");
+        expect(captures).toEqual([{ ended: false, signals: 0 }]);
         expect(child.inputs.some(input => input.type === "user")).toBe(false);
         expect(store.load("00000000-0000-0000-0000-000000000000").some(event => event.kind === "session-status" && event.status === "idle")).toBe(false);
       } finally { if (host) await (host as ClaudeStreamBrokerHost).release(); }
@@ -951,6 +957,44 @@ describe("ClaudeStreamBrokerHost", () => {
       action: "use-durable-tail",
     })]);
     await host.release();
+  });
+
+  test("managed resume restores the interrupted turn before discovery can append and sends the next input once", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-discovery-resume-"));
+    const sessionId = "discovery-resume";
+    const store = new FileRuntimeEventStore(path.join(directory, "events"));
+    store.append(sessionId, { kind: "turn-started", turnId: "interrupted", seq: 1 });
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    child.stdin.prependOnceListener("data", () => {
+      child.emitJson({ type: "stream_event", session_id: sessionId,
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "startup" } } });
+    });
+    let host: ClaudeStreamBrokerHost | undefined;
+    let capturedBeforeBinding = false;
+    try {
+      host = await withStructuredSetupCustody({ record() {}, beforeExec() {},
+        captureBeforeStop: () => { capturedBeforeBinding = !child.stdin.writableEnded && child.signals.length === 0; },
+      }, () => ClaudeStreamBrokerHost.adopt(sessionId, {
+        cwd: directory, claudeConfigDir: directory, eventStore: store, deliveryLedger: ledger, initialEventCursor: 0,
+        readTranscript: () => [], env: { NODE_ENV: "test" },
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+        spawnProcess: fakeSpawn(child, {}), signalProcess: () => { throw new Error("fixture process group"); },
+      }));
+      const events = store.load(sessionId);
+      expect(events[1]).toMatchObject({ kind: "turn-ended", turnId: "interrupted", status: "error", seq: 2 });
+      expect(events.some(event => event.kind === "delta" && event.seq > 2)).toBe(true);
+      const next = { id: "after-deploy", text: "continue the review" };
+      const sent = host.send(next);
+      await child.userFrameWritten;
+      child.emitJson({ type: "user", isReplay: true, session_id: sessionId, uuid: "after-deploy-echo",
+        message: { role: "user", content: [{ type: "text", text: next.text }] } });
+      expect(await sent).toMatchObject({ outcome: "turn-started" });
+      expect(await host.send(next)).toMatchObject({ outcome: "turn-started" });
+      expect(child.inputs.filter(input => input.type === "user")).toHaveLength(1);
+      await host.release();
+      expect(capturedBeforeBinding).toBe(true);
+    } finally { await host?.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
   test("fails closed before Claude emission advances beyond the safe-integer cursor range", async () => {
