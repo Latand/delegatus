@@ -15,7 +15,7 @@ test("a memory-starved stage waits before launch admission, then starts the same
   let availableMiB: number | null = 1536;
   let probes = 0;
   h.ports.now = () => stamp(now);
-  h.ports.launchMemoryShortage = () => { probes++; return availableMiB; };
+  h.ports.launchMemoryShortage = async () => { probes++; return availableMiB; };
   await create(h.ports, BUILD_ONLY as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);

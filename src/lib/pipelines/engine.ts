@@ -99,7 +99,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
-import { launchMemoryShortage, LAUNCH_MEMORY_FLOOR_MIB, spawnMemoryRefusalMiB } from "@/lib/agent/spawnMemory";
+import { LAUNCH_MEMORY_FLOOR_MIB, readLaunchMemoryShortage, spawnMemoryRefusalMiB } from "@/lib/agent/spawnMemory";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -477,7 +477,7 @@ export interface PipelinePorts {
       the retry's project, role and stage profile, so the required headroom is
       the scoped cap that retry will launch with. */
   memoryHeadroom?(priorLimitBytes: number, launch?: AgentMemoryScopeInput): { availableBytes: number; requiredBytes: number } | null;
-  launchMemoryShortage?(): number | null;
+  launchMemoryShortage?(): number | null | Promise<number | null>;
   /** Null means hosted, a timestamp means dead/absent since then, and undefined
       means the registry cannot provide authoritative host evidence. */
   conversationHostUnavailableSince?(conversationId: string): Promise<string | null | undefined>;
@@ -2754,7 +2754,7 @@ export function defaultPipelinePorts(
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
     memoryHeadroom: (priorLimitBytes, launch) => agentMemoryHeadroom(Object.values(snapshot().entries).filter((entry) => entry.structuredHost && entry.status !== "dead" && entry.status !== "unhosted").length + 1, priorLimitBytes, launch ? agentMemoryScopes(launch) : undefined),
-    launchMemoryShortage,
+    launchMemoryShortage: readLaunchMemoryShortage,
     conversationOutOfMemory: async (conversationId) => {
       const current = snapshot();
       const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -7516,9 +7516,11 @@ function bookLaunchMemoryRetry(pipeline: Pipeline, attempt: PipelineStageAttempt
 
 async function holdForLaunchMemory(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
   if (!ports.launchMemoryShortage && !attempt.launchMemoryWait) return false;
-  const now = ports.now();
+  let now = ports.now();
   if (unixMs(attempt.launchMemoryWait?.retryAfter ?? "") > unixMs(now)) return true;
-  const availableMiB = ports.launchMemoryShortage?.() ?? null;
+  const memory = ports.launchMemoryShortage?.() ?? null;
+  const availableMiB = memory instanceof Promise ? await memory : memory;
+  if (memory instanceof Promise) now = ports.now();
   if (availableMiB === null) {
     if (attempt.launchMemoryWait) attempt.launchMemoryWait.availableMiB = null;
     if (pipeline.stateDetail?.startsWith(LAUNCH_MEMORY_DETAIL)) pipeline.stateDetail = null;

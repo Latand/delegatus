@@ -74,6 +74,11 @@ export function runControllerStopReadLane<T>(id: string, ports: PipelinePorts, r
   } };
   if (read) localPorts.conversationOperatorStopped = (...args) => boundedPort("pipelines.operator-stop-evidence", () =>
     withViewerOperation("pipelines.operator-stop-evidence", () => read.apply(ports, args)));
+  const launchMemory = ports.launchMemoryShortage;
+  if (launchMemory) localPorts.launchMemoryShortage = () => {
+    const sample = launchMemory.call(ports);
+    return sample instanceof Promise ? boundedPort("pipelines.launch-memory", () => sample) : sample;
+  };
   const withdraw = ports.invalidateProviderContinuation;
   if (withdraw) localPorts.invalidateProviderContinuation = async (conversationId, ownershipKey) => {
     if (!ownershipKey) return withdraw.call(ports, conversationId);
