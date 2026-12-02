@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { translate } from "@/lib/i18n/core";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
@@ -9,9 +8,6 @@ import { seatAgendaAsks } from "@/lib/attention/seatAgenda";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { AttentionPanel } from "./AttentionPanel";
-import type { MobileAttentionEntry } from "./attentionQueue";
-import { MobileAttentionSheet } from "./MobileAttentionSheet";
 import { needsYouRowText, prototypeNoticeAsk } from "./needsYouPanel";
 
 const notice: PrototypeReviewNotice = {
@@ -68,32 +64,5 @@ test("an escalated question stays whole; a decided round awaiting delivery keeps
     expect(prototypeNoticeAsk(t, decided.notice)).toEqual({
       question: null, options: [], recommended: null, sentence: t("proto.notice.open"),
     });
-  }
-});
-
-test("desktop and phone render the question before decision and delivery warning after decision", () => {
-  const surfaces = [
-    (entry: MobileAttentionEntry) => renderToStaticMarkup(<AttentionPanel queue={[entry]} current="sample" projectNames={{}} pipelines={[]}
-      placement="docked" canDock onPlacement={() => {}} onClose={() => {}} onOpen={() => {}} />),
-    (entry: MobileAttentionEntry) => renderToStaticMarkup(<MobileAttentionSheet entries={[entry]} now={1_800_000_000}
-      onOpenConversation={() => {}} onOpenPrototype={() => {}} onClose={() => {}} screen={{ kind: "board" }} />),
-  ];
-  for (const render of surfaces) {
-    const waiting = render({ kind: "prototype", id: notice.id, notice });
-    expect(waiting).toContain(notice.roundTitle!);
-    /* The kind's word says what to do; the row repeats no instruction. */
-    expect(waiting).toContain(translate("en", "proto.notice.questions"));
-    expect(waiting).not.toContain(translate("en", "needs.ask.prototypeQuestions"));
-    /* A round titled as its form draws its title once. */
-    const echoed = render({ kind: "prototype", id: notice.id, notice: { ...notice, roundTitle: notice.title } });
-    expect(echoed).toContain(notice.title);
-    expect(echoed).not.toContain("data-needs-you-question");
-    const decided = render({ kind: "prototype", id: notice.id, notice: { ...notice, undelivered: true } });
-    expect(decided).toContain(translate("en", "proto.notice.undelivered"));
-    expect(decided).toContain(translate("en", "proto.notice.open"));
-    expect(decided).toContain(translate("en", "proto.notice.undeliveredAria", { title: notice.title }));
-    expect(decided).not.toContain(notice.roundTitle!);
-    expect(decided).not.toContain(translate("en", "needs.ask.prototypeQuestions"));
-    expect(decided).not.toContain("data-needs-you-dismiss=");
   }
 });

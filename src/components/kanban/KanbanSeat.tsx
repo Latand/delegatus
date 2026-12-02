@@ -9,7 +9,7 @@ import { observeSeatGrowthInputs } from "./seatGrowthInputs";
 import { useLocale } from "@/lib/i18n";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
-import { OrchestratorPanel, type SeatSignal } from "@/components/orchestrator/OrchestratorPanel";
+import { OrchestratorPanel, type LegatusSeatSlots, type SeatSignal } from "@/components/orchestrator/OrchestratorPanel";
 import { onSeatTickPanelRequest } from "@/components/orchestrator/openSeatTick";
 import type { OrchestratorSeatRead } from "@/components/orchestrator/useOrchestratorSeat";
 
@@ -49,7 +49,7 @@ function seatRoom(section: HTMLElement | null): number {
  * so both edges move and the one under the pointer follows it. The width is
  * the project's, and a double-click puts the default back.
  */
-export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boardId, seatRead }: {
+export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boardId, seatRead, legatus }: {
   project: string;
   projectName: string;
   projectCwd?: string;
@@ -60,6 +60,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   boardId: string;
   /** The board's read of this project's seat, shared so the page polls it once. */
   seatRead?: OrchestratorSeatRead | null;
+  /** The Legatus screen's seat: its title, the lines under its header and its cross-project column. */
+  legatus?: LegatusSeatSlots;
 }) {
   const { t } = useLocale();
   const seat = useKanbanSeat(project);
@@ -362,6 +364,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
         data-placement={seat.placement}
         data-role-host="seat"
         data-role="orchestrator"
+        {...(legatus ? { "data-legatus-seat": "" } : {})}
         {...(side || seat.collapsed ? {} : { "data-composer-grows": "" })}
         style={style}
       >
@@ -379,6 +382,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
           files={files}
           seatTasks={tasks}
           {...(seatRead ? { seatRead } : {})}
+          {...(legatus ? { legatus } : {})}
         />
         {seat.collapsed ? null : side ? (
           <div
