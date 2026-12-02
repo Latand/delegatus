@@ -1230,6 +1230,23 @@ export async function registerViewerRuntime(): Promise<void> {
   const releaseRevision = () => hotStateWriterRevision(hotStateDirectory);
   let activatedReleaseRevision: string | null = null;
   const startupAbort = new AbortController();
+  let profileTimer: ReturnType<typeof setInterval> | undefined;
+  let profileTick: Promise<void> | undefined;
+  const stopProfileTicks = async () => {
+    clearInterval(profileTimer);
+    profileTimer = undefined;
+    await profileTick;
+  };
+  const startProfileTicks = () => {
+    if (profileTimer) return;
+    profileTimer = setInterval(() => {
+      if (profileTick || !isCurrent()) return;
+      profileTick = import("@/lib/memory/localProfile/service").then(service => service.profileSyncTick())
+        .catch(() => console.error("[memory profile] sync tick unavailable"))
+        .finally(() => { profileTick = undefined; });
+    }, 60_000);
+    profileTimer.unref();
+  };
   const worktreeRecovery = createViewerWorktreeRecovery(async (signal, assertAuthority) => {
     const { recoverWorktreesInWorker } = await import("@/lib/state/durability");
     assertAuthority();
@@ -1384,6 +1401,7 @@ export async function registerViewerRuntime(): Promise<void> {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
+        startProfileTicks();
       },
       publishHotStateActivation: () => {
         if (authority) activatedAuthority = markHotStateActivationReady(hotStateDirectory, authority);
@@ -1424,6 +1442,7 @@ export async function registerViewerRuntime(): Promise<void> {
     },
     onFenceRequested: async (request) => {
       await quiesceStartup();
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
@@ -1446,9 +1465,11 @@ export async function registerViewerRuntime(): Promise<void> {
         return isCurrent() && current?.mode === "sqlite" && current.releaseRevision === revision && current.epoch === authority.epoch;
       };
       (await import("@/lib/pipelines/provisioningJob")).resumeProvisioningJobsAfterFenceWithdrawal(currentAuthority);
+      if (currentAuthority()) startProfileTicks();
     },
     resumeWorktreeRecovery: worktreeRecovery.start,
     onDemoted: async ({ fenced }) => {
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {
