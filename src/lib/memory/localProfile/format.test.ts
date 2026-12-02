@@ -1,10 +1,20 @@
 import { expect, test } from "bun:test";
-import { manifest, parseManifest, parseProfileTree, parseRule, ProfileError, writeRule } from "./format";
+import { manifest, mergeManifests, parseManifest, parseProfileTree, parseRule, ProfileError, writeRule } from "./format";
 
 const id = "r_" + "0".repeat(16);
 const row = { id, why: "Example: the blue square has two edges in view.", rule: "Count the sides of the blue square." };
 const project = "dir-" + "a".repeat(32);
 const profile = manifest("Example", "uk", { [project]: { name: "Squares", kind: "dir" } });
+
+test("merges independent manifest fields and refuses competing changes to a project", () => {
+  const renamed = manifest("Shapes", "uk", profile.projects);
+  const removed = manifest("Example", "en", {});
+  expect(mergeManifests(profile, renamed, removed)).toEqual(manifest("Shapes", "en", {}));
+  const relabel = (name: string) => manifest("Example", "uk", { [project]: { name, kind: "dir" } });
+  expect(mergeManifests(profile, relabel("Tiles"), relabel("Tiles"))).toEqual(relabel("Tiles"));
+  expect(() => mergeManifests(profile, relabel("Tiles"), removed)).toThrow("profile_merge_required");
+  expect(() => mergeManifests(profile, relabel("Tiles"), relabel("Trays"))).toThrow("profile_merge_required");
+});
 
 test.each(["machine", "role:*:builder", `project:${project}`, `role:${project}:architect`])("decodes writer output for %s", scope => {
   const file = writeRule(scope, row);

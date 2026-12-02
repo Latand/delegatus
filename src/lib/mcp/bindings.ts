@@ -40,9 +40,11 @@ import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { PrototypeError } from "@/lib/prototypeReview/input";
+import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput } from "@/lib/prototypeReview/types";
+import { setFormDeadlineBinding } from "./formDeadlineTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -57,6 +59,8 @@ import { namedProjectDirectory, resolveNamedProject, ProjectNameRefusal, type Na
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
+import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -8909,7 +8913,7 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request.", {
+  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
     code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
 }
@@ -8925,9 +8929,31 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
         project: typeof args.project === "string" ? args.project : liveOwnerRelayProject(attribution.conversationId),
         code: typeof details?.code === "string" ? details.code : null,
       }).catch(() => false);
+      // Refused before any write: the owner's next message can name the project.
+      // A project the target itself names wrongly is a settings fault, not a question.
+      const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
+        ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code).catch(() => null) : null;
+      // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
+      if (remembered?.replaced && error instanceof McpToolRefusal)
+        error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
     }
     throw error;
   }
+}
+
+/** An owner relay may name a project as the owner said it, in any spelling.
+ * Only one designated project fitting that name resolves; several stay a question. */
+function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown): string {
+  if (!(refusal instanceof McpToolRefusal) || refusal.details.code !== "unknown_project") throw refusal;
+  const directory = namedProjectDirectory(dependencies);
+  const matches = spokenProjectMatches(named, directory, new Set([...directory.active].filter(project => !isLegatusProject(project))));
+  if (matches.length === 1) return matches[0]!;
+  if (!matches.length) throw refusal;
+  const candidateNames = matches.map(project => ({ project, name: directory.labels.get(project) ?? project }));
+  throw new McpToolRefusal(`ambiguous project: ${candidateNames.map(row => row.name).join(", ")}; ask which project`, {
+    code: "ambiguous_project", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+    candidates: matches, candidateNames,
+  });
 }
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
@@ -8961,7 +8987,15 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const ownerConversationId = !seat && owner && !owner.requesterRequestId ? attribution.conversationId : null;
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
-  const project = forRecovery ? null : await resolveOrchestratorToolProject(orchestratorSendProject(args, ownerConversationId), dependencies);
+  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId);
+  let project: string | null = null;
+  if (named !== null) {
+    try { project = resolveOrchestratorToolProject(named, dependencies); }
+    catch (error) {
+      if (!ownerConversationId || args.project === undefined) throw error;
+      project = ownerSpokenProject(named, dependencies, error);
+    }
+  }
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
@@ -9063,7 +9097,7 @@ function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, contex
   const caller = dependencies.attentionAuthority();
   const conversationId = caller.kind === "unidentified" ? null : caller.conversationId;
   const seat = currentLegatusSeat(conversationId);
-  const refused = () => new McpToolRefusal("only the current local Legatus seat can decide forms", { code: "legatus_seat_required", status: 403, retryable: false });
+  const refused = () => new McpToolRefusal("only the current local Legatus seat can access forms by review id", { code: "legatus_seat_required", status: 403, retryable: false });
   if (!conversationId || !seat || caller.kind === "unidentified") throw refused();
   const assert = (project?: string) => {
     context?.assertCaller?.();
@@ -9076,6 +9110,42 @@ function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, contex
   };
   assert();
   return { conversationId, assert };
+}
+
+function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const { conversationId, assert } = legatusDecisionCaller(dependencies, context);
+  const reviewId = text(args.reviewId);
+  try {
+    const target = legatusFormTarget(conversationId, reviewId, args.taskId as string | undefined);
+    assert(target.project);
+    const scope = legatusFormReceiptScope(conversationId, target);
+    if (context?.prototypeReceiptScope && context.prototypeReceiptScope !== scope)
+      throw new McpToolRefusal("form receipt identity changed", { code: "workspace_forbidden", retryable: false });
+    if (context) context.prototypeReceiptScope = scope;
+    retainResponseAuthority(context ?? {}, () => {
+      runWithMcpCallerResolution(() => assert(target.project));
+      const current = legatusFormTarget(conversationId, reviewId, target.taskId);
+      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+        throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
+    });
+    return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
+  } catch (error) {
+    if (error instanceof PrototypeError) throw new McpToolRefusal(error.message, { code: "workspace_forbidden", status: error.status, retryable: false });
+    throw error;
+  }
+}
+
+async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext) {
+  const { scope, caller } = legatusReadTarget(args, dependencies, context);
+  const capability = callerCapability();
+  const body = withoutKeys(args, ["clientRequestId"]);
+  // Receipt admission and dispatch share one authenticated route read within this tool call.
+  const payload = await resolveMcpCallerValue(control, scope, () => withNativeRelayHandoff(body, capability ? null : caller, headers =>
+    viewerControlForCall(control, context).post("/api/prototype-reviews/read", body, {
+      ...headers, ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}),
+      [PROTOTYPE_RECEIPT_SCOPE_HEADER]: encodeURIComponent(scope),
+    }), "form-read"));
+  return { scope, payload };
 }
 
 function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
@@ -9871,13 +9941,15 @@ export function viewerMcpBindings(
       if (!capability) throw new Error("prototype resend requires an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/telegram",args,{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("resend",args,controlDependencies,context) }),
-    read_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
+    read_prototype_review: Object.assign(async (args: McpToolArgs,context?: McpToolCallContext) => {
+      if (args.reviewId !== undefined) return (await readLegatusForm(args, domainDependencies, controlDependencies, context)).payload;
       const capability = callerCapability();
       if (!capability) throw new Error("prototype reads require an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
-    },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
-      replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
+        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+      replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
     legatus_decide: legatusDecideBinding(domainDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */
@@ -9894,6 +9966,7 @@ export function viewerMcpBindings(
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
       authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
     }),
+    set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
@@ -9935,11 +10008,13 @@ export function viewerMcpBindings(
         const result = await sendMessageToOrchestrator(args, viewerControlForCall(controlDependencies, context), domainDependencies, context);
         if (ownerConversationId) {
           const value = objectRecord(result) ? result : {};
+          const status = value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain";
           await recordOwnerRelayHandoffOutcome(ownerConversationId, {
-            status: value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain",
+            status,
             project: typeof value.project === "string" ? value.project : typeof args.project === "string" ? args.project : liveOwnerRelayProject(ownerConversationId),
             code: typeof value.code === "string" ? value.code : null,
           }).catch(() => false);
+          if (status === "accepted") await forgetProjectQuestionFor(ownerConversationId).catch(() => undefined);
         }
         return result;
       } catch (error) {

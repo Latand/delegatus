@@ -80,7 +80,7 @@ export interface PrototypeDecision {
   comment: string;
   at: string;
   /** The person who decided; the background delivery sends in their name. Local only. */
-  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string };
+  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline" };
   /** Verified relay owner, local only; revalidated against the same member before dispatch. */
   telegramUserId?: string;
   /** Local proof recorded only after the native-association authorization gate. */
@@ -160,8 +160,27 @@ export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicat
     frames: Array<Omit<PrototypeFrame, "image" | "original"> & { image: PrototypeMediaView; original?: PrototypeMediaView }>;
     videos: Array<{ media: PrototypeMediaView; caption: string }>;
   }>;
-  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] } };
+  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
+    /** Who decided, on a local read only; the replica never carries it. */
+    author?: PrototypeDecisionAuthor };
 }
+/** `decidedBy` reduced to what the column draws: a person, Legatus, or the project's seat. */
+export type PrototypeDecisionAuthor = "operator" | "legatus" | "seat";
+/** A form's answer timer as the operator sees it (build plan, slice 5). A
+    form that qualifies and has no deadline yet carries no timer at all. */
+export type FormTimerView = {
+  state: "running" | "cancelled";
+  /** The deadline. While cancelled it is the deadline at the moment of the cancel. */
+  at: string;
+  /** Time left when cancelled; restore re-arms now plus this. */
+  remainingMs?: number;
+  /** Total the operator added with «+30 min». */
+  extendedMs: number;
+  /** Legatus's reason for this deadline, in its own words. */
+  basis: string;
+  /** What Legatus takes at the deadline: each question's recommended option. */
+  takes: Array<{ questionId: string; label: string }>;
+} | { state: "operator-only" };
 /** A read's round. Superseded rounds name the later decided round that retired
     them; the mark is derived on read and never crosses to another installation. */
 export interface PrototypeRoundRead extends PrototypeRoundView {
@@ -208,6 +227,8 @@ export interface PrototypeReviewNotice {
   /** The waiting round's own title, shown second. */
   roundTitle?: string;
   createdAt: string;
+  /** The waiting form's timer for counts and order; absent: no deadline set yet. */
+  timer?: { state: "running" | "cancelled"; at: string } | { state: "operator-only" };
   /** The UI focuses this task and opens this round in its review surface; a
       seat's own question opens in the seat's «Рішення» column. */
   target: { kind: "prototype-review"; taskId: string; reviewId: string } | { kind: "seat-decision"; project: string; reviewId: string };
@@ -216,6 +237,8 @@ export interface PrototypeReviewNotice {
     round or a task's waiting round, with the task it waits on. */
 export interface OperatorDecisionView extends PrototypeRoundRead {
   taskTitle?: string;
+  /** Waiting forms only. */
+  timer?: FormTimerView;
 }
 export interface OperatorDecisionsRead {
   project: string;

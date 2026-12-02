@@ -198,19 +198,34 @@ one container it will stop. It also states what it never stops: Viewer release
 containers, the structured and engine hosts inside them, and every live agent
 session, pipeline, and orchestrator they own.
 
-Read the plan, then choose how far to go:
+The plan lists changed environment keys and keeps their values private. It
+compares the predecessor with the current service file and the candidate
+image's defaults. If the image needs building, the plan marks that comparison
+as pending and prints the final list before staging.
+
+Bootstrap uses the env file recorded by the install. A recorded relative path
+resolves against the original Compose project directory, including when the
+bootstrap runs from another checkout. Set `DELEGATUS_ENV_FILE` or
+`LLV_ENV_FILE` to select another file for the successor. An explicit selection
+must exist. The default `service.env` remains optional on a fresh install.
+
+The successor keeps the install's telemetry overrides, transcription backend,
+and deployment settings. Removing a file setting restores the candidate image
+default when one exists. Bootstrap checks that the effective socket and fence
+still match the serving host before staging.
 
 ```bash
-bun scripts/bootstrap-runtime-host.ts --stage      # build and stage; stop nothing
-bun scripts/bootstrap-runtime-host.ts --hand-over  # also stop the predecessor
+bun scripts/bootstrap-runtime-host.ts <sha> --stage
+bun scripts/bootstrap-runtime-host.ts <sha> --hand-over
 ```
 
-`--stage` builds the image from a clean canonical worktree and creates the
-successor container. The successor is *parked* on the singleton fence — it
-waits there with no deadline, so it neither times out nor restart-loops — while
-the predecessor keeps serving and the durable release record is repointed.
-Nothing is stopped and there is no window to beat: the hand-over can follow
-minutes or hours later and resumes that same container.
+`--stage` builds the image from a clean canonical worktree and parks the
+successor on the singleton fence. The predecessor continues serving until
+hand-over. If the service file changes after staging, hand-over reports the
+differing keys. Run `--stage` again with the same revision to replace the
+parked successor, then run `--hand-over`. Staging verifies the container's
+generation, predecessor label and fence ownership before replacing it. An
+interrupted replacement can be retried with the same command.
 
 A successor staged by a *deployment* keeps the bounded #518 wait instead. There
 the predecessor has already been asked to exit, so a bound on the wait is what

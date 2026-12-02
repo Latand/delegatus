@@ -7,6 +7,7 @@ import { ValueField } from "@/components/keys/ValueField";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { SecretRefusal } from "@/lib/secretRequests/types";
 import { SECRET_BODY_TYPE, SECRET_REVISION_HEADER, secretFilename, secretTarget, type SecretActionAnswer, type SecretRequestView } from "@/lib/secretRequests/view";
+import { seatKey } from "@/lib/seatWords";
 import { DECISION_PRIMARY_BUTTON, FoldHeader, decisionClock } from "./DecisionCard";
 import { SecretTarget } from "./SecretTarget";
 
@@ -139,7 +140,7 @@ export function SecretRequestCard({ request, onCollapse, onUpdate }: {
     at: previous ? date(previous.modifiedAt) : "",
   });
   const role = requester.stage ? t("secretRequest.role.stage")
-    : requester.role === "orchestrator" || requester.role === "agent" ? t(`secretRequest.role.${requester.role}`) : t("secretRequest.role.agent");
+    : requester.role === "orchestrator" || requester.role === "agent" ? t(seatKey(request.project, `secretRequest.role.${requester.role}`)) : t("secretRequest.role.agent");
   const source = [...new Set([requester.title, role].filter(Boolean))];
   const reason = request.purpose.split(/\r?\n/, 1)[0] ?? "";
   const focus = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";

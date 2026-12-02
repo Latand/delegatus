@@ -2,7 +2,7 @@
 
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
-import { useLocale } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import type { FileEntry } from "@/lib/types";
 
 import { setLeftShellInset } from "../shellLayout";
@@ -125,7 +125,7 @@ export function OrchestratorDock({
   files: readonly FileEntry[];
   onClose: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [width, setWidth] = useState(() => projectDockWidth(project));
 
   /* A project switch re-reads the width, because the width now BELONGS to the

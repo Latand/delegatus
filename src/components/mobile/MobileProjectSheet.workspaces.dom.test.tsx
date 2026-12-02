@@ -179,6 +179,9 @@ test("the system group follows Overview: Legatus with its tick dot and one quest
     .map((row) => row.getAttribute("data-mobile2-project") ?? (row.hasAttribute("data-mobile2-legatus") ? "legatus" : "new-agent"));
   expect(order.slice(0, 3)).toEqual(["__overview__", "legatus", "new-agent"]);
   expect(legatus.textContent).toContain("Legatus");
+  /* Its icon is Legatus's helmet at the row icon's 18 px. */
+  const mark = legatus.querySelector("[data-legatus-mark] img[data-role-avatar]")!;
+  expect([mark.getAttribute("data-role-avatar"), mark.getAttribute("width")]).toEqual(["legatus", "18"]);
   expect(legatus.querySelector("[data-seat-tick-dot]")!.getAttribute("data-seat-tick-dot")).toBe("ok");
   expect(legatus.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 9");
   await click(legatus);
