@@ -14,6 +14,7 @@ import { createProfile, bindRemote, syncProfile, profilePanel, profileSyncTick }
 import { ProfileTransport, remoteAddress } from "./remote";
 import { addFixtureRule, fixtureCommands, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
 import { PROFILE_REF } from "./format";
+import { FORGE_REPOSITORIES_ENV } from "../../../../bin/forge-app-token.mjs";
 
 const git = (dir: string, ...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trimEnd();
 const explicit = promisify(execFile);
@@ -81,6 +82,50 @@ test("public or unverified storage stops before any push and the owner can read 
     expect(git(directory, "rev-parse", PROFILE_REF)).toBe(profile.base!);
     expect(await api({ action: "unbind" })).toMatchObject({ state: "local" });
   } finally { mock.mockRestore(); server.stop(true); }
+}), 30_000);
+
+test("the anonymous HTTPS probe shares transfer trust and stops when the repository opens", () => inProfileInstall(async root => {
+  const directory = remote(root);
+  const before = git(directory, "count-objects", "-v");
+  const openssl = (...args: string[]) => execFileSync("openssl", args, { cwd: root, stdio: "ignore" });
+  openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture CA",
+    "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem");
+  openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=fixture", "-keyout", "server.key", "-out", "server.csr");
+  fs.writeFileSync(path.join(root, "extensions"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n");
+  openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "2",
+    "-days", "1", "-extfile", "extensions", "-out", "server.pem");
+  const advertisement = Buffer.concat([Buffer.from("001e# service=git-upload-pack\n0000"),
+    execFileSync("git", ["upload-pack", "--stateless-rpc", "--advertise-refs", directory])]);
+  let reads = 0, unexpectedRequests = 0;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
+    tls: { cert: Bun.file(path.join(root, "server.pem")), key: Bun.file(path.join(root, "server.key")) },
+    fetch(request) {
+      const url = new URL(request.url);
+      if (request.method !== "GET" || url.pathname !== "/profile/info/refs" || url.search !== "?service=git-upload-pack") {
+        unexpectedRequests++;
+        return new Response(null, { status: 403 });
+      }
+      if (++reads === 1) return new Response(null, { status: 403 });
+      return new Response(advertisement, { headers: { "Content-Type": "application/x-git-upload-pack-advertisement" } });
+    } });
+  const original = process.env.GIT_SSL_CAINFO;
+  try {
+    const profile = (await createProfile("Trays", "en", [])).profile!;
+    const bind = () => api({ action: "bind", url: new URL("/profile", server.url).href, confirmAccess: true });
+    process.env.GIT_SSL_CAINFO = path.join(root, "absent-ca");
+    expect(await bind()).toMatchObject({ state: "stopped", profile: { base: profile.base, lastSync: { detail: "visibility_unknown" } } });
+    expect(reads).toBe(0);
+    process.env.GIT_SSL_CAINFO = path.join(root, "ca.pem");
+    expect(await bind()).toMatchObject({ state: "stopped", profile: { base: profile.base, lastSync: { detail: "remote_public" } } });
+    // Access refusal, two fetch discovery reads on an empty main, pre-push anonymous read.
+    expect(reads).toBe(4);
+    expect(unexpectedRequests).toBe(0);
+    expect(git(directory, "count-objects", "-v")).toBe(before);
+  } finally {
+    if (original === undefined) delete process.env.GIT_SSL_CAINFO;
+    else process.env.GIT_SSL_CAINFO = original;
+    server.stop(true);
+  }
 }), 30_000);
 
 test("invalid transport and credential-bearing addresses cannot reach a child", () => {
@@ -164,7 +209,7 @@ test("two installs race one lease, refetch and land both independent commits", (
     ProfileTransport.prototype.command = fixtureCommands(ProfileTransport.prototype.command, { directory: repo,
       beforePush: async () => { await fetch(gate, { signal: AbortSignal.timeout(15000) }); },
       afterPush: ok => { if (!ok) rejected++; } });
-    addFixtureRule(letter, "project:repo-" + "c".repeat(32));
+    addFixtureRule(letter, "project:repo-" + letter.repeat(32));
     addFixtureRule(letter === "a" ? "c" : "d", "machine");
     const panel = await syncProfile();
     console.log(JSON.stringify({ panel, rejected }));
@@ -182,15 +227,15 @@ test("two installs race one lease, refetch and land both independent commits", (
     const parents = git(directory, "show", "-s", "--format=%P", PROFILE_REF).split(" ");
     expect(parents).toHaveLength(2);
     for (const parent of parents) expect(git(directory, "rev-parse", parent + "^")).toBe(profile.base!);
-    const project = "repo-" + "c".repeat(32);
-    const manifest = (ref: string) => git(directory, "show", ref + ":profile.json");
-    expect(manifest(parents[0])).toBe(manifest(parents[1]));
-    expect(manifest(PROFILE_REF)).toContain(project);
-    expect(manifest(profile.base!)).not.toContain(project);
+    const projects = (ref: string) => JSON.parse(git(directory, "show", ref + ":profile.json")).projects;
+    const expected = ["a", "b"].map(letter => "repo-" + letter.repeat(32));
+    expect(projects(profile.base!)).toEqual({});
+    expect(parents.map(parent => Object.keys(projects(parent))).sort()).toEqual(expected.map(key => [key]));
+    expect(Object.keys(projects(PROFILE_REF)).sort()).toEqual(expected);
     for (const letter of ["c", "d"]) expect(git(directory, "show",
       PROFILE_REF + ":machine/r_" + letter.repeat(16) + ".md")).toContain("Use tray " + letter);
     for (const letter of ["a", "b"]) expect(git(directory, "show",
-      PROFILE_REF + ":projects/" + project + "/r_" + letter.repeat(16) + ".md")).toContain("Use tray " + letter);
+      PROFILE_REF + ":projects/repo-" + letter.repeat(32) + "/r_" + letter.repeat(16) + ".md")).toContain("Use tray " + letter);
   } finally { release(); server.stop(true); }
 }), 50_000);
 
@@ -279,6 +324,31 @@ test("a configured push rewrite receives no profile objects", () => inProfileIns
     expect(git(directory, "for-each-ref")).toBe("");
   } finally { mock.mockRestore(); }
 }), 20_000);
+
+test("a declared App rewrite from an owner-confirmed alias stops before transfer", () => inProfileInstall(async root => {
+  const alias = "https://tiles.github.com/trays/profile";
+  const checked = remote(root), canonical = remote(root, "canonical.git");
+  const before = git(canonical, "count-objects", "-v");
+  const previous = process.env[FORGE_REPOSITORIES_ENV];
+  const mock = commands({ directory: checked, forgeRouting: { alias, canonicalDirectory: canonical } });
+  try {
+    delete process.env[FORGE_REPOSITORIES_ENV];
+    const profile = (await createProfile("Trays", "en", [])).profile!;
+    expect(await api({ action: "bind", url: alias, confirmAccess: true })).toMatchObject({ state: "remote" });
+    expect(git(checked, "rev-parse", PROFILE_REF)).toBe(profile.base!);
+    process.env[FORGE_REPOSITORIES_ENV] = "trays/profile";
+    addFixtureRule("a", "machine");
+    expect(await api({ action: "sync" })).toMatchObject({ state: "stopped", profile: { base: profile.base,
+      lastSync: { detail: "remote_rewritten" } } });
+    expect(git(checked, "rev-parse", PROFILE_REF)).toBe(profile.base!);
+    expect(git(canonical, "for-each-ref")).toBe("");
+    expect(git(canonical, "count-objects", "-v")).toBe(before);
+  } finally {
+    mock.mockRestore();
+    if (previous === undefined) delete process.env[FORGE_REPOSITORIES_ENV];
+    else process.env[FORGE_REPOSITORIES_ENV] = previous;
+  }
+}), 30_000);
 
 test("a changed destination between preflight and push receives zero objects", () => inProfileInstall(async root => {
   const checked = remote(root), unchecked = remote(root, "other.git");

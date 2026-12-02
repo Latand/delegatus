@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ProfileTransport } from "./remote";
 import { roleMemoryCollection } from "../roleStore";
 import { PROFILE_REF } from "./format";
+import { FORGE_PUSH_BASE, productionPorts, runGit } from "../../../../bin/forge-app-token.mjs";
 
 export const customUrl = "https://tiles.invalid/trays/profile";
 export const forgeUrl = "https://github.com/trays/profile";
@@ -27,6 +28,7 @@ export interface FixturePorts {
   beforePush?: () => Promise<void>;
   afterPush?: (ok: boolean) => void;
   sshConfig?: string;
+  forgeRouting?: { alias: string; canonicalDirectory: string };
   hang?: { pidFile: string; started: (deadline: number) => void };
 }
 
@@ -48,7 +50,9 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     const network = args.some(arg => ["ls-remote", "push", "fetch"].includes(arg));
     if (!network) return command.call(this, native, args, env, cwd);
     const destination = args.at(args.indexOf("--") + 1);
-    if (!destination || ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint"].includes(destination)) throw Error("Unexpected fixture destination");
+    const appUrl = FORGE_PUSH_BASE + "/trays/profile.git";
+    if (!destination || ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint", fixture.forgeRouting?.alias, appUrl].includes(destination))
+      throw Error("Unexpected fixture destination");
     const probe = env.GIT_ALLOW_PROTOCOL === "https";
     if (probe) {
       if (!cwd || cwd === this.directory || env.HOME !== cwd || env.XDG_CONFIG_HOME !== cwd
@@ -56,6 +60,7 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
         || !args.includes("credential.helper=") || !args.includes(PROFILE_REF)
         || ["GIT_ASKPASS", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT", "GIT_DIR", "GH_TOKEN"].some(key => key in env))
         throw Error("Anonymous read carried ambient credentials");
+      if (!fixture.anonymous?.()) return { code: 128, text: "", accessDenied: true };
     }
     if (!probe && fixture.hang) {
       fixture.hang.started(this.deadline);
@@ -64,7 +69,23 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     }
     const push = args.includes("push");
     if (push) await fixture.beforePush?.();
-    const target = probe && !fixture.anonymous?.() ? path.join(fixture.directory, "missing") : fixture.directory;
+    const routing = fixture.forgeRouting;
+    if (push && routing) {
+      // Let the shipped wrapper finish its decision, then resolve its actual
+      // Git configuration. Both permitted wire destinations are bare fixtures.
+      const scope = args.slice(0, args.indexOf("push"));
+      const status = await runGit(args, { ...productionPorts(env, cwd), findGit: () => native,
+        exec: async (_git: string, pushArgs: string[], pushEnv: NodeJS.ProcessEnv) => {
+          const wire = await command.call(this, native, [...scope, "-c", "remote.wire.url=" + destination,
+            "remote", "get-url", "--push", "wire"], pushEnv, cwd);
+          if (wire.code !== 0 || ![routing.alias, appUrl].includes(wire.text)) throw Error("Unexpected push destination");
+          const local = wire.text === appUrl ? routing.canonicalDirectory : fixture.directory;
+          const transfer = pushArgs.map(arg => arg === destination ? local : arg);
+          return (await command.call(this, native, transfer, { ...pushEnv, GIT_ALLOW_PROTOCOL: "file" }, cwd)).code;
+        } });
+      return { code: status, text: "" };
+    }
+    const target = fixture.directory;
     // Let Git resolve its destination, including any configuration visible
     // at send time. Only file transport is available in this fixture.
     const url = destination === "profile-endpoint" ? customUrl : destination;

@@ -5,8 +5,8 @@ import path from "node:path";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
-import { FORGE_PUSH_BASE } from "../../../../bin/forge-app-token.mjs";
-import { parseManifest, PROFILE_REF, ProfileError } from "./format";
+import { appPushDestination, FORGE_PUSH_BASE, parseRepository } from "../../../../bin/forge-app-token.mjs";
+import { mergeManifests, parseManifest, PROFILE_REF, ProfileError } from "./format";
 import { objectId } from "./repository";
 import type { ProfileStorage } from "./contract";
 
@@ -39,18 +39,26 @@ export function remoteAddress(raw: string) {
     ssh: address.protocol === "ssh:" ? { host, port: address.port, user: address.username } : null };
 }
 
-interface Output { code: number | null; text: string }
+interface Output { code: number | null; text: string; accessDenied?: boolean }
 /** A single clock covers transport helpers, both privacy checks and CAS retries.
     Child stderr may contain credentials or a private path. Never persist it. */
 export class ProfileTransport {
   private sshConfig?: { url: string; text: string };
+  private readonly tlsTrust = {
+    GIT_SSL_CAINFO: process.env.GIT_SSL_CAINFO, GIT_SSL_CAPATH: process.env.GIT_SSL_CAPATH,
+    SSL_CERT_FILE: process.env.SSL_CERT_FILE, SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+    CURL_CA_BUNDLE: process.env.CURL_CA_BUNDLE,
+  };
   constructor(readonly directory: string, readonly deadline: number) {}
 
   async command(executable: string, args: string[], env: NodeJS.ProcessEnv, cwd = this.directory): Promise<Output> {
     const remaining = this.deadline - Date.now();
     if (remaining <= 0) throw failure("git_deadline");
     return new Promise((resolve, reject) => {
-      const child = spawn(executable, args, { cwd, env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "ignore"] });
+      const probe = env.GIT_ALLOW_PROTOCOL === "https";
+      const child = spawn(executable, args, { cwd, env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", probe ? "pipe" : "ignore"] });
+      let diagnostic = "";
+      child.stderr?.on("data", (chunk: Buffer) => { diagnostic = (diagnostic + chunk.toString()).slice(-4096); });
       let error: ProfileError | undefined;
       const stop = (code: string) => {
         if (error) return;
@@ -60,7 +68,7 @@ export class ProfileTransport {
       const timer = setTimeout(() => stop("git_deadline"), remaining);
       const chunks: Buffer[] = [];
       let bytes = 0;
-      child.stdout.on("data", (chunk: Buffer) => {
+      child.stdout!.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
         if (bytes > 4 * 1024 * 1024) stop("remote_output_limit");
         else chunks.push(chunk);
@@ -69,7 +77,14 @@ export class ProfileTransport {
       child.once("close", code => {
         clearTimeout(timer);
         if (error) reject(error);
-        else resolve({ code, text: Buffer.concat(chunks).toString("utf8").trimEnd() });
+        else {
+          const last = diagnostic.trimEnd().split("\n").at(-1) ?? "";
+          const accessDenied = probe && code === 128 && (
+            /^fatal: could not read Username for 'https:\/\/[^']+': terminal prompts disabled$/u.test(last)
+            || /^fatal: unable to access 'https:\/\/[^']+': The requested URL returned error: (?:401|403|404)$/u.test(last)
+            || /^fatal: repository 'https:\/\/[^']+' not found$/u.test(last));
+          resolve({ code, text: Buffer.concat(chunks).toString("utf8").trimEnd(), accessDenied });
+        }
       });
     });
   }
@@ -77,12 +92,13 @@ export class ProfileTransport {
   async anonymousRead(https: string) {
     const home = await mkdtemp(path.join(os.tmpdir(), "profile-probe-"));
     try {
-      const probe = await this.command("git", ["-c", "credential.helper=", "ls-remote", "--", https, PROFILE_REF], {
+      const probe = await this.command("git", ["-c", "credential.helper=", "-c", "http.followRedirects=false", "ls-remote", "--", https, PROFILE_REF], {
+        ...this.tlsTrust,
         NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C", HOME: home, USERPROFILE: home,
         XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
         GIT_CEILING_DIRECTORIES: path.dirname(home), GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https",
       }, home);
-      if (probe.code !== 0 && probe.code !== 128) throw failure("visibility_unknown");
+      if (probe.code !== 0 && !probe.accessDenied) throw failure("visibility_unknown");
       return probe.code === 0;
     } finally { await rm(home, { recursive: true, force: true }); }
   }
@@ -136,7 +152,14 @@ export class ProfileTransport {
     const resolved = await this.command("git", ["--git-dir", this.directory, "-c", "remote.profile-endpoint.url=" + url, "remote", "get-url",
       ...(beforePush ? ["--push"] : []), "--all", "profile-endpoint"], env);
     const appUrl = FORGE_PUSH_BASE + "/" + address.slug;
-    if (resolved.code !== 0 || (resolved.text !== url && !(beforePush && address.github && [appUrl, appUrl + ".git"].includes(resolved.text))))
+    const approved = (target: string) => target === url || (beforePush && address.github && [appUrl, appUrl + ".git"].includes(target));
+    if (resolved.code !== 0 || !approved(resolved.text))
+      throw failure("remote_rewritten");
+    // The wrapper can add an exact rewrite at push time, after get-url.
+    // Hand it the already resolved App spelling so it cannot rewrite it again.
+    const destination = beforePush && !resolved.text.startsWith(FORGE_PUSH_BASE + "/")
+      ? appPushDestination(parseRepository(resolved.text), env) ?? resolved.text : resolved.text;
+    if (!approved(destination))
       throw failure("remote_rewritten");
     // Only authentication settings cross into the transfer repository. The
     // checked URL is literal there even if an include, pushurl or rewrite
@@ -145,9 +168,9 @@ export class ProfileTransport {
     if (credentials.code !== 0 && credentials.code !== 1) throw failure("remote_command_unavailable");
     const pinned: NodeJS.ProcessEnv = { ...env };
     for (const key of Object.keys(pinned)) {
-      if (key.startsWith("GIT_") && !["GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"].includes(key)) delete pinned[key];
+      if (key.startsWith("GIT_") && key !== "GIT_ASKPASS") delete pinned[key];
     }
-    Object.assign(pinned, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
+    Object.assign(pinned, this.tlsTrust, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
       GIT_TERMINAL_PROMPT: "0", GIT_SSH_VARIANT: "ssh",
       GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull });
     const entries = credentials.text.split("\0").filter(Boolean);
@@ -171,14 +194,15 @@ export class ProfileTransport {
       await beforePush?.();
       return await this.command("git", ["--git-dir", directory, "-c", "core.hooksPath=" + os.devNull,
         "-c", "http.followRedirects=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
-        ...args, "--", resolved.text, ...refspec], pinned, directory);
+        ...args, "--", destination, ...refspec], pinned, directory);
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
-  private local(args: string[]) {
+  private local(args: string[], index?: string) {
     return this.command("git", ["--git-dir", this.directory, "-c", "core.hooksPath=" + os.devNull, ...args], {
       NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: os.devNull, GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull, ...controllerCommitIdentityEnv(),
+      ...(index && { GIT_INDEX_FILE: index }),
     });
   }
 
@@ -227,6 +251,45 @@ export class ProfileTransport {
     return exists.code === 0 && this.ancestor(head, remote);
   }
 
+  private async mergeTree(base: string, local: string, remote: string, manifestChanged: boolean) {
+    if (!manifestChanged) {
+      const tree = await this.local(["merge-tree", "--write-tree", "--no-messages", remote, local]);
+      if (tree.code !== 0 || !objectId.test(tree.text)) throw failure("profile_merge_required");
+      return tree.text;
+    }
+    const read = async (head: string) => {
+      const blob = await this.local(["show", head + ":profile.json"]);
+      if (blob.code !== 0) throw failure("remote_history_unavailable");
+      return parseManifest(blob.text);
+    };
+    const prior = await read(base);
+    const manifest = mergeManifests(prior, await read(local), await read(remote));
+    const directory = await mkdtemp(path.join(os.tmpdir(), "profile-merge-"));
+    try {
+      const index = path.join(directory, "index"), file = path.join(directory, "profile.json");
+      await writeFile(file, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+      const blob = await this.local(["hash-object", "-w", "--no-filters", file]);
+      if (blob.code !== 0 || !objectId.test(blob.text)) throw failure("remote_merge_failed");
+      // Resolve the manifest in a private index. write-tree requires every
+      // other path to have merged cleanly and leaves both parent refs alone.
+      for (const args of [["read-tree", remote], ["read-tree", "-i", "-m", "--aggressive", base, remote, local],
+        ["update-index", "--add", "--cacheinfo", "100644", blob.text, "profile.json"]]) {
+        if ((await this.local(args, index)).code !== 0) throw failure("profile_merge_required");
+      }
+      // Dropping the last rule can remove its project on one install while
+      // the other adds a different rule under the same project.
+      const removed = Object.keys(prior.projects).filter(key => !Object.hasOwn(manifest.projects, key));
+      if (removed.length) {
+        const paths = removed.flatMap(key => ["projects/" + key + "/", ":(glob)roles/*/projects/" + key + "/**"]);
+        const remaining = await this.local(["ls-files", "--", ...paths], index);
+        if (remaining.code !== 0 || remaining.text) throw failure("profile_merge_required");
+      }
+      const tree = await this.local(["write-tree"], index);
+      if (tree.code !== 0 || !objectId.test(tree.text)) throw failure("profile_merge_required");
+      return tree.text;
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
   async candidate(local: string, remote: string | null, machine: string) {
     if (!remote || await this.ancestor(remote, local)) return local;
     if (await this.ancestor(local, remote)) return remote;
@@ -241,17 +304,12 @@ export class ProfileTransport {
     };
     // A move changes the path but keeps its rule id.
     const incoming = new Set((await paths(remote)).map(file => path.posix.basename(file)));
-    for (const file of await paths(local)) {
-      if (!incoming.has(path.posix.basename(file))) continue;
-      if (file === "profile.json") {
-        const manifest = await this.local(["diff", "--quiet", remote, local, "--", file]);
-        if (manifest.code === 0) continue;
-      }
-      throw failure("profile_merge_required");
+    const outgoing = await paths(local);
+    for (const file of outgoing) {
+      if (file !== "profile.json" && incoming.has(path.posix.basename(file))) throw failure("profile_merge_required");
     }
-    const tree = await this.local(["merge-tree", "--write-tree", "--no-messages", remote, local]);
-    if (tree.code !== 0 || !objectId.test(tree.text)) throw failure("profile_merge_required");
-    const diff = await this.local(["diff", "--no-renames", "--name-status", remote, tree.text, "--", "*.md"]);
+    const tree = await this.mergeTree(common.text, local, remote, incoming.has("profile.json") || outgoing.includes("profile.json"));
+    const diff = await this.local(["diff", "--no-renames", "--name-status", remote, tree, "--", "*.md"]);
     if (diff.code !== 0) throw failure("remote_merge_failed");
     const counts = { machine, added: 0, changed: 0, removed: 0 };
     for (const line of diff.text.split("\n").filter(Boolean)) {
@@ -259,7 +317,7 @@ export class ProfileTransport {
       else if (line.startsWith("D\t")) counts.removed++;
       else counts.changed++;
     }
-    const merged = await this.local(["commit-tree", tree.text, "-p", remote, "-p", local, "-m", "Sync learned rules on " + machine,
+    const merged = await this.local(["commit-tree", tree, "-p", remote, "-p", local, "-m", "Sync learned rules on " + machine,
       "-m", JSON.stringify(counts)]);
     if (merged.code !== 0 || !objectId.test(merged.text)) throw failure("remote_merge_failed");
     return merged.text;

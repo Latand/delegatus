@@ -736,11 +736,18 @@ The visibility check has two parts, and either one stops pushing with
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
    HTTPS form of the remote with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
-   repository. This works on any host that serves git over HTTPS.
+   repository. The probe and transfer share their CA settings. A TLS or
+   unrecognized transport error stops sync with `visibility_unknown`.
+   An access challenge, forbidden response or hidden repository proceeds
+   to the second check.
 2. **Does the forge say it is private?** For a GitHub remote, the
    authenticated repository read must answer `private: true`. For another
    host, where no such answer exists, the owner confirms once that they
    control who reads it; the confirmation is recorded with its time.
+
+Before a push, Delegatus resolves Git's destination and the Git wrapper's
+App rewrite. A rewrite to a different repository stops sync with
+`remote_rewritten` before the transfer starts.
 
 Observed read-only on 2026-12-01 at 12:48 UTC from this machine's existing
 GitHub credential: the authenticated repository read answered
