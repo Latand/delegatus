@@ -52984,7 +52984,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
 });
 
 describe("relay target project choice in the relay card", () => {
-  browserTest("a target's project select, its hint and its grant warning at 390, 768 and 1440, light and dark, en and uk", async () => {
+  browserTest("a target's project select, its change confirmation and its refused save at 390, 768 and 1440, light and dark, en and uk", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-project");
     fs.mkdirSync(out, { recursive: true });
     const assetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-project-browser-"));
@@ -53036,6 +53036,7 @@ describe("relay target project choice in the relay card", () => {
               targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
             };
             const writes: string[] = [];
+            let refusing = false;
             const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
             const relayFetch = (url: URL, init?: RequestInit): Response | null => {
               const method = (init?.method ?? "GET").toUpperCase();
@@ -53044,7 +53045,7 @@ describe("relay target project choice in the relay card", () => {
                 codex: { active: "", accounts: [] },
               });
               if (!url.pathname.startsWith("/api/external-relay")) return null;
-              if (method !== "GET") { writes.push(`${method} ${url.pathname} ${String(init?.body ?? "")}`); return json({ relay }); }
+              if (method !== "GET") { writes.push(`${method} ${url.pathname} ${String(init?.body ?? "")}`); return refusing ? json({ error: "refused_here" }, 400) : json({ relay }); }
               if (url.pathname === "/api/external-relay") return json({ relays: [relay], pending: [], projects,
                 status: [{ id: "relay", state: { state: "polling" }, running: {} }] });
               if (url.pathname === "/api/external-relay/known") return json({ known: [] });
@@ -53063,22 +53064,44 @@ describe("relay target project choice in the relay card", () => {
               fetcher = (async (input: RequestInfo | URL, init?: RequestInit) =>
                 relayFetch(new URL(String(input), location.origin), init) ?? next(input, init)) as typeof fetch;
             } });
-            Object.assign(window, { relayProjectWrites: () => writes });
+            Object.assign(window, { relayProjectWrites: () => writes, relayProjectRefuse: (next: boolean) => { refusing = next; } });
           }, { lang, words: names[lang] });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
           const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
           await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
-          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+          const open = async (id: string) => {
             const row = card.locator(`[data-external-relay-target='${id}']`);
             const fold = row.locator("[data-external-relay-target-fold]");
             if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
+            await row.locator("[data-trusted-requesters]").waitFor();
+            return row;
+          };
+          const writes = () => page.evaluate(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites());
+          /** Every line of the element's text is on the screen and is what a pointer there would hit. */
+          const wholeOnScreen = (target: Locator) => target.evaluate(element => {
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            const rects: DOMRect[] = [];
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              rects.push(...range.getClientRects());
+            }
+            const hidden = rects.filter(rect => rect.left < -0.5 || rect.top < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5
+              || [[rect.left + 1, rect.top + 1], [rect.right - 1, rect.bottom - 1], [rect.left + rect.width / 2, rect.top + rect.height / 2]]
+                .some(([x, y]) => !element.contains(document.elementFromPoint(x!, y!))));
+            const box = element.getBoundingClientRect();
+            return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
+          });
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+            const row = await open(id);
             const select = row.locator("[data-external-relay-project]");
-            await select.waitFor();
             expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : "repo-retired");
-            expect(await row.locator("[data-external-relay-project-grants]").count()).toBe(id === "unset" ? 0 : 1);
+              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
+            // No caption: the trusted requesters follow the project row directly.
+            expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
             await row.scrollIntoViewIfNeeded();
             const geometry = await row.evaluate((element, phone) => {
               const viewport = document.documentElement.clientWidth;
@@ -53102,14 +53125,48 @@ describe("relay target project choice in the relay card", () => {
             await row.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });
           }
-          // Choosing and clearing write through the existing settings route.
-          const unsetRow = card.locator("[data-external-relay-target='unset']");
-          const fold = unsetRow.locator("[data-external-relay-target-fold]");
-          if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
-          await unsetRow.locator("[data-external-relay-project]").selectOption("repo-atlas");
-          await page.waitForFunction(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites().length > 0, undefined, { timeout: 10_000 });
-          expect(await page.evaluate(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites()))
-            .toEqual(['PATCH /api/external-relay/relays/relay {"target":{"id":"unset","project":"repo-atlas"}}']);
+          // A target with active grants asks at the moment of the change, and Cancel writes nothing.
+          const granted = await open("granted");
+          const grantedSelect = granted.locator("[data-external-relay-project]");
+          await grantedSelect.evaluate(node => node.scrollIntoView({ block: "center" }));
+          await grantedSelect.selectOption("repo-beacon");
+          const confirm = granted.locator("[data-external-relay-project-confirm]");
+          await confirm.waitFor();
+          const confirmReading = await wholeOnScreen(confirm);
+          expect(confirmReading).toMatchObject({ hidden: 0 });
+          if (phone) for (const button of await confirm.locator("button").all()) expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-confirm.png`) });
+          readings.push({ lang, width, scheme, state: "confirm", ...confirmReading });
+          const cancel = confirm.locator("[data-external-relay-project-cancel]");
+          await (phone ? cancel.tap() : cancel.click());
+          expect(await confirm.count()).toBe(0);
+          expect(await grantedSelect.inputValue()).toBe("repo-atlas");
+          expect(await writes()).toEqual([]);
+          // A refused save, with the select as low as the dialog scrolls: the whole message stands under it, on the screen.
+          const unsetRow = await open("unset");
+          const unsetSelect = unsetRow.locator("[data-external-relay-project]");
+          await unsetSelect.evaluate(node => node.scrollIntoView({ block: "end" }));
+          const selectAt = await unsetSelect.evaluate(node => ({ bottom: Math.round(node.getBoundingClientRect().bottom), viewport: innerHeight }));
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(true));
+          await unsetSelect.selectOption("repo-atlas");
+          const refusal = unsetRow.locator("[data-external-relay-target-refusal]");
+          await refusal.waitFor();
+          expect(await refusal.innerText()).toBe(translate(lang, "externalRelay.error.refusedHere"));
+          expect(await unsetSelect.inputValue()).toBe("");
+          expect(await refusal.evaluate(node => node.previousElementSibling?.querySelector("[data-external-relay-project]") !== null)).toBe(true);
+          expect(await card.getByRole("alert").count()).toBe(1);
+          const refusalReading = await wholeOnScreen(refusal);
+          expect(refusalReading).toMatchObject({ hidden: 0 });
+          const gap = await refusal.evaluate(node => Math.round(node.getBoundingClientRect().top - node.previousElementSibling!.getBoundingClientRect().bottom));
+          expect(gap).toBeLessThanOrEqual(8);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-failed.png`) });
+          readings.push({ lang, width, scheme, state: "failed", selectBottomBefore: selectAt.bottom, gap, ...refusalReading });
+          // Choosing again writes through the existing settings route and takes the message away.
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(false));
+          await unsetSelect.selectOption("repo-atlas");
+          await page.waitForFunction(() => !document.querySelector("[data-external-relay-target-refusal]"), undefined, { timeout: 10_000 });
+          const write = 'PATCH /api/external-relay/relays/relay {"target":{"id":"unset","project":"repo-atlas"}}';
+          expect(await writes()).toEqual([write, write]);
           expect(errors).toEqual([]);
         } finally { await context.close(); }
       }

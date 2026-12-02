@@ -11,6 +11,7 @@ import {
   readRelayStore,
 } from "@/lib/externalRelay/store";
 import { projectDisplayName } from "@/lib/displayNames";
+import { canonicalRelayProject } from "@/lib/externalRelay/trustedRequesters";
 import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -36,7 +37,9 @@ export async function GET(req: NextRequest) {
   const store = readRelayStore();
   const destination = selectOwnerDestination(store.relays);
   return NextResponse.json({
-    relays: store.relays.map(publicRelay),
+    // A stored key the project has since moved from reads as its current one, so it matches its option.
+    relays: store.relays.map(publicRelay).map(relay => ({ ...relay,
+      targets: relay.targets.map(target => ({ ...target, project: canonicalRelayProject(target.project) })) })),
     reviewDestination: destination.reason ? { reason: destination.reason } : {
       targetName: destination.relay.targets.find(target => target.id === destination.targetId)!.name,
       installationOwner: destination.installationOwner,
