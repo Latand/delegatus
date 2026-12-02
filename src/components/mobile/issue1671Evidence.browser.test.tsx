@@ -439,7 +439,7 @@ describe("shared memory settings", () => {
           expect(await offer.locator("..").textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
-          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
+          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "unprovenOrigin", "ledgerPending"] as const) {
             memoryIndex().recordLastTurn(project, receipt.conversationId, "fixture-operator", Date.now(), reason);
             await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
             const last = page.locator("[data-memory-last-turn]");
@@ -453,6 +453,14 @@ describe("shared memory settings", () => {
             expect(box.left).toBeGreaterThanOrEqual(0); expect(box.right).toBeLessThanOrEqual(width); expect(box.overflow).toBeLessThanOrEqual(1);
             measurements.push({ lang, width, reason, ...box, pageErrors });
             await page.screenshot({ path: path.join(out, `${lang}-${width}-${reason}.png`) });
+          }
+          /* Memory picked whose arrival is unknown takes the line away. */
+          for (const reason of ["prepared", "unconfirmed"] as const) {
+            for (const [turn, line] of [["delivered", translate(lang, "memory.last.delivered")], [reason, null]] as const) {
+              memoryIndex().recordLastTurn(project, receipt.conversationId, "fixture-operator", Date.now(), turn);
+              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
+              await page.waitForFunction(text => (document.querySelector("[data-memory-last-turn]")?.textContent?.trim() ?? null) === text, line);
+            }
           }
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
