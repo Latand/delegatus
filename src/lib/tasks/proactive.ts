@@ -1,3 +1,4 @@
+import { recordTaskEdits } from "./fieldEdits";
 import { createHash } from "node:crypto";
 import { proactiveActive, type AutonomySetting } from "@/lib/monitor/autonomy";
 import { effectiveSeatTickSettings, readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
@@ -276,11 +277,13 @@ export async function decideProactiveTask(taskId: string, decision: "reject" | "
         decisionRevision: revision, adopted: at ? { at, taskId, scopeHash: expected.scopeHash, scopeRevision: expected.scopeRevision } : undefined }));
       if (decision === "reject" && !task.assignments.length && !proactiveTaskHasReservedLane(task, file)) {
         const from = task.status;
+        const previous = { ...task };
         task.status = "done";
         task.doneAt = now();
         task.statusBy = { actor: { kind: "operator" }, from, at: task.doneAt };
         task.note ??= { text: "Improvement rejected by the operator; retained for inspection or adoption.", author: { kind: "operator" }, updatedAt: task.doneAt };
         task.updatedAt = task.doneAt;
+        recordTaskEdits(previous, task, task.doneAt, { actor });
         return { task, records, result: task };
       }
       return { records, result: task };

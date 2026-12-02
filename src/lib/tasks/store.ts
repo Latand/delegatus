@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { isTaskNote } from "./note";
+import { beforeTaskUpsert } from "./fieldEdits";
 import { lazyTaskMutationView, type TaskMutationView } from "./mutationView";
 import { TaskAdmissionEvidence } from "./admissionEvidence";
 import { taskShowsOnBoard } from "./boardVisibility";
@@ -433,6 +434,7 @@ function openTaskCollection(database: string): SqliteStateCollection<TaskStateRo
     schemaVersion: 1,
     busyMessage: TASK_BUSY,
     key: taskRowKey,
+    beforeUpsert: beforeTaskUpsert,
     decode: (value) => isPlainRow(value) ? value : null,
     clone: (row) => structuredClone(row),
     controllerActive: (row) => row.status !== "done",
@@ -557,6 +559,7 @@ export function taskLegacyCollection(filePath = TASKS_FILE): LegacyCollectionSpe
     collection: TASK_COLLECTION,
     schemaVersion: 1,
     migrationId: "tasks-json-v1",
+    beforeUpsert: beforeTaskUpsert,
     legacyPath: filePath,
     parse: parseLegacyBody,
     toRows: (body): StateImportRow[] => stateRows(

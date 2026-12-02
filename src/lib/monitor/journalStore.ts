@@ -266,10 +266,18 @@ export function sanitizeSeatTickRecord(value: unknown): SeatTickRunRecord | null
   const clientMessageId = delivery ? text(delivery.clientMessageId, 200) : null;
   const outcome = delivery ? text(delivery.outcome, 60) : null;
   const timing = sanitizeSeatTickTiming(raw.timing);
+  const feed = raw.feed && typeof raw.feed === "object" ? raw.feed as Record<string, unknown> : null;
 
   return {
     schemaVersion: 1,
     ...(timing ? { timing } : {}),
+    ...(feed ? { feed: {
+      tasks: count(feed.tasks), lanes: count(feed.lanes), settings: count(feed.settings),
+      excludedTasks: count(feed.excludedTasks), excludedLanes: count(feed.excludedLanes),
+      pendingRows: count(feed.pendingRows), pending: count(feed.pending), bytes: count(feed.bytes),
+      ...(feed.wouldWake === "urgent" || feed.wouldWake === "routine" || feed.wouldWake === "backlog" ? { wouldWake: feed.wouldWake } : {}),
+      self: count(feed.self), urgent: count(feed.urgent), unknown: count(feed.unknown),
+    } } : {}),
     at: text(raw.at, 40) ?? "",
     project,
     seatEpoch: typeof raw.seatEpoch === "number" && Number.isSafeInteger(raw.seatEpoch) ? raw.seatEpoch : null,

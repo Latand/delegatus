@@ -1,4 +1,6 @@
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
+import { feedBoard } from "./seatFeedBoard";
+import { observeSeatFeed } from "./seatFeedShadow";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -3226,7 +3228,7 @@ type ProjectRow = { project: string };
 // Weak keys release old publications. Only the current alias generation is
 // retained per publication; mutable adapters never reuse a projection.
 const projectRowsCache = new WeakMap<readonly ProjectRow[], {
-  aliases: string; byProject: Map<string, readonly ProjectRow[]>; ready: Promise<void>; complete: boolean; taskLanes: Map<string, Pipeline[]>; openIds: Set<string>; order: Map<Pipeline, number>;
+  aliases: string; byProject: Map<string, readonly ProjectRow[]>; activeTasks: Map<string, BoardTask[]>; ready: Promise<void>; complete: boolean; taskLanes: Map<string, Pipeline[]>; openIds: Set<string>; order: Map<Pipeline, number>;
 }>();
 async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projectAliasSnapshot()): Promise<void> {
   if (!Object.isFrozen(rows)) return;
@@ -3235,7 +3237,7 @@ async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projec
   if (held?.aliases === aliases) return held.ready;
   const canonical = projectAliasResolver(snapshot);
   const byProject = new Map<string, ProjectRow[]>();
-  const entry = { aliases, byProject, ready: Promise.resolve(), complete: false,
+  const entry = { aliases, byProject, activeTasks: new Map<string, BoardTask[]>(), ready: Promise.resolve(), complete: false,
     taskLanes: new Map<string, Pipeline[]>(), openIds: new Set<string>(), order: new Map<Pipeline, number>() };
   let reusable = true;
   entry.ready = forEachSharedRow(rows, (row, index) => {
@@ -3244,6 +3246,11 @@ async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projec
     const group = byProject.get(project) ?? [];
     if (!byProject.has(project)) byProject.set(project, group);
     group.push(row);
+    if ("status" in row && row.status !== "done") {
+      const active = entry.activeTasks.get(project) ?? [];
+      if (!active.length) entry.activeTasks.set(project, active);
+      active.push(row as BoardTask);
+    }
     if ("taskIds" in row && Array.isArray(row.taskIds)) {
       const pipeline = row as Pipeline;
       if (!Object.isFrozen(pipeline.taskIds)) reusable = false;
@@ -3536,7 +3543,8 @@ async function gatherSeatTickInputWork(
   let canonicalProject = seatProjectResolver();
   const now = sources.now();
   const canonical = canonicalProject(project);
-  const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
+  const storedSettings = sources.settings(canonical);
+  const settings = effectiveSeatTickSettings(storedSettings, now, SEAT_TICK_WAKE_INTERVAL_MS);
   const seat = await seatInput(canonical, policy, sources);
 
   const catchUp = !!seatTickCatchUp({ state, now, settings, seat });
@@ -3673,8 +3681,13 @@ async function gatherSeatTickInputWork(
   let sweep: ReturnType<typeof tempSweepStatus> = null;
   try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
   const machine = seatTickMachineLine(memory, sweep);
+  const indexedTasks = projectRowsCache.get(hotTasks);
+  const feed = seat && state.accounting ? await observeSeatFeed(state.accounting.filename,
+    () => feedBoard(indexedTasks?.complete ? indexedTasks.activeTasks.get(canonical) ?? [] : projectRows(hotTasks, canonical),
+      projectRows(hotLanes, canonical), linked ?? linkedContext(),
+      projectRowsAliasKey(hotTasks) !== null, projectRowsAliasKey(hotLanes) !== null, sourceById), storedSettings, seat, now, state.shadowLanded) : undefined;
   const gathered: SeatTickCheckInput = {
-    project: canonical,
+    ...(feed ? { feed } : {}), project: canonical,
     now,
     seat,
     ...(machine ? { machine } : {}),

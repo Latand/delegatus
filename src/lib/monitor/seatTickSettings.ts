@@ -1,3 +1,4 @@
+import { readSettingEdits, recordSettingEdits, recordScheduleExpiry } from "./seatFeedSettings";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { existingTeamStore } from "@/lib/team/store";
@@ -136,6 +137,7 @@ interface LegatusScheduleChange {
 }
 
 export interface SeatTickSettings {
+  fieldEdits?: import("@/lib/tasks/fieldEdits").FieldEdits;
   legatusScheduleHistory?: LegatusScheduleChange[];
   autonomy?: AutonomySetting | null;
   autonomyHistory?: AutonomySetting[];
@@ -310,8 +312,9 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
   const empty = defaultSeatTickSettings(project);
   if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
   const raw = value as Record<string, unknown>;
+  const fieldEdits = readSettingEdits(raw.fieldEdits);
   return withInstructionLines({
-    project,
+    ...(fieldEdits ? { fieldEdits } : {}), project,
     ...(Array.isArray(raw.legatusScheduleHistory) ? { legatusScheduleHistory: raw.legatusScheduleHistory.slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT).flatMap(entry => {
       const by = normalizeActor(entry?.by);
       const at = isoOrNull(entry?.at);
@@ -619,7 +622,7 @@ export function applySeatTickSettingsChange(
   if (context.authorize && !context.authorize()) return { ok: false, code: "workspace_forbidden", error: "Legatus seat or project access changed before the settings write" };
   if (change.enabled !== undefined || change.wakeIntervalMinutes !== undefined || change.autonomy !== undefined || change.autonomyDecision !== undefined || change.turbo !== undefined) {
     const effective = effectiveSeatTickSettings(current, Date.parse(context.at), 60 * 60_000);
-    if (effective.lapsed) current = seatTickSettingsAfterLapse(current.project, effective);
+    if (effective.lapsed) current = recordScheduleExpiry(current, seatTickSettingsAfterLapse(current.project, effective), context.at);
   }
   const touched = ["enabled", "wakeIntervalMinutes", "reason", "clearUnknownInstructions", "replaceOtherInstructions", "removeSeatNotes", "monitorPrompt", "until", "maintenance", "curation", "autoRotate", "release", "autonomy", "autonomyDecision", "turbo"].filter((key) => Object.hasOwn(change, key));
   const foreignLegatus = context.actor.kind === "legatus" && context.actor.project !== current.project;
@@ -686,9 +689,9 @@ export function applySeatTickSettingsChange(
       at: context.at, by: context.actor, enabled, wakeIntervalMinutes, why,
     }].slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT);
     // A foreign schedule edit keeps the destination's instructions and other controls.
-    if (foreignLegatus) return { ok: true, settings: {
+    if (foreignLegatus) return { ok: true, settings: recordSettingEdits(current, {
       ...current, enabled, wakeIntervalMinutes, setBy: context.actor, updatedAt: context.at, legatusScheduleHistory,
-    } };
+    }, context.actor, context.at) };
   }
 
   let until = current.until;
@@ -907,9 +910,9 @@ export function applySeatTickSettingsChange(
      instructions and the seat's own note stand until explicitly cleared;
      both are delivered independently of the cadence. */
   if (seatTickSettingsAreDefault(next)) {
-    return { ok: true, ...inheritance, settings: { ...next, wakeIntervalMinutes: null, until: null }, ...(notes.length ? { notes } : {}) };
+    return { ok: true, ...inheritance, settings: recordSettingEdits(current, { ...next, wakeIntervalMinutes: null, until: null }, context.actor, context.at), ...(notes.length ? { notes } : {}) };
   }
-  return { ok: true, ...inheritance, settings: next, ...(notes.length ? { notes } : {}) };
+  return { ok: true, ...inheritance, settings: recordSettingEdits(current, next, context.actor, context.at), ...(notes.length ? { notes } : {}) };
 }
 
 /** Where a line edit lands in the note; see {@link LineTarget}. */
@@ -975,7 +978,7 @@ export function expireSeatSchedule(project: string, now: number, interval: numbe
     if (!current) return { next: file, result: undefined };
     const effective = effectiveSeatTickSettings(current, now, interval);
     if (!effective.lapsed) return { next: file, result: undefined };
-    return { next: { ...file, projects: { ...file.projects, [project]: seatTickSettingsAfterLapse(project, effective) } }, result: undefined };
+    return { next: { ...file, projects: { ...file.projects, [project]: recordScheduleExpiry(current, seatTickSettingsAfterLapse(project, effective), new Date(now).toISOString()) } }, result: undefined };
   });
 }
 

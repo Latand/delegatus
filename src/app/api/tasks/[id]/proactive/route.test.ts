@@ -17,6 +17,7 @@ delete process.env.LLV_RUNTIME_HOST_SOCKET;
 process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 
+const { fieldHash } = await import("@/lib/tasks/fieldEdits");
 const { GET, POST } = await import("./route");
 const { POST: createPipelineHttp } = await import("@/app/api/pipelines/route");
 const { setCallerConversationResolverForTests } = await import("@/lib/agent/operatorAuthority");
@@ -86,6 +87,7 @@ test("operator decisions require same-origin authority; a body cannot impersonat
   expect(launchAdmission(loadTasks())).toMatchObject({ code: "PROACTIVE_EXECUTION_FENCED", status: 403 });
   expect(taskRevision(loadTasks()[0]!)).not.toBe(taskRevision(before[0]!));
   const expected: TaskWithRevision = { ...before[0]!, revision: expect.any(String), status: "done", updatedAt: expect.any(String), doneAt: expect.any(String), doneAdmissions: [],
+    fieldEdits: { ...before[0]!.fieldEdits, status: expect.objectContaining({ by: "operator", valueHash: fieldHash("done") }) },
     statusBy: { actor: { kind: "operator" }, from: before[0]!.status, at: expect.any(String) },
     note: { text: "Improvement rejected by the operator; retained for inspection or adoption.", author: { kind: "operator" }, updatedAt: expect.any(String) } };
   expect(loadTasks()).toEqual([expected]);
