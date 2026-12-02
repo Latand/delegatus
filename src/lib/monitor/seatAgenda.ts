@@ -4,7 +4,7 @@ import { PrototypeError } from "@/lib/prototypeReview/input";
 import { redactMonitorText } from "./redact";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import type { AgentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
@@ -25,7 +25,7 @@ export interface SeatAgendaEntry {
   text: string;
   sender: string | null;
   urgent: 0 | 1;
-  pending: 0 | 1;
+  pending: 0 | 1 | 2 | 3;
 }
 
 const filename = () => statePath("state.sqlite");
@@ -201,37 +201,57 @@ export async function reconcileLegatusFormAgenda(): Promise<void> {
   }));
 }
 
-function messageId(conversationId: string, clientMessageId: string): string {
-  return "agenda_" + createHash("sha256").update(JSON.stringify([conversationId, clientMessageId])).digest("hex");
+function messageKey(conversationId: string, clientMessageId: string): string {
+  return createHash("sha256").update(JSON.stringify([conversationId, clientMessageId])).digest("hex");
+}
+
+export function legatusSeatOperationId(conversationId: string, clientMessageId: string): string {
+  return "legatus_" + messageKey(conversationId, clientMessageId);
 }
 
 export function legatusMessageReceipt(operationId: string, sender?: string | null) {
-  const row = readableAgenda()?.query<Pick<SeatAgendaEntry, "target" | "pending" | "sender">, [string]>(
-    "SELECT target, pending, sender FROM seat_agenda WHERE id = ? AND kind = 'legatus-message'",
+  const row = readableAgenda()?.query<Pick<SeatAgendaEntry, "target" | "pending" | "sender" | "urgent">, [string]>(
+    "SELECT target, pending, sender, urgent FROM seat_agenda WHERE id = ? AND kind = 'legatus-message'",
   ).get(operationId);
   if (!row || (sender !== undefined && row.sender !== sender)) return null;
-  return { operationId, project: row.target, state: row.pending ? "queued" as const : "delivered" as const };
+  return { operationId, project: row.target, state: row.pending ? "queued" as const : "delivered" as const,
+    ...(row.pending >= 2 ? { relayOperationId: operationId.replace(/^agenda_/, "legatus_"),
+      reason: "Awaiting confirmation from the seat relay." } : row.pending ? { reason: row.urgent ? "Awaiting the seat tick and confirmation of its urgent wake." : "Awaiting the recipient seat’s next ordinary wake." } : {}) };
 }
 
 export class SeatAgendaRefusal extends Error {}
 
-export async function queueLegatusMessage(input: {
+export interface LegatusSeatMessage {
   conversationId: string; project: string; recipient?: string; clientMessageId: string; text: string; urgent: boolean;
-}) {
+}
+
+export function validateLegatusSeatMessage(input: LegatusSeatMessage) {
   if (isLegatusProject(input.project)) throw new SeatAgendaRefusal("choose a project seat to receive the message");
   if (!input.text.trim() || input.text.length > 1_200 || JSON.stringify(input.text).length > 1_400 || /<!--\s*llv:|\[bridge\b/i.test(input.text)) {
     throw new SeatAgendaRefusal("seat agenda messages require 1–1200 characters without Delegatus metadata");
   }
-  const id = messageId(input.conversationId, input.clientMessageId);
-  const digest = createHash("sha256").update(JSON.stringify([input.text, input.urgent])).digest("hex");
+}
+
+export function legatusMessageDigest(input: Pick<LegatusSeatMessage, "text" | "urgent">) {
+  return createHash("sha256").update(JSON.stringify([input.text, input.urgent])).digest("hex");
+}
+
+export async function queueLegatusMessage(input: LegatusSeatMessage) {
+  validateLegatusSeatMessage(input);
+  const id = "agenda_" + messageKey(input.conversationId, input.clientMessageId);
+  const digest = legatusMessageDigest(input);
   const dbPath = filename();
-  if (!readableAgenda()) await initializeStateCollectionsAsync(dbPath, []);
+  if (!readableAgenda()?.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_relay'").get()) await initializeStateCollectionsAsync(dbPath, []);
   const state = await stateTransactionAsync(dbPath, "seat-agenda", db => {
     const existing = db.query<Pick<SeatAgendaEntry, "target" | "pending" | "ref">, [string]>("SELECT target, pending, ref FROM seat_agenda WHERE id = ?").get(id);
     if (existing) {
       if (existing.ref !== digest || canonicalProject(existing.target) !== input.project) throw new SeatAgendaRefusal("seat agenda request already belongs to another message");
       return existing.pending ? "queued" as const : "delivered" as const;
     }
+    const operation = legatusSeatOperationId(input.conversationId, input.clientMessageId);
+    if (db.query("SELECT 1 FROM legatus_relay WHERE operation = ?").get(operation)
+      || agentRegistry().hasDeliveryOperation(operation))
+      throw new SeatAgendaRefusal("the key already belongs to an original send through the seat relay");
     const sender = currentLegatusSeat(input.conversationId);
     if (!sender) throw new SeatAgendaRefusal("the Legatus seat changed before message admission");
     if (!legatusSeatProjectAccess(sender)(input.project))
@@ -247,5 +267,5 @@ export async function queueLegatusMessage(input: {
 }
 
 export function recoverLegatusMessage(conversationId: string, clientMessageId: string) {
-  return legatusMessageReceipt(messageId(conversationId, clientMessageId), conversationId);
+  return legatusMessageReceipt("agenda_" + messageKey(conversationId, clientMessageId), conversationId);
 }

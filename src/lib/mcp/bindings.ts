@@ -1,4 +1,4 @@
-import { legatusMessageReceipt, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
+import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
@@ -2073,6 +2073,7 @@ async function sendMessage(
        later lookup could end. */
     if (error instanceof McpDispatchVerdictError && error.details.admission === "refused"
       && typeof error.details.operationId !== "string") {
+      if (error.details.code === "legatus_handoff_pending") throw new McpUnadmittedRefusal(error.message, error.details);
       const { admission: _admission, ...details } = error.details;
       throw new McpDispatchNotExecutedError(error.message, details);
     }
@@ -2128,6 +2129,12 @@ function sendAcceptance(outcome: Record<string, unknown>) {
   return { receipt, operationId, settledOutcome };
 }
 
+function agendaRelayOperationId(receipt: ReturnType<typeof legatusMessageReceipt>): string | undefined {
+  if (receipt && "relayOperationId" in receipt && typeof receipt.relayOperationId === "string") {
+    return receipt.relayOperationId;
+  }
+}
+
 /**
  * What became of one accepted send (#1131).
  *
@@ -2144,7 +2151,10 @@ function sendAcceptance(outcome: Record<string, unknown>) {
  */
 async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   const operationId = required(args, "operationId");
-  const receipt = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId)
+  const agenda = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId) : null;
+  const relayOperationId = agendaRelayOperationId(agenda);
+  const relay = relayOperationId ? await resolveSendReceipt(relayOperationId) : null;
+  const receipt = operationId.startsWith("agenda_") ? (relay ? { ...relay, project: agenda!.project, operationId } : agenda)
     : operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
   if (!receipt) {
     throw new McpToolRefusal(
@@ -2155,7 +2165,8 @@ async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   /* Why it is still waiting, or why it settled, as the delivery queue
      recorded it: wait reason, attempt, last progress, deadline and next wake.
      An explanation beside the verdict; a store that cannot be read omits it. */
-  const progress = readDeliveryProgress([operationId]).get(operationId);
+  const progressId = "redirectedTo" in receipt && receipt.redirectedTo ? receipt.redirectedTo.operationId : relayOperationId ?? operationId;
+  const progress = readDeliveryProgress([progressId]).get(progressId);
   return { ...receipt, ...(progress ? { progress } : {}) };
 }
 
@@ -6470,7 +6481,8 @@ async function sendMessageToOrchestrator(
       text: bound?.sendPayload?.text ?? requiredMessageText(args), urgent: args.urgent === true };
     return withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(), headers =>
       dispatchControl(control)("/api/orchestrator/message", body, { ...callerCapabilityHeaders(), ...headers })).catch(error => {
-      if (error instanceof McpDispatchVerdictError && error.details.admission === "refused") {
+      if (error instanceof McpDispatchVerdictError && error.details.admission === "refused" && typeof error.details.operationId !== "string") {
+        if (error.details.code === "legatus_handoff_pending") throw new McpUnadmittedRefusal(error.message, error.details);
         throw new McpDispatchNotExecutedError(error.message, error.details);
       }
       throw error;
@@ -9279,7 +9291,13 @@ async function recoverSend(
   const legatusRelay = binding.toolName === "send_message_to_orchestrator" && binding.sendPayload?.origin?.role === "legatus";
   const agendaReceipt = (legatusRelay || binding.toolName === "send_message") && binding.caller.conversationId
     ? recoverLegatusMessage(binding.caller.conversationId, binding.downstreamKey) : null;
-  if (legatusRelay || agendaReceipt) {
+  const relayOperationId = agendaRelayOperationId(agendaReceipt);
+  if (agendaReceipt && relayOperationId && (!legatusRelay || canonicalProject(agendaReceipt.project) === canonicalProject(binding.target.project ?? ""))) {
+    const current = await resolveSendReceipt(relayOperationId, dependencies.sendSettlementPorts?.() ?? {});
+    if (current) return { outcome: current.state === "in-flight" ? "accepted" : "settled", evidence: "delivery-record", reason: current.reason,
+      ids: { operationId: agendaReceipt.operationId }, facts: { ...current, project: agendaReceipt.project, operationId: agendaReceipt.operationId } };
+  }
+  if (agendaReceipt || (legatusRelay && args && args.urgent !== true)) {
     const found = agendaReceipt;
     return found && (!legatusRelay || canonicalProject(found.project) === canonicalProject(binding.target.project ?? ""))
       ? { outcome: found.state === "delivered" ? "settled" : "accepted", evidence: "delivery-record", reason: null,
@@ -9350,13 +9368,17 @@ async function recoverSend(
   if (found.kind === "ambiguous") {
     return { outcome: "unknown", evidence: "delivery-record", reason: "more than one delivery operation claims this key; the match is ambiguous", ids: {} };
   }
+  if (found.operationId.startsWith("legatus_") && (!binding.caller.conversationId
+    || found.operationId !== legatusSeatOperationId(binding.caller.conversationId, binding.downstreamKey))) {
+    return { outcome: "unknown", evidence: "delivery-record", reason: "the original send belongs to another caller", ids: {}, ownership: "unknown" };
+  }
   let receipt = found.current.readable ? found.current.value : found.receipt;
   let unreadableNote = found.current.readable ? null : `; the current runtime answer could not be read (${found.current.reason})`;
   /* #1866: a send past its settlement deadline is ended by this lookup, the
      same way `message_receipt` ends it, or the caller holding only the
      original key reads `in-flight` for ever. Before the deadline the lookup
      stays an observation. */
-  if (receipt.state === "in-flight" && sendSettlementDue(found.operationId, ports)) {
+  if (found.receipt.redirectedTo || (receipt.state === "in-flight" && sendSettlementDue(found.operationId, ports))) {
     const settled = await resolveSendReceipt(found.operationId, ports);
     if (settled) {
       receipt = settled;

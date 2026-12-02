@@ -6,6 +6,7 @@ export function onSeatChannelChange(listener: (rows: readonly OrchestratorRevoca
 }
 export function notifySeatChannel(rows: readonly OrchestratorRevocation[]): void {
   wakeRecordedChecks();
-  if (!shared.__delegatusSeatChannelListener) return;
-  setImmediate(() => shared.__delegatusSeatChannelListener?.(rows));
+  // Publish the rotation before a send can enter the successor. The listener
+  // records the revocation and schedules its existing asynchronous worker.
+  shared.__delegatusSeatChannelListener?.(rows);
 }

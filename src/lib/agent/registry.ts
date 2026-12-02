@@ -4021,7 +4021,7 @@ function inspectDeliveryReservation(
   // historical sends retain their stamp-upgrade compatibility, but neither an
   // operator nor another sender can acquire a relay's reservation (or vice versa).
   const boundRelay = (command: HeldDeliveryCommand): boolean => command.origin?.kind === "agent"
-    && (command.origin.role === "orchestrator" || command.origin.role === "gateway")
+    && (command.origin.role === "orchestrator" || command.origin.role === "gateway" || command.origin.role === "legatus")
     && Boolean(command.origin.conversationId);
   const sameRelayOwner = (command: HeldDeliveryCommand): boolean =>
     (!boundRelay(command) && !boundRelay(requestedCommand))
@@ -7517,6 +7517,15 @@ export class AgentRegistry {
       const row = file.heldDeliveries[id];
       return row && clone(row);
     }, { skipColdKeyInitialization: true });
+  }
+
+  /** Original relay ids are deterministic. Check their owner before loading any delivery history. */
+  hasDeliveryOperation(operationId: string): boolean {
+    return this.readKeyed(file => !!file.deliveryOperationOwners[operationId], { skipColdKeyInitialization: true });
+  }
+
+  deliveryRetrySource(operationId: string): string | null {
+    return this.readKeyed(file => file.deliveryOperationOwners[operationId]?.retryOfOperationId ?? null, { skipColdKeyInitialization: true });
   }
 
   deliverySnapshotForOperation(operationId: string, options: { recipientEvidence?: boolean } = {}): RegistryFile {
@@ -13501,13 +13510,14 @@ export class AgentRegistry {
       caller saw, decided inside the write transaction: a withdrawal that waited
       for the writer can find the row already claimed by an attempt, and then
       it leaves the row as it is (docs/design/delivery-progress-and-drain.md,
-      C2). `too-late` when it was delivered, `unknown` for any other state. */
-  withdrawHeldDelivery(id: string, operationId: string | null, reason: string): "withdrawn" | "too-late" | "unknown" {
+      C2). A seat handoff may also withdraw an exact assignment that has never been claimed. */
+  withdrawHeldDelivery(id: string, operationId: string | null, reason: string, includeUnclaimedAssignment = false): "withdrawn" | "too-late" | "unknown" {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) return "unknown";
       if (delivery.state === "delivered") return "too-late";
-      if (delivery.state !== "held" || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
+      const unclaimed = includeUnclaimedAssignment && operationId !== null && delivery.state === "assigned" && delivery.attempts === 0;
+      if ((!unclaimed && delivery.state !== "held") || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
       terminalizeHeldDelivery(file, delivery, reason);
       return "withdrawn";
     }, { deliveryOnly: true });

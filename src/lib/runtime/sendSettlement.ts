@@ -1083,6 +1083,10 @@ export async function resolveSendReceipt(
     if (seen.has(targetOperation)) return null;
     seen.add(targetOperation);
     const redirect = seatChannelRecord(targetOperation);
+    if (redirect?.outcome === "dropped" && redirect.reason) {
+      const original = sendReceiptFor((ports.registry ?? agentRegistry()).deliverySnapshotForOperation(operationId), operationId);
+      return original && { ...original, state: "failed", reason: redirect.reason };
+    }
     if (!redirect || redirect.class !== "channel" || redirect.outcome === "dropped") break;
     if (redirect.outcome !== "redirected" || !redirect.toOperationId || !redirect.toConversationId) {
       const original = sendReceiptFor((ports.registry ?? agentRegistry()).deliverySnapshotForOperation(operationId), operationId);
@@ -1615,6 +1619,7 @@ export function lookupOriginalSend(file: RegistryFile, binding: OriginalSendBind
     }
     seen.add(nextOperation);
     const redirect = seatChannelRecord(nextOperation);
+    if (redirect?.outcome === "dropped" && redirect.reason) receipt = { ...receipt, state: "failed", reason: redirect.reason };
     if (!redirect || redirect.class !== "channel" || redirect.outcome === "dropped") break;
     const next = redirect.toOperationId ? sendReceiptFor(file, redirect.toOperationId) : null;
     receipt = next && redirect.toConversationId ? { ...next, operationId, conversationId: receipt.conversationId,

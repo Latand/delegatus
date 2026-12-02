@@ -2537,7 +2537,7 @@ export class StructuredDeliveryQueue {
         && effect.origin?.kind === "operator" && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
         && health.status === "active" && Boolean(health.turnId));
       const queuesDuringTurn = joinsRunningTurn || (host.supportsQueuedSend === true && effect.kind === "send"
-        && host.sendWaitsForRunningTurn !== true
+        && host.sendWaitsForRunningTurn !== true && effect.turnId !== null
         && (effect.policy === "queue" || steerOrQueue)
         && (health.status === "active" || health.status === "attention") && Boolean(health.turnId));
       if (host.supportsQueuedSend === true && host.coalescesQueuedInput === true && effect.kind === "send"
