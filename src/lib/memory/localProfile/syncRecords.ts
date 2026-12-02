@@ -75,6 +75,7 @@ const syncFields = { kind: z.literal("sync"), id: z.string().min(1), at: date, b
 const sync = z.discriminatedUnion("operation", [
   z.strictObject({ ...syncFields, operation: z.literal("apply"), pushed: ref.optional() })
     .refine(row => {
+      if (row.automatic.length && !row.scopes.length) return false;
       const waiting = new Set(row.conflicts);
       return row.automatic.every(id => !waiting.has(id));
     }),

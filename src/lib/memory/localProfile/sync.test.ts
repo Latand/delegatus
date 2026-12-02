@@ -215,6 +215,21 @@ test("each saved S3 record rejects unknown fields and wrong value types", () => 
   }
 }));
 
+test.each([
+  { automatic: [], valid: true },
+  { automatic: [original.id], valid: false },
+])("an apply record with empty scopes and automatic $automatic is valid: $valid", ({ automatic, valid }) => inProfileInstall(async () => {
+  const base = await start();
+  const { record } = await reviewed(base, base);
+  const key = "sync:" + record.id;
+  const store = (await bindings())!;
+  expect(record).toMatchObject({ scopes: [], automatic: [] });
+  await withDamagedRow(key, "$.automatic", automatic, async () => {
+    if (valid) expect(store.get(key)).toEqual(record);
+    else expect(() => store.get(key)).toThrow("corrupt_profile_sync");
+  });
+}));
+
 test.each([false, true])("confirmation checks the stored sync ID, already pushed %p", confirmed => inProfileInstall(async () => {
   const base = await start();
   const older = await reviewed(base, base);
@@ -354,6 +369,13 @@ test("a real curator rewrite is eligible only after the first reviewed apply", (
   const applied = await applyProfileMerge({ base: remote, remote: conflict });
   expect(applied.record.automatic).toEqual([original.id]);
   expect(applied.record.conflicts).toEqual([]);
+  expect(applied.record.scopes).toEqual(["machine"]);
+  const checkMissingScope = () => withDamagedRow("sync:" + applied.record.id, "$.scopes", [], async () => {
+    await expect(confirmProfilePush(applied.record.id, conflict.ref)).rejects.toThrow("corrupt_profile_sync");
+  });
+  await checkMissingScope();
+  await confirmProfilePush(applied.record.id, conflict.ref);
+  await checkMissingScope();
   expect(stored().rule).toBe(remoteText);
   const version = stored().versions!.at(-1)!;
   expect(stored(version).rule).toBe(localText);
