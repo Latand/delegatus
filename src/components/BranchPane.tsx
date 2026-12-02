@@ -13,6 +13,7 @@ import type { FileEntry } from "@/lib/types";
 import { activeCardMigration, cardMigrationState, migrationTargetName, postConversationMigration } from "@/lib/accounts/migration";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { accountIdFromPath } from "@/lib/accounts/badge";
+import { seatKey } from "@/lib/seatWords";
 
 import { AccountBadge } from "./AccountBadge";
 import { registerLinkTarget } from "./AgentLink";
@@ -257,7 +258,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
      retired round takes no input unless the operator explicitly forks it. */
   const superseded = caps.surface === "superseded";
   const sendCap = caps.controls.send;
-  const sendBlockedReason = retiredOrchestrator ? t("retiredOrchestrator.sendBlocked")
+  const sendBlockedReason = retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked"))
     : !deadHost && sendCap.state === "disabled" ? t(sendCap.reason) : null;
   /* A surface whose Send is hidden exposes no composer at all (it stands
      down by itself), so the agent's controls stay in their strip there. */
@@ -494,7 +495,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
           />
         ) : null}
         {banner ?? null}
-        {retiredOrchestrator ? <RetiredOrchestratorBanner retirement={retiredOrchestrator} /> : null}
+        {retiredOrchestrator ? <RetiredOrchestratorBanner project={file.project} retirement={retiredOrchestrator} /> : null}
         {/* Superseded-round banner (issue #383): same slot family; it swaps
             the composer for navigation to the live successor plus the
             explicit fork. */}

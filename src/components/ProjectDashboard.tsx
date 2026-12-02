@@ -1,6 +1,10 @@
 "use client";
 
 import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import { seatRole } from "@/lib/roleFrames";
+import { seatKey as seatWordKey } from "@/lib/seatWords";
 import { usePipelineCreationCards } from "@/hooks/useFiles";
 
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
@@ -286,17 +290,19 @@ function gotoProject(project: string) {
  * without duplicating either control.
  */
 function EmptyProjectLeaf({
+  project,
   projectName,
   onOrchestrator,
   onAgent,
   agentDisabled = false,
 }: {
+  project: string;
   projectName: string;
   onOrchestrator?: () => void;
   onAgent?: () => void;
   agentDisabled?: boolean;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   return (
     <div className="flex flex-1 items-center justify-center px-4 py-5 text-center" data-testid="project-empty">
       <div className="flex max-w-[440px] flex-col items-center gap-2">
@@ -2148,6 +2154,7 @@ function ProjectDashboardView({
     return (
     <>
       <BarPanelToggles
+        project={project}
         tail={extra?.panelsTail}
         orchestrator={onToggleOrchestratorPanel ? {
           open: orchestratorOpen,
@@ -2171,7 +2178,7 @@ function ProjectDashboardView({
                   >
                     {/* The toggle's own name and a panel's icon: the seat's settings below are the section «Orchestrator», with the bot. */}
                     <PanelRight className="h-[15px] w-[15px] shrink-0" aria-hidden />
-                    <span className="min-w-0 flex-1">{t("orchPanel.toggleAria")}</span>
+                    <span className="min-w-0 flex-1">{t(seatWordKey(project, "orchPanel.toggleAria"))}</span>
                     {orchestratorDot ? <span className="min-w-0 truncate text-[11px] font-normal text-muted">{orchestratorDot.label}</span> : null}
                     {orchestratorOpen ? <Check className="h-[15px] w-[15px] shrink-0 text-accent" aria-hidden /> : null}
                   </button>
@@ -2211,7 +2218,7 @@ function ProjectDashboardView({
                 <PipelineStageRuntimeRow project={project} variant="menu" />
                 <ShareProjectRow project={project} variant="menu" />
               </BarMenuSection>
-              <BarMenuSection id="seat" title={t("dash.menu.seat")} icon={<Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
+              <BarMenuSection id="seat" title={t(seatWordKey(project, "dash.menu.seat"))} icon={seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={15} /> : <Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
                 <BridgeReportsRow project={project} variant="menu" />
                 <AsksYouRow variant="menu" />
               </BarMenuSection>
@@ -2424,11 +2431,11 @@ function ProjectDashboardView({
                which is the seat card's own sheet, so both halves of a board
                with no orchestrator lead to the one place that makes one. */
             dock={mobileBoardLeaf && boardReady
-              ? <MobileBoardDock create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
+              ? <MobileBoardDock project={project} create={seatState.kind === "draft"} unresolved={!(seatState.kind === "live" && seatFile) && seatState.kind !== "draft"} onTell={tellOrchestrator} />
               /* While the board loads the footer is already there, neutral, so
                  the bottom edge never pops in when the rows land (#2071). */
               : !boardReady && mobileConversationKey === null
-                ? <MobileBoardDock unresolved onTell={() => mobileNav.openSheet("seat")} />
+                ? <MobileBoardDock project={project} unresolved onTell={() => mobileNav.openSheet("seat")} />
                 : undefined}
           >
             {pipelinesAlert}
@@ -2553,7 +2560,7 @@ function ProjectDashboardView({
                   {listAvailable ? (
                     <ConversationList project={project} enabled={loaded && projectView === "list"} onOpen={openFullCatalogFile} />
                   ) : (
-                    <EmptyProjectLeaf projectName={projectName} />
+                    <EmptyProjectLeaf project={project} projectName={projectName} />
                   )}
                 </>
               )}
@@ -2615,6 +2622,7 @@ function ProjectDashboardView({
               />
             ) : (
               <EmptyProjectLeaf
+                project={project}
                 projectName={projectName}
                 onOrchestrator={onToggleOrchestratorPanel}
                 onAgent={addDraft}

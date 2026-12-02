@@ -2,6 +2,11 @@ import { normalizeQueueEntry, type NormalizedQueueEntry, type QueueEntry } from 
 import type { ClaudeDeliveryRecord, ClaudeDeliveryState, ClaudeTranscriptUser } from "./claudeStreamBrokerHost";
 import { structuredContent } from "./structuredContent";
 
+/** CLI releases covered by the native replay and terminal-membership fixtures. */
+export function supportsClaudeNativeDelivery(version: string | null | undefined): boolean {
+  return version === "2.1.325" || version === "2.1.334";
+}
+
 export interface ClaudeNativeWriter {
   sessionId: string;
   writerId: string;

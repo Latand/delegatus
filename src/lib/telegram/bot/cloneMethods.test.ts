@@ -877,3 +877,30 @@ test.each(["document", "media", "album"] as const)("SDK MCP %s reaches real serv
     date.mockRestore();
   }
 });
+
+test("clone methods encode links in text, documents and individual album captions", async () => {
+  const caption = "<tag> [site](https://example.org)";
+  const html = '&lt;tag&gt; <a href="https://example.org">site</a>';
+  await service.send({ ...common("method-text"), text: caption });
+  await service.sendDocument({ ...common("method-document"), document: { path: pdf, caption } });
+  await service.sendMedia({ ...common("method-album"), images: [{ path: photo, caption }, { path: photo, caption: "[P](tg://user?id=7)" }] });
+  expect(sends.map(({ input }) => [input.method, input.parse_mode, input.caption ?? input.text])).toEqual([
+    ["sendMessage", "HTML", html], ["sendDocument", "HTML", html], ["sendPhoto", "HTML", html],
+    ["sendPhoto", "HTML", '<a href="tg://user?id=7">P</a>'],
+  ]);
+});
+
+test("a clone retries only the refused album item with its visible name", async () => {
+  answer = () => sends.length === 2 ? { status: 400, body: { error: { code: "format_invalid", key_state: "unused" } } }
+    : { body: cloneReceipt(100 + sends.length) };
+  const input = { ...common("album-mention-refused"), images: [
+    { path: photo, caption: "First" }, { path: photo, caption: "[Second](tg://user?id=7)" },
+  ] };
+  expect(await service.sendMedia(input)).toMatchObject({ messageIds: [101, 103] });
+  expect(sends.map(({ input }) => [input.caption, input.parse_mode])).toEqual([
+    ["First", null], ['<a href="tg://user?id=7">Second</a>', "HTML"], ["Second", null],
+  ]);
+  expect(new Set(sends.map(({ input }) => input.client_key)).size).toBe(3);
+  expect(await service.sendMedia(input)).toMatchObject({ messageIds: [101, 103], alreadySent: true });
+  expect(sends).toHaveLength(3);
+});
