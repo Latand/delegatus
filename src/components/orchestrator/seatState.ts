@@ -532,6 +532,20 @@ export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
   return state.liveness === "live" ? "working" : state.liveness;
 }
 
+/** The seat's state word, one per badge: the desktop seat header and the
+    Legatus phone card read it from the same derivation, so one seat never says
+    two words on two surfaces. */
+export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
+  "needs-you": "orchPanel.badgeNeedsYou",
+  working: "orchPanel.badgeWorking",
+  waiting: "orchPanel.badgeWaiting",
+  stalled: "orchPanel.badgeStalled",
+  resumable: "orchPanel.badgeResumable",
+  dead: "orchPanel.badgeDead",
+  resolving: "orchPanel.badgeResolving",
+  missing: "orchPanel.badgeTranscriptMissing",
+};
+
 /**
  * Why a seat the server calls LIVE has still not reached this panel, once the
  * wait has run past {@link SEAT_BIND_TIMEOUT_MS} (issue #1182).

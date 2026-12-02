@@ -34,42 +34,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1440-uk-dark",
@@ -102,42 +67,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1440-en-light",
@@ -170,42 +100,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1440-en-dark",
@@ -238,42 +133,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1220-uk-light",
@@ -306,42 +166,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1220-uk-dark",
@@ -374,42 +199,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1220-en-light",
@@ -442,42 +232,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1220-en-dark",
@@ -510,42 +265,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1000-uk-light",
@@ -578,42 +298,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1000-uk-dark",
@@ -646,42 +331,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1000-en-light",
@@ -714,42 +364,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-1000-en-dark",
@@ -782,42 +397,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-884-uk-light",
@@ -850,42 +430,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-884-uk-dark",
@@ -918,42 +463,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-884-en-light",
@@ -986,42 +496,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-884-en-dark",
@@ -1054,42 +529,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-768-uk-light",
@@ -1122,42 +562,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-768-uk-dark",
@@ -1190,42 +595,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-768-en-light",
@@ -1258,42 +628,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-768-en-dark",
@@ -1326,42 +661,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-664-uk-light",
@@ -1394,42 +694,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-664-uk-dark",
@@ -1462,42 +727,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-664-en-light",
@@ -1530,42 +760,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "normal-664-en-dark",
@@ -1598,42 +793,7 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 9",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            5,
-            false
-          ],
-          [
-            "shop-web",
-            3,
-            true
-          ],
-          [
-            "tg-bot",
-            1,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 5,
-        "firstWhole": true,
-        "lastWhole": true,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1440-uk-light",
@@ -1666,24 +826,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1440-uk-dark",
@@ -1716,24 +859,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1440-en-light",
@@ -1766,24 +892,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1440-en-dark",
@@ -1816,24 +925,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1220-uk-light",
@@ -1866,24 +958,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1220-uk-dark",
@@ -1916,24 +991,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1220-en-light",
@@ -1966,24 +1024,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1220-en-dark",
@@ -2016,24 +1057,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1000-uk-light",
@@ -2066,24 +1090,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1000-uk-dark",
@@ -2116,24 +1123,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1000-en-light",
@@ -2166,24 +1156,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-1000-en-dark",
@@ -2216,24 +1189,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-884-uk-light",
@@ -2266,24 +1222,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-884-uk-dark",
@@ -2316,24 +1255,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-884-en-light",
@@ -2366,24 +1288,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-884-en-dark",
@@ -2416,24 +1321,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-768-uk-light",
@@ -2466,24 +1354,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-768-uk-dark",
@@ -2516,24 +1387,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-768-en-light",
@@ -2566,24 +1420,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-768-en-dark",
@@ -2616,24 +1453,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-664-uk-light",
@@ -2666,24 +1486,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-664-uk-dark",
@@ -2716,24 +1519,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Ніщо не чекає на вас.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-664-en-light",
@@ -2766,24 +1552,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "empty-664-en-dark",
@@ -2816,24 +1585,7 @@
           "stuck": true,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [],
-        "kinds": [],
-        "rows": 0,
-        "firstWhole": null,
-        "lastWhole": null,
-        "dismiss": 0,
-        "done": 0,
-        "empty": "Nothing is waiting for you.",
-        "scrolls": false,
-        "overflow": false
-      },
-      "end": null
+      }
     },
     {
       "frame": "busy-1440-uk-light",
@@ -2866,43 +1618,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -2936,43 +1651,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3006,43 +1684,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3076,43 +1717,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "docked",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3146,43 +1750,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3216,43 +1783,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3286,43 +1816,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3356,43 +1849,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3426,43 +1882,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3496,43 +1915,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3566,43 +1948,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3636,43 +1981,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3706,43 +2014,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3776,43 +2047,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3846,43 +2080,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3916,43 +2113,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -3986,43 +2146,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4056,43 +2179,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4126,43 +2212,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4196,43 +2245,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4266,43 +2278,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4336,43 +2311,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Потрібні ви · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4406,43 +2344,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     },
     {
@@ -4476,43 +2377,6 @@
           "stuck": false,
           "whole": true
         }
-      },
-      "panel": {
-        "placement": "overlay",
-        "title": "Needs you · 27",
-        "titleWhole": true,
-        "panelInViewport": true,
-        "sections": [
-          [
-            "delegatus",
-            14,
-            false
-          ],
-          [
-            "shop-web",
-            9,
-            true
-          ],
-          [
-            "tg-bot",
-            4,
-            true
-          ]
-        ],
-        "kinds": [
-          "prototype"
-        ],
-        "rows": 14,
-        "firstWhole": true,
-        "lastWhole": false,
-        "dismiss": 0,
-        "done": 0,
-        "empty": null,
-        "scrolls": true,
-        "overflow": false
-      },
-      "end": {
-        "lastWhole": true
       }
     }
   ]
