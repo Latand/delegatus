@@ -33,9 +33,10 @@ export type MappingCatalogItem = RoleCatalogItem & {
 export type EngineStatus = {
   /** A completed read shows a signed-in account, and the engine's command is not missing. */
   connected: boolean;
-  /** Not known yet: the first read is out (`loading`), or a read failed or never answered (`failed`). An engine in this
-      state is neither connected nor blamed: no warning, no banner, no move. Never set beside `connected`. */
-  unknown?: "loading" | "failed";
+  /** Not known yet: the first read or a sign-in check is out (`loading`), a read failed or never answered (`failed`), or
+      the read answered and no sign-in has ever been recorded (`unrecorded`, Antigravity). An engine in this state is
+      neither connected nor blamed: no warning, no banner, no move. Never set beside `connected`. */
+  unknown?: "loading" | "failed" | "unrecorded";
   /** The engine's command does not resolve here, whatever its sign-in says. */
   missing?: boolean;
   /** The engine's active account, for the headroom line. */
@@ -191,17 +192,22 @@ export type ConnectedEngines = { claude: KnownEngine; codex: KnownEngine; antigr
  * signed-in engine it may run on, in the order Claude, Codex, Antigravity,
  * with the model and effort `equivalentConfig` defines for the pair. A row
  * nothing signed in may run stays where it is; `waiting` says so. A row whose
- * engine is not known yet (its read is out or failed) stays and waits for
- * nothing: only a confirmed absence moves a row.
+ * own engine is not known yet stays, and so does a row whose landing is not
+ * known yet: an engine the rule would try before the chosen one (the shipped
+ * engine first) may still prove to be signed in. Only confirmed states move a
+ * row.
  */
 export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfig | null, statuses: ConnectedEngines): { config: RoleConfig; waiting: boolean } {
   const connected = (engine: RoleEngine) => statuses[engine]?.connected === true;
-  if (connected(config.engine)) return { config, waiting: false };
-  if (statuses[config.engine]?.unknown) return { config, waiting: false };
+  const unknown = (engine: RoleEngine) => statuses[engine]?.unknown !== undefined;
+  if (connected(config.engine) || unknown(config.engine)) return { config, waiting: false };
+  /* The engines the row could land on, in the order the rule tries them. The first one not confirmed absent decides: signed in, it takes the row; not known yet, it holds the row where it is. */
+  const target = [...(shipped ? [shipped.engine] : []), ...MOVE_ORDER.filter((engine) => mayMoveTo(row, engine))].find((engine) => connected(engine) || unknown(engine));
+  if (!target) return { config, waiting: true };
+  if (unknown(target)) return { config, waiting: false };
   /* The memory cap does not depend on the engine: a row sent back to its shipped runtime keeps the cap the install gave it, as `equivalentConfig` carries it on any other move. */
-  if (shipped && connected(shipped.engine)) return { config: config.agentMemoryMaxBytes != null ? { ...shipped, agentMemoryMaxBytes: config.agentMemoryMaxBytes } : shipped, waiting: false };
-  const target = MOVE_ORDER.find((engine) => connected(engine) && mayMoveTo(row, engine));
-  return target ? { config: equivalentConfig(config, target, row), waiting: false } : { config, waiting: true };
+  if (shipped && target === shipped.engine) return { config: config.agentMemoryMaxBytes != null ? { ...shipped, agentMemoryMaxBytes: config.agentMemoryMaxBytes } : shipped, waiting: false };
+  return { config: equivalentConfig(config, target, row), waiting: false };
 }
 
 /** One row as a request writes it and as Undo writes it back: a runtime equal to the shipped one resets the row. */
@@ -583,15 +589,27 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   );
 }
 
-export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true }: {
+/** The table as it was last drawn, for a surface that leaves it and comes back: the rows are there on the first paint,
+    with the open group, the banner and the receipt as they were, so the scroll it was left at still names the same row. */
+export type MappingView = { roles: MappingCatalogItem[]; resets: RoleMappingReset[]; rareOpen: boolean; bannerLeft: boolean; receipt: MoveReceipt | null; width: number | null };
+export type MappingMemory = { read: () => MappingView | null; keep: (view: MappingView) => void; forget: () => void };
+export function createMappingMemory(): MappingMemory {
+  let held: MappingView | null = null;
+  return { read: () => held, keep: (view) => { held = view; }, forget: () => { held = null; } };
+}
+
+export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true, memory }: {
   statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus };
   layout: "table" | "card";
-  /** Opens the Engines step (or the accounts surface) for the missing engine. */
-  onConnect: (engine: RoleEngine) => void;
+  /** Opens the Engines step (or the accounts surface) for the missing engine; `row` names the row whose action was
+      pressed, absent for the banner's. */
+  onConnect: (engine: RoleEngine, row?: string) => void;
   /** Reads the accounts again, for the line a failed read leaves; the line says it is checking until the reads end. */
   onRetry?: () => unknown;
   /** Cards in their own bordered boxes. A Settings page draws no box inside its surface: its cards are rows between dividers. */
   framed?: boolean;
+  /** Where the table keeps its view while it is off screen. It starts from what is there and reads the mapping again. */
+  memory?: MappingMemory;
 }) {
   const statuses: Record<RoleEngine, EngineStatus> = {
     claude: rawStatuses.claude,
@@ -604,8 +622,9 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
      column folds under the names, and under DENSE_MIN the rows are cards.
      Measured before the first paint, so a narrow column never shows the wide
      rows for a frame. Without a ResizeObserver (jsdom) the requested layout stands. */
+  const [held] = useState(() => memory?.read() ?? null);
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState<number | null>(null);
+  const [width, setWidth] = useState<number | null>(held?.width ?? null);
   useLayoutEffect(() => {
     if (!rootNode || typeof ResizeObserver === "undefined") return;
     const measure = () => setWidth(rootNode.clientWidth > 0 ? rootNode.clientWidth : null);
@@ -616,15 +635,18 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   }, [rootNode]);
   const layout: "table" | "dense" | "card" = requestedLayout === "card" || width === null || width >= TABLE_MIN ? requestedLayout
     : width >= DENSE_MIN ? "dense" : "card";
-  const [roles, setRoles] = useState<MappingCatalogItem[] | null>(null);
-  const [resets, setResets] = useState<RoleMappingReset[]>([]);
+  const [roles, setRoles] = useState<MappingCatalogItem[] | null>(held?.roles ?? null);
+  const [resets, setResets] = useState<RoleMappingReset[]>(held?.resets ?? []);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => handedOver);
+  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => (held ? held.receipt : handedOver));
   /* The receipt the step handed over lives until the table clears it, as it does its own. */
   const setReceipt = useCallback((next: MoveReceipt | null) => { if (next === null) handedOver = null; setReceiptState(next); }, []);
-  const [bannerLeft, setBannerLeft] = useState(false);
-  const [rareOpen, setRareOpen] = useState(false);
+  const [bannerLeft, setBannerLeft] = useState(held?.bannerLeft ?? false);
+  const [rareOpen, setRareOpen] = useState(held?.rareOpen ?? false);
+  useLayoutEffect(() => { if (roles) memory?.keep({ roles, resets, rareOpen, bannerLeft, receipt, width }); });
+  /* Writes sent from this table. A read that left before one of them answers with the mapping as it was. */
+  const writes = useRef(0);
   /* A retry is out: the failed line reads as the checking one until its reads end. */
   const [retrying, setRetrying] = useState(false);
   /* What the banner's press re-checks: the accounts and the mapping as they stand at the moment of the press, which can
@@ -634,13 +656,14 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
 
   const load = useCallback(() => {
     setLoadFailed(false);
+    const sent = writes.current;
     void fetch("/api/roles")
       .then(async (response) => {
         if (!response.ok) throw new Error(String(response.status));
         return (await response.json()) as { roles: MappingCatalogItem[]; resets?: RoleMappingReset[] };
       })
-      .then((body) => { setRoles(body.roles); setResets(body.resets ?? []); })
-      .catch(() => setLoadFailed(true));
+      .then((body) => { if (writes.current !== sent) return; setRoles(body.roles); setResets(body.resets ?? []); })
+      .catch(() => { if (writes.current === sent) setLoadFailed(true); });
   }, []);
   // eslint-disable-next-line react-hooks/set-state-in-effect -- the one read of the mapping on mount; its answer lands after the fetch.
   useEffect(load, [load]);
@@ -650,6 +673,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const put = useCallback(async (request: unknown, optimistic: MappingCatalogItem[]): Promise<boolean> => {
     if (!roles) return false;
     const before = roles;
+    writes.current += 1;
     setRoles(optimistic);
     setSaveError(null);
     try {
@@ -696,8 +720,9 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   /* "Connect an engine first" only once every engine is confirmed absent. */
   const neither = engines.every((engine) => engineAbsent(statuses[engine]));
   /* The accounts read that has not answered, or answered with no answer: one neutral line, which blames no engine. */
-  const failed = !retrying && engines.some((engine) => statuses[engine].unknown === "failed");
-  const loading = !failed && engines.some((engine) => statuses[engine].unknown !== undefined);
+  const anyUnknown = (kind: NonNullable<EngineStatus["unknown"]>) => engines.some((engine) => statuses[engine].unknown === kind);
+  const failed = !retrying && anyUnknown("failed");
+  const loading = !failed && (anyUnknown("loading") || (retrying && anyUnknown("failed")));
   const retry = onRetry ? () => { setRetrying(true); void Promise.resolve(onRetry()).finally(() => setRetrying(false)); } : null;
   /* The rule of the guide's Roles step, offered here as one press: the rows whose engine is confirmed absent, moved to one
      that is signed in. An engine not known yet moves nothing, so its rows are never offered. */
@@ -808,7 +833,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       framed={framed}
                       onChange={(next) => { setReceipt(null); void save([{ row, config: next }]); }}
                       onResetPrompt={() => { setReceipt(null); void resetPrompt(row.roleId); }}
-                      onConnect={onConnect}
+                      onConnect={(engine) => onConnect(engine, rowId(row))}
                     />
                   );
                 })}

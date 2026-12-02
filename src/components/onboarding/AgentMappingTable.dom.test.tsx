@@ -26,7 +26,7 @@ import type { EngineStatus } from "./AgentMappingTable";
 const dom = installOnboardingDom();
 installActEnv();
 const { createRoot } = await import("react-dom/client");
-const { AgentMappingTable } = await import("./AgentMappingTable");
+const { AgentMappingTable, createMappingMemory } = await import("./AgentMappingTable");
 
 const agyModel = ENGINE_MODELS.antigravity[0]!.id;
 function catalog(builderEngine: RoleEngine) {
@@ -345,4 +345,77 @@ test("Move pressed after the state went back to not known writes nothing; presse
   expect(writes).toHaveLength(1);
   const overrides = (writes[0]!.body as { overrides: Record<string, { config?: { engine: string } | null }> }).overrides;
   expect(Object.values(overrides).every((entry) => entry.config === undefined || entry.config === null || entry.config.engine === "claude")).toBe(true);
+});
+
+/* The builder put on Antigravity, which is signed out, with Claude signed in and Codex still being read: its shipped
+   engine is Codex, so a move written now would take it to Claude although the answer may send it home. */
+test("a row on an absent engine is offered no move while the engine it ships on is not known, and goes there once it answers", async () => {
+  builderEngine = "antigravity";
+  const roles = catalog("antigravity");
+  const shipped = roles.find((role) => role.id === "builder")!.shipped!.config;
+  expect(shipped.engine).toBe("codex");
+  routeRoles();
+  const host = await mount({ claude: ready, codex: loading, antigravity: absent });
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-move]")).toBeNull();
+  /* The absence itself is confirmed, so the row still says it and offers Sign in. */
+  expect(host.querySelector("[data-mapping-row='builder'] [data-mapping-connect=antigravity]")).not.toBeNull();
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  await rerender({ claude: ready, codex: ready, antigravity: absent });
+  const move = host.querySelector<HTMLButtonElement>("[data-mapping-banner] [data-mapping-move]")!;
+  expect(move.textContent).toBe("Move them to Codex");
+  /* The press that was drawn for this state, reaching the table after the read went out again, writes nothing. */
+  const propsKey = Object.keys(move).find((key) => key.startsWith("__reactProps"))!;
+  const drawn = (move as unknown as Record<string, { onClick: () => void }>)[propsKey]!.onClick;
+  await rerender({ claude: ready, codex: loading, antigravity: absent });
+  await act(async () => { drawn(); await settle(); });
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  await rerender({ claude: ready, codex: ready, antigravity: absent });
+  await act(async () => { (host.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
+  const writes = dom.calls.filter((call) => call.method === "PUT");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.body).toEqual({ overrides: { builder: { config: null } } });
+});
+
+test("an engine with no recorded sign-in is not known: no line about a read, no warning and no move", async () => {
+  builderEngine = "antigravity";
+  routeRoles();
+  const host = await mount({ claude: ready, codex: ready, antigravity: { connected: false, unknown: "unrecorded", account: null } });
+  nothingBlamed(host);
+  expect(host.querySelector("[data-mapping-accounts]")).toBeNull();
+  expect(segment(host, "builder", "antigravity").getAttribute("aria-label")).toBe("Antigravity");
+});
+
+/* The view a surface keeps while the table is off screen: the rows are there on the first paint, and the read made on
+   return does not undo a change made before it answered. */
+test("a table that returns draws its kept view at once, and an edit outlives a slower re-read", async () => {
+  routeRoles();
+  const memory = createMappingMemory();
+  const host = document.createElement("div");
+  document.body.append(host);
+  let root = createRoot(host);
+  mounted = { root, host };
+  const draw = async () => { await act(async () => root.render(<AgentMappingTable statuses={{ claude: ready, codex: ready }} layout="table" onConnect={() => {}} memory={memory} />)); };
+  await draw();
+  await act(async () => { await settle(); });
+  await act(async () => { (host.querySelector("[data-mapping-group='rare'] button[aria-expanded]") as HTMLElement).click(); });
+  const rows = host.querySelectorAll("[data-mapping-row]").length;
+  await act(async () => root.unmount());
+  let land!: () => void;
+  const stale = catalog("claude");
+  dom.setRoute((url, init) => {
+    if (!url.includes("/api/roles")) return undefined;
+    if (init?.method !== "PUT") return new Promise<Response>((resolve) => { land = () => resolve(jsonResponse({ schemaVersion: 2, roles: stale })); });
+    const body = JSON.parse(String(init.body)) as { overrides: { reviewer: { config: unknown } } };
+    return jsonResponse({ schemaVersion: 2, roles: stale.map((role) => (role.id === "reviewer" ? { ...role, config: body.overrides.reviewer.config } : role)) });
+  });
+  root = createRoot(host);
+  mounted = { root, host };
+  await draw();
+  expect(host.querySelectorAll("[data-mapping-row]")).toHaveLength(rows);
+  const effort = () => host.querySelectorAll<HTMLSelectElement>("[data-mapping-row='reviewer'] select")[1]!;
+  const next = Array.from(effort().options).map((option) => option.value).find((value) => value !== effort().value)!;
+  await act(async () => { effort().value = next; effort().dispatchEvent(new Event("change", { bubbles: true })); await settle(); });
+  await act(async () => { land(); await settle(); });
+  expect(effort().value).toBe(next);
 });

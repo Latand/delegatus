@@ -68,7 +68,7 @@ export type RolesView = {
   more: RoleRowView[];
   /** The engines with a signed-in account, in the rule's order. */
   signedIn: RoleEngine[];
-  /** The engines whose read failed or never answered: nothing about them is claimed, and their rows stay. */
+  /** The engines whose sign-in is not known: nothing about them is claimed, and their rows stay. */
   unknown: RoleEngine[];
 };
 

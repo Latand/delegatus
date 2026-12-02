@@ -2864,7 +2864,7 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
 
 /* «Agent mapping» as a page of «Roles and workers» (2026-12-02): the accounts read while it is out, after it failed,
    answered with every engine signed in, and answered with Codex signed out (its banner); the section before the page
-   opens and after back; the Accounts page its sign-in opens; Dictation as a section of its own. Each mapping frame also
+   opens and after back; the Accounts page its sign-in opens and the return from it to a lower row; Dictation as a section of its own. Each mapping frame also
    asserts the table fits the window's width: nothing scrolls sideways. */
 const MAPPING_ROW = "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']";
 const NOT_CONNECTED = /is not connected|не підключено/;
@@ -2894,6 +2894,35 @@ const mappingAnswered = async (page: Page) => {
   await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
   await noSidewaysScroll(page);
 };
+/* The sign-in detour from a lower row, by keyboard: the rare group opened, a Codex row's «Sign in», the Accounts page,
+   Escape. The mapping must stand at the scroll it was left at, that row's «Sign in» focused and on the screen. */
+const mappingReturn = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-banner]").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  const buttons = page.locator("[data-mapping-row] [data-mapping-connect='codex']");
+  const button = buttons.nth(await buttons.count() - 3);
+  await button.scrollIntoViewIfNeeded();
+  await button.focus();
+  const read = () => page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+    const active = document.activeElement as HTMLElement;
+    const box = active.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    return { top: scroller.scrollTop, row: active.closest("[data-mapping-row]")?.getAttribute("data-mapping-row") ?? null, connect: active.getAttribute("data-mapping-connect"), inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1 };
+  });
+  const before = await read();
+  await page.keyboard.press("Enter");
+  await page.locator("[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-banner]").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await read();
+  if (before.top < 100) throw new Error(`the row left is not below the first screen: scroll ${before.top}`);
+  if (after.row !== before.row || after.connect !== "codex" || !after.inView) throw new Error(`back lands on ${JSON.stringify(after)}, left ${JSON.stringify(before)}`);
+  if (Math.abs(after.top - before.top) > 2) throw new Error(`back lands at scroll ${after.top}, left at ${before.top}`);
+  await noSidewaysScroll(page);
+};
 const MAPPING_FRAMES: SettingsFrame[] = [
   { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
   { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
@@ -2910,14 +2939,16 @@ const MAPPING_FRAMES: SettingsFrame[] = [
   { surface: "window", name: "agent-mapping-accounts", scene: "mapping-codex-absent", section: "roles",
     steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner-connect='codex']").click(); await page.locator("[data-header-menu-page='mapping-accounts']").waitFor(); },
     defining: "[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']" },
+  { surface: "window", name: "agent-mapping-return", scene: "mapping-codex-absent", section: "roles", steps: mappingReturn,
+    defining: "[data-mapping-row] [data-mapping-connect='codex']:focus" },
   { surface: "window", name: "agent-mapping-dictation", scene: "mapping-connected", section: "dictation", defining: "[data-header-menu-page='dictation'] [data-onboarding-voice]" },
 ];
 
-/** The agent mapping's frames, in Ukrainian, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
+/** The agent mapping's frames, in both languages, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
 export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
   const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
   /* The phone at 390 px; the landscape sheet keeps the guide's own desktop recipes for these hosted steps, as the plan's frames do. */
-  return captureSettingsWindowFrames(browser, base, out, phone, (key) => key.includes("-uk-") && (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES);
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES);
 }
 
 const SETTINGS_COMBOS = [

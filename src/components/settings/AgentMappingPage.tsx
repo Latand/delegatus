@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 
-import { AgentMappingTable } from "@/components/onboarding/AgentMappingTable";
+import { AgentMappingTable, type MappingMemory } from "@/components/onboarding/AgentMappingTable";
 import { useAntigravityAccount } from "@/components/onboarding/AntigravityAccount";
 import { antigravityEngineStatus, EnginesStep, engineStatus } from "@/components/onboarding/EnginesStep";
 import { useCliPresence, useHostPlatform, useNow } from "@/components/onboarding/programPresence";
@@ -21,11 +21,17 @@ import type { RoleEngine } from "@/lib/roles/types";
  * page beside it, whose back row returns here.
  */
 
-export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConnect: (engine: RoleEngine) => void }) {
+/** Where the window keeps the table's view while the person is on the Accounts page, or while the phone's back gesture
+    takes the sheet down and brings it back: the window outlives the page. */
+export const MappingMemoryContext = createContext<MappingMemory | undefined>(undefined);
+
+export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConnect: (engine: RoleEngine, row?: string) => void }) {
   const { t } = useLocale();
+  const memory = useContext(MappingMemoryContext);
   const claude = useEngineAccounts("claude");
   const codex = useEngineAccounts("codex");
-  const antigravity = useAntigravityAccount();
+  /* An installed `agy` with no sign-in recorded gets the guide's one automatic check. */
+  const antigravity = useAntigravityAccount({ autoProbe: true });
   /* The command's presence rides on the same accounts read the stores make; Antigravity's on its own record. */
   const statuses = {
     claude: engineStatus(claude, claude.cli ?? null),
@@ -36,7 +42,7 @@ export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConne
   return (
     <div data-header-menu-page="agent-mapping" className={phone ? "px-4 pb-4 pt-3" : "px-5 pb-4 pt-3"}>
       <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
-      <AgentMappingTable statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} framed={false} />
+      <AgentMappingTable statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} framed={false} memory={memory} />
     </div>
   );
 }

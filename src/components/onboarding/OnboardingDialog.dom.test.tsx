@@ -2214,10 +2214,28 @@ test("Antigravity is not connected just because the accounts read has no section
     expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
     expect(row.querySelector("[data-mapping-headroom]")).toBeNull();
     expect(host.querySelector("[data-mapping-banner]")).toBeNull();
-    /* The same answer with its section: `agy` found and no sign-in recorded is a confirmed absence, with Sign in. */
+    /* The same answer with its section: `agy` found and no sign-in recorded. No check has answered, and a launch counts
+       that record as signed in, so nothing is confirmed absent: no row is blocked, no dot and no banner, after the
+       mapping's one automatic check has also come back without an answer. */
+    requests.length = 0;
     agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] };
     flushSync(() => (host.querySelector("[data-mapping-accounts-retry]") as HTMLElement).click());
+    await until(() => requests.some((request) => request.url.includes("/api/accounts/antigravity") && request.method === "POST") && !host.querySelector("[data-mapping-accounts]"));
+    expect(row.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(row.querySelector("[data-mapping-connect]")).toBeNull();
+    expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  } finally {
+    done();
+  }
+});
+
+test("an Antigravity recorded signed out is not connected, with its dot and Sign in", async () => {
+  agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "signed_out", plan: null, checkedAt: null, authPresent: false }] };
+  const { host, done } = await openMappingOnAntigravity();
+  try {
     await until(() => Boolean(host.querySelector("[data-mapping-row='builder'] [data-mapping-connect=antigravity]")));
+    const row = host.querySelector("[data-mapping-row='builder']")!;
     expect(row.getAttribute("data-mapping-blocked")).toBe("");
     expect(row.querySelector("[data-mapping-connect=antigravity]")?.textContent).toBe("Sign in");
     expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).not.toBeNull();

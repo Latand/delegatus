@@ -1,10 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 
 import { accountProjection } from "@/lib/accounts/accountProjection";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { createEngineAccountsStore, type EngineAccountsStore } from "@/hooks/useEngineAccounts";
+import { ENGINE_MODELS } from "@/lib/agent/models";
+import { mergeRoleDefinitions } from "@/lib/roles/store";
+import type { RoleConfig } from "@/lib/roles/types";
 
-import { engineAbsent } from "./AgentMappingTable";
+import { accountsMove, engineAbsent, ruledRuntime, type MappingCatalogItem } from "./AgentMappingTable";
 import { antigravityEngineStatus, engineStatus } from "./EnginesStep";
 
 /*
@@ -79,7 +82,14 @@ test("a failed read and a read that never answers leave the engine not known, ne
   expect(engineStatus(refused.getSnapshot(), null)).toEqual({ connected: false, unknown: "failed", account: null });
   /* No answer at all: the store's own deadline aborts the request, as a browser's fetch rejects on abort. */
   const silent = storeOver((_url, init) => new Promise<Response>((_resolve, reject) => { init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))); }), 20);
-  expect(await silent.refresh()).toBe(false);
+  jest.useFakeTimers();
+  try {
+    const unanswered = silent.refresh();
+    jest.advanceTimersByTime(20);
+    expect(await unanswered).toBe(false);
+  } finally {
+    jest.useRealTimers();
+  }
   expect(engineStatus(silent.getSnapshot(), null)).toEqual({ connected: false, unknown: "failed", account: null });
   /* An answer whose section is malformed is no answer either. */
   const garbled = storeOver(async () => Response.json({ codex: { accounts: "none" } }));
@@ -117,10 +127,15 @@ test("a missing command is not connected whatever the accounts say, and the stor
   expect(engineAbsent(engineStatus({ accounts: [], active: "", status: "loading" }, "missing"))).toBe(true);
 });
 
-test("Antigravity: signed in when recorded on an installed agy, absent when missing or recorded without a sign-in, unknown until its read answers", () => {
+test("Antigravity: signed in when recorded on an installed agy, absent when missing or recorded signed out, unknown with no recorded sign-in or before its read answers", () => {
   expect(antigravityEngineStatus({ auth: "signed_in", loaded: true }, "found")).toEqual({ connected: true, account: null });
   expect(antigravityEngineStatus({ auth: "unknown", loaded: true }, "missing")).toEqual({ connected: false, missing: true, account: null });
   expect(engineAbsent(antigravityEngineStatus({ auth: "signed_out", loaded: true }, "found"))).toBe(true);
+  /* No check ever recorded a sign-in, and a launch counts that as signed in: nothing is confirmed absent. */
+  expect(antigravityEngineStatus({ auth: "unknown", loaded: true, cli: "found" }, "found")).toEqual({ connected: false, unknown: "unrecorded", account: null });
+  expect(antigravityEngineStatus({ auth: "unknown", loaded: true, probing: true, cli: "found" }, "found")).toEqual({ connected: false, unknown: "loading", account: null });
+  /* The command was found by the guide's own check while the sign-in read itself failed. */
+  expect(antigravityEngineStatus({ auth: "unknown", loaded: true, cli: null }, "found")).toEqual({ connected: false, unknown: "failed", account: null });
   expect(antigravityEngineStatus({ auth: "unknown", loaded: false }, null)).toEqual({ connected: false, unknown: "loading", account: null });
   expect(antigravityEngineStatus({ auth: "unknown", loaded: false }, "found")).toEqual({ connected: false, unknown: "loading", account: null });
   /* The read ended with no answer: nothing says whether agy is there. */
@@ -128,20 +143,54 @@ test("Antigravity: signed in when recorded on an installed agy, absent when miss
 });
 
 /* The operator measured five seconds for this read. A read slower than that, inside the store's ten-second deadline, stays
-   not known for its whole wait (no «not connected», nothing absent) and then lands as what it found. Real time, on purpose:
-   the deadline is the store's own timer. */
+   not known for its whole wait (no «not connected», nothing absent) and then lands as what it found. The clock is the
+   test's own: the wait passes under the store's deadline timer without real time. */
 test("a read that takes more than five seconds stays not known for the whole wait, then lands connected", async () => {
-  let land!: (response: Response) => void;
-  const store = storeOver((_url, init) => new Promise<Response>((resolve, reject) => {
-    land = resolve;
-    init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-  }));
-  const reading = store.refresh();
-  await new Promise((resolve) => setTimeout(resolve, 5_500));
-  const waiting = engineStatus(store.getSnapshot(), null);
-  expect(waiting).toEqual({ connected: false, unknown: "loading", account: null });
-  expect(engineAbsent(waiting)).toBe(false);
-  land(answer({ active: "main", cli: "found", accounts: [operatorAccount("main", "idle", 100), operatorAccount("backup", "idle", 99)] }));
-  expect(await reading).toBe(true);
-  expect(engineStatus(store.getSnapshot(), store.getSnapshot().cli ?? null).connected).toBe(true);
-}, 20_000);
+  jest.useFakeTimers();
+  try {
+    let land!: (response: Response) => void;
+    let aborted = false;
+    const store = storeOver((_url, init) => new Promise<Response>((resolve, reject) => {
+      land = resolve;
+      init?.signal?.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); });
+    }));
+    const reading = store.refresh();
+    jest.advanceTimersByTime(5_500);
+    expect(aborted).toBe(false);
+    const waiting = engineStatus(store.getSnapshot(), null);
+    expect(waiting).toEqual({ connected: false, unknown: "loading", account: null });
+    expect(engineAbsent(waiting)).toBe(false);
+    land(answer({ active: "main", cli: "found", accounts: [operatorAccount("main", "idle", 100), operatorAccount("backup", "idle", 99)] }));
+    expect(await reading).toBe(true);
+    expect(engineStatus(store.getSnapshot(), store.getSnapshot().cli ?? null).connected).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+/* A move waits until its landing is known: the shipped engine first, then Claude, Codex, Antigravity. */
+test("a row on a confirmed-absent engine holds while an engine the rule would try first is not known, and moves once it is", () => {
+  const on = { connected: true };
+  const off = { connected: false };
+  const out = { connected: false, unknown: "loading" as const };
+  const shipped: RoleConfig = { engine: "codex", model: ENGINE_MODELS.codex[0]!.id, effort: "high" };
+  const config: RoleConfig = { engine: "antigravity", model: ENGINE_MODELS.antigravity[0]!.id, effort: "high" };
+  const row = { roleId: "builder" as const };
+  const rule = (statuses: Parameters<typeof ruledRuntime>[3]) => ruledRuntime(row, config, shipped, statuses);
+  /* The shipped engine is out: Claude is signed in and the row still waits for Codex. */
+  expect(rule({ claude: on, codex: out, antigravity: off })).toEqual({ config, waiting: false });
+  expect(rule({ claude: on, codex: on, antigravity: off })).toEqual({ config: shipped, waiting: false });
+  expect(rule({ claude: on, codex: off, antigravity: off }).config.engine).toBe("claude");
+  /* Claude is ahead of the signed-in Antigravity in the order: a row on Codex waits for it. */
+  const onCodex = (statuses: Parameters<typeof ruledRuntime>[3]) => ruledRuntime(row, shipped, shipped, statuses);
+  expect(onCodex({ claude: out, codex: off, antigravity: on })).toEqual({ config: shipped, waiting: false });
+  expect(onCodex({ claude: off, codex: off, antigravity: on }).config.engine).toBe("antigravity");
+  /* An engine behind the chosen one cannot change the landing, so it holds nothing back. */
+  expect(onCodex({ claude: on, codex: off, antigravity: out }).config.engine).toBe("claude");
+  /* Nothing signed in and one engine not known: the row waits for the answer, and is not called stuck. */
+  expect(onCodex({ claude: off, codex: off, antigravity: out }).waiting).toBe(false);
+  expect(onCodex({ claude: off, codex: off, antigravity: off }).waiting).toBe(true);
+  const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }))
+    .map((role) => (role.id === "builder" ? { ...role, config } : role)) as MappingCatalogItem[];
+  expect(accountsMove(roles.filter((role) => role.id === "builder"), { claude: on, codex: out, antigravity: off }).rows.filter((entry) => !entry.variant)).toEqual([]);
+});

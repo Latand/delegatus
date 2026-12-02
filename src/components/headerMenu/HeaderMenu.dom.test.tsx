@@ -44,6 +44,9 @@ let stopAnswer: () => Response = () => Response.json({ started: true, report: "s
 /* The agent mapping's reads: the shipped catalog, and the accounts as a case sets them (unanswered by default). */
 const MAPPING_ROLES = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
 let accountsAnswer: () => Response = () => Response.json({}, { status: 404 });
+const AGY_MISSING = () => Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
+let agyAnswer: () => Response = AGY_MISSING;
+const agyProbes: string[] = [];
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   const url = String(input);
   if (url.endsWith("/api/stop-all")) {
@@ -55,7 +58,10 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   if (url.includes("/api/memory/source")) return Response.json({ choice: null, phase: null });
   if (url.includes("/api/roles")) return Response.json({ schemaVersion: 2, roles: MAPPING_ROLES });
   if (url.endsWith("/api/accounts")) return accountsAnswer();
-  if (url.includes("/api/accounts/antigravity")) return Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
+  if (url.includes("/api/accounts/antigravity")) {
+    if (init?.method === "POST") agyProbes.push(String(init.body));
+    return agyAnswer();
+  }
   if (url.includes("/api/transcribe/backend")) return Response.json({ backend: "local", lockedByEnv: false, options: [] });
   if (url.includes("/api/operator/worker-limit")) return Response.json({ machine: { value: 8 }, project: { key: "atlas", value: null, effective: 8, source: "machine" }, running: { here: 7, machine: 19 } });
   return Response.json({}, { status: 404 });
@@ -80,6 +86,8 @@ afterEach(() => {
   stopPosts.length = 0; stopAnswer = () => Response.json({ started: true, report: "stop-all.log" }, { status: 202 });
   setTeamViewForTests(null);
   accountsAnswer = () => Response.json({}, { status: 404 });
+  agyAnswer = AGY_MISSING;
+  agyProbes.length = 0;
   resetEngineAccountsStoresForTests();
 });
 process.on("exit", () => { globalThis.fetch = originalFetch; });
@@ -653,4 +661,94 @@ test("phone: Dictation opens as a section page with the sheet's back row, not as
   expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();
   await click(sheet()!.querySelector("[data-settings-back]"));
   expect(sheet()!.querySelector("[data-header-menu-page='settings-sections']")).not.toBeNull();
+});
+
+/* The last row on Codex stands in the rarely used group, which is closed until opened. */
+async function lowerCodexRow(root: () => HTMLElement) {
+  await click(root().querySelector("[data-mapping-group='rare'] button[aria-expanded]"));
+  const buttons = [...root().querySelectorAll<HTMLElement>("[data-mapping-row] [data-mapping-connect='codex']")];
+  expect(buttons.length).toBeGreaterThan(1);
+  const button = buttons.at(-1)!;
+  return { button, row: button.closest("[data-mapping-row]")!.getAttribute("data-mapping-row")! };
+}
+const connectOf = (root: () => HTMLElement, row: string) => root().querySelector<HTMLElement>(`[data-mapping-row='${row}'] [data-mapping-connect='codex']`);
+
+test("desktop: back from the sign-in lands on the row that was left, at its scroll, with its Sign in focused", async () => {
+  accountsAnswer = codexSignedOut;
+  await mount(<SettingsWindowHost project="atlas" />);
+  await act(async () => { openSettings("roles"); });
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await settle();
+  const surface = () => document.querySelector<HTMLElement>("[data-settings-window]")!;
+  const { button, row } = await lowerCodexRow(surface);
+  inWindow("[data-settings-scroller]")!.scrollTop = 310;
+  await click(button);
+  await settle();
+  expect(inWindow("[data-header-menu-page='mapping-accounts']")).not.toBeNull();
+  /* Back, read before any answer lands: the rows are already there, the rare group still open. */
+  await act(async () => { (inWindow("[data-settings-back]") as HTMLElement).click(); });
+  expect(inWindow("[data-agent-mapping='loading']")).toBeNull();
+  expect(connectOf(surface, row)).not.toBeNull();
+  expect(inWindow("[data-settings-scroller]")!.scrollTop).toBe(310);
+  expect(document.activeElement === connectOf(surface, row)).toBe(true);
+  /* Leaving for the section and opening the page again starts it fresh. */
+  await click(inWindow("[data-settings-back]"));
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await settle();
+  expect(inWindow("[data-mapping-group='rare'] button[aria-expanded]")!.getAttribute("aria-expanded")).toBe("false");
+});
+
+test("phone: Escape steps back from the Accounts page to the mapping and from the mapping to the section at its scroll, then closes", async () => {
+  accountsAnswer = codexSignedOut;
+  await mountPhoneSettings();
+  await act(async () => { openSettings("roles"); });
+  await settle();
+  const body = () => sheet()!.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+  body().scrollTop = 25;
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await settle();
+  await click(sheet()!.querySelector("[data-mapping-row] [data-mapping-connect='codex']"));
+  await settle();
+  expect(sheet()!.querySelector("[data-header-menu-page='mapping-accounts']")).not.toBeNull();
+  await escapeKey();
+  expect(sheet()!.querySelector("[data-header-menu-page='agent-mapping']")).not.toBeNull();
+  await escapeKey();
+  expect(sheet()!.querySelector("[data-header-menu-page='roles']")).not.toBeNull();
+  expect(body().scrollTop).toBe(25);
+  await escapeKey();
+  expect(sheet()).toBeNull();
+});
+
+test("phone: the back gesture on the Accounts page brings the mapping back on the row that was left", async () => {
+  accountsAnswer = codexSignedOut;
+  const phone = await mountPhoneSettings();
+  await act(async () => { openSettings("roles"); });
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await settle();
+  const { button, row } = await lowerCodexRow(() => sheet()!);
+  sheet()!.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!.scrollTop = 420;
+  await click(button);
+  await settle();
+  /* The gesture takes the sheet down and the window brings it back: a new sheet, the table as it was. */
+  await phone.gesture();
+  await settle();
+  expect(sheet()!.querySelector("[data-header-menu-page='agent-mapping']")).not.toBeNull();
+  expect(sheet()!.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!.scrollTop).toBe(420);
+  expect(document.activeElement === connectOf(() => sheet()!, row)).toBe(true);
+});
+
+test("the mapping in Settings runs the one automatic check on an agy with no recorded sign-in, and blames it for nothing", async () => {
+  accountsAnswer = codexSignedOut;
+  agyAnswer = () => Response.json({ cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
+  await mount(<SettingsWindowHost project="atlas" />);
+  await act(async () => { openSettings("roles"); });
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await settle();
+  expect(agyProbes).toEqual([JSON.stringify({ action: "probe" })]);
+  expect(inWindow("[data-engine-state-dot='antigravity']")).toBeNull();
+  expect(inWindow("[data-mapping-connect='antigravity']")).toBeNull();
+  expect(inWindow("[data-mapping-banner-connect='antigravity']")).toBeNull();
+  expect(inWindow("[data-mapping-accounts]")).toBeNull();
+  /* Codex, confirmed signed out, still says so. */
+  expect(inWindow("[data-engine-state-dot='codex']")).not.toBeNull();
 });

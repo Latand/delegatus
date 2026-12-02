@@ -75,13 +75,16 @@ export function engineStatus(state: Pick<EngineAccountsState, "accounts" | "acti
 }
 
 /** Antigravity's three states, from its recorded sign-in: connected once a check or a launch recorded the sign-in of an
-    installed `agy`; not connected when `agy` is missing or an answered read records no sign-in; not known while the read
-    is out or after it failed, which leaves the command's presence unanswered. */
-export function antigravityEngineStatus(agy: { auth: "signed_in" | "signed_out" | "unknown"; loaded: boolean }, cli: CliPresence): EngineStatus {
+    installed `agy`; not connected when `agy` is missing or a check recorded it signed out; not known otherwise. A record
+    with no sign-in means no check has answered, and a launch counts it as signed in (`engineConnectedFrom`). A read
+    that is out or a running check reads `loading`; a read that failed, which leaves the command's presence unanswered,
+    reads `failed`. */
+export function antigravityEngineStatus(agy: { auth: "signed_in" | "signed_out" | "unknown"; loaded: boolean; probing?: boolean; cli?: CliPresence }, cli: CliPresence): EngineStatus {
   if (cli === "missing") return { connected: false, missing: true, account: null };
   if (cli === "found" && agy.auth === "signed_in") return { connected: true, account: null };
-  if (cli === "found" && agy.loaded) return { connected: false, account: null };
-  return { connected: false, unknown: agy.loaded ? "failed" : "loading", account: null };
+  if (cli === "found" && agy.auth === "signed_out") return { connected: false, account: null };
+  const unknown = !agy.loaded || agy.probing ? "loading" : cli === null || agy.cli === null ? "failed" : "unrecorded";
+  return { connected: false, unknown, account: null };
 }
 
 /** The account whose windows the cost hints read: the active one when it is

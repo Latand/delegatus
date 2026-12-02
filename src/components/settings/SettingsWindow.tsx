@@ -19,6 +19,7 @@ import { MemorySourceRow } from "@/components/memory/MemorySourceRow";
 import { MobileSheet } from "@/components/mobile/MobileSheet";
 import { useMobileNavStore } from "@/components/mobile/mobileNav";
 import { FOCUSABLE_SELECTOR, useModalLayer } from "@/components/modalLayer";
+import { createMappingMemory } from "@/components/onboarding/AgentMappingTable";
 import { VoiceStep } from "@/components/onboarding/VoiceStep";
 import { WorkerLimitSettingsRow } from "@/components/orchestrator/WorkerLimitChip";
 import { PushBell } from "@/components/PushBell";
@@ -30,7 +31,7 @@ import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { KeyId } from "@/lib/keys/shared";
 import type { RoleEngine } from "@/lib/roles/types";
 
-import { AgentMappingPage, MappingAccountsPage } from "./AgentMappingPage";
+import { AgentMappingPage, MappingAccountsPage, MappingMemoryContext } from "./AgentMappingPage";
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
 import { DiskCleanerRow } from "./DiskCleanerRow";
 import { LegatusRow } from "./LegatusRow";
@@ -131,7 +132,18 @@ function GeneralSection({ phone, sub, go, back }: { phone: boolean; sub: Setting
 function RolesSection({ phone, project, sub, go }: { phone: boolean; project: string | null; sub: SettingsSub | null; go: (sub: SettingsSub) => void }) {
   const { t } = useLocale();
   /* The mapping opens in the section's place, and its sign-in opens the Accounts page, whose back row returns to it. */
-  if (sub?.id === "mapping") return <AgentMappingPage phone={phone} onConnect={(engine) => go({ id: "accounts", arg: engine, title: t("onboarding.engines.heading"), parent: sub })} />;
+  if (sub?.id === "mapping") return (
+    <AgentMappingPage
+      phone={phone}
+      onConnect={(engine, row) => go({
+        id: "accounts", arg: engine, title: t("onboarding.engines.heading"), parent: sub,
+        /* The row's own action; once the engine has signed in it is gone, and the row's chosen engine takes the keyboard. */
+        returnFocus: row
+          ? [`[data-mapping-row="${row}"] [data-mapping-connect="${engine}"]`, `[data-mapping-row="${row}"] [role=radio][aria-checked=true]`]
+          : [`[data-mapping-banner-connect="${engine}"]`],
+      })}
+    />
+  );
   if (sub?.id === "accounts") return <MappingAccountsPage phone={phone} engine={(sub.arg as RoleEngine | undefined) ?? null} />;
   return (
     <Rows data-header-menu-page="roles">
@@ -288,7 +300,8 @@ function PhoneWindow({ sections, section, sub, go, back, choose, close, project,
        setup guide, which fills the screen on first run while the install notice opens this. A live call's head keeps
        its place above every layer. */
     <div className="relative" data-settings-density="sheet" style={{ zIndex: LAYER.modal }}>
-    <MobileSheet name="settings" title={t("headerMenu.settings")} onClose={close} full pinned={pinned}>
+    {/* Escape steps back from a returning page, as it does in the desktop window; the × and the scrim close. */}
+    <MobileSheet name="settings" title={t("headerMenu.settings")} onClose={close} onEscape={returning(sub) ? back : undefined} full pinned={pinned}>
       <div className="flex min-h-full flex-col">
         <Fitted page={pageKey(section, sub)} restoreRef={restoreRef}>
           {section ? <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone project={project} keysFocus={keysFocus} /> : (
@@ -324,8 +337,11 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   const [sub, setSub] = useState<SettingsSub | null>(null);
   const [keysFocus, setKeysFocus] = useState<KeysFocus>(() => ({ key: pendingKeys()?.key ?? null, seq: 0 }));
   const open = phone ? phoneSheet === "settings" : desktopOpen;
-  /* Where focus goes after a page changes: the back row of a page that opened, the row that opened a page left. */
-  const focusNext = useRef<string | null>(null);
+  /* Where focus goes after a page changes: the back row of a page that opened, the row that opened a page left. Several
+     selectors are tried in turn, since a list in one selector answers in document order. */
+  const focusNext = useRef<string | string[] | null>(null);
+  /* The agent mapping as it stood, from one visit of its page to the next return to it. */
+  const [mappingMemory] = useState(createMappingMemory);
   /* The scroll each page was left at, so back lands where the person was; and the one the next page starts at. */
   const scrolls = useRef(new Map<string, number>());
   const restoreRef = useRef<{ page: string; top: number } | null>(null);
@@ -333,11 +349,12 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   const closing = useRef(false);
 
   const show = useCallback((nextSection: SettingsSection | null, nextSub: SettingsSub | null) => {
+    mappingMemory.forget();
     setSection(nextSection);
     setSub(nextSub);
     if (isPhoneViewport()) nav.openSheet("settings");
     else setDesktopOpen(true);
-  }, [nav]);
+  }, [nav, mappingMemory]);
   const close = useCallback(() => {
     closing.current = true;
     setDesktopOpen(false);
@@ -366,16 +383,18 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   const go = useCallback((next: SettingsSub) => {
     const left = scroller();
     if (left) scrolls.current.set(pageKey(section, sub), left.scrollTop);
+    /* The mapping opened from its row starts fresh. */
+    if (next.id === "mapping") mappingMemory.forget();
     focusNext.current = "[data-settings-back]";
     setKeysFocus((was) => ({ key: null, seq: was.seq }));
     setSub(next);
-  }, [section, sub]);
+  }, [section, sub, mappingMemory]);
   /** Back to the page `sub` was opened from, at the scroll it was left at. */
   const leave = useCallback((from: SettingsSub) => {
     const to = from.parent ?? null;
     const top = scrolls.current.get(pageKey(section, to));
     restoreRef.current = top !== undefined ? { page: pageKey(section, to), top } : null;
-    focusNext.current = from.parent ? `[data-mapping-connect="${from.arg ?? ""}"], [data-mapping-banner-connect="${from.arg ?? ""}"], [data-settings-back]`
+    focusNext.current = from.parent ? [...(from.returnFocus ?? []), "[data-settings-back]"]
       : from.id === "import" ? "[data-settings-back]" : from.id === "service" ? `[data-openai-service="${from.arg}"]` : `[data-settings-sub="${from.id}:${from.arg ?? ""}"]`;
     setSub(to);
   }, [section]);
@@ -418,12 +437,12 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   }, [close, phone]);
   useEffect(() => {
     if (!open || !focusNext.current) return;
-    const selector = focusNext.current;
+    const selectors = [focusNext.current].flat();
     focusNext.current = null;
     const surface = document.querySelector<HTMLElement>("[data-settings-window], [data-mobile2-sheet='settings']");
     /* A record removed from under its page took the row that opened it, and the press took the focus with it: the keyboard stays in the section. */
     const body = surface?.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
-    const opener = surface?.querySelector<HTMLElement>(selector);
+    const opener = selectors.map((selector) => surface?.querySelector<HTMLElement>(selector)).find((element) => !!element);
     const landing = body?.querySelector<HTMLElement>("[data-settings-landing]");
     if (opener) opener.focus();
     else if (landing && body) {
@@ -439,7 +458,9 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   return createPortal(
     <SettingsDensity.Provider value={phone ? "sheet" : "dialog"}>
       <MemoryReadingProvider project={project}>
-        {phone ? <PhoneWindow {...place} section={section} /> : <DesktopWindow {...place} section={section ?? "general"} />}
+        <MappingMemoryContext.Provider value={mappingMemory}>
+          {phone ? <PhoneWindow {...place} section={section} /> : <DesktopWindow {...place} section={section ?? "general"} />}
+        </MappingMemoryContext.Provider>
       </MemoryReadingProvider>
     </SettingsDensity.Provider>,
     document.body,

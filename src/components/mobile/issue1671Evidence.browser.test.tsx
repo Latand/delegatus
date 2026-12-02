@@ -15074,7 +15074,7 @@ describe("the Settings window", () => {
 });
 
 /* «Agent mapping» inside Settings on the phone (2026-12-02): each account state, the back row, at 390 × 844 and the
-   landscape sheet, Ukrainian, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/phone`. */
+   landscape sheet, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/phone`. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the phone", async () => {
     const { captureAgentMappingFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
