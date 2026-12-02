@@ -134,7 +134,10 @@ Connect an agent account, open your code folder, and create an orchestrator for
 the project. The orchestrator is the agent you talk to about that project. It
 plans the work, coordinates other agents, and keeps you up to date.
 
-<img src="docs/assets/how-it-works/01-project.svg" width="896" alt="Getting started checklist for connecting your account, opening your code folder, and creating an orchestrator">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/brand/schemes/en/01-project.svg">
+  <img src="docs/assets/readme/01-project-on-dark.svg" width="896" alt="Getting started checklist for connecting your account, opening your code folder, and creating an orchestrator">
+</picture>
 
 ### Tasks and the board
 
@@ -142,7 +145,7 @@ Say you ask the orchestrator to add search to a shop. It splits the request
 into two tasks, one for the search field and one for finding products in the
 catalog. Both appear on the board, where you can follow their progress.
 
-<img src="docs/assets/how-it-works/02-tasks.svg" width="896" alt="The shop project board shows two tasks, Add a search field and Teach the catalog to find products">
+<img src="public/brand/schemes/en/02-tasks.svg" width="896" alt="The shop project board shows two tasks, Add a search field and Teach the catalog to find products">
 
 ### Decisions and Legatus
 
@@ -151,7 +154,10 @@ orchestrator puts the question in **Needs you**, where you can answer it yoursel
 If you allow Legatus to answer for you, it can use past decisions to answer
 questions across your projects. In this example, Legatus chooses **Names only**.
 
-<img src="docs/assets/how-it-works/03-legat.svg" width="896" alt="A decision form shows that you can answer directly or let Legatus choose Names only based on a past decision and your permission">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/brand/schemes/en/03-legat.svg">
+  <img src="docs/assets/readme/03-legat-on-dark.svg" width="896" alt="A decision form shows that you can answer directly or let Legatus choose Names only based on a past decision and your permission">
+</picture>
 
 ### Pipelines and review loops
 
@@ -161,14 +167,17 @@ code. An independent reviewer tries it as a shopper and finds that typing
 developer fixes the case-sensitive search. A fresh reviewer repeats the search
 and confirms that the lamp appears.
 
-<img src="docs/assets/how-it-works/04-review.svg" width="896" alt="A fresh reviewer searches for Lamp and finds a table lamp after the developer fixes the case-sensitive search">
+<img src="public/brand/schemes/en/04-review.svg" width="896" alt="A fresh reviewer searches for Lamp and finds a table lamp after the developer fixes the case-sensitive search">
 
 ### The ticker
 
 The ticker checks the project's state periodically. When the review has passed
 and a report is due, the ticker wakes the orchestrator so it can report back.
 
-<img src="docs/assets/how-it-works/05-ticker.svg" width="896" alt="The ticker sees a passed review and a pending report in the project log and wakes the orchestrator">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/brand/schemes/en/05-ticker.svg">
+  <img src="docs/assets/readme/05-ticker-on-dark.svg" width="896" alt="The ticker sees a passed review and a pending report in the project log and wakes the orchestrator">
+</picture>
 
 ### The report and merge
 
@@ -180,7 +189,10 @@ Delegatus to merge after review and the required checks pass.
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.
 
-<img src="docs/assets/how-it-works/06-orchestrator-map.svg" width="896" alt="Workflow map from your request through the orchestrator, task board, development, and review, with Legatus and the ticker helping the orchestrator report back">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/brand/schemes/en/06-orchestrator-map.svg">
+  <img src="docs/assets/readme/06-orchestrator-map-on-dark.svg" width="896" alt="Workflow map from your request through the orchestrator, task board, development, and review, with Legatus and the ticker helping the orchestrator report back">
+</picture>
 
 Read more in the guides to the [orchestrator](docs/guide/orchestrator.md),
 [board and Legatus](docs/guide/interface.md), and [pipelines](docs/guide/pipelines.md).
