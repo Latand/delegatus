@@ -43,7 +43,7 @@ mock.module("@/hooks/useRuntime", () => ({
 const { MobileBarTitle, MobileShell } = await import("@/components/mobile/MobileShell");
 const { createMobileNav, MobileNavContext, topScreen, useMobileNav } = await import("@/components/mobile/mobileNav");
 const { fakeHistory } = await import("@/components/mobile/mobileNavTestHistory");
-const { MobileAttentionSheet } = await import("./MobileAttentionSheet");
+const { LegatusNeedsSheet } = await import("@/components/legatus/LegatusNeedsSheet");
 const { AttentionHost } = await import("./AttentionHost");
 const { clearNotice, markNoticesSeen, resetPhoneNoticesForTests, usePhoneNotices } = await import("./phoneNotices");
 type MobileNav = ReturnType<typeof createMobileNav>;
@@ -122,10 +122,11 @@ function Phone({ opened }: { opened: AttentionNotice[] }) {
     noticeDot: notices.unseen,
     arrival: null,
     renderSheet: (name: string, close: () => void) => name === "attention" ? (
-      <MobileAttentionSheet
-        entries={[]}
+      <LegatusNeedsSheet
+        legatusProject={null}
+        count={0}
+        projectDisplayNames={{}}
         now={NOW_S + 60}
-        onOpenConversation={() => {}}
         onClose={close}
         notices={notices.notices.map((notice) => ({ notice, target: "Reviewer — login fix", by: "orchestrator" }))}
         onOpenNotice={(notice) => { opened.push(notice); close(); }}

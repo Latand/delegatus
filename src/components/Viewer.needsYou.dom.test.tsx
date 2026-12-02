@@ -173,6 +173,19 @@ let laneServed = true;
 /** What the scan adds for one test: tasks, the seats' own forms. */
 let extraTasks: BoardTask[] = [];
 let seatDecisions: PrototypeReviewNotice[] = [];
+/** Every project's open forms as `/api/projects/decisions?scope=all` answers
+    them: the tasks' waiting rounds and the seats' own. */
+function servedDecisions() {
+  const fromTasks = [...TASKS, ...extraTasks].flatMap((row) => row.prototypeReview?.waitingReviewId ? [{
+    id: row.prototypeReview.waitingReviewId, title: row.prototypeReview.title ?? row.text, project: row.project, taskId: row.id, taskTitle: row.text,
+    createdAt: row.prototypeReview.createdAt ?? iso(1_800), source: { conversationId: null }, variants: [], questions: [{ id: "q1", text: "Which?", options: [{ label: "A", recommended: true }, { label: "B" }] }],
+  }] : []);
+  const fromSeats = seatDecisions.map((notice) => ({
+    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: { conversationId: null },
+    variants: [], questions: [{ id: "q1", text: notice.title, options: [{ label: "Yes", recommended: true }, { label: "No" }] }],
+  }));
+  return [...fromTasks, ...fromSeats];
+}
 /** The «Готово» feed the done route serves. */
 let doneServed: DoneItemV1[] = [];
 const posted: Array<Record<string, unknown>> = [];
@@ -220,6 +233,9 @@ function stubFetch(): void {
       if (url.includes("all=")) return Response.json({ all: { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } } });
       return Response.json({ seat: null, pending: null, exists: true });
     }
+    /* The Legatus screen's reads: no Legatus seat yet, and every project's forms. */
+    if (url === "/api/legatus") return Response.json({ project: null, seat: null, pending: false, owner: true, orchestrators: [] });
+    if (url.startsWith("/api/projects/decisions")) return Response.json({ project: "*", decisions: servedDecisions() });
     /* The dismissal route, answered the way the server answers it. */
     if (url === "/api/attention/dismissals") {
       const body = JSON.parse(String(init?.body ?? "{}")) as { target?: { subjects?: Array<{ kind: string; pipelineId?: string; conversationId?: string }> }; undo?: boolean };
@@ -326,12 +342,16 @@ const filterControl = (host: HTMLElement) => host.querySelector("[data-attention
 const railNeeds = (host: HTMLElement, project: string) => Number(
   host.querySelector(`[data-rail-project="${project}"] [data-rail-needs]`)?.textContent ?? "0",
 );
-/** Open the panel from the header control. */
-async function openPanel(host: HTMLElement): Promise<void> {
-  if (host.querySelector("[data-needs-you-panel]")) return;
+/** Press «Needs you» in the header: the Legatus screen, its column on «Needs you». */
+async function openNeedsYou(host: HTMLElement): Promise<void> {
   await click(host.querySelector("[data-attention-count]"));
-  await until(() => Boolean(host.querySelector("[data-needs-you-panel]")));
+  await until(() => Boolean(host.querySelector("[data-legatus-screen] [data-legatus-column='']") && host.querySelector("[data-decision-list]")));
 }
+/** The Legatus column's tab count, 0 when the tab shows none. */
+const tabCount = (root: Pick<ParentNode, "querySelector">) => Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.textContent ?? "0");
+/** The rail's Legatus row count. */
+const railLegatus = (host: HTMLElement) => Number(host.querySelector("[data-rail-legatus] [data-rail-needs]")?.textContent ?? "0");
+const waitRow = (root: ParentNode, kind: string) => root.querySelector(`[data-legatus-wait="${kind}"]`) as HTMLElement | null;
 const card = (host: HTMLElement, id: string) => host.querySelector(`.card[data-id="${id}"]`) as HTMLElement | null;
 /** Whether keyboard focus sits on the card: where «Next ›» and N land. */
 const focused = (host: HTMLElement, id: string) => {
@@ -351,43 +371,57 @@ test("desktop: a lane parked on a decision counts 1 on the island, in the tab ti
   /* The rail reads the same grouping. */
   expect(railNeeds(host, LEDGER)).toBe(1);
 
-  /* The panel lists it under its project, in the card's own words, with the
-     role of the stage it stopped on, and the row opens its card. */
-  await openPanel(host);
-  /* The test window lays nothing out, so the board has no width to dock
-     beside: the panel floats under the control, as it does short of room. */
-  expect(host.querySelector("[data-needs-you-panel]")!.getAttribute("data-needs-you-panel")).toBe("overlay");
-  expect(host.querySelector(`[data-needs-you-section="${LEDGER}"]`)!.textContent).toContain("acme-ledger");
-  const row = host.querySelector(`[data-attention-lane="${LANE}"]`) as HTMLElement | null;
+  /* The press opens the Legatus column; the lane is not a form, so it is a
+     row after the forms, in the card's own words under its project, and the
+     row opens its card. The tab and the rail's Legatus row say 1 too. */
+  await openNeedsYou(host);
+  expect(tabCount(host)).toBe(1);
+  expect(railLegatus(host)).toBe(1);
+  expect(host.querySelector("[data-rail-legatus]")!.getAttribute("aria-current")).toBe("page");
+  const row = waitRow(host, "pipeline");
   expect(row).not.toBeNull();
   expect(row!.textContent).toContain("Reconcile the ledger export");
+  expect(row!.textContent).toContain("acme-ledger");
   /* The lane recorded no question, so the line says where to read it and what
      answering does (docs/design/attention-auto-resolve.md). */
   expect(row!.querySelector("[data-attention-decision]")?.textContent).toMatch(/asked for a decision without stating it here; open the lane/);
-  expect(host.querySelector(`[data-needs-you-row="${LANE}"]`)!.getAttribute("data-needs-you-role")).toBe("builder");
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("1");
   await click(row);
   await until(() => focused(host, LEDGER_CARD));
   expect(card(host, LEDGER_CARD)!.classList.contains("flash")).toBe(true);
-  /* Floating, it steps aside for what it opened. */
-  expect(host.querySelector("[data-needs-you-panel]")).toBeNull();
+  /* The card's board replaced the Legatus screen. */
+  expect(host.querySelector("[data-legatus-screen]")).toBeNull();
 });
 
-test("desktop: the header offers no Next; from another project's board the panel shows the lane under its own project, and only its row switches", async () => {
+test("desktop: the header offers no Next; from another project's board «Needs you» opens the Legatus column with the lane under its own project, and its row switches", async () => {
   const host = await mountOn(ATLAS);
-  /* The count is global, as the panel behind it is. */
+  /* The count is global, as the column behind it is. */
   expect(islandCount(host)).toBe(1);
   expect(host.querySelector("[data-attention-next]")).toBeNull();
 
-  await openPanel(host);
-  expect(dom.localStorage.getItem("llvProject")).toBe(ATLAS);
-  const section = host.querySelector(`[data-needs-you-section="${LEDGER}"]`)!;
-  /* Another project's section starts folded; its count is there. */
-  expect(section.hasAttribute("data-folded")).toBe(true);
-  expect(section.querySelector("[data-needs-you-section-count]")!.textContent).toBe("1");
-  await click(host.querySelector(`[data-needs-you-fold="${LEDGER}"]`));
-  await click(host.querySelector(`[data-attention-lane="${LANE}"]`));
+  await openNeedsYou(host);
+  expect(tabCount(host)).toBe(1);
+  expect(waitRow(host, "pipeline")!.textContent).toContain("acme-ledger");
+  await click(waitRow(host, "pipeline"));
   await until(() => focused(host, LEDGER_CARD));
   expect(dom.localStorage.getItem("llvProject")).toBe(LEDGER);
+});
+
+test("desktop: the rail's Legatus row opens the same screen from the Overview, and a project row leaves it", async () => {
+  const host = await mountOn(LEDGER);
+  await click(host.querySelector("[data-rail-overview]"));
+  await until(() => Boolean(host.querySelector("[data-rail-overview][aria-current='page']")));
+  await click(host.querySelector("[data-rail-legatus]"));
+  await until(() => Boolean(host.querySelector("[data-legatus-screen='not-started']")));
+  /* Overview is no longer the page; Legatus is. */
+  expect(host.querySelector("[data-rail-overview]")!.getAttribute("aria-current")).toBeNull();
+  expect(railLegatus(host)).toBe(1);
+  /* No Legatus seat yet: the screen offers to start it and still lists what waits. */
+  expect(host.querySelector("[data-legatus-start]")!.textContent).toBe(en("legatus.start"));
+  await until(() => tabCount(host) === 1);
+  expect(waitRow(host, "pipeline")).not.toBeNull();
+  await click(host.querySelector(`[data-rail-project="${ATLAS}"]`));
+  await until(() => host.querySelector("[data-legatus-screen]") === null);
 });
 
 test("desktop: the N key on another project's board stays on that board", async () => {
@@ -407,8 +441,8 @@ test("desktop: the N key walks the same list and reaches the lane", async () => 
 
 test("desktop: after a jump to the lane the board still seeds a conversation the next scan brings", async () => {
   const host = await mountOn(LEDGER);
-  await openPanel(host);
-  await click(host.querySelector(`[data-attention-lane="${LANE}"]`));
+  await openNeedsYou(host);
+  await click(waitRow(host, "pipeline"));
   await until(() => focused(host, LEDGER_CARD));
 
   /* The lane's focus request stays behind once its card is revealed; it must
@@ -535,24 +569,6 @@ test("desktop: a lane dismissed on its card leaves the island's count with the c
   expect(railNeeds(host, LEDGER)).toBe(0);
 });
 
-test("desktop: «Dismiss» on the panel's row clears the lane from the header, the tab title, the rail and the panel at once, and Undo brings it back", async () => {
-  const host = await mountOn(LEDGER);
-  await openPanel(host);
-  await click(host.querySelector(`[data-needs-you-dismiss="${LANE}"]`));
-  await until(() => islandCount(host) === 0);
-  expect(posted).toHaveLength(1);
-  expect((posted[0]!.target as { subjects: Array<{ kind: string; pipelineId: string }> }).subjects[0]).toMatchObject({ kind: "pipeline", pipelineId: LANE });
-  expect(dom.document.title).toBe(PRODUCT_NAME);
-  expect(railNeeds(host, LEDGER)).toBe(0);
-  expect(host.querySelector(`[data-needs-you-row="${LANE}"]`)).toBeNull();
-
-  await click(host.querySelector("[data-needs-you-undo]"));
-  await until(() => islandCount(host) === 1);
-  expect((posted[1] as { undo?: boolean }).undo).toBe(true);
-  expect(dom.document.title).toBe(`(1) ${PRODUCT_NAME}`);
-  expect(railNeeds(host, LEDGER)).toBe(1);
-});
-
 test("desktop: a lane already dismissed for this decision counts 0", async () => {
   laneDismissed = true;
   const host = await mountOn(LEDGER);
@@ -660,7 +676,7 @@ function formsWorld(): void {
 }
 const restoreAtlasWorker = () => FILES.splice(FILES.findIndex((file) => file.path === ATLAS_WORKER), 1, conversation(ATLAS_WORKER, ATLAS, "Worker on the atlas legend"));
 
-test("desktop: 631 finished items, nine forms and a seated project's worker question read 9 on the header, the tab title and the panel head; the panel lists forms only", async () => {
+test("desktop: 631 finished items, nine forms and a seated project's worker question read 9 on the header, the tab title, the Legatus row and tab; the column lists the nine forms", async () => {
   formsWorld();
   try {
     const host = await mountOn(LEDGER);
@@ -671,17 +687,21 @@ test("desktop: 631 finished items, nine forms and a seated project's worker ques
     expect(dom.document.title).toBe(`(9) ${PRODUCT_NAME}`);
     expect(host.querySelector("[data-attention-chip-label]")!.textContent).toBe(en("attention.chip"));
     expect(host.querySelector("[data-attention-count]")!.getAttribute("aria-label")).toBe("Needs you · 9");
-    await openPanel(host);
-    expect(host.querySelector("[data-needs-you-title]")!.textContent).toBe("Needs you · 9");
+    await openNeedsYou(host);
+    /* One number on the island, the tab, the rail's Legatus row and the list's rows. */
+    expect(tabCount(host)).toBe(9);
+    expect(railLegatus(host)).toBe(9);
+    await until(() => host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list") === "9");
     expect(host.querySelector("[data-done-section]")).toBeNull();
-    const rows = [...host.querySelectorAll("[data-needs-you-row]")];
-    expect(rows.map((row) => row.getAttribute("data-needs-you-kind"))).toEqual(Array(4).fill("prototype"));
-    /* atlas is folded on the ledger board; its five forms are its count. */
-    expect(host.querySelector(`[data-needs-you-section="${ATLAS}"] [data-needs-you-section-count]`)!.textContent).toBe("5");
+    /* Each project's forms name it: four ledger task forms, five atlas seat forms by their orchestrator. */
+    const origins = [...host.querySelectorAll("[data-legatus-column] [data-decision-origin]")].map((row) => row.getAttribute("data-decision-origin"));
+    expect(origins.filter((project) => project === LEDGER)).toHaveLength(4);
+    expect(origins.filter((project) => project === ATLAS)).toHaveLength(5);
+    expect(host.querySelectorAll('[data-legatus-column] [data-author-badge="orchestrator"]')).toHaveLength(5);
     /* A form is answered or withdrawn in the column: nothing here dismisses. */
-    expect(host.querySelector("[data-needs-you-dismiss], [data-needs-you-dismiss-all], [data-needs-you-dismiss-section]")).toBeNull();
+    expect([...host.querySelectorAll("[data-legatus-column] button")].filter((button) => /dismiss/i.test(button.textContent ?? ""))).toEqual([]);
     /* The seated worker's question is its seat's, and it is not a row. */
-    expect(host.querySelector('[data-needs-you-row="toolu-Legend colours"]')).toBeNull();
+    expect(waitRow(host, "conversation")).toBeNull();
     expect(railNeeds(host, ATLAS)).toBe(5);
     expect(railNeeds(host, LEDGER)).toBe(4);
 
@@ -690,8 +710,10 @@ test("desktop: 631 finished items, nine forms and a seated project's worker ques
     laterFiles = [conversation(builder, LEDGER, "Builder of the ledger totals", { ...idleTurn, durableLineage: { ...workerLineage, parentConversationId: null }, pendingQuestion: workerQuestion(builder, "Rounding") })];
     await rescan();
     await until(() => islandCount(host) === 10);
-    expect(host.querySelector("[data-needs-you-title]")!.textContent).toBe("Needs you · 10");
-    expect(host.querySelector('[data-needs-you-dismiss="toolu-Rounding"]')).not.toBeNull();
+    expect(tabCount(host)).toBe(10);
+    await until(() => waitRow(host, "conversation") !== null);
+    expect(waitRow(host, "conversation")!.textContent).toContain("Rounding?");
+    expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("10");
     expect(dom.document.title).toBe(`(10) ${PRODUCT_NAME}`);
   } finally {
     restoreAtlasWorker();
@@ -712,7 +734,7 @@ test("desktop: with nothing waiting the header button stays, muted, with no numb
   expect(dom.document.title).toBe(PRODUCT_NAME);
 });
 
-test("phone: the ⚠ badge and its sheet read the same nine forms on the Overview, with no «Готово» in the sheet", async () => {
+test("phone: the ⚠ badge and the Legatus sheet behind it read the same nine forms on the Overview, with no «Готово» in the sheet", async () => {
   phone = true;
   formsWorld();
   try {
@@ -728,10 +750,12 @@ test("phone: the ⚠ badge and its sheet read the same nine forms on the Overvie
     await click(page.querySelector("[data-mobile2-attention-count]")!.closest("button"));
     await until(() => Boolean(dom.document.querySelector("[data-mobile2-sheet='attention']")));
     const sheet = dom.document.querySelector("[data-mobile2-sheet='attention']")!;
-    expect(sheet.querySelector("h2")!.textContent).toBe("Needs you · 9");
+    /* The ⚠ opens the Legatus column as a sheet: the same number on its tab and in its rows. */
+    expect(sheet.querySelector("[data-legatus-sheet]")).not.toBeNull();
+    expect(tabCount(sheet)).toBe(9);
+    await until(() => sheet.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") === "9");
     expect(sheet.querySelector("[data-done-section]")).toBeNull();
-    expect(sheet.querySelectorAll("[data-attention-prototype]")).toHaveLength(9);
-    expect(sheet.querySelector("[data-needs-you-dismiss], [data-needs-you-dismiss-all]")).toBeNull();
+    expect([...sheet.querySelectorAll("button")].filter((button) => /dismiss/i.test(button.textContent ?? ""))).toEqual([]);
   } finally {
     restoreAtlasWorker();
   }

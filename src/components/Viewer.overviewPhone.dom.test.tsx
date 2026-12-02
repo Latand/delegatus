@@ -396,7 +396,7 @@ test("the Needs-you sheet over the Overview opens its conversation full screen o
 
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
   /* Overview groups by project, so select the intended conversation explicitly. */
-  const row = dom.document.querySelector('[data-attention-row="tool-mesh"]') as unknown as HTMLElement | null;
+  const row = dom.document.querySelector('[data-legatus-wait-id="tool-mesh"]') as unknown as HTMLElement | null;
   expect(row).not.toBeNull();
   await tap(row);
   await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
@@ -487,7 +487,7 @@ test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet open
   expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
   expect(badge()).toBe(marks());
 
-  const laneRow = () => dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement | null;
+  const laneRow = () => dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement | null;
   const pipelineScreen = () => host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`);
 
   /* From the Overview's board. */
@@ -541,7 +541,7 @@ test("a conversation opened from a task screen over the Overview keeps the Overv
   expect(inlineConversation(host)).toBeFalsy();
 
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement);
+  await tap(dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement);
   await until(() => Boolean(host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`)));
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }, { kind: "pipeline", id: LANE }]);
 
