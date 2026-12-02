@@ -62,7 +62,7 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: (project?: string) => void };
+export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
@@ -248,7 +248,7 @@ function decidedBy(request: PrototypeDeliveryContext, project: string): NonNulla
     if (request.kind === "legatus") {
       try {
         const ruleId = legatusDecisionRule(project, request.conversationId, request.ruleId);
-        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}) };
+        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}), ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
       } catch (error) {
         if (error instanceof RoleMemoryRefusal) throw new PrototypeError(error.message, 409);
         throw error;
@@ -377,6 +377,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const autonomous = inProcess(request) && request.kind === "autonomous-seat";
     let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : undefined, actor.kind === "legatus" ? "legatus" : autonomous ? "seat" : "operator");
     if (actor.kind === "legatus" && task) completeText = `Legatus decision.\n${completeText}`;
+    if (actor.kind === "legatus" && actor.via === "deadline") completeText = `The operator's answer deadline passed; Legatus took the recommended answers.\n${completeText}`;
     if (autonomous) completeText = `Autonomous seat decision. The operator can amend this form to undo.\n${completeText}`;
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
