@@ -444,17 +444,25 @@ test("bulk selection survives unrelated registry writes but refuses moved member
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-selection-revision-"));
   try {
     const initial = seeded(root, 32);
-    const store = new SqliteAgentRegistryStore(path.join(root,"registry.sqlite"), { initialSnapshot: initial, normalize: normalizeRegistry });
+    const writer = new SqliteAgentRegistryStore(path.join(root, "registry.sqlite"), { initialSnapshot: initial, normalize: normalizeRegistry });
+    const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     try {
-      await store.prepareReadOnlySnapshot();
-      const registry = { readOnlySnapshot: () => store.readOnlySnapshot().file,
-        prepareReadOnlySnapshot: async () => (await store.prepareReadOnlySnapshot(undefined, { cooperativeOnly: true })).file } as AgentRegistry;
-      setImmediate(() => store.mutate(file => { file.entries["codex:reader-0"]!.updatedAt = "2026-10-22T00:00:00.000Z"; }, false));
-      const selected = await pipelineStartupMembershipsAsync(registry);
-      expect(selected.byPipeline.has("lane-0")).toBe(true);
-      setImmediate(() => store.mutate(file => { file.memberships["conversation_reader_0"]![0]!.containerId = "moved-lane"; }, false));
-      await expect(pipelineStartupMembershipsAsync(registry)).rejects.toThrow("changed");
-    } finally { store.close(); }
+      // Commit after the census has read its rows and before it validates them.
+      const selected = await pipelineStartupMembershipsAsync(registry, {
+        onProgress: (_completed, remaining) => {
+          if (remaining === 0) writer.mutate(file => { file.entries["codex:reader-0"]!.updatedAt = "2026-10-22T00:00:00.000Z"; }, false);
+        },
+      });
+      expect(selected.byPipeline.get("lane-0")).toContain("conversation_reader_0");
+      expect(registry.readOnlySnapshot().entries["codex:reader-0"]!.updatedAt).toBe("2026-10-22T00:00:00.000Z");
+      await expect(pipelineStartupMembershipsAsync(registry, {
+        onProgress: (_completed, remaining) => {
+          if (remaining === 0) writer.mutate(file => { file.memberships.conversation_reader_0![0]!.containerId = "moved-lane"; }, false);
+        },
+      })).rejects.toThrow("startup membership revision changed");
+      const refreshed = await pipelineStartupMembershipsAsync(registry);
+      expect(refreshed.byPipeline.get("moved-lane")).toEqual(["conversation_reader_0"]);
+    } finally { registry.close(); writer.close(); }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
