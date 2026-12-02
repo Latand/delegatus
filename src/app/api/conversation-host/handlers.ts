@@ -193,28 +193,36 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
 
-  let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
+  let body: {
+    orchestratorRelayProject?: unknown;
+    requesterRequestId?: unknown;
+    pid?: unknown;
+    path?: unknown;
+    conversationId?: unknown;
+    clientMessageId?: unknown;
+    operationId?: unknown;
+    text?: unknown;
+    policy?: unknown;
+    image?: unknown;
+    images?: unknown;
+    files?: unknown;
+    action?: unknown;
+    key?: unknown;
+    label?: unknown;
+    question?: unknown;
+    decision?: unknown;
+    requestId?: unknown;
+    requestBinding?: unknown;
+    answer?: unknown;
+    target?: unknown;
+    model?: unknown;
+    effort?: unknown;
+    fast?: unknown;
+    serviceTier?: unknown;
+    accountId?: unknown;
+  };
   try {
-    body = (await req.json()) as {
-      pid?: unknown;
-      path?: unknown;
-      conversationId?: unknown;
-      clientMessageId?: unknown;
-      operationId?: unknown;
-      text?: unknown;
-      image?: unknown;
-      images?: unknown;
-      action?: unknown;
-      decision?: unknown;
-      requestId?: unknown;
-      answer?: unknown;
-      target?: unknown;
-      model?: unknown;
-      effort?: unknown;
-      fast?: unknown;
-      serviceTier?: unknown;
-      accountId?: unknown;
-    };
+    body = await req.json();
   } catch {
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }

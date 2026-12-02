@@ -195,7 +195,7 @@ for (const tool of ["Bash", "AskUserQuestion", "ExitPlanMode"]) {
           journal.transitionOperation("answer", "delivering", { reason: "delivering-owner:previous@writer:1" });
           await expect(host.answer(attentionId, command.resolution, {
             operationId: command.operationId, eventSeq: effect.eventSeq,
-            beforeWrite: () => expect(host!.agentAttentionBinding(attentionId)).toBe(effect.payload.requestBinding),
+            beforeWrite: () => expect(host!.agentAttentionBinding(attentionId)).toBe(admitted.receipt.requestBinding),
           })).rejects.toThrow();
         }
         if (scenario.startsWith("restarted")) {
