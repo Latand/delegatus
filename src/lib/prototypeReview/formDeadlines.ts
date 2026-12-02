@@ -6,8 +6,7 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { runsElsewhere } from "@/lib/links/linked";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
-import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import type { BoardTask } from "@/lib/tasks/types";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { PrototypeError } from "./input";
@@ -59,11 +58,14 @@ export interface FormDeadline {
   closed?: { at: string; reason: "decided" | "answered" | "ineligible" };
 }
 
-/** Reads the partial index `form_deadline_due` (legatusTimerSchema.ts): one seek, never a scan. */
-const dueSql = (state: "running" | "closed", comparison: "<=" | "<") => `SELECT row_key AS reviewId, json_extract(value_json, '$.due') AS due FROM state_rows
-  WHERE collection = '${FORM_DEADLINES_COLLECTION}' AND json_extract(value_json, '$.state') = '${state}' AND json_extract(value_json, '$.due') ${comparison} ?
-  ORDER BY json_extract(value_json, '$.due') LIMIT ?`;
-export const FORM_DEADLINE_DUE_SQL = dueSql("running", "<=");
+type DueRow = { reviewId: string; due: string; position: number };
+/** The state/due index includes rowid as its final ordering key. */
+const dueSql = (state: "running" | "closed", bounds: string, order = "due, rowid") => `SELECT row_key AS reviewId, rowid AS position, json_extract(value_json, '$.due') AS due FROM state_rows
+  WHERE collection = '${FORM_DEADLINES_COLLECTION}' AND json_extract(value_json, '$.state') = '${state}' AND ${bounds}
+  ORDER BY ${order} LIMIT ?`;
+export const FORM_DEADLINE_DUE_SQL = dueSql("running", "due <= ?");
+const SAME_DUE_SQL = dueSql("running", "due = ? AND rowid > ?", "rowid");
+const LATER_DUE_SQL = dueSql("running", "due > ? AND due <= ?");
 
 function decode(value: unknown): FormDeadline | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -118,14 +120,19 @@ export function readFormDeadline(reviewId: string): FormDeadline | null {
   return collection("read")?.get(reviewId) ?? null;
 }
 
-function dueRows(sql: string, bound: string, limit: number): Array<{ reviewId: string; due: string }> {
+function dueRows(sql: string, ...args: Array<string | number>): DueRow[] {
   const filename = statePath("state.sqlite");
   if (!collection("read")) return [];
-  return sharedStateReadonlyDatabase(filename).query<{ reviewId: string; due: string }, [string, number]>(sql).all(bound, limit);
+  return sharedStateReadonlyDatabase(filename).query<DueRow, typeof args>(sql).all(...args);
 }
 /** Running deadlines at or before `now`, soonest first: the only rows a fire reads. */
-export function expiredFormDeadlines(now: number, limit = 16): Array<{ reviewId: string; due: string }> {
-  return dueRows(FORM_DEADLINE_DUE_SQL, new Date(now).toISOString(), limit);
+export function expiredFormDeadlines(now: number, limit = 16, after?: DueRow): DueRow[] {
+  const cutoff = new Date(now).toISOString();
+  if (!after) return dueRows(FORM_DEADLINE_DUE_SQL, cutoff, limit);
+  if (after.due > cutoff) return [];
+  // Separate seeks let SQLite skip earlier ties even on its expression index.
+  const tied = dueRows(SAME_DUE_SQL, after.due, after.position, limit);
+  return tied.length === limit ? tied : tied.concat(dueRows(LATER_DUE_SQL, after.due, cutoff, limit - tied.length));
 }
 /** The nearest running deadline, or null when nothing is armed. */
 export function nearestFormDeadline(): string | null {
@@ -134,7 +141,7 @@ export function nearestFormDeadline(): string | null {
 
 /** Write one record; a write also drops a bounded page of closed records past retention. */
 export function writeFormDeadline(record: FormDeadline, now: number): void {
-  const stale = dueRows(dueSql("closed", "<"), new Date(now - FORM_DEADLINE_CLOSED_RETENTION_MS).toISOString(), 32)
+  const stale = dueRows(dueSql("closed", "due < ?"), new Date(now - FORM_DEADLINE_CLOSED_RETENTION_MS).toISOString(), 32)
     .map(row => row.reviewId).filter(id => id !== record.reviewId);
   collection("write")!.boundedPatch(stale.length + 2, tx => {
     for (const id of stale) tx.delete(id);
@@ -176,7 +183,7 @@ export function formTimerEligibility(round: PrototypeReviewRound, task: BoardTas
   if (!round.questions?.length) return refuse("no-questions");
   if (round.questions.some(question => question.options.filter(option => option.recommended).length !== 1)) return refuse("recommendation");
   if (round.nativeAssociation) return refuse("native-association");
-  if (round.questions.some(question => question.skippable === false || question.id === APP_CONNECT_QUESTION || question.id === ISSUE_REPORT_QUESTION_ID)) return refuse("operator-required");
+  if (operatorOnlySeatQuestions(round)) return refuse("operator-required");
   if (isLegatusProject(task?.project ?? round.project)) return refuse("legatus-form");
   if (round.taskId !== null && (!task || runsElsewhere(task))) return refuse("another-installation");
   if (round.decision) return refuse("decided");

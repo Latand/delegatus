@@ -52,7 +52,7 @@ const productionPorts = (): FormDeadlineClockPorts => ({
   world: prototypeWorld,
 });
 
-interface ClockState { ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>>; prunedAt?: number }
+interface ClockState { after?: ReturnType<typeof expiredFormDeadlines>[number]; ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>>; prunedAt?: number }
 const KEY = Symbol.for("delegatus.formDeadlineClock");
 function clock(): ClockState {
   const holder = globalThis as typeof globalThis & { [KEY]?: ClockState };
@@ -115,19 +115,32 @@ export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcom
         await pruneLegatusDecisionLog(ports.now()).catch(error => console.error("[legatus log] prune failed", error instanceof Error ? error.message : String(error)));
       }
       if (!legatusTimerSwitchOn() || !localLegatusSeat()) return results;
-      const due = expiredFormDeadlines(ports.now(), FIRE_PAGE);
-      for (const row of due) {
-        try { results.push({ reviewId: row.reviewId, outcome: await fireFormDeadline(row.reviewId, ports) }); }
-        catch (error) {
-          retry = FORM_DEADLINE_IDLE_POLL_MS;
-          if (!(error instanceof FileTransactionBusyError)) console.error("[form deadline] fire failed", row.reviewId, error instanceof Error ? error.message : String(error));
+      const now = ports.now();
+      const head = expiredFormDeadlines(now, FIRE_PAGE);
+      const firePage = async (rows: typeof head) => {
+        for (const row of rows) {
+          try { results.push({ reviewId: row.reviewId, outcome: await fireFormDeadline(row.reviewId, ports) }); }
+          catch (error) {
+            retry = FORM_DEADLINE_IDLE_POLL_MS;
+            if (!(error instanceof FileTransactionBusyError)) console.error("[form deadline] fire failed", row.reviewId, error instanceof Error ? error.message : String(error));
+          }
         }
-      }
+      };
+      await firePage(head);
       if (results.some(row => row.outcome === "busy")) {
-        // Continue draining a full page that made progress before backing off.
-        retry = due.length === FIRE_PAGE && results.some(row => row.outcome === "decided" || row.outcome === "answered" || row.outcome === "ineligible")
-          ? 0 : BUSY_ROUND_RETRY_MS;
-      }
+        retry = BUSY_ROUND_RETRY_MS;
+        // Retry the earliest locks every pass, and spend one more page on later deadlines.
+        // The implicit rowid suffix of the due index distinguishes equal deadlines.
+        if (head.length === FIRE_PAGE) {
+          const last = head[FIRE_PAGE - 1]!;
+          const after = state.after && (state.after.due > last.due || (state.after.due === last.due && state.after.position > last.position))
+            ? state.after : last;
+          const later = expiredFormDeadlines(now, FIRE_PAGE, after);
+          await firePage(later);
+          state.after = later.length === FIRE_PAGE ? later.at(-1) : undefined;
+          retry = state.after ? 0 : BUSY_ROUND_RETRY_MS;
+        } else state.after = undefined;
+      } else state.after = undefined;
     } catch (error) {
       retry = FORM_DEADLINE_IDLE_POLL_MS;
       console.error("[form deadline] pass failed", error instanceof Error ? error.message : String(error));
@@ -218,5 +231,6 @@ export async function resetFormDeadlineClockForTests(): Promise<void> {
   state.handle = undefined;
   state.ports = undefined;
   state.prunedAt = undefined;
+  state.after = undefined;
   onFormDeadlineChange(() => {});
 }

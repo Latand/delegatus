@@ -16,12 +16,12 @@ import { setFormDeadlineBinding } from "@/lib/mcp/formDeadlineTool";
 import { McpToolRefusal } from "@/lib/mcp/server";
 import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
 import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
-import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { issueReportApprovalForm, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { GET as decisionLogGET } from "@/app/api/legatus/decisions/route";
 import { POST as minePOST } from "@/app/api/legatus/decisions/[id]/mine/route";
 import { decisionsPOST } from "./http";
 import { prototypeWorld, type PrototypeWorld } from "./world";
-import { prototypeDelivery } from "./decision";
+import { decidePrototype, prototypeDelivery } from "./decision";
 import { deliverPrototypeDecision, resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests } from "./deliveryWorker";
 import { decisionLock, findPrototypeRound, publishPrototype } from "./store";
 import { clearSeatRoundsForTests } from "./seatRounds";
@@ -191,6 +191,32 @@ test("only a form Legatus can settle with recommendations alone qualifies for a 
   fs.writeFileSync(path.join(STATE(), "operator-settings.json"), "{not json");
   expect(await refusal(setDeadline(form.id, 30))).toMatchObject({ message: expect.stringContaining("switch-off") });
   expect(readFormDeadline(form.id)).toBeNull();
+});
+
+test("a task can reuse a seat approval question ID for direct and timed recommendations", async () => {
+  const clock = fakeClock();
+  const task = boardTask("task-approval-question");
+  saveTasks([task]);
+  const taskQuestions = questions.map((question, index) => index === 0 ? { ...question, id: ISSUE_REPORT_QUESTION_ID } : question);
+  const publish = (key: string) => publishPrototype({ clientRequestId: key, title: key, questions: taskQuestions }, task.id, { conversationId: SEAT });
+  const direct = (round: PrototypeReviewRound) => decidePrototype({ kind: "legatus", conversationId: LEGATUS, authorize() {} }, round.taskId,
+    { reviewId: round.id, chosen: [], comment: "", skip: true }, world);
+  const first = await publish("Direct task recommendation");
+  expect(direct(first)).toBe(true);
+  const timed = await publish("Timed task recommendation");
+  await setDeadline(timed.id, 5);
+  clock.advance(5 * MINUTE);
+  expect(await fireFormDeadline(timed.id, { ...clock.ports, deliver: async () => {} })).toBe("decided");
+  const answer = findPrototypeRound(task.id, timed.id)?.decision;
+  expect(answer?.answers).toEqual(findPrototypeRound(task.id, first.id)?.decision?.answers);
+  expect(answer?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+
+  const approval = issueReportApprovalForm({ title: "Preview", digest: "a".repeat(64) }, "en");
+  const seat = await seatForm(approval.title, PROJECT, approval.questions);
+  expect(() => direct(seat)).toThrow("Legatus cannot decide this form");
+  expect(await refusal(setDeadline(seat.id, 5))).toMatchObject({ status: 409, message: expect.stringContaining("operator-required") });
+  expect(readFormDeadline(seat.id)).toBeNull();
+  expect(findPrototypeRound(null, seat.id)?.decision).toBeUndefined();
 });
 
 test("set_form_deadline answers only the current Legatus seat, inside 5 minutes to 7 days, never over a cancel", async () => {
@@ -536,6 +562,42 @@ test.each(["retry", "cancel", "extend"] as const)("a held decision lock lets ano
     expect(findPrototypeRound(null, first.id)?.decision).toBeUndefined();
     expect(readFormDeadline(first.id)).toMatchObject(action === "cancel" ? { state: "cancelled" } : { state: "running", at: new Date(NOW + 35 * MINUTE).toISOString() });
   }
+});
+
+test("a full page of held rounds leaves later tied deadlines reachable while all earlier locks remain held", async () => {
+  const clock = fakeClock();
+  const forms: string[] = [];
+  for (let i = 0; i < 34; i++) {
+    const form = await seatForm(`Tied deadline ${i}`);
+    await setDeadline(form.id, 5);
+    forms.push(form.id);
+  }
+  startFormDeadlineClock({ ...clock.ports, deliver: async () => {} });
+  clock.advance(5 * MINUTE);
+  const order = expiredFormDeadlines(Date.now(), forms.length).map(row => row.reviewId);
+  expect(new Set(order)).toEqual(new Set(forms));
+  const held = order.filter((_, i) => i !== 16 && i !== 33);
+  const release = Promise.withResolvers<void>();
+  const locked: string[] = [];
+  const holders = held.map(id => withFileTransaction(decisionLock(id), "hold the earlier round", () => {
+    locked.push(id);
+    return release.promise;
+  }));
+  try {
+    expect(locked).toEqual(held);
+    const first = await clock.elapse();
+    expect(first.filter(row => row.outcome === "decided").map(row => row.reviewId)).toEqual([order[16]!]);
+    expect(findPrototypeRound(null, order[16]!)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+    clock.advance(clock.armed()!.ms);
+    await clock.elapse();
+    expect(findPrototypeRound(null, order[33]!)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+    expect(held.every(id => readFormDeadline(id)?.state === "running")).toBe(true);
+    expect(clock.armed()!.ms).toBeGreaterThan(0);
+    expect(clock.armed()!.ms).toBeLessThanOrEqual(1_000);
+  } finally { release.resolve(); await Promise.all(holders); }
+  clock.advance(clock.armed()!.ms);
+  const retried = [...await clock.elapse(), ...await clock.elapse()];
+  expect(retried.filter(row => row.outcome === "decided").map(row => row.reviewId)).toEqual(held);
 });
 
 test("a slow delivery holds back neither another expired form nor the next re-arm", async () => {

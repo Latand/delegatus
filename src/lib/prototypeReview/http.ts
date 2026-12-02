@@ -8,14 +8,13 @@ import { keysOwnerRequest } from "@/lib/keys/access";
 import { operatorSecretRequests, operatorSecretRequestsAcross } from "@/lib/secretRequests/operatorRead";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { refuseAnonymous, teamActor } from "@/lib/team";
-import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
 import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
-import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
+import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
 import { operatorFormDeadline, type FormDeadlineOperatorAction } from "./formDeadlines";
@@ -306,35 +305,18 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
     }
     if ("deadline" in body) {
       await operatorFormDeadline({ reviewId: body.reviewId, action: body.deadline as FormDeadlineOperatorAction,
-        authorize: formProject => deadlineActorUnderLock(request, key, formProject) });
-    } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
-    else if (decidePrototype(request,taskId,body,world)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
+        authorize: formProject => browserDecisionActor(request, formProject, key) });
+    } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now }, key);
+    else if (decidePrototype(request,taskId,body,world,key)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
     return NextResponse.json(operatorDecisions(key),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/projects/decisions"); }
-}
-
-/** The caller of a timer action, admitted again under the round's decision
-    lock: the wait for that lock can outlast a session, a membership or a
-    project grant, and the form can have moved. Answers the actor to record. */
-function deadlineActorUnderLock(request: NextRequest, project: string, formProject: string | null): { kind: "operator" } | { kind: "member"; memberId: string } {
-  const actor = teamActor(request);
-  if (actor.kind === "anonymous") throw new PrototypeError("sign in required", 401);
-  if (actor.kind !== "operator" && actor.kind !== "member") throw new PrototypeError("only the operator may decide prototypes", 403);
-  if (!directOperatorActivityAuthority(request).ok) throw new PrototypeError("only the operator may decide prototypes", 403);
-  if (formProject === null || canonicalProject(formProject) !== project) throw new PrototypeError("review not found", 404);
-  try { assertWorkspaceProject(request, formProject); }
-  catch (error) {
-    if (error instanceof WorkspaceRefusal) throw new PrototypeError("workspace access denied", 403);
-    throw error;
-  }
-  return actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" };
 }
 
 /** An explicit resend waits for its delivery verdict instead of acknowledging a
  * counter reset. Unknown execution never grants permission to send again. */
 async function retryPrototypeDecision(request: NextRequest, taskId: string | null, reviewId: string,
-  ports: PrototypeDeliveryPorts): Promise<void> {
-  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world)) {
+  ports: PrototypeDeliveryPorts, expectedProject?: string): Promise<void> {
+  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world, expectedProject)) {
     await deliverPrototypeDecision(taskId, reviewId, ports);
     const decision = await withPrototypeState(() => findPrototypeRound(taskId, reviewId)?.decision);
     if (decision?.delivery.state === "uncertain") throw new PrototypeError(

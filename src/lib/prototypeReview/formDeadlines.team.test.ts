@@ -1,4 +1,4 @@
-import { beforeAll, expect, setSystemTime, test } from "bun:test";
+import { beforeAll, expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +15,14 @@ import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { teamStore } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { POST } from "@/app/api/projects/decisions/route";
+import { PUT as settingsPUT } from "@/app/api/operator/settings/route";
+import * as seatAgenda from "@/lib/monitor/seatAgenda";
+import { readOperatorSettings } from "@/lib/operator/settings";
+import { decisionsPOST } from "./http";
+import { decidePrototype, prototypeDelivery } from "./decision";
+import { prototypeWorld } from "./world";
+import { settlePrototypeDeliveriesForTests } from "./deliveryWorker";
+import { findSeatRound, mutateSeatRound } from "./seatRounds";
 import { decisionLock, publishPrototype } from "./store";
 import { readFormDeadline, setFormDeadline } from "./formDeadlines";
 import { questions } from "./questionnaire.fixture";
@@ -61,14 +69,14 @@ async function timedForm(key: string) {
   return form;
 }
 
-/** Hold the round's decision lock until released, and see the queued request's ticket arrive behind it. */
-async function holdDecisionLock(reviewId: string) {
+/** Wait for the next writer to queue behind a held file lock. */
+async function holdWriter(file: string) {
   let release!: () => void;
   let held!: () => void;
   const holding = new Promise<void>(resolve => { held = resolve; });
-  const done = withFileTransaction(decisionLock(reviewId), "prototype decision is busy", () => { held(); return new Promise<void>(resolve => { release = resolve; }); });
+  const done = withFileTransaction(file, "fixture writer is busy", () => { held(); return new Promise<void>(resolve => { release = resolve; }); });
   await holding;
-  const queue = `${decisionLock(reviewId)}.write-locks`;
+  const queue = `${file}.write-locks`;
   return {
     async queued() {
       for (let i = 0; i < 500 && fs.readdirSync(queue).length < 2; i++) await Bun.sleep(10);
@@ -82,7 +90,7 @@ test("a member's queued timer action proceeds while the member still reaches the
   const store = teamStore();
   store.putWorkspaceMember(WORKSPACE, "m_member", "member", "m_owner", AT);
   const form = await timedForm("Queued and still allowed");
-  const lock = await holdDecisionLock(form.id);
+  const lock = await holdWriter(decisionLock(form.id));
   const queued = post({ project: PROJECT, reviewId: form.id, deadline: "cancel" }, cookies.member!);
   await lock.queued();
   await lock.release();
@@ -95,7 +103,7 @@ test("a member's timer action queued behind the decision lock is refused when ac
   store.putWorkspaceMember(WORKSPACE, "m_member", "member", "m_owner", AT);
   const form = await timedForm("Queued then revoked");
   const before = JSON.stringify(readFormDeadline(form.id));
-  const lock = await holdDecisionLock(form.id);
+  const lock = await holdWriter(decisionLock(form.id));
   const queued = post({ project: PROJECT, reviewId: form.id, deadline: "cancel" }, cookies.member!);
   await lock.queued();
   store.removeWorkspaceMember(WORKSPACE, "m_member");
@@ -150,4 +158,74 @@ test("adoption checks the owner's session after SQLite write admission and befor
     expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member", memberId: "m_owner" } }, rule: { id: ruleId, kept: true } });
     expect(rule()).toMatchObject({ keptByOperatorAt: AT });
   } finally { setSystemTime(); }
+});
+
+test("a queued installation switch write rechecks the owner before changing settings or waking Legatus", async () => {
+  const store = teamStore();
+  const session = () => mintSession(store, "m_owner", "claim", { surface: "desktop", browser: "chrome" });
+  const put = (enabled: boolean, value: string) => settingsPUT(new NextRequest("http://localhost/api/operator/settings", {
+    method: "PUT", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${value}` },
+    body: JSON.stringify({ legatusEnabled: enabled }),
+  }));
+  const owner = session();
+  const wake = spyOn(seatAgenda, "notifyLegatus").mockImplementation(() => {});
+  try {
+    expect((await put(false, owner.value)).status).toBe(200);
+    const before = readOperatorSettings();
+    const lock = await holdWriter(path.join(process.env.LLV_STATE_DIR!, "operator-settings.json"));
+    const waiting = put(true, owner.value);
+    try {
+      await lock.queued();
+      expect(store.revokeSession(owner.session.id, AT)).toBe(true);
+    } finally { await lock.release(); }
+    expect((await waiting).status).toBe(403);
+    expect(readOperatorSettings()).toEqual(before);
+    expect(wake).not.toHaveBeenCalled();
+    expect((await put(true, session().value)).status).toBe(200);
+    expect(readOperatorSettings().legatus).toMatchObject({ enabled: true, changedBy: { kind: "member", memberId: "m_owner" } });
+    expect(wake).toHaveBeenCalledTimes(1);
+  } finally { wake.mockRestore(); }
+});
+
+test.each(["answer", "retry"] as const)("a %s requires a live session and project grant when the round changes", async action => {
+  const form = await timedForm(`Decision admission ${action}`);
+  const world = { ...prototypeWorld, orchestrator: () => SEAT };
+  const initial = { reviewId: form.id, chosen: [], comment: "", skip: true as const };
+  decidePrototype({ kind: "legatus", conversationId: LEGATUS, authorize() {} }, null, initial, world);
+  mutateSeatRound(form.id, round => { round.decision!.delivery.failures = 3; });
+  const saved = () => findSeatRound(form.id)!.decision!;
+  const before = structuredClone(saved());
+  const store = teamStore();
+  const send = spyOn(prototypeDelivery, "send").mockResolvedValue({ state: "sent" });
+  try {
+    for (const change of ["revoke", "remove-project", "live"] as const) {
+      store.putWorkspaceMember(WORKSPACE, "m_member", "member", "m_owner", AT);
+      const member = mintSession(store, "m_member", "claim", { surface: "desktop", browser: "chrome" });
+      const body = action === "retry" ? { reviewId: form.id, retry: true } : { ...initial, comment: "Confirmed." };
+      const request = new NextRequest("http://localhost/api/projects/decisions", {
+        method: "POST", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${member.value}` },
+        body: JSON.stringify({ ...body, project: PROJECT }),
+      });
+      const json = request.json.bind(request);
+      request.json = async () => {
+        const payload = await json();
+        if (change === "revoke") expect(store.revokeSession(member.session.id, AT)).toBe(true);
+        if (change === "remove-project") store.removeWorkspaceMember(WORKSPACE, "m_member");
+        return payload;
+      };
+      const response = await decisionsPOST(request, world);
+      await settlePrototypeDeliveriesForTests();
+      if (change === "live") {
+        expect(response.status).toBe(200);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(saved().revision).toBe(action === "answer" ? 2 : 1);
+        expect(saved().delivery.state).toBe("sent");
+        expect(saved().decidedBy).toEqual(action === "answer" ? { kind: "member", memberId: "m_member" } : before.decidedBy);
+      } else {
+        expect(response.status).toBe(change === "revoke" ? 401 : 403);
+        expect(saved()).toEqual(before);
+        expect(send).not.toHaveBeenCalled();
+      }
+    }
+  } finally { send.mockRestore(); }
 });
