@@ -1221,7 +1221,7 @@ async function questionProjects() {
 }
 async function captureDirectives() {
   const structured = await import("@/lib/runtime/structuredMessageDelivery");
-  const sent: Array<{ conversationId?: string; clientMessageId?: string; text: string; origin?: unknown }> = [];
+  const sent: import("@/lib/runtime/structuredMessageDelivery").StructuredMessageRequest[] = [];
   const spy = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
     message.admissionGuard?.();
     sent.push(message);
