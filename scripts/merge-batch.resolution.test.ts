@@ -1,13 +1,16 @@
-import { expect, test } from "bun:test";
+import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { report, GATE_SLOT, batchMessage, touchedTests, noticePrs, git, MergeBatch, requiredVerdict, nextRefresh, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner } from "./merge-batch";
+import { join } from "node:path";
+import { report, GATE_SLOT, batchMessage, touchedTests, noticePrs, requiredVerdict, nextRefresh, MAX_REQUIRED_CHECK_POLLS, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
 import { bindMergerContract } from "../src/lib/pipelines/mergerContract.fixture";
-import { fixture, landingFixture, seedTrustedPrivacyFiles, site, successfulCommand, trustedPrivacyRunner, installMergeBatchFixtures } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, seedTrustedPrivacyFiles, successfulCommand, trustedPrivacyRunner } from "./merge-batch.fixture";
 
-installMergeBatchFixtures();
+afterEach(cleanupBatchFixtures);
+let restoreGateLocks: () => void;
+beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
+afterAll(() => restoreGateLocks());
 
 test("a deferred conflict only fast-forwards its original branch after landing, then needs independent review", async () => {
   const resolutionCandidates: string[] = [];
@@ -29,7 +32,7 @@ test("a deferred conflict only fast-forwards its original branch after landing, 
   const sha = state.rows[1]!.resolution!;
   expect(git(work, ["rev-list", "--parents", "-n", "1", sha]).split(" ")).toHaveLength(3);
   expect(git(work, ["ls-remote", "origin", "refs/heads/topic-13"])).toContain(sha);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(git(work, ["show", "--remerge-diff", "--format=", sha])).toContain("second resolved");
 });
 
@@ -91,66 +94,13 @@ test.each(["same repository", "case folded without suffix", "foreign repository"
     expect(existsSync(join(contract.receipt, "refused"))).toBe(false);
     expect(await contract.settle()).toBeNull();
     expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(laneHead);
-    expect(f.calls.filter(args => args[1] === "merge")).toHaveLength(1);
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
     rmSync(contract.receipt, { recursive: true, force: true });
   }
-});
-
-test("required checks must all finish green; optional failures do not hold a batch", () => {
-  expect(requiredVerdict(["privacy"], [{ name: "optional", conclusion: "FAILURE", status: "COMPLETED" }])).toBe("pending");
-  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "IN_PROGRESS" }])).toBe("pending");
-  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "COMPLETED" }, { name: "optional", conclusion: "FAILURE" }])).toBe("green");
-  expect(requiredVerdict(["privacy"], [{ context: "privacy", state: "FAILURE" }])).toBe("red");
-  expect([0, 1, 2].map(nextRefresh)).toEqual([1, 2, 3]);
-  expect(() => nextRefresh(3)).toThrow("three");
-  expect(MAX_REQUIRED_CHECK_POLLS).toBe(240);
-});
-
-test("commit messages deduplicate machine credit and refuse forged human trailers", () => {
-  expect(batchMessage(12, "Feature", "Summary.\n\nMore detail", [
-    { name: "Tool", email: "noreply@example.test", message: "Co-Authored-By: Tool <noreply@example.test>" },
-    { name: "Contributor", email: ["fixture", "users.noreply.github.com"].join("@"), message: "" },
-  ])).toBe("Feature (#12)\n\nSummary.\n\nCo-Authored-By: Tool <noreply@example.test>\n");
-  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: `Co-Authored-By: Contributor <${["fixture", "users.noreply.github.com"].join("@")}>` }])).toThrow();
-  expect(batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: "Signed-Off-By: Tool <noreply@example.test>" }])).toContain("Signed-Off-By: Tool <noreply@example.test>");
-  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: `Signed-Off-By: Fixture <${["synthetic-person", "invalid.example"].join("@")}>` }])).toThrow();
-});
-
-test("touched tests are existing files, with TSX siblings and no directories", () => {
-  const files = new Set(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
-  expect(touchedTests(["src/a.ts", "src/b.tsx", "src/c.test.ts", "src"], (file) => files.has(file)))
-    .toEqual(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
-});
-
-test("gate notices require unique path ownership or an attributed changed line", () => {
-  const commits = [
-    { number: 12, commit: "a".repeat(40), paths: ["src/a.ts"] },
-    { number: 13, commit: "b".repeat(40), paths: ["src/a.ts", "src/b.ts"] },
-  ];
-  expect(noticePrs("merge_boundary: aaaaaaaaaaaa author identity composes an attributable Co-Authored-By trailer (address withheld)", commits)).toEqual([12]);
-  const lineDigest = createHash("sha256").update("src/a.ts").digest("hex");
-  const fileDigest = createHash("sha256").update("src/b.ts").digest("hex");
-  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits, () => "b".repeat(40))).toEqual([13]);
-  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits)).toEqual([]);
-  expect(noticePrs(`file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
-  expect(noticePrs("file: src/a.ts:12: email_address", commits, () => "b".repeat(40))).toEqual([]);
-  expect(noticePrs("file: attack\nfile: src/a.ts:12 known_value\nprobe.txt", commits, () => "b".repeat(40))).toEqual([]);
-  expect(noticePrs("random log bbbbbbbbbbbb not a diagnostic", commits)).toEqual([]);
-  expect(noticePrs(`commit_message: ${"b".repeat(12)} message injected`, commits)).toEqual([]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12.123Z commit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([13]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
-  expect(noticePrs(`privacy\tScan\tnot-a-timestamp\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
-  expect(noticePrs("all checks failed", commits)).toEqual([]);
-  expect(noticePrs("error: longsrc/b.tsuffix", commits)).toEqual([]);
-  expect(noticePrs("git checkout " + "b".repeat(40) + "\ngit diff -- src/b.ts\ninfrastructure failed", commits)).toEqual([]);
 });
 
 test("deferred resolutions run their own touched tests and block a failed resolution", async () => {
@@ -328,3 +278,65 @@ for (const mainCase of ["absent", "unreported", "skipped"] as const) {
     expect(git(work, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(conflict);
   }, 60_000);
 }
+
+test("required checks must all finish green; optional failures do not hold a batch", () => {
+  expect(requiredVerdict(["privacy"], [{ name: "optional", conclusion: "FAILURE", status: "COMPLETED" }])).toBe("pending");
+  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "IN_PROGRESS" }])).toBe("pending");
+  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "COMPLETED" }, { name: "optional", conclusion: "FAILURE" }])).toBe("green");
+  expect(requiredVerdict(["privacy"], [{ context: "privacy", state: "FAILURE" }])).toBe("red");
+  expect([0, 1, 2].map(nextRefresh)).toEqual([1, 2, 3]);
+  expect(() => nextRefresh(3)).toThrow("three");
+  expect(MAX_REQUIRED_CHECK_POLLS).toBe(240);
+});
+
+test("commit messages deduplicate machine credit and refuse forged human trailers", () => {
+  expect(batchMessage(12, "Feature", "Summary.\n\nMore detail", [
+    { name: "Tool", email: "noreply@example.test", message: "Co-Authored-By: Tool <noreply@example.test>" },
+    { name: "Contributor", email: ["fixture", "users.noreply.github.com"].join("@"), message: "" },
+  ])).toBe("Feature (#12)\n\nSummary.\n\nCo-Authored-By: Tool <noreply@example.test>\n");
+  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
+    message: `Co-Authored-By: Contributor <${["fixture", "users.noreply.github.com"].join("@")}>` }])).toThrow();
+  expect(batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
+    message: "Signed-Off-By: Tool <noreply@example.test>" }])).toContain("Signed-Off-By: Tool <noreply@example.test>");
+  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
+    message: `Signed-Off-By: Fixture <${["synthetic-person", "invalid.example"].join("@")}>` }])).toThrow();
+});
+
+test("touched tests are existing files, with TSX siblings and no directories", () => {
+  const files = new Set(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
+  expect(touchedTests(["src/a.ts", "src/b.tsx", "src/c.test.ts", "src"], (file) => files.has(file)))
+    .toEqual(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
+});
+
+test("gate notices require unique path ownership or an attributed changed line", () => {
+  const commits = [
+    { number: 12, commit: "a".repeat(40), paths: ["src/a.ts"] },
+    { number: 13, commit: "b".repeat(40), paths: ["src/a.ts", "src/b.ts"] },
+  ];
+  expect(noticePrs("merge_boundary: aaaaaaaaaaaa author identity composes an attributable Co-Authored-By trailer (address withheld)", commits)).toEqual([12]);
+  const lineDigest = createHash("sha256").update("src/a.ts").digest("hex");
+  const fileDigest = createHash("sha256").update("src/b.ts").digest("hex");
+  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits, () => "b".repeat(40))).toEqual([13]);
+  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits)).toEqual([]);
+  expect(noticePrs(`file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
+  expect(noticePrs("file: src/a.ts:12: email_address", commits, () => "b".repeat(40))).toEqual([]);
+  expect(noticePrs("file: attack\nfile: src/a.ts:12 known_value\nprobe.txt", commits, () => "b".repeat(40))).toEqual([]);
+  expect(noticePrs("random log bbbbbbbbbbbb not a diagnostic", commits)).toEqual([]);
+  expect(noticePrs(`commit_message: ${"b".repeat(12)} message injected`, commits)).toEqual([]);
+  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12.123Z commit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([13]);
+  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
+  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
+  expect(noticePrs(`privacy\tScan\tnot-a-timestamp\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
+  expect(noticePrs("all checks failed", commits)).toEqual([]);
+  expect(noticePrs("error: longsrc/b.tsuffix", commits)).toEqual([]);
+  expect(noticePrs("git checkout " + "b".repeat(40) + "\ngit diff -- src/b.ts\ninfrastructure failed", commits)).toEqual([]);
+});
+
+
+test("batch commit subjects and copied summaries use publication prose", () => {
+  expect(batchMessage(12, "Виправити публікацію", "Fix GitHub publication text", []))
+    .toBe("Fix GitHub publication text (#12)\n\nFix GitHub publication text\n");
+  const message = batchMessage(12, "Виправити публікацію", "Виправлено публікацію", []);
+  expect(message).toStartWith("Implement project changes (#12)");
+  expect(message).not.toContain("публікацію");
+});
