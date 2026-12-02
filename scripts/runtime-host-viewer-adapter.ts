@@ -79,8 +79,8 @@ import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtim
 import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
 import { measureLocalCandidateState } from "./candidate-state-rehearsal";
 import {
-  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows,
-  type CandidateHandoffCensus,
+  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, isHandoffEpochMap, readCandidateHandoffRows,
+  retiredHandoffHosts, type CandidateHandoffFence,
 } from "../src/runtime-host/candidateLiveHandoff";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import type { McpHealthProbeAdmissionConsumer } from "../src/runtime-host/mcpHealthProbeAdmissionChannel";
@@ -878,39 +878,31 @@ function handoffRows(release: ViewerReleaseIdentity, selection: Parameters<typeo
 
 interface LiveHandoffRecord {
   revision: string;
-  census: CandidateHandoffCensus;
+  census: CandidateHandoffFence;
   fenced: boolean;
+  fenceEpoch?: number;
+  predecessor?: ViewerReleaseIdentity | null;
 }
 
 function readHandoff(candidate: ViewerReleaseIdentity): LiveHandoffRecord | null {
   const file = handoffFile(candidate.container);
-  if (!fs.existsSync(file)) return null;
-  const value = JSON.parse(fs.readFileSync(file, "utf8")) as LiveHandoffRecord;
-  if (value.revision !== candidate.revision || typeof value.fenced !== "boolean" || !value.census || Array.isArray(value.census)
-    || typeof value.census !== "object" || Object.values(value.census).some(epoch => !Number.isSafeInteger(epoch) || epoch < 0)) {
+  if (!fs.statSync(file, { throwIfNoEntry: false })) return null;
+  const value = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (value.revision !== candidate.revision || typeof value.fenced !== "boolean"
+    || (value.fenceEpoch !== undefined && (!Number.isSafeInteger(value.fenceEpoch) || value.fenceEpoch < 1))) {
     throw new Error("the saved host census does not match this release");
   }
-  return value;
-}
-
-async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise<NonNullable<NonNullable<ViewerHealthEvidence["localChecks"]>["handoff"]>> {
-  try {
-    const record = readHandoff(candidate);
-    if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
-    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
-    const authority = readHotStateAuthority(stateDir);
-    const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
-    const rows = handoffRows(candidate, { purpose: "adoption" });
-    const report = candidateHandoffAdopted(record.census, rows, (claimOwner, process) => {
-      const claimant = structuredClaimIdentity(claimOwner);
-      return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
-        && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
-    });
-    const ok = report.completed === report.total;
-    return { ...report, ok, ...(ok ? {} : { detail: `live-work handoff incomplete: adopted ${report.completed} of ${report.total} live hosts` }) };
-  } catch (error) {
-    return { completed: null, total: null, ok: false, detail: `live-work handoff incomplete: ${error instanceof Error ? error.message : "census unavailable"}` };
+  // A previous controller stored one epoch map. Every one of its keys still owes adoption.
+  if (value.predecessor === undefined && value.fenceEpoch === undefined && isHandoffEpochMap(value.census)) {
+    return { ...value, census: { hosts: value.census, pendingMarkers: {} } };
   }
+  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)) {
+    throw new Error("the saved host census is unreadable");
+  }
+  const predecessor = value.predecessor === null ? null : release(value.predecessor);
+  if (value.fenced && predecessor?.hotStateBackend === HOT_STATE_BACKEND && predecessor.revision !== candidate.revision
+    && value.fenceEpoch === undefined) throw new Error("the saved host census has no promotion epoch");
+  return { ...value, predecessor };
 }
 
 async function verifyViewer(
@@ -1229,13 +1221,7 @@ async function verify(
   }
   /* The promoted check reads the release that is already serving; the host
      rehearsal belongs to the candidate, before anything is switched. */
-  if (promoted) {
-    const handoff = candidate.artifactEvidence === true ? await verifyCandidateHandoff(candidate) : null;
-    return { ...viewer, mcpRuntime, ok: handoff?.ok !== false,
-      ...(handoff ? { localChecks: { handoff } } : {}),
-      ...(handoff?.ok === false ? { detail: handoff.detail } : {}),
-    };
-  }
+  if (promoted) return { ...viewer, mcpRuntime };
   const runtimeHost = await rehearseCandidateRuntimeHost(candidate, options.reportPhase);
   if (runtimeHost.ok) options.reportPhase?.("rehearsing candidate pipeline provisioning");
   const provisioning = runtimeHost.ok ? await rehearseCandidateProvisioning(candidate).catch(() => ({ ok: false })) : null;
@@ -1434,7 +1420,7 @@ function switchTarget(
   fallbackRuntime?: ViewerMcpRuntimeIdentity,
   fence?: HotStateAuthority | null,
   phase?: (value: string) => void,
-  rollbackBoundary?: Pick<ViewerReleaseSwitchIntent, "previousTarget" | "previousAuthority">,
+  expectedBoundary?: Pick<ViewerReleaseSwitchIntent, "previousTarget" | "previousAuthority">,
 ): { publication: ViewerMcpRuntimePublicationEvidence; authority: HotStateAuthority | null } {
   const runtime = target.mcpRuntime ?? fallbackRuntime;
   if (!runtime) throw new Error("release MCP runtime identity is missing");
@@ -1443,9 +1429,10 @@ function switchTarget(
   }
   const currentTarget = readCurrentRelease();
   const previousAuthority = readHotStateAuthority(stateDir);
-  if (rollbackBoundary) {
-    if (JSON.stringify(currentTarget) !== JSON.stringify(rollbackBoundary.previousTarget)) throw new Error("rollback target changed before restore");
-    if (!sameAuthority(previousAuthority, rollbackBoundary.previousAuthority)) throw new Error("rollback authority changed before restore");
+  const direction = action === "restore" ? "rollback" : "promotion";
+  if (expectedBoundary) {
+    if (JSON.stringify(currentTarget) !== JSON.stringify(expectedBoundary.previousTarget)) throw new Error(`${direction} target changed before ${action}`);
+    if (!sameAuthority(previousAuthority, expectedBoundary.previousAuthority)) throw new Error(`${direction} authority changed before ${action}`);
   }
   const sameRelease = currentTarget?.revision === target.revision
     && currentTarget.endpoint === target.endpoint && authorityMatchesRelease(previousAuthority, target);
@@ -1497,13 +1484,13 @@ function switchTarget(
           && previousAuthority.releaseRevision === currentTarget?.revision;
         transitionAuthority = publishHotStateAuthority(stateDir,
           acknowledgedFence || previousSqliteWriter ? "sqlite" : "preparing", target.revision,
-          acknowledgedFence ? { checkpoint: fence!.checkpoint } : {});
+          { ...(acknowledgedFence ? { checkpoint: fence!.checkpoint } : {}), ...(expectedBoundary ? { expectedCurrent: previousAuthority } : {}) });
       } else if (target.hotStateBackend !== HOT_STATE_BACKEND) {
         transitionAuthority = publishHotStateAuthority(
           stateDir,
           "legacy",
           target.revision,
-          fence?.checkpoint ? { checkpoint: fence.checkpoint } : {},
+          { ...(fence?.checkpoint ? { checkpoint: fence.checkpoint } : {}), ...(expectedBoundary ? { expectedCurrent: previousAuthority } : {}) },
         );
       }
     }
@@ -1511,11 +1498,11 @@ function switchTarget(
       && process.env.NODE_ENV === "test"
       && process.env.LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY === "1") process.exit(86);
     phase?.("publishing the Viewer release target");
-    if (rollbackBoundary) {
+    if (expectedBoundary) {
       if (!sameAuthority(readHotStateAuthority(stateDir), transitionAuthority ?? previousAuthority)) {
-        throw new Error("rollback authority changed before target publication");
+        throw new Error(`${direction} authority changed before target publication`);
       }
-      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) throw new Error("rollback target changed before publication");
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) throw new Error(`${direction} target changed before publication`);
     }
     targetWriteAttempted = true;
     writeReleaseTarget(targetFile, target);
@@ -1821,24 +1808,51 @@ async function promoteTarget(
   // a journal already at "promoting".
   await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
+  const initialAuthority = candidate.artifactEvidence === true ? readHotStateAuthority(stateDir) : null;
+  const published = !!current && releasesEqual(current, candidate);
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
+  if (candidate.artifactEvidence === true && current?.hotStateBackend === HOT_STATE_BACKEND
+    && current.revision === candidate.revision && !published) {
+    throw new Error("a different container at the same revision has no distinct SQLite promotion fence");
+  }
   if (candidate.artifactEvidence === true && !handoff) {
-    if (current && releasesEqual(current, candidate)) throw new Error("live-work handoff census is missing after publication");
-    const census = current ? candidateHandoffCensus(handoffRows(current, { purpose: "census" }), processIdentityStatus) : {};
-    handoff = { revision: candidate.revision, census, fenced: false };
+    if (published) throw new Error("live-work handoff census is missing after publication");
+    const empty = { hosts: {}, pendingMarkers: {} };
+    const claimOwner = initialAuthority?.activationOwner && initialAuthority.releaseRevision === current?.revision
+      ? `structured-host:${JSON.stringify(initialAuthority.activationOwner)}` : undefined;
+    const census = current ? candidateHandoffAtFence(
+      empty, handoffRows(current, { purpose: "census", claimOwner }), processIdentityStatus, {}, claimOwner,
+    ) : empty;
+    handoff = { revision: candidate.revision, predecessor: current, census, fenced: false };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
+  if (handoff?.predecessor !== undefined && !(handoff.fenced && published)
+    && !targetMatches(handoff.predecessor, current)) throw new Error("the predecessor changed after the host census");
   phase("fencing the current SQLite release");
   const fence = current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
-  if (handoff && !handoff.fenced) {
-    const census = current ? candidateHandoffAtFence(
-      handoff.census, handoffRows(current, { purpose: "census", includeCold: Object.keys(handoff.census) }), processIdentityStatus,
-    ) : handoff.census;
-    writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
+  if (handoff && current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
+    && (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint)) {
+    throw new Error("the predecessor has no acknowledged host census fence");
   }
-  const { publication } = switchTarget(candidate, "activate", undefined, fence, phase);
+  if (handoff && (!handoff.fenced || (handoff.predecessor === undefined && !published))) {
+    if (published) throw new Error("the host census was not fenced before publication");
+    const retired = fence?.mode === "fencing" ? retiredHandoffHosts(stateDir, fence) : {};
+    const claimOwner = fence?.mode === "fencing" && fence.activationOwner ? `structured-host:${JSON.stringify(fence.activationOwner)}` : undefined;
+    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers), ...Object.keys(retired)])];
+    const census = current ? candidateHandoffAtFence(
+      handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }), processIdentityStatus, retired, claimOwner,
+    ) : handoff.census;
+    handoff = { ...handoff, predecessor: current, census, fenced: true, ...(fence?.mode === "fencing" ? { fenceEpoch: fence.epoch } : {}) };
+    writeDurableJson(handoffFile(candidate.container), handoff);
+  }
+  if (handoff?.fenceEpoch !== undefined && !published
+    && (fence?.mode !== "fencing" || fence.epoch !== handoff.fenceEpoch)) {
+    throw new Error("the saved host census belongs to another promotion fence");
+  }
+  const { publication } = switchTarget(candidate, "activate", undefined, fence, phase,
+    handoff ? { previousTarget: current, previousAuthority: fence ?? initialAuthority } : undefined);
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
      deployment journal keeps it even when the promote finishes between two
@@ -2053,19 +2067,50 @@ async function main(): Promise<unknown> {
     reportAdapterPhase(action, promotedViewerReadinessPhase(null));
     const candidate = release(input.candidate);
     const healthProbe = await delegatedHealthProbeAdmission(healthProbeCapability);
-    while (true) {
-      // Each MCP attempt consumes its admission. Retrying readiness needs a
-      // fresh child admission after the host delegation was authenticated.
-      const admissions = healthProbe ? new McpHealthProbeAdmissions() : null;
-      const health = await verify(candidate, stableEndpoint, {
-        expectedAssetsEndpoint: candidate.endpoint,
-        reportPhase: (phase) => reportAdapterPhase(action, phase),
-        ...(admissions ? { healthProbeCapability: admissions.issue(), healthProbeAdmissions: admissions } : {}),
-      });
-      if (health.ok || !health.processReady || health.localChecks?.handoff?.ok === false) return health;
-      reportAdapterPhase(action, "waiting for promoted MCP readiness");
-      await Bun.sleep(1_000);
-    }
+    const reportPhase = (phase: string) => reportAdapterPhase(action, phase);
+    const ready = async () => {
+      while (true) {
+        const admissions = healthProbe ? new McpHealthProbeAdmissions() : null;
+        const health = await verify(candidate, stableEndpoint, {
+          expectedAssetsEndpoint: candidate.endpoint, reportPhase,
+          ...(admissions ? { healthProbeCapability: admissions.issue(), healthProbeAdmissions: admissions } : {}),
+        });
+        if (health.ok || !health.processReady) return health;
+        reportPhase("waiting for promoted MCP readiness");
+        await Bun.sleep(1_000);
+      }
+    };
+    if (candidate.artifactEvidence !== true) return ready();
+    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
+    let record: LiveHandoffRecord | null = null;
+    return awaitPromotedHandoff(ready, poll => {
+      record ??= readHandoff(candidate);
+      if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
+      if (record.predecessor === undefined && candidate.hotStateBackend === HOT_STATE_BACKEND) {
+        throw new Error("the legacy host census cannot identify the published SQLite fence");
+      }
+      const authority = readHotStateAuthority(stateDir);
+      if (!releasesEqual(readTarget(), candidate) || (record.fenceEpoch !== undefined
+        && (authority?.releaseRevision !== candidate.revision || authority.epoch !== record.fenceEpoch + 1))) {
+        throw new Error("the active release differs from the fenced handoff");
+      }
+      const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
+      if (record.fenceEpoch !== undefined && candidate.hotStateBackend === HOT_STATE_BACKEND
+        && (!owner || processIdentityStatus(owner) !== "alive")) throw new Error("the promoted activation owner is unavailable");
+      const pollKeys = poll ? [...Object.keys(record.census.hosts), ...Object.keys(record.census.pendingMarkers)] : undefined;
+      const rows = handoffRows(candidate, { purpose: "adoption", pollKeys });
+      const owns = (claimOwner: string, process: Parameters<typeof processIdentityStatus>[0]) => {
+        const claimant = structuredClaimIdentity(claimOwner);
+        return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
+          && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
+      };
+      const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
+      const markers = candidateHandoffAdopted(record.census.pendingMarkers, rows, owns);
+      if (!sameAuthority(readHotStateAuthority(stateDir), authority) || !releasesEqual(readTarget(), candidate)) {
+        throw new Error("the active release changed while verifying handoff");
+      }
+      return { hosts, markers };
+    }, reportPhase, () => Bun.sleep(5_000));
   }
   if (action === "candidate-log") return candidateContainerLog(release(input.candidate).container, 200);
   if (action === "rollback") {

@@ -1085,6 +1085,50 @@ exit 1
   expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
 });
 
+test("promotion recovers a legacy census and reopens its fixed obligations after publication", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), hotStateBackend: undefined, artifactEvidence: true };
+  const incumbent = { ...release, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+exit 1
+`;
+  const promote = () => runAction({ action: "promote", input: { candidate }, sandbox, preserveSandbox: true,
+    snapshots: [incumbent.container], dockerScript });
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { legacy: 4 }, fenced: false }));
+    fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(incumbent));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)").run("old", JSON.stringify({
+        claimEpoch: 8, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const first = await promote();
+    expect(first.code, first.stderr).toBe(0);
+    const saved = fs.readFileSync(`${evidence}.handoff.json`, "utf8");
+    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: { old: 8 } } });
+    const recovered = await promote();
+    expect(recovered.code, recovered.stderr).toBe(0);
+    expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ ...JSON.parse(saved), census: { hosts: {} } }));
+    const refused = await promote();
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("saved host census is unreadable");
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
+});
+
 test("SQLite promotion waits for completed runtime activation", async () => {
   const candidate = {
     ...release,

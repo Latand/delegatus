@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows } from "./candidateLiveHandoff";
+import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows } from "./candidateLiveHandoff";
 
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-handoff-"));
@@ -35,11 +36,11 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     put("joined", 1, null, 12);
     put("first", 2, null, 10, 4);
     put("ended", 7, null, 11, 7);
-    const census = candidateHandoffAtFence(initial, read(), row => row.pid === 11 ? "dead" : "alive");
-    expect(census).toEqual({ first: 4, joined: 1, ended: 7 });
+    const census = candidateHandoffAtFence({ hosts: initial, pendingMarkers: {} }, read(), row => row.pid === 11 ? "dead" : "alive");
+    expect(census).toEqual({ hosts: { first: 4, joined: 1 }, pendingMarkers: { ended: 7 } });
     const verifyRows = () => readCandidateHandoffRows(directory, sqlite, { purpose: "adoption" });
     const owns = (owner: string, process: { pid: number }) => owner === "successor" && process.pid !== 11;
-    const report = () => candidateHandoffAdopted(census, verifyRows(), owns);
+    const report = () => candidateHandoffAdopted({ ...census.hosts, ...census.pendingMarkers }, verifyRows(), owns);
     expect(report()).toEqual({ total: 3, completed: 0 });
     put("another", 2, "successor", 14);
     put("first", 4, "successor", 10);
@@ -146,11 +147,109 @@ test("cold rows can raise the fence epoch and only hot claims can complete adopt
       status: "idle", claimOwner: "successor", claimEpoch: 7, pendingAction: null,
       structuredHost: { writerClaimEpoch: 7, process: { pid: 17, startIdentity: "fixture-start", bootEpoch: "fixture-boot" } },
     }));
-    const expected = candidateHandoffAtFence({ [key]: 3 }, readCandidateHandoffRows(directory, true, { purpose: "census", includeCold: [key] }), () => "alive");
-    expect(expected[key]).toBe(7);
+    const expected = candidateHandoffAtFence({ hosts: { [key]: 3 }, pendingMarkers: {} }, readCandidateHandoffRows(directory, true, { purpose: "census", includeCold: [key] }), () => "alive");
+    expect(expected.hosts[key]).toBe(7);
     const report = () => candidateHandoffAdopted({ [key]: 3 }, readCandidateHandoffRows(directory, true, { purpose: "adoption" }), () => true);
     expect(report()).toEqual({ total: 1, completed: 0 });
     db.exec("INSERT INTO registry_hot_rows SELECT * FROM cold_rows");
     expect(report()).toEqual({ total: 1, completed: 1 });
   } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("only the matching retirement boundary adds processless hosts to the promotion census", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-retirement-"));
+  const owner = { pid: 12, startIdentity: "fixture-start", bootEpoch: "fixture-boot" };
+  const fence: HotStateAuthority = {
+    mode: "fencing", schemaVersion: 1, epoch: 5, updatedAt: "2026-01-01T00:00:00Z", releaseRevision: "a".repeat(40),
+    activationOwner: owner, checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+  };
+  const host = { key: { engine: "codex", sessionId: "released" }, claimOwner: `structured-host:${JSON.stringify(owner)}`, process: null, claimEpoch: 7 };
+  const report = { version: 1, epoch: fence.epoch, revision: fence.releaseRevision, activationOwner: owner, hosts: [host], deliveries: [], launches: [] };
+  const filename = path.join(directory, "deployments", "retirement-5.json");
+  try {
+    fs.mkdirSync(path.dirname(filename));
+    expect(retiredHandoffHosts(directory, fence)).toEqual({});
+    fs.writeFileSync(filename, JSON.stringify(report));
+    const released = retiredHandoffHosts(directory, fence);
+    const before = { hosts: {}, pendingMarkers: { "codex:released": 6, "codex:old": 2, "codex:pending": 4 } };
+    const census = candidateHandoffAtFence(before, new Map(), () => "dead", released);
+    expect(census).toEqual({ hosts: { "codex:released": 7 }, pendingMarkers: { "codex:old": 2, "codex:pending": 4 } });
+    for (const mismatch of [{ epoch: 4 }, { revision: "b".repeat(40) }, { activationOwner: { ...owner, bootEpoch: "older" } },
+      { hosts: [{ ...host, claimOwner: "other" }] }, { hosts: [{ ...host, claimEpoch: -1 }] }]) {
+      fs.writeFileSync(filename, JSON.stringify({ ...report, ...mismatch }));
+      expect(() => retiredHandoffHosts(directory, fence)).toThrow();
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("an old marker alone cannot add a host or erase an unproved obligation at the fence", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-markers-"));
+  const db = new Database(path.join(directory, "agent-registry.sqlite"));
+  try {
+    db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+    const put = db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)");
+    for (const [key, turn] of [["old-quiet", null], ["old-busy", "owed-turn"]] as const) {
+      put.run(key, JSON.stringify({ status: "dead", pendingAction: "handoff", claimEpoch: 3, claimOwner: null,
+        structuredHost: { process: null, activeTurnRef: turn, releaseHandoffClaimEpoch: 2 } }));
+    }
+    put.run("spawn", JSON.stringify({ status: "dead", pendingAction: "spawn", claimEpoch: 5, claimOwner: "incumbent" }));
+    const read = () => readCandidateHandoffRows(directory, true, { purpose: "census", claimOwner: "incumbent" });
+    const initial = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), () => "dead", {}, "incumbent");
+    db.exec("DELETE FROM registry_hot_rows");
+    const fenced = candidateHandoffAtFence(initial, read(), () => "dead");
+    expect(fenced).toEqual({ hosts: { spawn: 5 }, pendingMarkers: { "old-busy": 3, "old-quiet": 3 } });
+    expect(candidateHandoffAdopted(fenced.pendingMarkers, read(), () => true)).toEqual({ total: 2, completed: 0 });
+  } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+const readyHealth = {
+  checkedAt: "2026-01-01T00:00:00Z", endpoint: "fixture", processReady: true, rootStatus: 200,
+  authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: true,
+};
+
+test.each(["success", "lost-health", "unreadable-neighbor", "listener-timeout"] as const)(
+  "ready web and MCP probes precede a late claim and fresh complete verification (%s)", async scenario => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-wait-"));
+    const db = new Database(path.join(directory, "agent-registry.sqlite"));
+    const reads: boolean[] = [];
+    const phases: string[] = [];
+    let probes = 0;
+    let waits = 0;
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      const put = db.query("INSERT OR REPLACE INTO registry_hot_rows VALUES ('entries', ?, ?)");
+      const claim = (key: string, ready: boolean) => put.run(key, JSON.stringify({
+        claimEpoch: 3, claimOwner: "successor", pendingAction: null, status: "idle",
+        structuredHost: { writerClaimEpoch: 3, process: ready ? { pid: 23, startIdentity: "fixture", bootEpoch: "fixture-boot" } : null },
+      }));
+      claim("listener", false);
+      const run = awaitPromotedHandoff(async () => {
+        probes++;
+        if (probes === 2 && scenario === "unreadable-neighbor") put.run("neighbor", "{");
+        return { ...readyHealth, ok: probes === 1 || scenario !== "lost-health" };
+      }, poll => {
+        reads.push(poll);
+        const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", pollKeys: poll ? ["first", "listener"] : undefined });
+        const hosts = candidateHandoffAdopted({ first: 1, listener: 2 }, rows, (owner, process) => owner === "successor" && process.pid === 23);
+        return { hosts, markers: { total: 0, completed: 0 } };
+      }, phase => phases.push(phase), async () => {
+        if (++waits === 1) claim("first", true);
+        if (waits === 2 && scenario !== "listener-timeout") claim("listener", true);
+        if (waits === 3) throw new Error("host progress deadline");
+      });
+      if (scenario === "listener-timeout") {
+        await expect(run).rejects.toThrow("host progress deadline");
+        expect(probes).toBe(1);
+        expect(reads).toEqual([false, true, true]);
+      } else {
+        const result = await run;
+        expect(probes).toBe(2);
+        expect(result.ok).toBe(scenario === "success");
+        expect(reads).toEqual(scenario === "lost-health" ? [false, true, true] : [false, true, true, false]);
+        if (scenario === "unreadable-neighbor") expect(result.localChecks?.handoff).toMatchObject({ ok: false, completed: null });
+      }
+      expect(phases).toHaveLength(2);
+      expect(phases[1]).toContain("adopted 1 of 2");
+    } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+  },
+);
