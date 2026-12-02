@@ -219,9 +219,8 @@ test.each(["journal", "registry"] as const)("native delivery proof from the %s c
     project, recipient: runtime.conversationId, recipient_epoch: currentSeat(project)!.seatEpoch, digest: "native", urgent: 1 })).toBe(true);
   const text = "Native instruction";
   const source = runtime.conversationId as `conversation_${string}`;
-  runtime.registry.holdDelivery(source, text, "native-proof", "text", [], null, { kind: "send", operationId: operation, policy: "queue", origin });
-  runtime.journal.executeOperation({ kind: "send", operationId: operation, idempotencyKey: "native-proof", conversationId: source,
-    policy: "queue", text, origin });
+  expect(await ports.enqueue({ conversationId: source, path: runtime.artifactPath, clientMessageId: "native-proof",
+    operationId: operation, policy: "queue", text, origin })).toMatchObject({ ok: true, operationId: operation });
   const entry = runtime.journal.nativeQueueRead(source).find(row => row.entryId === operation)!;
   const input = [{ type: "text" as const, text }];
   runtime.journal.nativeQueueTransition(operation, { phase: "prepared", input });
@@ -234,7 +233,8 @@ test.each(["journal", "registry"] as const)("native delivery proof from the %s c
   runtime.journal.nativeQueueTransition(operation, { phase: "proven", proof: { threadId: entry.binding.threadId,
     clientUserMessageId: entry.clientUserMessageId, revision: entry.revision, turnId: "native-turn", itemId: "native-item", input } });
   if (proof === "registry") {
-    runtime.registry.recordDeliveryOutcomeForOperation(source, operation, "delivered", null, "delivered");
+    expect(runtime.registry.recordDeliveryOutcomeForOperation(source, operation, "delivered", null, "delivered"))
+      .toMatchObject({ state: "delivered" });
     ports.client = new Proxy(ports.client, { get(client, key) {
       if (key === "nativeQueueRead" || key === "operationStatus") return () => { throw new Error("terminal proof already settled"); };
       return Reflect.get(client, key);
@@ -242,7 +242,7 @@ test.each(["journal", "registry"] as const)("native delivery proof from the %s c
   }
   expect(await reconcileSeatChannel(rotation, ports)).toBe(true);
   expect(seatChannelRecord(operation)?.outcome).toBe("dropped");
-  expect(await resolveSendReceipt(operation, { registry: runtime.registry, client: proof === "registry" ? null : ports.client })).toMatchObject({ state: "delivered" });
+  expect(await resolveSendReceipt(operation, { registry: runtime.registry, client: null })).toMatchObject({ state: "delivered" });
   const successor = runtime.successor!.conversationId;
   await legatusSend(successor, "after-native", "Next instruction", "urgent");
   await runtime.holdTurn!(false);
@@ -538,9 +538,13 @@ test("a deferred first reconciliation pass retries before one successor admissio
 
 test("withdrawal treats a lost acknowledgement after the same terminal transition as withdrawn", async () => fixture(async (runtime, ports) => {
   designate(runtime);
+  // Let reconciliation own the queued operation until its withdrawal is durable.
+  const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+  await bindStructuredDeliveryQueue([], { registry: runtime.registry, client: null });
   const original = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
     clientMessageId: "withdrawal-lost-ack", text: "Withdraw exactly once", images: [], policy: "queue" });
   if (!original?.ok) throw new Error("fixture admission failed");
+  expect(["queued", "pending"]).toContain(runtime.journal.operationResult(original.operationId)?.receipt.status ?? "absent");
   designate(runtime, true);
   const revoked = orchestratorRevocations().at(-1)!;
   let transitions = 0;
@@ -556,12 +560,16 @@ test("withdrawal treats a lost acknowledgement after the same terminal transitio
   const result = await reconcileSeatChannel(revoked, { ...ports, client });
   expect(result).toBe(true);
   expect(transitions).toBe(1);
+  expect(runtime.journal.operationResult(original.operationId)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
   expect(seatChannelRecord(original.operationId)?.outcome).toBe("redirected");
+  expect(await reconcileSeatChannel(revoked, { ...ports, client })).toBe(true);
+  expect(transitions).toBe(1);
   await runtime.holdTurn!(false);
   await runtime.waitForDelivery(runtime.successor!.conversationId, 1);
   expect(runtime.delivered).toHaveLength(0);
   expect(runtime.successor!.delivered).toHaveLength(1);
-}, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }));
+  expect(runtime.successor!.delivered[0]!.text).toEndWith("\nWithdraw exactly once");
+}, { pauseDeliveryQueue: true }));
 
 test("withdrawal cannot end a message that entered dispatch during its journal wait", async () => fixture(async (runtime, ports) => {
   const original = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
