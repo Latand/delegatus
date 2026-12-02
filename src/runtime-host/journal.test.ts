@@ -15,7 +15,7 @@ import { LIVE_TURN_TEXT_LIMIT } from "@/lib/runtime/liveTurn";
 import { structuredContentDigest, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { streamingVoiceDelivery } from "@/lib/runtime/voiceDelivery";
 
-import { recoverHandoffWriterWork } from "./handoffWriterWork";
+import { recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { RuntimeHost, RuntimeHostFence } from "./host";
 import {
   RuntimeJournal,
@@ -82,7 +82,7 @@ test("ordered writer observations retain the earlier generation and require comp
     const stored = db.query<{ work: string }, [string]>(
       "SELECT state_json -> '$.handoffWriterWorkV2' AS work FROM entities WHERE kind='session' AND id=?",
     ).get(id);
-    const expected = [
+    const expected: HandoffWriterWork = [
       { engine: "codex", sessionId: "first-session", cursor: 5, turns: [{ id: "observed-turn", cursor: 5, needsProjection: false }] },
       { engine: "codex", sessionId: "next-session", cursor: 9, turns: [] },
     ];
