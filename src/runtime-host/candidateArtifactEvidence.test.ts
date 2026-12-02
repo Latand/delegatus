@@ -29,11 +29,22 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   evidence.final!.report.measurements!.eventLoop.maxMs = 420;
   evidence.attempts[0]!.timings![metric] = 420;
   evidence.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: 1, timings: { [metric]: 180 } };
-  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack a clean paired confirmation") });
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three clean paired measurements") });
   evidence.confirmation = { base: { timings: { [metric]: 200 }, load: clean }, candidate: { timings: { [metric]: 410 }, load: clean } };
+  const pair = [
+    { ...evidence.attempts[0]!, phase: "confirmation-base" as const, timings: { [metric]: 200 } },
+    { ...evidence.attempts[0]!, phase: "confirmation-candidate" as const, timings: { [metric]: 410 } },
+  ];
+  evidence.attempts.push(...pair);
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts.push(...structuredClone(pair), ...structuredClone(pair));
+  evidence.attempts[4]!.load = { ...clean, stealPercent: 20 };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts[4]!.load = clean;
+  evidence.attempts[3]!.timings = { "another metric": 100 };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts[3]!.timings = { [metric]: 200 };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("artifact timing regression") });
-  evidence.confirmation.candidate.timings[metric] = 250;
-  expect(candidateArtifactVerdict(evidence, binding).state).toBe("pass");
   const noisy = { ...clean, stealPercent: 20 };
   evidence.final = { report: passingReport(noisy), load: noisy };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("CPU steal") });

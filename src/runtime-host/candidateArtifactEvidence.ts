@@ -7,7 +7,10 @@ import {
   candidatePerformanceTimings,
   type CandidatePerformanceEvidence,
 } from "./candidatePerformance";
-import { candidateTimingComparison, candidateTimingVector, type CandidateBreach, type CandidateTimingChange, type CandidateTimingVector } from "./candidatePerformanceMetrics";
+import {
+  CANDIDATE_CONFIRMATION_PAIRS, candidateTimingComparison, candidateTimingVector,
+  type CandidateBreach, type CandidateTimingChange, type CandidateTimingPair, type CandidateTimingVector,
+} from "./candidatePerformanceMetrics";
 
 export const CANDIDATE_ARTIFACT_CHECK = "candidate-performance-evidence";
 export const CANDIDATE_ARTIFACT_WORKFLOW = ".github/workflows/candidate-performance.yml";
@@ -128,7 +131,7 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
     || quota.cpus !== 4 || quota.memoryGiB !== 12 || quota.network !== "none"
     || ["runnerImage", "cpuModel", "kernel", "docker", "bun", "chromium"].some(key => typeof conditions[key] !== "string")) malformed("conditions");
   const attempts = evidence.attempts;
-  if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 5 || attempts.some(value => {
+  if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 3 + CANDIDATE_CONFIRMATION_PAIRS * 4 || attempts.some(value => {
     const item = fields(value);
     return !["initial", "confirmation-base", "confirmation-candidate"].includes(String(item.phase))
       || typeof item.startedAt !== "string" || !finite(item.durationMs)
@@ -196,6 +199,23 @@ export function candidateArtifactAttemptBreaches(report: CandidatePerformanceEvi
   return kinds;
 }
 
+/** A spoiled member discards its entire pair. Adjacent phases bind each
+ * candidate reading to a distinct measurement of the base on the same runner. */
+export function artifactTimingPairs(attempts: readonly CandidateArtifactAttempt[]): CandidateTimingPair[] {
+  const clean = (attempt: CandidateArtifactAttempt) => !attempt.spoiled && !attempt.breaches.length
+    && attempt.load && !candidateLoadSignals(attempt.load, "ci").length;
+  const pairs: CandidateTimingPair[] = [];
+  for (let index = 1; index < attempts.length; index++) {
+    const base = attempts[index - 1]!;
+    const candidate = attempts[index]!;
+    if (base.phase === "confirmation-base" && candidate.phase === "confirmation-candidate"
+      && base.timings && candidate.timings && clean(base) && clean(candidate)) {
+      pairs.push({ base: base.timings, candidate: candidate.timings });
+    }
+  }
+  return pairs;
+}
+
 export function candidateArtifactVerdict(
   evidence: CandidateArtifactEvidence, binding: CandidateArtifactBinding,
 ): CandidateArtifactVerdict {
@@ -225,17 +245,16 @@ export function candidateArtifactVerdict(
     return refuse("artifact final measurement has no matching clean attempt");
   }
   const metrics = candidatePerformanceTimings(report.measurements);
-  const { flags, regressions } = candidateTimingComparison(metrics, base?.timings ?? null, confirmation ? {
-    base: confirmation.base.timings, candidate: confirmation.candidate.timings,
-  } : undefined);
-  if (flags.length && (!confirmation || [confirmation.base, confirmation.candidate].some(run => candidateLoadSignals(run.load, "ci").length)
-    || flags.some(({ metric }) => !Object.hasOwn(confirmation.base.timings, metric) || !Object.hasOwn(confirmation.candidate.timings, metric)))) {
-    return refuse("artifact timing flags lack a clean paired confirmation");
+  const pairs = artifactTimingPairs(evidence.attempts);
+  const { flags, regressions, notes } = candidateTimingComparison(metrics, base?.timings ?? null, pairs);
+  if (flags.length && (!confirmation || pairs.length !== CANDIDATE_CONFIRMATION_PAIRS
+    || pairs.some(pair => flags.some(({ metric }) => !Object.hasOwn(pair.base, metric) || !Object.hasOwn(pair.candidate, metric))))) {
+    return refuse("artifact timing flags lack three clean paired measurements");
   }
   if (regressions.length) {
     return refuse(`artifact timing regression: ${regressions.map(item => `${item.metric} ${item.candidate} ms against ${item.base} ms`).join(", ")}`);
   }
-  return { state: "pass", evidence: { ...evidence, final: { ...final, report } } };
+  return { state: "pass", evidence: { ...evidence, comparison: { regressions, notes }, final: { ...final, report } } };
 }
 
 export function candidateArtifactExternalId(producer: CandidateArtifactProducer): string {

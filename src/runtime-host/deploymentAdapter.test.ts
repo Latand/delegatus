@@ -51,7 +51,11 @@ test("artifact candidates need matching evidence and every local pass, including
   expect(await adapter({ ...probes, artifactPerformance, localChecks: { ...localChecks, board: undefined }, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
     ok: false, detail: expect.stringContaining("all required local checks"),
   });
-  expect((await adapter({ ...probes, artifactPerformance, localChecks, runtimeHost }).verifyCandidate(candidate)).ok).toBeTrue();
+  const notes = [{ metric: "browser board drawn", class: "wait", base: 16_886, candidate: 18_412, ratio: 18_412 / 16_886, increase: 1_526 }];
+  const measured = await adapter({
+    ...probes, artifactPerformance: { ...artifactPerformance, notes }, localChecks, runtimeHost,
+  }).verifyCandidate(candidate);
+  expect(measured).toMatchObject({ ok: true, artifactPerformance: { notes } });
   expect(await adapter(probes).verifyPromoted(candidate)).toMatchObject({ ok: false, detail: expect.stringContaining("live-work handoff") });
   expect(await adapter({ ...probes, localChecks: { handoff: { ok: false, completed: 1, total: 2, detail: "live-work handoff incomplete" } } }).verifyPromoted(candidate)).toMatchObject({
     ok: false, detail: "live-work handoff incomplete",
