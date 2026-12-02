@@ -199,6 +199,7 @@ export interface LegatusScreenProps {
   phone?: boolean;
   mobileShell?: MobileShellHost | null;
   onOpenProject: (project: string) => void;
+  onOpenIncident?: () => void;
   /** Phone: the Legatus chat as the standard conversation screen. */
   onOpenConversation?: (file: FileEntry) => void;
   /** The header's list, for the waits that are not forms. */
@@ -210,7 +211,7 @@ export interface LegatusScreenProps {
   initialSystem?: ResourcesSystem | null;
 }
 
-export function LegatusScreen({ files, projectDisplayNames, needsByProject, waitingCount, now, phone = false, mobileShell = null, onOpenProject, onOpenConversation, screen, initial, initialSystem, waits }: LegatusScreenProps) {
+export function LegatusScreen({ files, projectDisplayNames, needsByProject, waitingCount, now, phone = false, mobileShell = null, onOpenProject, onOpenIncident, onOpenConversation, screen, initial, initialSystem, waits }: LegatusScreenProps) {
   const { t } = useLocale();
   const own = useLegatusScreen(!screen, initial);
   const legatus = screen ?? own;
@@ -252,11 +253,14 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   const legatusKey = read?.project ?? null;
   const workers = read?.workers ?? null;
   const incident = read?.incident;
+  const detail = incident?.message ? t(incident.message.key, incident.message.params) : incident?.detail;
   const incidentLine = useMemo(() => incident ? (
     <p data-legatus-incident="" className="m-0 px-3 py-2 text-ui text-warning">
-      {incident.lane ? <a className="underline" href={`#pipeline=${encodeURIComponent(incident.lane)}`}>{incident.detail}</a> : incident.detail}
+      {incident.lane && onOpenIncident
+        ? <button type="button" className="text-start underline" onClick={onOpenIncident}>{detail}</button>
+        : detail}
     </p>
-  ) : null, [incident]);
+  ) : null, [incident, detail, onOpenIncident]);
   const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
     belowHeader: <>{incidentLine}<LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} /></>,
     column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,

@@ -1,0 +1,59 @@
+name: Legatus incident investigations
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/legatus-incidents.yml
+      - src/components/Viewer.tsx
+      - src/components/legatus/**
+      - src/components/attention/needsYouPanel.fixture.tsx
+      - src/components/kanban/kanbanBoard.browser.test.tsx
+      - src/components/mobile/issue1671Evidence.browser.test.tsx
+      - src/lib/monitor/legatus*.ts
+      - src/lib/agent/hostStartHealth.ts
+      - src/lib/orchestrator/legatusScreen.ts
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  investigations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Resolve the image interpreter
+        id: pin
+        run: |
+          pin=$(sed -nE 's/.*npm install -g bun@([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' Dockerfile | sort -u)
+          [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+      - run: bun install --frozen-lockfile
+      - name: Verify detector recovery and open the investigation on desktop and phone
+        env:
+          HOME: ${{ runner.temp }}/legatus-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/legatus-config
+          LLV_STATE_DIR: ${{ runner.temp }}/legatus-state
+          TMPDIR: ${{ runner.temp }}/lt
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+          LLV_KANBAN_BROWSER_TEST: '1'
+          LLV_SWIPE_BROWSER_TEST: '1'
+          LLV_LEGATUS_FRAMES: 1440-en-light-incident,1440-uk-dark-incident,390-en-light-incident,390-uk-dark-incident
+        run: |
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          CHROME_BIN=$(command -v google-chrome)
+          export CHROME_BIN
+          bun scripts/ci-test.ts src/lib/monitor/legatusDetectors.test.ts src/lib/monitor/legatusIncidentLane.test.ts
+          bun scripts/ci-test.ts src/components/kanban/kanbanBoard.browser.test.tsx -- -t "the Legatus screen from a project's board"
+          bun scripts/ci-test.ts src/components/mobile/issue1671Evidence.browser.test.tsx -- -t "the switcher's Legatus row, its screen"

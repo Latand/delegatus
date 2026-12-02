@@ -477,6 +477,11 @@ if (FORMS !== null) {
    itself comes with slice 12a). Every route below answers only in this mode, so the other
    frames of this fixture stay as they were. */
 const LEGATUS_STATE = params.get("legatus");
+if (LEGATUS_STATE === "incident") {
+  const title = say("Дослідити використання диска", "Investigate disk usage");
+  task(D, "t-investigation", "assigned", title);
+  lane(D, "lane-investigation", title, ["t-investigation"], "running", [{ id: "investigate", state: "running" }]);
+}
 const LEGATUS_KEY = "legatus:fixture-install";
 NAMES[LEGATUS_KEY] = "legatus";
 /* A running Legatus is in a turn in every state that has a seat, with its context read, so the
@@ -532,6 +537,9 @@ function legatusRead() {
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
   /* A workspace member reads no seat and no machine count (`owner: false`). */
   return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+    ...(LEGATUS_STATE === "incident" ? { incident: { lane: "lane-investigation",
+      detail: "A monitored volume has 1.5 GiB free. Review disk usage and the latest cleaner report.",
+      message: { key: "legatus.incident.disk", params: { gib: "1.5" } } } } : {}),
     orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */

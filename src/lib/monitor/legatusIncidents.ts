@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
-import { detectorPolicy, type Observation } from "./legatusDetectors";
+import { detectorPolicy, type IncidentMessage, type Observation } from "./legatusDetectors";
 
 export interface LegatusIncident {
   problem: string; episode: number; since: number; observed: number;
@@ -24,8 +24,18 @@ function reader(file: string) {
   return db.query("SELECT 1 FROM sqlite_master WHERE name='legatus_incidents'").get() ? db : null;
 }
 
-export function visibleLegatusIncident(file = filename()): LegatusIncident | null {
-  return reader(file)?.query<LegatusIncident, []>(`SELECT * FROM legatus_incidents WHERE ${open} ORDER BY opened, problem LIMIT 1`).get() ?? null;
+export function activeIncidentVolumes(file = filename()): string[] {
+  return reader(file)?.query<{ disk_volume: string }, []>(
+    "SELECT disk_volume FROM legatus_incident_measurements WHERE disk_volume IS NOT NULL").all().map(row => row.disk_volume) ?? [];
+}
+
+export function visibleLegatusIncident(file = filename()): (LegatusIncident & { message?: IncidentMessage }) | null {
+  const result = reader(file)?.query<LegatusIncident & { stored_message: string | null }, []>(
+    `SELECT i.*, m.message AS stored_message FROM legatus_incidents i
+     LEFT JOIN legatus_incident_measurements m USING(problem) WHERE ${open} ORDER BY opened, problem LIMIT 1`).get();
+  if (!result) return null;
+  const { stored_message, ...row } = result;
+  return stored_message ? { ...row, message: JSON.parse(stored_message) as IncidentMessage } : row;
 }
 
 export function nextIncidentLane(now: number, file = filename()): LegatusIncident | null {
@@ -55,6 +65,7 @@ function observe(db: Database, signal: Observation) {
   if (prior && (signal.at < prior.observed || prior.closed !== null && signal.at <= prior.closed)) return;
   if (signal.text === null) {
     if (!prior || prior.closed !== null) return;
+    db.query("DELETE FROM legatus_incident_measurements WHERE problem=?").run(problem);
     db.query("UPDATE legatus_incidents SET closed=?, observed=? WHERE problem=?").run(signal.at, signal.at, problem);
     db.query("UPDATE seat_agenda SET pending=0 WHERE id=? AND pending=1").run(incidentRef(prior));
     return;
@@ -77,6 +88,10 @@ function observe(db: Database, signal: Observation) {
     retry_at=CASE WHEN legatus_incidents.closed IS NULL THEN legatus_incidents.retry_at ELSE 0 END`)
     .run(problem, episode, since, signal.at, opened, signal.text, opened === null ? null : signal.text,
       signal.kind === "seat" ? signal.subject : null, signal.seatEpoch ?? null);
+  if (signal.message) {
+    db.query(`INSERT OR REPLACE INTO legatus_incident_measurements(problem,message,disk_volume) VALUES (?,?,?)`)
+      .run(problem, JSON.stringify(signal.message), signal.kind === "disk" ? signal.subject : null);
+  }
   if (opened !== null) {
     const ref = incidentRef({ problem, episode });
     db.query(`INSERT INTO seat_agenda(id,kind,target,source_project,ref,text)

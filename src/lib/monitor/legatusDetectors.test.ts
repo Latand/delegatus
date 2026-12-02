@@ -1,13 +1,17 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import { hostStartIndex, recordedHostStarts } from "@/lib/agent/hostStartHealth";
-import { detectDisk, detectHeap, detectHostAuth, detectLoop, detectQuota, detectSeat, type Observation } from "./legatusDetectors";
-import { incidentLaneDue, incidentRef, nextIncidentLane, recordIncidentLane, recordIncidentObservations, visibleLegatusIncident } from "./legatusIncidents";
+import { diskWarningBytes, type DiskPressure } from "@/lib/state/diskPressure";
+import { AgentRegistry } from "@/lib/agent/registry";
+import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
+import { setCodexAccountSpendCredits } from "@/lib/accounts/codex";
+import { diskReportObservations, detectDisk, detectHeap, detectHostAuth, detectLoop, detectQuota, detectSeat, type Observation } from "./legatusDetectors";
+import { activeIncidentVolumes, incidentLaneDue, incidentRef, nextIncidentLane, recordIncidentLane, recordIncidentObservations, visibleLegatusIncident } from "./legatusIncidents";
 import { reconcileIncidentLane } from "./legatusIncidentLane";
 import type { SeatTickSeatInput } from "./types";
 
@@ -125,4 +129,169 @@ test("host startup receipts select the latest conclusive result for each account
   put("d", "first", start + 2 * minute, "completed", null);
   put("e", "second", start + minute, "failed", "AUTH_REQUIRED");
   expect(recordedHostStarts(db).sort((a, b) => a.subject.localeCompare(b.subject)).map(row => row.failed)).toEqual([false, true]);
+});
+
+test.each(["off", "dual-write", "sqlite"] as const)("startup refusals and legacy completions through the %s registry", async sqliteMode => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "legatus-starts-"));
+  const file = path.join(root, "agent-registry.json");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode });
+  let registry = new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  try {
+    const { receipt } = beginLegacySpawnFixture(registry, { engine: "codex", cwd: "/repo", transport: "structured" });
+    const snapshot = registry.snapshot();
+    registry.close();
+    snapshot.receipts = {};
+    for (let i = 0; i < 128; i++) {
+      const id = `finished-${i}`;
+      snapshot.receipts[id] = { ...receipt, launchId: id, state: "completed", accountId: "previous", hostSetupStartedAt: new Date(start).toISOString() };
+    }
+    writeFileSync(file, JSON.stringify(snapshot));
+    registry = open();
+    for (const [engine, accountId, error] of [
+      ["claude", "first", "Claude stream hosting requires a claude.ai subscription login"],
+      ["codex", "second", "Codex app-server requires a ChatGPT subscription login"],
+      ["codex", "third", "Connection timed out"],
+    ] as const) {
+      const { receipt: begun } = beginLegacySpawnFixture(registry, { engine, accountId, cwd: "/repo", transport: "structured" });
+      registry.beginStructuredHostSetup(begun.launchId, begun.admissionOwner!, start + minute);
+      registry.failSpawn(begun.launchId, error);
+    }
+    registry.recordQuotaObservation(quota);
+    registry.close();
+    registry = open();
+    const snapshotRead = spyOn(registry, "readOnlySnapshot");
+    for (let i = 0; i < 2; i++) {
+      registry.recordQuotaObservation({ ...quota, observedAt: new Date(start + i * minute).toISOString() });
+      snapshotRead.mockClear();
+      const { starts, quotas } = await registry.incidentAccountReadings();
+      expect(starts.map(row => [row.accountId, row.failed]).sort()).toEqual([["first", true], ["previous", false], ["second", true]]);
+      expect(quotas).toHaveLength(1);
+      expect(snapshotRead).not.toHaveBeenCalled();
+    }
+  } finally { registry.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("repaired or retired accounts and old failed starts supply no opening evidence", () => {
+  const failure = { subject: "private-account", engine: "codex", accountId: "private-account", at: start, failed: true };
+  const now = start + 10 * minute;
+  expect(detectHostAuth(failure, now)?.text).toContain("sign in");
+  expect(detectHostAuth(failure, now, start + minute)?.text).toBeNull();
+  expect(detectHostAuth(failure, now, undefined, false)?.text).toBeNull();
+  expect(detectHostAuth(failure, start + 24 * 60 * minute)).toBeNull();
+});
+
+test("incident detail, wake and investigation specification omit private lookup subjects", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "legatus-text-"));
+  const file = path.join(root, "state.sqlite");
+  const accountId = "identifying-label", project = "dir-private-project";
+  try {
+    for (const minutes of [0, 5, 10]) {
+      const at = start + minutes * minute;
+      await recordIncidentObservations([
+        detectQuota({ ...quota, accountId }, at),
+        detectHostAuth({ subject: accountId, accountId, engine: "codex", failed: true, at: start }, at),
+        detectSeat(project, seat, at),
+      ], () => true, file);
+    }
+    using db = new Database(file, { readonly: true });
+    const texts = db.query<{ text: string }, []>(`SELECT detail AS text FROM legatus_incidents
+      UNION ALL SELECT opening_detail FROM legatus_incidents UNION ALL SELECT text FROM seat_agenda WHERE pending=1`).all();
+    expect(texts).toHaveLength(9);
+    for (const { text } of texts) {
+      expect(text.length).toBeGreaterThan(0);
+      expect(text).not.toContain(accountId);
+      expect(text).not.toContain(project);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each(["cache", "unavailable"] as const)("quota recovery withdraws the wake after a %s poll replaces the exhausted row", async source => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "legatus-reset-"));
+  const file = path.join(root, "state.sqlite");
+  const record = (row: DurableQuotaObservation, at: number) => recordIncidentObservations([detectQuota(row, at)], () => true, file);
+  const spent = { ...quota, engine: "antigravity" as const, limitReached: true };
+  try {
+    await record(spent, start + 5 * minute);
+    expect(visibleLegatusIncident(file)).toBeTruthy();
+    const poll = { ...spent, provenance: { ...spent.provenance, source, reason: source === "cache" ? "probe failed" : "antigravity quota reset window elapsed" },
+      ...(source === "unavailable" ? { limits: null, limitReached: false } : {}) };
+    if (source === "cache") {
+      await record(poll, start + 80 * minute);
+      expect(visibleLegatusIncident(file)).toBeTruthy();
+    }
+    await record(poll, start + 90 * minute);
+    expect(visibleLegatusIncident(file)).toBeNull();
+    using db = new Database(file, { readonly: true });
+    expect(db.query("SELECT pending FROM seat_agenda").all()).toEqual([{ pending: 0 }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Codex capacity includes paid credits only with spending enabled", () => {
+  const row = { ...quota, accountId: "default", limits: { ...quota.limits!, credits: { hasCredits: true, unlimited: false, balance: "4" } } };
+  setCodexAccountSpendCredits("default", false);
+  try {
+    expect(detectQuota(row, start)?.text).toContain("100%");
+    setCodexAccountSpendCredits("default", true);
+    expect(detectQuota(row, start)?.text).toBeNull();
+  } finally { setCodexAccountSpendCredits("default", false); }
+});
+
+test("a disk episode retains its lane through the recovery margin and clears when the device leaves", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "legatus-volume-"));
+  const file = path.join(root, "state.sqlite");
+  try {
+    const threshold = diskWarningBytes();
+    async function report(mins: number, episode: string | null, volumes: DiskPressure["volumes"]) {
+      const at = start + mins * minute;
+      const signals = diskReportObservations({ at: new Date(at).toISOString(), episode, volumes,
+        consumers: [], criticalBytes: 0, warningBytes: threshold }, at, () => activeIncidentVolumes(file));
+      await recordIncidentObservations(signals, () => true, file);
+    }
+    const volume = { volume: "fixture-device", level: "warning" as const, roles: ["state"], freeBytes: threshold - 1 };
+    await report(0, "episode", [volume]);
+    await report(5, "episode", [volume]);
+    const opened = visibleLegatusIncident(file)!;
+    await recordIncidentLane(opened, "fixture-lane", 0, file);
+    await report(6, "episode", [{ ...volume, level: "ok", freeBytes: threshold + 1 }]);
+    await report(10, "episode", [volume]);
+    await report(15, "episode", [volume]);
+    await report(20, null, [{ roles: ["state"], level: "unknown", freeBytes: null }]);
+    expect(visibleLegatusIncident(file)).toMatchObject({ lane: "fixture-lane", episode: 1 });
+    await report(25, null, [{ ...volume, volume: "replacement", freeBytes: 2 * threshold, level: "ok" }]);
+    expect(visibleLegatusIncident(file)).toBeNull();
+    expect(activeIncidentVolumes(file)).toEqual([]);
+    using db = new Database(file, { readonly: true });
+    expect(db.query("SELECT pending FROM seat_agenda").all()).toEqual([{ pending: 0 }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("heap growth survives collection and ends after stabilization or a large drop", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "legatus-heap-"));
+  const file = path.join(root, "state.sqlite");
+  const sizes = [100, 150, 200, 250, 245, 295, 345, 395, 398, 392, 396];
+  const rows = sizes.map((size, i) => ({ at: start + i * 10 * minute, uptimeSeconds: 2400 + 600 * i, pid: 1, heapSize: size * 1024 ** 2 }));
+  try {
+    for (const [i, row] of rows.entries()) {
+      await recordIncidentObservations([detectHeap(rows.slice(0, i + 1), row.at)], () => true, file);
+      if (i === 3) await recordIncidentLane(visibleLegatusIncident(file)!, "heap-lane", 0, file);
+      if (i >= 3 && i < 10) expect(visibleLegatusIncident(file)).toMatchObject({ episode: 1, lane: "heap-lane" });
+    }
+    expect(visibleLegatusIncident(file)).toBeNull();
+    const drop = { ...rows[4]!, heapSize: 110 * 1024 ** 2 };
+    expect(detectHeap([...rows.slice(0, 4), drop], drop.at)?.text).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("measured loop blocks account for late samples and an unexplained gap interrupts continuity", () => {
+  const rows = Array.from({ length: 6 }, (_, i) => ({ utcMs: start + 45_000 * i, gaps: { maxMs: 45_000 } }));
+  const last = rows.at(-1)!;
+  expect(detectLoop(rows, last.utcMs)?.text).toContain("minutes");
+  expect(detectLoop([...rows.slice(0, 3), ...rows.slice(3).map(row => ({ ...row, utcMs: row.utcMs + 5 * minute }))],
+    last.utcMs + 5 * minute)).toBeNull();
+});
+
+test("verified checking clears a seat stall and an unverified check remains inconclusive", () => {
+  const activity = { ...seat.activity!, activity: { state: "checking" as const, check: "fixture", idleForMs: null } };
+  expect(detectSeat("fixture", { ...seat, activity }, start)?.text).toBeNull();
+  expect(detectSeat("fixture", { ...seat, activity: { ...activity, verified: false } }, start)).toBeNull();
 });

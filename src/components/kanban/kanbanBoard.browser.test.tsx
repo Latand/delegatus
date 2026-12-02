@@ -23111,6 +23111,12 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             if (width === 1440 && reading.chatRows === 0) fail("the Legatus chat shows no rows");
           }
           await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+          if (state === "incident") {
+            const action = page.locator("[data-legatus-incident] button:visible").first();
+            expect(await action.innerText()).toBe(translate(lang, "legatus.incident.disk", { gib: "1.5" }));
+            await action.click();
+            await page.waitForSelector('[data-kanban-card="task:t-investigation"]:focus-within');
+          }
         } finally { await opened.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");

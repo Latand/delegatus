@@ -1,4 +1,4 @@
-import { hostStartsFromReceipts } from "./hostStartHealth";
+import { collectHostStart, hostStartProjection, type HostStartReading } from "./hostStartHealth";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
@@ -5664,9 +5664,10 @@ function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string
       }
     }
   }
+  const latest = new Map<string, SpawnReceipt>();
+  const { _jsonStoreId, quotaObservations, ...body } = value;
   const storage = {
-    _jsonStoreId: value._jsonStoreId,
-    ...value,
+    ...body,
     ...(sqliteRevision === undefined ? {} : { _sqliteRevision: sqliteRevision }),
     agentStates: Object.fromEntries(
       Object.entries(value.agentStates).filter(([, row]) => row?.facts?.engine !== "antigravity"),
@@ -5681,10 +5682,10 @@ function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string
         ...(mirroredProjections ? { antigravityProjections: mirroredProjections } : {}),
       }];
     })),
-    receipts: Object.fromEntries(Object.entries(value.receipts).map(([id, receipt]) => [id, {
-      ...receipt,
-      launchProfile: compactLaunchProfile(receipt.launchProfile),
-    }])),
+    receipts: Object.fromEntries(Object.entries(value.receipts).map(([id, receipt]) => {
+      collectHostStart(latest, receipt);
+      return [id, { ...receipt, launchProfile: compactLaunchProfile(receipt.launchProfile) }];
+    })),
     conversations: Object.fromEntries(Object.entries(value.conversations).map(([id, conversation]) => {
       const storedConversation = registryConversationForStorage(conversation);
       return [id, {
@@ -5696,7 +5697,10 @@ function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string
       }];
     })),
   };
-  return JSON.stringify(storage) + "\n";
+  // Keep the lineage prefix and the ordinary JSON shape. The detector can
+  // finish at the first newline, before any historical launch payloads.
+  const header = JSON.stringify({ _jsonStoreId, hostStarts: hostStartProjection(latest), quotaObservations });
+  return header.slice(0, -1) + ",\n" + JSON.stringify(storage).slice(1) + "\n";
 }
 
 interface AtomicWriteHooks {
@@ -5954,7 +5958,7 @@ export class AgentRegistry {
   accountCreditGuardRevision(): number { return this.creditGuardRevision; }
   invalidateAccountCreditGuard(): void { this.creditGuardRevision += 1; }
   private readonly beforeDualWriteMutationReplace: (() => void) | undefined;
-  private readOnlyCache: { signature: string; snapshot: RegistryFile; hostStarts?: ReturnType<typeof hostStartsFromReceipts>; termination: {
+  private readOnlyCache: { signature: string; snapshot: RegistryFile; termination: {
     versions: Map<string, string>; owners: Map<string, AgentRegistryEntry[]>; conversationsByPath: Map<string, Set<string>>;
   } } | null = null;
   private readonly mirrorCheckpointMs: number;
@@ -9078,12 +9082,39 @@ export class AgentRegistry {
     });
   }
 
-  hostStartReadings() {
-    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) return this.sqliteStore.hostStartReadings();
+  async incidentAccountReadings(): Promise<{ starts: HostStartReading[]; quotas: DurableQuotaObservation[] }> {
+    if (this.sqliteStore && this.sqliteMode !== "dual-write") {
+      return { starts: this.sqliteStore.hostStartReadings(), quotas: (["claude", "codex", "copilot", "antigravity"] as const)
+        .flatMap(engine => this.quotaObservations(engine)) };
+    }
+    let handle;
+    try { handle = await fs.promises.open(this.filename, "r"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { starts: [], quotas: [] };
+      throw error;
+    }
+    try {
+      const chunks: Buffer[] = [];
+      while (true) {
+        const chunk = Buffer.alloc(8192);
+        const { bytesRead } = await handle.read(chunk);
+        if (!bytesRead) break;
+        const bytes = chunk.subarray(0, bytesRead);
+        if (!chunks.length && !/^\{(?:"_jsonStoreId":(?:null|"[a-f0-9-]{36}"),)?"hostStarts":/.test(bytes.toString("utf8"))) break;
+        const end = bytes.indexOf(10);
+        if (end < 0) { chunks.push(bytes); continue; }
+        chunks.push(bytes.subarray(0, end));
+        const header = JSON.parse(Buffer.concat(chunks).toString("utf8").replace(/,$/, "}")) as {
+          hostStarts: HostStartReading[]; quotaObservations: RegistryFile["quotaObservations"];
+        };
+        return { starts: header.hostStarts, quotas: Object.values(header.quotaObservations).flatMap(rows => Object.values(rows)) };
+      }
+    } finally { await handle.close(); }
+    // Older files acquire the header on startup compaction or their next write.
     const file = this.readOnlySnapshot();
-    const cache = this.readOnlyCache;
-    if (cache?.snapshot === file) return cache.hostStarts ??= hostStartsFromReceipts(Object.values(file.receipts));
-    return hostStartsFromReceipts(Object.values(file.receipts));
+    const latest = new Map<string, SpawnReceipt>();
+    for (const receipt of Object.values(file.receipts)) collectHostStart(latest, receipt);
+    return { starts: hostStartProjection(latest), quotas: Object.values(file.quotaObservations).flatMap(rows => Object.values(rows)) };
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {

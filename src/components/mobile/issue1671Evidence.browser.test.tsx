@@ -8457,7 +8457,7 @@ describe("Legatus screen on the phone", () => {
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               /* The card's hierarchy (operator, 2026-12-01): facts, the action, the section, on one left edge. */
               body: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => child.hasAttribute("data-legatus-facts") ? "facts"
-                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.hasAttribute("data-legatus-incident") ? "incident" : child.tagName),
               lefts: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => Math.round(child.getBoundingClientRect().left)),
               /* The screen's own controls keep their fill and padding: the board's button reset never reaches them. */
               fills: [...document.querySelectorAll("[data-legatus-start], [data-legatus-needs-action]")].map((control) => ({
@@ -8498,7 +8498,7 @@ describe("Legatus screen on the phone", () => {
             };
           });
           readings[`${base}-screen`] = screen;
-          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
+          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== (state === "incident" ? "facts,action,incident,section" : "facts,action,section")) fail("screen", `the card's rows read ${screen.body.join(",")}`);
           if (new Set(screen.lefts).size > 1) fail("screen", `the card's rows start at ${screen.lefts.join(", ")}`);
           if (screen.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail("screen", `a meter is not a 4 px track ${JSON.stringify(screen.meters)}`);
           if (new Set(screen.meters.map((meter) => meter.right)).size > 1) fail("screen", `the meters' numbers do not line up ${JSON.stringify(screen.meters)}`);
@@ -8542,6 +8542,15 @@ describe("Legatus screen on the phone", () => {
             await grid.scrollIntoViewIfNeeded();
             await page.waitForTimeout(200);
             await page.screenshot({ path: path.join(out, `${base}-grid.png`) });
+          }
+
+          if (state === "incident") {
+            const action = page.locator("[data-legatus-incident] button:visible").first();
+            expect(await action.innerText()).toBe(translate(lang, "legatus.incident.disk", { gib: "1.5" }));
+            await action.click();
+            await page.waitForSelector('[data-mobile2-pipeline="lane-investigation"] [data-mobile2-pipeline-body]');
+            await page.goBack();
+            await page.waitForSelector("[data-legatus-incident]");
           }
 
           /* The ⚠ sheet: the same column. */

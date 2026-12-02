@@ -1167,6 +1167,8 @@ function ViewerApp() {
      on every machine and its own tick's dot, and New agent. One read of the
      seats serves the row and the Legatus screen. */
   const legatus = useLegatusScreen(true, undefined, legatusOpen ? LEGATUS_POLL_MS : LEGATUS_IDLE_POLL_MS);
+  const incidentId = legatus.read?.incident?.lane;
+  const investigation = incidentId ? pipelines.find(lane => lane.id === incidentId) : null;
   const legatusProject = legatus.read?.seat ? legatus.read.project : null;
   const legatusTick = useSeatTickSettings(legatusProject ?? "", legatusProject !== null, "summary");
   const legatusTone = legatusProject ? seatTickReading({ answer: legatusTick.answer, failed: legatusTick.failed }, clock * 1000, t).tone : null;
@@ -1835,6 +1837,10 @@ function ViewerApp() {
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
             screen={legatus}
+            onOpenIncident={investigation ? () => {
+              if (isMobile) mobileNav.push({ kind: "pipeline", id: investigation.id });
+              else focusLane(investigation.id, investigation.project);
+            } : undefined}
             files={allFiles}
             projectDisplayNames={projectDisplayNames}
             needsByProject={needsYouByProject}
