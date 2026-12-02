@@ -180,7 +180,7 @@ function SectionBody({ section, sub, go, back, phone, project, keysFocus }: {
     case "dictation": return (
       <div data-header-menu-page="dictation" className={phone ? "px-4 pb-4 pt-3" : "px-5 pb-4 pt-3"}>
         <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t("onboarding.voice.lead")}</p>
-        <VoiceStep />
+        <VoiceStep framed={false} />
       </div>
     );
     case "privacy": return <PrivacySection />;
