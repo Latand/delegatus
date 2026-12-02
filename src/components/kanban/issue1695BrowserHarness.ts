@@ -2862,6 +2862,59 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "voice", name: "details-api", scene: "voice-file", section: "voice", query: "dev=default", details: true, defining: "[data-settings-details]" },
 ];
 
+/* «Agent mapping» as a page of «Roles and workers» (2026-12-02): the accounts read while it is out, after it failed,
+   answered with every engine signed in, and answered with Codex signed out (its banner); the section before the page
+   opens and after back; the Accounts page its sign-in opens; Dictation as a section of its own. Each mapping frame also
+   asserts the table fits the window's width: nothing scrolls sideways. */
+const MAPPING_ROW = "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']";
+const NOT_CONNECTED = /is not connected|не підключено/;
+async function noSidewaysScroll(page: Page) {
+  const over = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
+    const table = document.querySelector<HTMLElement>("[data-agent-mapping]");
+    if (!scroller) return -1;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => row.getBoundingClientRect().right - scroller.getBoundingClientRect().right);
+    return Math.max(scroller.scrollWidth - scroller.clientWidth, table ? table.scrollWidth - table.clientWidth : 0, ...rows);
+  });
+  if (over > 1) throw new Error(`the mapping runs ${over.toFixed(1)} px past the window's width`);
+}
+const openMapping = async (page: Page) => {
+  const row = page.locator(MAPPING_ROW).first();
+  await row.scrollIntoViewIfNeeded();
+  await row.click();
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-agent-mapping]").waitFor();
+};
+const mappingAnswered = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-row='builder']").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await noSidewaysScroll(page);
+};
+const MAPPING_FRAMES: SettingsFrame[] = [
+  { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='loading']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='loading']" },
+  { surface: "window", name: "agent-mapping-failed", scene: "mapping-failed", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='failed']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='failed']" },
+  { surface: "window", name: "agent-mapping-connected", scene: "mapping-connected", section: "roles", absent: /is not connected|не підключено|Checking which|Перевіряємо|Couldn't read|Не вдалося прочитати/,
+    steps: mappingAnswered, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
+    steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
+    defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-accounts", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner-connect='codex']").click(); await page.locator("[data-header-menu-page='mapping-accounts']").waitFor(); },
+    defining: "[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']" },
+  { surface: "window", name: "agent-mapping-dictation", scene: "mapping-connected", section: "dictation", defining: "[data-header-menu-page='dictation'] [data-onboarding-voice]" },
+];
+
+/** The agent mapping's frames, in Ukrainian, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
+export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
+  const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => key.includes("-uk-") && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES);
+}
+
 const SETTINGS_COMBOS = [
   { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
 ] as const;

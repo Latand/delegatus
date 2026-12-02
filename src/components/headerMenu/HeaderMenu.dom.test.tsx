@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
+import { mergeRoleDefinitions } from "@/lib/roles/store";
 import type { MobileNav } from "@/components/mobile/mobileNav";
 
 /* The header's ⋯ as the operator's mix: three icon cells, then Open on phone,
@@ -40,6 +41,9 @@ const working = { enabled: true, reasons: [], keySource: "file", capUsd: 5, spen
 /* What «Stop Delegatus» posted, and how the route answers it. */
 const stopPosts: unknown[] = [];
 let stopAnswer: () => Response = () => Response.json({ started: true, report: "stop-all.log" }, { status: 202 });
+/* The agent mapping's reads: the shipped catalog, and the accounts as a case sets them (unanswered by default). */
+const MAPPING_ROLES = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
+let accountsAnswer: () => Response = () => Response.json({}, { status: 404 });
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   const url = String(input);
   if (url.endsWith("/api/stop-all")) {
@@ -49,6 +53,10 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   if (url.includes("/api/memory/settings")) return Response.json(working);
   if (url.endsWith("/api/keys")) return Response.json(KEYS);
   if (url.includes("/api/memory/source")) return Response.json({ choice: null, phase: null });
+  if (url.includes("/api/roles")) return Response.json({ schemaVersion: 2, roles: MAPPING_ROLES });
+  if (url.endsWith("/api/accounts")) return accountsAnswer();
+  if (url.includes("/api/accounts/antigravity")) return Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
+  if (url.includes("/api/transcribe/backend")) return Response.json({ backend: "local", lockedByEnv: false, options: [] });
   if (url.includes("/api/operator/worker-limit")) return Response.json({ machine: { value: 8 }, project: { key: "atlas", value: null, effective: 8, source: "machine" }, running: { here: 7, machine: 19 } });
   return Response.json({}, { status: 404 });
 }) as typeof fetch;
@@ -62,6 +70,8 @@ const { MobileNavContext } = await import("@/components/mobile/mobileNav");
 const { openKeys } = await import("@/components/keys/openKeys");
 const { hidePhoneVoice, readPhoneVoice, resetPhoneVoiceForTests, setPhoneVoiceAvailable } = await import("@/components/voiceCompanion/phoneVoiceStore");
 const { setTeamViewForTests } = await import("@/components/team/teamClient");
+const { openSettings } = await import("@/components/settings/openSettings");
+const { resetEngineAccountsStoresForTests } = await import("@/hooks/useEngineAccounts");
 
 let root: Root | undefined;
 afterEach(() => {
@@ -69,6 +79,8 @@ afterEach(() => {
   document.body.innerHTML = ""; localStorage.clear(); setLocale("en"); resetPhoneVoiceForTests();
   stopPosts.length = 0; stopAnswer = () => Response.json({ started: true, report: "stop-all.log" }, { status: 202 });
   setTeamViewForTests(null);
+  accountsAnswer = () => Response.json({}, { status: 404 });
+  resetEngineAccountsStoresForTests();
 });
 process.on("exit", () => { globalThis.fetch = originalFetch; });
 
@@ -487,4 +499,158 @@ for (const lang of ["en", "uk"] as const) test(`${lang} phone: Stop Delegatus st
   await click(sheet().querySelector("[data-stop-all-go]"));
   expect(stopPosts).toEqual([{ method: "POST", body: { confirm: true, lang } }]);
   expect(sheet().querySelector("[data-stop-all-text]")!.textContent).toBe(translate(lang, "headerMenu.stopAll.started"));
+});
+
+/*
+ * «Agent mapping» is a page of «Roles and workers» (2026-12-02: the window had opened on its own, with no way back to
+ * the section). It opens in the section's place under the back row; back, Escape and the phone's back gesture return
+ * to the section at its scroll; its sign-in opens the Accounts page, whose back returns to the mapping.
+ */
+const SIGNED_IN = { id: "main", label: "Main", kind: "managed", authPresent: true, loginPending: false, loginState: "idle", deviceAuth: null };
+const codexSignedOut = () => Response.json({ claude: { active: "main", cli: "found", accounts: [SIGNED_IN] }, codex: { active: "", cli: "found", accounts: [] } });
+const settle = async () => { for (let round = 0; round < 6; round += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); };
+const escapeKey = async () => { await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }); await settle(); };
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: desktop: the mapping opens in the section's place, and back, Escape and its Accounts page all lead back`, async () => {
+  setLocale(lang);
+  accountsAnswer = codexSignedOut;
+  await mount(<SettingsWindowHost project="atlas" />);
+  await act(async () => { openSettings("roles"); });
+  await settle();
+  const scroller = inWindow("[data-settings-scroller]")!;
+  scroller.scrollTop = 37;
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await settle();
+  /* In the window, under the back row naming the section; the section list stays where it was. */
+  expect(inWindow("[data-header-menu-page='agent-mapping']")).not.toBeNull();
+  expect(inWindow("[data-agent-mapping]")).not.toBeNull();
+  expect(inWindow("[data-settings-back]")!.textContent).toBe(`${translate(lang, "settings.section.roles")}·${translate(lang, "onboarding.mappingTitle")}`);
+  expect(section("roles")!.getAttribute("aria-current")).toBe("page");
+  expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();
+  expect(document.activeElement?.hasAttribute("data-settings-back")).toBe(true);
+  /* Escape returns to the section, the row that opened the page focused, the scroll where it was. */
+  await escapeKey();
+  expect(document.querySelector("[data-settings-window]")).not.toBeNull();
+  expect(inWindow("[data-header-menu-page='roles']")).not.toBeNull();
+  expect(document.activeElement === inWindow("[data-rail-menu-agent-mapping]")).toBe(true);
+  expect(inWindow("[data-settings-scroller]")!.scrollTop).toBe(37);
+  /* The back row does the same. */
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await click(inWindow("[data-settings-back]"));
+  expect(inWindow("[data-header-menu-page='roles']")).not.toBeNull();
+  /* Codex answered with no account: its rows offer Sign in, which opens the Accounts page on Codex's row. */
+  await click(inWindow("[data-rail-menu-agent-mapping]"));
+  await settle();
+  const signIn = inWindow("[data-mapping-row] [data-mapping-connect='codex']");
+  await click(signIn);
+  await settle();
+  expect(inWindow("[data-header-menu-page='mapping-accounts']")).not.toBeNull();
+  expect(inWindow("[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']")).not.toBeNull();
+  expect(inWindow("[data-settings-back]")!.textContent).toBe(`${translate(lang, "onboarding.mappingTitle")}·${translate(lang, "onboarding.engines.heading")}`);
+  /* Back from the accounts lands on the mapping, not the section; the next Escape on the section; the next closes. */
+  await escapeKey();
+  expect(inWindow("[data-header-menu-page='agent-mapping']")).not.toBeNull();
+  await escapeKey();
+  expect(inWindow("[data-header-menu-page='roles']")).not.toBeNull();
+  await escapeKey();
+  expect(document.querySelector("[data-settings-window]")).toBeNull();
+});
+
+test("desktop: Dictation is a section of the window, with no hand-off and no dead end", async () => {
+  await mount(<SettingsWindowHost project="atlas" />);
+  await act(async () => { openSettings("general"); });
+  await click(section("dictation"));
+  await settle();
+  expect(document.querySelector("[data-settings-window]")).not.toBeNull();
+  expect(section("dictation")!.getAttribute("aria-current")).toBe("page");
+  expect(inWindow("[data-header-menu-page='dictation'] [data-onboarding-voice]")).not.toBeNull();
+  expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();
+  /* The section list is the way on: Roles is a press away. */
+  await click(section("roles"));
+  expect(inWindow("[data-header-menu-page='roles']")).not.toBeNull();
+});
+
+/** The phone's navigation as the window sees it: one sheet, a close by the window's own hand, and a back gesture, which
+    pops the sheet's history entry without asking the window. */
+function gestureNav() {
+  let state: { sheet: string | null; motion: string } = { sheet: null, motion: "load" };
+  const watchers = new Set<() => void>();
+  const set = (next: typeof state) => { state = next; for (const watcher of [...watchers]) watcher(); };
+  const nav = {
+    subscribe: (watcher: () => void) => { watchers.add(watcher); return () => { watchers.delete(watcher); }; },
+    getState: () => state,
+    openSheet: (name: string) => set({ sheet: name, motion: "sheet" }),
+    closeSheet: () => set({ sheet: null, motion: "sheet" }),
+    leave: () => {},
+    home: () => set({ sheet: null, motion: "act" }),
+  };
+  return { nav: nav as unknown as MobileNav, gesture: () => act(async () => { set({ sheet: null, motion: "sheet" }); }), home: () => act(async () => { nav.home(); }) };
+}
+
+async function mountPhoneSettings() {
+  const held = window.matchMedia;
+  const view = window as unknown as { matchMedia: unknown };
+  view.matchMedia = onPhone;
+  (globalThis as unknown as { matchMedia: unknown }).matchMedia = onPhone;
+  restoreMedia = () => { view.matchMedia = held; (globalThis as unknown as { matchMedia: unknown }).matchMedia = held; };
+  const phone = gestureNav();
+  await mount(<MobileNavContext.Provider value={phone.nav}><SettingsWindowHost project="atlas" /></MobileNavContext.Provider>);
+  return phone;
+}
+const sheet = () => document.querySelector<HTMLElement>("[data-mobile2-sheet='settings']");
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: phone: the mapping is a page of the sheet, and the back row and the back gesture return to the section at its scroll`, async () => {
+  setLocale(lang);
+  const phone = await mountPhoneSettings();
+  await act(async () => { openSettings("roles"); });
+  await settle();
+  const body = sheet()!.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+  body.scrollTop = 25;
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await settle();
+  expect(sheet()!.querySelector("[data-header-menu-page='agent-mapping']")).not.toBeNull();
+  expect(sheet()!.querySelector("[data-settings-back]")!.textContent).toBe(`${translate(lang, "settings.section.roles")}·${translate(lang, "onboarding.mappingTitle")}`);
+  /* The card layout the phone asks for. */
+  expect(sheet()!.querySelector("[data-agent-mapping]")?.getAttribute("data-mapping-layout")).toBe("card");
+  /* The back gesture pops the sheet's entry: the window comes back on the section, at its scroll. */
+  await phone.gesture();
+  await settle();
+  expect(sheet()).not.toBeNull();
+  expect(sheet()!.querySelector("[data-header-menu-page='roles']")).not.toBeNull();
+  expect(sheet()!.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!.scrollTop).toBe(25);
+  /* The back row from the mapping does the same. */
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await click(sheet()!.querySelector("[data-settings-back]"));
+  expect(sheet()!.querySelector("[data-header-menu-page='roles']")).not.toBeNull();
+  /* On the section itself the gesture closes the window, as before. */
+  await phone.gesture();
+  await settle();
+  expect(sheet()).toBeNull();
+});
+
+test("phone: a close by the window's own hand or the Viewer moving elsewhere stays a close, even on the mapping", async () => {
+  const phone = await mountPhoneSettings();
+  await act(async () => { openSettings("roles"); });
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await click(sheet()!.querySelector("[data-mobile2-close]"));
+  await settle();
+  expect(sheet()).toBeNull();
+  await act(async () => { openSettings("roles"); });
+  await click(sheet()!.querySelector("[data-mobile2-menu-row='agent-mapping']"));
+  await phone.home();
+  await settle();
+  expect(sheet()).toBeNull();
+});
+
+test("phone: Dictation opens as a section page with the sheet's back row, not as a window of its own", async () => {
+  await mountPhoneSettings();
+  await act(async () => { openSettings(null); });
+  await settle();
+  expect(sheet()!.querySelector("[data-settings-section-row='dictation'] [data-settings-hand-off]")).toBeNull();
+  await click(sheet()!.querySelector("[data-settings-section-row='dictation']"));
+  await settle();
+  expect(sheet()!.querySelector("[data-header-menu-page='dictation'] [data-onboarding-voice]")).not.toBeNull();
+  expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();
+  await click(sheet()!.querySelector("[data-settings-back]"));
+  expect(sheet()!.querySelector("[data-header-menu-page='settings-sections']")).not.toBeNull();
 });

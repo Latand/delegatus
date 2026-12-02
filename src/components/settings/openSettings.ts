@@ -15,6 +15,8 @@ export interface SettingsSub {
   /** Which chat, bot or tool the page is about. */
   arg?: string;
   title: string;
+  /** The page this one was opened from, which its back row returns to; absent, back returns to the section. */
+  parent?: SettingsSub;
 }
 
 export interface OpenSettingsRequest { section: SettingsSection | null; sub?: SettingsSub }

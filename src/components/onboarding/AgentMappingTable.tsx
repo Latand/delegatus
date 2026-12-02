@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
@@ -31,7 +31,11 @@ export type MappingCatalogItem = RoleCatalogItem & {
 };
 
 export type EngineStatus = {
+  /** A completed read shows a signed-in account, and the engine's command is not missing. */
   connected: boolean;
+  /** Not known yet: the first read is out (`loading`), or a read failed or never answered (`failed`). An engine in this
+      state is neither connected nor blamed: no warning, no banner, no move. Never set beside `connected`. */
+  unknown?: "loading" | "failed";
   /** The engine's command does not resolve here, whatever its sign-in says. */
   missing?: boolean;
   /** The engine's active account, for the headroom line. */
@@ -57,8 +61,21 @@ export function engineNames(engines: readonly RoleEngine[], t: TFunction): strin
 const TABLE_GRID = "grid-cols-[minmax(176px,1fr)_100px_minmax(184px,220px)_104px_104px]";
 
 /* The tracks' smallest sum (176 + 100 + 184 + 104 + 104). Narrower than this the
-   table has nowhere to put the model select, so the rows take the card layout. */
+   cost column folds under the role's name (the dense table). */
 const TABLE_MIN = 668;
+
+/* The dense table: Settings' page column (612 px less its inset) and a guide
+   narrower than the full table. The cost chip and the headroom stand under the
+   role's name, so four tracks remain: 132 + 100 + 150 + 96. Narrower than this
+   the rows take the card layout. */
+const DENSE_GRID = "grid-cols-[minmax(132px,1fr)_100px_minmax(150px,200px)_96px]";
+const DENSE_MIN = 478;
+
+/** Confirmed not connected: a completed read shows no signed-in account, or the engine's command is missing. The one
+    test every warning, banner and move of the mapping asks; an engine not known yet is never absent. */
+export function engineAbsent(status: { connected: boolean; unknown?: EngineStatus["unknown"] } | undefined): boolean {
+  return !!status && !status.connected && !status.unknown;
+}
 
 function blockedText(t: TFunction, engine: RoleEngine, status: EngineStatus): string {
   return t(status.missing ? "onboarding.agents.blockedMissing" : "onboarding.agents.blocked", { engine: ENGINE_NAME[engine] });
@@ -164,7 +181,8 @@ function mayMoveTo(row: RowKey, engine: RoleEngine): boolean {
   return row.roleId !== "orchestrator" || engine !== "antigravity";
 }
 
-export type ConnectedEngines = { claude: { connected: boolean }; codex: { connected: boolean }; antigravity?: { connected: boolean } };
+type KnownEngine = { connected: boolean; unknown?: EngineStatus["unknown"] };
+export type ConnectedEngines = { claude: KnownEngine; codex: KnownEngine; antigravity?: KnownEngine };
 
 /**
  * Where the accounts put one row (docs/design/onboarding-v2.md §5). A row
@@ -172,11 +190,14 @@ export type ConnectedEngines = { claude: { connected: boolean }; codex: { connec
  * shipped runtime (keeping its memory cap) when that engine is signed in, and else to the first
  * signed-in engine it may run on, in the order Claude, Codex, Antigravity,
  * with the model and effort `equivalentConfig` defines for the pair. A row
- * nothing signed in may run stays where it is; `waiting` says so.
+ * nothing signed in may run stays where it is; `waiting` says so. A row whose
+ * engine is not known yet (its read is out or failed) stays and waits for
+ * nothing: only a confirmed absence moves a row.
  */
 export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfig | null, statuses: ConnectedEngines): { config: RoleConfig; waiting: boolean } {
   const connected = (engine: RoleEngine) => statuses[engine]?.connected === true;
   if (connected(config.engine)) return { config, waiting: false };
+  if (statuses[config.engine]?.unknown) return { config, waiting: false };
   /* The memory cap does not depend on the engine: a row sent back to its shipped runtime keeps the cap the install gave it, as `equivalentConfig` carries it on any other move. */
   if (shipped && connected(shipped.engine)) return { config: config.agentMemoryMaxBytes != null ? { ...shipped, agentMemoryMaxBytes: config.agentMemoryMaxBytes } : shipped, waiting: false };
   const target = MOVE_ORDER.find((engine) => connected(engine) && mayMoveTo(row, engine));
@@ -292,7 +313,7 @@ function CostChip({ config }: { config: RoleConfig }) {
 
 function Headroom({ config, status, compact = false, onConnect }: { config: RoleConfig; status: EngineStatus; compact?: boolean; onConnect?: (engine: RoleEngine) => void }) {
   const { t } = useLocale();
-  if (!status.connected) {
+  if (engineAbsent(status)) {
     return (
       <span className="flex flex-wrap items-center gap-x-1 text-label font-semibold text-warning">
         <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
@@ -305,6 +326,7 @@ function Headroom({ config, status, compact = false, onConnect }: { config: Role
       </span>
     );
   }
+  if (!status.connected) return null;
   const headroom = tightestHeadroom(config.engine, config.model, status.account?.limits);
   if (!headroom) return null;
   const windowName = headroom.window === "session"
@@ -332,10 +354,11 @@ export function EngineSegments({ value, label, locked, statuses, compact, onChan
         const checked = value === engine;
         /* A role locked to one engine (visual judgement runs on Claude) cannot be pointed at the other. */
         const refused = !!locked && engine !== locked;
-        const ready = statuses[engine].connected;
+        /* Only a confirmed absence carries the warning dot and the blocked name; an engine not known yet reads as its name. */
+        const absent = engineAbsent(statuses[engine]);
         const name = locked && refused
           ? t("onboarding.agents.engineLocked", { role: label, engine: ENGINE_NAME[locked] })
-          : ready ? ENGINE_NAME[engine] : blockedText(t, engine, statuses[engine]);
+          : absent ? blockedText(t, engine, statuses[engine]) : ENGINE_NAME[engine];
         return (
           <button
             key={engine}
@@ -354,7 +377,7 @@ export function EngineSegments({ value, label, locked, statuses, compact, onChan
             {/* The state dot stands on its own engine's mark, so a neighbour's border never holds it. */}
             <span className="relative flex shrink-0">
               <EngineMark engine={engine} size={compact ? 14 : 12} />
-              {!ready ? <span aria-hidden data-engine-state-dot={engine} className="absolute -right-[3px] -top-[3px] h-1.5 w-1.5 rounded-full bg-warning ring-1 ring-card" /> : null}
+              {absent ? <span aria-hidden data-engine-state-dot={engine} className="absolute -right-[3px] -top-[3px] h-1.5 w-1.5 rounded-full bg-warning ring-1 ring-card" /> : null}
             </span>
             {compact ? null : ENGINE_NAME[engine]}
           </button>
@@ -446,7 +469,7 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   /** This install replaced the role's prompt text. */
   promptCustom: boolean;
   statuses: Record<RoleEngine, EngineStatus>;
-  layout: "table" | "card";
+  layout: "table" | "dense" | "card";
   onChange: (config: RoleConfig | null) => void;
   onResetPrompt: () => void;
   /** Sign in to, or install, the row's engine. */
@@ -456,9 +479,10 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   const label = rowLabel(row, t);
   const changed = !moved && shipped !== null && !sameRuntime(config, shipped);
   const status = statuses[config.engine];
+  const absent = engineAbsent(status);
   const scale = effortScale(config.engine, config.model) ?? [];
   const nudge = !sameRuntime(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
-  const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout === "table", t, onChange });
+  const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout !== "card", t, onChange });
   /* The state sits on its own line under the name, so the longest Ukrainian
      names («Розробник, виправлення», «Аудитор продакшену») keep the whole
      column when a row is changed. */
@@ -505,7 +529,7 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
 
   if (layout === "card") {
     return (
-      <div data-mapping-row={rowId(row)} data-mapping-blocked={status.connected ? undefined : ""} className="flex flex-col gap-2 rounded-[12px] border border-border bg-card p-3">
+      <div data-mapping-row={rowId(row)} data-settings-unit="" data-mapping-blocked={absent ? "" : undefined} className="flex flex-col gap-2 rounded-[12px] border border-border bg-card p-3">
         {/* The chip stays on the name's line when a changed row adds its own. */}
         <div className="flex min-w-0 items-start gap-2">
           <span className="min-w-0 flex-1">{roleCell}</span>
@@ -519,33 +543,48 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
       </div>
     );
   }
+  const dense = layout === "dense";
+  const grid = dense ? DENSE_GRID : TABLE_GRID;
   return (
-    <div data-mapping-row={rowId(row)} data-mapping-blocked={status.connected ? undefined : ""} className="border-b border-border py-1.5 last:border-b-0">
-      <div className={`grid min-h-8 ${TABLE_GRID} items-center`}>
-        <span className="min-w-0 pr-2">{roleCell}</span>
+    <div data-mapping-row={rowId(row)} data-settings-unit="" data-mapping-blocked={absent ? "" : undefined} className="border-b border-border py-1.5 last:border-b-0">
+      <div className={`grid min-h-8 ${grid} items-center`}>
+        {/* The dense table has no cost column: the chip and the headroom stand on a line of their own under the name. */}
+        <span className="flex min-w-0 flex-col gap-0.5 pr-2">
+          {roleCell}
+          {dense ? (
+            <span data-mapping-cost-line="" className="flex min-w-0 items-center gap-1.5">
+              <CostChip config={config} />
+              {status.connected ? <Headroom config={config} status={status} compact /> : null}
+            </span>
+          ) : null}
+        </span>
         <span className="min-w-0 pr-2">{engineControl}</span>
         <span className="min-w-0 pr-2">{modelSelect}</span>
         <span className="min-w-0 pr-2">{effortSelect}</span>
-        <span className="flex min-w-0 flex-col items-start">
-          <CostChip config={config} />
-          {status.connected ? <Headroom config={config} status={status} compact /> : null}
-        </span>
+        {dense ? null : (
+          <span className="flex min-w-0 flex-col items-start">
+            <CostChip config={config} />
+            {status.connected ? <Headroom config={config} status={status} compact /> : null}
+          </span>
+        )}
       </div>
-      {!status.connected || nudgeLine ? (
-        <div className={`grid ${TABLE_GRID} items-start pt-1`}>
+      {absent || nudgeLine ? (
+        <div className={`grid ${grid} items-start pt-1`}>
           <span />
-          <span className="col-span-4 flex min-w-0 flex-col gap-0.5">{!status.connected ? <Headroom config={config} status={status} onConnect={onConnect} /> : null}{nudgeLine}</span>
+          <span className={`${dense ? "col-span-3" : "col-span-4"} flex min-w-0 flex-col gap-0.5`}>{absent ? <Headroom config={config} status={status} onConnect={onConnect} /> : null}{nudgeLine}</span>
         </div>
       ) : null}
     </div>
   );
 }
 
-export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect }: {
+export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry }: {
   statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus };
   layout: "table" | "card";
   /** Opens the Engines step (or the accounts surface) for the missing engine. */
   onConnect: (engine: RoleEngine) => void;
+  /** Reads the accounts again, for the line a failed read leaves; the line says it is checking until the reads end. */
+  onRetry?: () => unknown;
 }) {
   const statuses: Record<RoleEngine, EngineStatus> = {
     claude: rawStatuses.claude,
@@ -553,20 +592,23 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     antigravity: rawStatuses.antigravity ?? { connected: false, account: null },
   };
   const { t } = useLocale();
-  /* The table's tracks need TABLE_MIN px. Where the surface gives it less (the
-     guide between a phone and a wide window), the rows are cards. Without a
-     ResizeObserver (jsdom) the requested layout stands. */
+  /* The table's tracks need TABLE_MIN px. Where the surface gives it less (a
+     Settings page, the guide between a phone and a wide window), the cost
+     column folds under the names, and under DENSE_MIN the rows are cards.
+     Measured before the first paint, so a narrow column never shows the wide
+     rows for a frame. Without a ResizeObserver (jsdom) the requested layout stands. */
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
-  const [narrow, setNarrow] = useState(false);
-  useEffect(() => {
+  const [width, setWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
     if (!rootNode || typeof ResizeObserver === "undefined") return;
-    const measure = () => setNarrow(rootNode.clientWidth > 0 && rootNode.clientWidth < TABLE_MIN);
+    const measure = () => setWidth(rootNode.clientWidth > 0 ? rootNode.clientWidth : null);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(rootNode);
     return () => observer.disconnect();
   }, [rootNode]);
-  const layout = requestedLayout === "table" && narrow ? "card" : requestedLayout;
+  const layout: "table" | "dense" | "card" = requestedLayout === "card" || width === null || width >= TABLE_MIN ? requestedLayout
+    : width >= DENSE_MIN ? "dense" : "card";
   const [roles, setRoles] = useState<MappingCatalogItem[] | null>(null);
   const [resets, setResets] = useState<RoleMappingReset[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -576,6 +618,12 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const setReceipt = useCallback((next: MoveReceipt | null) => { if (next === null) handedOver = null; setReceiptState(next); }, []);
   const [bannerLeft, setBannerLeft] = useState(false);
   const [rareOpen, setRareOpen] = useState(false);
+  /* A retry is out: the failed line reads as the checking one until its reads end. */
+  const [retrying, setRetrying] = useState(false);
+  /* What the banner's press re-checks: the accounts and the mapping as they stand at the moment of the press, which can
+     differ from the render that drew the banner. */
+  const latest = useRef({ roles, statuses });
+  useLayoutEffect(() => { latest.current = { roles, statuses }; });
 
   const load = useCallback(() => {
     setLoadFailed(false);
@@ -587,6 +635,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
       .then((body) => { setRoles(body.roles); setResets(body.resets ?? []); })
       .catch(() => setLoadFailed(true));
   }, []);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- the one read of the mapping on mount; its answer lands after the fetch.
   useEffect(load, [load]);
 
   /** One write through `PUT /api/roles`, rendered optimistically as `optimistic`
@@ -625,7 +674,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
 
   if (loadFailed) {
     return (
-      <div className="flex items-center gap-2 text-body text-secondary">
+      <div ref={setRootNode} data-agent-mapping="offline" className="flex items-center gap-2 text-body text-secondary">
         <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-warning" />
         <span className="min-w-0 flex-1">{t("onboarding.offline")}</span>
         <button type="button" onClick={load} className="shrink-0 rounded-[8px] border border-border px-2.5 py-1 text-ui font-semibold hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11">{t("onboarding.retry")}</button>
@@ -633,27 +682,52 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     );
   }
   if (!roles) {
-    return <div className="flex flex-col gap-2" aria-busy>{[0, 1, 2, 3].map((index) => <div key={index} className="h-11 animate-pulse rounded-[8px] bg-sunken motion-reduce:animate-none" />)}</div>;
+    return <div ref={setRootNode} data-agent-mapping="loading" className="flex flex-col gap-2" aria-busy>{[0, 1, 2, 3].map((index) => <div key={index} className="h-11 animate-pulse rounded-[8px] bg-sunken motion-reduce:animate-none" />)}</div>;
   }
 
-  const anyConnected = statuses.claude.connected || statuses.codex.connected || statuses.antigravity.connected;
-  /* The rule of the guide's Roles step, offered here as one press: the rows whose engine has no account, moved to one that has. */
+  const engines = ["claude", "codex", "antigravity"] as const;
+  /* "Connect an engine first" only once every engine is confirmed absent. */
+  const neither = engines.every((engine) => engineAbsent(statuses[engine]));
+  /* The accounts read that has not answered, or answered with no answer: one neutral line, which blames no engine. */
+  const failed = !retrying && engines.some((engine) => statuses[engine].unknown === "failed");
+  const loading = !failed && engines.some((engine) => statuses[engine].unknown !== undefined);
+  const retry = onRetry ? () => { setRetrying(true); void Promise.resolve(onRetry()).finally(() => setRetrying(false)); } : null;
+  /* The rule of the guide's Roles step, offered here as one press: the rows whose engine is confirmed absent, moved to one
+     that is signed in. An engine not known yet moves nothing, so its rows are never offered. */
   const move = accountsMove(roles, statuses);
   const offered = move.count > 0 && !bannerLeft;
 
   const moveAll = () => {
-    void save(move.changes).then((ok) => { if (ok) setReceipt({ count: move.count, engines: move.to, undo: move.undo, rows: move.receiptRows }); });
+    /* The press re-checks the state as it stands now: a read that went out again or failed since the banner was drawn
+       leaves the roles as they are. */
+    const now = latest.current;
+    if (!now.roles) return;
+    const fresh = accountsMove(now.roles, now.statuses);
+    if (!fresh.count || !fresh.from.every((engine) => engineAbsent(now.statuses[engine]))) return;
+    void save(fresh.changes).then((ok) => { if (ok) setReceipt({ count: fresh.count, engines: fresh.to, undo: fresh.undo, rows: fresh.receiptRows }); });
   };
 
   return (
     <div ref={setRootNode} data-agent-mapping="" data-mapping-layout={layout} className="flex flex-col gap-3">
       {/* The legend comes before the first chip it explains. */}
-      <p data-mapping-legend="" className="text-label text-muted">{t("onboarding.agents.legend")}</p>
-      {!anyConnected ? (
-        <p className="rounded-[8px] bg-warning-soft px-3 py-2 text-body text-warning">{t("onboarding.agents.neither")}</p>
+      <p data-mapping-legend="" data-settings-unit="" className="text-label text-muted">{t("onboarding.agents.legend")}</p>
+      {failed ? (
+        <p role="status" data-mapping-accounts="failed" data-settings-unit="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
+          {t("onboarding.agents.accountsFailed")}
+          {retry ? (
+            <button type="button" data-mapping-accounts-retry="" onClick={retry} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:items-center">
+              {t("onboarding.retry")}
+            </button>
+          ) : null}
+        </p>
+      ) : loading ? (
+        <p role="status" data-mapping-accounts="loading" data-settings-unit="" className="text-ui text-muted">{t("onboarding.agents.accountsLoading")}</p>
+      ) : null}
+      {neither ? (
+        <p data-mapping-neither="" data-settings-unit="" className="rounded-[8px] bg-warning-soft px-3 py-2 text-body text-warning">{t("onboarding.agents.neither")}</p>
       ) : null}
       {offered ? (
-        <div data-mapping-banner="" className="flex flex-col gap-2 rounded-[12px] bg-warning-soft p-3">
+        <div data-mapping-banner="" data-settings-unit="" className="flex flex-col gap-2 rounded-[12px] bg-warning-soft p-3">
           <p className="flex items-start gap-1.5 text-body text-primary">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden />
             <span>{t(move.from.length > 1 ? "onboarding.agents.bannerSeveral" : "onboarding.agents.banner", { count: move.count, missing: engineNames(move.from, t) })}</span>
@@ -674,22 +748,22 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
         </div>
       ) : null}
       {receipt ? (
-        <p role="status" data-mapping-receipt="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
+        <p role="status" data-mapping-receipt="" data-settings-unit="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
           {t("onboarding.agents.moved", { count: receipt.count, connected: engineNames(receipt.engines, t) })}
           <button type="button" data-mapping-undo="" onClick={() => { const undo = receipt.undo; setReceipt(null); void save(undo); }} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:min-w-11 max-sm:items-center max-sm:justify-center">
             {t("onboarding.agents.undo")}
           </button>
         </p>
       ) : null}
-      {saveError ? <p role="alert" className="text-ui text-danger">{t("onboarding.agents.saveFailed", { reason: saveError })}</p> : null}
+      {saveError ? <p role="alert" data-settings-unit="" className="text-ui text-danger">{t("onboarding.agents.saveFailed", { reason: saveError })}</p> : null}
 
-      {layout === "table" ? (
-        <div className={`grid ${TABLE_GRID} text-label font-semibold uppercase tracking-[0.02em] text-muted`}>
+      {layout !== "card" ? (
+        <div data-mapping-head="" data-settings-unit="" className={`grid ${layout === "dense" ? DENSE_GRID : TABLE_GRID} text-label font-semibold uppercase tracking-[0.02em] text-muted`}>
           <span>{t("onboarding.agents.col.role")}</span>
           <span>{t("onboarding.agents.col.engine")}</span>
           <span>{t("onboarding.agents.col.model")}</span>
           <span>{t("onboarding.agents.col.effort")}</span>
-          <span>{t("onboarding.agents.col.cost")}</span>
+          {layout === "table" ? <span>{t("onboarding.agents.col.cost")}</span> : null}
         </div>
       ) : null}
 
@@ -700,12 +774,12 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
         return (
           <section key={group.id} data-mapping-group={group.id} className="flex flex-col">
             {rare ? (
-              <button type="button" aria-expanded={open} onClick={() => setRareOpen((value) => !value)} className="flex min-h-8 items-center gap-1 pt-2 text-left text-label font-semibold uppercase tracking-[0.02em] text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11">
+              <button type="button" data-settings-unit="" data-settings-section="" aria-expanded={open} onClick={() => setRareOpen((value) => !value)} className="flex min-h-8 items-center gap-1 pt-2 text-left text-label font-semibold uppercase tracking-[0.02em] text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11">
                 {open ? <ChevronDown className="h-3 w-3" aria-hidden /> : <ChevronRight className="h-3 w-3" aria-hidden />}
                 {heading}
               </button>
             ) : (
-              <h3 className="pt-2 text-label font-semibold uppercase tracking-[0.02em] text-muted">{heading}</h3>
+              <h3 data-settings-unit="" data-settings-section="" className="pt-2 text-label font-semibold uppercase tracking-[0.02em] text-muted">{heading}</h3>
             )}
             {open ? (
               <div className={layout === "card" ? "flex flex-col gap-2 pt-1.5" : "flex flex-col"}>

@@ -19,7 +19,7 @@ import { MemorySourceRow } from "@/components/memory/MemorySourceRow";
 import { MobileSheet } from "@/components/mobile/MobileSheet";
 import { useMobileNavStore } from "@/components/mobile/mobileNav";
 import { FOCUSABLE_SELECTOR, useModalLayer } from "@/components/modalLayer";
-import { openOnboarding } from "@/components/onboarding/useOnboarding";
+import { VoiceStep } from "@/components/onboarding/VoiceStep";
 import { WorkerLimitSettingsRow } from "@/components/orchestrator/WorkerLimitChip";
 import { PushBell } from "@/components/PushBell";
 import { SoundToggle } from "@/components/SoundToggle";
@@ -28,7 +28,9 @@ import { OPEN_VOICE_COMPANION_SETTINGS_EVENT } from "@/components/voiceCompanion
 import { isPhoneViewport, useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { KeyId } from "@/lib/keys/shared";
+import type { RoleEngine } from "@/lib/roles/types";
 
+import { AgentMappingPage, MappingAccountsPage } from "./AgentMappingPage";
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
 import { DiskCleanerRow } from "./DiskCleanerRow";
 import { LegatusRow } from "./LegatusRow";
@@ -61,10 +63,20 @@ const SECTION: Record<SettingsSection, { icon: LucideIcon; title: MessageKey; de
 
 /* These sections are windows of their own: their row closes this one and calls the opener they always had. */
 const HAND_OFF: Partial<Record<SettingsSection, () => void>> = {
-  dictation: () => openOnboarding("voice"),
   linked: openLinkedSettings,
   relay: openExternalRelaySettings,
 };
+
+/* The pages Escape and the phone's back gesture leave for the place they were opened from, as their back row does:
+   the agent mapping and the Accounts page its sign-in opens. */
+const RETURNING_PAGES = new Set(["mapping", "accounts"]);
+const returning = (sub: SettingsSub | null) => sub !== null && RETURNING_PAGES.has(sub.id);
+
+/** The open window's scroller: the desktop page column, or the phone sheet's body. */
+const scroller = () => document.querySelector<HTMLElement>("[data-settings-window] [data-settings-scroller], [data-mobile2-sheet='settings'] [data-mobile2-sheet-body]");
+
+/** The key a page's scroll position is kept under, and the one `Fitted` starts each page at. */
+const pageKey = (section: SettingsSection | null, sub: SettingsSub | null) => `${section ?? ""}/${sub?.id ?? ""}/${sub?.arg ?? ""}`;
 
 const stateWord = (section: SettingsSection, phone: boolean): ReactNode => {
   if (section === "memory") return <MemoryStateWord size={phone ? "sheet" : "menu"} />;
@@ -116,14 +128,18 @@ function GeneralSection({ phone, sub, go, back }: { phone: boolean; sub: Setting
   );
 }
 
-function RolesSection({ phone, project, close }: { phone: boolean; project: string | null; close: () => void }) {
+function RolesSection({ phone, project, sub, go }: { phone: boolean; project: string | null; sub: SettingsSub | null; go: (sub: SettingsSub) => void }) {
   const { t } = useLocale();
+  /* The mapping opens in the section's place, and its sign-in opens the Accounts page, whose back row returns to it. */
+  if (sub?.id === "mapping") return <AgentMappingPage phone={phone} onConnect={(engine) => go({ id: "accounts", arg: engine, title: t("onboarding.engines.heading"), parent: sub })} />;
+  if (sub?.id === "accounts") return <MappingAccountsPage phone={phone} engine={(sub.arg as RoleEngine | undefined) ?? null} />;
   return (
     <Rows data-header-menu-page="roles">
       <LinkRow
+        sub="mapping:"
         buttonAttrs={phone ? { "data-mobile2-menu-row": "agent-mapping", "data-testid": "menu-agent-mapping" } : { "data-rail-menu-agent-mapping": "" }}
         label={t("headerMenu.mapping")}
-        onOpen={() => { close(); openOnboarding("mapping"); }}
+        onOpen={() => go({ id: "mapping", title: t("onboarding.mappingTitle") })}
       />
       <div data-settings-unit=""><WorkerLimitSettingsRow project={project} phone={phone} /></div>
       <LegatusRow />
@@ -131,8 +147,8 @@ function RolesSection({ phone, project, close }: { phone: boolean; project: stri
   );
 }
 
-function SectionBody({ section, sub, go, back, phone, project, close, keysFocus }: {
-  section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; phone: boolean; project: string | null; close: () => void; keysFocus: KeysFocus;
+function SectionBody({ section, sub, go, back, phone, project, keysFocus }: {
+  section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; phone: boolean; project: string | null; keysFocus: KeysFocus;
 }) {
   const { t } = useLocale();
   const size = phone ? "sheet" as const : "menu" as const;
@@ -159,7 +175,14 @@ function SectionBody({ section, sub, go, back, phone, project, close, keysFocus 
           />
         </div>
       );
-    case "roles": return <RolesSection phone={phone} project={project} close={close} />;
+    case "roles": return <RolesSection phone={phone} project={project} sub={sub} go={go} />;
+    /* Dictation is the guide's Voice step, drawn as this section's page: the window's back row and list stay around it. */
+    case "dictation": return (
+      <div data-header-menu-page="dictation" className={phone ? "px-4 pb-4 pt-3" : "px-5 pb-4 pt-3"}>
+        <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t("onboarding.voice.lead")}</p>
+        <VoiceStep />
+      </div>
+    );
     case "privacy": return <PrivacySection />;
     case "telegram": return <TelegramSection sub={sub} go={go} back={back} />;
     case "voice": return <VoiceSection sub={sub} go={go} back={back} />;
@@ -167,23 +190,30 @@ function SectionBody({ section, sub, go, back, phone, project, close, keysFocus 
   }
 }
 
-/** Fits the section's rows to whole lines inside its scroller; a new page starts at its top. */
-function Fitted({ page, children }: { page: string; children: ReactNode }) {
+/** Where a page the window returns to starts: the scroll it was left at. */
+type Restore = { current: { page: string; top: number } | null };
+
+/** Fits the section's rows to whole lines inside its scroller; a new page starts at its top, and a page the window
+    returns to at the scroll it was left at. */
+function Fitted({ page, restoreRef, children }: { page: string; restoreRef: Restore; children: ReactNode }) {
   const content = useRef<HTMLDivElement | null>(null);
   useWholeRows(content, page);
   useEffect(() => {
     const scroller = content.current?.closest("[data-settings-scroller], [data-mobile2-sheet-body]");
-    if (scroller) scroller.scrollTop = 0;
-  }, [page]);
+    const held = restoreRef.current?.page === page ? restoreRef.current.top : 0;
+    restoreRef.current = null;
+    if (scroller) scroller.scrollTop = held;
+  }, [page, restoreRef]);
   return <div ref={content} className="flex min-h-full flex-1 flex-col">{children}</div>;
 }
 
-function DesktopWindow({ sections, section, sub, go, back, choose, close, project, keysFocus }: {
-  sections: SettingsSection[]; section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; choose: (section: SettingsSection) => void; close: () => void; project: string | null; keysFocus: KeysFocus;
+function DesktopWindow({ sections, section, sub, go, back, choose, close, project, keysFocus, restoreRef }: {
+  sections: SettingsSection[]; section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; choose: (section: SettingsSection) => void; close: () => void; project: string | null; keysFocus: KeysFocus; restoreRef: Restore;
 }) {
   const { t } = useLocale();
   const ref = useRef<HTMLDivElement | null>(null);
-  useModalLayer({ containerRef: ref, onClose: close });
+  /* Escape on the mapping or its Accounts page returns to where it was opened from; elsewhere it closes the window. */
+  useModalLayer({ containerRef: ref, onClose: returning(sub) ? back : close });
   /* The row that opened the window left with the menu: the keyboard comes back to ⋯. */
   useEffect(() => () => {
     if (document.activeElement === document.body || !document.activeElement) document.querySelector<HTMLElement>("[data-rail-menu]")?.focus();
@@ -217,7 +247,7 @@ function DesktopWindow({ sections, section, sub, go, back, choose, close, projec
             {sub ? (
               <button type="button" data-settings-back="" onClick={back} className={`flex min-h-[41px] w-full shrink-0 items-center gap-1.5 border-b border-border pl-3 pr-5 text-left text-body hover:bg-sunken ${FOCUS}`}>
                 <ChevronLeft className="h-4 w-4 shrink-0 text-secondary" aria-hidden />
-                <span className="shrink-0 font-semibold text-secondary">{title}</span>
+                <span className="shrink-0 font-semibold text-secondary">{sub.parent ? sub.parent.title : title}</span>
                 <span aria-hidden className="shrink-0 text-muted">·</span>
                 <span className="min-w-0 flex-1 truncate font-semibold text-primary" data-settings-title="">{sub.title}</span>
               </button>
@@ -229,8 +259,8 @@ function DesktopWindow({ sections, section, sub, go, back, choose, close, projec
             )}
             <div data-settings-scroller="" className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
               <div className="flex min-h-full flex-col">
-                <Fitted page={`${section}/${sub?.id ?? ""}/${sub?.arg ?? ""}`}>
-                  <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone={false} project={project} close={close} keysFocus={keysFocus} />
+                <Fitted page={pageKey(section, sub)} restoreRef={restoreRef}>
+                  <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone={false} project={project} keysFocus={keysFocus} />
                 </Fitted>
               </div>
             </div>
@@ -241,14 +271,14 @@ function DesktopWindow({ sections, section, sub, go, back, choose, close, projec
   );
 }
 
-function PhoneWindow({ sections, section, sub, go, back, choose, close, project, keysFocus }: {
-  sections: SettingsSection[]; section: SettingsSection | null; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; choose: (section: SettingsSection) => void; close: () => void; project: string | null; keysFocus: KeysFocus;
+function PhoneWindow({ sections, section, sub, go, back, choose, close, project, keysFocus, restoreRef }: {
+  sections: SettingsSection[]; section: SettingsSection | null; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; choose: (section: SettingsSection) => void; close: () => void; project: string | null; keysFocus: KeysFocus; restoreRef: Restore;
 }) {
   const { t } = useLocale();
   const pinned = section ? (
     <button type="button" data-settings-back="" data-mobile2-menu-row="back" onClick={back} className={`flex min-h-11 w-full shrink-0 items-center gap-3 border-b border-border px-4 text-left text-body font-semibold text-primary active:bg-sunken ${FOCUS}`}>
       <ChevronLeft className="h-[18px] w-[18px] shrink-0 text-secondary" aria-hidden />
-      <span className="shrink-0 text-secondary">{sub ? t(SECTION[section].title) : t("settings.sections")}</span>
+      <span className="shrink-0 text-secondary">{sub ? sub.parent ? sub.parent.title : t(SECTION[section].title) : t("settings.sections")}</span>
       <span aria-hidden className="shrink-0 font-normal text-muted">·</span>
       <span className="min-w-0 flex-1 truncate font-bold" data-settings-title="">{sub ? sub.title : t(SECTION[section].title)}</span>
     </button>
@@ -260,8 +290,8 @@ function PhoneWindow({ sections, section, sub, go, back, choose, close, project,
     <div className="relative" data-settings-density="sheet" style={{ zIndex: LAYER.modal }}>
     <MobileSheet name="settings" title={t("headerMenu.settings")} onClose={close} full pinned={pinned}>
       <div className="flex min-h-full flex-col">
-        <Fitted page={`${section ?? ""}/${sub?.id ?? ""}/${sub?.arg ?? ""}`}>
-          {section ? <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone project={project} close={close} keysFocus={keysFocus} /> : (
+        <Fitted page={pageKey(section, sub)} restoreRef={restoreRef}>
+          {section ? <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone project={project} keysFocus={keysFocus} /> : (
             <Rows data-header-menu-page="settings-sections">
               {sections.map((id) => {
                 const { icon: Glyph, title: name, phone } = SECTION[id];
@@ -296,6 +326,11 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   const open = phone ? phoneSheet === "settings" : desktopOpen;
   /* Where focus goes after a page changes: the back row of a page that opened, the row that opened a page left. */
   const focusNext = useRef<string | null>(null);
+  /* The scroll each page was left at, so back lands where the person was; and the one the next page starts at. */
+  const scrolls = useRef(new Map<string, number>());
+  const restoreRef = useRef<{ page: string; top: number } | null>(null);
+  /* The window is closing by its own hand (×, scrim, Escape, a hand-off), so a sheet that disappears is no back gesture. */
+  const closing = useRef(false);
 
   const show = useCallback((nextSection: SettingsSection | null, nextSub: SettingsSub | null) => {
     setSection(nextSection);
@@ -304,6 +339,7 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
     else setDesktopOpen(true);
   }, [nav]);
   const close = useCallback(() => {
+    closing.current = true;
     setDesktopOpen(false);
     nav.closeSheet();
   }, [nav]);
@@ -327,18 +363,52 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
     };
   }, [show]);
   useEffect(() => { setSettingsWindowShown(open); return () => setSettingsWindowShown(false); }, [open]);
-  const go = useCallback((next: SettingsSub) => { focusNext.current = "[data-settings-back]"; setKeysFocus((was) => ({ key: null, seq: was.seq })); setSub(next); }, []);
+  const go = useCallback((next: SettingsSub) => {
+    const left = scroller();
+    if (left) scrolls.current.set(pageKey(section, sub), left.scrollTop);
+    focusNext.current = "[data-settings-back]";
+    setKeysFocus((was) => ({ key: null, seq: was.seq }));
+    setSub(next);
+  }, [section, sub]);
+  /** Back to the page `sub` was opened from, at the scroll it was left at. */
+  const leave = useCallback((from: SettingsSub) => {
+    const to = from.parent ?? null;
+    const top = scrolls.current.get(pageKey(section, to));
+    restoreRef.current = top !== undefined ? { page: pageKey(section, to), top } : null;
+    focusNext.current = from.parent ? `[data-mapping-connect="${from.arg ?? ""}"], [data-mapping-banner-connect="${from.arg ?? ""}"], [data-settings-back]`
+      : from.id === "import" ? "[data-settings-back]" : from.id === "service" ? `[data-openai-service="${from.arg}"]` : `[data-settings-sub="${from.id}:${from.arg ?? ""}"]`;
+    setSub(to);
+  }, [section]);
   const back = useCallback(() => {
     if (sub) {
-      focusNext.current = sub.id === "import" ? "[data-settings-back]" : sub.id === "service" ? `[data-openai-service="${sub.arg}"]` : `[data-settings-sub="${sub.id}:${sub.arg ?? ""}"]`;
-      setSub(null);
+      leave(sub);
       return;
     }
     if (!phone) return;
     if (section) focusNext.current = `[data-settings-section-row="${section}"]`;
     setSection(null);
-  }, [sub, section, phone]);
+  }, [sub, section, phone, leave]);
+  /* The phone's back gesture pops the sheet's own history entry. On the mapping or its Accounts page it is a step back,
+     as the back row is: the window opens again on the page that one was opened from, at its scroll. A close by the
+     window's own hand, and the Viewer moving elsewhere, stay closes. */
+  const held = useRef({ sub, leave });
+  useEffect(() => { held.current = { sub, leave }; });
+  useEffect(() => {
+    let was = nav.getState().sheet;
+    return nav.subscribe(() => {
+      const state = nav.getState() as { sheet: string | null; motion?: string };
+      const before = was;
+      was = state.sheet;
+      if (state.sheet === "settings") { closing.current = false; return; }
+      if (before !== "settings" || state.sheet !== null || closing.current) return;
+      const { sub: page, leave: step } = held.current;
+      if (!returning(page) || (state.motion !== undefined && state.motion !== "sheet")) return;
+      /* After the traversal's own landing has run, so the entry the window opens again stands above the one it landed on. */
+      queueMicrotask(() => { step(page!); nav.openSheet("settings"); });
+    });
+  }, [nav]);
   const choose = useCallback((next: SettingsSection) => {
+    restoreRef.current = null;
     const handOff = HAND_OFF[next];
     if (handOff) { close(); handOff(); return; }
     focusNext.current = phone ? "[data-settings-back]" : null;
@@ -365,7 +435,7 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
 
   const sections = settingsSectionsOf(HEADER_LAYOUTS[phone ? "phone" : "desktop"]);
   if (!open || typeof document === "undefined") return null;
-  const place = { sections, sub, go, back, choose, close, project, keysFocus };
+  const place = { sections, sub, go, back, choose, close, project, keysFocus, restoreRef };
   return createPortal(
     <SettingsDensity.Provider value={phone ? "sheet" : "dialog"}>
       <MemoryReadingProvider project={project}>

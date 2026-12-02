@@ -441,8 +441,10 @@ after an account is signed out, do one of these before the first pipeline:
 - open the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Roles: engine and model**
   and move every role you will use to the engine you have. When roles sit on
   an engine that is not connected, the table says so above its rows and
-  offers a button that moves them to the connected one. A change applies to
-  pipelines created after it;
+  offers a button that moves them to the connected one. While the accounts
+  are still being read, or when the read failed, the table names no engine as
+  not connected and offers no move; a failed read says so with **Try again**.
+  A change applies to pipelines created after it;
 - or ask the orchestrator to set the engine on each stage of that one
   pipeline.
 

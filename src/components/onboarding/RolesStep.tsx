@@ -9,7 +9,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 import {
-  configOf, ENGINE_NAME, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
+  configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
   type EngineStatus, type MappingCatalogItem, type MoveReceipt, type RoleMove, type RowKey,
 } from "./AgentMappingTable";
 
@@ -68,6 +68,8 @@ export type RolesView = {
   more: RoleRowView[];
   /** The engines with a signed-in account, in the rule's order. */
   signedIn: RoleEngine[];
+  /** The engines whose read failed or never answered: nothing about them is claimed, and their rows stay. */
+  unknown: RoleEngine[];
 };
 
 /**
@@ -76,8 +78,9 @@ export type RolesView = {
  * "moved" while it stands where the accounts put it, before and after Continue
  * has written it, so the step says the same thing when it is opened again.
  */
-export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record<RoleEngine, { connected: boolean }>, edits: RoleEdits = {}): RolesView {
+export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record<RoleEngine, Pick<EngineStatus, "connected" | "unknown">>, edits: RoleEdits = {}): RolesView {
   const signedIn = ENGINE_ORDER.filter((engine) => statuses[engine].connected);
+  const unknown = ENGINE_ORDER.filter((engine) => statuses[engine].unknown);
   const any = signedIn.length > 0;
   const view = (row: RowKey): RoleRowView | null => {
     const stored = configOf(roles, row);
@@ -98,7 +101,7 @@ export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record
     return {
       row, id, stored, shipped, config, movedFrom,
       changed: movedFrom === null && shipped !== null && !sameRuntime(config, shipped),
-      needs: any && !statuses[config.engine].connected ? config.engine : null,
+      needs: any && engineAbsent(statuses[config.engine]) ? config.engine : null,
     };
   };
   const listed = MAPPING_GROUPS.flatMap((group) => group.rows.flatMap((row) => { const entry = view(row); return entry ? [{ entry, main: group.id !== "rare" && !row.variant }] : []; }));
@@ -107,6 +110,7 @@ export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record
     main: listed.filter((item) => item.main).map((item) => item.entry),
     more: listed.filter((item) => !item.main).map((item) => item.entry),
     signedIn,
+    unknown,
   };
 }
 
@@ -138,7 +142,8 @@ export function rolesReceipt(roles: readonly MappingCatalogItem[], before: Reado
 
 /** The step's first paragraph: who is signed in, what that moved, and which roles still wait for an engine. */
 export function rolesLead(view: RolesView, t: TFunction): string {
-  if (!view.signedIn.length) return t("onboarding.roles.lead.none");
+  /* With no engine signed in and a read that failed, nothing is known to be signed out: the step says so and keeps the roles. */
+  if (!view.signedIn.length) return t(view.unknown.length ? "onboarding.roles.lead.unknown" : "onboarding.roles.lead.none");
   const sentences = [t("onboarding.roles.lead.signedIn", { count: view.signedIn.length, engines: engineNames(view.signedIn, t) })];
   const moved = view.rows.filter((entry) => entry.movedFrom !== null);
   const waiting = view.rows.filter((entry) => entry.needs !== null);

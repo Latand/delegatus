@@ -235,3 +235,114 @@ test("a capped row offered back to its shipped engine is written with its memory
   const shipped = catalog("claude").find((role) => role.id === "builder")!.config;
   expect(dom.calls.find((call) => call.method === "PUT")!.body).toEqual({ overrides: { builder: { config: { ...shipped, agentMemoryMaxBytes: builderCap } } } });
 });
+
+/*
+ * Three states per engine (the operator's false «Codex is not connected», 2026-12-02): connected, not connected after a
+ * read that answered, and not known yet while the read is out, after it failed, or when it never answered. Shipped
+ * roles run on Codex, so a Codex that is not known yet is the case the operator met.
+ */
+const loading: EngineStatus = { connected: false, unknown: "loading", account: null };
+const failedRead: EngineStatus = { connected: false, unknown: "failed", account: null };
+const absent: EngineStatus = { connected: false, account: null };
+const onCodex = () => catalog("claude").filter((role) => role.config.engine === "codex").length;
+
+async function rerender(statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus }, onRetry?: () => void) {
+  await act(async () => mounted!.root.render(<AgentMappingTable statuses={statuses} layout="table" onConnect={() => {}} onRetry={onRetry} />));
+  await act(async () => { await settle(); });
+}
+
+const nothingBlamed = (host: HTMLElement) => {
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-neither]")).toBeNull();
+  expect(host.querySelector("[data-mapping-blocked]")).toBeNull();
+  expect(host.querySelector("[data-mapping-connect]")).toBeNull();
+  expect(host.querySelector("[data-engine-state-dot]")).toBeNull();
+  expect(host.textContent).not.toContain("is not connected");
+};
+
+test("while the accounts read is out an engine is not known: one neutral line, no banner, no warning, and the table still writes", async () => {
+  expect(onCodex()).toBeGreaterThan(0);
+  routeRoles();
+  const host = await mount({ claude: ready, codex: loading, antigravity: loading });
+  nothingBlamed(host);
+  const line = host.querySelector("[data-mapping-accounts]")!;
+  expect(line.getAttribute("data-mapping-accounts")).toBe("loading");
+  expect(line.textContent).toBe("Checking which accounts are signed in…");
+  /* The Codex segment reads as its name, not as blocked. */
+  expect(segment(host, "reviewer", "codex").getAttribute("aria-label")).toBe("Codex");
+  /* The table stays usable: a change of effort writes at once. */
+  const effort = host.querySelectorAll<HTMLSelectElement>("[data-mapping-row='reviewer'] select")[1]!;
+  const next = Array.from(effort.options).map((option) => option.value).find((value) => value !== effort.value)!;
+  await act(async () => { effort.value = next; effort.dispatchEvent(new Event("change", { bubbles: true })); await settle(); });
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(1);
+});
+
+test("a failed read says so in one line with a retry, blames no engine, and moves nothing", async () => {
+  routeRoles();
+  let retried = 0;
+  const host = await mount({ claude: ready, codex: failedRead, antigravity: absent });
+  await rerender({ claude: ready, codex: failedRead, antigravity: absent }, () => { retried += 1; });
+  const line = host.querySelector("[data-mapping-accounts]")!;
+  expect(line.getAttribute("data-mapping-accounts")).toBe("failed");
+  expect(line.textContent).toBe("Couldn't read the accounts, so sign-in is not known yet.Try again");
+  expect(host.querySelectorAll("[data-mapping-accounts]")).toHaveLength(1);
+  /* No Codex row is blamed, and no banner offers to move them; Antigravity, confirmed absent, still names itself. */
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-blocked]")).toBeNull();
+  expect(segment(host, "reviewer", "codex").querySelector("[data-engine-state-dot]")).toBeNull();
+  expect(segment(host, "reviewer", "antigravity").querySelector("[data-engine-state-dot]")).not.toBeNull();
+  await act(async () => { (line.querySelector("[data-mapping-accounts-retry]") as HTMLElement).click(); });
+  expect(retried).toBe(1);
+});
+
+test("as the answers change, only a confirmed absence warns and offers the move; an answer that goes back to unknown takes them away", async () => {
+  routeRoles();
+  const host = await mount({ claude: ready, codex: loading, antigravity: absent });
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  /* The read answered: Codex has no signed-in account. */
+  await rerender({ claude: ready, codex: absent, antigravity: absent });
+  const banner = host.querySelector("[data-mapping-banner]")!;
+  expect(banner.querySelector("p")!.textContent).toContain(`${onCodex()} roles run on Codex, which is not connected.`);
+  expect(host.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBe("");
+  expect(host.querySelector("[data-mapping-accounts]")).toBeNull();
+  /* A later read failed: nothing is known of Codex again, and the warnings go with it. */
+  await rerender({ claude: ready, codex: failedRead, antigravity: absent });
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBeNull();
+  /* And a read that finds Codex signed in clears everything. */
+  await rerender({ claude: ready, codex: ready, antigravity: absent });
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.querySelector("[data-mapping-accounts]")).toBeNull();
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+});
+
+test("with nothing known yet the table does not say to connect an engine first", async () => {
+  routeRoles();
+  const host = await mount({ claude: loading, codex: loading, antigravity: loading });
+  nothingBlamed(host);
+  await rerender({ claude: absent, codex: failedRead, antigravity: absent });
+  expect(host.querySelector("[data-mapping-neither]")).toBeNull();
+  await rerender({ claude: absent, codex: absent, antigravity: absent });
+  expect(host.querySelector("[data-mapping-neither]")).not.toBeNull();
+});
+
+/* The press re-checks the state at its moment. React keeps the handler a render drew; a press that reaches it after
+   the accounts went back to loading (a read restarted, a store reset) must write nothing. */
+test("Move pressed after the state went back to not known writes nothing; pressed on a confirmed absence it writes", async () => {
+  routeRoles();
+  const host = await mount({ claude: ready, codex: absent, antigravity: absent });
+  const move = host.querySelector<HTMLButtonElement>("[data-mapping-banner] [data-mapping-move]")!;
+  const propsKey = Object.keys(move).find((key) => key.startsWith("__reactProps"))!;
+  const drawn = (move as unknown as Record<string, { onClick: () => void }>)[propsKey]!.onClick;
+  await rerender({ claude: ready, codex: loading, antigravity: absent });
+  expect(host.querySelector("[data-mapping-move]")).toBeNull();
+  await act(async () => { drawn(); await settle(); });
+  expect(dom.calls.filter((call) => call.method === "PUT")).toHaveLength(0);
+  /* The same press once the absence is confirmed again writes the move. */
+  await rerender({ claude: ready, codex: absent, antigravity: absent });
+  await act(async () => { (host.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
+  const writes = dom.calls.filter((call) => call.method === "PUT");
+  expect(writes).toHaveLength(1);
+  const overrides = (writes[0]!.body as { overrides: Record<string, { config?: { engine: string } | null }> }).overrides;
+  expect(Object.values(overrides).every((entry) => entry.config === undefined || entry.config === null || entry.config.engine === "claude")).toBe(true);
+});
