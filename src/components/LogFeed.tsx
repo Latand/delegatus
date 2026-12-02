@@ -914,7 +914,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     unsplitFeed.items,
     awaitingSubmissions,
   );
-  const feed = useMemo(() => splitInboxBatchFeed(unsplitFeed, id => provenanceLookup.inboxPartsFor?.(id)), [unsplitFeed, provenanceLookup]);
+  const feed = useMemo(() => splitInboxBatchFeed(unsplitFeed, id => provenanceLookup.messageFor?.(id)), [unsplitFeed, provenanceLookup]);
   const hiddenLocal = Math.max(0, feed.items.length - visibleCount);
   const visibleItems = hiddenLocal ? feed.items.slice(-visibleCount) : feed.items;
   const visibleStartIndex = feed.items.length - visibleItems.length;

@@ -36,7 +36,7 @@ export function useAutosizePinned(
   value: string,
   { maxPx, minPx = 0, pinned, active = true, field }: AutosizePinnedOptions,
 ): void {
-  const native = useRef<{ element: HTMLTextAreaElement; edit: string | null } | null>(null);
+  const native = useRef<{ element: HTMLTextAreaElement } | null>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     const view = el?.ownerDocument.defaultView;
@@ -47,13 +47,9 @@ export function useAutosizePinned(
     style.height = "auto";
     style.minHeight = `${minPx}px`;
     style.maxHeight = `${maxPx}px`;
-    const state = { element: el, edit: null as string | null };
-    native.current = state;
-    const onInput = () => { state.edit = el.value; };
-    el.addEventListener("input", onInput, true);
+    native.current = { element: el };
     return () => {
       native.current = null;
-      el.removeEventListener("input", onInput, true);
       style.height = previous.height;
       style.minHeight = previous.min;
       style.maxHeight = previous.max;
@@ -65,11 +61,15 @@ export function useAutosizePinned(
     const el = ref.current;
     if (!el) return;
     if (native.current?.element === el) {
-      // Native edits already reveal the caret. Reading layout here would
-      // synchronously lay out the whole board before this keystroke paints.
-      const edited = native.current.edit === value;
-      native.current.edit = null;
-      if (!pinned && (edited || !caretAtEnd(el.selectionStart, el.selectionEnd, el.value.length))) return;
+      // Native edits reveal the caret themselves, and reading layout here would
+      // synchronously lay out the whole board before this keystroke paints. The
+      // reveal stops at the caret's glyph, short of its line's box and the
+      // field's bottom padding: a draft taller than the field then rests
+      // mid-line, its top line cut by the field's edge (seen 2026-12-01 at
+      // 320 x 568, 7 px). So an edit that leaves the caret at the end is
+      // pinned to the end on the next frame, as every other change is; the
+      // write lands where that frame lays the page out anyway.
+      if (!pinned && !caretAtEnd(el.selectionStart, el.selectionEnd, el.value.length)) return;
       const view = el.ownerDocument.defaultView!;
       const frame = view.requestAnimationFrame(() => { el.scrollTop = Number.MAX_SAFE_INTEGER; });
       return () => view.cancelAnimationFrame(frame);
