@@ -543,6 +543,7 @@ describe("projectEngineHostEvent", () => {
       payload: {
         conversationId: "conversation_voice",
         deliveryId: "voice-delivery-one",
+        digest: "digest-one",
       },
     });
   });
