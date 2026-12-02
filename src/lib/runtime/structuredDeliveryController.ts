@@ -1,3 +1,4 @@
+import { finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed } from "@/lib/monitor/legatusRelay";
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
@@ -990,10 +991,11 @@ export async function bindStructuredDeliveryQueue(
     writerClaim: currentHostClaim,
     requiresDispatchGuard: conversationId => pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
-    authorizeDispatch: conversationId => {
+    authorizeDispatch: (conversationId, operationId, origin) => {
       const verdict = seatRecipient(conversationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
+      if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       authorizeAccountDispatch(conversationId);
     },
     resolveHost: hostResolver(registry, hosts),
@@ -1298,6 +1300,11 @@ export async function bindStructuredDeliveryQueue(
       },
       diagnosticError: (...args: unknown[]) => spawnDiagnosticErrorForRegistry(registry, ...args),
       authorizeDispatch: (operationId: string, conversationId: string, origin) => {
+        if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) {
+          const recipient = seatRecipient(conversationId);
+          if (recipient.kind === "unknown") throw new StructuredDispatchDeferredError(recipient.reason);
+          throw new StructuredSendRefusedError(recipient.kind === "revoked" ? recipient.reason : LEGATUS_ACCESS_CHANGED);
+        }
         if (origin?.kind === "agent" && origin.role === "seat-tick") {
           const observation = structuredDeliveryMcpObservation(conversationId, registry);
           if (observation?.unverified || observation?.denied.length) {
@@ -1397,6 +1404,9 @@ export async function bindStructuredDeliveryQueue(
           ),
         );
         if (!settled.acquired) throw new Error(REGISTRY_WRITER_BUSY);
+        if ((operationId.startsWith("legatus_") || operationId.startsWith("seat_redirect_"))
+          && settled.value?.command.origin?.role === "legatus" && (status === "delivered" || details?.reason === LEGATUS_ACCESS_CHANGED))
+          await finishRelayPredecessor(operationId);
         await acknowledgeTerminalProjection(client, [result.operationId]);
         const recordedKey = settled.value?.clientMessageId ?? result.receipt.idempotencyKey;
         const recorded = /^recorded-check:([a-f0-9]{64})(?:$|:)/.exec(recordedKey);

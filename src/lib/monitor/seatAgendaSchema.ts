@@ -54,6 +54,15 @@ export const seatAgendaSchema = [
   )`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending ON seat_agenda(target, urgent DESC, seq) WHERE pending = 1`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending_form_ref ON seat_agenda(ref, kind) WHERE pending = 1`,
+  `CREATE INDEX IF NOT EXISTS seat_revocation_identity ON state_rows(json_extract(value_json, '$.value.conversationId'), json_extract(value_json, '$.value.seatEpoch'))
+    WHERE collection = 'orchestrator_seats' AND row_key GLOB 'revocation:*'`,
+  `CREATE TABLE IF NOT EXISTS legatus_relay (
+    seq INTEGER PRIMARY KEY, operation TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, sender_epoch INTEGER NOT NULL,
+    project TEXT NOT NULL, recipient TEXT NOT NULL, recipient_epoch INTEGER NOT NULL, digest TEXT NOT NULL,
+    urgent INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE INDEX IF NOT EXISTS legatus_relay_predecessor ON legatus_relay(sender, project, recipient_epoch, seq) WHERE outstanding = 1`,
+  `CREATE INDEX IF NOT EXISTS legatus_agenda_handoff ON seat_agenda(sender, target, seq) WHERE kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2)`,
   `CREATE TABLE IF NOT EXISTS legatus_agenda_reconciliation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('tasks', 'seat-decisions')

@@ -177,7 +177,7 @@ test("native direct delivery checks the current Legatus grant at transport admis
   let admissions = 0;
   setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
     transportCalls++;
-    expect(message).toMatchObject({ policy: "queue", origin: { role: "legatus", conversationId: LEGATUS }, text: body.text });
+    expect(message).toMatchObject({ policy: "steer-or-queue", turnId: null, origin: { role: "legatus", conversationId: LEGATUS }, text: body.text });
     message.admissionGuard!();
     revoke();
     message.admissionGuard!();
@@ -196,6 +196,37 @@ test("native direct delivery checks the current Legatus grant at transport admis
   } finally { setConversationHostDependenciesForTests(null); }
 }));
 
+test("an urgent relay checks fresh requester custody without reading unrelated run history", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  await agentRegistry().prepareRecoveryIndexes();
+  const { externalRelayFile, writeRelayFile } = await import("@/lib/externalRelay/store");
+  const file = externalRelayFile("runs");
+  const history = Array.from({ length: 512 }, (_, index) => ({ conversationId: `conversation_unrelated_${index}`,
+    requestId: "request-" + index, relayId: "relay", targetId: "target", ownerTurn: { clientAttemptId: "attempt-" + index } }));
+  writeRelayFile(file, { v: 1, runs: history });
+  const reads = spyOn(fs, "readFileSync");
+  let admissions = 0;
+  try {
+    setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
+      admissions++;
+      message.admissionGuard!();
+      writeRelayFile(file, { v: 1, runs: [...history, { ...history[0], conversationId: LEGATUS }] });
+      message.admissionGuard!();
+      throw new Error("changed custody reached transport");
+    } });
+    const response = await messagePOST(request("/api/orchestrator/message", "POST", { project: DESTINATION, urgent: true,
+      clientMessageId: "indexed-custody", text: "Review the release" }));
+    expect(await response.json()).toMatchObject({ error: "legatus_seat_access_changed", admission: "refused" });
+    expect(admissions).toBe(1);
+    expect(reads.mock.calls.filter(([name]) => name === file)).toHaveLength(0);
+  } finally {
+    reads.mockRestore();
+    setConversationHostDependenciesForTests(null);
+    writeRelayFile(file, { v: 1, runs: [] });
+  }
+}));
+
 test("malformed action fields cannot route a Legatus text send around the seat agenda", () => isolated(async project => {
   designate(project, LEGATUS);
   designate(DESTINATION, destinationWorker);
@@ -206,6 +237,54 @@ test("malformed action fields cannot route a Legatus text send around the seat a
     expect(response.status).toBe(400);
   }
   expect(pendingSeatAgenda(DESTINATION, 10)).toEqual([]);
+}));
+
+test("a tick already dispatching the old urgent item fences a newer handoff", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const old = await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, text: "First", urgent: true, clientMessageId: "tick-first" });
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const writes: string[] = [];
+  const previous = process.env.LLV_SEAT_TICK_STATE_FILE;
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "racing-tick.json");
+  process.env.LLV_SEAT_TICK_STATE_FILE = stateFile;
+  writeSeatTickState(DESTINATION, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, accounting: undefined }, stateFile);
+  const options: Parameters<typeof harness>[0] = { seat, stateFile, turn: "idle", now: NOW + MINUTE, settings: defaultSeatTickSettings(DESTINATION),
+    deliverWith: async message => {
+      entered.resolve();
+      await finish.promise;
+      message.admissionGuard?.();
+      expect(message.text).toContain("First");
+      writes.push("First");
+      return { ok: true, target: destinationWorker, outcome: "queued", structured: true, operationId: "older-tick-send" };
+    } };
+  const rig = withAgenda(harness(options));
+  setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
+    message.admissionGuard?.();
+    writes.push(message.text);
+    return { ok: true, structured: true, target: destinationWorker, outcome: "held", operationId: message.operationId! };
+  } });
+  const send = () => messagePOST(request("/api/orchestrator/message", "POST", { project: DESTINATION, urgent: true, text: "Second", clientMessageId: "tick-second" }));
+  const tick = runSeatTickCheck(DESTINATION, rig.deps);
+  try {
+    await entered.promise;
+    expect(await (await send()).json()).toMatchObject({ admission: "refused", code: "legatus_handoff_pending" });
+    expect(writes).toEqual([]);
+    finish.resolve();
+    await tick;
+    options.wakeState = "landed";
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect((await send()).status).toBe(202);
+    expect(writes).toEqual(["First", "Second"]);
+    expect(legatusMessageReceipt(old.operationId)?.state).toBe("delivered");
+  } finally {
+    finish.resolve();
+    await tick;
+    setConversationHostDependenciesForTests(null);
+    if (previous === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previous;
+  }
 }));
 
 test("ordinary messages and existing urgent agenda receipts keep their tick wake", () => isolated(async project => {

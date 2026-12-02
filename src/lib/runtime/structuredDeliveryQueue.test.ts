@@ -68,6 +68,34 @@ function host(send: (entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, a
   };
 }
 
+test.each(["legatus_initial", "seat_redirect_successor"])("a native Claude turn finishes before the Legatus send %s", async operationId => {
+  let running = true;
+  let status: StructuredDeliveryTransition = "queued";
+  const writes: string[] = [];
+  const delivered = Promise.withResolvers<void>();
+  const adapter = Object.assign(host(async (_entry, _first, authorize) => {
+    authorize?.();
+    writes.push(running ? "busy" : "idle");
+    return { outcome: "turn-started", turnId: "next" };
+  }), { supportsSteer: false, supportsQueuedSend: true, coalescesQueuedInput: true, usesNativeInputIdentity: true,
+    sendWaitsForRunningTurn: true, acceptsInputDuringTurn: true,
+    agentControlState: () => hostControlFactsFromHealth({ ...idleState(), status: running ? "active" : "idle", activeTurnRef: running ? "current" : null }) });
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => [{ id: "effect:" + operationId, kind: "runtime.send", eventSeq: 1, payload: { operationId,
+      conversationId: "conversation_seat", text: "Next instruction", policy: "steer-or-queue", turnId: null, origin: { kind: "agent", role: "legatus" } } }],
+    status: async () => ({ status }),
+    transition: async (_id, next) => { status = next; if (next === "delivered") delivered.resolve(); },
+  }, () => adapter);
+  try {
+    await queue.drain();
+    expect({ writes, status }).toEqual({ writes: [], status: "queued" });
+    running = false;
+    await queue.drain();
+    await delivered.promise;
+    expect(writes).toEqual(["idle"]);
+  } finally { queue.retire(); }
+});
+
 test.each(["current", "antigravity", "turn", "writer", "engine", "session", "attention"] as const)(
   "delivery rechecks %s at the journal-to-host boundary",
   async replacement => {

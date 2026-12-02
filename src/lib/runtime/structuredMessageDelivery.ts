@@ -1,3 +1,4 @@
+import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed } from "@/lib/monitor/legatusRelay";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
@@ -1196,18 +1197,20 @@ async function deliverHeldAttempt(
     const authority = await seatRecipientVerdictAsync(conversationIdsResolvingTo(snapshot, canonical),
       value => lookup.canonicalConversationId(value as ViewerConversationId));
     if (authority.kind === "unknown") return heldForRetry(authority.reason);
-    if (authority.kind === "open") return undefined;
+    const allowed = legatusDispatchAllowed(operationId, (request.command ?? delivery?.command)?.origin, id, registry);
+    if (authority.kind === "open" && allowed) return undefined;
+    const reason = authority.kind === "revoked" ? SEND_SEAT_REVOKED_REASON : LEGATUS_ACCESS_CHANGED;
     if (!delivery) return "failed" as const;
     const runtime = (dependencies.client ?? runtimeHostClient)();
     if (!runtime) return heldForRetry("seat withdrawal awaits the runtime journal");
     const journal = await runtime.operationStatus(operationId);
     if (journal) {
       const { withdrawRuntimeWake } = await import("@/lib/orchestrator/seatChannel");
-      if (await withdrawRuntimeWake(operationId, SEND_SEAT_REVOKED_REASON, runtime) !== "withdrawn")
+      if (await withdrawRuntimeWake(operationId, reason, runtime) !== "withdrawn")
         return heldForRetry("seat withdrawal awaits journal settlement");
     }
     const ended = await registry.deliveryWrite({ label: "delivery.seat-cutoff", operationId },
-      () => registry.recordDeliveryOutcome(delivery.id, "failed", SEND_SEAT_REVOKED_REASON, "lost"));
+      () => registry.recordDeliveryOutcome(delivery.id, "failed", reason, "lost"));
     return ended.acquired ? "failed" as const : heldForRetry("seat withdrawal awaits the registry writer");
   };
   const initialAuthority = await authorityFence();
@@ -1361,26 +1364,32 @@ async function deliverHeldAttempt(
     if (!ownerFirstPromptAllowed(registry, operationId))
       return await refuseOwnerPrompt() ?? heldForRetry("owner first prompt authorization changed");
     const fenced = await deputyDrainDispatchFence(request, operationId, registry, () => {
-      if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
+      const authorize = () => {
+        if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
+        if (!legatusDispatchAllowed(operationId, command.origin, request.conversationId, registry))
+          throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
+      };
+      authorize();
       return client.command({
-      kind: command.kind,
-      operationId: command.operationId,
-      conversationId: request.runtimeConversationId ?? request.conversationId,
-      idempotencyKey: continuationJournalKey(command, request.clientMessageId),
-      text: content.content.text,
-      ...(refs.length ? { images: refs } : {}),
-      contentDigest: content.contentDigest,
-      /* Same rule on the drain path (#1560). `canonicalHeldDeliveryCommand`
-         always fills a policy in, so a persisted injection replayed from before
-         holds were refused would die here too. */
-      ...(command.kind === "inject" ? {} : { policy: command.policy }),
-      ...(command.turnId !== undefined ? { turnId: command.turnId } : {}),
-      ...(command.onlyIfIdle ? { onlyIfIdle: command.onlyIfIdle } : {}),
-      /* #1117: the authorship persisted on the held record survives the
-         migration hold — the drained message re-attributes exactly as admitted. */
-      ...(command.origin ? { origin: command.origin } : {}),
-      ...(command.roleMemoryRevision ? { roleMemoryRevision: command.roleMemoryRevision } : {}),
-    }); });
+        kind: command.kind,
+        operationId: command.operationId,
+        conversationId: request.runtimeConversationId ?? request.conversationId,
+        idempotencyKey: continuationJournalKey(command, request.clientMessageId),
+        text: content.content.text,
+        ...(refs.length ? { images: refs } : {}),
+        contentDigest: content.contentDigest,
+        /* Same rule on the drain path (#1560). `canonicalHeldDeliveryCommand`
+           always fills a policy in, so a persisted injection replayed from before
+           holds were refused would die here too. */
+        ...(command.kind === "inject" ? {} : { policy: command.policy }),
+        ...(command.turnId !== undefined ? { turnId: command.turnId } : {}),
+        ...(command.onlyIfIdle ? { onlyIfIdle: command.onlyIfIdle } : {}),
+        /* #1117: the authorship persisted on the held record survives the
+           migration hold — the drained message re-attributes exactly as admitted. */
+        ...(command.origin ? { origin: command.origin } : {}),
+        ...(command.roleMemoryRevision ? { roleMemoryRevision: command.roleMemoryRevision } : {}),
+      }, authorize);
+    });
     if ("blocked" in fenced) return fenced.blocked;
     const result = fenced.dispatched;
     if (result.receipt.status === "queued" || result.receipt.status === "pending") progress.admitted();

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -200,6 +201,67 @@ function read<T>(file: string, fallback: () => T): T {
     throw error;
   }
 }
+type CustodyEntry = Pick<RunRecord, "relayId" | "targetId"> & {
+  ownerTurn: Pick<NonNullable<RunRecord["ownerTurn"]>, "entry" | "handoffOutcome">;
+};
+
+function custodyEntry(run: RunRecord): CustodyEntry | null {
+  const turn = run.ownerTurn;
+  if (!turn || turn.prototype || !run.conversationId || !(runHoldsConversation(run) || turn.quarantinedAt)) return null;
+  return { relayId: run.relayId, targetId: run.targetId, ownerTurn: { entry: turn.entry, handoffOutcome: turn.handoffOutcome } };
+}
+
+function ledgerIdentity(filename: string): string {
+  const stat = fs.statSync(filename, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(":");
+}
+
+/** Writers publish the small custody projection before replacing the ledger.
+ * Readers crossing the two renames use the authoritative ledger. */
+function publishCustodyIndex(temp: string, file: string, ledger: RunLedger) {
+  const index = temp + ".sqlite";
+  try {
+    fs.closeSync(fs.openSync(index, "wx", 0o600));
+    const db = new Database(index);
+    try {
+      db.exec("CREATE TABLE source(identity TEXT NOT NULL); CREATE TABLE custody(conversation TEXT NOT NULL, entry TEXT NOT NULL); CREATE INDEX by_conversation ON custody(conversation)");
+      db.transaction(() => {
+        db.query("INSERT INTO source VALUES (?)").run(ledgerIdentity(temp));
+        const insert = db.query("INSERT INTO custody VALUES (?, ?)");
+        for (const run of ledger.runs) {
+          const entry = custodyEntry(run);
+          if (entry) insert.run(run.conversationId!, JSON.stringify(entry));
+        }
+      })();
+    } finally { db.close(); }
+    fs.renameSync(index, file + ".custody.sqlite");
+  } finally { fs.rmSync(index, { force: true }); }
+}
+
+// One legacy caller projection until that ledger is replaced by an indexed write.
+let legacyCustody: { identity: string; conversation: string; entries: CustodyEntry[] } | undefined;
+export function custodyForConversation(conversation: string): CustodyEntry[] {
+  const file = externalRelayFile("runs");
+  if (!fs.existsSync(file)) return [];
+  const identity = ledgerIdentity(file);
+  if (fs.existsSync(file + ".custody.sqlite")) {
+    const db = new Database(file + ".custody.sqlite", { readonly: true });
+    try {
+      if (db.query("SELECT 1 FROM source WHERE identity = ?").get(identity)) {
+        return db.query<{ entry: string }, [string]>("SELECT entry FROM custody WHERE conversation = ?")
+          .all(conversation).map(row => JSON.parse(row.entry) as CustodyEntry);
+      }
+    } finally { db.close(); }
+  }
+  if (legacyCustody?.identity === identity && legacyCustody.conversation === conversation) return legacyCustody.entries;
+  const entries = readRunLedger().runs.flatMap(run => {
+    const entry = run.conversationId === conversation && custodyEntry(run);
+    return entry ? [entry] : [];
+  });
+  legacyCustody = { identity, conversation, entries };
+  return entries;
+}
+
 export function writeRelayFile(file: string, data: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
@@ -208,6 +270,8 @@ export function writeRelayFile(file: string, data: unknown): void {
       flag: "wx",
       mode: 0o600,
     });
+    if (file === externalRelayFile("runs") && Array.isArray((data as RunLedger)?.runs))
+      publishCustodyIndex(temp, file, data as RunLedger);
     fs.renameSync(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });

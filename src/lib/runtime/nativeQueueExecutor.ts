@@ -39,7 +39,7 @@ export interface NativeQueueExecutorPort {
   binding(conversationId: string): NativeQueueBinding | null;
   writerClaim?(conversationId: string): string | null;
   /** Synchronous account admission after journal/health waits. Cleanup stays available. */
-  authorizeDispatch?(conversationId: string): void;
+  authorizeDispatch?(conversationId: string, operationId: string, origin?: NativeQueueCommand["origin"]): void;
   /** Revocable work must stay in our journal until an idle, guarded turn start. */
   requiresDispatchGuard?(conversationId: string): boolean;
   /** Registry evidence of a succession from this predecessor's generation chain. */
@@ -174,7 +174,7 @@ export class NativeQueueExecutor {
       };
       const currentHealth = assertCurrent();
       if (command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId) && !currentHealth.idle) {
-        this.port.authorizeDispatch?.(command.conversationId);
+        this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
         note("awaiting-turn", "waiting for the current turn to finish");
         return false;
       }
@@ -198,7 +198,7 @@ export class NativeQueueExecutor {
       await transition({ phase: "prepared", input, ...(rebinding ? { binding } : {}) });
       prepared = true;
       const dispatchHealth = assertCurrent();
-      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId);
+      if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
       const guardedAdd = command.action === "add" && this.port.requiresDispatchGuard?.(command.conversationId);
       if (guardedAdd && !dispatchHealth.idle) {
         await transition({ phase: "deferred", reason: "waiting for guarded idle dispatch" });
@@ -208,7 +208,7 @@ export class NativeQueueExecutor {
       const authorizeWrite = () => {
         try {
           const current = assertCurrent();
-          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId);
+          if (command.action !== "delete" && command.action !== "reorder") this.port.authorizeDispatch?.(command.conversationId, entry?.entryId ?? command.operationId, version?.origin ?? command.origin);
           if (command.action === "add" && (guardedAdd ? !current.idle : this.port.requiresDispatchGuard?.(command.conversationId))) {
             throw new StructuredDispatchDeferredError("native queue requires guarded idle dispatch");
           }

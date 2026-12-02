@@ -7519,6 +7519,15 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Original relay ids are deterministic. Check their owner before loading any delivery history. */
+  hasDeliveryOperation(operationId: string): boolean {
+    return this.readKeyed(file => !!file.deliveryOperationOwners[operationId], { skipColdKeyInitialization: true });
+  }
+
+  deliveryRetrySource(operationId: string): string | null {
+    return this.readKeyed(file => file.deliveryOperationOwners[operationId]?.retryOfOperationId ?? null, { skipColdKeyInitialization: true });
+  }
+
   deliverySnapshotForOperation(operationId: string, options: { recipientEvidence?: boolean } = {}): RegistryFile {
     return this.readKeyed(file => {
       const result = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
