@@ -316,11 +316,13 @@ export function* deliveredRuleVersions(conversationId: string, ids: string[]) {
   const Database = sqliteDatabase();
   const db = new Database(filename, { readonly: true });
   try {
-    yield* db.query<{ id: string; hash: string }, [string, string]>(`SELECT
+    const statement = db.prepare<{ id: string; hash: string }, [string, string]>(`SELECT
       json_extract(rule.value,'$.id') AS id, json_extract(rule.value,'$.hash') AS hash
       FROM deliveries d CROSS JOIN json_each(d.body,'$.rules') rule
       WHERE json_extract(d.body,'$.confirmed')=1 AND json_extract(d.body,'$.conversationId')=?
-        AND json_extract(rule.value,'$.id') IN (SELECT value FROM json_each(?))`).iterate(conversationId, JSON.stringify(ids));
+        AND json_extract(rule.value,'$.id') IN (SELECT value FROM json_each(?))`);
+    try { yield* statement.iterate(conversationId, JSON.stringify(ids)); }
+    finally { statement.finalize(); }
   } finally { db.close(); }
 }
 

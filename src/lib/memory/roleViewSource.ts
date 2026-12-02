@@ -1079,11 +1079,15 @@ export function mergedRulePredecessors(target: string, limit: number): string[] 
 export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string | undefined {
   if (ruleWordingHash(owner.rule) === hash) return owner.rule;
   if (!owner.versions?.length) return;
-  const matches = reader().query<{ id: string; wording: string }, [string, string]>(`SELECT substr(row_key,3) AS id, json_extract(value_json,'$.rule') AS wording
+  const matches = reader().prepare<{ id: string; wording: string }, [string, string]>(`SELECT substr(row_key,3) AS id, json_extract(value_json,'$.rule') AS wording
     FROM state_rows INDEXED BY role_memory_snapshot_wording WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
       AND json_extract(value_json,'$.versionOf')=?
-      AND json_extract(value_json,'$.snapshotHash')=?`).iterate(owner.id, hash);
-  for (const row of matches) if (owner.versions.includes(row.id) && ruleWordingHash(row.wording) === hash) return row.wording;
+      AND json_extract(value_json,'$.snapshotHash')=?`);
+  try {
+    for (const row of matches.iterate(owner.id, hash)) {
+      if (owner.versions.includes(row.id) && ruleWordingHash(row.wording) === hash) return row.wording;
+    }
+  } finally { matches.finalize(); }
 }
 
 export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");

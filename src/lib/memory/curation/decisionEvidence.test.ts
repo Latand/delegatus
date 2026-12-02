@@ -1098,17 +1098,17 @@ describe("Legatus citation history", () => {
         }
       })();
       const queries = new Set<string>();
-      const query = Database.prototype.query;
-      const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+      const prepare = Database.prototype.prepare;
+      const spy = spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database, sql: string, ...args: unknown[]) {
         if (sql.includes("FROM memory_offers")) queries.add(sql);
-        return query.call(this, sql);
-      } as typeof Database.prototype.query);
+        return Reflect.apply(prepare, this, [sql, ...args]);
+      } as typeof Database.prototype.prepare);
       try {
         expect(() => legatusDecisionRule(formProject, "conversation_unrelated", last)).toThrow("Open the active rule");
       } finally { spy.mockRestore(); }
       expect(queries.size).toBeGreaterThan(0);
       for (const sql of queries) {
-        const plan = ledger.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${sql}`).all(conversation, JSON.stringify([first]));
+        const plan = ledger.query<{ detail: string }, [string, string]>(`EXPLAIN QUERY PLAN ${sql}`).all(conversation, first);
         expect(plan.some(row => /SEARCH memory_offers .*conversation_id=\? AND memory_id=\?/.test(row.detail))).toBe(true);
       }
     } finally { ledger.close(); }

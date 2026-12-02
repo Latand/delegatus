@@ -307,9 +307,13 @@ export class MemoryIndex {
 
   *openedLegatusRuleVersions(conversationId: string, ids: string[]) {
     if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return;
-    yield* this.database().query<{ id: string; hash: string }, [string, string]>(`SELECT DISTINCT memory_id AS id, substr(request_id,9,64) AS hash
-      FROM memory_offers INDEXED BY memory_legatus_open WHERE ${legatusOpen} AND conversation_id=? AND memory_id IN (SELECT value FROM json_each(?))`)
-      .iterate(conversationId, JSON.stringify(ids));
+    // The caller stops at the first proof. Release the native cursor before
+    // another citation binds a different conversation on this connection.
+    const statement = this.database().prepare<{ id: string; hash: string }, [string, string]>(`SELECT DISTINCT memory_id AS id, substr(request_id,9,64) AS hash
+      FROM memory_offers INDEXED BY memory_legatus_open WHERE ${legatusOpen} AND conversation_id=? AND memory_id=?`);
+    try {
+      for (const id of ids) yield* statement.iterate(conversationId, id);
+    } finally { statement.finalize(); }
   }
 
   async open(id: string, requestId: string, conversationId: string | null, project?: string, maxBytes = MEMORY_RESPONSE_BYTES, reader?: "legatus") {
