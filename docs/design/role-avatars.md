@@ -545,6 +545,6 @@ bar (18 px) and seat cards (26 px), the rail's Legatus row (14 px), the
 phone's project switcher (18 px) and the author badge (14 px). «Start
 Legatus» keeps its glyph. The role frame's lucide emblem (`EMBLEM` in
 `src/components/RoleFrameMark.tsx`: the seat's corner ribbon, the agent
-window's ribbon, the open-agents tile, the needs-you rows' role tag) is that same Landmark for Legatus, an
-emblem no other role draws; the role-less agent keeps Bot and a project seat
-Waypoints.
+window's ribbon, the open-agents tile, the needs-you rows' role tag) is a
+shield for Legatus, an emblem no other role or surface draws; the role-less
+agent keeps Bot and a project seat Waypoints.

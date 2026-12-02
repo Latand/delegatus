@@ -1,6 +1,6 @@
 "use client";
 
-import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Landmark, Radar, Rocket, ScanEye, Waypoints, type LucideIcon } from "lucide-react";
+import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Radar, Rocket, ScanEye, Shield, Waypoints, type LucideIcon } from "lucide-react";
 
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { FrameRole } from "@/lib/roleFrames";
@@ -9,8 +9,9 @@ import { roleNameById } from "./builderCopy";
 
 const EMBLEM: Record<FrameRole, LucideIcon> = {
   orchestrator: Waypoints,
-  /* The Roman columns «Start Legatus» already wears; no other role draws them. */
-  legatus: Landmark,
+  /* A legionary's shield, which no other role and no other surface draws. The
+     Landmark columns stay on «Start Legatus» alone, where the helmet replaced them elsewhere. */
+  legatus: Shield,
   architect: DraftingCompass,
   builder: Hammer,
   reviewer: ScanEye,

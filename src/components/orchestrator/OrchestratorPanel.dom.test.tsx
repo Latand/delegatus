@@ -2229,7 +2229,7 @@ test("the dock names and draws Legatus's own seat as Legatus, and a project's se
   };
   dock.open("legatus:install-1");
   await settle();
-  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-landmark", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-shield", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
   dock.open("atlas");
   await settle();
   expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", emblem: "lucide-waypoints", avatar: "orchestrator", title: "Orchestrator", subtitle: "atlas", height: true });
