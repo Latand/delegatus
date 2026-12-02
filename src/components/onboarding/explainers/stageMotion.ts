@@ -142,13 +142,14 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
         skinText.textContent = m.skinText ?? "";
         const lines = [...content.querySelectorAll<HTMLElement>("[data-xp-line]")];
         if (!m.back) {
-          running.push(skin.animate([{ opacity: 1 }, { opacity: 1, offset: 0.4 }, { opacity: 0, offset: 0.7 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "backwards" }));
-          running.push(skinText.animate([{ opacity: 1 }, { opacity: 0, offset: 0.4 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "backwards" }));
+          /* The tint holds until the paper's lines are due: a blank white sheet would vanish on the light stage. */
+          running.push(skin.animate([{ opacity: 1 }, { opacity: 1, offset: 0.5 }, { opacity: 0, offset: 0.8 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "backwards" }));
+          running.push(skinText.animate([{ opacity: 1 }, { opacity: 1, offset: 0.3 }, { opacity: 0, offset: 0.4 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "backwards" }));
           running.push(under.animate([{ opacity: 0 }, { opacity: 0, offset: 0.6 }, { opacity: 1 }], { delay: mat, duration: dur, fill: "backwards" }));
           lines.forEach((el, i) => running.push(el.animate([{ opacity: 0 }, { opacity: 1 }], { delay: mat + dur * 0.7 + i * 60, duration: 220, fill: "backwards" })));
         } else {
           running.push(skin.animate([{ opacity: 0 }, { opacity: 1, offset: 0.3 }, { opacity: 1 }], { delay: mat, duration: dur, fill: "both" }));
-          running.push(skinText.animate([{ opacity: 0 }, { opacity: 0, offset: 0.6 }, { opacity: 1 }], { delay: mat, duration: dur, fill: "both" }));
+          running.push(skinText.animate([{ opacity: 0 }, { opacity: 0, offset: 0.6 }, { opacity: 1, offset: 0.7 }, { opacity: 1 }], { delay: mat, duration: dur, fill: "both" }));
           running.push(under.animate([{ opacity: 1 }, { opacity: 0, offset: 0.3 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "both" }));
           running.push(content.animate([{ opacity: 1 }, { opacity: 0, offset: 0.3 }, { opacity: 0 }], { delay: mat, duration: dur, fill: "both" }));
         }
@@ -209,7 +210,9 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
     const heads = [...group.querySelectorAll<SVGElement>("[data-xp-head]")];
     const at = arrow.at ?? 0;
     const dur = arrow.dur ?? 400;
-    if (!beforeArrows.has(arrow.id)) {
+    /* A fading line goes from and to the tone it has on the stage, quiet or full. */
+    if (arrow.enter === "fade") running.push(group.animate([{ opacity: 0, offset: 0 }], { delay: at, duration: 200, fill: "backwards" }));
+    else if (!beforeArrows.has(arrow.id)) {
       if (arrow.dashed) {
         running.push(group.animate([{ opacity: 0 }, { opacity: 1 }], { delay: at, duration: dur, fill: "backwards" }));
       } else {
@@ -219,7 +222,7 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
       }
       if (dots) running.push(...ride(dots, arrow.d, at, dur, arrow.tone ?? "accent"));
     }
-    if (arrow.until !== undefined) running.push(fadeOut(group, arrow.until, 300));
+    if (arrow.until !== undefined) running.push(group.animate([{ opacity: 0, offset: 1 }], { delay: arrow.until, duration: 300, fill: "forwards" }));
   }
   if (dots) for (const pulse of scene.pulses ?? []) running.push(...ride(dots, pulse.d, pulse.at, pulse.dur, pulse.tone ?? "accent", pulse.reverse));
   return Promise.allSettled(running.map((animation) => animation.finished));

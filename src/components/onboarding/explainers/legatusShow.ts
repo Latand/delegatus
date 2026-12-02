@@ -1,5 +1,5 @@
 import { curve, line } from "./paths";
-import { makePaper, paperBox, questionHeight, type Arrow, type Box, type Item, type Layout, type Pt, type Pulse, type Scene, type StageContext } from "./scene";
+import { makePaper, paperBox, questionHeight, recordHeight, type Arrow, type Box, type Item, type Layout, type Pt, type Pulse, type Scene, type StageContext } from "./scene";
 import type { Words } from "./words";
 
 /*
@@ -31,14 +31,14 @@ function geometry(layout: Layout, W: number, L: Words) {
       fromLegatus: curve([X(416), 168], [X(282), 18 + Math.round(ph / 2) + 14]),
       back: `M${X(418)},172 C${X(360)},172 ${X(320)},${chipY} ${X(272)},${chipY}`, chip: [X(262), chipY] as Pt,
       switchAt: [X(306), 238] as Pt, switchW: undefined as number | undefined,
-      record: paperBox(X(16), 22, X(250), 92),
+      record: paperBox(X(16), 22, X(250), recordHeight(L.w("question"), X(250))),
       orch: [X(330), 68] as Pt, orchNameAt: "below" as const, recordToOrch: line([X(268), 68], [X(304), 68]),
       boxToLegatus: curve([X(432), 128], [X(440), 146], "v"),
       apex: 40,
     };
   }
   /* Narrow: the task's row on top, the paper under it, You and Legatus side by side, the switch at the bottom. */
-  const qh = questionHeight(L.w("question"), 310), ph = questionHeight(L.w("prices"), 310);
+  const qh = questionHeight(L.w("question"), 310), ph = questionHeight(L.w("prices"), 310), rh = recordHeight(L.w("question"), 310);
   const fork: Pt = [200, 54 + qh + 6];
   const chipY = 54 + qh - 2;
   return {
@@ -53,8 +53,8 @@ function geometry(layout: Layout, W: number, L: Words) {
     fromLegatus: curve([262, 250], [222, 54 + ph + 12], "v"),
     back: `M292,252 C312,232 316,${chipY + 34} 312,${chipY + 13}`, chip: [316, chipY] as Pt,
     switchAt: [12, 412] as Pt, switchW: 310,
-    record: paperBox(12, 54, 310, 92),
-    orch: [167, 196] as Pt, orchNameAt: "right" as const, recordToOrch: line([167, 152], [167, 170]),
+    record: paperBox(12, 54, 310, rh),
+    orch: [167, 196] as Pt, orchNameAt: "right" as const, recordToOrch: line([167, 54 + rh + 6], [167, 170]),
     boxToLegatus: curve([229, 268], [252, 268]),
     apex: 28,
   };
@@ -94,7 +94,8 @@ export function legatusScene(n: number, { L, layout, W }: StageContext): Scene {
     id: "legatus", kind: "disc", face: "legatus", size: wide ? 44 : 40, x: g.legatus[0], y: g.legatus[1], name: L.legatus, sub: L.w("allProjects"), nameAt: g.nameAt, nameW: g.nameW, off, quiet: q("legatus"), ...more,
   } as Item);
   const switchItem = (on: boolean, more: Partial<Item> = {}) => add({ id: "switch", kind: "switch", on, label: L.legatusSwitch, w: g.switchW, x: g.switchAt[0], y: g.switchAt[1], anchor: "left", quiet: q("switch"), ...more } as Item);
-  const needs = (count: boolean, more: Partial<Item> = {}) => add({ id: "needs", kind: "chip", text: L.needsYou(count ? 1 : undefined), x: g.needs[0], y: g.needs[1], anchor: wide ? "left" : "center", quiet: q("needs"), ...more } as Item);
+  /* On the stage only while a question waits for you. */
+  const needs = (more: Partial<Item> = {}) => add({ id: "needs", kind: "chip", text: L.needsYou, x: g.needs[0], y: g.needs[1], anchor: wide ? "left" : "center", quiet: q("needs"), ...more } as Item);
   const box = (more: Partial<Item> = {}) => add({ id: "box", kind: "box", small: L.w("previous"), big: L.w("previousValue"), w: g.boxW, x: g.box[0], y: g.box[1], anchor: wide ? "left" : "center", ...more } as Item);
 
   if (n === 1) {
@@ -103,14 +104,14 @@ export function legatusScene(n: number, { L, layout, W }: StageContext): Scene {
     add(makePaper("paper", g.paper, question(), { morph: { other: rowBox, at: 200, dur: 950, skinText: L.w("task"), apex: g.apex } }));
     you(true, { at: 1150, enter: "fade" });
     arrows.push({ id: "to-you", d: g.toYou, tone: "muted", at: 1350 });
-    needs(true, { at: 1500, enter: "pop" });
+    needs({ at: 1500, enter: "pop" });
   }
   if (n === 2) {
     add(makePaper("paper", g.paper, question()));
     taskRow("waiting");
     you(true);
     arrows.push({ id: "to-you", d: g.toYou, tone: "muted", quiet: true });
-    needs(true);
+    needs();
     legatus(false, { at: 0, enter: "fade" });
     arrows.push({ id: "to-legatus", d: g.toLegatus, dashed: true, at: 200 });
     switchItem(false, { at: 600, enter: "fade", fx: "ring:800" } as Partial<Item>);
@@ -120,8 +121,7 @@ export function legatusScene(n: number, { L, layout, W }: StageContext): Scene {
     taskRow("waiting", { then: { column: progress, state: "progress", at: 2100 } } as Partial<Item>);
     you(true);
     arrows.push({ id: "to-you", d: g.toYou, tone: "muted", quiet: true });
-    needs(true, { until: 1200 });
-    needs(false, { id: "needs-none", at: 1200, enter: "fade" });
+    needs({ until: 1200 });
     legatus(false);
     switchItem(true, { flipAt: 0 } as Partial<Item>);
     arrows.push({ id: "to-legatus", d: g.toLegatus, dashed: true, until: 200 });

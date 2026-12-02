@@ -15,6 +15,9 @@
   /* The rim of a disc, a bezel and the watch: on the light ground the border tone is too pale to hold a circle. */
   --xp-rim: color-mix(in srgb, var(--color-muted) 70%, var(--color-sunken));
   --xp-rings: 4%;
+  /* The lifted card: the tint of a picked answer, its word in ink. */
+  --xp-lift: color-mix(in srgb, var(--color-accent) 26%, var(--xp-paper));
+  --xp-lift-ink: var(--xp-ink);
   color: var(--color-primary);
   background-color: var(--color-sunken);
   /* Faint concentric rings about the stage's centre, fading toward the corners. */
@@ -31,6 +34,8 @@
     --xp-paper-shadow: 0 10px 24px rgb(0 0 0 / 0.35), 0 1px 2px rgb(0 0 0 / 0.3);
     --xp-rim: var(--color-strong);
     --xp-rings: 2.5%;
+    --xp-lift: var(--color-accent);
+    --xp-lift-ink: var(--color-sunken);
   }
 }
 [data-theme="dark"] .xp-stage {
@@ -41,6 +46,8 @@
   --xp-paper-shadow: 0 10px 24px rgb(0 0 0 / 0.35), 0 1px 2px rgb(0 0 0 / 0.3);
   --xp-rim: var(--color-strong);
   --xp-rings: 2.5%;
+  --xp-lift: var(--color-accent);
+  --xp-lift-ink: var(--color-sunken);
 }
 
 /* ── Paper (design §4.2): what the person reads. ── */
@@ -61,8 +68,9 @@
 .xp-paper-link { color: color-mix(in srgb, var(--color-accent) 55%, var(--xp-ink)); }
 .xp-paper-off { border-color: color-mix(in srgb, var(--xp-ink) 45%, var(--xp-paper)); background: color-mix(in srgb, var(--xp-ink) 10%, var(--xp-paper)); }
 .xp-paper-knob { background: color-mix(in srgb, var(--xp-ink) 60%, var(--xp-paper)); }
-/* The unfolding card's skin: the row's lavender, or a blank sheet (the log turning into the report). */
-.xp-paper-skin[data-xp-skin="accent"] { background: var(--color-accent); color: var(--color-sunken); }
+/* The unfolding card's skin: the film's lavender on the dark stage and a pale one on the light stage, or a blank
+   sheet (the log turning into the report). */
+.xp-paper-skin[data-xp-skin="accent"] { background: var(--xp-lift); color: var(--xp-lift-ink); }
 .xp-paper-skin[data-xp-skin="paper"] { background: var(--xp-paper); }
 /* The two crops of 02-tasks.svg; their tone fills stand in if the file does not load (design §7.2). */
 .xp-tile { background-repeat: no-repeat; }

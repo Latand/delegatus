@@ -320,12 +320,14 @@ About 0.95 s in all. The card then slides aside and a curve draws from it to
 You (1.0 s), and later a second to Legatus.
 
 On the stage the row's box grows into the paper's box by clipping, so the
-words never scale: the row's words fade over the first 40 % of the travel and
-the paper's lines fade in over the last 30 %, 60 ms apart from the top. The
+words never scale: the row's words hold over the first 30 % of the travel and
+are gone by 40 %, and the paper's lines fade in over the last 30 %, 60 ms apart from the top. The
 tilt runs −3°, −5°, +2°, 0°. The arc is a quadratic path whose apex sits
 40 px (wide stage) or 28 px (narrow) above the straight line between the two
 boxes' centres. The map behind goes quiet (4.9) and stays readable. 950 ms;
-folding back takes 400 ms along the same arc.
+folding back takes 400 ms along the same arc. The blank card is the film's
+lavender on the dark stage and a pale lavender with its word in ink on the
+light one, in both shows: solid accent would be the loudest thing in the step.
 
 ### 4.7 The log that becomes the report (68.2–69.3 s)
 
@@ -403,11 +405,11 @@ final label offsets.
 | You | (44, 108), disc 40, name below | (44, 96), disc 40, name below |
 | Orchestrator | (190, 108), disc 44 in a 56 bezel, name below and left of the dashed line | (167, 96), the same, name below |
 | Legatus | (190, 28), disc 32, name to the right | (290, 34), disc 32, name below |
-| Tick | (190, 204), disc 32, name to the right | (290, 158), disc 32, name below |
+| Tick | (190, 204), disc 32, name to the right, in the weight of every other name | (290, 158), disc 32, name to the left, the same weight |
 | Board | (356, 108), square 48, name below | (167, 230), square 48, name to the left |
-| Builder | (566, 44), disc 40, name above | (64, 330), disc 40, name below |
-| Reviewer | (566, 172), disc 40, name below | (270, 330), disc 40, name below |
-| Request, Report | between You and the orchestrator, 18 px apart, labels above and below them | the same, 16 px apart |
+| Builder | (566, 44), disc 40, name above | (64, 322), disc 40, name below |
+| Reviewer | (566, 172), disc 40, name below | (270, 322), disc 40, name below |
+| Request, Report | between You and the orchestrator, 18 px apart, labels above and below them | the same, 15 px apart, each label over its line's tail, at least 3 px from the head |
 
 The wide map reads left to right as 06 does. The narrow map turns the flow
 downward: You and the orchestrator on top, Legatus and the tick to the
@@ -419,7 +421,9 @@ the reviewer's mint curve rising back to the board.
 have not appeared yet or are not the slide's actors, and never cover the
 slide's actors or their names. A paper that covers a quiet character covers
 its name too: on the wide stage the builder's name leaves with its disc under
-the log (A5) and the report (A6). Wide: the right third (x 406–630) for the
+the log (A5) and the report (A6), and so do the builder's and the reviewer's
+lines, whose ends would stick out between the watch, the log and the reviewer.
+They fade back in on A7. Wide: the right third (x 406–630) for the
 question, the log and the report, which keeps their shadows off the stage's
 edge; the catalog opens beside the reviewer in the band under the board
 (x 194–524, y 156–226), and the reviewer's mint curve leaves the reviewer's
@@ -428,14 +432,16 @@ the middle band (y 189–379); the catalog (x 70–322, y 380–464) and the log
 (x 12–322, y 372–466) in the lower band under the builder and the reviewer,
 which the narrow stage adds for them, so You, the orchestrator and Legatus
 stay uncovered on A4. Every paper is fitted to its content: a question paper
-is 132 px with a one-line title and 19 px taller for each further line.
+is 132 px with a one-line title and 19 px taller for each further line. The
+report is as tall as what it covers (196 px wide stage, 190 px narrow), so its
+lines spread over the sheet and the merge switch stands at its foot.
 
 **Tokens** that are no map part: the request bubble (A1), the task rows (A1–A6,
 docked between slides above the board and left of its centre on the wide
 stage, at x 222–398, and left of the board on the narrow one, 4 px apart; a
 reviewed row's ✓ follows its column word, clear of a long title), the
-**Needs you** chip under You
-(A2–A6), the **Reports** chip under it (A6), the branch chip (A3), the watch
+**Needs you · 1** chip under You
+(A2, only while the question waits), the **Reports** chip in its place (A6), the branch chip (A3), the watch
 (A5) and the papers; on A7 the merged change, the message, the server and the
 line to it. A8 has none of them: A7's leave as A8 starts, so the closing map is
 the sum of the parts A1–A6 added.
@@ -485,12 +491,11 @@ their words at full tone (4.9).
   link draws down to the bezel (400 ms), and a dashed curve draws from the
   paper to Legatus (400 ms): dashed, because Legatus answers only if you allow
   it. 2300 you answer: «У назвах» takes the accent tint and its radio becomes
-  your mark (200 ms); the chip's count leaves (160 ms). 2600 a mint pulse runs
+  your mark (200 ms); the chip leaves (160 ms): nobody needs you now. 2600 a mint pulse runs
   from You back to the paper (400 ms). About 3.0 s.
 - **Stays:** the five parts of A1, quiet. The bubble and the «Поле пошуку»
   row fade (200 ms): the question's curves cross where the row docks.
-- **Final picture:** the paper answered by you, both curves, the chip without
-  its count.
+- **Final picture:** the paper answered by you and both curves.
 - **Caption:** uk «Оркестратор питає вас або, з вашого дозволу, Легата.» · en
   "The orchestrator asks you, or Legatus if you allow it."
 - **Screen reader:** uk «Роботі потрібне рішення: шукати лише в назвах товарів
@@ -532,7 +537,8 @@ their words at full tone (4.9).
   «✕ Немає результатів» / "✕ No results" shows in the warning tone (200 ms).
   1500 a fail edge draws from the reviewer back to the builder in the warning
   tone, labelled «виправити» / "fix", carrying a ✕ (400 ms); on the narrow
-  stage the label sits left of the ✕, clear of the catalog under it. 1950 the
+  stage the label sits over the ✕, between the edge and the builder → reviewer
+  line, and touches neither. 1950 the
   builder's hat bobs (300 ms) and a pulse returns along the builder → reviewer
   line (400 ms). 2650 the reviewer's disc crossfades to a fresh one (200 ms);
   its name gains «новий» / "new" for 1 s. 2900 «Лампа» types again. 3200 the
@@ -571,7 +577,8 @@ their words at full tone (4.9).
   ticks, twelve cream hour bars and a lavender hand. It carries no word: the
   tick's own name stays the only «Тікер» / "Tick" on the stage. A thin muted
   wire draws from the watch to the log (200 ms). On the wide stage the log
-  covers the builder, and the builder's name fades with it (160 ms).
+  covers the builder, and from 900 the builder's name and the lines of the
+  builder and the reviewer fade with it (160 and 300 ms).
   1900 the hand sweeps 180° (600 ms) while a pulse runs the plain line from the
   tick to the board (400 ms): a check. The log's ⏱ line blinks once (200 ms).
   2500 a pulse runs the dashed link from the tick up to the orchestrator
@@ -620,9 +627,9 @@ their words at full tone (4.9).
 
 - **Adds:** nothing to the map. What it draws is tokens: the server, the line to
   it, the merged change and your message.
-- **Moves:** 0 the report folds into the «Звіти» chip (400 ms) and both chips
-  fade; its pull request lifts out of it as the chip «✓ #12 змерджено» /
-  "✓ #12 merged" and lies down beside the orchestrator (500 ms). 500 the server
+- **Moves:** 0 the report folds into the «Звіти» chip (400 ms) and the chip
+  fades; its pull request lifts out of it as the chip «✓ Пошук змерджено» /
+  "✓ Search merged" and lies down beside the orchestrator (500 ms). 500 the server
   rises (200 ms): a square like the board's, with a server icon, named «Сервер»
   / "Server", and no line leads to it: the change waits. 750 a composer bubble
   opens over the Request arrow and «Задеплой пошук» / "Deploy the search" types
@@ -630,9 +637,10 @@ their words at full tone (4.9).
   1650 the bezel's arc sweeps once round (500 ms): the orchestrator has taken
   the request. 2000 only then the lavender line draws from the orchestrator to
   the server with its dot (400 ms), and from 2100 the change rides it into the
-  server. 2500 the server's own line shows «✓ #12 працює» / "✓ #12 is live" in
-  success (160 ms). About 2.7 s.
-- **Where.** On the wide stage the server stands at (384, 30), over the board,
+  server. 2500 the server's own line shows «✓ Пошук працює» / "✓ Search is live" in
+  success (160 ms). The request, the waiting change and the server's line name
+  one thing; the number stays on A6, where it is the pull request's link. About 2.7 s.
+- **Where.** On the wide stage the server stands at (356, 30), over the board,
   where the rows docked, with its name and line to its right; on the narrow
   stage at (56, 198), left of the board, with both below it. The «Поле пошуку»
   row steps aside.
@@ -752,7 +760,8 @@ under the actors.
   (200 ms): a clock icon, «Попередній вибір» in 11 px muted, «Шукати в назвах»
   in 12 px semibold. 900 a pulse runs from the box to Legatus (300 ms). 1200
   Legatus picks: «У назвах» takes the accent tint and its radio becomes
-  Legatus's 14 px head (200 ms); the chip's count leaves. 1500 the mint return
+  Legatus's 14 px head (200 ms); the chip leaves: the question no longer
+  waits for you. 1500 the mint return
   draws from Legatus to the paper with its dot (400 ms) and the chip «✓ У
   назвах» / "✓ Names only", the option's own words, settles on the paper's
   corner (200 ms). 2100 the row's line turns back to «У роботі». About 2.4 s.
@@ -1236,9 +1245,9 @@ Asked with their frames on 2026-12-02 and answered the same day.
   landing's lane adds; no copy stands under `src/` or `public/` beside it. While
   the file is missing the two tiles keep their tone fills.
 - The shows' own words are the `onboarding.show.*` keys in uk and en; the
-  product's keys serve every word of table 3.4 and "merged" on A7.
+  product's keys serve every word of table 3.4.
 - Tests: `shows.test.ts` (the closing map equals the sum of the parts before
-  it; A7's order), `ExplainerPlayer.dom.test.tsx` (paging, the one start by
+  it; A7's order and words; the chip that calls the person), `ExplainerPlayer.dom.test.tsx` (paging, the one start by
   itself, what holds it, focus, reduced motion, what a movement carries over
   from the slide before, the disclosure). Rendered evidence:
   the block "onboarding explainers" of the kanban driver.

@@ -337,7 +337,7 @@ for (const width of [646, 334]) {
     const chips = await opened("legatus", 3);
     const chipTexts = (ms: number) => chips(ms, (item) => item.textContent?.startsWith(translate("en", "decisions.tab"))).map((item) => item.textContent);
     for (const ms of [0, 600, 1190]) expect(chipTexts(ms)).toEqual([needs]);
-    expect(chipTexts(2400)).toEqual([translate("en", "decisions.tab")]);
+    expect(chipTexts(2400)).toEqual([]);
     await unmount();
 
     const faces = await opened("legatus", 5);

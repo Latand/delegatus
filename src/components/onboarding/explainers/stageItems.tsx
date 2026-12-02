@@ -59,7 +59,7 @@ function Bezel({ size }: { size: number }) {
   );
 }
 
-function Name({ text, at, w, strong = true, sub = false, until }: { text: string; at: string; w?: number; strong?: boolean; sub?: boolean; until?: number }) {
+function Name({ text, at, w, sub = false, until }: { text: string; at: string; w?: number; sub?: boolean; until?: number }) {
   const place: Record<string, string> = sub && at === "right" ? { right: "left-full bottom-1/2 ml-3 mb-[1px]" } : {
     below: "left-1/2 top-full mt-1.5 -translate-x-1/2 text-center",
     above: "left-1/2 bottom-full mb-1.5 -translate-x-1/2 text-center",
@@ -68,7 +68,7 @@ function Name({ text, at, w, strong = true, sub = false, until }: { text: string
     "below-left": "right-1/2 top-full mt-1.5 mr-2 text-right",
   };
   return (
-    <span data-xp-text="" data-xp-until={until} className={`absolute leading-[16px] text-body text-brand ${strong ? "font-semibold" : ""} ${w ? "" : "whitespace-nowrap"} ${place[at]}`} style={w ? { width: w } : undefined}>{text}</span>
+    <span data-xp-text="" data-xp-until={until} className={`absolute leading-[16px] text-body font-semibold text-brand ${w ? "" : "whitespace-nowrap"} ${place[at]}`} style={w ? { width: w } : undefined}>{text}</span>
   );
 }
 
@@ -166,7 +166,7 @@ function paperBody(body: Paper): ReactNode {
                 </span>
               </span>
             </span>
-            <span className="flex flex-wrap items-center gap-x-2.5" data-xp-line="">
+            <span className={`flex ${body.stacked ? "flex-col" : "items-center gap-x-2.5"}`} data-xp-line="">
               <span className="grid">{miss ? <>{none(false, { at: miss[0], until: miss[1] })}{none(true, { at: miss[1] })}</> : none(true)}</span>
               <span data-xp-text="" {...timed({ at: miss?.[1] })} className="xp-paper-success whitespace-nowrap text-ui font-semibold leading-[16px]">{body.foundText}</span>
             </span>
@@ -191,18 +191,21 @@ function paperBody(body: Paper): ReactNode {
         </span>
       );
     case "report":
+      /* The sheet is as tall as the characters it covers: the report's lines spread over it, the switch at its foot. */
       return (
-        <span className="flex flex-col gap-1.5">
+        <span className="flex h-full flex-col gap-1.5">
           <span className="flex items-center gap-1.5" data-xp-line="">
             <FaceDisc face="orchestrator" size={16} ring={false} />
             <span data-xp-text="" className="xp-paper-soft text-label leading-[14px]">{body.head}</span>
           </span>
           <span className="xp-paper-rule block h-px" data-xp-line="" />
-          <span data-xp-text="" data-xp-line="" className="text-title font-semibold leading-[19px]">{body.title}</span>
-          <span data-xp-text="" data-xp-line="" className="xp-paper-success text-ui font-semibold leading-[16px]">{body.line}</span>
-          <span data-xp-line="" {...timed({ at: body.linkAt })} className="flex items-center gap-1">
-            <GitBranch aria-hidden width={12} height={12} className="xp-paper-link shrink-0" />
-            <span data-xp-text="" className="xp-paper-link text-ui font-semibold leading-[16px] underline underline-offset-2">{body.link}</span>
+          <span className="flex flex-1 flex-col justify-evenly">
+            <span data-xp-text="" data-xp-line="" className="text-title font-semibold leading-[19px]">{body.title}</span>
+            <span data-xp-text="" data-xp-line="" className="xp-paper-success text-ui font-semibold leading-[16px]">{body.line}</span>
+            <span data-xp-line="" {...timed({ at: body.linkAt })} className="flex items-center gap-1">
+              <GitBranch aria-hidden width={12} height={12} className="xp-paper-link shrink-0" />
+              <span data-xp-text="" className="xp-paper-link text-ui font-semibold leading-[16px] underline underline-offset-2">{body.link}</span>
+            </span>
           </span>
           <span className="xp-paper-rule block h-px" data-xp-line="" />
           <span className="flex items-center gap-2" data-xp-line="">
@@ -264,7 +267,7 @@ function body(item: Item): ReactNode {
           <span data-xp-fx={item.fx} className="xp-ink xp-square flex h-8 w-8 items-center justify-center rounded-full border">
             <Clock aria-hidden width={16} height={16} strokeWidth={2} className="text-accent" />
           </span>
-          <Name text={item.name} at={item.nameAt ?? "right"} strong={false} />
+          <Name text={item.name} at={item.nameAt ?? "right"} />
         </span>
       );
     case "watch": {
@@ -372,7 +375,7 @@ function body(item: Item): ReactNode {
         <span className="xp-paper-stack relative block" style={{ width: item.w, height: item.h }}>
           <span className="xp-paper-under absolute left-[6px] top-[6px] block rounded-[10px]" style={{ width: item.w, height: item.h }} />
           <span className="xp-paper xp-box absolute inset-0 block overflow-hidden rounded-[10px] px-3 py-3">
-            <span className="xp-paper-content block" data-xp-fx={item.blankAt !== undefined ? `blank:${item.blankAt}` : undefined}>{paperBody(item.body)}</span>
+            <span className="xp-paper-content block h-full" data-xp-fx={item.blankAt !== undefined ? `blank:${item.blankAt}` : undefined}>{paperBody(item.body)}</span>
             <span className="xp-paper-skin pointer-events-none absolute inset-0 flex items-center justify-center rounded-[10px] opacity-0">
               <span className="xp-paper-skin-text whitespace-nowrap text-ui font-semibold" />
             </span>

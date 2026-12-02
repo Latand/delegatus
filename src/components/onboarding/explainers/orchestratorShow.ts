@@ -44,12 +44,12 @@ function geometry(layout: Layout, W: number, L: Words) {
       boardBuilder: curve([X(382), 102], [X(543), 44]), builderReviewer: line([X(566), 67], [X(566), 149]),
       /* The mint curve leaves the reviewer's upper left, so the catalog can open beside the reviewer under it. */
       reviewerBoard: `M${X(550)},154 C${X(530)},124 ${X(446)},120 ${X(382)},120`,
-      fail: `M${X(547)},${160} C${X(512)},${142} ${X(512)},${74} ${X(547)},${56}`, failMark: [X(521), 108] as Pt, failLabel: [X(509), 108] as Pt,
+      fail: `M${X(547)},${160} C${X(512)},${142} ${X(512)},${74} ${X(547)},${56}`, failMark: [X(521), 108] as Pt, failLabel: [X(507), 108] as Pt, failLabelAt: "right" as const,
       rowW: X(176), rowIcon: true,
       /* The rows dock above the board, left of its centre: the band under the board is the catalog's. */
       rows: [[X(310), 21], [X(310), 60]] as Pt[],
       rowBuilder: [X(552), 84] as Pt, branch: [X(552), 116] as Pt,
-      needs: [X(10), 178] as Pt, reports: [X(10), 204] as Pt,
+      chip: [X(10), 178] as Pt,
       bubble: [X(110), 58] as Pt, bubbleW: X(196),
       question: paperBox(X(406), 24, X(222), questionHeight(L.w("question"), X(222))), catalog: paperBox(X(194), 156, X(330), 70), tile: 40,
       log: paperBox(X(470), 24, X(160), 118), logPad: 0, reportPaper: paperBox(X(406), 24, X(222), 196),
@@ -57,8 +57,8 @@ function geometry(layout: Layout, W: number, L: Words) {
       toYou: `M${X(406)},${70} C${X(330)},${70} ${X(280)},${60} ${X(190)},${60} C${X(120)},${60} ${X(80)},${66} ${X(60)},${92}`,
       toLegatus: curve([X(406), 40], [X(208), 28]),
       /* Slide 7: the server stands over the board, where the rows docked; the merged change waits where its line will draw. */
-      server: [X(384), 30] as Pt, serverNameAt: "right" as const, toServer: curve([X(214), 92], [X(358), 30]),
-      merged: [X(284), 62] as Pt, pull: [X(440), 128] as Pt, say: [X(94), 58] as Pt, sayW: 164,
+      server: [X(356), 30] as Pt, serverNameAt: "right" as const, toServer: curve([X(214), 92], [X(330), 30]),
+      merged: [X(264), 64] as Pt, pull: [X(440), 128] as Pt, say: [X(94), 58] as Pt, sayW: 164,
       apex: 40,
     };
     return g;
@@ -66,20 +66,22 @@ function geometry(layout: Layout, W: number, L: Words) {
   return {
     h: 472, X,
     you: [44, 96] as Pt, orch: [167, 96] as Pt, legatus: [290, 34] as Pt, tick: [290, 158] as Pt,
-    board: [167, 230] as Pt, builder: [64, 330] as Pt, reviewer: [270, 330] as Pt,
+    board: [167, 230] as Pt, builder: [64, 322] as Pt, reviewer: [270, 322] as Pt,
     names: { you: "above", orch: "above", legatus: "left", tick: "left", board: "right", builder: "below", reviewer: "below" } as const,
     request: line([66, 89], [137, 89]), report: line([137, 104], [66, 104]),
-    requestLabel: [101, 78] as Pt, reportLabel: [101, 116] as Pt,
+    /* Each word stands over its line's tail, clear of the head. */
+    requestLabel: [95, 75] as Pt, reportLabel: [107, 118] as Pt,
     orchBoard: line([167, 126], [167, 204]),
     legatusLink: line([275, 42], [192, 83]), tickLink: line([275, 151], [192, 109]),
     tickBoard: line([275, 167], [190, 209]),
-    boardBuilder: curve([160, 256], [64, 308], "v"), builderReviewer: line([86, 330], [248, 330]),
-    reviewerBoard: curve([270, 308], [175, 256], "v"),
-    fail: "M250,346 C214,372 120,372 84,346", failMark: [167, 366] as Pt, failLabel: [157, 366] as Pt,
+    boardBuilder: curve([160, 256], [64, 300], "v"), builderReviewer: line([86, 322], [248, 322]),
+    reviewerBoard: curve([270, 300], [175, 256], "v"),
+    /* The word stands between the two lines, over the ✕. */
+    fail: "M250,338 C214,364 120,364 84,338", failMark: [167, 358] as Pt, failLabel: [167, 337] as Pt, failLabelAt: "center" as const,
     rowW: 136, rowIcon: false,
     rows: [[72, 206], [72, 245]] as Pt[],
-    rowBuilder: [166, 330] as Pt, branch: [166, 362] as Pt,
-    needs: [64, 148] as Pt, reports: [64, 172] as Pt,
+    rowBuilder: [166, 322] as Pt, branch: [166, 354] as Pt,
+    chip: [64, 148] as Pt,
     bubble: [126, 28] as Pt, bubbleW: 196,
     /* The lower band (y 372–466) under the builder and the reviewer holds the catalog and the log. */
     question: paperBox(12, 189, 310, questionHeight(L.w("question"), 310)), catalog: paperBox(70, 380, 252, 84), tile: 40,
@@ -89,7 +91,7 @@ function geometry(layout: Layout, W: number, L: Words) {
     toLegatus: curve([290, 189], [290, 52], "v"),
     /* Slide 7: the server stands left of the board, where the rows docked. */
     server: [56, 198] as Pt, serverNameAt: "below" as const, toServer: "M152,122 C150,168 124,198 84,198",
-    merged: [98, 150] as Pt, pull: [56, 300] as Pt, say: [94, 28] as Pt, sayW: 164,
+    merged: [92, 150] as Pt, pull: [56, 300] as Pt, say: [94, 28] as Pt, sayW: 164,
     apex: 28,
   };
 }
@@ -133,19 +135,24 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     part({ id: "legatus", part: "legatus", kind: "disc", face: "legatus", size: 32, x: g.legatus[0], y: g.legatus[1], name: L.legatus, nameAt: g.names.legatus, ...enter(2, 1500) });
     link({ id: "legatus-link", part: "legatus-link", d: g.legatusLink, dashed: true, endDot: true, ...enter(2, 1700) });
   }
+  /* On the wide stage the log (A5) and the report (A6) cover the builder: its name and the lines of the builder and
+     the reviewer leave with its disc, so no end of them sticks out between the papers. They are back on A7. */
+  const covered = wide && (n === 5 || n === 6);
+  const crewLink = (arrow: Arrow & { part: string }) => {
+    if (covered && n === 6) return;
+    link({ ...arrow, ...(covered ? { until: 900 } : wide && n === DEPLOY ? { at: 200, enter: "fade" as const } : {}) });
+  };
   if (n >= 3) {
-    link({ id: "board-builder", part: "board-builder", d: g.boardBuilder, ...enter(3, 400) });
-    /* On the wide stage the log (A5) and the report (A6) cover the builder: its name leaves with its disc. */
-    const covered = wide && (n === 5 || n === 6);
+    crewLink({ id: "board-builder", part: "board-builder", d: g.boardBuilder, ...enter(3, 400) });
     part({ id: "builder", part: "builder", kind: "disc", face: "builder", size: 40, x: g.builder[0], y: g.builder[1], name: covered && n === 6 ? undefined : L.role("builder"), nameUntil: covered && n === 5 ? 900 : undefined, nameAt: g.names.builder, fx: n === 3 ? "bob:1600:2" : n === 4 ? "bob:2400:1" : undefined, ...enter(3, 600) });
   }
   if (n >= 4) {
-    link({ id: "builder-reviewer", part: "builder-reviewer", d: g.builderReviewer, ...enter(4, 0) });
+    crewLink({ id: "builder-reviewer", part: "builder-reviewer", d: g.builderReviewer, ...enter(4, 0) });
     part({
       id: "reviewer", part: "reviewer", kind: "disc", face: "reviewer", size: 40, x: g.reviewer[0], y: g.reviewer[1], name: L.role("reviewer"), nameAt: g.names.reviewer,
       ...(n === 4 ? { at: 200, tag: { text: L.w("fresh"), at: 3100, until: 4100 }, fx: "renew:3100" } : {}),
     });
-    link({ id: "reviewer-board", part: "reviewer-board", d: g.reviewerBoard, tone: "success", ...enter(4, 3950) });
+    crewLink({ id: "reviewer-board", part: "reviewer-board", d: g.reviewerBoard, tone: "success", ...enter(4, 3950) });
   }
   if (n >= 5) {
     part({ id: "tick", part: "tick", kind: "clock", name: L.tick, nameAt: g.names.tick, x: g.tick[0], y: g.tick[1], ...enter(5, 300) });
@@ -169,7 +176,7 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     ...(picked ? { picked: 0, by: "you" as const, pickAt } : {}),
   });
   const catalog = (play: boolean) => ({
-    kind: "catalog" as const, head: L.w("catalog"), field: L.w("lamp"), noneText: L.w("none"), foundText: L.w("found"), image, tile: g.tile,
+    kind: "catalog" as const, head: L.w("catalog"), field: L.w("lamp"), noneText: L.w("none"), foundText: L.w("found"), image, tile: g.tile, stacked: !wide,
     ...(play ? { first: 1450, again: 3100, second: 3350, miss: [1750, 3650] as [number, number] } : {}),
   });
   const log = (blink?: number, sent?: number) => ({ kind: "log" as const, pad: g.logPad, title: L.w("task"), passed: L.w("passed"), owed: L.w("owed"), ...(blink !== undefined ? { blink } : {}), ...(sent !== undefined ? { sent: { text: L.w("sent"), at: sent } } : {}) });
@@ -189,12 +196,8 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     add({ ...fieldRow(), until: 200, enter: "none" });
     add({ id: "bubble", kind: "bubble", text: L.w("ask"), w: g.bubbleW, x: g.bubble[0], y: g.bubble[1], until: 200, enter: "none", top: true });
   }
-  /* «Needs you» and, from the report on, «Reports» under You. */
-  const chips = (more: { reportsAt?: number; until?: number } = {}) => {
-    const leaves = more.until !== undefined ? { until: more.until, enter: "none" as const } : {};
-    add({ id: "needs", kind: "chip", text: L.needsYou(), x: g.needs[0], y: g.needs[1], anchor: "left", ...leaves });
-    if (n >= 6) add({ id: "reports", kind: "chip", text: L.reports, x: g.reports[0], y: g.reports[1], anchor: "left", ...(more.reportsAt !== undefined ? { at: more.reportsAt, enter: "pop" as const } : {}), ...leaves });
-  };
+  /* Under You: «Needs you · 1» while the question waits (A2), «Reports» once the report is there (A6). */
+  const chip = (id: "needs" | "reports", text: string, more: Partial<Item>) => add({ id, kind: "chip", text, x: g.chip[0], y: g.chip[1], anchor: "left", ...more } as Item);
 
   if (n === 2) {
     /* The «In progress» row fills with the accent, unfolds into the question along the arc, and the map goes quiet. */
@@ -202,12 +205,10 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     add(makePaper("question", g.question, question(true, 2300), { morph: { other: rowBox(rowAt(1)), at: 120, dur: 950, skinText: L.w("task"), apex: g.apex } }));
     link({ id: "to-you", part: "token", d: g.toYou, tone: "muted", at: 1100 });
     link({ id: "to-legatus", part: "token", d: g.toLegatus, dashed: true, at: 1900 });
-    /* «Needs you · 1» pops under You; its count leaves when you answer. */
-    add({ id: "needs-count", kind: "chip", text: L.needsYou(1), x: g.needs[0], y: g.needs[1], anchor: "left", at: 1400, until: 2300, enter: "pop" });
-    add({ id: "needs", kind: "chip", text: L.needsYou(), x: g.needs[0], y: g.needs[1], anchor: "left", at: 2300, enter: "fade" });
+    /* Nobody needs you once you have answered. */
+    chip("needs", L.needsYou, { at: 1400, until: 2300, enter: "pop" });
     pulses.push({ id: "answer", d: g.toYou, at: 2600, dur: 400, tone: "success", reverse: true });
   }
-  if (n >= 3 && n <= 5) chips();
   if (n === 3) {
     add(makePaper("question-fold", g.question, question(true), { until: 400, morph: { other: rowBox(rowAt(1)), at: 0, dur: 400, back: true, skinText: L.w("task"), apex: g.apex } }));
     /* The folded paper is the row again under the board until it rides the curve to the builder. */
@@ -224,7 +225,7 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     /* The fail edge: the reviewer back to the builder, in the warning tone, carrying a ✕. */
     arrows.push({ id: "fail", d: g.fail, tone: "warning", at: 1950, until: 3650 });
     add({ id: "fail-mark", kind: "mark", icon: "cross", tone: "warning", x: g.failMark[0], y: g.failMark[1], at: 2200, until: 3650, enter: "pop" });
-    add({ id: "fail-label", kind: "label", text: L.w("fix"), tone: "warning", x: g.failLabel[0], y: g.failLabel[1], anchor: "right", at: 2200, until: 3650, enter: "fade" });
+    add({ id: "fail-label", kind: "label", text: L.w("fix"), tone: "warning", x: g.failLabel[0], y: g.failLabel[1], anchor: g.failLabelAt, at: 2200, until: 3650, enter: "fade" });
     pulses.push({ id: "fixed", d: g.builderReviewer, at: 2600, dur: 400, tone: "accent" });
     add({ ...row("row-checked", L.w("task"), progress, "progress", rowAt(1), { checkAt: 3950 } as Partial<Item>), path: [g.reviewer, ...along(g.reviewerBoard, 10), rowAt(1)], at: 3950, travel: 600 });
   }
@@ -239,7 +240,7 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
     pulses.push({ id: "wake", d: g.tickLink, at: 2500, dur: 300, tone: "accent" });
   }
   if (n === 6) {
-    chips({ reportsAt: 950 });
+    chip("reports", L.reports, { at: 950, enter: "pop" });
     add({ id: "watch", kind: "watch", hand: 120, x: g.watch[0], y: g.watch[1], until: 250, iris: { at: 0, dur: 250, out: true } });
     add(makePaper("log", g.log, log(undefined, 250), { until: 650, blankAt: 450 }));
     add(makePaper("report", g.reportPaper, report(true), { morph: { other: g.log, at: 650, dur: 300, skin: "paper", apex: 0, tilts: [-3, -2, 1, 0] } }));
@@ -249,10 +250,10 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
   const ask = { id: "deploy-ask", kind: "bubble", text: L.w("deployAsk"), w: g.sayW, x: g.say[0], y: g.say[1], top: true } as const;
   const server = { id: "server", kind: "square", icon: "server", name: L.w("server"), nameAt: g.serverNameAt, sub: L.w("live"), x: g.server[0], y: g.server[1] } as const;
   if (n === DEPLOY) {
-    const merged = { kind: "chip", text: `#12 ${L.merged}`, icon: "check", top: true } as const;
-    chips({ until: 400 });
+    const merged = { kind: "chip", text: L.w("merged"), icon: "check", top: true } as const;
+    chip("reports", L.reports, { until: 400, enter: "none" });
     if (wide) add({ ...fieldRow(), until: 200, enter: "none" });
-    add(makePaper("report-fold", g.reportPaper, report(false), { until: 400, morph: { other: { x: g.reports[0] + 30, y: g.reports[1], w: 60, h: 22 }, at: 0, dur: 400, back: true, skin: "paper", apex: g.apex } }));
+    add(makePaper("report-fold", g.reportPaper, report(false), { until: 400, morph: { other: { x: g.chip[0] + 30, y: g.chip[1], w: 60, h: 22 }, at: 0, dur: 400, back: true, skin: "paper", apex: g.apex } }));
     add({ ...merged, id: "merged", x: g.merged[0], y: g.merged[1], from: g.pull, at: 50, travel: 500, until: 2100, cut: true });
     add({ ...server, subAt: 2500, at: 500 });
     add({ ...ask, typeAt: 750, at: 750, enter: "rise" });

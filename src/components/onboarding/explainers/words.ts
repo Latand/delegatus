@@ -29,12 +29,11 @@ export function showWords(locale: Locale, translate: TFunction) {
     /* The tick's own line, "Tick: {summary}", without its summary: the product has the name nowhere else. */
     tick: t("seatTick.line", { summary: "" }).replace(/[:\s]+$/, ""),
     column: (status: "inbox" | "assigned") => t(`kanban.status.${status}`),
-    needsYou: (count?: number) => (count ? t("decisions.waiting", { count }) : t("decisions.tab")),
+    needsYou: t("decisions.waiting", { count: 1 }),
     reports: t("reportLog.title"),
     recommended: t("proto.q.recommended"),
     legatusSwitch: t("settings.legatus.label"),
     mergeSwitch: t("projectSettings.mergeOnReview"),
-    merged: t("pipelineBlock.merge.merged"),
     answered: (time: string) => t("decisions.answeredAt", { time }),
     hoursAgo: (n: number) => t("time.agoHour", { n }),
     waitingYou: t("cardState.you.plain"),

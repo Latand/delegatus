@@ -47,6 +47,30 @@ for (const ctx of CONTEXTS) describe(`the storyboards, ${ctx.at}`, () => {
     expect(scene.items.find((item) => item.id === "merged-ride")!.at!).toBeGreaterThanOrEqual(line.at!);
   });
 
+  test("the person is called only while a question waits: the chip leaves with the answer and is on no later slide", () => {
+    const called = (scene: Scene) => scene.items.filter((item) => item.kind === "chip" && item.text === ctx.L.needsYou);
+    const answered = (scene: Scene) => scene.items.flatMap((item) => (item.kind === "paper" && item.body.kind === "question" && item.body.pickAt !== undefined ? [item.body.pickAt] : []));
+    for (const [draw, at, waits] of [[orchestratorScene, 2, []], [legatusScene, 3, [1, 2]]] as const) {
+      const count = draw === orchestratorScene ? ORCHESTRATOR_MOVEMENT.length : LEGATUS_MOVEMENT.length;
+      for (const n of slides(count)) expect([n, standing(draw(n, ctx)).some((thing) => thing.id === "needs")]).toEqual([n, (waits as readonly number[]).includes(n)]);
+      const scene = draw(at, ctx);
+      expect(called(scene).map((item) => item.until)).toEqual(answered(scene));
+    }
+  });
+
+  test("the deploy slide names the change in the words of the request, with no number a newcomer cannot read", () => {
+    const words = orchestratorScene(7, ctx).items.filter((item) => !item.id.endsWith("-fold")).map((item) => JSON.stringify(item));
+    expect(words.filter((text) => /#\d/.test(text))).toEqual([]);
+  });
+
+  test("on the wide stage the crew's lines leave with the builder under the log and the report, and are back whole on the deploy slide", () => {
+    const crew = ["board-builder", "builder-reviewer", "reviewer-board"];
+    const lines = (n: number) => standing(orchestratorScene(n, ctx)).map((thing) => thing.id).filter((id) => crew.includes(id));
+    for (const n of [4, 7, 8]) expect(lines(n)).toEqual(crew);
+    for (const n of [5, 6]) expect(lines(n)).toEqual(ctx.layout === "wide" ? [] : crew);
+    if (ctx.layout === "wide") for (const line of orchestratorScene(7, ctx).arrows.filter((arrow) => crew.includes(arrow.id))) expect(line.enter).toBe("fade");
+  });
+
   test("no slide starts a movement after the time the position line fills for it, and no two things on a slide share an id", () => {
     for (const [movement, draw] of [[ORCHESTRATOR_MOVEMENT, orchestratorScene], [LEGATUS_MOVEMENT, legatusScene]] as const) for (const n of slides(movement.length)) {
       const scene = draw(n, ctx);

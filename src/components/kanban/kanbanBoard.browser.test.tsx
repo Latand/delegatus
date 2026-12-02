@@ -52780,6 +52780,34 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
       const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
+    /* A paper ends where its content does: the strip under its last line is the paper's own 12 px padding. */
+    for (const paper of stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")) {
+      const item = paper.closest("[data-xp-item]");
+      const lines = [...paper.querySelectorAll("[data-xp-line]")].map((line) => line.getBoundingClientRect().bottom);
+      const strip = paper.getBoundingClientRect().bottom - Math.max(...lines);
+      if (getComputedStyle(item).opacity !== "0" && (strip < 6 || strip > 18)) issues.push("paper foot: " + item.dataset.xpItem + " " + strip.toFixed(1) + "px");
+    }
+    /* No line, arrowhead or ✕ comes within 3 px of a word that names a line. */
+    for (const label of stage.querySelectorAll("[data-xp-kind=label] [data-xp-text]")) {
+      const item = label.closest("[data-xp-item]");
+      if (getComputedStyle(item).opacity === "0") continue;
+      const range = document.createRange(); range.selectNodeContents(label);
+      const r = range.getBoundingClientRect();
+      const gap = (x, y) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      for (const path of stage.querySelectorAll("[data-xp-arrow] path")) {
+        const group = path.closest("[data-xp-arrow]");
+        if (getComputedStyle(group).opacity === "0") continue;
+        const m = path.getScreenCTM(), half = parseFloat(getComputedStyle(path).strokeWidth) / 2;
+        let near = Infinity;
+        for (let at = 0, end = path.getTotalLength(); at <= end; at += 0.5) { const p = path.getPointAtLength(at).matrixTransform(m); near = Math.min(near, gap(p.x, p.y)); }
+        if (near - half < 3) issues.push("line at a word: " + group.dataset.xpArrow + " / " + item.dataset.xpItem + " " + (near - half).toFixed(1) + "px");
+      }
+      for (const mark of stage.querySelectorAll("[data-xp-kind=mark] > *")) {
+        const b = mark.getBoundingClientRect();
+        const near = Math.hypot(Math.max(r.left - b.right, 0, b.left - r.right), Math.max(r.top - b.bottom, 0, b.top - r.bottom));
+        if (near < 3) issues.push("mark at a word: " + item.dataset.xpItem + " " + near.toFixed(1) + "px");
+      }
+    }
     for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
@@ -52881,12 +52909,18 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
             plant("outside", 600, 300, 12);
             plant("faint", 420, 120, 12);
             (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
+            plant("struck", 90, 92, 12);
+            (layer.querySelector("[data-xp-item=struck]") as HTMLElement).dataset.xpKind = "label";
+            plant("blank", 10, 140, 12);
+            const blank = layer.querySelector("[data-xp-item=blank]") as HTMLElement;
+            blank.dataset.xpKind = "paper";
+            blank.innerHTML = '<span class="xp-paper absolute block p-3" style="width:60px;height:80px"><span data-xp-line="" class="block">x</span></span>';
           });
           const planted = await page.evaluate(MEASURE) as string[];
           const partIssues = ledger([["you", "orch", "request", "orch-board", "board"], ["you", "orch", "request", "orch-board", "board", "planted"]]);
           const wordIssues = missingWords("en", ["Inbox", "In progress"]);
           readings.push({ control: "planted defects", issues: planted, partIssues, wordIssues });
-          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint", "line at a word: request / struck", "paper foot: blank"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
           if (!partIssues.some((issue) => issue.includes("planted"))) failures.push("control: the part ledger missed a part introduced late");
           if (!wordIssues.includes(translate("en", "mobile2.menu.board"))) failures.push("control: the product-word reading missed a missing word");
         } finally { await context.close(); }
@@ -53046,6 +53080,8 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
               const player = page.locator(`[data-xp-player=${show}]`);
               await player.scrollIntoViewIfNeeded();
               await shot(player, `${show}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
+              /* The fail edge, its ✕ and its word stand only inside slide 4's movement. */
+              if (show === "orchestrator" && slide === 4) for (const issue of await page.evaluate(MEASURE) as string[]) if (/^(line|mark) at a word/.test(issue)) failures.push(`slide 4 at ${fraction}, ${take.width}-${take.theme}-${take.lang}: ${issue}`);
             }
           } catch (error) {
             failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
