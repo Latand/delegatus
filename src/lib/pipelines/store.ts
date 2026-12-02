@@ -27,9 +27,9 @@ import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
-import { FileTransactionBusyError, refuseBusyBeforeAdmission } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -1168,8 +1168,25 @@ export async function withDeliveryMutationAsync<R>(operation: (tx: StateBoundedT
   }, remaining()));
 }
 
-export function withProvisioningCheckpoint<R>(operation: (tx: StateBoundedTransaction<Pipeline>) => R, waitMs: number): Promise<R> {
-  return withDeliveryMutationAsync(operation, 4, performance.now() + Math.max(0, Math.min(500, waitMs)));
+/** Checkpoint callbacks are replayable. SQLite rolls the whole patch back on
+ * overflow, so re-admit once with a larger cap and recheck all row fences. */
+export async function withProvisioningCheckpoint<R>(operation: (tx: StateBoundedTransaction<Pipeline>) => R, waitMs: number): Promise<R> {
+  const deadline = performance.now() + Math.max(0, Math.min(500, waitMs));
+  try {
+    return await withDeliveryMutationAsync(operation, 4, deadline);
+  } catch (error) {
+    if (!(error instanceof StatePatchRowBudgetExceededError) || performance.now() >= deadline) throw error;
+    try {
+      return await withDeliveryMutationAsync(tx => {
+        // A zero-wait lease acquisition can still make its first attempt.
+        if (performance.now() >= deadline) throw error;
+        return operation(tx);
+      }, 8, deadline);
+    } catch (retryError) {
+      if (retryError instanceof StoreBusyBeforeAdmissionError && performance.now() >= deadline) throw error;
+      throw retryError;
+    }
+  }
 }
 
 /** A short state admission publishes the durable fence. The sweep owns its
