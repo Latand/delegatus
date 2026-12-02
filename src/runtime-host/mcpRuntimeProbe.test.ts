@@ -14,19 +14,30 @@ import { RuntimeJournal } from "./journal";
 import { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import { McpProbeStdioTransport } from "./mcpProbeStdioTransport";
 import { mcpProbeCallFailures, mcpProbeFailureDetail, probeControlUrl, probeMcpRuntime, VIEWER_CONTROL_URL_ENV } from "./mcpRuntimeProbe";
+import type { McpRuntimeProbeOptions } from "./mcpRuntimeProbe";
 import { serveRuntimeHost } from "./socket";
 
-async function candidateCatalogProbe(declared: unknown, registered: string[]) {
+type CatalogProbeTiming = Pick<McpRuntimeProbeOptions, "candidateReadiness" | "readinessTimeoutMs" | "timeoutMs">;
+
+async function candidateCatalogProbe(
+  declared: unknown,
+  registered: string[],
+  timing: CatalogProbeTiming = {},
+  delays: Partial<Record<"deployment_status" | "board_snapshot", number>> = {},
+) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-candidate-catalog-"));
   const worker = path.join(sandbox, "candidate.mjs");
   fs.writeFileSync(worker, `
+    import { setTimeout as delay } from "node:timers/promises";
     import { Server } from ${JSON.stringify(require.resolve("@modelcontextprotocol/sdk/server/index.js"))};
     import { StdioServerTransport } from ${JSON.stringify(require.resolve("@modelcontextprotocol/sdk/server/stdio.js"))};
     import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(require.resolve("@modelcontextprotocol/sdk/types.js"))};
     const server = new Server({name:"candidate-catalog",version:"1"},{capabilities:{tools:{},experimental:{"delegatus/tool-catalog":${JSON.stringify(declared)}}}});
     server.setRequestHandler(ListToolsRequestSchema,()=>({tools:${JSON.stringify(registered)}.map(name=>({name,inputSchema:{type:"object"}}))}));
-    server.setRequestHandler(CallToolRequestSchema,(request)=>{
+    server.setRequestHandler(CallToolRequestSchema,async (request, {signal})=>{
       if (!${JSON.stringify(registered)}.includes(request.params.name)) throw new Error("Tool is not registered");
+      const delayMs = ${JSON.stringify(delays)}[request.params.name];
+      if (delayMs) await delay(delayMs, undefined, {signal, ref:false});
       return {content:[],structuredContent:{ok:true}};
     });
     await server.connect(new StdioServerTransport());
@@ -37,6 +48,7 @@ async function candidateCatalogProbe(declared: unknown, registered: string[]) {
       env: { [VIEWER_CONTROL_URL_ENV]: "http://127.0.0.1:1" },
       runtime: { source: "managed", revision: "7".repeat(40), releaseId: "candidate-catalog", artifactDigest: "a".repeat(64), stagedAt: "2026-10-16T08:00:00.000Z" },
       timeoutMs: 2_000,
+      ...timing,
     });
   } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
 }
@@ -71,6 +83,45 @@ test.each([{}, { version: 2, tools: [] }, { version: 1, tools: "deployment_statu
     expect(evidence.detail).toContain("MCP candidate tool catalog is invalid");
   },
 );
+
+const candidateReadinessTiming = { candidateReadiness: true, timeoutMs: 2_000, readinessTimeoutMs: 5_000 };
+const deploymentTools = ["deployment_status", "board_snapshot"];
+
+test("candidate boardSnapshot can answer after the usual MCP request timeout", async () => {
+  const evidence = await candidateCatalogProbe(undefined, deploymentTools, candidateReadinessTiming, {
+    board_snapshot: 2_600,
+  });
+  expect(evidence).toMatchObject({ ok: true, processReady: true, calls: { deploymentStatus: true, boardSnapshot: true } });
+}, 15_000);
+
+test("candidate boardSnapshot times out with its elapsed wait when readiness runs out", async () => {
+  const evidence = await candidateCatalogProbe(undefined, deploymentTools, candidateReadinessTiming, {
+    deployment_status: 1_600,
+    board_snapshot: 4_200,
+  });
+  // The board reply fits in a fresh budget. The preceding status read spends
+  // enough of the shared budget that the board reply arrives too late.
+  expect(evidence).toMatchObject({ ok: false, processReady: true, calls: { deploymentStatus: true, boardSnapshot: false } });
+  const elapsed = evidence.detail?.match(/boardSnapshot \(board_snapshot\) timed out after (\d+) ms/);
+  expect(elapsed).toBeDefined();
+  expect(Number(elapsed?.[1])).toBeGreaterThan(candidateReadinessTiming.timeoutMs);
+}, 15_000);
+
+test("candidate deployment_status retains the usual MCP request timeout", async () => {
+  const evidence = await candidateCatalogProbe(undefined, deploymentTools, candidateReadinessTiming, {
+    deployment_status: 3_000,
+  });
+  expect(evidence).toMatchObject({ ok: false, processReady: true, calls: { deploymentStatus: false, boardSnapshot: false } });
+  expect(evidence.detail).toMatch(/deployment_status timed out after \d+ ms/);
+}, 15_000);
+
+test("other probes keep the usual boardSnapshot request timeout", async () => {
+  const evidence = await candidateCatalogProbe(undefined, deploymentTools, { timeoutMs: 2_000 }, {
+    board_snapshot: 2_600,
+  });
+  expect(evidence).toMatchObject({ ok: false, processReady: true, calls: { deploymentStatus: true, boardSnapshot: false } });
+  expect(evidence.detail).toMatch(/boardSnapshot \(board_snapshot\) timed out after \d+ ms/);
+}, 15_000);
 
 /* Every probe reads its own port-0 control stub. A missing control endpoint
    is rejected before spawning the runtime. */
@@ -144,6 +195,7 @@ test("a cold MCP catalog becomes healthy in the same probe process with fresh re
 test("a catalog that never finishes still fails the bounded MCP health gate", async () => {
   const { evidence, calls } = await coldCatalogProbe("never-ready");
   expect(evidence).toMatchObject({ ok: false, processReady: true, calls: { boardSnapshot: false }, callFailures: [{ tool: "board_snapshot", code: "scan_incomplete" }] });
+  expect(evidence.detail).toMatch(/boardSnapshot readiness timed out after \d+ ms/);
   expect(calls.filter((call) => call.name === "board_snapshot").length).toBeGreaterThan(1);
 });
 

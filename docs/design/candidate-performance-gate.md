@@ -310,9 +310,15 @@ constant changes to what the run shows; nothing else does.
 | Incompatible storage | Real-state rehearsal: the candidate's own code opens and migrates a backup copy of this install's agent registry and state database | `verify-candidate`, before promotion | new | refused: "storage incompatible: `<store>`: `<reason>`" |
 | One real board read | The same rehearsal reads the board once, cold, and once more, warm, from the copied history and file-scan snapshot | `verify-candidate` | new | refused: "board read over this install's history failed: `<status>`" or "…answered no rows while the snapshot holds `<n>` entries" |
 | Small-machine-only degradation | The rehearsal's timings against the serving release's own rehearsal on an identical copy, on this machine, in the same minute, under §5 | `verify-candidate` | new | refused: "small-machine degradation: `<metric>` `<c>` ms against `<b>` ms for the serving release on this machine"; spoiled: retryable |
-| Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing, unchanged | as today |
+| Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing | failed probe or rehearsal names the cause |
 | Broken rollback | Rollback preflight: the serving release's identity is readable, its image is present, its container passes `inspectRollbackIncumbent` or its compose snapshot can re-create it, and the state volume has room for the rollback mirrors (`priorRollbackMirrorSizes`) | `verify-candidate` | the functions exist (`scripts/runtime-host-viewer-adapter.ts:470`, `:1024`, `:1331`); running them before promotion is new | refused: "rollback unavailable: `<which part>`" |
 | Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback, as today, with "live-work handoff incomplete: adopted `<a>` of `<t>` live hosts" |
+
+The candidate MCP probe shares a 60-second readiness deadline from launch
+through `board_snapshot`. Initialization, tool discovery and
+`deployment_status` each retain a 15-second request cap within that deadline.
+The board read and any catalog warmup retries spend the remaining time. An
+MCP timeout reports the request and its elapsed wait.
 
 ### The real-state rehearsal
 

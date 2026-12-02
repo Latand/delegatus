@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 
 import { MCP_HEALTH_PROBE_CAPABILITY_ENV } from "@/lib/mcp/healthProbeAdmission";
 import { candidateDeclaredTools, MCP_DEPLOYMENT_CONTRACT } from "@/lib/mcp/toolCatalog";
@@ -25,8 +26,11 @@ export interface McpRuntimeProbeOptions {
   healthProbeCapability?: string;
   healthProbeAdmissions?: McpHealthProbeAdmissionConsumer;
   timeoutMs?: number;
-  /** Absolute warmup budget for the required catalog read, never renewed by
-      another incomplete generation. The usual request timeout still applies. */
+  /** Give the candidate one readiness budget from initialization through the
+      board read. Only the board read can wait beyond the usual request timeout. */
+  candidateReadiness?: boolean;
+  /** Readiness budget (up to 60 seconds). For other probes it starts at the
+      first board read. Retries spend the same budget. */
   readinessTimeoutMs?: number;
   onProcessReady?: (pid: number) => void;
 }
@@ -138,9 +142,47 @@ export function probeControlUrl(value: string | undefined): string | null {
   return /^https?:\/\/[^\s]+$/.test(url) ? url : null;
 }
 
+function requestTimedOut(error: unknown): boolean {
+  return error instanceof McpError && error.code === ErrorCode.RequestTimeout;
+}
+
+function probeTimeout(name: string, startedAt: number): McpError {
+  return new McpError(ErrorCode.RequestTimeout, `${name} timed out after ${Math.round(performance.now() - startedAt)} ms`);
+}
+
+async function probeRequest<T>(
+  name: string,
+  timeout: number,
+  deadline: number,
+  request: (options: RequestOptions) => Promise<T>,
+): Promise<T> {
+  const startedAt = performance.now();
+  const remaining = Math.ceil(deadline - startedAt);
+  if (startedAt >= deadline) throw probeTimeout(name, startedAt);
+  const abort = Number.isFinite(remaining) ? new AbortController() : undefined;
+  // The SDK starts its initialization timer after starting the transport.
+  // The absolute readiness deadline includes that startup time.
+  const timer = abort && setTimeout(() => abort.abort(), remaining);
+  try {
+    const result = await request({ timeout: Math.min(timeout, remaining), signal: abort?.signal });
+    if (performance.now() >= deadline) throw probeTimeout(name, startedAt);
+    return result;
+  } catch (error) {
+    if (requestTimedOut(error) || abort?.signal.aborted) throw probeTimeout(name, startedAt);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<ViewerMcpRuntimeHealthEvidence> {
+  const startedAt = performance.now();
   const checkedAt = new Date().toISOString();
   const timeout = Math.max(1, options.timeoutMs ?? 15_000);
+  const configuredReadiness = options.readinessTimeoutMs;
+  const readinessBudget = typeof configuredReadiness === "number" && Number.isFinite(configuredReadiness)
+    ? Math.min(60_000, Math.max(1, configuredReadiness)) : 60_000;
+  const probeDeadline = options.candidateReadiness ? startedAt + readinessBudget : Infinity;
   const controlUrl = probeControlUrl(options.env[VIEWER_CONTROL_URL_ENV]);
   /* Refusing before anything is spawned: a probe that cannot name its own
      target must never address another one instead. */
@@ -176,10 +218,10 @@ export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<
   let boardSnapshot = false;
   let evidence: ViewerMcpRuntimeHealthEvidence;
   try {
-    await client.connect(transport, { timeout });
+    await probeRequest("initialize", timeout, probeDeadline, (request) => client.connect(transport, request));
     processReady = true;
     if (transport.pid !== null) options.onProcessReady?.(transport.pid);
-    const listed = await client.listTools(undefined, { timeout });
+    const listed = await probeRequest("tools/list", timeout, probeDeadline, (request) => client.listTools(undefined, request));
     tools = listed.tools.map((tool) => tool.name).sort();
     const declared = candidateDeclaredTools(client.getServerCapabilities()?.experimental, tools);
     const missingContract = MCP_DEPLOYMENT_CONTRACT.filter((tool) => !tools.includes(tool));
@@ -191,37 +233,27 @@ export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<
       throw new Error(`${cause}. Retrying the same image will not help; choose a corrected release.`);
     }
     const requestId = randomUUID();
-    const deployment = await client.callTool({
+    const deployment = await probeRequest("deployment_status", timeout, probeDeadline, (request) => client.callTool({
       name: "deployment_status",
       arguments: { clientRequestId: `deployment-probe-${requestId}`, limit: 1 },
-    }, undefined, { timeout });
+    }, undefined, request));
     deploymentStatus = successfulToolCall(deployment);
-    const configuredReadiness = options.readinessTimeoutMs;
-    const readinessBudget = typeof configuredReadiness === "number" && Number.isFinite(configuredReadiness)
-      ? Math.min(60_000, Math.max(1, configuredReadiness)) : 60_000;
-    const readinessDeadline = performance.now() + readinessBudget;
+    const boardStartedAt = performance.now();
+    const readinessDeadline = options.candidateReadiness ? probeDeadline : boardStartedAt + readinessBudget;
+    const boardTimeout = options.candidateReadiness ? readinessBudget : timeout;
     let board: unknown;
     let boardAttempt = 0;
     while (true) {
       try {
-        board = await client.callTool({
+        board = await probeRequest("boardSnapshot (board_snapshot)", boardTimeout, readinessDeadline, (request) => client.callTool({
           name: "board_snapshot",
           // Read receipts can retain a refusal. Each readiness observation asks
           // again in this same process under its own read id.
           arguments: { clientRequestId: `board-probe-${requestId}-${boardAttempt++}`, limit: 1 },
-        }, undefined, { timeout: Math.min(timeout, Math.max(1, readinessDeadline - performance.now())) });
+        }, undefined, request));
       } catch (error) {
-        // Preserve the last catalog refusal when the last remaining slice
-        // expires. A transport failure within the budget remains a failure.
-        if (board && catalogRetryDelay(board) !== null && performance.now() >= readinessDeadline
-          && error instanceof Error && "code" in error && error.code === ErrorCode.RequestTimeout) break;
+        if (catalogRetryDelay(board) !== null && performance.now() >= readinessDeadline && requestTimedOut(error)) break;
         throw error;
-      }
-      if (performance.now() > readinessDeadline) {
-        if (successfulToolCall(board)) {
-          board = { structuredContent: { ok: false, code: "catalog_readiness_timeout", error: "catalog read completed after its readiness deadline" } };
-        }
-        break;
       }
       if (successfulToolCall(board) || !deploymentStatus) break;
       const delay = catalogRetryDelay(board);
@@ -229,6 +261,14 @@ export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<
       if (delay === null || remaining <= 0) break;
       await new Promise((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
       if (performance.now() >= readinessDeadline) break;
+    }
+    if (catalogRetryDelay(board) !== null && performance.now() >= readinessDeadline) {
+      // Keep the last catalog refusal alongside the total time spent on it.
+      board = { structuredContent: {
+        ok: false,
+        code: "scan_incomplete",
+        error: `${probeTimeout("boardSnapshot readiness", boardStartedAt).message}. Last reply: ${mcpToolCallRefusal(board)}`,
+      } };
     }
     boardSnapshot = successfulToolCall(board);
     const ok = deploymentStatus && boardSnapshot;
