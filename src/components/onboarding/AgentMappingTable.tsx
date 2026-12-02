@@ -319,7 +319,7 @@ function Headroom({ config, status, compact = false, onConnect }: { config: Role
         <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
         {blockedText(t, config.engine, status)}
         {onConnect ? (
-          <button type="button" data-mapping-connect={config.engine} onClick={() => onConnect(config.engine)} className="shrink-0 rounded-[6px] px-0.5 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:-my-3.5 max-sm:min-h-11">
+          <button type="button" data-mapping-connect={config.engine} onClick={() => onConnect(config.engine)} className="shrink-0 rounded-[6px] px-0.5 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:-my-3.5 max-sm:min-h-11 settings-sheet:inline-flex settings-sheet:min-w-11 settings-sheet:items-center settings-sheet:justify-center">
             {t(status.missing ? "onboarding.agents.howToInstall" : "onboarding.agents.signIn")}
           </button>
         ) : null}
@@ -349,7 +349,7 @@ export function EngineSegments({ value, label, locked, statuses, compact, onChan
      and keeps the names, with the same dot. The name and the state ride on the
      button's label in both layouts. */
   return (
-    <div role="radiogroup" aria-label={t("onboarding.agents.engineAria", { role: label })} className={`inline-flex shrink-0 rounded-[8px] border border-border bg-sunken p-0.5 ${compact ? "" : "h-8 max-sm:h-auto"}`}>
+    <div role="radiogroup" data-engine-segments="" aria-label={t("onboarding.agents.engineAria", { role: label })} className={`inline-flex shrink-0 rounded-[8px] border border-border bg-sunken p-0.5 ${compact ? "" : "h-8 max-sm:h-auto"}`}>
       {(["claude", "codex", "antigravity"] as const).map((engine) => {
         const checked = value === engine;
         /* A role locked to one engine (visual judgement runs on Claude) cannot be pointed at the other. */
@@ -458,7 +458,7 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
   return { engineControl, modelSelect, effortSelect };
 }
 
-function RowControls({ row, config, shipped, moved, reset, promptCustom, statuses, layout, onChange, onResetPrompt, onConnect }: {
+function RowControls({ row, config, shipped, moved, reset, promptCustom, statuses, layout, framed, onChange, onResetPrompt, onConnect }: {
   row: RowKey;
   config: RoleConfig;
   shipped: RoleConfig | null;
@@ -470,6 +470,8 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   promptCustom: boolean;
   statuses: Record<RoleEngine, EngineStatus>;
   layout: "table" | "dense" | "card";
+  /** A card stands in its own bordered box; unframed, cards are rows between dividers. */
+  framed: boolean;
   onChange: (config: RoleConfig | null) => void;
   onResetPrompt: () => void;
   /** Sign in to, or install, the row's engine. */
@@ -488,7 +490,9 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
      column when a row is changed. */
   const roleCell = (
     <span className="flex min-w-0 flex-col">
-      <span className="min-w-0 truncate text-body font-semibold text-primary" title={config.serviceTier ? `${label} · ${config.serviceTier}` : label}>{label}{config.serviceTier ? <span data-mapping-service-tier> · {config.serviceTier}</span> : null}</span>
+      {/* The dense table's role column and a phone's card are narrow: a long name («Розробник, виправлення документації»)
+          takes a second line there rather than end in an ellipsis. */}
+      <span className={`min-w-0 text-body font-semibold text-primary ${layout === "table" ? "truncate" : ""}`} title={config.serviceTier ? `${label} · ${config.serviceTier}` : label}>{label}{config.serviceTier ? <span data-mapping-service-tier> · {config.serviceTier}</span> : null}</span>
       {moved ? (
         /* The receipt's own word for the rows it counts; a row it wrote on the same engine (an effort picked in the guide) says nothing more. */
         moved !== config.engine ? <span data-mapping-moved={rowId(row)} className="text-label text-secondary">{t("onboarding.roles.movedFrom", { engine: ENGINE_NAME[moved] })}</span> : null
@@ -529,15 +533,16 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
 
   if (layout === "card") {
     return (
-      <div data-mapping-row={rowId(row)} data-settings-unit="" data-mapping-blocked={absent ? "" : undefined} className="flex flex-col gap-2 rounded-[12px] border border-border bg-card p-3">
-        {/* The chip stays on the name's line when a changed row adds its own. */}
-        <div className="flex min-w-0 items-start gap-2">
+      <div data-mapping-row={rowId(row)} data-settings-unit="" data-mapping-blocked={absent ? "" : undefined} className={`flex flex-col gap-2 ${framed ? "rounded-[12px] border border-border bg-card p-3" : "border-b border-border py-3 last:border-b-0"}`}>
+        {/* The chip stays on the name's line when a changed row adds its own. Each line is a unit of its own, so a
+            Settings sheet that ends its scroll in a card's middle ends it between two lines. */}
+        <div data-settings-unit="" className="flex min-w-0 items-start gap-2">
           <span className="min-w-0 flex-1">{roleCell}</span>
           <span className="flex h-6 shrink-0 items-center"><CostChip config={config} /></span>
         </div>
-        <div className="flex [&>div]:flex-1">{engineControl}</div>
-        {modelSelect}
-        {effortSelect}
+        <div data-settings-unit="" className="flex [&>div]:flex-1">{engineControl}</div>
+        <div data-settings-unit="" className="flex flex-col">{modelSelect}</div>
+        <div data-settings-unit="" className="flex flex-col">{effortSelect}</div>
         <Headroom config={config} status={status} onConnect={onConnect} />
         {nudgeLine}
       </div>
@@ -578,13 +583,15 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   );
 }
 
-export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry }: {
+export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true }: {
   statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus };
   layout: "table" | "card";
   /** Opens the Engines step (or the accounts surface) for the missing engine. */
   onConnect: (engine: RoleEngine) => void;
   /** Reads the accounts again, for the line a failed read leaves; the line says it is checking until the reads end. */
   onRetry?: () => unknown;
+  /** Cards in their own bordered boxes. A Settings page draws no box inside its surface: its cards are rows between dividers. */
+  framed?: boolean;
 }) {
   const statuses: Record<RoleEngine, EngineStatus> = {
     claude: rawStatuses.claude,
@@ -782,7 +789,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
               <h3 data-settings-unit="" data-settings-section="" className="pt-2 text-label font-semibold uppercase tracking-[0.02em] text-muted">{heading}</h3>
             )}
             {open ? (
-              <div className={layout === "card" ? "flex flex-col gap-2 pt-1.5" : "flex flex-col"}>
+              <div className={layout === "card" && framed ? "flex flex-col gap-2 pt-1.5" : "flex flex-col"}>
                 {group.rows.map((row) => {
                   const config = configOf(roles, row);
                   if (!config) return null;
@@ -798,6 +805,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       promptCustom={customPrompt(roles, row)}
                       statuses={statuses}
                       layout={layout}
+                      framed={framed}
                       onChange={(next) => { setReceipt(null); void save([{ row, config: next }]); }}
                       onResetPrompt={() => { setReceipt(null); void resetPrompt(row.roleId); }}
                       onConnect={onConnect}

@@ -236,7 +236,7 @@ export function VoiceStep({ onSkip, onGoEngines, framed = true }: {
               : null;
           return (
             <div key={id} data-voice-backend={id} data-selected={selected ? "" : undefined} className={`flex flex-col gap-2 border-b border-border px-3 py-2.5 last:border-b-0 ${selected ? "bg-accent-soft/40" : "bg-card"}`}>
-              <label className={`flex min-h-6 items-start gap-2.5 max-sm:min-h-9 ${info.lockedByEnv || keyless ? "cursor-default" : "cursor-pointer"}`}>
+              <label className={`flex min-h-6 items-start gap-2.5 max-sm:min-h-9 settings-sheet:min-h-11 ${info.lockedByEnv || keyless ? "cursor-default" : "cursor-pointer"}`}>
                 <input
                   type="radio"
                   name="onboarding-voice-backend"

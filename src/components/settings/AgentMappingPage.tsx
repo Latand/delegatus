@@ -36,7 +36,7 @@ export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConne
   return (
     <div data-header-menu-page="agent-mapping" className={phone ? "px-4 pb-4 pt-3" : "px-5 pb-4 pt-3"}>
       <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
-      <AgentMappingTable statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} />
+      <AgentMappingTable statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} framed={false} />
     </div>
   );
 }

@@ -204,6 +204,8 @@ const never = () => new Promise<Response>(() => {});
 function mappingRoute(url: URL, method: string): Promise<Response> | Response | null {
   if (!SETTINGS_SCENE?.startsWith("mapping-")) return null;
   if (url.pathname === "/api/roles") return json(MAPPING_ROLES);
+  /* The section's Legatus row, on: the operator turned it on an hour and a half ago. */
+  if (url.pathname === "/api/operator/settings" && method === "GET") return json({ ok: true, locale: null, timeZone: null, commitAttribution: null, legatus: { enabled: true, changedAt: iso(90), changedBy: { kind: "operator" } } });
   const accounts = () => SETTINGS_SCENE === "mapping-loading" ? never()
     : SETTINGS_SCENE === "mapping-failed" ? json({ error: "accounts unavailable" }, 503)
       : json({ claude: CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });

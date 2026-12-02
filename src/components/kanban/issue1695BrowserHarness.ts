@@ -2877,6 +2877,10 @@ async function noSidewaysScroll(page: Page) {
     return Math.max(scroller.scrollWidth - scroller.clientWidth, table ? table.scrollWidth - table.clientWidth : 0, ...rows);
   });
   if (over > 1) throw new Error(`the mapping runs ${over.toFixed(1)} px past the window's width`);
+  /* No role name ends in an ellipsis: a name wider than its cell takes a second line. */
+  const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")]
+    .filter((name) => name.scrollWidth > name.clientWidth + 1).map((name) => name.textContent ?? ""));
+  if (cut.length) throw new Error(`role names cut: ${cut.join(" | ")}`);
 }
 const openMapping = async (page: Page) => {
   const row = page.locator(MAPPING_ROW).first();
@@ -2912,7 +2916,8 @@ const MAPPING_FRAMES: SettingsFrame[] = [
 /** The agent mapping's frames, in Ukrainian, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
 export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
   const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
-  return captureSettingsWindowFrames(browser, base, out, phone, (key) => key.includes("-uk-") && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES);
+  /* The phone at 390 px; the landscape sheet keeps the guide's own desktop recipes for these hosted steps, as the plan's frames do. */
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => key.includes("-uk-") && (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES);
 }
 
 const SETTINGS_COMBOS = [
@@ -2970,7 +2975,8 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   /* No bordered box in the surface's flow beyond its controls, and no control inside a control. */
   for (const element of scroller.querySelectorAll<HTMLElement>("*")) {
     if (element.matches("[data-keys-menu][role=menu]")) continue;
-    if (element.closest("button, select, input, textarea, a, [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
+    /* The mapping's engine segments are one control: their frame is the control's own face. */
+    if (element.closest("button, select, input, textarea, a, [data-engine-segments], [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
     const style = getComputedStyle(element);
     if (["Top", "Right", "Bottom", "Left"].every((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0) && element.getBoundingClientRect().height > 44) failures.push(`bordered box: ${element.tagName} ${element.className}`);
   }
