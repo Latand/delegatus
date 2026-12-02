@@ -736,8 +736,12 @@ The visibility check has two parts, and either one stops pushing with
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
    HTTPS form of the remote with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
-   repository. The probe and transfer share their CA settings. A TLS or
-   unrecognized transport error stops sync with `visibility_unknown`.
+   repository. The probe and transfer share their CA settings. An HTTPS
+   binding snapshots its proxy and bypass list for the entire sync. The proxy
+   must be a plain HTTP or HTTPS endpoint without embedded credentials.
+   Other proxy settings stop sync with `visibility_unknown`.
+   SSH bindings use their checked direct route. A TLS or unrecognized
+   transport error also stops sync with `visibility_unknown`.
    An access challenge, forbidden response or hidden repository proceeds
    to the second check.
 2. **Does the forge say it is private?** For a GitHub remote, the

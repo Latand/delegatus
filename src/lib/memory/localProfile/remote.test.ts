@@ -12,7 +12,7 @@ import { getPanel, postAction } from "./http";
 import { inProfileInstall, profileInstallPaths } from "./install.fixture";
 import { createProfile, bindRemote, syncProfile, profilePanel, profileSyncTick } from "./service";
 import { ProfileTransport, remoteAddress } from "./remote";
-import { addFixtureRule, fixtureCommands, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
+import { addFixtureRule, fixtureCommands, fixtureProxy, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
 import { PROFILE_REF } from "./format";
 import { FORGE_REPOSITORIES_ENV } from "../../../../bin/forge-app-token.mjs";
 
@@ -84,9 +84,7 @@ test("public or unverified storage stops before any push and the owner can read 
   } finally { mock.mockRestore(); server.stop(true); }
 }), 30_000);
 
-test("the anonymous HTTPS probe shares transfer trust and stops when the repository opens", () => inProfileInstall(async root => {
-  const directory = remote(root);
-  const before = git(directory, "count-objects", "-v");
+function tlsFixture(root: string, directory: string) {
   const openssl = (...args: string[]) => execFileSync("openssl", args, { cwd: root, stdio: "ignore" });
   openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Fixture CA",
     "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem");
@@ -96,9 +94,16 @@ test("the anonymous HTTPS probe shares transfer trust and stops when the reposit
     "-days", "1", "-extfile", "extensions", "-out", "server.pem");
   const advertisement = Buffer.concat([Buffer.from("001e# service=git-upload-pack\n0000"),
     execFileSync("git", ["upload-pack", "--stateless-rpc", "--advertise-refs", directory])]);
+  return { tls: { cert: Bun.file(path.join(root, "server.pem")), key: Bun.file(path.join(root, "server.key")) },
+    advertise: () => new Response(advertisement, { headers: { "Content-Type": "application/x-git-upload-pack-advertisement" } }) };
+}
+
+test("the anonymous HTTPS probe shares transfer trust and stops when the repository opens", () => inProfileInstall(async root => {
+  const directory = remote(root);
+  const before = git(directory, "count-objects", "-v");
+  const { tls, advertise } = tlsFixture(root, directory);
   let reads = 0, unexpectedRequests = 0;
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
-    tls: { cert: Bun.file(path.join(root, "server.pem")), key: Bun.file(path.join(root, "server.key")) },
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls,
     fetch(request) {
       const url = new URL(request.url);
       if (request.method !== "GET" || url.pathname !== "/profile/info/refs" || url.search !== "?service=git-upload-pack") {
@@ -106,7 +111,7 @@ test("the anonymous HTTPS probe shares transfer trust and stops when the reposit
         return new Response(null, { status: 403 });
       }
       if (++reads === 1) return new Response(null, { status: 403 });
-      return new Response(advertisement, { headers: { "Content-Type": "application/x-git-upload-pack-advertisement" } });
+      return advertise();
     } });
   const original = process.env.GIT_SSL_CAINFO;
   try {
@@ -125,6 +130,61 @@ test("the anonymous HTTPS probe shares transfer trust and stops when the reposit
     if (original === undefined) delete process.env.GIT_SSL_CAINFO;
     else process.env.GIT_SSL_CAINFO = original;
     server.stop(true);
+  }
+}), 30_000);
+
+test("HTTPS discovery and the pre-push check keep the same proxy route", () => inProfileInstall(async root => {
+  const directory = remote(root);
+  const before = git(directory, "count-objects", "-v");
+  const { tls, advertise } = tlsFixture(root, directory);
+  let directReads = 0, denyOnce = false;
+  const direct = Bun.serve({ hostname: "127.0.0.1", port: 0, tls, fetch() {
+    directReads++;
+    return new Response(null, { status: 403 });
+  } });
+  const requests: string[] = [];
+  const publicEndpoint = Bun.serve({ hostname: "127.0.0.1", port: 0, tls, fetch(req) {
+    const url = new URL(req.url);
+    requests.push([req.method, req.headers.get("host"), url.pathname + url.search].join(" "));
+    if (denyOnce) {
+      denyOnce = false;
+      process.env.no_proxy = "*";
+      return new Response(null, { status: 403 });
+    }
+    return advertise();
+  } });
+  let proxy: Awaited<ReturnType<typeof fixtureProxy>> | undefined;
+  const ca = process.env.GIT_SSL_CAINFO;
+  try {
+    proxy = await fixtureProxy(direct.url.host, Number(publicEndpoint.url.port));
+    process.env.GIT_SSL_CAINFO = path.join(root, "ca.pem");
+    const profile = (await createProfile("Trays", "en", [])).profile!;
+    const bind = () => api({ action: "bind", url: new URL("/profile", direct.url).href, confirmAccess: true });
+    const stopped = (detail: string) => ({ state: "stopped", profile: { base: profile.base, lastSync: { detail } } });
+    const read = "GET " + direct.url.host + " /profile/info/refs?service=git-upload-pack";
+    const credentialed = new URL(proxy.url);
+    credentialed.username = "fixture";
+    process.env.https_proxy = credentialed.href;
+    expect(await bind()).toMatchObject(stopped("visibility_unknown"));
+    expect(requests).toEqual([]);
+    process.env.https_proxy = proxy.url;
+    expect(await bind()).toMatchObject(stopped("remote_public"));
+    expect(requests).toEqual([read]);
+
+    delete process.env.https_proxy;
+    process.env.ALL_PROXY = proxy.url;
+    denyOnce = true;
+    requests.length = 0;
+    expect(await bind()).toMatchObject(stopped("remote_public"));
+    expect(requests).toEqual([read, read, read, read]);
+    expect(directReads).toBe(0);
+    expect(git(directory, "count-objects", "-v")).toBe(before);
+  } finally {
+    if (ca === undefined) delete process.env.GIT_SSL_CAINFO;
+    else process.env.GIT_SSL_CAINFO = ca;
+    direct.stop(true);
+    publicEndpoint.stop(true);
+    await proxy?.close();
   }
 }), 30_000);
 

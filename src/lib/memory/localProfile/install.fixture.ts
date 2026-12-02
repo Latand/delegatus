@@ -10,7 +10,8 @@ export function profileInstallPaths(root: string): Record<string, string> {
     paths[key] = path.join(root, leaf);
     fs.mkdirSync(paths[key], { recursive: true });
   }
-  return { ...paths, GIT_CONFIG_GLOBAL: path.join(paths.HOME, ".gitconfig") };
+  return { ...paths, GIT_CONFIG_GLOBAL: path.join(paths.HOME, ".gitconfig"),
+    https_proxy: "", HTTPS_PROXY: "", all_proxy: "", ALL_PROXY: "", no_proxy: "", NO_PROXY: "" };
 }
 
 /** All stateful imports start in the runner's isolated environment. Each

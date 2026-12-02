@@ -44,12 +44,25 @@ interface Output { code: number | null; text: string; accessDenied?: boolean }
     Child stderr may contain credentials or a private path. Never persist it. */
 export class ProfileTransport {
   private sshConfig?: { url: string; text: string };
+  private readonly httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.all_proxy || process.env.ALL_PROXY || "";
+  private readonly noProxy = process.env.no_proxy || process.env.NO_PROXY || "";
   private readonly tlsTrust = {
     GIT_SSL_CAINFO: process.env.GIT_SSL_CAINFO, GIT_SSL_CAPATH: process.env.GIT_SSL_CAPATH,
     SSL_CERT_FILE: process.env.SSL_CERT_FILE, SSL_CERT_DIR: process.env.SSL_CERT_DIR,
     CURL_CA_BUNDLE: process.env.CURL_CA_BUNDLE,
   };
   constructor(readonly directory: string, readonly deadline: number) {}
+
+  private httpsRoute(direct: boolean) {
+    // SSH uses a checked direct connection, including when its approved App
+    // destination uses HTTPS. HTTPS bindings keep the route from sync start.
+    const proxy = direct ? "" : this.httpsProxy;
+    const bypass = direct ? "*" : this.noProxy;
+    // Only pass a plain proxy endpoint into the anonymous child's environment.
+    if (proxy && !/^(?:https?:\/\/)?(?:[\w.-]+|\[[\da-f:]+\])(?::\d+)?\/?$/iu.test(proxy))
+      throw failure("visibility_unknown");
+    return { https_proxy: proxy, HTTPS_PROXY: proxy, all_proxy: "", ALL_PROXY: "", no_proxy: bypass, NO_PROXY: bypass };
+  }
 
   async command(executable: string, args: string[], env: NodeJS.ProcessEnv, cwd = this.directory): Promise<Output> {
     const remaining = this.deadline - Date.now();
@@ -89,11 +102,11 @@ export class ProfileTransport {
     });
   }
 
-  async anonymousRead(https: string) {
+  async anonymousRead(https: string, direct: boolean) {
     const home = await mkdtemp(path.join(os.tmpdir(), "profile-probe-"));
     try {
       const probe = await this.command("git", ["-c", "credential.helper=", "-c", "http.followRedirects=false", "ls-remote", "--", https, PROFILE_REF], {
-        ...this.tlsTrust,
+        ...this.tlsTrust, ...this.httpsRoute(direct),
         NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C", HOME: home, USERPROFILE: home,
         XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
         GIT_CEILING_DIRECTORIES: path.dirname(home), GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https",
@@ -103,9 +116,9 @@ export class ProfileTransport {
     } finally { await rm(home, { recursive: true, force: true }); }
   }
 
-  async forgePrivate(slug: string) {
+  async forgePrivate(slug: string, direct: boolean) {
     const read = await this.command("gh", ["api", "--hostname", "github.com", "repos/" + slug], {
-      ...process.env, ...engineForgeWriteEnv(), GH_PROMPT_DISABLED: "1",
+      ...process.env, ...engineForgeWriteEnv(), ...this.httpsRoute(direct), GH_PROMPT_DISABLED: "1",
     });
     if (read.code !== 0) throw failure("visibility_unknown");
     let info;
@@ -132,9 +145,9 @@ export class ProfileTransport {
       }
       this.sshConfig = { url: storage.url, text: settings.join("\n") + "\n" };
     }
-    if (await this.anonymousRead(address.https)) throw failure("remote_public");
+    if (await this.anonymousRead(address.https, !!address.ssh)) throw failure("remote_public");
     if (address.github) {
-      if (!await this.forgePrivate(address.slug)) throw failure("remote_public");
+      if (!await this.forgePrivate(address.slug, !!address.ssh)) throw failure("remote_public");
       return "private-verified";
     }
     if (!storage.confirmedAt) throw failure("visibility_confirmation_required");
@@ -170,7 +183,7 @@ export class ProfileTransport {
     for (const key of Object.keys(pinned)) {
       if (key.startsWith("GIT_") && key !== "GIT_ASKPASS") delete pinned[key];
     }
-    Object.assign(pinned, this.tlsTrust, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
+    Object.assign(pinned, this.tlsTrust, this.httpsRoute(!!address.ssh), { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
       GIT_TERMINAL_PROMPT: "0", GIT_SSH_VARIANT: "ssh",
       GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull });
     const entries = credentials.text.split("\0").filter(Boolean);

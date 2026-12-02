@@ -1,5 +1,7 @@
 import os from "node:os";
 import path from "node:path";
+import { once } from "node:events";
+import { connect, createServer, type AddressInfo } from "node:net";
 import type { ProfileTransport } from "./remote";
 import { roleMemoryCollection } from "../roleStore";
 import { PROFILE_REF } from "./format";
@@ -8,6 +10,34 @@ import { FORGE_PUSH_BASE, productionPorts, runGit } from "../../../../bin/forge-
 export const customUrl = "https://tiles.invalid/trays/profile";
 export const forgeUrl = "https://github.com/trays/profile";
 export const forgeSshUrl = "ssh://github.com/trays/profile";
+
+/** Accept CONNECT for one fixture authority and dial only the second loopback
+    TLS listener. The two routes can advertise different visibility. */
+export async function fixtureProxy(authority: string, port: number) {
+  const server = createServer(client => {
+    client.on("error", () => client.destroy());
+    let headers = "";
+    function handshake(chunk: Buffer) {
+      headers += chunk.toString("latin1");
+      if (headers.length > 8192) { client.destroy(); return; }
+      if (!headers.endsWith("\r\n\r\n")) return;
+      client.off("data", handshake);
+      if (!headers.startsWith("CONNECT " + authority + " HTTP/1.")) { client.destroy(); return; }
+      const endpoint = connect(port, "127.0.0.1", () => {
+        client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+        client.pipe(endpoint).pipe(client);
+      });
+      client.on("close", () => endpoint.destroy());
+      endpoint.on("error", () => client.destroy());
+      endpoint.on("close", () => client.destroy());
+    }
+    client.on("data", handshake);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return { url: "http://127.0.0.1:" + (server.address() as AddressInfo).port,
+    close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+}
 
 export function addFixtureRule(letter: string, scope: string) {
   const id = "r_" + letter.repeat(16), at = "2026-01-01T10:00:00.000Z";
