@@ -4169,11 +4169,8 @@ test("an unreadable host state after a failed control never issues the control a
 });
 
 test("an unreadable host state issues no control at all", async () => {
-  /* The other half of the same call site: an answer and an interrupt are engine
-     writes, so a host whose state could not be read is not written to in the
-     first place, exactly as a message is not handed over on one. */
   const answers: string[] = [];
-  const transitions: Array<[string, string]> = [];
+  const transitions: Array<[string, string | null | undefined]> = [];
   const target = host(async () => ({ outcome: "turn-started", turnId: "turn-unused" }));
   target.answer = async (attentionId) => { answers.push(attentionId); };
   let healthRead = false;
@@ -4194,14 +4191,28 @@ test("an unreadable host state issues no control at all", async () => {
         resolution: { answer: "yes" },
       },
     }],
-    transition: async (operationId, status) => { transitions.push([operationId, status]); },
+    transition: async (_id, status, details) => { transitions.push([status, details?.reason]); },
   }, () => target);
 
-  await queue.drain();
+  try {
+    await queue.drain();
+    expect(healthRead).toBe(true);
+    expect(answers).toEqual([]);
+    expect(transitions).toEqual([]);
 
-  expect(healthRead).toBe(true);
-  expect(answers).toEqual([]);
-  expect(transitions).toEqual([]);
+    // The host recovers with a new request under the same routing ID.
+    target.agentAttentionBinding = id => id === "question-one" ? "b".repeat(64) : undefined;
+    target.health = async () => idleState();
+    await queue.drain();
+
+    expect(answers).toEqual([]);
+    expect(transitions).toEqual([
+      ["delivering", deliveringOwner],
+      ["failed", expect.stringContaining("withdrawn or replaced")],
+    ]);
+  } finally {
+    queue.retire();
+  }
 });
 
 test("unsupported active steering refuses before the Claude broker can write or interrupt", async () => {
