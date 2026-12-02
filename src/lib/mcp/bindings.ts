@@ -2128,6 +2128,12 @@ function sendAcceptance(outcome: Record<string, unknown>) {
   return { receipt, operationId, settledOutcome };
 }
 
+function agendaRelayOperationId(receipt: ReturnType<typeof legatusMessageReceipt>): string | undefined {
+  if (receipt && "relayOperationId" in receipt && typeof receipt.relayOperationId === "string") {
+    return receipt.relayOperationId;
+  }
+}
+
 /**
  * What became of one accepted send (#1131).
  *
@@ -2145,7 +2151,8 @@ function sendAcceptance(outcome: Record<string, unknown>) {
 async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   const operationId = required(args, "operationId");
   const agenda = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId) : null;
-  const relay = agenda?.relayOperationId ? await resolveSendReceipt(agenda.relayOperationId) : null;
+  const relayOperationId = agendaRelayOperationId(agenda);
+  const relay = relayOperationId ? await resolveSendReceipt(relayOperationId) : null;
   const receipt = operationId.startsWith("agenda_") ? (relay ? { ...relay, project: agenda!.project, operationId } : agenda)
     : operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
   if (!receipt) {
@@ -2157,7 +2164,7 @@ async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   /* Why it is still waiting, or why it settled, as the delivery queue
      recorded it: wait reason, attempt, last progress, deadline and next wake.
      An explanation beside the verdict; a store that cannot be read omits it. */
-  const progressId = "redirectedTo" in receipt && receipt.redirectedTo ? receipt.redirectedTo.operationId : agenda?.relayOperationId ?? operationId;
+  const progressId = "redirectedTo" in receipt && receipt.redirectedTo ? receipt.redirectedTo.operationId : relayOperationId ?? operationId;
   const progress = readDeliveryProgress([progressId]).get(progressId);
   return { ...receipt, ...(progress ? { progress } : {}) };
 }
@@ -9247,8 +9254,9 @@ async function recoverSend(
   const legatusRelay = binding.toolName === "send_message_to_orchestrator" && binding.sendPayload?.origin?.role === "legatus";
   const agendaReceipt = (legatusRelay || binding.toolName === "send_message") && binding.caller.conversationId
     ? recoverLegatusMessage(binding.caller.conversationId, binding.downstreamKey) : null;
-  if (agendaReceipt?.relayOperationId && (!legatusRelay || canonicalProject(agendaReceipt.project) === canonicalProject(binding.target.project ?? ""))) {
-    const current = await resolveSendReceipt(agendaReceipt.relayOperationId, dependencies.sendSettlementPorts?.() ?? {});
+  const relayOperationId = agendaRelayOperationId(agendaReceipt);
+  if (agendaReceipt && relayOperationId && (!legatusRelay || canonicalProject(agendaReceipt.project) === canonicalProject(binding.target.project ?? ""))) {
+    const current = await resolveSendReceipt(relayOperationId, dependencies.sendSettlementPorts?.() ?? {});
     if (current) return { outcome: current.state === "in-flight" ? "accepted" : "settled", evidence: "delivery-record", reason: current.reason,
       ids: { operationId: agendaReceipt.operationId }, facts: { ...current, project: agendaReceipt.project, operationId: agendaReceipt.operationId } };
   }
