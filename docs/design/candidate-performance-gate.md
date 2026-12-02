@@ -673,8 +673,20 @@ measured by slice A's workflow.
     not, keep `measureCandidatePerformance`, now with the load rule and up to
     three spoiled attempts.
   - `verify-promoted`: return `localChecks.handoff` from the fenced host census
-    and the promoted registry's writer claims. The check runs when the
-    promoted release reports readiness.
+    and the promoted registry's writer claims. Take a census before and after
+    fencing the predecessor. Keep each live structured process, including an
+    ownerless listener, and every demotion marker. Keep the highest epoch
+    observed for each key. After readiness, each row needs a live or idle
+    successor at a higher, matching writer epoch. Its claim must belong to
+    the candidate's live activation owner and its native process must be alive.
+    A release, process exit or missing row still owes that proof. An unreadable
+    process identity blocks the fence.
+
+    The runtime journal records writer observations by native generation and
+    sequence, including voice progress and acknowledgement evidence. The
+    agent-state observer preserves unpublished turns and unresolved native
+    boundaries across refreshes. The adoption check reads the fenced epochs
+    and live claims independently of these histories.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy
     Viewer keeps the listener until publication, and the rehearsal runs the

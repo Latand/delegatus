@@ -51,6 +51,7 @@ import { GET as spawnGET } from "@/app/api/spawn/route";
 import { spawnSuggestions } from "@/lib/agent/spawnCommand";
 import { GET as seatGET } from "@/app/api/orchestrator/seat/route";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { defaultSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { GET as memberGET } from "@/app/api/team/workspaces/[id]/members/route";
 import { GET as workspacesGET } from "@/app/api/team/workspaces/route";
 import { POST as spawnPOST } from "@/app/api/spawn/route";
@@ -825,6 +826,25 @@ describe("workspace authority", () => {
       const read = await response.json() as { seat: unknown; owner: boolean; workers: unknown };
       expect(read.owner, actor.id).toBe(isOwner);
       if (!isOwner) expect([read.seat, read.workers]).toEqual([null, null]);
+    }
+  });
+
+  test("the Legatus read carries a seat's tick for the owner and never for a workspace member", async () => {
+    const at = new Date(now).toISOString();
+    beginOrchestratorSeatIntent({ project: "repo-alpha", mandate: "fixture", clientRequestId: "seat-alpha-legatus", mode: "existing", conversationId: "conversation_alpha_legatus", now: at });
+    completeOrchestratorSeatIntent({ project: "repo-alpha", clientRequestId: "seat-alpha-legatus", conversationId: "conversation_alpha_legatus", path: path.join(root, "alpha-legatus.jsonl"), now: at, preparedAuthCredentialBaseline: null });
+    writeSeatTickSettings("repo-alpha", { ...defaultSeatTickSettings("repo-alpha"), wakeIntervalMinutes: 10, reason: "owner's private note", updatedAt: at });
+    for (const actor of [owner, manager, member]) {
+      const response = await legatusGET(request("/api/legatus", actor));
+      expect(response.status, actor.id).toBe(200);
+      const text = await response.text();
+      const card = (JSON.parse(text) as { orchestrators: Array<{ project: string; tick?: { settings: { reason: string | null } } }> }).orchestrators.find((row) => row.project === "repo-alpha")!;
+      expect(card, actor.id).toBeDefined();
+      if (actor === owner) expect(card.tick?.settings.reason).toBe("owner's private note");
+      else {
+        expect("tick" in card, actor.id).toBe(false);
+        expect(text, actor.id).not.toContain("owner's private note");
+      }
     }
   });
 
