@@ -5,7 +5,7 @@ import { RULE_MAX_CHARS, WHY_MAX_CHARS } from "../roleTypes";
 
 export const PROFILE_REF = descriptor.ref;
 export const ruleId = /^r_[a-f0-9]{16}$/u;
-const projectKey = /^(?:repo|dir)-[a-f0-9]{32}$/u;
+export const projectKey = /^(?:repo|dir)-[a-f0-9]{32}$/u;
 const roleIds = new Set<string>(SWARM_ROLE_IDS);
 
 export class ProfileError extends Error {
@@ -63,6 +63,12 @@ export function scopeDirectory(scope: string): string | null {
   return projectKey.test(project) ? `roles/${role}/projects/${project}` : null;
 }
 
+export function validProfileRule(row: { id: unknown; scope: unknown; rule: unknown; why: unknown }): row is ProfileRule {
+  return typeof row.id === "string" && ruleId.test(row.id)
+    && typeof row.scope === "string" && scopeDirectory(row.scope) !== null
+    && line(row.rule, RULE_MAX_CHARS) && line(row.why, WHY_MAX_CHARS, true);
+}
+
 export function parseRule(file: string, bytes: string): ProfileRule {
   const invalid = () => new ProfileError("invalid_file", 422, file);
   const parts = file.split("/");
@@ -80,16 +86,16 @@ export function parseRule(file: string, bytes: string): ProfileRule {
   const header = lines.slice(1, 3);
   const id = header.find(field => field.startsWith("id: "))?.slice(4);
   const raw = header.find(field => field.startsWith("why: "))?.slice(5);
-  if (!id || raw === undefined || name !== id + ".md" || !ruleId.test(id)) throw invalid();
+  if (!id || raw === undefined || name !== id + ".md") throw invalid();
   let why: unknown = raw;
   // Writers quote the scalar so punctuation and leading spaces round trip.
   // The design's plain, single-line example is also a valid input.
   if (raw.startsWith('"')) {
     try { why = JSON.parse(raw); } catch { throw invalid(); }
   }
-  const rule = lines[4];
-  if (!line(rule, RULE_MAX_CHARS) || !line(why, WHY_MAX_CHARS, true)) throw invalid();
-  return { scope, id, rule, why };
+  const row = { scope, id, rule: lines[4], why };
+  if (!validProfileRule(row)) throw invalid();
+  return row;
 }
 
 export function writeRule(scope: string, row: Pick<ProfileRule, "id" | "why" | "rule">) {

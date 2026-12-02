@@ -193,7 +193,9 @@ export async function confirmProfilePush(syncId: string, pushed: string) {
   await reviewQueues(prior);
   await waitForStateLock("memory.profile.pushed", () => store.boundedPatch(4, tx => {
     const binding = tx.get("binding"), record = tx.get("sync:" + syncId);
-    if (record?.kind !== "sync" || record.operation !== "apply" || binding?.kind !== "binding") throw stale();
+    if (!record || binding?.kind !== "binding") throw stale();
+    if (record.kind !== "sync" || record.id !== syncId) throw new ProfileError("corrupt_profile_sync", 500);
+    if (record.operation !== "apply") throw stale();
     if (record.pushed === pushed) return;
     if (binding.generation !== prior.generation || record.pushed || binding.lastMerge !== syncId || binding.base !== record.fetched) throw stale();
     tx.put({ ...binding, generation: randomUUID(), pendingPush: false, converged: binding.converged || binding.deferredCount === 0, base: pushed, parent: pushed === binding.base ? binding.parent : binding.base });
