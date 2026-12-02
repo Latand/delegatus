@@ -803,7 +803,9 @@ directory into their isolated environment.
 `delegatus service install` writes the profiles into the user manager's
 persistent configuration. The approved checkout deploy applies them before
 publication. The launcher reconciles them when starting in `delegatus.service`
-and before an in-process serving restart. Applying a release reloads the manager
+and before an in-process serving restart. A custom persistent user service
+receives the same weights after the launcher verifies that the unit starts
+this installation or owns its launcher process. Applying a release reloads the manager
 if the drop-ins change or are absent from its loaded state. This step leaves
 restart and relocation to the lifecycle procedure.
 
@@ -882,7 +884,7 @@ System reads the kernel values, so a missing controller or wrong weight raises
 a warning even if the manager accepted the settings. With BFQ, systemd v255
 maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
 `io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
-reading the kernel. The administrator must
+checking the policy. System labels the observed BFQ weight in its native units, including when the value differs. The administrator must
 delegate `io` to the per-user systemd manager and allow it through ancestor
 slices for I/O weights to take effect. The kernel and backing device scheduler
 also determine whether I/O weights control the workload. After the approved
@@ -912,14 +914,32 @@ weight from persistent configuration.
 For Docker, the managed serving containers use elevated CPU shares and block
 I/O weights. The Compose testing container requests lower CPU and I/O weights.
 The Docker engine and cgroup driver translate those values into host controls.
-The weights compare containers in the same parent. Agent processes that share
-a serving container's cgroup also share its container priority. Entering the
-host namespaces through a shim does not change cgroup membership.
+On a rootful systemd Docker host, the managed Viewer and runtime host run in
+Docker scopes directly under `user.slice`. Each scope competes there with
+`user-<uid>.slice`, which contains the user manager and its transient gate
+services. The test container uses the same parent. The containers use a private
+cgroup namespace, which an in-container portable gate inherits. System reads
+the two sibling branches through a short-lived reader in the host mount and
+cgroup namespaces, running with the serving user’s credentials. The
+resources API records each serving controller's membership and the gate
+branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
+sibling reading, different parent, or equal or higher gate weight raises the
+priority warning. On hybrid hosts each controller uses its own membership and
+mount. Docker's v2 disk reading uses BFQ when present.
+
+Entering host namespaces preserves the calling process's cgroup. A managed
+Docker engine launch applies a nice increment of 10 and best-effort I/O
+priority 7 before starting the pinned executable or host shim. The provider
+relay and its engine inherit that policy through signal-boundary fallback.
+Standalone engine shims apply the same priority on direct invocation.
+Separate agent slice weights are visible on systemd installations.
 
 macOS and Windows lack the Linux controller hierarchy. macOS launchd installs
 already request `ProcessType=Interactive` for the launcher. Delegatus does not
 apply per-agent process priority classes on macOS or Windows, so the two
-platforms have no equivalent CPU and disk weights.
+platforms have no equivalent CPU and disk weights. A nice value or Windows
+priority class affects individual processes. It cannot reserve a share for
+the Viewer against the combined load of all agents and independent gates.
 
 Runtime values are a separate matter. Once a checkout carries this change, every
 gate it runs creates `delegatus-agents-work.slice` at runtime and sets
