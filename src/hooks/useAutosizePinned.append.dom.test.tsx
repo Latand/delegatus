@@ -137,3 +137,40 @@ test("a field sized by the browser keeps its cap without reading its content hei
     expect(field.style.height).toBe("auto");
   } finally { sheet.remove(); }
 });
+
+test("a field sized by the browser rests at its end after an edit at the end, and keeps its place after one in the middle", async () => {
+  /* The browser's own caret reveal stops at the caret's glyph, short of the
+     last line's box: a draft taller than the field rested mid-line with its
+     top line cut (2026-12-01). The write lands on the next frame, so the edit
+     itself still reads no layout. */
+  const sheet = document.createElement("style");
+  sheet.textContent = "textarea { field-sizing: content; }";
+  document.head.append(sheet);
+  const frame = () => new Promise((resolve) => dom.requestAnimationFrame(() => resolve(undefined)));
+  try {
+    const { field, set } = mount("draft", 60);
+    let written: number[] = [];
+    Object.defineProperty(field, "scrollTop", { configurable: true, get: () => 0, set: (top: number) => { written.push(top); } });
+    reads = [];
+    const longer = "draft with several more lines than the field can hold at once";
+    /* Typed into the field: the browser wrote the text and fired `input`
+       before React heard of it. */
+    field.value = longer;
+    field.setSelectionRange(longer.length, longer.length);
+    field.dispatchEvent(new dom.Event("input", { bubbles: true }));
+    set(longer);
+    expect(reads).toEqual([]);
+    expect(written).toEqual([]);
+    await frame();
+    expect(written).toEqual([Number.MAX_SAFE_INTEGER]);
+
+    /* A caret in the middle of the text: the controlled value written here
+       would move it to the end, so it is held where the operator left it. */
+    written = [];
+    Object.defineProperty(field, "selectionStart", { configurable: true, get: () => 3 });
+    Object.defineProperty(field, "selectionEnd", { configurable: true, get: () => 3 });
+    set(`${longer} and more`);
+    await frame();
+    expect(written).toEqual([]);
+  } finally { sheet.remove(); }
+});
