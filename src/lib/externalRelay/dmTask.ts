@@ -421,7 +421,7 @@ export async function answerDmTask(
     // A durable receipt makes this safe to retry with the same operation
     // identity when admission fails transiently before the claim completes.
     for (let attempt = 0; !submitted && attempt < 2; attempt++)
-      submitted = await submitDirective(selected, key, instruction, () => projectAllowed(selected)).catch(() => false);
+      submitted = await submitDirective(selected, key, instruction, () => projectAllowed(selected)).catch(() => false) === true;
     if (submitted && prior.phase !== "submitted") {
       writeRelayFile(file, { ...next, phase: "submitted" });
       removePendingDelivery(identity);

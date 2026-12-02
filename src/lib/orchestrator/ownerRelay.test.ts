@@ -1459,7 +1459,7 @@ test("an uncertain handover send never offers the request to another project; a 
   const structured = await import("@/lib/runtime/structuredMessageDelivery");
   await questionProjects();
   const sender = actor(undefined, "builder", "claude", true); const atlas = actor("project-b"); const beacon = actor("project-a");
-  const sent: Array<{ conversationId: string | undefined; key: string }> = [];
+  const sent: Array<{ conversationId: string | null | undefined; key: string }> = [];
   let mode: "uncertain" | "refused" | "admitted" = "uncertain";
   const spy = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
     message.admissionGuard?.();
