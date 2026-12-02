@@ -397,13 +397,14 @@ export async function answerDmTask(
       if (existing) return { state: undefined, result: existing.project !== selected ? "missing" : choice ? "replayed" : "created" };
       if (alreadyCreated || state.recentCreates.some(receipt => receipt.clientRequestId === key))
         return { state: undefined, result: "missing" };
-      if (!alreadyCreated && !canUseChoice()) return { state: undefined, result: "expired" };
       if (!seats().some(seat => seat.project === selected)) return { state: undefined, result: "noSeat" };
-      // Recheck after the task-store admission wait, in the actual write path.
+      const dueTimeZone = operatorTimeZone() ?? undefined;
+      // Resolving the seat and the live grant can take the choice past its expiry.
       if (!projectAllowed(selected)) return { state: undefined, result: "denied" };
+      if (!canUseChoice()) return { state: undefined, result: "expired" };
       const made = createTask(state.tasks, { ...body, project: selected, placement: "unplaced", clientRequestId: key },
         state.recentCreates, { id: () => taskId, explicit: true, actor: "operator", defaultDue: true,
-          dueTimeZone: operatorTimeZone() ?? undefined, seatHolding: taskSeatHoldingSnapshot() });
+          dueTimeZone, seatHolding: taskSeatHoldingSnapshot() });
       if (!made.ok) return { state: undefined, result: "blocked" };
       const assigned = patchTask(made.tasks, taskId, { status: "assigned" }, made.task.createdAt,
         { actor: "operator", statusActor: { kind: "operator" } });
