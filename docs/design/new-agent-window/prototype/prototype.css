@@ -1,0 +1,15 @@
+/* The product's stylesheet, plus the utilities this prototype's own markup
+   uses: globals.css generates utilities from src/ only, so it names this
+   directory as a second source. */
+@import "../../../../src/app/globals.css";
+@source "./";
+
+/* The draft stands in the agent window, whose own header is above it: the rows
+   and the box the pane draws for a board card (kanbanBoard.css, `.agent-draft`)
+   are not drawn here. Before Send the form is as tall as the composer, at the
+   window's foot; from the press the first message stands where the reader's
+   feed draws it, so the conversation takes over without a move. */
+.kb .na-draft [data-draft-card-rows], .kb .na-draft [data-draft-opening-head] { display: none; }
+.kb .na-draft .reader-host[data-draft-pane="composer"] { height: auto; }
+.kb .na-draft [data-draft-pane="opening"] .draft-window { flex: 1; height: auto; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.kb .na-draft [data-draft-pane="opening"] .draft-opening { padding-top: 14px; }
