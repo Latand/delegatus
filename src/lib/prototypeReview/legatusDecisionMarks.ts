@@ -62,10 +62,12 @@ export async function pruneLegatusDecisionLog(now = Date.now()): Promise<boolean
 }
 
 /** Mark one logged decision as the operator's. A repeated mark answers the first one unchanged. */
-export async function markLegatusDecisionMine(reviewId: string, by: LegatusMarkActor, now = new Date().toISOString()) {
+export async function markLegatusDecisionMine(reviewId: string, authorize: () => LegatusMarkActor) {
   const file = statePath("state.sqlite");
   if (!existsSync(file)) throw new LegatusDecisionNotFound("no such Legatus decision");
   const marked = await stateTransactionAsync(file, "legatus-decision-marks", db => {
+    const by = authorize();
+    const now = new Date().toISOString();
     // The read's window: a row the log no longer shows cannot be adopted, and leaves now with its mark.
     pruneWithin(db, legatusLogCutoff(Date.parse(now)));
     const row = db.query<{ author: string }, [string]>("SELECT author FROM legatus_decision_log WHERE review_id = ?").get(reviewId);

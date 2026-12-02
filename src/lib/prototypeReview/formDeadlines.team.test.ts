@@ -1,4 +1,5 @@
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -6,6 +7,9 @@ import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
+import { stateLockWaitsInFlight } from "@/lib/state/lockWait";
+import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
+import { POST as minePOST } from "@/app/api/legatus/decisions/[id]/mine/route";
 import type { Member } from "@/lib/team/contract";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { teamStore } from "@/lib/team/store";
@@ -104,4 +108,46 @@ test("a member's timer action queued behind the decision lock is refused when ac
   // The owner still acts on it.
   expect((await post({ project: PROJECT, reviewId: form.id, deadline: "cancel" }, cookies.owner!)).status).toBe(200);
   expect(readFormDeadline(form.id)?.history.at(-1)?.by).toEqual({ kind: "member", memberId: "m_owner" });
+});
+
+test("adoption checks the owner's session after SQLite write admission and before pruning or keeping a rule", async () => {
+  setSystemTime(new Date(AT));
+  try {
+    const store = teamStore();
+    const session = () => mintSession(store, "m_owner", "claim", { surface: "desktop", browser: "chrome" });
+    const owner = session();
+    const id = `pr_${"c".repeat(32)}`;
+    const adopt = (value: string) => minePOST(new NextRequest(`http://localhost/api/legatus/decisions/${id}/mine`, {
+      method: "POST", headers: { cookie: `${MEMBER_COOKIE}=${value}`, host: "localhost", "sec-fetch-site": "same-origin" },
+    }), { params: Promise.resolve({ id }) });
+    const lesson = leaveSeatLessons({ source: { origin: "seat", project: PROJECT, roleId: "orchestrator", fixRound: false, conversationId: SEAT }, now: AT,
+      lessons: [{ scope: "project", rule: "Review adoption requests.", why: "Keep decisions attributable." }] });
+    const ruleId = lesson.left[0]!.id;
+    const rule = () => roleMemoryCollection()!.get(`r:${ruleId}`);
+    const beforeRule = rule();
+    using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+    const insert = db.query("INSERT INTO legatus_decision_log(review_id, at, project, task_id, subject, author, answers, questions) VALUES (?, ?, ?, NULL, 'Adopt', ?, '[]', '[]')");
+    const author = JSON.stringify({ kind: "legatus", conversationId: LEGATUS, ruleId });
+    insert.run(id, AT, PROJECT, author);
+    insert.run(`pr_${"d".repeat(32)}`, "2025-01-01T00:00:00.000Z", PROJECT, author);
+    const log = () => db.query("SELECT * FROM legatus_decision_log ORDER BY review_id").all();
+    const marks = () => db.query("SELECT * FROM legatus_decision_marks ORDER BY review_id").all();
+    const before = { log: log(), marks: marks() };
+    db.exec("BEGIN IMMEDIATE");
+    const queued = adopt(owner.value);
+    try {
+      const waiting = () => stateLockWaitsInFlight().some(wait => wait.callSite === "state.transaction.legatus-decision-marks" && wait.attempts > 0);
+      for (let i = 0; i < 100 && !waiting(); i++) await Bun.sleep(5);
+      expect(waiting()).toBe(true);
+      expect(store.revokeSession(owner.session.id, AT)).toBe(true);
+      expect((await adopt(owner.value)).status).toBe(403);
+    } finally { db.exec("ROLLBACK"); }
+    expect((await queued).status).toBe(403);
+    expect({ log: log(), marks: marks() }).toEqual(before);
+    expect(rule()).toEqual(beforeRule);
+    const accepted = await adopt(session().value);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ mine: { at: AT, by: { kind: "member", memberId: "m_owner" } }, rule: { id: ruleId, kept: true } });
+    expect(rule()).toMatchObject({ keptByOperatorAt: AT });
+  } finally { setSystemTime(); }
 });
