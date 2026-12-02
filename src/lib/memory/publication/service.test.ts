@@ -9,9 +9,9 @@ import { createProfile, publicationSource, setExclusion } from "../localProfile/
 import type { JsonCaller } from "../profileModel";
 import { roleMemoryCollection } from "../roleStore";
 import type { RoleMemoryRule } from "../roleTypes";
-import { defaultLevels, type ReviewRow } from "./cleaner";
+import { defaultLevels, publicFiles, publicRule, reviewOriginals, type ReviewRow } from "./cleaner";
 import { checkTarget } from "./output";
-import { gateValues, publicationPrivacy, writtenGate } from "./privacy";
+import { publicationPrivacy, writtenGate } from "./privacy";
 import { publicationAction } from "./service";
 
 const project = "repo-" + "2".repeat(32);
@@ -26,7 +26,7 @@ function sample(index: number, scope = "role:*:builder"): RoleMemoryRule {
     why: `The printed circle carries mark ${index}.`, state: "active", hints: [], createdAt: at, changedAt: at,
     source: { project, pipelineId: "tile-run", stageId: "arrange", attempt: 1, roleId: "builder", fixRound: false, conversationId: "tile-session" } };
 }
-async function install(rules: RoleMemoryRule[]) {
+async function install(rules: RoleMemoryRule[], language: "en" | "uk" = "en") {
   const byScope = new Map<string, string[]>();
   roleMemoryCollection(true)!.boundedPatch(rules.length * 2, tx => {
     for (const row of rules) {
@@ -36,7 +36,7 @@ async function install(rules: RoleMemoryRule[]) {
     for (const [scope, active] of byScope) tx.put({ kind: "scope", scope, revision: 1, active, history: [] });
   });
   recordProjectRemote({ project, canonicalRemote: "forge.invalid/fixtures/violet-loom" });
-  return createProfile("Private tile shelf", "en", []);
+  return createProfile("Private tile shelf", language, []);
 }
 
 type Numbered = { number: number; text: string; role: string | null; level: string };
@@ -57,8 +57,10 @@ test("numbered model output loses each private row and the written gate refuses 
   const hidden = sample(99, "project:" + project);
   const held = { ...sample(88), rule: "Inspect the violet-loom trays." };
   await install([...rows, held, hidden]);
+  recordProjectRemote({ project: "repo-" + "3".repeat(32), canonicalRemote: "forge.invalid/fixtures/zqx" });
+  const unknownKey = "dir-" + "4".repeat(32);
   const planted = ["/" + ["home", "tile-fixture", "notes"].join("/"), ["tiles", "fixture-mail.org"].join("@"),
-    project, "violet-loom", hidden.rule, hidden.why];
+    unknownKey, "zqx", hidden.rule, hidden.why];
   const ports = answer(row => {
     const index = rows.findIndex(rule => rule.rule === row.text);
     return index < 6 ? { text: "Check " + planted[index], disposition: "rewrite", target: "builder" }
@@ -75,8 +77,35 @@ test("numbered model output loses each private row and the written gate refuses 
   const { repo, head } = await publicationSource();
   const privacy = publicationPrivacy(await repo.profileTree(head));
   const controls = new Map(planted.map((value, i) => [`control-${i}.md`, "Check " + value + "\n"]));
-  const failures = await writtenGate(controls, gateValues(privacy, new Set()));
+  expect(privacy.labels.has(unknownKey)).toBe(false);
+  expect(privacy.labels.has("zqx")).toBe(true);
+  const originals = reviewOriginals(preview.rows);
+  const original = publicRule(preview.rows.find((row: ReviewRow) => row.id === rows[7].id))!;
+  controls.set("second-copy.md", original.bytes);
+  const failures = await writtenGate(new Map([...controls, [original.file, original.bytes]]), privacy, originals);
+  expect(failures.has(original.file)).toBe(false);
+  expect(failures.get("second-copy.md")).toBe("stored_rule");
+  expect(failures.get("control-2.md")).toBe("project_key");
+  expect(failures.get("control-3.md")).toBe("project_identity");
+  const modified = await writtenGate(new Map([[original.file, original.bytes + rows[7].rule]]), privacy, originals);
+  expect(modified.get(original.file)).toBe("stored_rule");
   expect([...failures.keys()].sort()).toEqual([...controls.keys()].sort());
+}), 60_000);
+
+test("a Ukrainian review drops a project-specific machine move and retains the generic rule", () => inProfileInstall(async () => {
+  const a = { ...sample(1), rule: "Перевіряйте порядок зразків перед обробкою." };
+  const b = { ...sample(2), rule: "Звіряйте кількість деталей після сортування." };
+  await install([a, b], "uk");
+  const ports = answer(row => row.text === a.rule
+    ? { text: "Перед роботою з цим проєктом звіряйте кількість зразків.", target: "machine", disposition: "move" } : keep(row));
+  const preview = await (await publicationAction(clean, ports)).json();
+  expect(preview.rows.find((row: ReviewRow) => row.id === a.id)).toMatchObject({
+    after: null, publicText: null, reason: "LESSON_WRONG_LEVEL", disposition: "drop",
+  });
+  const published = publicFiles(preview.rows, JSON.stringify(preview.manifest));
+  expect(published.size).toBe(2);
+  expect([...published.keys()].some(file => file.startsWith("machine/"))).toBe(false);
+  expect(preview.changes.map((change: { after: { id: string } }) => change.after.id)).toEqual([b.id]);
 }), 60_000);
 
 test("review hash, current source, owner drops, bundle contents and stop bind each approval", () => inProfileInstall(async root => {
@@ -164,6 +193,56 @@ test("a fixture forge must confirm visibility at push time and only approved pub
   }
   await publicationAction({ action: "stop" });
   expect(git(repo, "rev-list", "--count", "main")).toBe("2");
+}), 60_000);
+
+test.each([
+  { url: "https://forge.invalid/fixtures/tiles.git", api: "https://forge.invalid/api/v4/projects/fixtures%2Ftiles", github: false },
+  { url: "ssh://git@" + "ssh.github.com:443/fixtures/tiles.git", api: "https://api.github.com/repos/fixtures/tiles", github: true },
+])("visibility and repository identity must hold at review and immediately before push for $url", fixture => inProfileInstall(async root => {
+  const target = { kind: "repository" as const, url: fixture.url };
+  const repo = path.join(root, "tiles.git");
+  git(root, "init", "--bare", "--template=", repo);
+  await install([sample(1)]);
+  const publicBody = fixture.github ? { private: false, full_name: "fixtures/tiles" }
+    : { path_with_namespace: "fixtures/tiles", http_url_to_repo: fixture.url };
+  let visibility = "private";
+  const requested: string[] = [];
+  const ports = { ...answer(keep), transport: () => repo, request: async (url: string) => {
+    requested.push(url);
+    return Response.json({ ...publicBody, visibility, ...(fixture.github ? { private: visibility !== "public" } : {}) });
+  } };
+  await expect(publicationAction({ ...clean, target }, ports)).rejects.toThrow("repository_not_public");
+  expect(git(repo, "for-each-ref")).toBe("");
+  await expect(checkTarget(target, [], async () => new Response(null, { status: 404 }))).rejects.toThrow("repository_not_public");
+  await expect(checkTarget(target, [], async () => Response.json({
+    ...publicBody, visibility: "public", full_name: "fixtures/other", http_url_to_repo: "https://forge.invalid/fixtures/other.git",
+  }))).rejects.toThrow("repository_not_public");
+  visibility = "public";
+  const preview = await (await publicationAction({ ...clean, target }, ports)).json();
+  const approve = { action: "publish" as const, review: preview.review, hash: preview.hash };
+  const result = publicationAction(approve, { ...ports, transport: () => {
+    // Revoke visibility after the first publication read, while Git prepares the commit.
+    visibility = "private";
+    return repo;
+  } });
+  await expect(result).rejects.toThrow("repository_not_public");
+  expect(requested).toEqual(Array(4).fill(fixture.api));
+  expect(git(repo, "for-each-ref")).toBe("");
+}), 60_000);
+
+test("an SSH destination mapping cannot receive the tree approved for the HTTPS repository", () => inProfileInstall(async root => {
+  const target = { kind: "repository" as const, url: "git@" + "github.com:fixtures/public-tiles.git" };
+  const checked = path.join(root, "checked.git"), privateRepo = path.join(root, "other.git");
+  for (const repo of [checked, privateRepo]) git(root, "init", "--bare", "--template=", repo);
+  await install([sample(1)]);
+  const https = "https://github.com/fixtures/public-tiles.git";
+  const ports = { ...answer(keep), request: async () => Response.json({
+    private: false, visibility: "public", full_name: "fixtures/public-tiles",
+  }), transport: (url: string) => url === https ? checked : privateRepo };
+  const preview = await (await publicationAction({ ...clean, target }, ports)).json();
+  const result = await (await publicationAction({ action: "publish", review: preview.review, hash: preview.hash }, ports)).json();
+  expect(git(checked, "rev-parse", "main")).toBe(result.commit);
+  expect(git(privateRepo, "for-each-ref")).toBe("");
 }), 60_000);
 
 test("machine fingerprints withhold input before the model and remove rewritten output before approval", () => inProfileInstall(async root => {

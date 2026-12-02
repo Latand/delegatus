@@ -66,7 +66,10 @@ export function publicationPrivacy(tree: PrivateTree, privateRemotes: string[] =
 }
 export type Privacy = ReturnType<typeof publicationPrivacy>;
 
-export function privateReason(text: string, source: { id: string; rule: string }, privacy: Privacy) {
+type RuleSource = { id: string; rule: string };
+export type WrittenOriginal = RuleSource & { prefix: string };
+
+export function privateReason(text: string, source: RuleSource | WrittenOriginal | undefined, privacy: Privacy) {
   const canonical = canonicalSensitiveText(text, true);
   if (canonical.error) return "invalid_text";
   const normalized = canonical.text.normalize("NFKC");
@@ -83,14 +86,20 @@ export function privateReason(text: string, source: { id: string; rule: string }
   for (const name of privacy.labels) if (contains(name)) return "project_identity";
   for (const reason of privacy.why) if (contains(reason)) return "private_reason";
   for (const [rule, ids] of privacy.rules) {
-    if (text === source.rule && text === rule && ids.size === 1 && ids.has(source.id)) continue;
-    if (contains(rule)) return "stored_rule";
+    if (!contains(rule)) continue;
+    if (source?.rule === rule && ids.size === 1 && ids.has(source.id)) {
+      if (!("prefix" in source) && text === rule) continue;
+      if ("prefix" in source && text === source.prefix + rule + "\n") {
+        // The first match must start at the body, including in the compact view.
+        const needle = compactSensitiveText(rule);
+        const atBody = needle ? compact.indexOf(needle) === compactSensitiveText(source.prefix).length
+          : normalized.indexOf(rule) === source.prefix.length;
+        if (atBody) continue;
+      }
+    }
+    return "stored_rule";
   }
   return null;
-}
-
-export function gateValues(privacy: Privacy, originals: Set<string>) {
-  return [...new Set([...privacy.labels, ...privacy.why, ...[...privacy.rules.keys()].filter(rule => !originals.has(rule))])];
 }
 
 /** Inputs are server-generated relative paths. Check the serialized bytes, retaining only
@@ -101,7 +110,7 @@ export function fingerprintFile() {
   return path.resolve(file);
 }
 
-export async function writtenGate(files: Files, known: string[]) {
+export async function writtenGate(files: Files, privacy: Privacy, originals: Map<string, WrittenOriginal>) {
   const rejected = new Map<string, string>();
   if (!files.size) return rejected;
   const scratch = await mkdtemp(path.join(await realpath(os.tmpdir()), "profile-gate-"));
@@ -113,11 +122,18 @@ export async function writtenGate(files: Files, known: string[]) {
     if (!Array.isArray(catalog?.fingerprints) || !catalog.fingerprints.length) throw new ProfileError("privacy_gate_unavailable", 503);
     const tree = path.join(scratch, "tree");
     const values = path.join(scratch, "values.jsonl");
+    // Profile checks below enforce every stored text, including each scoped original.
+    // Also supply the general CLI with all values that have no permitted occurrence.
+    const bodies = new Set([...originals.values()].map(source => source.rule));
+    const known = [...privacy.labels, ...privacy.why, ...[...privacy.rules.keys()].filter(rule => !bodies.has(rule))];
     await writeFile(values, known.map(value => JSON.stringify({ value })).join("\n"), { mode: 0o600 });
     for (const [file, bytes] of files) {
       const absolute = path.join(tree, file);
       await mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
       await writeFile(absolute, bytes, { mode: 0o600 });
+      const reason = privateReason(await readFile(absolute, "utf8"), originals.get(file), privacy)
+        ?? privateReason(file, undefined, privacy);
+      if (reason) rejected.set(file, reason);
     }
     const paths = [...files.keys()];
     for (let offset = 0; offset < paths.length; offset += 128) {
@@ -144,7 +160,7 @@ export async function writtenGate(files: Files, known: string[]) {
         for (const match of report.matchAll(/^file-sha256:([0-9a-f]{64})(?::\d+)? ([a-z_]+)$/gmu)) {
           const file = byDigest.get(match[1]);
           if (!file) throw new ProfileError("privacy_gate_unavailable", 503);
-          rejected.set(file, match[2]);
+          if (!rejected.has(file)) rejected.set(file, match[2]);
           matched = true;
         }
         if (!matched) throw new ProfileError("privacy_gate_unavailable", 503);

@@ -20,14 +20,23 @@ export function destination(raw: string) {
     !/^[a-z0-9.-]+$/iu.test(url.hostname) || !/^\/(?:[\w.-]+\/)+[\w.-]+\/?$/u.test(url.pathname)) throw invalid();
   url.hostname = url.hostname.toLowerCase().replace(/\.+$/u, "");
   if (url.protocol === "ssh:" && url.port === "22") url.port = "";
-  const canonical = projectIdentityFromRemote(url.href, ".")!.canonicalRemote.toLowerCase();
+  if (url.hostname === "www.github.com") url.hostname = "github.com";
+  if (url.hostname === "ssh.github.com" && url.protocol === "ssh:" && url.port === "443") {
+    url.hostname = "github.com";
+    url.port = "";
+  }
+  if (url.protocol === "ssh:" && url.port) throw invalid();
   const github = url.hostname === "github.com";
-  if (github && (url.port || canonical.split("/").length !== 3)) throw invalid();
-  return { url: url.href, canonical, github };
+  const name = url.pathname.slice(1).replace(/\/$/u, "").replace(/\.git$/iu, "");
+  if (name.split("/").some(segment => !segment || segment === "." || segment === "..")) throw invalid();
+  if (github && (url.port || name.split("/").length !== 2)) throw invalid();
+  const origin = "https://" + url.host;
+  const fullName = github ? name.toLowerCase() : name;
+  return { url: origin + "/" + fullName + ".git", canonical: (url.host + "/" + name).toLowerCase(), origin, fullName, github };
 }
 
 export async function checkTarget(target: Target, privateRemotes: string[], request: (url: string, init: RequestInit) => Promise<Response> = fetch) {
-  if (target.kind === "file") return;
+  if (target.kind === "file") return null;
   const remote = destination(target.url);
   for (const privateRemote of privateRemotes) {
     const privateKey = projectIdentityFromRemote(privateRemote, ".")?.canonicalRemote.toLowerCase();
@@ -35,13 +44,19 @@ export async function checkTarget(target: Target, privateRemotes: string[], requ
     try { normalized = destination(privateRemote).canonical; } catch { /* S2 may bind another transport. */ }
     if (normalized === remote.canonical || privateKey === remote.canonical) throw new ProfileError("private_profile_remote", 409);
   }
-  if (remote.github) {
-    const fullName = remote.canonical.slice("github.com/".length);
-    const response = await request("https://api.github.com/repos/" + fullName, { redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10_000) });
-    const body = response.ok && await response.json();
-    if (body?.private !== false || body.visibility !== "public" || body.full_name?.toLowerCase() !== fullName)
-      throw new ProfileError("repository_not_public", 409);
-  }
+  const endpoint = remote.github ? "https://api.github.com/repos/" + remote.fullName
+    : remote.origin + "/api/v4/projects/" + encodeURIComponent(remote.fullName);
+  try {
+    const response = await request(endpoint, { redirect: "error", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(10_000) });
+    if (response.ok) {
+      const body = await response.json();
+      const matches = remote.github
+        ? body.private === false && body.full_name?.toLowerCase() === remote.fullName
+        : body.path_with_namespace === remote.fullName && body.http_url_to_repo === remote.url;
+      if (matches && body.visibility === "public") return remote;
+    }
+  } catch { /* Missing or unreadable visibility evidence also closes the gate. */ }
+  throw new ProfileError("repository_not_public", 409);
 }
 
 export interface OutputPorts {
@@ -59,10 +74,11 @@ export async function emitPublicTree(files: Files, target: Target, parent: strin
     const deadline = Date.now() + 90_000;
     // Consult the owner's HTTPS credential helpers only inside a credential lookup.
     // URL rewrites and push settings from user Git config cannot redirect the push.
+    const verified = target.kind === "repository" ? await checkTarget(target, await authorize(), ports.request) : null;
     const helpers: string[] = [];
-    if (target.kind === "repository" && destination(target.url).url.startsWith("https:")) {
+    if (verified) {
       helpers.push("-c", 'credential.helper=!f() { if test "$1" = get; then unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; git credential fill; fi; }; f');
-      if (destination(target.url).github) helpers.push("-c", "credential.helper=!gh auth git-credential");
+      if (verified.github) helpers.push("-c", "credential.helper=!gh auth git-credential");
     }
     const git = async (args: string[]) => {
       const remaining = deadline - Date.now();
@@ -73,19 +89,18 @@ export async function emitPublicTree(files: Files, target: Target, parent: strin
           ...helpers, ...args], {
           cwd, encoding: "utf8", timeout: remaining, maxBuffer: 1024 * 1024,
           env: { NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: process.env.HOME, LC_ALL: "C",
-            SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK, GIT_SSH_COMMAND: "ssh -oBatchMode=yes", GH_CONFIG_DIR: process.env.GH_CONFIG_DIR,
+            GH_CONFIG_DIR: process.env.GH_CONFIG_DIR,
             XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1",
             GIT_ATTR_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at,
-            GIT_ALLOW_PROTOCOL: ports.transport ? "file" : "ssh:https", ...controllerCommitIdentityEnv() },
+            GIT_ALLOW_PROTOCOL: ports.transport ? "file" : "https", ...controllerCommitIdentityEnv() },
         });
         return stdout.trimEnd();
       } catch { throw new ProfileError("git_" + args[0].replaceAll("-", "_"), 503); }
     };
     await git(["init", "--quiet", "--initial-branch=main", "--object-format=sha1", "--template="]);
-    const remote = target.kind === "repository" ? ports.transport?.(target.url) ?? destination(target.url).url : null;
+    const remote = verified ? ports.transport?.(verified.url) ?? verified.url : null;
     let tip: string | null = null;
     if (remote) {
-      await checkTarget(target, await authorize(), ports.request);
       const refs = await git(["ls-remote", "--refs", "--", remote]);
       const entries = refs.split("\n").filter(Boolean);
       if (entries.length && entries.some(line => line.split("\t")[1] !== PROFILE_REF)) throw new ProfileError("remote_changed", 409);

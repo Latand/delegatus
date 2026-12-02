@@ -24,10 +24,12 @@ export function assertGenericRule(rule: string, scope: ScopeKind): void {
   const defect = !conditional && (/\b(?:is|are|was|were)\s+(?:broken|mismatched|missing|incorrect|inconsistent|failing|wrong)\b/iu.test(normalized)
     || /^(?:the|this|our)\s.+\b(?:fails?|omits?|accepts?|rejects?|disagrees?|requires?|uses?|supports?|lists?)\b/iu.test(normalized)
     || /(?:зламан|не\s+збіга|несумісн|сломан|не\s+совпада)/iu.test(normalized));
-  if (concreteFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact");
-  if (scope === "machine" && /\b(?:in|for|on|within)\s+(?:this|our|the current)\s+(?:project|repository|repo)\b|\b(?:this|our)\s+(?:project|repository|repo)(?:['’]s)?\s+(?:uses|requires|has|runs|supports|is)\b|(?:у|в)\s+(?:цьому|этом)\s+(?:проєкті|проекте)/iu.test(normalized)) {
+  if (scope === "machine" && (/\b(?:this|our|the current)\s+(?:project|repository|repo)\b/iu.test(normalized)
+    || /(?<!\p{L})(?:цей|цього|цьому|цим)\s+(?:про[єе]кт(?:у|і|ом|ові|а)?|репозиторі(?:й|ю|ї|єм|єві))(?!\p{L})/iu.test(normalized)
+    || /(?:у|в)\s+этом\s+проекте/iu.test(normalized))) {
     throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "a machine rule must hold across projects; use the narrowest role/project level for a generic check, or problem {statement, evidence} for a concrete inconsistency");
   }
+  if (concreteFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact");
 }
 
 /** Concrete evidence belongs to the seat's agenda; it never becomes a rule. */

@@ -7,7 +7,7 @@ import { assertGenericRule } from "../roleProblems";
 import { prepareJsonCaller, type JsonCaller } from "../profileModel";
 import { ProfileError, scopeDirectory } from "../localProfile/format";
 import type { ProfileLanguage } from "../localProfile/contract";
-import { privateReason, gateValues, writtenGate, type Files, type Privacy, type PrivateTree } from "./privacy";
+import { privateReason, writtenGate, type WrittenOriginal, type Files, type Privacy, type PrivateTree } from "./privacy";
 
 export const levels = z.enum(["machine", "globalRole", "projectRole", "project"]);
 type Level = z.infer<typeof levels>;
@@ -44,8 +44,6 @@ function applyAnswer(row: ReviewRow, answer: Decision, language: ProfileLanguage
   const detected = proseLanguage(text);
   if (detected && detected !== language) return drop(row, "wrong_language");
   if (!validPublicRuleText(text, language) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)) return drop(row, "invalid_text");
-  if (after === "machine" && /\b(?:this|our|the current) (?:project|repo|repository)\b|(?:цьому|цього|цей) (?:проєкт|репозитор)/iu.test(text.normalize("NFKC")))
-    return drop(row, "LESSON_WRONG_LEVEL");
   try { assertGenericRule(text, after === "machine" ? "machine" : "role"); }
   catch (error) { if (error instanceof RoleMemoryRefusal) return drop(row, error.code); throw error; }
   Object.assign(row, { publicText: text, after, disposition, reason });
@@ -56,7 +54,8 @@ export function publicRule(row: ReviewRow) {
   const directory = scopeDirectory(row.after);
   if (!directory || !["globalRole", "machine"].includes(level(row.after))) throw new ProfileError("invalid_draft", 409);
   const id = swarmRuleId(scopeRole(row.after) ?? "machine", row.publicText);
-  return { file: directory + "/" + id + ".md", bytes: `---\nid: ${id}\n---\n${row.publicText}\n` };
+  const prefix = `---\nid: ${id}\n---\n`;
+  return { file: directory + "/" + id + ".md", prefix, bytes: prefix + row.publicText + "\n" };
 }
 export function publicFiles(rows: ReviewRow[], manifest: string): Files {
   const files: Files = new Map([["profile.json", manifest]]);
@@ -65,6 +64,15 @@ export function publicFiles(rows: ReviewRow[], manifest: string): Files {
     if (entry) files.set(entry.file, entry.bytes);
   }
   return files;
+}
+export function reviewOriginals(rows: ReviewRow[]) {
+  const originals = new Map<string, WrittenOriginal>();
+  for (const row of rows) {
+    const entry = publicRule(row);
+    if (entry && row.publicText === row.privateText)
+      originals.set(entry.file, { id: row.id, rule: row.privateText, prefix: entry.prefix });
+  }
+  return originals;
 }
 export async function gateReview(rows: ReviewRow[], manifest: string, privacy: Privacy) {
   const seen = new Set<string>();
@@ -75,8 +83,7 @@ export async function gateReview(rows: ReviewRow[], manifest: string, privacy: P
     seen.add(entry.file);
   }
   for (;;) {
-    const originals = new Set(rows.filter(row => row.publicText === row.privateText).map(row => row.privateText));
-    const failures = await writtenGate(publicFiles(rows, manifest), gateValues(privacy, originals));
+    const failures = await writtenGate(publicFiles(rows, manifest), privacy, reviewOriginals(rows));
     if (!failures.size) return;
     if (failures.has("profile.json")) throw new ProfileError("public_manifest_refused", 422);
     for (const row of rows) {
@@ -90,14 +97,18 @@ export async function gateReview(rows: ReviewRow[], manifest: string, privacy: P
 export async function cleanRules(tree: PrivateTree, privacy: Privacy, selected: Level[], excluded: string[], model?: JsonCaller, authorize?: () => Promise<unknown>) {
   const rows: ReviewRow[] = [];
   const inputs: Files = new Map();
+  const originals = new Map<string, WrittenOriginal>();
   for (const rule of tree.rules.values()) {
     if (!selected.includes(level(rule.scope)) || excluded.includes(rule.id)) continue;
     const reason = privacy.hinted.has(rule.id) || rulePrivacyHints(rule.why).length ? "privacy_hint" : privateReason(rule.rule, rule, privacy);
     rows.push({ id: rule.id, before: rule.scope, privateText: rule.rule, after: null, publicText: null, disposition: "drop", reason: reason ?? "" });
-    if (!reason) inputs.set(rule.id + ".md", rule.rule + "\n");
+    if (!reason) {
+      const file = rule.id + ".md";
+      inputs.set(file, rule.rule + "\n");
+      originals.set(file, { id: rule.id, rule: rule.rule, prefix: "" });
+    }
   }
-  const originals = new Set(rows.map(row => row.privateText));
-  const refused = await writtenGate(inputs, gateValues(privacy, originals));
+  const refused = await writtenGate(inputs, privacy, originals);
   for (const row of rows) row.reason ||= refused.get(row.id + ".md") ?? "";
   const ready = rows.filter(row => !row.reason);
   if (ready.length > 2048) throw new ProfileError("selection_too_large", 422);
