@@ -596,6 +596,13 @@ function useChatGPTPlan(open: boolean) {
   const [failed, setFailed] = useState(false);
   const [actionFailed, setActionFailed] = useState(false);
   const [manualUrl, setManualUrl] = useState<string>();
+  /*
+   * The last refusal of a pasted address lives here, beside the status, so it
+   * outlasts the field: a paste after a succession or a Cancel in another tab
+   * is refused, the next status read ends the attempt, and the field unmounts.
+   * The row then still says why and what to do next until the next action.
+   */
+  const [pasteRefusal, setPasteRefusal] = useState<PasteRefusal | "failed">();
   const generation = useRef(0);
   const writing = useRef(false);
   const load = useCallback(async () => {
@@ -632,6 +639,7 @@ function useChatGPTPlan(open: boolean) {
     setBusy(true);
     setActionFailed(false);
     setManualUrl(undefined);
+    setPasteRefusal(undefined);
     const signingIn = action === "sign-in" || action === "enable-plan";
     // Open from the click itself so the asynchronous request survives popup blockers.
     let tab: Window | null = null;
@@ -662,12 +670,13 @@ function useChatGPTPlan(open: boolean) {
       setBusy(false);
     }
   };
-  /** Sends the address of the page the browser reached after sign-in; answers why it was refused, if it was. */
-  const paste = async (address: string): Promise<PasteRefusal | "failed" | undefined> => {
-    if (writing.current) return "failed";
+  /** Sends the address of the page the browser reached after sign-in; `pasteRefusal` then says why it was refused, if it was. */
+  const paste = async (address: string) => {
+    if (writing.current) return;
     writing.current = true;
     setBusy(true);
     setActionFailed(false);
+    setPasteRefusal(undefined);
     let refusal: PasteRefusal | "failed" | undefined;
     try {
       const response = await fetch(planEndpoint, { method: "POST", headers: { "content-type": "application/json" },
@@ -680,10 +689,11 @@ function useChatGPTPlan(open: boolean) {
       writing.current = false;
       setBusy(false);
     }
+    setPasteRefusal(refusal);
     await load();
-    return refusal;
   };
-  return { status, busy, failed, actionFailed, action, paste, manualUrl, load };
+  const clearPasteRefusal = useCallback(() => setPasteRefusal(undefined), []);
+  return { status, busy, failed, actionFailed, action, paste, pasteRefusal, clearPasteRefusal, manualUrl, load };
 }
 
 /**
@@ -692,20 +702,18 @@ function useChatGPTPlan(open: boolean) {
  * whether the browser is local cannot be told reliably. The field is
  * write-only and empties when sent.
  */
-function PlanAddressPaste({ size, busy, paste }: { size: Size; busy: boolean; paste: ReturnType<typeof useChatGPTPlan>["paste"] }) {
+function PlanAddressPaste({ size, plan: { busy, paste, pasteRefusal: refusal, clearPasteRefusal } }: { size: Size; plan: ReturnType<typeof useChatGPTPlan> }) {
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const input = useRef<HTMLInputElement>(null);
   const fieldId = useId();
   const [has, setHas] = useState(false);
-  const [refusal, setRefusal] = useState<PasteRefusal | "failed">();
   const control = coarse ? "min-h-11 text-body" : size === "menu" ? "h-7 text-[11.5px]" : "h-8 text-ui";
   const send = async () => {
     const value = input.current?.value ?? "";
     if (input.current) input.current.value = "";
     setHas(false);
-    setRefusal(undefined);
-    setRefusal(await paste(value));
+    await paste(value);
   };
   return (
     <div data-chatgpt-plan-paste="" className="flex w-full flex-col gap-1">
@@ -713,16 +721,21 @@ function PlanAddressPaste({ size, busy, paste }: { size: Size; busy: boolean; pa
       <label htmlFor={fieldId} className="text-ui font-semibold text-primary">{t("chatgptPlan.paste.label")}</label>
       <form className={`flex w-full gap-1 ${size === "menu" ? "flex-wrap items-center" : ""}`} onSubmit={(event) => { event.preventDefault(); void send(); }}>
         <ValueField ref={input} id={fieldId} maxLength={PASTE_LIMIT} disabled={busy} placeholder="http://127.0.0.1:…/auth/callback?…"
-          onChange={(event) => { setHas(Boolean(event.target.value.trim())); setRefusal(undefined); }}
+          onChange={(event) => { setHas(Boolean(event.target.value.trim())); clearPasteRefusal(); }}
           className={`${control} min-w-0 flex-1 ${size === "menu" ? "basis-full" : ""} rounded-control border bg-canvas px-2 font-mono text-primary placeholder:text-muted ${FOCUS} ${refusal ? "border-danger" : "border-border"}`} />
         <button type="submit" disabled={!has || busy} data-chatgpt-plan-paste-submit=""
           className={`${control} shrink-0 whitespace-nowrap rounded-control border border-border bg-card px-2.5 font-semibold text-primary hover:bg-sunken disabled:opacity-45 ${FOCUS}`}>{t("chatgptPlan.paste.submit")}</button>
       </form>
-      {refusal ? <p role="alert" data-chatgpt-plan-paste-refusal={refusal} className="text-ui text-warning">
-        {refusal === "failed" ? t("chatgptPlan.failed") : t(`chatgptPlan.reason.${refusal}`)}
-      </p> : null}
+      {refusal ? <PasteRefusalLine refusal={refusal} /> : null}
     </div>
   );
+}
+
+function PasteRefusalLine({ refusal }: { refusal: PasteRefusal | "failed" }) {
+  const { t } = useLocale();
+  return <p role="alert" data-chatgpt-plan-paste-refusal={refusal} className="text-ui text-warning">
+    {refusal === "failed" ? t("chatgptPlan.failed") : t(`chatgptPlan.reason.${refusal}`)}
+  </p>;
 }
 
 const visiblePlanReasons = ["declined", "client_rejected", "account_mismatch", "registration_incomplete",
@@ -732,7 +745,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const { status, busy, failed, actionFailed, action, paste, manualUrl, load } = plan;
+  const { status, busy, failed, actionFailed, action, pasteRefusal, manualUrl, load } = plan;
   // `LLV_CHATGPT_PLAN_CLIENT_ID=off`: the person who set it turned the row off.
   if (!status || status.state === "off") return null;
   const { reason } = status;
@@ -765,9 +778,11 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         </IconButton> : null}
       </div>
       {owner && canSignOut && anchor ? <RowMenu anchor={anchor} items={items} onClose={() => setAnchor(null)} full={!sheet} /> : null}
-      {owner && state === "not_connected" && reason !== "declined" ? <p className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
+      {owner && state === "not_connected" && reason !== "declined" ? <p data-chatgpt-plan-intro="" className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
       {owner && explanation ?
         <p role="status" className="text-ui text-warning">{t(`chatgptPlan.reason.${explanation}`)}</p> : null}
+      {/* The attempt ended under the field: the reason stays above the button that starts a new one. */}
+      {owner && canStart && pasteRefusal === "paste_no_attempt" ? <PasteRefusalLine refusal={pasteRefusal} /> : null}
       {owner && state === "reconnect_required" && reason === "client_rejected" ?
         <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("replace-registration")}>
           {t("chatgptPlan.replaceRegistration")}
@@ -782,7 +797,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
           <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("cancel")}>{t("keys.cancel")}</button>
         </div>
       ) : null}
-      {owner && state === "connecting" && status.awaitingCallback ? <PlanAddressPaste size={size} busy={busy} paste={paste} /> : null}
+      {owner && state === "connecting" && status.awaitingCallback ? <PlanAddressPaste size={size} plan={plan} /> : null}
       {owner && connected && !modelMissing && !status.acknowledged ? (
         <div className="flex flex-col gap-1">
           <p className="text-ui text-secondary">{t("chatgptPlan.firstUse")}</p>

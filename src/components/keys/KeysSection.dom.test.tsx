@@ -694,6 +694,51 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a waiting sign-in offer
   expect(host.innerHTML).not.toContain("fixture-code");
 });
 
+for (const lang of ["en", "uk"] as const) test(`${lang}: an address pasted after the attempt ended is refused in words that stay after the field goes, until a new sign-in starts`, async () => {
+  setLocale(lang);
+  /* A Viewer succession or a Cancel in another tab ended the attempt: the page still shows the field. */
+  let plan: Record<string, unknown> = { state: "connecting", awaitingCallback: true };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    if (call.body && (call.body as { action?: string }).action === "paste") {
+      plan = { state: "not_connected" };
+      return Response.json({ reason: "paste_no_attempt" }, { status: 409 });
+    }
+    plan = { state: "connecting", awaitingCallback: true };
+    return Response.json({ authorizeUrl: "https://auth.openai.com/oauth/authorize?fixture=1" });
+  });
+  const opened: unknown[] = [];
+  const open = window.open;
+  window.open = ((...args: unknown[]) => { opened.push(args); return null; }) as typeof window.open;
+  try {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    const field = row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste]")!;
+    const input = field.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:1/auth/callback?state=fixture-state&code=fixture-code");
+      input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    await act(async () => { field.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+    await settle(); await settle(); await settle();
+    const planRow = row(host, "chatgpt-plan");
+    expect(planRow.getAttribute("data-chatgpt-plan-state")).toBe("not_connected");
+    expect(planRow.querySelector("[data-chatgpt-plan-paste]")).toBeNull();
+    expect(planRow.querySelector("[data-chatgpt-plan-paste-refusal]")!.textContent).toBe(translate(lang, "chatgptPlan.reason.paste_no_attempt"));
+    expect(planRow.querySelector("[data-chatgpt-plan-start]")!.textContent).toBe(translate(lang, "chatgptPlan.continue"));
+    /* The sentence reads before the button it names. */
+    expect(planRow.querySelector("[data-chatgpt-plan-paste-refusal]")!.compareDocumentPosition(planRow.querySelector("[data-chatgpt-plan-start]")!) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(host.innerHTML).not.toContain("fixture-code");
+    /* A later status read keeps the sentence; starting again clears it. */
+    await settle(); await settle();
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste-refusal]")).not.toBeNull();
+    await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
+    expect(row(host, "chatgpt-plan").getAttribute("data-chatgpt-plan-state")).toBe("connecting");
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste]")).not.toBeNull();
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste-refusal]")).toBeNull();
+  } finally { window.open = open; }
+});
+
 test("the address field stays hidden once the callback was taken, and the off setting removes the row", async () => {
   serve(answer(), call => call.url === "/api/chatgpt-plan" ? Response.json({ state: "connecting" }) : undefined);
   let host = await mount(<KeysMenuPage onImport={() => {}} />);

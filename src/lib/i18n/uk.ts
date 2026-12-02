@@ -6,7 +6,7 @@ import type { en } from "./en";
 export const uk: Record<keyof typeof en, Message> = {
   "chatgptPlan.title": "План ChatGPT",
   "chatgptPlan.ownerOnly": "План ChatGPT доступний власнику.",
-  "chatgptPlan.intro": "Окремий вхід для функцій Delegatus, яким інакше потрібен ключ OpenAI API: текстові запити голосового Delegatus, пам’ять у розмовах, «Питає вас». Кожна з них бере план ChatGPT там, де може. Агенти й далі працюють зі своїми акаунтами Codex.",
+  "chatgptPlan.intro": "Увійдіть через ChatGPT, і текстові запити голосового Delegatus працюватимуть за вашим планом ChatGPT замість ключа OpenAI API.",
   "chatgptPlan.state.not_connected": "Не підключено",
   "chatgptPlan.state.connecting": "Завершіть вхід у вкладці браузера.",
   "chatgptPlan.paste.hint": "Якщо після входу вкладка показала сторінку з помилкою, скопіюйте адресу цієї сторінки й вставте сюди. Так буває, коли Delegatus працює на іншому комп’ютері.",

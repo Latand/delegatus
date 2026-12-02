@@ -243,8 +243,13 @@ The words "this computer" are true only in a browser on the computer that
 runs Delegatus. In a browser on another device the same sentences say "the
 computer running Delegatus": the welcome's list heading, the first line of
 what follows, and Antigravity's terminal instruction. A phone is always
-another device. The signal is the one the plan step's "browser on another
-device" state reads (section 6.3).
+another device. The signal is the page's own address: "this computer" holds
+when the page was reached at a loopback host on a screen that is not a phone
+(`useOnHost` in `src/components/onboarding/ProgramRowParts.tsx`). The plan
+step has no "browser on another device" state any more: since 2026-12-02 the
+ChatGPT plan route no longer reads Host, and a browser on another computer
+finishes the sign-in by pasting an address (`docs/design/sign-in-with-chatgpt.md`
+§8.4), so nothing on the server tells the welcome where the browser runs.
 "Agents" leaves the later list because Roles is now a numbered step; the same
 table stays in the menu under "Agent mapping". Telegram keeps its place before
 Orchestrator when a bot is connected.
@@ -1194,8 +1199,9 @@ step to the list and touches none of the files that pull request rewrites.
     Claude Code, Codex or Antigravity has a signed-in account, and the
     visited step's warning mark in the list follows the same rule.
   - *This computer.* True when the page was reached at a loopback address on
-    a screen that is not a phone, the signal `/api/chatgpt-plan` already
-    reads; otherwise the sentence names the computer running Delegatus. The
+    a screen that is not a phone (`useOnHost`, read in the browser; the
+    ChatGPT plan route stopped reading Host on 2026-12-02); otherwise the
+    sentence names the computer running Delegatus. The
     welcome's list heading, the sentence over the commands to paste, and the
     Antigravity and Copilot sentences all follow that one rule, so a frame
     names the computer one way.

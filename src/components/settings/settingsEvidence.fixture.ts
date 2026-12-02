@@ -93,6 +93,7 @@ const PLAN_SCENES: Record<string, PlanStatus> = {
   connecting: { state: "connecting" },
   waiting: { state: "connecting", awaitingCallback: true },
   refused: { state: "connecting", awaitingCallback: true },
+  ended: { state: "connecting", awaitingCallback: true },
   connected: { state: "connected", account: { email: "Example account" }, acknowledged: true },
   firstUse: { state: "connected", acknowledged: false },
   missingModel: { state: "connected", planModels: { voiceBackend: false } },
@@ -195,6 +196,11 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     if (body.action === "cancel") planStatus = { state: "not_connected" };
     // A pasted address from another attempt is refused and the attempt keeps waiting.
     if (body.action === "paste" && planScene === "refused") return json({ reason: "paste_other_attempt" }, 400);
+    // The attempt ended before the address came (a Viewer succession, a Cancel in another tab): the next read shows it gone.
+    if (body.action === "paste" && planScene === "ended") {
+      planStatus = { state: "not_connected" };
+      return json({ reason: "paste_no_attempt" }, 409);
+    }
     if (body.action === "paste") planStatus = { state: "connected", account: { email: "Example account" } };
     if (body.action === "acknowledge") planStatus = { ...planStatus, acknowledged: true };
     return json({ ok: true });

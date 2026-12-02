@@ -950,10 +950,14 @@ the key as today.
     `no-store`.
 - `POST { action: "sign-in" | "enable-plan" | "cancel" | "acknowledge" | "replace-registration" }`,
   `POST { action: "paste", address }` (§8.4) and
-  `DELETE` (sign out) run behind `keysOwnerGate` and accept a bounded body
-  (`readBoundedJson`, 1 KiB). Each writes one audit line, in the style of
-  `auditKeyAction`: `[chatgpt-plan] sign-in-started|connected|declined|signed-out|revocation-unconfirmed`,
-  with no value.
+  `DELETE` (sign out) run behind `keysOwnerGate`. A `POST` body is read
+  through `readBoundedJson` up to `PASTE_LIMIT` plus 1 KiB (5 KiB) for every
+  action, because the paste action carries an address of up to 4,096
+  characters; any other action is refused unless its body holds `action`
+  alone. Audit lines follow the style of `auditKeyAction` and carry no
+  value: `[chatgpt-plan] sign-in-started|connected|declined|signed-out|revocation-unconfirmed`,
+  and for a pasted address `address-pasted` or `address-refused <reason>`,
+  where the reason is one of the four in §8.4.
 
 **Keys section**: one row, **ChatGPT plan**, directly under the OpenAI key row.
 It uses the existing `KeyRow` layout and the row menu of
@@ -961,10 +965,11 @@ It uses the existing `KeyRow` layout and the row menu of
 
 | State | Row text | Action |
 | --- | --- | --- |
-| Not connected | What the sign-in is for: Delegatus features that otherwise need an OpenAI API key (voice Delegatus text requests, memory in conversations, Asks you), each on the plan where it can; the agents' Codex accounts are separate. | **Continue with ChatGPT** |
+| Not connected | What the sign-in is for: Voice Delegatus's text turns run on the ChatGPT plan instead of the OpenAI API key. It names no other feature while only Voice reaches `src/lib/chatgptPlan/session.ts`; memory and Asks you still need a key. The row says nothing about the agents' Codex accounts: the line under the OpenAI services list says it once, when a key is saved. | **Continue with ChatGPT** |
 | Connecting | "Finish signing in in the browser tab." | Cancel |
 | Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field, **Finish sign-in** |
 | Pasted address refused | the reason in words, with what to do next | the same field |
+| Pasted address refused because no attempt waits (`paste_no_attempt`) | the status read that follows ends the attempt and the field goes; the reason stays in the row until the next action | **Continue with ChatGPT** |
 | Connected | email (owner only) and "Using ChatGPT plan" | Menu: Manage usage (opens `https://chatgpt.com/settings/usage`), Sign out |
 | Connected, model not offered | "Your plan does not offer the voice backend model; voice keeps the API key." | Manage usage, Sign out |
 | Plan use not enabled | "Signed in. ChatGPT plan use is not enabled." | **Enable ChatGPT plan use** (sends `prompt=consent`) |

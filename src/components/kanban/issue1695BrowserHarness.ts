@@ -2686,6 +2686,10 @@ const PLAN_FRAMES = [
     await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
     await row.locator("[data-chatgpt-plan-paste-submit]").click();
   }),
+  planKeys("ended", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-paste-refusal='paste_no_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
   planKeys("connected", " [data-keys-menu][role=menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     const menu = row.getByRole("menu");

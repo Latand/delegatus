@@ -6,7 +6,7 @@ import type { Dictionary } from "./core";
 export const en = {
   "chatgptPlan.title": "ChatGPT plan",
   "chatgptPlan.ownerOnly": "The ChatGPT plan is available to the owner.",
-  "chatgptPlan.intro": "A separate sign-in for Delegatus features that otherwise need an OpenAI API key: voice Delegatus text requests, memory in conversations, Asks you. Each uses your ChatGPT plan where it can. Your agents keep their own Codex accounts.",
+  "chatgptPlan.intro": "Sign in with ChatGPT so Voice Delegatus’s text turns run on your ChatGPT plan instead of the OpenAI API key.",
   "chatgptPlan.state.not_connected": "Not connected",
   "chatgptPlan.state.connecting": "Finish signing in in the browser tab.",
   "chatgptPlan.paste.hint": "If the tab shows an error page after you sign in, copy the address of that page and paste it here. This happens when Delegatus runs on another computer.",
