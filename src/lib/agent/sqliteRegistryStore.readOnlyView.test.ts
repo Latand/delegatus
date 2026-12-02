@@ -592,10 +592,44 @@ test("settlement selects a legacy reservation and independent open attempts in r
   const peer = new Database(filename);
   try {
     peer.query("UPDATE registry_rows SET value_json=json_remove(value_json,'$.state','$.command') WHERE collection='heldDeliveries' AND row_key=?").run(delivery.id);
-    expect(store.pendingSettlementOperationIds()).toEqual([delivery.id, "retry", "direct"]);
+    expect([...store.pendingSettlementOperationIds()].flat()).toEqual([delivery.id, "retry", "direct"]);
     peer.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.state','delivered') WHERE collection='heldDeliveries' AND row_key=?").run(delivery.id);
-    expect(store.pendingSettlementOperationIds()).toEqual(["retry", "direct"]);
+    expect([...store.pendingSettlementOperationIds()].flat()).toEqual(["retry", "direct"]);
   } finally { peer.close(); }
+});
+
+test("settlement pages merge reservation states and skip duplicate owners across their boundary", async () => {
+  const { initial, delivery, open } = fixture();
+  const owner = initial.deliveryOperationOwners[delivery.command.operationId]!;
+  initial.heldDeliveries = {};
+  initial.deliveryOperationOwners = {};
+  const ids = Array.from({ length: 70 }, (_, index) => `paged-${index}`);
+  for (const [index, id] of ids.entries()) {
+    const command = { ...delivery.command, operationId: id };
+    initial.heldDeliveries[id] = { ...delivery, command, id, state: index % 2 ? "assigned" : "held" };
+    initial.deliveryOperationOwners[id] = { ...owner, deliveryId: id, command, directAdmission: "native-queue-add" };
+  }
+  initial.deliveryOperationOwners.last = { ...owner, command: { ...owner.command, operationId: "last" }, directAdmission: "native-queue-add" };
+  const store = open();
+  const { settleDueSends } = await import("../runtime/sendSettlement");
+  const empty = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
+  const selected: string[] = [];
+  let pageCount = 0;
+  let timerPage = 0;
+  const registry = {
+    *pendingSettlementOperationIds() {
+      for (const page of store.pendingSettlementOperationIds()) {
+        expect(page.length).toBeLessThanOrEqual(32);
+        if (++pageCount === 1) setImmediate(() => { timerPage = pageCount; });
+        yield page;
+      }
+    },
+    deliverySnapshotForOperation(id: string) { selected.push(id); return empty; },
+  } as AgentRegistry;
+  await settleDueSends({ registry, progress: null });
+  expect(selected).toEqual([...ids, "last"]);
+  expect(timerPage).toBeGreaterThan(0);
+  expect(timerPage).toBeLessThan(pageCount);
 });
 
 test("startup preparation yields after a single journaled write and preserves the prior view on abort", async () => {

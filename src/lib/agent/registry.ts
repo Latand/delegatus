@@ -7289,6 +7289,11 @@ export class AgentRegistry {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
   }
 
+  startupConversationIds(conversationId: ViewerConversationId): ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId))
+      .filter(id => file.conversations[id]), { skipColdKeyInitialization: true });
+  }
+
   /** Liveness needs every generation and artifact-path owner for one
       conversation, plus its aliases and launch receipts. Keep that read keyed
       so a targeted poll does not hydrate unrelated host rows from retained
@@ -7395,9 +7400,8 @@ export class AgentRegistry {
 
   /** Cheap revision fence for work resumed across controller ticks. */
   livenessRevision(): string {
-    if (this.sqliteStore) return this.sqliteStore.terminationRevision();
-    const stat = fs.statSync(this.filename, { bigint: true });
-    return `file:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) return this.sqliteStore.terminationRevision();
+    return `file:${registryFileSignature(this.filename)}`;
   }
 
   /** Store identity, separate from the revision that changes on every commit.
@@ -7532,6 +7536,8 @@ export class AgentRegistry {
           if (originalOwner) result.deliveryOperationOwners[owner.retryOfOperationId] = clone(originalOwner);
         }
       }
+      const physical = file.heldDeliveries[operationId];
+      if (physical?.command.operationId === operationId) result.heldDeliveries[physical.id] = clone(physical);
       for (const delivery of registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
       /* Receipt-only readers need a held conversation's switch phase.
          Settlement also needs the recipient generations and host turn state,
@@ -7560,7 +7566,7 @@ export class AgentRegistry {
         }
       }
       return result;
-    });
+    }, { skipColdKeyInitialization: true });
   }
 
   /** One original message key, including its retained owner and aliases.
@@ -13453,9 +13459,10 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
-  pendingSettlementOperationIds(): string[] {
+  *pendingSettlementOperationIds(): Generator<string[]> {
     if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
-      return measureRegistryRead("registry.keyed", () => this.sqliteStore!.pendingSettlementOperationIds());
+      yield* this.sqliteStore.pendingSettlementOperationIds();
+      return;
     }
     const file = this.readOnlySnapshot();
     const ids = registryRowsMatching(file, "heldDeliveries", "state", ["held", "assigned", "delivery-uncertain"])
@@ -13463,7 +13470,28 @@ export class AgentRegistry {
     for (const [id, owner] of Object.entries(file.deliveryOperationOwners)) {
       if (ownsItsSettlement(owner) && owner.terminalState === null) ids.push(id);
     }
-    return [...new Set(ids)];
+    yield [...new Set(ids)];
+  }
+
+  *recentEndingPages(since: number): Generator<string[]> {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      yield* this.sqliteStore.recentEndingPages(since);
+      return;
+    }
+    let page: string[] = [];
+    for (const [id, owner] of Object.entries(this.readOnlySnapshot().deliveryOperationOwners)) {
+      if (Date.parse(owner.settledAt ?? "") >= since) page.push(id);
+      if (page.length === 32) { yield page; page = []; }
+    }
+    if (page.length) yield page;
+  }
+
+  *legacyEndingPages(since: number, previous?: { identity: string | null; seq: number }) {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return yield* this.sqliteStore.legacyEndingPages(since, previous);
+    }
+    // JSON normalization already included every inferred owner.
+    return undefined;
   }
 
   /** Startup selects only unsettled outcomes; each operation is re-read

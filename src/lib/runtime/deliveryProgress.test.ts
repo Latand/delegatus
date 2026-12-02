@@ -3,7 +3,7 @@ import { withoutWriterWait } from "@/lib/agent/registryLockHolderFixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { AsyncResource } from "node:async_hooks";
 import { OperationLease, currentOperationLease } from "@/lib/operationLease";
@@ -812,38 +812,41 @@ test("restoration covers every ending through bounded sweeps before advancing co
 });
 
 
-test("asynchronous restoration prepares both its selection and freshness check without a synchronous refresh", async () => {
-  const { registry, filename } = sweepFixture("prepared-restoration");
-  const snapshot = registry.readOnlySnapshot();
-  const store = new DeliveryProgressStore(filename, () => 1000, noTimer);
-  const { restoreMissingRecordsAsync } = await import("./recordWait");
-  let preparations = 0;
-  const reader = {
-    readOnlySnapshot: () => { throw new Error("unprepared restoration refresh"); },
-    prepareReadOnlySnapshot: async (signal?: AbortSignal) => {
-      signal?.throwIfAborted(); preparations++; return snapshot;
-    },
-  } as unknown as typeof registry;
+test("ending restoration withholds its checkpoint on expiry, retirement or a peer write behind its cursor", async () => {
+  const directory = fs.mkdtempSync(path.join(root, "ending-restoration-"));
+  const file = path.join(directory, "registry.json");
+  const sqliteFilename = path.join(directory, "registry.sqlite");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename });
+  const registry = open(), peer = open();
+  const conversation = peer.ensureConversation("codex", path.join(directory, "session.jsonl"), "default");
+  const ended = peer.holdDelivery(conversation.id, "first ending", "first-ending");
+  peer.recordDeliveryOutcome(ended.id, "delivered", null, "delivered");
+  const now = Date.now() + 10_000;
+  const store = new DeliveryProgressStore(path.join(directory, "progress.sqlite"), () => now, noTimer);
+  const { restoreRecentEndings } = await import("./recordWait");
+  const read = registry.recentEndingPages.bind(registry);
   try {
-    expect(await restoreMissingRecordsAsync(reader, store, 1000)).toBe(true);
-    expect(preparations).toBe(2);
-    reader.prepareReadOnlySnapshot = async () => { throw new Error("preparation refused"); };
-    await expect(restoreMissingRecordsAsync(reader, store, 1000)).rejects.toThrow("preparation refused");
-    preparations = 0;
-    reader.prepareReadOnlySnapshot = async () => { preparations++; return snapshot; };
-    expect(await restoreMissingRecordsAsync(reader, store, 1000, () => {}, 0)).toBe(false);
-    expect(preparations).toBe(0);
-    let current = true;
-    reader.prepareReadOnlySnapshot = async () => { current = false; return snapshot; };
-    await expect(restoreMissingRecordsAsync(reader, store, 1000, () => {
-      if (!current) throw new Error("restoration owner retired");
-    })).rejects.toThrow("restoration owner retired");
-    preparations = 0;
-    reader.prepareReadOnlySnapshot = async () => ++preparations === 1 ? snapshot : { ...snapshot };
-    expect(await restoreMissingRecordsAsync(reader, store, 1000)).toBe(false);
-  } finally { store.close(); registry.close(); }
+    expect(await restoreRecentEndings(registry, store, now, () => {}, 0)).toBe(false);
+    await expect(restoreRecentEndings(registry, store, now, () => { throw new Error("owner retired"); }, performance.now() + 1000))
+      .rejects.toThrow("owner retired");
+    let late = "";
+    registry.recentEndingPages = function* (...args) {
+      yield* read(...args);
+      const backdated = peer.holdDelivery(conversation.id, "earlier ending", "backdated-ending");
+      peer.recordDeliveryOutcome(backdated.id, "delivered", null, "delivered");
+      late = backdated.command.operationId;
+      const db = new Database(sqliteFilename);
+      try {
+        db.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.settledAt',?) WHERE collection='deliveryOperationOwners' AND row_key=?",
+          [new Date(now - 60_000).toISOString(), late]);
+      } finally { db.close(); }
+    };
+    expect(await restoreRecentEndings(registry, store, now, () => {}, performance.now() + 5000)).toBe(false);
+    registry.recentEndingPages = read;
+    expect(await restoreRecentEndings(registry, store, now, () => {}, performance.now() + 5000)).toBe(true);
+    expect(store.get(late)?.terminal?.state).toBe("delivered");
+  } finally { store.close(); peer.close(); registry.close(); }
 });
-
 
 /* The first read decodes every retained record. Inside one presence check it
    took a startup slice past 250 ms on a loaded production copy. */
@@ -891,53 +894,6 @@ test("asynchronous restoration reads the store cooperatively before its first pr
     expect(events).toContain("presence");
   } finally { store.close(); registry.close(); }
 });
-
-/* Restoration's private deadline joins the registry preparation startup also
-   waits on. When restoration started it and its deadline passes first, only
-   restoration is refused: the unsignalled reader still receives the view
-   from the same, uninterrupted preparation. */
-test("an expired restoration deadline cannot refuse another reader of the shared registry preparation", async () => {
-  const { restoreMissingRecordsAsync } = await import("./recordWait");
-  const directory = fs.mkdtempSync(path.join(root, "shared-preparation-"));
-  const { normalizeRegistry } = await import("@/lib/agent/registry");
-  const { SqliteAgentRegistryStore } = await import("@/lib/agent/sqliteRegistryStore");
-  const sqliteFilename = path.join(directory, "agent-registry.sqlite");
-  const seed = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename });
-  const template = seed.beginSpawn("codex", "/repo/bulk", { title: "Bulk" }).launchId;
-  seed.close();
-  /* 512 receipts keep the shared preparation in flight across several slices. */
-  const launches = Array.from({ length: 512 }, (_, index) => `bulk-${index}`);
-  const bulk = new SqliteAgentRegistryStore(sqliteFilename, {
-    normalize: normalizeRegistry, initialSnapshot: () => { throw new Error("seeded registry required"); },
-  });
-  bulk.mutate(file => {
-    for (const launchId of launches) file.receipts[launchId] = { ...file.receipts[template]!, launchId };
-  }, false);
-  bulk.close();
-  let loads = 0, armed = false;
-  let started!: () => void;
-  const loadStarted = new Promise<void>(resolve => { started = resolve; });
-  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, {
-    sqliteMode: "sqlite", sqliteFilename,
-    onSqliteSnapshotLoad: () => { if (!armed) return; loads++; started(); },
-  });
-  const store = new DeliveryProgressStore(path.join(directory, "delivery-progress.sqlite"), () => 1000, noTimer);
-  const restoration = new AbortController();
-  const timeout = spyOn(AbortSignal, "timeout").mockImplementation(() => restoration.signal);
-  try {
-    armed = true;
-    const restoring = restoreMissingRecordsAsync(registry, store, 1000);
-    await loadStarted;
-    const reading = registry.prepareReadOnlySnapshot();
-    for (let turn = 0; turn < 3; turn++) await Promise.resolve();
-    restoration.abort(new Error("restoration owner expired"));
-    await expect(restoring).rejects.toThrow("restoration owner expired");
-    const file = await reading;
-    expect(launches.every(launchId => file.receipts[launchId]?.launchId === launchId)).toBe(true);
-    expect(loads).toBe(1);
-  } finally { timeout.mockRestore(); store.close(); registry.close(); }
-});
-
 
 /* A send stored before its delivery carried command.operationId: owner and
    delivery share one id, and normalization derives the operation from it.

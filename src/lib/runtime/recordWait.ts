@@ -1,5 +1,5 @@
 import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureNotice";
-import { yieldToRuntime } from "@/lib/cooperative";
+import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ownsItsSettlement, type AgentRegistry, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
@@ -268,6 +268,61 @@ const RESTORED_DETAIL = "recorded from the delivery record";
 const RESTORE_BATCH_LIMIT = 128;
 const ARCHIVED_ENDING_MARGIN_MS = 86_400_000;
 
+function* restoreOpenRows(registry: AgentRegistry, progress: RestorableProgress, file: RegistryFile,
+  missing: (operationId: string) => boolean): Generator<void> {
+  /* Open work is never archived: only hot rows can be open (#2761). */
+  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
+    if (delivery.state !== "held" && delivery.state !== "assigned" && delivery.state !== "delivery-uncertain") continue;
+    yield;
+    const operationId = delivery.command.operationId;
+    if (!operationId || !missing(operationId)) continue;
+    recordWait(progress, registry, delivery, {
+      reason: delivery.state === "delivery-uncertain" ? "evidence-unreadable" : "checking",
+      detail: RESTORED_DETAIL,
+      sinceMs: Date.parse(delivery.createdAt),
+    });
+  }
+  for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
+    if (!ownsItsSettlement(owner) || owner.terminalState !== null || !missing(operationId)) continue;
+    yield;
+    recordDirectWait(progress, registry, owner, { reason: "checking", detail: RESTORED_DETAIL, sinceMs: Date.parse(owner.createdAt) });
+  }
+}
+
+export function restorePendingRecord(registry: AgentRegistry, progress: RestorableProgress, operationId: string, file: RegistryFile): void {
+  const steps = restoreOpenRows(registry, progress, file, id => id === operationId && progress.presence(id) === "absent");
+  while (!steps.next().done) { /* Only the keyed receipt and its owner. */ }
+}
+
+function restoreEnding(registry: AgentRegistry, progress: RestorableProgress, file: RegistryFile, operationId: string,
+  owner: DeliveryOperationOwner, mark: number, now: number, missing: (operationId: string) => boolean): boolean {
+  if (owner.terminalState === null) return true;
+  const settledAt = Date.parse(owner.settledAt ?? "");
+  if (!Number.isFinite(settledAt) || settledAt < mark || settledAt > now) return true;
+  if (!missing(operationId)) return true;
+  const receipt = sendReceiptFor(file, operationId);
+  if (!receipt || receipt.state === "in-flight") return true;
+  try {
+    if (receipt.state === "delivered") cancelSendFailureNotice(operationId);
+    if (receipt.state === "failed") recordSendFailureNotice(registry, operationId, receipt.duplicateRisk ? "uncertain" : "failed", receipt.reason);
+    const written = progress.backfillEnded({
+      operationId,
+      conversationId: owner.runtimeConversationId,
+      originalKey: owner.clientMessageId,
+      kind: owner.command.kind,
+      admittedAt: owner.createdAt,
+      settledAt: owner.settledAt,
+      state: receipt.state === "delivered" ? "delivered" : receipt.duplicateRisk ? "uncertain" : "failed",
+      reason: receipt.reason ?? null,
+    });
+    if (!written && !progress.get(operationId)) return false;
+  } catch (error) {
+    logged(error);
+    return false;
+  }
+  return true;
+}
+
 /**
  * What the settlement sweep restores before it settles anything
  * (docs/design/delivery-progress-and-drain.md, A3). It covers what the writers
@@ -295,23 +350,7 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
     if (presence === "unknown") complete = false;
     return presence === "absent";
   };
-  /* Open work is never archived: only hot rows can be open (#2761). */
-  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
-    if (delivery.state !== "held" && delivery.state !== "assigned" && delivery.state !== "delivery-uncertain") continue;
-    yield;
-    const operationId = delivery.command.operationId;
-    if (!operationId || !missing(operationId)) continue;
-    recordWait(progress, registry, delivery, {
-      reason: delivery.state === "delivery-uncertain" ? "evidence-unreadable" : "checking",
-      detail: RESTORED_DETAIL,
-      sinceMs: Date.parse(delivery.createdAt),
-    });
-  }
-  for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
-    if (!ownsItsSettlement(owner) || owner.terminalState !== null || !missing(operationId)) continue;
-    yield;
-    recordDirectWait(progress, registry, owner, { reason: "checking", detail: RESTORED_DETAIL, sinceMs: Date.parse(owner.createdAt) });
-  }
+  yield* restoreOpenRows(registry, progress, file, missing);
   const mark = progress.completenessMark();
   // The indexed page names at most one slice of cold owners. Every remaining
   // ending is visited before a caller may advance its durable checkpoint.
@@ -332,30 +371,7 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
   }
   for (const [operationId, owner] of endedOwners()) {
     yield;
-    if (owner.terminalState === null) continue;
-    const settledAt = Date.parse(owner.settledAt ?? "");
-    if (!Number.isFinite(settledAt) || settledAt < mark || settledAt > now) continue;
-    if (!missing(operationId)) continue;
-    const receipt = sendReceiptFor(file, operationId);
-    if (!receipt || receipt.state === "in-flight") continue;
-    try {
-      if (receipt.state === "delivered") cancelSendFailureNotice(operationId);
-      if (receipt.state === "failed") recordSendFailureNotice(registry, operationId, receipt.duplicateRisk ? "uncertain" : "failed", receipt.reason);
-      const written = progress.backfillEnded({
-        operationId,
-        conversationId: owner.runtimeConversationId,
-        originalKey: owner.clientMessageId,
-        kind: owner.command.kind,
-        admittedAt: owner.createdAt,
-        settledAt: owner.settledAt,
-        state: receipt.state === "delivered" ? "delivered" : receipt.duplicateRisk ? "uncertain" : "failed",
-        reason: receipt.reason ?? null,
-      });
-      if (!written && !progress.get(operationId)) complete = false;
-    } catch (error) {
-      complete = false;
-      logged(error);
-    }
+    if (!restoreEnding(registry, progress, file, operationId, owner, mark, now, missing)) complete = false;
   }
   return complete;
 }
@@ -365,15 +381,14 @@ const restorations = new WeakMap<RestorableProgress, {
   registry: AgentRegistry; steps: Generator<void, boolean>; now: number; file: RegistryFile;
 }>();
 
-function restoreSlice(registry: AgentRegistry, progress: RestorableProgress, now: number,
-  prepared?: RegistryFile, validate = true): boolean {
+function restoreSlice(registry: AgentRegistry, progress: RestorableProgress, now: number): boolean {
   return withViewerOperation("delivery-progress.restore", () => performanceSpans.sync("delivery-progress.restore.slice", () => {
     let pending = restorations.get(progress);
-    if (pending && (pending.registry !== registry || pending.now !== now || (prepared && pending.file !== prepared))) {
+    if (pending && (pending.registry !== registry || pending.now !== now)) {
       pending.steps.return(false); pending = undefined;
     }
     if (!pending) {
-      const file = prepared ?? registry.readOnlySnapshot();
+      const file = registry.readOnlySnapshot();
       pending = { registry, steps: restorationSteps(registry, progress, now, file), now, file };
       restorations.set(progress, pending);
     }
@@ -383,7 +398,7 @@ function restoreSlice(registry: AgentRegistry, progress: RestorableProgress, now
         const next = pending.steps.next();
         if (next.done) {
           restorations.delete(progress);
-          return next.value && (!validate || registry.readOnlySnapshot() === pending.file);
+          return next.value && registry.readOnlySnapshot() === pending.file;
         }
         if (performance.now() - started >= 8) break;
       }
@@ -404,50 +419,89 @@ export function restoreMissingRecords(registry: AgentRegistry, progress: Restora
 
 export async function restoreMissingRecordsAsync(registry: AgentRegistry, progress: RestorableProgress, now: number,
   assertActive: () => void = () => {}, deadline = performance.now() + 30_000): Promise<boolean> {
-  const prepare = async () => {
+  const expired = new Error("delivery progress restoration deadline exceeded");
+  const check = () => {
     assertActive();
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return null;
-    const signal = AbortSignal.timeout(Math.ceil(remaining));
-    try {
-      const file = await registry.prepareReadOnlySnapshot(signal);
-      assertActive();
-      return performance.now() >= deadline ? null : file;
-    } catch (error) {
-      assertActive();
-      if (signal.aborted && performance.now() >= deadline) return null;
-      throw error;
-    }
-  };
-  const abandon = () => {
-    restorations.get(progress)?.steps.return(false);
-    restorations.delete(progress);
+    if (performance.now() >= deadline) throw expired;
   };
   try {
     await yieldToRuntime();
-    const file = await prepare();
-    if (!file) { abandon(); return false; }
-    // The store's first read decodes every retained record; take it in
-    // slices here instead of inside the first presence check.
-    const expired = new Error("delivery progress restoration deadline exceeded");
-    try {
-      await progress.loadCooperatively?.(() => { assertActive(); if (performance.now() >= deadline) throw expired; });
-    } catch (error) {
-      if (error !== expired) throw error;
-      abandon(); return false;
+    check();
+    await progress.loadCooperatively?.(check);
+    check();
+    for (const page of registry.pendingSettlementOperationIds()) {
+      for (const id of page) {
+        check();
+        restorePendingRecord(registry, progress, id, registry.deliverySnapshotForOperation(id));
+      }
+      await yieldToRuntime();
+      check();
     }
-    let complete: boolean;
-    do {
+    return restoreRecentEndings(registry, progress, now, assertActive, deadline);
+  } catch (error) {
+    if (error === expired) return false;
+    throw error;
+  }
+}
+
+const legacyEndings = new WeakMap<RestorableProgress, {
+  registry: AgentRegistry;
+  cursor?: { identity: string | null; seq: number };
+  inventory?: { stamp: string; pages: ReturnType<AgentRegistry["legacyEndingPages"]> };
+}>();
+
+export async function restoreRecentEndings(registry: AgentRegistry, progress: RestorableProgress, now: number,
+  assertActive: () => void, deadline: number): Promise<boolean> {
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) return false;
+  await registry.prepareRecoveryIndexes(AbortSignal.timeout(remaining));
+  assertActive();
+  const stamp = registry.livenessRevision();
+  const mark = progress.completenessMark();
+  const since = Math.max(0, mark - ARCHIVED_ENDING_MARGIN_MS);
+  let complete = true;
+  const visit = (ids: string[], legacy = false) => forEachCooperatively(ids, id => {
+    assertActive();
+    const presence = progress.presence(id);
+    if (presence === "unknown") complete = false;
+    if (presence !== "absent") return;
+    const file = registry.deliverySnapshotForOperation(id);
+    const owner = file.deliveryOperationOwners[id];
+    if (!owner) return;
+    // The time index will offer future endings again. A predecessor
+    // inventory must retain its cursor until its clock reaches the ending.
+    if (legacy && Date.parse(owner.settledAt ?? "") > now) complete = false;
+    if (!restoreEnding(registry, progress, file, id, owner, mark, now, () => true)) complete = false;
+  }, { batchSize: 8, timeBudgetMs: 8 });
+  for (const ids of registry.recentEndingPages(since)) {
+    await yieldToRuntime();
+    assertActive();
+    if (performance.now() >= deadline) return false;
+    await visit(ids);
+  }
+  let legacy = legacyEndings.get(progress);
+  if (!legacy || legacy.registry !== registry) {
+    legacy = { registry };
+    legacyEndings.set(progress, legacy);
+  }
+  const inventory = legacy.inventory ??= { stamp, pages: registry.legacyEndingPages(since, legacy.cursor) };
+  try {
+    for (;;) {
       await yieldToRuntime();
       assertActive();
-      if (performance.now() >= deadline) { abandon(); return false; }
-      complete = restoreSlice(registry, progress, now, file, false);
-    } while (restorations.has(progress));
-    // Refresh cooperatively as well: a foreign writer may have invalidated
-    // the initial view while the bounded restoration slices were running.
-    return complete && await prepare() === file;
+      if (performance.now() >= deadline) return false;
+      const page = inventory.pages.next();
+      if (page.done) {
+        legacy.inventory = undefined;
+        if (complete) legacy.cursor = page.value;
+        // A backdated write during a paused inventory is covered by the next delta.
+        return complete && stamp === inventory.stamp && stamp === registry.livenessRevision();
+      }
+      await visit(page.value, true);
+      if (!complete) { legacy.inventory = undefined; return false; }
+    }
   } catch (error) {
-    abandon();
+    legacy.inventory = undefined;
     throw error;
   }
 }

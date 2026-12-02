@@ -89,6 +89,44 @@ test("retirement and startup membership payload reads stay flat across tenfold r
 });
 
 
+test("hosted preparation resumes after expiry with fixed work after a warm peer write", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-resume-"));
+  const counts: number[] = [];
+  try {
+    for (const history of [32, 320]) {
+      const dir = path.join(root, String(history));
+      fs.mkdirSync(dir);
+      const initial = seeded(dir, history);
+      for (let n = 1; n < 16; n++) initial.entries[`codex:reader-${n}`]!.structuredHost = initial.entries["codex:reader-0"]!.structuredHost;
+      let reads = 0;
+      const filename = path.join(dir, "registry.sqlite");
+      const store = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial,
+        onRowPayloadRead: (_, count) => { reads += count; } });
+      const peer = new SqliteAgentRegistryStore(filename, { normalize: normalizeRegistry, initialSnapshot: initial });
+      try {
+        while (store.archiveInactive(1000)) { /* seed retained history */ }
+        const options = { startup: { kinds: ["codex-app-server"] } };
+        await store.prepareReadOnlySnapshot(undefined, options);
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        const abort = new AbortController();
+        await expect(store.prepareReadOnlySnapshot(abort.signal, { ...options, onSlice: () => abort.abort(new Error("deadline")) })).rejects.toThrow("deadline");
+        expect(reads).toBeGreaterThan(0);
+        const resumed = await store.prepareReadOnlySnapshot(undefined, options);
+        counts.push(reads);
+        expect(Object.keys(resumed.file.entries)).toHaveLength(16);
+        expect(resumed.file.entries["codex:reader-0"]?.claimEpoch).toBe(1);
+        expect(registryStartupSelectionUnchanged(resumed.file)).toBe(true);
+        peer.mutate(file => { file.entries["codex:reader-0"]!.claimEpoch++; }, false);
+        reads = 0;
+        await store.prepareReadOnlySnapshot(undefined, options);
+        expect(reads).toBe(counts.at(-1)!);
+      } finally { peer.close(); store.close(); }
+    }
+    expect(counts[0]).toBe(counts[1]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a host ownership recheck reads only its current memberships, including aliases", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-keyed-"));
   try {
@@ -339,11 +377,11 @@ test("Viewer startup resumes predecessor transcript reads before refreshing host
   }
 });
 
-test("a scheduled row retry cannot supply the result of full Viewer startup", async () => {
+test.each(["off", "sqlite"] as const)("a scheduled row retry cannot supply the result of full Viewer startup (%s)", async sqliteMode => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-scoped-retry-"));
-  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode });
   const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
   const rowEntered = Promise.withResolvers<void>();
   const finishRow = Promise.withResolvers<void>();
@@ -384,6 +422,7 @@ test("a scheduled row retry cannot supply the result of full Viewer startup", as
     expect(scheduled).toHaveLength(1);
     setSystemTime(NOW + 60_000);
     holdRow = true;
+    const hot = spyOn(registry, "hotStructuredEntryKeys");
     await scheduled.shift()!();
     await rowEntered.promise;
     retry = run();
@@ -391,6 +430,8 @@ test("a scheduled row retry cannot supply the result of full Viewer startup", as
     holdRow = false;
     finishRow.resolve();
     await retry;
+    expect(hot).not.toHaveBeenCalled();
+    hot.mockRestore();
     expect(refreshes).toBe(2);
     expect(structuredStartupStatus()?.state).toBe("ready");
   } finally {
@@ -1049,6 +1090,8 @@ test("runtime startup evidence reads hosted aliases and owed conversations witho
       const directory = path.join(root, String(history)); fs.mkdirSync(directory);
       const initial = seeded(directory, history);
       initial.conversations.conversation_reader_alias = { ...initial.conversations.conversation_reader_1!, id: "conversation_reader_alias" };
+      initial.conversationAliases.conversation_owed_alias = "conversation_reader_7";
+      initial.conversations.conversation_owed_alias = { ...initial.conversations.conversation_reader_7!, id: "conversation_owed_alias" };
       const filename = path.join(directory, "registry.sqlite");
       const seed = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry });
       while (seed.archiveInactive(1000)) { /* Keep unrelated payloads cold. */ } seed.close();
@@ -1062,7 +1105,7 @@ test("runtime startup evidence reads hosted aliases and owed conversations witho
       try {
         reads = 0;
         const signals = await structuredStartupSignals(registry, client, new Set(["conversation_reader_7"]));
-        expect(selected.sort()).toEqual(["conversation_reader_0", "conversation_reader_7", "conversation_reader_alias"]);
+        expect(selected.sort()).toEqual(["conversation_owed_alias", "conversation_reader_0", "conversation_reader_7", "conversation_reader_alias"]);
         expect(signals.pendingOperationConversationIds.size).toBe(0);
         results.push(reads);
       } finally { registry.close(); }

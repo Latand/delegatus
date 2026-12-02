@@ -68,6 +68,12 @@ export function withStartupWork<T>(keys: StartupWorkKeys, run: () => T): T {
   return startupWork.run(keys, run);
 }
 
+export function startupPreparation(registry: AgentRegistry, extraWork: Iterable<string> = startupWorkKeys() ?? []) {
+  const selected = scope.getStore();
+  const keys = selected?.registry === registry ? [...selected.keys] : undefined;
+  return { cooperativeOnly: true, startup: { kinds: structuredKinds, scope: keys, work: keys ?? [...extraWork] } };
+}
+
 export function* startupStructuredHostKeys(snapshot: RegistryFile, work: ReadonlySet<string> | undefined = startupWork.getStore()): IterableIterator<string> {
   const hot = new Set(registryHotKeysMatching(snapshot, "entries", "structuredHost.kind", structuredKinds));
   yield* hot;
