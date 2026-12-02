@@ -141,6 +141,38 @@ for (const [scenario, reason] of cleanupFailures) {
   });
 }
 
+test("successful built-in curation releases one worker on the first eligible sweep across restart", async () => {
+  const directory = root();
+  const held = await sweep(directory, "prompt-curator-handoff");
+  expect(held.curation).toMatchObject({ state: "succeeded", failure: null, finalText: "Curation completed" });
+  expect(held.attempted).toEqual([]);
+  expect([held.workersBefore, held.workersAfter]).toEqual([1, 1]);
+  const released = await sweep(directory, "prompt-curator");
+  expect(released.report.retired).toMatchObject([{ reason: "settled curator", idleMs: 0 }]);
+  expect(released.historyIntact).toBe(true);
+  expect(released.report.failed).toEqual([]);
+  expect(released.attempted).toEqual([session(1)]);
+  expect([released.workersBefore, released.workersAfter]).toEqual([1, 0]);
+  const repeated = await sweep(directory, "prompt-curator");
+  expect(repeated.report.retired).toEqual([]);
+  expect(repeated.workersAfter).toBe(0);
+  expect(repeated.curation).toEqual(held.curation);
+}, 30_000);
+
+test("a parentless scheduled curator releases host capacity independently of seat-child accounting", async () => {
+  const result = await sweep(root(), "prompt-curator-root");
+  expect(result.report.retired).toMatchObject([{ reason: "settled curator", via: "runtime" }]);
+  expect(result.hostsAfter).toBe(result.hostsBefore - 1);
+  expect([result.workersBefore, result.workersAfter]).toEqual([0, 0]);
+});
+
+test.each(["active", "new-writer", "generation", "unknown", "transcript", "background", "failed"])("prompt curator retirement protects %s", async reason => {
+  const result = await sweep(root(), `prompt-curator-${reason}`);
+  expect(result.curation.state).toBe(reason === "failed" ? "failed" : "succeeded");
+  expect(result.attempted).toEqual([]);
+  expect([result.workersBefore, result.workersAfter]).toEqual([1, 1]);
+});
+
 for (const scenario of ["gone-curator", "gone-curator-cleared", "gone-curator-replaced"]) {
   test(`${scenario} keeps the settled curation successful and emits no retirement failure through restart`, async () => {
     const directory = root();

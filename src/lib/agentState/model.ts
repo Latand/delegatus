@@ -121,7 +121,7 @@ export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGEN
 }
 
 /** Display is allowed to retain old evidence; effect callers require every fence. */
-export function centralIdleEligible(facts: AgentFacts, now: number, idleMs = AGENT_STATE_POLICY.idleMs): boolean {
+export function centralIdleEligible(facts: AgentFacts, now: number, idleMs: number = AGENT_STATE_POLICY.idleMs): boolean {
   const verdict = evaluateAgentState(facts, now);
   return verdict.missing.length === 0 && (verdict.state === "idle" || verdict.state === "unowned")
     && facts.turn.determined && facts.turn.value.state !== "open"
