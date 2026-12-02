@@ -919,9 +919,11 @@ Nothing here is built in v1. The contract keeps v1 from blocking it:
 
 The prototype stage draws these four screens inside the existing memory
 window («Профіль пам’яті · {project}», levels on the left and rules on the
-right per the S7 brief). Every screen exists in Ukrainian and English, light
-and dark, at desktop and phone widths, with invented rules. Statuses use a
-small dot with a short popover; each screen has one primary action.
+right per the S7 brief). Each opens as a page over the window's body: a back
+row, one title, one explanation, then the content, with the primary action
+pinned at the foot. Every screen exists in Ukrainian and English, light and
+dark, at desktop and phone widths, with invented rules. Statuses use a small
+dot with a short popover; each screen has one primary action.
 
 ### 10.1 Profile panel: storage and privacy
 
@@ -930,18 +932,19 @@ with a status dot; it opens the panel. Contents: name; storage (this machine
 only, or the remote with its checked visibility); machines that synced, with
 their last sync; «Синхронізувати» (primary; a profile kept on this machine has
 no sync, so it reads «Записати зміни»); history (commit time, machine,
-counts, «Відновити до цього»); rules only on this machine; the automatic
+counts, «Відновити до цього»); the rules that stay on this machine, in a row
+named «Не синхронізуються»; the automatic
 apply switch; the public copy (not published, or published with its link,
 last update, «Оновити», «Зупинити публікацію»).
 
 | State | Defining visible text |
 | --- | --- |
 | No profile | «Профілю ще немає» with «Створити з цієї машини», «Приєднатися», «Імпортувати з файлу» |
-| Choose storage | «Де зберігати профіль?» with «Лише на цій машині» (selected) and «Git-репозиторій» with its address field |
+| Choose storage | «Де зберігати профіль?» with «Ця машина» (selected) and «Git-репозиторій» with its address field |
 | Checking the remote | «Перевіряю, чи сторонні не можуть читати репозиторій…» |
 | Another host | «Цей сервер не повідомляє, хто читає репозиторій» with «Лише я керую доступом» to confirm |
 | Creating | «Записую перший коміт…» with the rule count |
-| Local only | «Лише на цій машині» and the commit count |
+| Local only | «Зберігається на цій машині» and the commit count |
 | Synced | «Синхронізовано {time}» |
 | Syncing | «Синхронізую…» |
 | Incoming changes to review | «Нові зміни з іншої машини: {n}» with «Переглянути» |
@@ -956,42 +959,49 @@ last update, «Оновити», «Зупинити публікацію»).
 Export: «Зберегти профіль у файл» with the note that the file holds reasons
 and every level and is for the owner's own machines, and a link to «Очистити
 для поширення». Import: from a file or a remote URL, then a dry-run summary
-per level (new, same, duplicates merged, conflicts, waiting for a folder,
-held back) and «Далі: перегляд».
+(new, same, duplicates merged, conflicts, waiting for a folder, held back;
+zeros left out), whose «За рівнями» page shows one row per level with that
+level's counts, and «Далі: перегляд».
 
 | State | Defining visible text |
 | --- | --- |
-| Choose source | «Файл» / «Адреса репозиторію» |
+| Choose source | «Файл» / «Git-репозиторій» with its «Адреса репозиторію» field |
 | Reading | «Читаю профіль…» |
 | Invalid | «Це не профіль Delegatus» or the invalid file path |
 | Newer format | «Потрібна новіша версія Delegatus» |
-| Dry run | The per-level counts table |
+| Dry run | The six totals; «За рівнями» opens one row per level with its counts |
 | Folder mapping | «Чекають на папку: {n}» with a folder picker per project, named by its display name; the folder key is not shown |
 | Exported | «Файл збережено» with its size |
 
 ### 10.3 Machine merge review with rollback
 
-Header: «Злиття з {machine}» and counts. Sections in order: conflicts (text
-conflicts side by side with «Залишити цей» / «Взяти з {machine}» / «Залишити
-обидва»; level conflicts as a radio choice between both levels in plain
-readers; removed here and changed there), added from the other machine by level
-with «Лише на тій машині» per rule and a count of the rules this machine takes,
-duplicates merged (collapsed), waiting for a folder.
+Title: «Злиття з {machine}»; each section's count stands after its name.
+Sections in order: conflicts (text conflicts side by side with «Залишити, як
+на {this machine}» / «Взяти, як на {machine}» / «Залишити обидва», and under
+«Інші варіанти» «Залишити, як на {this machine}, і не синхронізувати це
+правило»; level conflicts as a radio choice between both levels in plain
+readers; removed here and changed there, with «Залишити на обох машинах» /
+«Видалити на обох машинах»), «Нові з {machine}» by level with a tick per rule
+(an unticked rule reads «Не прийде на {this machine}», and the section's
+value «Беруться: {n}» counts the rules this machine takes), duplicates merged
+(collapsed), waiting for a folder. Replacing this machine's rules (§5.7) is
+in the page's ⋯ menu: «Натомість замінити правила цієї машини».
 Primary: «Застосувати злиття», enabled when every conflict has a choice.
+The §5.8 mark reads «Не синхронізується» on the rule.
 
 | State | Defining visible text |
 | --- | --- |
 | Computing | «Порівнюю правила…» |
 | Nothing to merge | «Правила вже однакові» |
 | Review | Section headings with counts |
-| Applying | «Застосовую…» |
+| Applying | «Застосовую злиття…», «Замінюю правила цієї машини…» (§5.7) or «Застосовую скасування…» (incoming Undo) |
 | Applied | «Злито: +{a}, змінено {c}, вибуло {r}» with «Скасувати синхронізацію», or «Скасувати приєднання» after a join |
 | Undo done | «Злиття скасовано» |
 | Join undone | «Приєднання скасовано: правила цієї машини відновлено» |
-| Incoming Undo | «{machine} скасувала зміни: перегляньте» with this machine's own rules first |
+| Incoming Undo | «{machine} скасувала зміни», then «Записані на {this machine}» with «Залишити» / «Вилучити» for each rule, nothing preselected, and «Застосувати скасування» |
 | Undo partial | «Скасовано, крім {n} правил, змінених пізніше» with their list |
 | Stale | «Правила змінилися після перегляду» with «Порівняти знову» |
-| Later sync record | «Вирішено автоматично: {n}» (curator wording replaced, §5.5), each with «Повернути» |
+| Later sync record | «Вирішено автоматично: {n}» (curator wording replaced, §5.5), each with «Повернути формулювання {this machine}» |
 
 ### 10.4 Publisher diff and approval
 
@@ -1006,7 +1016,7 @@ and the whole address stands beside the button.
 | State | Defining visible text |
 | --- | --- |
 | Setup | Level checkboxes with defaults and the target choice |
-| Cleaning | «Очищую: перевірки ✓ · агент… · гейт» |
+| Cleaning | «Очищую правила…» with three rows, «Перевірки», «Агент» and «Гейт», each with its dot and state |
 | Diff | The row list with counts per disposition |
 | Nothing to publish | «Після очищення не лишилося правил» |
 | Gate refused rows | «Відхилено перевіркою: {n}» with reasons |
@@ -1014,7 +1024,7 @@ and the whole address stands beside the button.
 | Stale | «Профіль змінився після очищення» with «Очистити знову» |
 | Published | «Опубліковано {time}» with the link |
 | Push failed | «Не вдалося опублікувати» with the git error class |
-| Update | The diff against the last published copy |
+| Update | The diff against the last published copy, with «Опублікувати {n} змін у {target}» |
 
 ## 11. Relation to other work
 
