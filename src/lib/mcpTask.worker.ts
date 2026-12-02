@@ -50,6 +50,7 @@ const awake = () => { clearTimeout(idle); idle = undefined; };
 /* Measured on a loaded installation this worker settles between 0.7 and
    1.1 GiB; twice that leaves room for a burst and still bounds a leak. */
 const MEMORY_LIMIT_BYTES = 2 * 1024 ** 3;
+const INLINE_APPEND_REPLY_BYTES = 256 * 1024;
 let served = 0;
 const retire = (reason: "idle-retirement" | "memory-retirement") => {
   logMcpLifecycle(reason);
@@ -129,7 +130,18 @@ function acceptsPrivateCalls(): boolean {
   } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
 }
 
-function sendHttpReply(id: number, response: TaskChannelResponse): void {
+function sendHttpReply(request: TaskExecutorRequest, response: TaskChannelResponse): void {
+  const { id, args } = request;
+  const body = args.body as { params?: { arguments?: { clientRequestId?: unknown; appendLine?: unknown } } } | undefined;
+  const input = body?.params?.arguments;
+  // Keep keyed append acknowledgements in one frame. If the worker stops
+  // mid-frame, the Viewer can still ask for the receipt before sending HTTP
+  // headers. Large full-task replies retain the streaming path.
+  if (args.toolName === "update_task" && typeof input?.clientRequestId === "string" && input.clientRequestId.length > 0
+    && typeof input.appendLine === "string" && Buffer.byteLength(response.body) <= INLINE_APPEND_REPLY_BYTES) {
+    send({ id, result: { http: response } });
+    return;
+  }
   write(() => JSON.stringify({ id, http: { status: response.status, headers: response.headers } }) + "\t" + response.body + "\n", TASK_EXECUTOR_HTTP_FRAME_BYTES);
 }
 
@@ -234,7 +246,7 @@ input.on("line", (line: string) => {
   if ((!TASK_EXECUTOR_TOOLS.has(request.name) && request.name !== "httpTaskCall") || !request.caller) {
     logMcpLifecycle("invalid-task-request"); process.exit(1);
   }
-  const operation = request.name === "httpTaskCall" ? httpTaskCall(request, admission.signal).then(response => sendHttpReply(request.id, response)) : runAsMcpHttpCaller(request.caller, async () => (await taskService()).callTool(request.name, request.args, {
+  const operation = request.name === "httpTaskCall" ? httpTaskCall(request, admission.signal).then(response => sendHttpReply(request, response)) : runAsMcpHttpCaller(request.caller, async () => (await taskService()).callTool(request.name, request.args, {
     signal: admission.signal, deadlineAt: request.deadlineAt, nativeWork: request.nativeWork,
   })).then(result => send({ id: request.id, result }));
   void operation.catch(error => {

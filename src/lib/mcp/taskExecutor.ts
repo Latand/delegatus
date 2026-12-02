@@ -12,7 +12,7 @@ import { waitForStateLock } from "@/lib/state/lockWait";
 import { OperationLease } from "@/lib/operationLease";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { currentMcpHttpCaller, type McpHttpCaller } from "./callerContext";
-import { decodeTaskChannel, TASK_CHANNEL_CALLS, TASK_CHANNEL_HEADER, TASK_CHANNEL_REQUEST_HEADER, TASK_CHANNEL_TOOLS, TASK_CHANNEL_INPUT_BYTES, TASK_CHANNEL_REPLY_BYTES } from "./taskChannel";
+import { decodeTaskChannel, TASK_CHANNEL_CALLS, TASK_CHANNEL_HEADER, TASK_CHANNEL_REQUEST_HEADER, TASK_CHANNEL_TOOLS, TASK_CHANNEL_INPUT_BYTES, TASK_CHANNEL_REPLY_BYTES, type TaskChannelResponse } from "./taskChannel";
 import type { McpToolArgs, McpToolCallContext, McpToolResult } from "./server";
 
 // Team membership writes can wait on SQLite; keep them off the Viewer loop.
@@ -23,7 +23,7 @@ export const TASK_EXECUTOR_FRAME_BYTES = 32 * 1024 * 1024;
 // Legacy HTTP clients still receive structuredContent and its text copy.
 export const TASK_EXECUTOR_HTTP_FRAME_BYTES = TASK_CHANNEL_REPLY_BYTES;
 export type ExecutorHttpResponse = { status: number; headers: [string, string][]; body: ReadableStream<Uint8Array> };
-type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse };
+type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse | TaskChannelResponse };
 type ExecutorReply = { id: number; result?: ExecutorResult; error?: string; http?: ExecutorHttpResponse; control?: { ready?: string | null; heartbeat?: boolean; retiring?: boolean; memory?: boolean; prepareTasks?: { id: number; deadlineAt: number } } };
 type ExecutorWireReply = Omit<ExecutorReply, "http"> & { http?: Omit<ExecutorHttpResponse, "body"> };
 type Pending = { tool: string; claim: string; bytes: number; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void; dispatch: () => void };
@@ -218,7 +218,7 @@ export class McpTaskExecutor {
       headers: [...request.headers].filter(([name]) => ["accept", "content-type", "mcp-protocol-version", "mcp-session-id", "user-agent"].includes(name)),
     }, caller, context);
     if (!("http" in result) || !result.http || typeof result.http !== "object") throw new Error("invalid task executor HTTP reply");
-    const response = result.http as ExecutorHttpResponse;
+    const response = result.http as ExecutorHttpResponse | TaskChannelResponse;
     const answer = new Response(response.body, { status: response.status, headers: response.headers });
     if (this.channel && caller.capability && response.status === 200 && request.headers.get(TASK_CHANNEL_REQUEST_HEADER) === "1") {
       answer.headers.set(TASK_CHANNEL_HEADER, this.channel);

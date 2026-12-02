@@ -1,4 +1,6 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
+import { TASK_DETAILS_LIMIT } from "@/lib/tasks/types";
+import { taskRevision } from "@/lib/tasks/revision";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -580,6 +582,69 @@ test("isolated HTTP dispatch preserves the SDK envelope and direct-service recei
     ok: true, replayed: true, taskId: wire.result.structuredContent.taskId, revision: wire.result.structuredContent.revision,
   });
 });
+
+test.each(["fits", "overflows"] as const)("a long keyed HTTP append that %s settles even if the worker stops mid-reply", async mode => {
+  const clientRequestId = `interrupted-append-${mode}`;
+  const marker = path.join(root, `${clientRequestId}.marker`);
+  const executor = new McpTaskExecutor({
+    launch: { executable: process.execPath, workerPath: path.join(import.meta.dir, "writerConcurrencyChild.ts") },
+    env: { LLV_TASK_EXECUTOR_INTERRUPT_REPLY: clientRequestId, LLV_WRITER_READY: marker },
+  });
+  executors.push(executor);
+  const key = Symbol.for("llv.mcp.taskExecutor");
+  const holder = globalThis as typeof globalThis & { [key]?: McpTaskExecutor };
+  const previous = holder[key];
+  const { NextRequest } = await import("next/server");
+  const { handleMcpHttpRequest } = await import("./http");
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    fetch: request => handleMcpHttpRequest(new NextRequest(request)) });
+  holder[key] = executor;
+  try {
+    const details = "Existing detail";
+    const created = await call(executor, "create_task", withTaskDue({
+      project: "fixture", text: "Append receipt fixture", details, board: "hidden", clientRequestId: `create-append-fixture-${mode}`,
+    }));
+    if (!created.ok || typeof created.taskId !== "string") throw new Error("fixture task creation failed");
+    const taskId = created.taskId;
+    const prefix = `Quoted 'word', "error", src/lib/lineEdits.ts. `;
+    const extra = mode === "fits" ? 0 : 1;
+    const appendLine = prefix.padEnd(TASK_DETAILS_LIMIT - details.length - 1 + extra, "界");
+    const args = { taskId, clientRequestId, appendLine, note: "Append receipt note" };
+    const post = async (id: number) => {
+      const response = await fetch(new URL("/api/mcp", listener.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "x-llv-spawn-capability": capability },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "update_task", arguments: args } }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      expect(response.status).toBe(200);
+      const reply = await response.json() as { id: number; result: { structuredContent: McpToolResult } };
+      expect(reply.id).toBe(id);
+      return reply.result.structuredContent;
+    };
+
+    const first = await post(1);
+    expect(fs.existsSync(marker)).toBe(true);
+    if (mode === "fits") {
+      expect(first).toMatchObject({ ok: true, replayed: true, taskId, detailsLength: TASK_DETAILS_LIMIT });
+    } else {
+      expect(first).toMatchObject({ ok: false, replayed: true, retryable: false, code: "TASK_INVALID_FIELD",
+        details: { field: "details" }, error: expect.stringContaining(`${TASK_DETAILS_LIMIT} UTF-16 code units`) });
+    }
+    expect(await post(2)).toEqual(first);
+    const { loadTasksByIds } = await import("@/lib/tasks/store");
+    const [task] = loadTasksByIds(new Set([taskId]));
+    if (!task) throw new Error("fixture task is missing");
+    expect(task).toMatchObject(mode === "fits"
+      ? { details: `${details}\n${appendLine}`, note: { text: args.note } }
+      : { details });
+    expect(taskRevision(task)).toBe(first.ok ? first.revision : created.revision);
+    if (mode === "overflows") expect(task).not.toHaveProperty("note");
+  } finally {
+    listener.stop(true);
+    if (previous) holder[key] = previous; else delete holder[key];
+  }
+}, 30_000);
 
 test("task HTTP calls authenticate unknown and rotated capabilities before receipt replay", async () => {
   const executor = create();

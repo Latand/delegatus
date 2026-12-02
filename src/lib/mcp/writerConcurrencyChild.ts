@@ -14,6 +14,28 @@ if (process.env.MCP_BENCH_CHILD) {
 
 const { waitForFixtureFile } = await import("./fixtureBarrier");
 
+const interruptedReplyKey = process.env.LLV_TASK_EXECUTOR_INTERRUPT_REPLY;
+if (interruptedReplyKey) {
+  const marker = process.env.LLV_WRITER_READY!;
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding | ((error?: Error | null) => void),
+    callback?: (error?: Error | null) => void,
+  ) => {
+    if (typeof chunk === "string" && chunk.includes(interruptedReplyKey) && !fs.existsSync(marker)) {
+      fs.writeFileSync(marker, "interrupted");
+      const delimiter = chunk.indexOf("\t");
+      // Interrupt the real worker after its result was settled. If it sent
+      // a streaming frame, forward the header and only the first body byte.
+      return write(chunk.slice(0, delimiter >= 0 ? delimiter + 2 : Math.floor(chunk.length / 2)), () => process.exit(0));
+    }
+    return typeof encoding === "string" ? write(chunk, encoding, callback) : write(chunk, encoding);
+  };
+  await import(process.env.LLV_MCP_TASK_WORKER_BUNDLE ? path.resolve(process.env.LLV_MCP_TASK_WORKER_BUNDLE) : "../mcpTask.worker");
+  await new Promise(() => {});
+}
+
 if (process.env.LLV_TASK_EXECUTOR_HTTP_PARTIAL) {
   const { createInterface } = await import("node:readline");
   const input = createInterface({ input: process.stdin });
