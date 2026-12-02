@@ -1699,3 +1699,68 @@ test("a seat's own note write seen first by the summary poll keeps the open pane
     expect(save()).not.toBeNull();
   } finally { globalThis.setInterval = realSetInterval; globalThis.fetch = served; }
 });
+
+test("a chip given its summary by the screen's own read makes no request of its own, shows a save at once, and yields to a newer read", async () => {
+  const carriedAt = (minutes: number, at: string) => summaryOf(configured({
+    at,
+    settings: { ...configured().settings, wakeIntervalMinutes: minutes },
+    effective: { ...configured().effective, wakeIntervalMinutes: minutes },
+  }));
+  const element = (carried: SeatTickSettingsAnswer) => <SeatTickChip project={PROJECT} projectName="Viewer" carried={carried} />;
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const rerender = async (carried: SeatTickSettingsAnswer) => {
+    for (let round = 0; round < 4; round += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync(() => root.render(element(carried)));
+    }
+  };
+  const first = carriedAt(30, ago(1));
+  await rerender(first);
+  /* The first frame is the carried reading, and no read was made for it. */
+  expect(chip().textContent).toContain("30 min");
+  expect(gets()).toHaveLength(0);
+
+  /* A move on the closed control saves through the route and shows what it read back, though the carried reading is older. */
+  putAnswers = [{ status: 200, body: configured({ settings: { ...configured().settings, wakeIntervalMinutes: 15 }, effective: { ...configured().effective, wakeIntervalMinutes: 15 } }) }];
+  chip().focus();
+  for (const key of ["ArrowRight", "Enter"]) flushSync(() => chip().dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never));
+  await rerender(first);
+  expect(puts()).toHaveLength(1);
+  expect(chip().textContent).toContain("15 min");
+  expect(gets()).toHaveLength(0);
+
+  /* A screen read made after the save carries the record as it now stands, and takes over. */
+  await rerender(carriedAt(5, new Date(Date.now() + 1_000).toISOString()));
+  expect(chip().textContent).toContain("5 min");
+  expect(gets()).toHaveLength(0);
+
+  /* Opening the panel is one read of its own; the closed face still polls nothing. */
+  getAnswer = configured({ settings: { ...configured().settings, wakeIntervalMinutes: 5 }, effective: { ...configured().effective, wakeIntervalMinutes: 5 } });
+  chip().focus();
+  flushSync(() => chip().click());
+  await rerender(first);
+  expect(popover()).not.toBeNull();
+  expect(gets().map((entry) => entry.url)).toEqual([`/api/monitor/seat-tick/settings?project=${PROJECT}`]);
+});
+
+test("the open and close of a chip's popover is told to the list that holds its order", async () => {
+  const seen: boolean[] = [];
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const onOpenChange = (open: boolean) => { seen.push(open); };
+  flushSync(() => root.render(<SeatTickChip project={PROJECT} projectName="Viewer" carried={summaryOf(configured())} onOpenChange={onOpenChange} />));
+  await settle(root);
+  seen.length = 0;
+  chip().focus();
+  flushSync(() => chip().click());
+  for (let round = 0; round < 4; round += 1) { await new Promise((resolve) => setTimeout(resolve, 0)); flushSync(() => root.render(<SeatTickChip project={PROJECT} projectName="Viewer" carried={summaryOf(configured())} onOpenChange={onOpenChange} />)); }
+  expect(seen).toEqual([true]);
+  flushSync(() => chip().click());
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(seen.at(-1)).toBe(false);
+});
