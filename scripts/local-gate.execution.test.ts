@@ -10,6 +10,8 @@ import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationDeadlineOnly } from "../src/lib/pipelines/publication";
 import { createGateTestFixtures } from "./gateTest.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
+const hasNestedRunner = effectiveTestRunnerCap(process.env) > 0;
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 const owned: ProcessIdentity[] = [];
@@ -67,7 +69,7 @@ test.each([false, true])("a phase runner's deadline status remains retryable (gr
   expect(endingOf("pre-push", error).line).toContain('"types"');
 });
 
-for (const grouped of [false, true]) test.each(["pure", "assertion", "cleanup"] as const)(`owned timeout retains earlier refusal evidence (grouped: ${grouped}): %s`, async kind => {
+for (const grouped of [false, true]) test.skipIf(!hasNestedRunner).each(["pure", "assertion", "cleanup"] as const)(`owned timeout retains earlier refusal evidence (grouped: ${grouped}): %s`, async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-deadline-evidence-")); roots.push(dir);
   const subject = path.join(dir, "pending.test.ts");
   writeFileSync(subject, `import { test, expect } from "bun:test";
@@ -83,7 +85,7 @@ for (const grouped of [false, true]) test.each(["pure", "assertion", "cleanup"] 
   expect(publicationDeadlineOnly([...lines, ending.line].join("\n"))).toBe(kind === "pure");
 }, 30_000);
 
-test.skipIf(process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP).each(["pure", "assertion", "leak"] as const)("native service cleanup preserves the hook verdict: %s", async kind => {
+test.skipIf(!hasNestedRunner || process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP).each(["pure", "assertion", "leak"] as const)("native service cleanup preserves the hook verdict: %s", async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-native-deadline-")); roots.push(dir);
   const record = path.join(dir, "child.json");
   const lines: string[] = [];
@@ -124,7 +126,7 @@ test.skipIf(process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGRO
   expect(publicationDeadlineOnly([...lines, ending.line].join("\n"))).toBe(kind === "pure");
 }, 30_000);
 
-test("a peer timeout cannot erase a named assertion from a cancelled lane", async () => {
+test.skipIf(!hasNestedRunner)("a peer timeout cannot erase a named assertion from a cancelled lane", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-peer-deadline-")); roots.push(dir);
   const ready = path.join(dir, "ready"), subject = path.join(dir, "assertion.test.ts");
   writeFileSync(subject, `import { test, expect } from "bun:test"; import { writeFileSync } from "node:fs";
