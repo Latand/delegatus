@@ -303,11 +303,22 @@ export class MemoryIndex {
     return page;
   }
 
+  openedLegatusRuleVersions(conversationId: string, limit: number, versions?: ReadonlyArray<{ id: string; hash: string }>) {
+    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return [];
+    // The primary key starts with memory_id. Drive exact proof lookups from
+    // the candidate versions and keep the original authenticated-open prefix.
+    if (versions) return this.database().query<{ id: string; hash: string }, [string, string, number]>(`SELECT
+      o.memory_id AS id, json_extract(v.value,'$.hash') AS hash FROM json_each(?) v CROSS JOIN memory_offers o
+      WHERE o.memory_id=json_extract(v.value,'$.id') AND o.conversation_id=? AND o.channel='search' AND o.outcome='opened'
+        AND o.request_id GLOB ('legatus:' || json_extract(v.value,'$.hash') || ':*') LIMIT ?`).all(JSON.stringify(versions), conversationId, limit);
+    return this.database().query<{ id: string; hash: string }, [string, string, number]>(`SELECT
+      memory_id AS id, substr(request_id, 9, 64) AS hash FROM memory_offers
+      WHERE memory_id GLOB 'r_*' AND conversation_id=? AND channel='search' AND outcome='opened' AND request_id GLOB ?
+      GROUP BY 1, 2 ORDER BY MAX(at) DESC, 1, 2 LIMIT ?`).all(conversationId, `legatus:${"?".repeat(64)}:*`, limit);
+  }
+
   openedLegatusRule(id: string, conversationId: string, hash: string): boolean {
-    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return false;
-    return !!this.database().query(`SELECT 1 FROM memory_offers
-      WHERE memory_id=? AND conversation_id=? AND channel='search' AND outcome='opened'
-        AND request_id GLOB ? LIMIT 1`).get(id, conversationId, `legatus:${hash}:*`);
+    return this.openedLegatusRuleVersions(conversationId, 1, [{ id, hash }]).length > 0;
   }
 
   async open(id: string, requestId: string, conversationId: string | null, project?: string, maxBytes = MEMORY_RESPONSE_BYTES, reader?: "legatus") {

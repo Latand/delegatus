@@ -309,17 +309,25 @@ export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt
     }));
   } finally { db.close(); }
 }
-/** Conversation-level evidence includes starts outside pipelines. */
-export function deliveredRuleToConversation(conversationId: string, id: string, hash: string): boolean {
+/** When versions are supplied, a single matching receipt proves the citation.
+ * Otherwise return a bounded set of receipts to follow older, source-only merge links. */
+export function deliveredRuleVersions(conversationId: string, limit: number, versions?: ReadonlyArray<{ id: string; hash: string }>) {
   const filename = statePath("role-memory", "delivery.sqlite");
-  if (!fs.existsSync(filename)) return false;
+  if (!fs.existsSync(filename)) return [];
   const Database = sqliteDatabase();
   const db = new Database(filename, { readonly: true });
   try {
-    return !!db.query(`SELECT 1 FROM deliveries d CROSS JOIN json_each(d.body,'$.rules') rule
-      WHERE json_extract(d.body,'$.confirmed')=1 AND json_extract(d.body,'$.conversationId')=? AND json_extract(rule.value,'$.id')=?
-        AND json_extract(rule.value,'$.hash')=? LIMIT 1`).get(conversationId, id, hash);
+    return db.query<{ id: string; hash: string }, (string | number)[]>(`SELECT
+      json_extract(rule.value,'$.id') AS id, json_extract(rule.value,'$.hash') AS hash
+      FROM deliveries d CROSS JOIN json_each(d.body,'$.rules') rule
+      WHERE json_extract(d.body,'$.confirmed')=1 AND json_extract(d.body,'$.conversationId')=?
+        ${versions ? "AND (json_extract(rule.value,'$.id'), json_extract(rule.value,'$.hash')) IN (SELECT json_extract(value,'$.id'), json_extract(value,'$.hash') FROM json_each(?))" : ""}
+      ${versions ? "" : "GROUP BY 1, 2 ORDER BY MAX(d.sequence) DESC, 1, 2"} LIMIT ?`).all(conversationId, ...(versions ? [JSON.stringify(versions)] : []), limit);
   } finally { db.close(); }
+}
+
+export function deliveredRuleToConversation(conversationId: string, id: string, hash: string): boolean {
+  return deliveredRuleVersions(conversationId, 1, [{ id, hash }]).length > 0;
 }
 
 export function engineMemoryVersion(hash: string): Buffer | null {

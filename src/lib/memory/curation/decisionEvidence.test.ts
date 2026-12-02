@@ -1,5 +1,5 @@
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
-import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -988,4 +988,112 @@ test("a partial Legatus rule open cannot authorize a citation, while a complete 
   const complete = await (await open("complete", 16_000)).json() as { item: { body: string } };
   expect(complete.item.body).toBe(longRule);
   expect(legatusDecisionRule(formProject, conversation, ref.id)).toBe(ref.id);
+});
+
+describe("Legatus citation history", () => {
+  let restoreIds: () => void;
+  beforeEach(() => {
+    let next = 0;
+    const real = crypto.randomBytes.bind(crypto);
+    const draws = spyOn(crypto, "randomBytes").mockImplementation(((size: number) =>
+      size === 8 ? Buffer.from(`abcd0000${(++next).toString(16).padStart(8, "0")}`, "hex") : real(size)) as typeof crypto.randomBytes);
+    restoreIds = () => draws.mockRestore();
+  });
+  afterEach(() => restoreIds());
+
+  test("confirmed delivery of an earlier wording survives a curator rewrite under the same id", async () => {
+    const prior = lesson();
+    const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;
+    let receipt: MemoryDeliveryReceipt | undefined;
+    const output = await learnedRulesForLaunchProfile(profile,
+      { engine: "codex", conversationId: conversation, cwd: sandbox, home: sandbox }, value => { receipt = value; });
+    expect(output).toContain(`[${prior.id}]`);
+    const pass = claimPass({ project: serviceProject, now: START + 1, repoDir: null })!;
+    applyCuration(pass, { scopes: order(prior.scope), rewrite: [
+      { id: prior.id, rule: "Read the current review before preparing another choice.", note: why },
+    ] }, at(2));
+    expect(activeRule(prior.id).rule).not.toBe(rule);
+    expect(() => legatusDecisionRule(serviceProject, conversation, prior.id)).toThrow("Open the active rule");
+    await confirmMemoryDelivery(receipt);
+    expect(legatusDecisionRule(serviceProject, conversation, prior.id)).toBe(prior.id);
+    deleteRule(prior.id, at(3));
+    expect(() => legatusDecisionRule(serviceProject, conversation, prior.id)).toThrow("without a ruleId");
+  });
+
+  test("each opened predecessor authorizes the active successor and an old citation records the survivor", async () => {
+    const scope = projectScope(formProject);
+    const seat = { project: formProject, roleId: "legatus" as const, conversationId: conversation };
+    const write = (rule: string) => leaveLessonForSeat(seat, { lesson: { scope: "project", rule, why } }, at()).left[0]!.id;
+    const first = write(rule);
+    const second = write("Review all proposed choices before recording the decision.");
+    const middle = write("Compare the current choices with the previous review.");
+    const last = write("Record the chosen option alongside the review.");
+    const unrelated = write("Read each question before recording the final answer.");
+    async function open(id: string, conversationId: string) {
+      setCallerConversationResolverForTests(() => conversationId);
+      const response = await openMemory(memoryOpenRequest(
+        { id, requestId: "read-rule", project: formProject, reader: "legatus", conversationId },
+        { [VIEWER_SPAWN_CAPABILITY_HEADER]: "k".repeat(43) },
+      ));
+      expect(response.status).toBe(200);
+      expect((await response.json()).item.body).toBe(activeRule(id).rule);
+    }
+    const other = "conversation_second_reader";
+    await open(first, conversation);
+    await open(second, other);
+    await open(unrelated, "conversation_unrelated");
+    const pass = claimPass({ project: formProject, now: START + 1, repoDir: null })!;
+    applyCuration(pass, { scopes: order(scope), rewrite: [
+      { id: first, rule: "Check the latest choices before opening another review.", note: why },
+    ] }, at(2));
+    const snapshot = activeRule(first).versions![0]!;
+    const merge = (into: string, from: string[], stamp: number) => {
+      const [{ revision, order: active }] = order(scope);
+      applyCuration(pass, { scopes: [{ scope, revision, order: active.filter(id => !from.includes(id)) }],
+        merge: [{ into, from, rule: "Review the available choices and record the selected option.", note: why }] }, at(stamp));
+    };
+    merge(middle, [first, second], 3);
+    merge(last, [middle], 4);
+
+    expect(legatusDecisionRule(formProject, conversation, last)).toBe(last);
+    expect(legatusDecisionRule(formProject, other, last)).toBe(last);
+    expect(legatusDecisionRule(formProject, conversation, snapshot)).toBe(last);
+    expect(() => legatusDecisionRule(formProject, "conversation_unrelated", last)).toThrow("Open the active rule");
+    expect(() => legatusDecisionRule(serviceProject, conversation, first)).toThrow("without a ruleId");
+
+    startSeat();
+    updateOperatorSettings({ legatus: { enabled: true, changedBy: { kind: "operator" } } }, at(5));
+    const round = form(43);
+    const context = { kind: "legatus" as const, conversationId: conversation, ruleId: first, authorize() {} };
+    expect(decidePrototype(context, null, { reviewId: round.id, chosen: [], skip: true, comment: "" },
+      { ...prototypeWorld, orchestrator: () => null })).toBe(true);
+    expect(findSeatRound(round.id)?.decision?.decidedBy).toEqual({ kind: "legatus", conversationId: conversation, ruleId: last });
+
+    // Earlier rows can carry just the forward link. A stale backlink left by
+    // a restore must likewise stop counting as evidence for the survivor.
+    const store = roleMemoryCollection()!;
+    store.boundedPatch(1, tx => tx.put({ ...activeRule(middle), mergedFrom: [second] }));
+    expect(legatusDecisionRule(formProject, conversation, last)).toBe(last);
+    store.boundedPatch(1, tx => tx.put({ ...activeRule(first), versions: activeRule(last).versions }));
+    expect(() => legatusDecisionRule(formProject, conversation, last)).toThrow("Open the active rule");
+
+    restoreRule(second, at(6));
+    expect(() => legatusDecisionRule(formProject, other, last)).toThrow("Open the active rule");
+    expect(legatusDecisionRule(formProject, other, second)).toBe(second);
+  });
+
+  test("a cyclic merge and an overlong predecessor path refuse with a next step", () => {
+    const survivor = lesson();
+    const seed = activeRule(survivor.id);
+    const id = (n: number) => `r_${n.toString(16).padStart(16, "0")}`;
+    const length = 300;
+    const chain = Array.from({ length }, (_, i) => ({
+      ...seed, id: id(i), state: "merged" as const, mergedInto: i === length - 1 ? survivor.id : id(i + 1),
+    }));
+    roleMemoryCollection()!.patchSync(() => ({ records: [...chain,
+      { ...seed, id: id(length), state: "merged", mergedInto: id(length) }] }));
+    for (const old of [id(0), id(length)]) {
+      expect(() => legatusDecisionRule(serviceProject, conversation, old)).toThrow("without a ruleId");
+    }
+  });
 });
