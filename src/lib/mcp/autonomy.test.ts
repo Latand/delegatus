@@ -1,5 +1,6 @@
 import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import { NextRequest } from "next/server";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { PUT } from "@/app/api/monitor/seat-tick/settings/route";
 import { applySeatTickSettingsChange, defaultSeatTickSettings, readSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { pendingAutonomyReports } from "@/lib/monitor/autonomy";
@@ -151,7 +152,7 @@ test("autonomous form choices are attributed to the seat and remain amendable by
   const saved = findPrototypeRound(null, round.id)!;
   expect(saved.decision?.decidedBy).toEqual({ kind: "agent", conversationId: "conversation_seat" });
   expect(saved.decision?.delivery.text).toStartWith("Autonomous seat decision");
-  expect(decidePrototype(new NextRequest("http://localhost"), null, { ...answer, comment: "Use spacious", answers: [{ questionId: "layout", options: [1] }] }, world)).toBe(true);
+  expect(decidePrototype(new NextRequest("http://localhost", { headers: { cookie: `llv_operator=${soloBrowserSession()}` } }), null, { ...answer, comment: "Use spacious", answers: [{ questionId: "layout", options: [1] }] }, world)).toBe(true);
   expect(findPrototypeRound(null, round.id)?.decision?.answers?.[0]?.options).toEqual([1]);
 });
 

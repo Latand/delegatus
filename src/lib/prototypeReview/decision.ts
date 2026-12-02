@@ -16,6 +16,7 @@ import { findSeatRound } from "./seatRounds";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { activeDeliveryActor, telegramOwnerActor, authenticatedOwner, teamActor } from "@/lib/team";
+import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
@@ -38,8 +39,8 @@ import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
-import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
 import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
 import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
@@ -63,7 +64,7 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
 }
 
 export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
-  | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: (project?: string) => void;
+  | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void;
       approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
@@ -245,12 +246,26 @@ export async function refreshPrototypeDelivery(taskId: string | null,reviewId: s
 }
 
 const messageKey = (reviewId: string, revision: number) => revision === 1 ? `${seatMessageKeys.decision}${reviewId}` : `${seatMessageKeys.decision}${reviewId}:${revision}`;
-function decidedBy(request: PrototypeDeliveryContext, project: string): NonNullable<PrototypeDecision["decidedBy"]> {
+export function browserDecisionActor(request: NextRequest, project: string | null, expectedProject?: string) {
+  const actor = teamActor(request);
+  if (actor.kind === "anonymous") throw new PrototypeError("sign in required", 401);
+  if ((actor.kind !== "member" && actor.kind !== "operator") || !directOperatorActivityAuthority(request).ok
+    || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) throw new PrototypeError("only the operator may decide prototypes", 403);
+  if (!project || (expectedProject !== undefined && canonicalProject(project) !== expectedProject)) throw new PrototypeError("review not found", 404);
+  try { assertWorkspaceProject(request, project); }
+  catch (error) {
+    if (error instanceof WorkspaceRefusal) throw new PrototypeError("workspace access denied", 403);
+    throw error;
+  }
+  return actor;
+}
+
+function decidedBy(request: PrototypeDeliveryContext, project: string, expectedProject?: string): NonNullable<PrototypeDecision["decidedBy"]> {
   if (inProcess(request)) {
     if (request.kind === "legatus") {
       try {
         const ruleId = legatusDecisionRule(project, request.conversationId, request.ruleId);
-        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}) };
+        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}), ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
       } catch (error) {
         if (error instanceof RoleMemoryRefusal) throw new PrototypeError(error.message, 409);
         throw error;
@@ -264,8 +279,7 @@ function decidedBy(request: PrototypeDeliveryContext, project: string): NonNulla
     }
     return { kind: "operator" };
   }
-  const actor = teamActor(request);
-  return actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" };
+  return browserDecisionActor(request, project, expectedProject);
 }
 /**
  * Records the operator's decision and answers at once; the message to the
@@ -276,7 +290,7 @@ function decidedBy(request: PrototypeDeliveryContext, project: string): NonNulla
  * an amendment under a key of its own.
  */
 export function decidePrototype(request: PrototypeDeliveryContext,taskId: string | null,input: DecidePrototypeInput | { reviewId: string; retry: true },
-  world: PrototypeWorld = prototypeWorld): boolean {
+  world: PrototypeWorld = prototypeWorld, expectedProject?: string): boolean {
   const reviewId = input.reviewId;
   if (!/^pr_[a-f0-9]{32}$/.test(reviewId)) throw new PrototypeError("invalid review id");
   if (inProcess(request)) request.authorize();
@@ -296,7 +310,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         }
         const ownReportForm = issueReportApproval && project === seat.project;
         if (round.nativeAssociation || (isLegatusProject(project) && !ownReportForm) || !round.questions?.length || round.variants.length
-          || (taskId === null && round.questions.some(question => question.skippable === false || question.id === APP_CONNECT_QUESTION))
+          || operatorOnlySeatQuestions(round, !!issueReportApproval)
           || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }
@@ -321,6 +335,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         nativeAssociationApproval = "owner-session";
       }
     }
+    const actor = decidedBy(request, project, expectedProject);
     if ("retry" in input) {
       if (!round.decision) throw new PrototypeError("save a decision before retrying");
       if (prototypeDeliverySettled(round.decision.delivery)) return false;
@@ -330,7 +345,6 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       round.decision.delivery.startedAt = new Date().toISOString();
       // An authenticated person explicitly adopts this exact saved reply. A
       // legacy operator record alone supplies no member identity for recovery.
-      const actor = decidedBy(request, project);
       if ((!round.decision.decidedBy || round.decision.decidedBy.kind === "operator") && actor.kind === "member") {
         round.decision.decidedBy = actor;
         delete round.decision.telegramUserId;
@@ -367,7 +381,6 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       throw new PrototypeError("This native session changed or ended. Nothing was approved; ask the live session to request a new association.", 409);
     }
     const prior = round.decision;
-    const actor = decidedBy(request, project);
     /* The same answers from someone else are a decision of their own: a person
        who confirms what an agent chose becomes the one who decided it. */
     if (prior && JSON.stringify(prior.decidedBy ?? { kind: "operator" }) === JSON.stringify(actor) && prior.comment === input.comment && JSON.stringify(prior.chosen) === JSON.stringify(chosen)
@@ -387,6 +400,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const autonomous = inProcess(request) && request.kind === "autonomous-seat";
     let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : undefined, actor.kind === "legatus" ? "legatus" : autonomous ? "seat" : "operator");
     if (actor.kind === "legatus" && task) completeText = `Legatus decision.\n${completeText}`;
+    if (actor.kind === "legatus" && actor.via === "deadline") completeText = `The operator's answer deadline passed; Legatus took the recommended answers.\n${completeText}`;
     if (autonomous) completeText = `Autonomous seat decision. The operator can amend this form to undo.\n${completeText}`;
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");

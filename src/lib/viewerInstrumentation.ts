@@ -142,6 +142,8 @@ interface CurrentReleaseControllerLoaders {
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
+  /** Optional for the same reason. */
+  loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
   loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
@@ -500,6 +502,7 @@ export async function startCurrentReleaseControllers(
     loadDoneSweep: () => import("@/lib/done/sweep"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
+    loadFormDeadlineClock: () => import("@/lib/prototypeReview/formDeadlineClock"),
     loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
@@ -722,6 +725,11 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[prototype delivery] start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* Answer timers (docs/design/legatus/build-plan.md, slice 5): the clock reads
+     the nearest armed deadline back from the store, so a deadline that passed
+     while the Viewer was down is decided now, under the same message key. */
+  try { (await loaded(loaders.loadFormDeadlineClock?.()))?.startFormDeadlineClock(); }
+  catch (error) { console.error("[form deadline] clock start failed", error instanceof Error ? error.name : "unknown"); }
   /* Secret requests (docs/design/secure-secret-input.md §6.7, §7.1): the
      first sweep finishes writes a stop interrupted, records expiry and sends
      each owed outcome message; then it runs hourly. */
