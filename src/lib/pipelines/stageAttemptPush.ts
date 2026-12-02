@@ -16,8 +16,9 @@ class StageIntegrationChecksPending extends Error {}
 
 function hasNextLink(value: string): boolean {
   // Consume targets and quoted parameter values whole: both can contain delimiters.
-  const target = /<[^>]*>[ \t]*/y;
+  const target = /<([^>]*)>[ \t]*/y;
   const parameter = /;[ \t]*([!#$%&'*+.^_\x60|~\w-]+)[ \t]*(?:=[ \t]*(?:"((?:\\.|[^"\\])*)"|([!#$%&'*+.^_\x60|~\w-]+))[ \t]*)?/y;
+  let nextTarget: string | undefined;
   let offset = 0;
   while (offset < value.length) {
     if (/[,\t ]/.test(value[offset])) {
@@ -25,7 +26,8 @@ function hasNextLink(value: string): boolean {
       continue;
     }
     target.lastIndex = offset;
-    if (!target.test(value)) throw new Error("GitHub returned an invalid Link header");
+    const link = target.exec(value);
+    if (!link) throw new Error("GitHub returned an invalid Link header");
     offset = target.lastIndex;
     let seenRel = false;
     while (value[offset] === ";") {
@@ -36,11 +38,14 @@ function hasNextLink(value: string): boolean {
       if (match[1].toLowerCase() !== "rel" || seenRel) continue;
       seenRel = true;
       const relations = match[2]?.replace(/\\(.)/g, "$1") ?? match[3] ?? "";
-      if (relations.toLowerCase().split(/ +/).includes("next")) return true;
+      if (relations.toLowerCase().split(/ +/).includes("next")) {
+        if (nextTarget !== undefined && nextTarget !== link[1]) throw new Error("GitHub returned conflicting next links");
+        nextTarget = link[1];
+      }
     }
     if (offset < value.length && value[offset] !== ",") throw new Error("GitHub returned an invalid link separator");
   }
-  return false;
+  return nextTarget !== undefined;
 }
 
 /** A missing creation receipt is excused only for a published, tested clean
@@ -143,7 +148,8 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
       return responses.flatMap((response, index) => {
         const end = response.indexOf("\n\n");
         const headers = response.slice(0, end);
-        const hasNext = headers.split("\n").some(line => /^link:/i.test(line) && hasNextLink(line.slice(5)));
+        const links = headers.split("\n").filter(line => /^link:/i.test(line)).map(line => line.slice(5));
+        const hasNext = hasNextLink(links.join(","));
         if (end < 0 || !/^HTTP\/[\d.]+ 200\b/.test(headers) || hasNext !== (index + 1 < responses.length)) {
           throw new Error("GitHub returned an incomplete branch rules response");
         }

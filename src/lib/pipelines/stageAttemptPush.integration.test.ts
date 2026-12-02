@@ -248,13 +248,18 @@ test.skipIf(!Bun.which("gh"))("adoption waits for the linked rules page and its 
   const requests: string[] = [];
   let secondPageAvailable = false;
   let relation = 'rel="next"';
+  let nextPages = ["2"];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
       const url = new URL(request.url);
       const page = url.searchParams.get("page") ?? "1";
       requests.push(page);
-      if (page === "1") return Response.json([], { headers: { Link: `<${url.origin}/rules?page=2>; ${relation}` } });
+      if (page === "1") {
+        const links = nextPages.map(next => `<${url.origin}/rules?page=${next}>; ${relation}`);
+        return Response.json([], { headers: { Link: links.join(", ") } });
+      }
+      if (page === "3") return Response.json([]);
       if (!secondPageAvailable) return new Response(null, { status: 204 });
       return Response.json([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "ruleset-ci" }] } }],
         { headers: { Link: '<?page=1>; rel=prev; title="previous, page; rel=next"' } });
@@ -284,6 +289,12 @@ test.skipIf(!Bun.which("gh"))("adoption waits for the linked rules page and its 
       expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
     }
     relation = 'rel="next"';
+    nextPages = ["3", "2"];
+    requests.length = 0;
+    expect(await settle()).toMatchObject({ ok: false, deferred: true, error: "the published integration's required checks are unavailable" });
+    expect(requests).toEqual(["1", "3"]);
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    nextPages = ["2", "2"];
     expect(await settle()).toMatchObject({ ok: false, deferred: true, error: "the published integration is waiting for green checks" });
     expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
     f.setCheckRuns([{ __typename: "StatusContext", context: "ruleset-ci", state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" }]);
