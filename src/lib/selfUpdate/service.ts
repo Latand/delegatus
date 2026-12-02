@@ -266,7 +266,7 @@ export class SelfUpdateService {
   constructor(private readonly deps: ServiceDeps) {
     this.disabledByAdmin = (deps.env.DELEGATUS_DISABLE_SELF_UPDATE ?? deps.env.LLV_DISABLE_SELF_UPDATE) === "1";
     this.protectedWork = deps.protectedWork && new CheckoutWorkObserver(deps.dir, deps.protectedWork, deps.now);
-    this.apply = new ApplyController(deps.dir, this.protectedWork && ((id, mode) => this.protectedWork!.capture(id, mode)));
+    this.apply = new ApplyController(deps.dir, this.protectedWork && ((id, mode) => this.protectedWork!.capture(id, mode)), deps.now);
     this.recoverReadyApply = this.apply.current?.state === "ready";
     this.auto = readAuto(join(deps.dir, "auto.json"));
     this.greenReader = deps.green ?? new GreenReader();
@@ -1787,6 +1787,7 @@ export class SelfUpdateService {
     const applyIntent = this.apply.current!;
     const binding = JSON.stringify(applyIntent);
     await this.waitForLaunchSetup(applyIntent);
+    if (applyIntent.deploymentId) await this.protectedWork?.prepare(applyIntent.deploymentId);
     const activity = quietDispatchVersion(this.deps.quiet, this.deps.now());
     const current = await this.decide();
     if (!current.record) throw new StaleApplyDispatch("The launcher is unavailable; accepted custody is retained");
@@ -1932,7 +1933,7 @@ export class SelfUpdateService {
           const detail = "The replacement launcher failed its load check before restart";
           const occupied = this.reserve(record, () => {
             writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
-            this.apply.patch({ state: "switching", switchedAt: new Date(this.deps.now()).toISOString(), detail });
+            this.apply.patch({ state: "switching", detail });
             this.apply.restoreUntaken(record);
             writeAtomic(launcherControlFile(record.requestFile, "trial"), {
               requestId: intent.requestId, target: intent.target, rollbackPointer: intent.rollbackPointer, previousEntry,
@@ -1983,7 +1984,10 @@ export class SelfUpdateService {
         this.saveNow(); intent = this.apply.current;
       }
       if (!intent || intent.state !== "ready") return refuse(409, "cannot-restart", "A launcher apply is already active");
-      try { await this.waitForLaunchSetup(intent); }
+      try {
+        await this.waitForLaunchSetup(intent);
+        if (intent.deploymentId) await this.protectedWork?.prepare(intent.deploymentId);
+      }
       catch (error) { this.failApply(error); return refuse(409, "cannot-restart", error instanceof Error ? error.message : String(error)); }
       if (this.apply.current?.requestId !== intent.requestId || this.apply.current.state !== "ready") {
         return refuse(409, "cannot-restart", "Update custody changed while waiting for stage launch setup");
@@ -1997,7 +2001,7 @@ export class SelfUpdateService {
         requestId: intent.requestId, target: intent.target, rollbackPointer: intent.rollbackPointer, previousEntry, state: "starting", at: intent.startedAt,
       });
       writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
-      this.apply.patch({ state: "switching", externalRestart: true, switchedAt: new Date(this.deps.now()).toISOString() });
+      this.apply.patch({ state: "switching", externalRestart: true });
     }
     try {
       if (this.deps.install) this.deps.install.run(action);

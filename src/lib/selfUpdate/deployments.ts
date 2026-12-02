@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import type { DeploymentWorkVerdict, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import type { ApplyIntent } from "./apply";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { readInventory, summarizeInventory } from "./protectedWorkInventory";
+import { compactWorkVerdict, readInventory, summarizeInventory } from "./protectedWorkInventory";
+import { readCompact, workAtDeadline } from "./protectedWorkStore";
 
 function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] {
   const file = join(directory, "deployments.json");
@@ -13,44 +13,27 @@ function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] 
   if (!Array.isArray(rows) || rows.some(row => typeof row.deploymentId !== "string" || typeof row.idempotencyKey !== "string")) throw new Error("The checkout deployment ledger is unreadable");
   return rows;
 }
-// Observations have their own writer. In particular a launcher rollback can
-// replace deployments.json while a successor is publishing a work verdict.
-export const workVerdictsFile = (dir: string) => join(dir, "protected-work.json");
-const workVerdicts = cachedJsonFile<Record<string, DeploymentWorkVerdict>>(raw => {
-  if (!raw) throw new Error("Protected-work verdict index is unavailable");
-  const index = JSON.parse(raw);
-  if (!index || typeof index !== "object" || Array.isArray(index)) throw new Error("Invalid protected-work verdict index");
-  return index;
-}, "self-update.protected-work");
-
-export function readWorkVerdicts(dir: string): Record<string, DeploymentWorkVerdict> {
-  const file = workVerdictsFile(dir);
-  return existsSync(file) ? workVerdicts.read(file) : {};
+function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdict, now: number | null) {
+  if (cut.state !== "observing") return compactWorkVerdict(cut);
+  let latest = readCompact(directory, id);
+  if (!latest) {
+    // Includes receipts written before the per-deployment compact files.
+    try { latest = summarizeInventory(readInventory(directory, id)); }
+    catch { /* The admission receipt still owns the deadline. */ }
+  }
+  const work = latest?.cutAt === cut.cutAt ? latest : cut;
+  return compactWorkVerdict(work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)
+    ? workAtDeadline(directory, id, work) : work);
 }
 
-/** The deadline is durable even while the observing Viewer is down. The next
-    observer materializes exactly this verdict from its last saved evidence. */
 export function checkoutDeployments(directory: string, now: number | null = Date.now()): ViewerDeploymentStatus[] {
-  const rows = storedCheckoutDeployments(directory);
-  if (!rows.some(row => row.protectedWork?.state === "observing")) return rows;
-  let index: Record<string, DeploymentWorkVerdict>;
-  try { index = readWorkVerdicts(directory); } catch { index = {}; }
-  return rows.map(row => {
+  return storedCheckoutDeployments(directory).map(row => {
     const cut = row.protectedWork;
-    if (cut?.state !== "observing") return row;
-    const latest = index[row.deploymentId];
-    const work = latest?.cutAt === cut.cutAt && latest.deadlineAt === cut.deadlineAt ? latest : cut;
-    if (work.state !== "observing" || now === null || now < Date.parse(work.deadlineAt)) return { ...row, protectedWork: work };
-    // The full inventory commits first. A crash before the compact write must
-    // not send a seat a stale decision at the deadline.
-    try {
-      const report = readInventory(directory, row.deploymentId);
-      if (report.cutAt !== cut.cutAt || report.deadlineAt !== cut.deadlineAt) throw new Error("Cut identity changed");
-      return { ...row, protectedWork: summarizeInventory({ ...report, settledAt: report.settledAt ?? report.deadlineAt }) };
-    } catch {
-      return { ...row, protectedWork: { ...work, state: "needs_decision", settledAt: work.deadlineAt,
-        inventoryError: "The durable cut inventory is unreadable" } };
-    }
+    if (!cut) return row;
+    // Named lookups, admission and pagination select by serving metadata.
+    // Only a receipt that actually gets returned needs its work file opened.
+    let verdict: DeploymentWorkVerdict | undefined;
+    return { ...row, get protectedWork() { return verdict ??= deploymentWork(directory, row.deploymentId, cut, now); } };
   });
 }
 export function checkoutDeploymentByIdempotencyKey(directory: string, idempotencyKey: string): ViewerDeploymentStatus | null {
@@ -68,7 +51,7 @@ export function saveCheckoutDeployment(directory: string, status: ViewerDeployme
   const rows = storedCheckoutDeployments(directory);
   const index = rows.findIndex(row => row.deploymentId === status.deploymentId);
   if (index < 0) rows.push(status);
-  else rows[index] = { ...status, ...(rows[index].protectedWork ? { protectedWork: rows[index].protectedWork } : {}) };
+  else rows[index] = { ...status, ...(rows[index].protectedWork && !status.protectedWork?.noRestart ? { protectedWork: rows[index].protectedWork } : {}) };
   writeJsonDurably(join(directory, "deployments.json"), rows, { space: 0 });
 }
 export function settleCheckoutDeployment(directory: string, intent: ApplyIntent): void {
@@ -78,7 +61,7 @@ export function settleCheckoutDeployment(directory: string, intent: ApplyIntent)
   const phase = intent.state === "done" ? "succeeded" : intent.state === "failed" ? intent.rolledBack ? "rolled-back" : "failed"
     : intent.state === "switching" ? "host-handoff" : "building";
   const terminal = ["done", "failed"].includes(intent.state);
-  const cut = !status.protectedWork && intent.protectedWork;
+  const cut = (!status.protectedWork || !status.protectedWork.noRestart && intent.protectedWork?.noRestart) && intent.protectedWork;
   if (!cut && status.phase === phase && status.terminal === terminal && status.error === (intent.detail ?? null)) return;
   saveCheckoutDeployment(directory, { ...status, ...(cut ? { protectedWork: cut } : {}), phase, terminal, error: intent.detail ?? null,
     updatedAt: new Date().toISOString(), revisionNumber: status.revisionNumber + 1 });

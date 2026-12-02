@@ -27,7 +27,8 @@ export function writeAtomic(file: string, value: unknown): void {
 }
 export class ApplyController {
   current: ApplyIntent | null = null;
-  constructor(private readonly directory: string, private readonly captureWork?: (id: string, mode: WorkCutMode) => DeploymentWorkVerdict) {
+  constructor(private readonly directory: string, private readonly captureWork?: (id: string, mode: WorkCutMode) => DeploymentWorkVerdict,
+    private readonly now: () => number = Date.now) {
     try { const value = JSON.parse(readFileSync(join(directory, "apply.json"), "utf8"));
       if (typeof value.requestId !== "string" || !/^[a-f0-9]{40}$/.test(value.target)) throw new Error("Invalid apply intent");
       this.current = value;
@@ -63,10 +64,11 @@ export class ApplyController {
       if (this.current.deploymentId && !this.current.protectedWork && this.captureWork) {
         patch = { ...patch, protectedWork: this.captureWork(this.current.deploymentId, "switch") };
       }
-      patch = { ...patch, switchedAt: this.current.switchedAt ?? patch.switchedAt ?? new Date().toISOString(),
-        switchDeadlineAt: this.current.switchDeadlineAt ?? switchDeadline({ ...this.current, ...patch }) };
+      const switchedAt = this.current.switchedAt ?? patch.switchedAt ?? new Date(this.now()).toISOString();
+      patch = { ...patch, switchedAt,
+        switchDeadlineAt: this.current.switchDeadlineAt ?? switchDeadline({ ...this.current, ...patch, switchedAt }) };
     }
-    if (this.captureWork && this.current.deploymentId && !this.current.protectedWork && !patch.protectedWork
+    if (this.captureWork && this.current.deploymentId && (!this.current.protectedWork || patch.admissionRefused) && !patch.protectedWork
       && (patch.state === "failed" || patch.state === "done")) {
       patch = { ...patch, protectedWork: this.captureWork(this.current.deploymentId, patch.state === "done" ? "unknown" : "no-restart") };
     }
@@ -89,13 +91,13 @@ export class ApplyController {
     if (existsSync(record.requestFile)) throw new Error("A launcher request is already pending");
     if (!autoGateId) writeDrain(join(this.directory, "auto-drain.json"), { id: intent.requestId, target: intent.target, since: intent.startedAt, until: Date.now() + 10 * 60_000, persistent: true });
     rmSync(`${record.requestFile}.result.json`, { force: true });
-    this.patch({ state: "switching", externalRestart: false, switchedAt: new Date().toISOString() });
+    this.patch({ state: "switching", externalRestart: false });
     try {
       publishLauncherRequest(record.requestFile, { requestId: intent.requestId, role: "relaunch", target: intent.target,
         rollbackPointer: intent.rollbackPointer, requestedAt: intent.startedAt, ...(autoGateId ? { autoGateId } : {}) });
     } catch (error) {
       this.restoreUntaken(record);
-      this.patch({ state: "failed", detail: "The launcher request could not be published" });
+      this.patch({ state: "failed", admissionRefused: true, detail: "The launcher request could not be published" });
       this.releaseAdmission(record, intent);
       throw error;
     }

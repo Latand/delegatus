@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { compactDeployment } from "@/lib/mcp/compactAnswers";
@@ -11,8 +11,9 @@ import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { ApplyController } from "./apply";
 import { checkoutDeployments, saveCheckoutDeployment } from "./deployments";
 import type { LauncherRecord } from "./launcher";
-import { CheckoutWorkObserver, type WorkEvidence } from "./protectedWork";
+import { CheckoutWorkObserver, deploymentHandoff, type WorkEvidence } from "./protectedWork";
 import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
+import { compactFile, pendingDirectory, pendingFile } from "./protectedWorkStore";
 import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 
 const start = Date.parse("2026-12-01T10:00:00Z");
@@ -54,8 +55,12 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
   const writer = reader();
   const status = (id: string) => checkoutDeployments(dir, clock.now).find(row => row.deploymentId === id)!;
   const inventory = (id: string): WorkInventory => JSON.parse(readFileSync(join(root, status(id).protectedWork!.inventory), "utf8"));
-  const deploy = (id: string, rollback = false) => {
-    const apply = new ApplyController(dir, (deployment, mode) => writer.capture(deployment, mode));
+  const dispatch = (id: string, observer = writer, afterCapture?: () => void) => {
+    const apply = new ApplyController(dir, (deployment, mode) => {
+      const verdict = observer.capture(deployment, mode);
+      if (mode === "switch") afterCapture?.();
+      return verdict;
+    }, () => clock.now);
     const revision = "a".repeat(40);
     saveCheckoutDeployment(dir, { deploymentId: id, idempotencyKey: id, requestedRevision: revision, revision, revisionNumber: 1,
       phase: "admitted", terminal: false, error: null, health: [], candidate: null, previous: null, owner: { pid: 1, startIdentity: "start" },
@@ -64,7 +69,13 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
       requestFile: join(dir, "request-install.json"), web: { state: "healthy", revision: "aaaaaaa" },
       runtimeHost: { state: "healthy", revision: "aaaaaaa" } } as LauncherRecord;
     apply.begin(launcher, revision, "seat", id);
-    apply.patch({ state: "switching", switchedAt: iso(clock.now) });
+    observer.prepare(id);
+    apply.send(launcher);
+    return { apply, launcher };
+  };
+  const deploy = (id: string, rollback = false) => {
+    const { apply, launcher } = dispatch(id);
+    deploymentHandoff(dir)!.close(true);
     const successor = new ApplyController(dir);
     const error = rollback ? { kind: "fell-back" as const, revision: "aaaaaaa", detail: "The candidate failed to start" } : null;
     expect(successor.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId, error } }, true, clock.now))
@@ -79,13 +90,16 @@ function fixture(hosts: CutIdentity[], clock = { now: start }) {
       reason: "viewer-restart", recordedAt: iso(clock.now), ...patch,
     }).obligation;
   };
-  return { hosts, clock, root, dir, cuts, record, evidence, writer, reader, status, inventory, deploy, stages,
+  return { hosts, clock, root, dir, cuts, dispatch, record, evidence, writer, reader, status, inventory, deploy, stages,
     deliver: (conversation: string, key: string) => deliveries.add(JSON.stringify([conversation, key])) };
 }
 
-test("a native switch with no interrupted turns carries an empty inventory through serving settlement", () => {
+test("a native switch with no interrupted turns carries an empty inventory through serving settlement", async () => {
   const f = fixture([]);
   f.deploy("checkout-empty");
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
   const receipt = f.status("checkout-empty");
   expect(receipt).toMatchObject({ phase: "succeeded", terminal: true,
     protectedWork: { state: "recovered", owed: 0, recovered: 0, givenUp: 0, items: [] } });
@@ -175,7 +189,10 @@ test("an agent and a pending replacement remain named with reasons and recovery 
   f.deploy("checkout-owed");
   f.clock.now++;
   f.record(1);
-  f.record(2, { stage, answeredBy: STAGE_CUT_RESOLUTION });
+  f.record(2, { stage, answeredBy: "its pipeline stage is already settled" });
+  attempt.state = "failed";
+  attempt.verdict = { status: "fail" };
+  attempt.completedAt = iso(f.clock.now);
   await initializeRecipientInterruptionIndex(f.cuts);
   attempt.restartRecovery = { bootId: "boot", requestedAt: iso(f.clock.now), lastRecordAt: null, replacementAttempt: 2 };
   run.attempts.push(replacement);
@@ -253,7 +270,7 @@ test("a confirmed replacement and a permanently refused continuation retain dist
   f.deploy("checkout-mixed");
   f.clock.now++;
   const refused = f.record(1);
-  interruptionObligationStore(f.cuts).update(refused.id, { state: "failed", resolution: "Recipient refused the continuation", resolvedAt: iso(f.clock.now) });
+  interruptionObligationStore(f.cuts).update(refused.id, { state: "failed", resolution: "Provider at worker.example.invalid refused the private project notes", resolvedAt: iso(f.clock.now) });
   f.record(2, { stage, answeredBy: STAGE_CUT_RESOLUTION });
   await initializeRecipientInterruptionIndex(f.cuts);
   const link = { bootId: "boot", requestedAt: iso(f.clock.now), lastRecordAt: null };
@@ -266,7 +283,7 @@ test("a confirmed replacement and a permanently refused continuation retain dist
   await reader.sample();
   expect(f.status("checkout-mixed")).toMatchObject({ phase: "succeeded", protectedWork: { state: "needs_decision", recovered: 1,
     owed: 0, givenUp: 1, items: [
-      { conversationId: host(1).conversationId, state: "given_up", owner: "structured startup", reason: "Recipient refused the continuation" },
+      { conversationId: host(1).conversationId, state: "given_up", owner: "structured startup", reason: "The interruption continuation failed" },
       { stage, state: "recovered", owner: "pipeline controller", reason: "Replacement attempt 2 received its turn" },
     ] } });
 });
@@ -286,9 +303,9 @@ test("a replacement observer in a new process resumes the saved census and exhau
   observer.stop();
   // Recover the durable detail write even if the previous Viewer exited before
   // publishing its compact verdict.
-  writeFileSync(join(f.dir, "protected-work.json"), "{}");
-  expect(checkoutDeployments(f.dir, start + PROTECTED_WORK_BUDGET_MS)[0].protectedWork)
-    .toMatchObject({ state: "needs_decision", recovered: 1, owed: 1 });
+  writeFileSync(join(f.dir, "protected-work.json"), "{corrupt");
+  writeFileSync(compactFile(f.dir, id), "{corrupt");
+  writeFileSync(pendingFile(f.dir, id), "{corrupt");
   const child = Bun.spawnSync([process.execPath, "-e", `
     const { CheckoutWorkObserver } = await import("./src/lib/selfUpdate/protectedWork");
     const dir = process.argv[1], now = Number(process.argv[2]);
@@ -301,6 +318,7 @@ test("a replacement observer in a new process resumes the saved census and exhau
     env: { ...process.env, HOME: f.root, XDG_CONFIG_HOME: f.root, LLV_STATE_DIR: dirname(f.dir), TMPDIR: f.root }, timeout: 10_000 });
   expect(child.stderr.toString()).toBe("");
   expect(child.exitCode).toBe(0);
+  expect(readdirSync(pendingDirectory(f.dir))).toEqual([]);
   expect(f.inventory(id)).toMatchObject({ settledAt: iso(start + PROTECTED_WORK_BUDGET_MS), rows: [
     { obligationId: recovered.id, state: "recovered" }, { obligationId: lost.id, state: "owed" },
   ] });
@@ -310,7 +328,8 @@ test("a replacement observer in a new process resumes the saved census and exhau
 test("a failed census is a decision, and a late observation cannot certify recovery", async () => {
   const f = fixture([host(1)]);
   const unreadable = f.reader({ ...f.evidence, capture() { throw Error("unavailable"); } });
-  expect(unreadable.capture("checkout-unreadable")).toMatchObject({ state: "needs_decision", inventoryError: expect.any(String) });
+  unreadable.prepare("checkout-unreadable");
+  expect(unreadable.capture("checkout-unreadable")).toMatchObject({ state: "observing", inventoryError: expect.any(String) });
   f.deploy("checkout-late");
   const late: WorkEvidence = { ...f.evidence, read() {
     f.clock.now += PROTECTED_WORK_BUDGET_MS;
@@ -334,4 +353,114 @@ test("a rollback keeps its original serving verdict and still settles its interr
   await reader.sample();
   expect(f.status("checkout-rollback")).toMatchObject({ phase: "rolled-back", terminal: true,
     error: "The candidate failed to start", protectedWork: { state: "recovered", recovered: 1 } });
+});
+
+test("a host admitted after dispatch joins the handoff even when the prepared census was empty", async () => {
+  const f = fixture([]);
+  const id = "checkout-late-launch";
+  const { apply, launcher } = f.dispatch(id);
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "observing", owed: 0 });
+  const handoff = deploymentHandoff(f.dir)!;
+  const cut = f.record(3);
+  handoff.onCut(cut);
+  handoff.close(true);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  apply.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } }, true, start);
+  await reader.sample();
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { state: "observing", owed: 1 } });
+  expect(f.inventory(id).rows).toMatchObject([{ conversationId: cut.conversationId, obligationId: cut.id }]);
+  f.deliver(cut.conversationId, cut.id);
+  await reader.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 1 });
+});
+
+test("a deadline read during a yielded sample commits the same inventory the seat can acknowledge", async () => {
+  const f = fixture(Array.from({ length: 9 }, (_, n) => host(n)));
+  const id = "checkout-yield";
+  f.deploy(id);
+  let reads = 0;
+  const observer = f.reader({ ...f.evidence, read() { reads++; return { state: "recovered", reason: "Delivered" }; } });
+  observer.start();
+  const sampling = observer.sample();
+  expect(reads).toBe(8);
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const atDeadline = f.status(id).protectedWork;
+  expect(atDeadline).toMatchObject({ state: "needs_decision", owed: 9 });
+  await sampling;
+  expect(f.status(id).protectedWork).toEqual(atDeadline);
+  expect(f.inventory(id).rows.filter(row => row.state === "owed")).toHaveLength(9);
+  expect(existsSync(pendingFile(f.dir, id))).toBe(false);
+});
+
+test("an explicitly untaken switch closes the cut before the original turns finish", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-untaken";
+  const { apply, launcher } = f.dispatch(id);
+  writeFileSync(launcher.requestFile + ".result.json", JSON.stringify({ requestId: apply.current!.requestId, state: "rejected" }));
+  expect(apply.observe(launcher, true, start)).toBe("failed");
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ noRestart: true, state: "recovered", owed: 0, items: [] });
+  expect(f.inventory(id).rows).toEqual([]);
+});
+
+test("cold observation selects outstanding markers independently of the serving ledger and old verdict index", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-pending";
+  f.deploy(id);
+  writeFileSync(join(f.dir, "deployments.json"), "{unavailable");
+  writeFileSync(join(f.dir, "protected-work.json"), "{unavailable");
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(JSON.parse(readFileSync(compactFile(f.dir, id), "utf8"))).toMatchObject({ state: "needs_decision", owed: 1 });
+  expect(readdirSync(pendingDirectory(f.dir))).toEqual([]);
+});
+
+test.each(["completed", "other turn", "unreadable"])("Claude terminal evidence at release stays bound to the captured turn (%s)", async outcome => {
+  const agent = { ...host(1), hostKey: "claude:worker" };
+  const f = fixture([agent]);
+  const id = "checkout-terminal";
+  f.dispatch(id);
+  const handoff = deploymentHandoff(f.dir)!;
+  if (outcome !== "unreadable") handoff.onCompletedTurn(agent.hostKey, agent.claimEpoch!, outcome === "completed" ? agent.turnRef! : "different");
+  handoff.close(true);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  expect(f.status(id).protectedWork).toMatchObject(outcome === "completed"
+    ? { state: "recovered", owed: 0, items: [] } : { state: "needs_decision", owed: 1 });
+});
+
+test("failed request publication preserves a no-restart receipt for the active turn", () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-unpublished";
+  const request = join(f.dir, "request-install.json");
+  expect(() => f.dispatch(id, f.writer, () => writeFileSync(request, '{"requestId":"other"}'))).toThrow();
+  expect(f.status(id)).toMatchObject({ phase: "failed", terminal: true,
+    protectedWork: { state: "recovered", noRestart: true, owed: 0 } });
+  expect(JSON.parse(readFileSync(request, "utf8"))).toEqual({ requestId: "other" });
+});
+
+test("slow unavailable evidence cannot spend the serving deadline", () => {
+  const f = fixture([]);
+  const id = "checkout-slow-census";
+  const slow = f.reader({ ...f.evidence, capture() {
+    f.clock.now += 11 * 60_000;
+    throw new Error("unavailable");
+  } });
+  const { apply, launcher } = f.dispatch(id, slow);
+  expect(Date.parse(apply.current!.switchedAt!)).toBe(f.clock.now);
+  expect(apply.current!.switchDeadlineAt).toBe(f.clock.now + 10 * 60_000);
+  expect(apply.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } }, true, f.clock.now + 1)).toBe("done");
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { state: "needs_decision", inventoryError: expect.any(String) } });
 });

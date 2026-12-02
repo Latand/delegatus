@@ -6,11 +6,11 @@ import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store"
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
 import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
-import { redactBounded } from "@/lib/monitor/redact";
+import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
   type InterruptionObligation } from "@/lib/runtime/interruptionObligations";
 import type { WorkEvidence, WorkObservation } from "./protectedWork";
-import type { CutIdentity, WorkRow } from "./protectedWorkInventory";
+import { dischargeReason, type CutIdentity, type WorkRow } from "./protectedWorkInventory";
 
 type EvidencePorts = {
   hosts(): CutIdentity[];
@@ -20,6 +20,7 @@ type EvidencePorts = {
   cuts(conversation: string): InterruptionObligation[];
   delivered(conversation: string, key: string): boolean;
   recognitionComplete(hostKey: string): boolean;
+  completed?(row: Readonly<WorkRow>): boolean;
   retained?(row: Readonly<WorkRow>): boolean;
 };
 
@@ -32,6 +33,12 @@ const durable: EvidencePorts = {
   delivered: (conversation, key) => {
     const receipt = agentRegistry().deliveryAdmissionForKey(conversation, key);
     return receipt.outcome === "admitted" && receipt.state === "delivered";
+  },
+  completed: row => {
+    if (!row.hostKey?.startsWith("claude:") || !row.turnRef) return false;
+    const record = readHostTurnRecord(row.hostKey.slice("claude:".length), { frames: false });
+    return record.state === "read" && record.turn?.turnId === row.turnRef
+      && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
   },
   retained: row => {
     if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
@@ -85,13 +92,8 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
   const attempt = attempts?.find(candidate => candidate.n === stage.attempt);
   if (!attempt || row.conversationId && attempt.conversationId !== row.conversationId) return null;
   const inWindow = (at?: string | null) => !!at && Date.parse(at) >= cutAt && Date.parse(at) < next;
-  if (inWindow(attempt.report?.at) || attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt reported its outcome");
   const delivered = (candidate: PipelineStageAttempt, key?: string) =>
     !!key && !!candidate.conversationId && ports.delivered(candidate.conversationId, key);
-  for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
-    const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
-    if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
-  }
   const link = attempt.restartRecovery;
   if (link?.replacementAttempt != null && inWindow(link.requestedAt)) {
     const successor = attempts?.find(candidate => candidate.n === link.replacementAttempt
@@ -99,8 +101,19 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     if (successor?.report || successor?.launchId && delivered(successor, `spawn_${successor.launchId}`)) {
       return recovered(`Replacement attempt ${successor.n} received its turn`);
     }
+    if (successor && ["failed", "skipped", "needs_decision"].includes(successor.state)) {
+      return givenUp(`Replacement attempt ${successor.n} ended ${successor.state} without confirmed delivery`);
+    }
+    if (lane?.state === "closed") return givenUp("The pipeline closed before the replacement received its turn");
     return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
   }
+  if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
+  for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
+    const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
+    if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
+  }
+  if (link && inWindow(link.requestedAt) && lane?.state !== "closed") return { watching: false, reason: "Awaiting the stage controller's replacement" };
+  if (attempt.state === "failed" || attempt.state === "skipped") return givenUp(`The interrupted attempt was ${attempt.state} without a report`);
   if (lane?.state === "closed" || attempt.state === "needs_decision") return givenUp("The stage controller requires an operator decision");
   return null;
 }
@@ -136,8 +149,12 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
   const cut = matching[0];
   if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
+  if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
+    || successor && row.hostKey && ports.recognitionComplete(row.hostKey) && ports.completed?.(row))) {
+    return { state: "not_interrupted", reason: "The captured turn completed before release" };
+  }
   if (!cut && row.watching && successor && row.hostKey && ports.recognitionComplete(row.hostKey)) {
-    return { state: "not_interrupted", reason: "Startup found no interruption for the idle predecessor" };
+    return { state: "not_interrupted", reason: "Startup found no interruption for the predecessor" };
   }
   if (!cut) return stage ?? { reason: row.obligationId ? "The bound interruption record is unavailable"
     : row.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn" };
@@ -146,18 +163,19 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   if (cut.state === "delivered" && !cut.resolution?.includes("compacted")) {
     return { ...identity, ...recovered("The interruption continuation was delivered") };
   }
-  if (cut.state === "failed") return { ...identity, ...givenUp(redactBounded(cut.resolution ?? "The interruption continuation failed", 160)) };
+  if (cut.state === "failed") return { ...identity, ...givenUp("The interruption continuation failed") };
   if (cut.state === "discharged") {
     if (cut.resolution === STAGE_CUT_RESOLUTION) return { ...identity, owner: "pipeline controller", reason: stage?.reason ?? "Awaiting the stage controller's replacement" };
     if (cut.resolution === REVIEWER_CUT_RESOLUTION) return { ...identity, owner: "review flow", reason: "Awaiting the review flow's replacement" };
-    if (["a newer message already resumed the conversation", "the captured merger turn settled", "its pipeline stage is already settled"].includes(cut.resolution ?? "")) {
+    if (cut.resolution === "its pipeline stage is already settled") return { ...identity, reason: stage?.reason ?? "The stage has no confirmed report or delivery" };
+    if (["a newer message already resumed the conversation", "the captured merger turn settled"].includes(cut.resolution ?? "")) {
       return { ...identity, ...recovered(cut.resolution!) };
     }
     if (cut.resolution === "a newer cut of this conversation owes its one continuation" || cut.resolution === "the checkout cut accounts for this predecessor") {
       return { ...identity, reason: cut.resolution };
     }
     // Discharge can mean expiration, an explicit stop or a superseded generation.
-    return { ...identity, ...givenUp(redactBounded(cut.resolution ?? "", 160) || "The recovery owner discharged the interruption") };
+    return { ...identity, ...givenUp(dischargeReason(cut.resolution)) };
   }
   if (ports.delivered(row.conversationId, cut.id)) return { ...identity, ...recovered("The interruption continuation was delivered") };
   if (cut.state === "delivered") return { ...identity, reason: "Delivery evidence was compacted before arrival could be confirmed" };
