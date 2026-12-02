@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { useModalLayer } from "@/components/modalLayer";
+import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 
 import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "./SeatTickBody";
 import { onSeatTickPanelRequest, takePendingSeatTickPanel } from "./openSeatTick";
@@ -34,7 +35,15 @@ import { Z } from "@/components/layers";
 
 const POPOVER_WIDTH = 320;
 
-export function SeatTickChip({ project, projectName, className = "" }: { project: string; projectName: string; className?: string }) {
+export function SeatTickChip({ project, projectName, className = "", carried = null, onOpenChange }: {
+  project: string;
+  projectName: string;
+  className?: string;
+  /** A summary that came with the caller's own read (the Legatus screen): the chip then makes no closed-state read or poll of its own. */
+  carried?: SeatTickSettingsAnswer | null;
+  /** Told when this chip's popover opens or closes, so a list can hold its order while one is open. */
+  onOpenChange?: (open: boolean) => void;
+}) {
   const { t } = useSeatLocale(project);
   /* WHICH project's popover is open, rather than whether one is: a project
      switch under an open popover would otherwise leave it describing the
@@ -42,7 +51,7 @@ export function SeatTickChip({ project, projectName, className = "" }: { project
   const [openFor, setOpenFor] = useState<string | null>(null);
   const open = openFor === project;
   const anchorRef = useRef<HTMLDivElement>(null);
-  const summary = useSeatTickSettings(project, true, "summary");
+  const summary = useSeatTickSettings(project, true, "summary", carried);
   const panel = useSeatTickSettings(project, open);
   // A refused move on the closed control opens this panel with its reason.
   // The next panel edit owns its own receipt and clears that earlier refusal.
@@ -57,6 +66,12 @@ export function SeatTickChip({ project, projectName, className = "" }: { project
   const read = open && panel.answer ? panelRead : summary;
   const now = Date.now();
   const reading = seatTickReading(read, now, t);
+
+  /* The list this chip stands in holds its order while the popover is open. */
+  useEffect(() => {
+    onOpenChange?.(open);
+    return () => { if (open) onOpenChange?.(false); };
+  }, [open, onOpenChange]);
 
   /* The board's tick notice card asks for this project's panel. A seat that was
      folded unfolds first, and this chip mounts with it: the request is claimed

@@ -24,9 +24,10 @@ Object.assign(globalThis, {
 });
 
 const { LegatusLoad, loadPercents, loadPlace } = await import("./LegatusSeatLines");
-const { OrchestratorGrid, orchestratorCardState, remoteBoardUrl, sortGridCards } = await import("./OrchestratorGrid");
+const { OrchestratorGrid, cardActivity, cardTickMinutes, orchestratorCardState, remoteBoardUrl, sortGridCards } = await import("./OrchestratorGrid");
 const { LegatusScreen } = await import("./LegatusScreen");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
+const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("@/components/orchestrator/openSeatTick");
 type LegatusOrchestratorCard = import("@/lib/orchestrator/legatusScreen").LegatusOrchestratorCard;
 type LegatusScreenRead = import("@/lib/orchestrator/legatusScreen").LegatusScreenRead;
 type FileEntry = import("@/lib/types").FileEntry;
@@ -40,6 +41,7 @@ let screenRead: LegatusScreenRead = { project: null, seat: null, pending: false,
 beforeEach(() => {
   calls.length = 0;
   resetDecisionSurfacesForTests();
+  resetPendingSeatTickPanel();
   startAnswer = () => Response.json({ project: "legatus:install-1" });
   screenRead = { project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] };
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -91,20 +93,212 @@ test("the gauge places a reading against the 75–85 % band, and a missing readi
   expect(loadPercents({ ramTotal: 100, ramAvailable: 50, swapTotal: 0, swapUsed: 0, capturedAt: "" })).toEqual({ cpu: null, ram: 50 });
 });
 
-test("a stalling orchestrator sorts first, this machine before others, and a remote card keeps its machine's word", () => {
+test("a card's state comes from its transcript on this machine and from its machine's word for a remote one", () => {
   expect(orchestratorCardState(card("a"), file("/sessions/a.jsonl", "stalled"))).toBe("stalled");
   expect(orchestratorCardState(card("a"), file("/sessions/a.jsonl", "live"))).toBe("working");
   expect(orchestratorCardState(card("a"), file("/sessions/a.jsonl", "idle", "running"))).toBe("waiting");
   expect(orchestratorCardState(card("a"), file("/sessions/a.jsonl", "idle", "done"))).toBe("done");
   expect(orchestratorCardState(card("a"), null)).toBe("done");
   expect(orchestratorCardState(card("r", { remote: true, state: "working" }), null)).toBe("working");
+});
+
+const MINUTE = 60_000;
+const T0 = Date.parse("2026-12-02T06:00:00.000Z");
+/** A summary answer as the settings route and the Legatus read carry it. */
+function tickOf(project: string, minutes: number | null, at = new Date(T0).toISOString()): LegatusOrchestratorCard["tick"] {
+  return {
+    view: "summary", project, changed: false, at, actor: { kind: "gateway", conversationId: null, project: null, seatEpoch: null },
+    settings: { project, enabled: minutes !== null, wakeIntervalMinutes: minutes, reason: null, monitorPrompt: null, until: null, updatedAt: at, setBy: null },
+    effective: { enabled: minutes !== null, wakeIntervalMinutes: minutes ?? 60, reason: null, monitorPrompt: null, until: null, isDefault: false, configured: true, lapsed: false, updatedAt: at },
+    defaults: { project, enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null },
+    defaultWakeIntervalMinutes: 60, monitorPromptLength: 0, cardText: null,
+    policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 },
+    state: null, stateError: null, lastRun: null, lastDelivery: null, journalError: "not read",
+  } as LegatusOrchestratorCard["tick"];
+}
+/** A seat on this machine: its tick, and the transcript whose last work was `minutes` before T0. */
+function seatOf(project: string, every: number | null, workedMinutesAgo: number | null) {
+  return {
+    card: card(project, { tick: tickOf(project, every) }),
+    file: workedMinutesAgo === null ? null : { ...file(`/sessions/${project}.jsonl`, "idle"), mtime: (T0 - workedMinutesAgo * MINUTE) / 1000 } as FileEntry,
+  };
+}
+const gridOf = (seats: Array<ReturnType<typeof seatOf>>, extra: LegatusOrchestratorCard[] = [], props: { phone?: boolean } = {}) => (
+  <div className="kb">
+    <OrchestratorGrid
+      cards={[...seats.map((seat) => seat.card), ...extra]}
+      files={seats.flatMap((seat) => seat.file ? [seat.file] : [])}
+      projectName={(project) => project}
+      needsByProject={new Map()}
+      onOpenProject={() => {}}
+      {...props}
+    />
+  </div>
+);
+const names = (host: HTMLElement) => [...host.querySelectorAll("[data-legatus-card]")].map((node) => node.getAttribute("data-legatus-card")!);
+const allButton = (host: HTMLElement) => host.querySelector("[data-legatus-grid-all]") as HTMLButtonElement | null;
+
+test("seats with the tick on come first, the shortest interval first; at one interval the most recently active; then the rest by activity, then name", () => {
+  const entry = (project: string, every: number | null, activity: number, over: Partial<LegatusOrchestratorCard> = {}) => ({
+    card: card(project, over), state: "waiting" as const, name: project, needs: 0, every, activity,
+  });
   const sorted = sortGridCards([
-    { card: card("w"), state: "working", name: "w", needs: 0 },
-    { card: card("r", { remote: true, machine: "PC" }), state: "working", name: "r", needs: 0 },
-    { card: card("s"), state: "stalled", name: "s", needs: 0 },
-    { card: card("d"), state: "done", name: "d", needs: 0 },
+    entry("off-new", null, 900),
+    entry("hour-old", 60, 100),
+    entry("five-old", 5, 100),
+    entry("off-old", null, 100),
+    entry("five-new", 5, 800),
+    /* A seat on another machine publishes no tick: it sorts by activity among the seats with none. */
+    entry("remote-mid", null, 500, { remote: true, machine: "PC" }),
+    entry("b-tie", null, 100),
+    entry("a-tie", null, 100),
+    entry("fifteen", 15, 1),
   ]);
-  expect(sorted.map((entry) => entry.name)).toEqual(["s", "w", "r", "d"]);
+  expect(sorted.map((item) => item.name)).toEqual(["five-new", "five-old", "fifteen", "hour-old", "off-new", "remote-mid", "a-tie", "b-tie", "off-old"]);
+  /* The state is not an ordering key: a stalled seat with its tick off stays among the seats with none. */
+  expect(sortGridCards([entry("stalled-off", null, 1), { ...entry("done-on", 30, 1), state: "done" as const }]).map((item) => item.name)).toEqual(["done-on", "stalled-off"]);
+});
+
+test("a card's tick facts are the effective reading the control uses: on at its interval, off or unread as none", () => {
+  expect(cardTickMinutes(card("a", { tick: tickOf("a", 5) }))).toBe(5);
+  expect(cardTickMinutes(card("a", { tick: tickOf("a", null) }))).toBeNull();
+  expect(cardTickMinutes(card("a"))).toBeNull();
+  expect(cardTickMinutes(card("r", { remote: true, machine: "PC", at: 5 }))).toBeNull();
+  expect(cardActivity(card("r", { remote: true, at: 1234 }), null)).toBe(1234);
+  expect(cardActivity(card("a"), { ...file("/sessions/a.jsonl", "idle"), mtime: 10, lastAgentWorkAt: 99_000 } as FileEntry)).toBe(99_000);
+  expect(cardActivity(card("a"), { ...file("/sessions/a.jsonl", "idle"), mtime: 10 } as FileEntry)).toBe(10_000);
+  expect(cardActivity(card("a"), file("/sessions/a.jsonl", "idle"))).toBe(0);
+});
+
+const mixed = () => [
+  seatOf("c-hour", 60, 5), seatOf("a-five-old", 5, 90), seatOf("b-five-new", 5, 2), seatOf("d-off-new", null, 1),
+  seatOf("e-fifteen", 15, 300), seatOf("f-off-old", null, 600), seatOf("g-off-none", null, null),
+];
+const remoteCard = card("repo-shared", { remote: true, machine: "PC", install: "install-pc", state: "working", url: null, path: null, conversationId: null, at: T0 - 30 * MINUTE });
+
+test("the grid shows the order: ticks by interval then recent activity, then the seats with no tick by activity, a remote seat among them", async () => {
+  const host = await render(gridOf(mixed(), [remoteCard]));
+  /* Four ticking seats fill the unmeasured row of four; the rest wait under «All N». */
+  expect(names(host)).toEqual(["b-five-new", "a-five-old", "e-fifteen", "c-hour"]);
+  await click(allButton(host));
+  expect(names(host)).toEqual(["b-five-new", "a-five-old", "e-fifteen", "c-hour", "d-off-new", "repo-shared", "f-off-old", "g-off-none"]);
+});
+
+test("phone: every seat with its tick on is visible at once and only the rest waits under «All N (M more)»", async () => {
+  const host = await render(gridOf(mixed(), [remoteCard], { phone: true }));
+  expect(names(host)).toEqual(["b-five-new", "a-five-old", "e-fifteen", "c-hour"]);
+  expect(allButton(host)!.textContent).toBe("All 8 (4 more)");
+  await click(allButton(host));
+  expect(names(host)).toHaveLength(8);
+  expect(allButton(host)!.textContent).toBe("Fewer");
+  await click(allButton(host));
+  expect(names(host)).toHaveLength(4);
+});
+
+test("phone: with no seat on a tick the first two cards show as before; with one, the first row is still filled; with all on, no «All N» at all", async () => {
+  const off = Array.from({ length: 5 }, (_, index) => seatOf(`off-${index}`, null, index + 1));
+  const none = await render(gridOf(off, [], { phone: true }));
+  expect(names(none)).toEqual(["off-0", "off-1"]);
+  expect(allButton(none)!.textContent).toBe("All 5 (3 more)");
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const one = await render(gridOf([seatOf("on", 30, 50), ...off], [], { phone: true }));
+  expect(names(one)).toEqual(["on", "off-0"]);
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const every = await render(gridOf(Array.from({ length: 7 }, (_, index) => seatOf(`on-${index}`, 10 + index, index)), [], { phone: true }));
+  expect(names(every)).toHaveLength(7);
+  expect(allButton(every)).toBeNull();
+});
+
+test("desktop: the same rule, and the first row stays filled when fewer seats are on a tick than the row holds", async () => {
+  const some = await render(gridOf([seatOf("on-1", 5, 1), seatOf("on-2", 5, 2), ...Array.from({ length: 4 }, (_, index) => seatOf(`off-${index}`, null, index + 3))]));
+  /* Four columns when the row has not been measured: two ticking seats, then two of the rest. */
+  expect(names(some)).toEqual(["on-1", "on-2", "off-0", "off-1"]);
+  expect(allButton(some)!.textContent).toBe("All 6 (2 more)");
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const many = await render(gridOf([...Array.from({ length: 6 }, (_, index) => seatOf(`on-${index}`, 5 + index, index)), seatOf("off", null, 1)]));
+  expect(names(many)).toHaveLength(6);
+  expect(allButton(many)!.textContent).toBe("All 7 (1 more)");
+});
+
+test("a card does not jump while its menu is open: the order is held, the cards stay live, and the new order arrives when it closes", async () => {
+  const seats = [seatOf("a", 5, 10), seatOf("b", 5, 20), seatOf("c", 30, 5)];
+  const host = await render(gridOf(seats));
+  expect(names(host)).toEqual(["a", "b", "c"]);
+  const menu = host.querySelector('[data-legatus-card="b"] [data-legatus-card-menu]');
+  await click(menu);
+  /* b worked just now, so it would lead its interval, but the open menu holds the order. */
+  const busier = [seatOf("a", 5, 10), { ...seatOf("b", 5, 0), file: { ...seats[1]!.file!, mtime: (T0 + MINUTE) / 1000 } }, seats[2]!];
+  await act(async () => { root!.render(gridOf(busier)); });
+  expect(names(host)).toEqual(["a", "b", "c"]);
+  await click(host.querySelector('[data-legatus-card="b"] [data-legatus-card-menu]'));
+  expect(names(host)).toEqual(["b", "a", "c"]);
+});
+
+test("«Fewer» stays while a card's menu or tick popover is open in the expanded grid", async () => {
+  const off = Array.from({ length: 6 }, (_, index) => seatOf(`off-${index}`, null, index + 1));
+  const host = await render(gridOf(off, [], { phone: true }));
+  await click(allButton(host));
+  const menu = () => host.querySelector('[data-legatus-card="off-1"] [data-legatus-card-menu]')!;
+  await click(menu());
+  expect(menu().getAttribute("aria-expanded")).toBe("true");
+  expect(names(host)).toHaveLength(6);
+  expect(allButton(host)?.textContent).toBe("Fewer");
+  await click(menu());
+  await act(async () => { requestSeatTickPanel("off-1"); });
+  expect(document.querySelector('[data-seat-tick-popover="off-1"]')).not.toBeNull();
+  expect(names(host)).toHaveLength(6);
+  expect(allButton(host)?.textContent).toBe("Fewer");
+});
+
+test("a tick popover asked for before the grid mounts opens over a grid that keeps its cards", async () => {
+  requestSeatTickPanel("off-1");
+  const host = await render(gridOf(Array.from({ length: 6 }, (_, index) => seatOf(`off-${index}`, null, index + 1)), [], { phone: true }));
+  expect(document.querySelector('[data-seat-tick-popover="off-1"]')).not.toBeNull();
+  expect(names(host)).toEqual(["off-0", "off-1"]);
+  expect(allButton(host)!.textContent).toBe("All 6 (4 more)");
+});
+
+test("a screen of thirty seats makes one read on opening and one per poll, and no settings request per card", async () => {
+  const timers: Array<{ fn: () => void; ms: number }> = [];
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  globalThis.setInterval = ((fn: () => void, ms: number) => { timers.push({ fn, ms }); return timers.length as unknown as ReturnType<typeof setInterval>; }) as unknown as typeof setInterval;
+  globalThis.clearInterval = (() => {}) as unknown as typeof clearInterval;
+  const settingsUrl = "/api/monitor/seat-tick/settings";
+  async function requestsFor(count: number): Promise<{ opening: number; settings: number; legatus: number }> {
+    screenRead = { project: null, seat: null, pending: false, owner: true, workers: null,
+      orchestrators: Array.from({ length: count }, (_, index) => card(`seat-${index}`, { path: null, tick: tickOf(`seat-${index}`, 5 + index) })) };
+    calls.length = 0;
+    timers.length = 0;
+    const host = await render(<LegatusScreen {...screenProps} />);
+    await until(() => host.querySelectorAll("[data-legatus-card]").length > 0);
+    await act(async () => { await Bun.sleep(20); });
+    const opening = calls.length;
+    /* One poll period of the longest cadence the chip ever had: the 60 s timers once, the screen's own 10 s timer six times. */
+    await act(async () => {
+      for (const timer of [...timers]) for (let tick = 0; tick < Math.floor(60_000 / timer.ms); tick += 1) timer.fn();
+      await Bun.sleep(20);
+    });
+    const result = { opening, settings: calls.filter((call) => call.url.startsWith(settingsUrl)).length, legatus: calls.filter((call) => call.url === "/api/legatus" && call.method === "GET").length };
+    await act(async () => { root?.unmount(); });
+    root = null;
+    return result;
+  }
+  try {
+    const small = await requestsFor(3);
+    const large = await requestsFor(30);
+    expect(large.settings).toBe(0);
+    expect(large.legatus).toBeGreaterThanOrEqual(1);
+    /* The request count does not grow with the cards shown. */
+    expect(large.opening).toBe(small.opening);
+    expect(large.legatus).toBe(small.legatus);
+  } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+  }
 });
 
 test("a remote board address keeps only http(s) and names the project in its hash", () => {
