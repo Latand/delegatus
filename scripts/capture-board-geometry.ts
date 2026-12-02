@@ -2945,7 +2945,7 @@ function readHeader() {
   const bar = (bars[0] as HTMLElement | undefined) ?? null;
   /* A row under the bar would be the header's second row: none may be drawn. */
   const extraRows = [...document.querySelectorAll(".kb > .reason-filter-row")].filter(visible).length;
-  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list], [data-needs-you-panel]";
+  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list]";
   const selector = "[data-bar-control], .btn, input[type=search], [data-account-switch-engine] > button, h1, [data-bar-group=status], [data-attention-count], [data-attention-filter]";
   const elements: Element[] = [];
   if (bar) for (const element of bar.querySelectorAll(selector)) {
@@ -3004,7 +3004,6 @@ function readHeader() {
   const shown = (query: string) => [...(bar?.querySelectorAll(query) ?? [])].some(visible);
   const chip = bar?.querySelector("[data-attention-count]") ?? null;
   const toast = document.querySelector("[data-attention-toast]");
-  const panel = document.querySelector("[data-needs-you-panel]");
   const last = controls.reduce<HeaderControl | null>((best, control) => (!best || control.rect.x + control.rect.w > best.rect.x + best.rect.w ? control : best), null);
   /* Whether a label of the panel toggles is drawn: the words stand while the row has room. */
   const labels = [...(bar?.querySelectorAll("[data-fit-label]") ?? [])].map(visible);
@@ -3027,7 +3026,6 @@ function readHeader() {
     name: bar?.querySelector("h1") ? rect(bar.querySelector("h1")!) : null,
     chip: chip && visible(chip) ? { rect: rect(chip), text: (chip as HTMLElement).innerText.replace(/\s+/g, " ").trim(), last: last?.name === named(chip), fill: getComputedStyle(chip).backgroundColor } : null,
     toast: toast && visible(toast) ? rect(toast) : null,
-    panel: panel && visible(panel) ? rect(panel) : null,
     labelsShown: labels.length > 0 && labels.every(Boolean),
     labelsHidden: labels.length > 0 && labels.every((label) => !label),
     texts: bar?.textContent?.replace(/\s+/g, " ").trim() ?? "",
@@ -3103,10 +3101,9 @@ function readOnTop(which: string) {
 }
 
 /* The widths the operator works at. The rail is open (248 px), so the bar is 2 006, 1 712, 1 192 and
-   752 px wide, and 320 px less with the needs-you panel docked beside the board. */
+   752 px wide. «Needs you» opens the Legatus screen (docs/design/legatus/build-plan.md, slice 4), so
+   no panel docks beside the board any more. */
 const HEADER_WIDTHS = [2254, 1960, 1440, 1000] as const;
-/* Below this the needs-you panel has no room to dock beside the board, so the frame has no docked state. */
-const HEADER_DOCK_MIN = 1300;
 
 /**
  * BOARD_CAPTURE_CASE=header. The matrix is long, so `HEADER_WIDTHS=2254,1960`
@@ -3166,28 +3163,23 @@ async function headerMain(): Promise<void> {
     browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 
     const barSelector = "[data-kanban-board] header.bar";
-    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((colorScheme) =>
-      (width >= HEADER_DOCK_MIN ? (["closed", "docked"] as const) : (["closed"] as const)).map((panel) => ({ width, lang, colorScheme, panel })))));
-    for (const { width, lang, colorScheme, panel } of cases) {
-      const tag = `${width}-${lang}-${colorScheme}${panel === "docked" ? "-docked" : ""}`;
+    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((colorScheme) => ({ width, lang, colorScheme }))));
+    for (const { width, lang, colorScheme } of cases) {
+      const tag = `${width}-${lang}-${colorScheme}`;
       const shot = (state: string) => path.join(frames, `header-${tag}${state}.png`);
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme, reducedMotion: "reduce" });
       const entry: Record<string, unknown> = {};
       report[tag] = entry;
       try {
         await context.addInitScript(seedInit);
-        await context.addInitScript(({ lang: value, panel: state }: { lang: string; panel: string }) => {
-          localStorage.setItem("llv_lang", value);
-          localStorage.setItem("llvNeedsYouPanel", state === "docked" ? "open" : "closed");
-          localStorage.setItem("llvNeedsYouPlacement", "docked");
-        }, { lang, panel });
+        await context.addInitScript((value: string) => { localStorage.setItem("llv_lang", value); }, lang);
         const page = await context.newPage();
         /* The language is the operator's setting on the server, which a page adopts on load: answer
            it with this frame's language so one frame's choice never carries into the next. */
         await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
         await page.goto(`${baseUrl}/#p=${encodeURIComponent(project)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
         await page.waitForSelector(barSelector, { timeout: 120_000 });
-        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? "") || document.querySelector("[data-needs-you-panel] li, [data-needs-you-panel] button") !== null, undefined, { timeout: 60_000 }).catch(() => {});
+        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? ""), undefined, { timeout: 60_000 }).catch(() => {});
         await page.waitForTimeout(3_000);
         /* The first-run telemetry notice sits over the board's foot in a fresh home; it is not the header's. */
         await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
@@ -3224,22 +3216,17 @@ async function headerMain(): Promise<void> {
         must(reading.fit !== null, `${tag}: the bar carries no data-fit`);
         must(fit.includes("accounts") ? row.accounts === 0 : row.accounts === 2, `${tag}: ${row.accounts} account switches in the row at fit [${fit.join(" ")}]`);
         must(fit.includes("labels") ? reading.labelsHidden : reading.labelsShown, `${tag}: the panel toggles' words do not follow fit [${fit.join(" ")}]`);
-        /* The needs-you chip is the row's last item, in the flow; with the panel docked it leaves the row. */
-        if (panel === "docked") {
-          must(reading.panel !== null, `${tag}: the needs-you panel is not docked`);
-          must(reading.chip === null, `${tag}: the chip stays in the row beside the docked panel`);
-        } else {
-          must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
-          must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
-          must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
-        }
+        /* The needs-you chip is the row's last item, in the flow. */
+        must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
+        must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
+        must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
         must(reading.toast === null || (reading.bar !== null && reading.toast.y >= reading.bar.y + reading.bar.h + 4), `${tag}: the toast starts at y ${reading.toast?.y}, on the bar`);
         console.log(`${tag}: fit=[${fit.join(" ")}] bar=${reading.bar?.w.toFixed(0)}×${reading.bar?.h.toFixed(0)} overlaps=${reading.overlaps.length} truncated=${reading.truncated.length} covered=${reading.covered.length}`);
         /* A control another one covers takes no click: the frame is recorded and the menus are not driven. */
         if (rowOnly || reading.covered.length || !row.more) continue;
 
         /* The chip is drawn after ⋯, so a real Tab from ⋯ lands on it before anything in the board. */
-        if (panel === "closed") {
+        {
           await page.focus(`${barSelector} [data-bar-more]`);
           await page.keyboard.press("Tab");
           const tabAfterMore = await page.evaluate(() => {
@@ -3388,19 +3375,6 @@ async function headerMain(): Promise<void> {
         await page.waitForTimeout(200);
         must(await page.locator("[data-bar-recent-list]").count() === 0, `${tag}: the recent agents' list stays open after a press outside it`);
 
-        /* Where the needs-you panel has no room to dock it hangs from the chip, over the board: the chip
-           is in the row's flow, so its panel must still be the topmost paint and inside the window. */
-        if (width < HEADER_DOCK_MIN) {
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { timeout: 10_000 });
-          await page.waitForTimeout(400);
-          await page.mouse.move(1, 880);
-          entry.floatingPanel = await surface("the floating needs-you panel", "[data-needs-you-panel]");
-          clean(`${tag} needs-you panel floating`, await page.evaluate(readHeader));
-          await page.screenshot({ path: shot("-needs-you"), clip: { x: 0, y: 0, width, height: 520 } });
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { state: "detached", timeout: 10_000 }).catch(() => {});
-        }
       } catch (error) {
         entry.error = String(error);
         must(false, `${tag}: ${String(error)}`);
@@ -7791,7 +7765,9 @@ async function selfUpdateAutoMain(): Promise<void> {
         await openDialog();
         checkKept(`${tag}-reloaded`, await measure());
         await shot(page, `${tag}-reloaded`);
-        /* The standing Needs-you control carries the same decision; neither choice is submitted. */
+        /* «Needs you» lists the decision as a row of its own (the Legatus column on the desktop, its
+           sheet on the phone; docs/design/legatus/build-plan.md, slice 4), and the row opens the same
+           decision in the update dialog. Neither choice is submitted. */
         current = snapshot;
         if (width === 390) {
           // A hash change alone keeps the page, and with it the open dialog.
@@ -7802,22 +7778,20 @@ async function selfUpdateAutoMain(): Promise<void> {
           await page.goto(`${baseUrl}/`);
           await page.locator("[data-attention-island] > button").first().click();
         }
-        const fold = page.locator('[data-needs-you-fold="Delegatus"]');
-        if (await fold.count() && await fold.getAttribute("aria-expanded") === "false") await fold.click();
-        const choice = page.locator('[data-auto-drain-decision="drain-example"]').first();
-        await choice.waitFor({ state: "visible", timeout: 30_000 });
-        await choice.scrollIntoViewIfNeeded();
-        const choices = await choice.evaluate((element) => {
+        const waitRow = page.locator('[data-legatus-wait="update"]').first();
+        await waitRow.waitFor({ state: "visible", timeout: 30_000 });
+        await waitRow.scrollIntoViewIfNeeded();
+        const row = await waitRow.evaluate((element) => {
           const box = element.getBoundingClientRect();
-          const rows = [...element.querySelectorAll("li")].map((row) => row.textContent ?? "");
-          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, rows, text: element.textContent ?? "",
-            choices: [...element.querySelectorAll("button")].map((button) => button.getBoundingClientRect().height) };
+          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, height: box.height, text: element.textContent ?? "" };
         });
-        report.frames[`${tag}-needs-you`] = choices;
-        if (choices.overflow > 1 || opaque.test(choices.text) || choices.rows.length !== 5 || new Set(choices.rows).size !== 5
-          || choices.choices.length !== 2 || choices.choices.some((size) => size < 44)) report.failures.push(`${tag}: Needs-you decision is unreadable`);
-        if (width === 390 && (choices.left < 12 || choices.right > 378)) report.failures.push(`${tag}: Needs-you decision runs to the screen edge`);
+        report.frames[`${tag}-needs-you`] = row;
+        if (row.overflow > 1 || opaque.test(row.text) || row.height < 44) report.failures.push(`${tag}: the Needs-you row of the decision is unreadable`);
+        if (width === 390 && (row.left < 12 || row.right > 378)) report.failures.push(`${tag}: the Needs-you row of the decision runs to the screen edge`);
         await shot(page, `${tag}-needs-you`);
+        await waitRow.click();
+        await page.waitForSelector('[data-self-update-dialog] [data-auto-drain-decision="drain-example"]', { timeout: 30_000 });
+        await shot(page, `${tag}-needs-you-opened`);
       }
       await context.close();
     }
