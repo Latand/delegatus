@@ -8929,8 +8929,11 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
       }).catch(() => false);
       // Refused before any write: the owner's next message can name the project.
       // A project the target itself names wrongly is a settings fault, not a question.
-      if (!(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required"))
-        await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code).catch(() => false);
+      const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
+        ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code).catch(() => null) : null;
+      // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
+      if (remembered?.replaced && error instanceof McpToolRefusal)
+        error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
     }
     throw error;
   }

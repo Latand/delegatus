@@ -52984,7 +52984,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
 });
 
 describe("relay target project choice in the relay card", () => {
-  browserTest("a target's project select, its hint and its grant warning at 390 and 1440, light and dark, uk", async () => {
+  browserTest("a target's project select, its hint and its grant warning at 390, 768 and 1440, light and dark, en and uk", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-project");
     fs.mkdirSync(out, { recursive: true });
     const assetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-project-browser-"));
@@ -52992,11 +52992,18 @@ describe("relay target project choice in the relay card", () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-    const lang = "uk" as const;
-    const combos = ([390, 1440] as const).flatMap(width => (["light", "dark"] as const).map(scheme => ({ width, scheme })));
+    // Invented projects and bots per language; a long project name tests the select's width.
+    const names = {
+      uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+      en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
+        targets: ["Support bot", "Sales bot", "Old bot"] },
+    } as const;
+    const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
+      .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
     const readings: Record<string, unknown>[] = [];
     try {
-      for (const { width, scheme } of combos) {
+      for (const { lang, width, scheme } of combos) {
         const phone = width <= 440;
         const context = await browser.newContext({
           viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
@@ -53007,12 +53014,11 @@ describe("relay target project choice in the relay card", () => {
         page.on("pageerror", error => errors.push(error.message));
         try {
           await page.clock.install({ time: new Date("2026-12-02T08:00:00.000Z") });
-          await context.addInitScript(({ lang }) => {
+          await context.addInitScript(({ lang, words }) => {
             localStorage.setItem("llv_lang", lang);
-            // Invented projects and bots; a long name tests the select's width.
             const projects = [
-              { project: "repo-atlas", label: "Атлас" },
-              { project: "repo-beacon", label: "Маяк — довга назва проєкту для перевірки ширини" },
+              { project: "repo-atlas", label: words.atlas },
+              { project: "repo-beacon", label: words.beacon },
             ];
             const settings: Record<string, { project: string | null; grantStatus: string }> = {
               unset: { project: null, grantStatus: "none" },
@@ -53024,10 +53030,10 @@ describe("relay target project choice in the relay card", () => {
               model: "opus", effort: null, concurrency: 1, hardCapMinutes: 30, ...settings[id],
             });
             const relay = {
-              id: "relay", origin: "https://relay.example", name: "Ретранслятор", description: "",
-              owner: { namespace: "telegram", id: "owner", display_name: "Власник", handle: null },
+              id: "relay", origin: "https://relay.example", name: words.relay, description: "",
+              owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
               pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
-              targets: [target("unset", "Бот підтримки"), target("granted", "Бот продажів"), target("retired", "Старий бот")],
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
             };
             const writes: string[] = [];
             const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -53045,7 +53051,7 @@ describe("relay target project choice in the relay card", () => {
               if (url.pathname === "/api/external-relay/trusted-requesters") {
                 const id = url.searchParams.get("target") ?? "";
                 const own = relay.targets.find(item => item.id === id)!;
-                const entries = id === "unset" ? [] : [{ id: "owner", label: "Власник", kind: "paired-owner", tier: "owner",
+                const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
                   project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
                 return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
                   entries, pending: null, otherSession: null, history: [] });
@@ -53058,7 +53064,7 @@ describe("relay target project choice in the relay card", () => {
                 relayFetch(new URL(String(input), location.origin), init) ?? next(input, init)) as typeof fetch;
             } });
             Object.assign(window, { relayProjectWrites: () => writes });
-          }, { lang });
+          }, { lang, words: names[lang] });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
@@ -53071,7 +53077,7 @@ describe("relay target project choice in the relay card", () => {
             const select = row.locator("[data-external-relay-project]");
             await select.waitFor();
             expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? "Атлас" : "repo-retired");
+              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : "repo-retired");
             expect(await row.locator("[data-external-relay-project-grants]").count()).toBe(id === "unset" ? 0 : 1);
             await row.scrollIntoViewIfNeeded();
             const geometry = await row.evaluate((element, phone) => {
