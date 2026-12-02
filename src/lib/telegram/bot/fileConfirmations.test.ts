@@ -25,6 +25,9 @@ test.each(["pending", "sent"])("a real process restart cannot approve or replay 
   const directory = fs.mkdtempSync(path.join(root, "restart-"));
   const first = await child(directory, mode);
   expect(first.state).toBe(mode);
+  if (mode === "sent") {
+    expect(await child(directory, "resend")).toEqual({ messageIds: [101], alreadySent: false, sends: 1 });
+  }
   const replay = await child(directory, "replay", first.id, first.digest);
   expect(replay).toMatchObject({ code: "confirmation_invalid", sends: 0 });
   const db = new Database(path.join(directory, "state/telegram/bot.sqlite"));
@@ -36,14 +39,15 @@ test.each(["pending", "sent"])("a real process restart cannot approve or replay 
   expect(await child(directory, "replay", first.id, first.digest)).toMatchObject({ code: "confirmation_invalid", state: "unavailable", sends: 0 });
 });
 
+const snapshot = { kind: "document" as const, botId: "fixture-bot", chatId: "-1000000000101", chatTitle: "Fixture reports", topicId: null,
+  options: { conversationId: null, clientRequestId: "fixture", chat: "-1000000000101", topicId: null, replyToMessageId: null, format: "plain" as const, silent: false },
+  files: [{ path: "/sandbox/report.md", resolvedPath: "/sandbox/report.md", filename: "report.md", sha256: "a".repeat(64), bytes: 10 }], reasons: [{ code: "document_secret" as const, reason: "Secret detector" }] };
+
 test("pending authority and audit storage are bounded; expiration releases pending capacity", () => {
   const directory = fs.mkdtempSync(path.join(root, "bounds-"));
   const store = new TelegramBotStore(path.join(directory, "bot.sqlite"));
   let now = Date.parse("2026-10-22T12:00:00Z"), sequence = 0;
   const confirmations = new FileSendConfirmations(() => store, () => new Date(now), () => `fixture-${++sequence}`);
-  const snapshot = { kind: "document" as const, botId: "fixture-bot", chatId: "-1000000000101", chatTitle: "Fixture reports", topicId: null,
-    options: { conversationId: null, clientRequestId: "fixture", chat: "-1000000000101", topicId: null, replyToMessageId: null, format: "plain" as const, silent: false },
-    files: [{ path: "/sandbox/report.md", resolvedPath: "/sandbox/report.md", filename: "report.md", sha256: "a".repeat(64), bytes: 10 }], reasons: [{ code: "document_secret" as const, reason: "Secret detector" }] };
   try {
     expect(() => confirmations.request({ ...snapshot, options: { ...snapshot.options, clientRequestId: "x".repeat(128_001) } })).toThrow("confirmation");
     for (let i = 0; i < 128; i++) confirmations.request(snapshot);
@@ -57,6 +61,27 @@ test("pending authority and audit storage are bounded; expiration releases pendi
   } finally { store.close(); }
 });
 
+
+test("approving a digest at capacity evicts the oldest grant", async () => {
+  const directory = fs.mkdtempSync(path.join(root, "approval-cap-"));
+  const store = new TelegramBotStore(path.join(directory, "bot.sqlite"));
+  try {
+    const confirmations = new FileSendConfirmations(() => store, () => new Date("2026-10-22T12:00:00Z"), () => "at-capacity");
+    const { id } = confirmations.request(snapshot);
+    const { digest } = confirmations.read(id);
+    store.postingState(db => db.transaction(() => {
+      const insert = db.query("INSERT INTO file_send_approvals(digest,warning_scope,approved_by) VALUES(?,?,?)");
+      for (let i = 0; i < 256; i++) insert.run(String(i), "prior-scope", "owner");
+    })());
+    await confirmations.decide(id, digest, true, () => "owner", async (_kind, _options, approval) => {
+      approval.authorize(true);
+      return { messageIds: [1] };
+    });
+    expect(confirmations.isOwnerApproved("0", "prior-scope")).toBe(false);
+    expect(confirmations.isOwnerApproved("1", "prior-scope")).toBe(true);
+    expect(store.postingState(db => db.query("SELECT COUNT(*) AS n FROM file_send_approvals").get())).toEqual({ n: 256 });
+  } finally { store.close(); }
+});
 
 test("only an exact app confirmation path crosses the MCP and transcript link boundary", () => {
   const valid = { id: "fixture-id", url: "/telegram-file-confirmation?id=fixture-id", expiresAt: "2026-10-22T12:10:00.000Z" };

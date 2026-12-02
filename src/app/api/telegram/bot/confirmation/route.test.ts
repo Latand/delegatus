@@ -112,6 +112,10 @@ test.each(["document", "media"] as const)("only the paired owner approves %s; a 
   expect(transport.callsOf(method)).toHaveLength(1);
   expect(transport.callsOf(method)[0]!.params).toMatchObject({ chat_id: CHAT.id, message_thread_id: 7 });
   expect((await POST(request("POST", decision))).status).toBe(409);
+  if (kind === "document") {
+    const approvals = service["store"]().postingState(db => db.query("SELECT digest, approved_by FROM file_send_approvals").all());
+    expect(approvals).toEqual([{ digest: view.digest, approved_by: ownerMember().id }]);
+  }
 });
 
 /* What the owner page is told when the browser cannot confirm yet: the first missing step, and nothing leaves. */
@@ -197,7 +201,7 @@ test("a revoked owner is refused after the body wait", async () => {
 });
 
 test("owner revocation while the bot checks rights prevents the file transport", async () => {
-  const { view } = await pending();
+  const { view, input } = await pending();
   service["store"]().postingState(db => db.query("DELETE FROM chat_bots").run());
   let checked = false;
   transport.handlers.getChatMember = () => {
@@ -208,6 +212,8 @@ test("owner revocation while the bot checks rights prevents the file transport",
   const response = await POST(request("POST", { id: view.id, digest: view.digest, approve: true }));
   expect(checked).toBe(true);
   expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403, body: { code: "forbidden" } });
+  const retry = await agentPOST(request("POST", { ...input, clientRequestId: "after-revocation" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "A".repeat(43) }));
+  expect(await retry.json()).toMatchObject({ code: "document_forbidden_path", confirmation: { id: expect.any(String) } });
   expect(transport.callsOf("sendDocument")).toHaveLength(0);
 });
 
