@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
@@ -35,13 +35,15 @@ export function remoteAddress(raw: string) {
   const https = new URL("https://" + (github ? "github.com" : host) + address.pathname);
   if (address.protocol === "https:") https.port = address.port;
   const slug = address.pathname.slice(1).replace(/\.git$/iu, "");
-  return { url: scp ? scp[1].split("@")[0] + "@" + host + ":" + scp[2] : address.href, https: https.href, github, slug };
+  return { url: scp ? scp[1].split("@")[0] + "@" + host + ":" + scp[2] : address.href, https: https.href, github, slug,
+    ssh: address.protocol === "ssh:" ? { host, port: address.port, user: address.username } : null };
 }
 
 interface Output { code: number | null; text: string }
 /** A single clock covers transport helpers, both privacy checks and CAS retries.
     Child stderr may contain credentials or a private path. Never persist it. */
 export class ProfileTransport {
+  private sshConfig?: { url: string; text: string };
   constructor(readonly directory: string, readonly deadline: number) {}
 
   async command(executable: string, args: string[], env: NodeJS.ProcessEnv, cwd = this.directory): Promise<Output> {
@@ -98,6 +100,22 @@ export class ProfileTransport {
 
   async visibility(storage: RemoteStorage): Promise<RemoteStorage["visibility"]> {
     const address = remoteAddress(storage.url);
+    if (address.ssh) {
+      const { host, port, user } = address.ssh;
+      const config = await this.command("ssh", ["-G", ...(port ? ["-p", port] : []), ...(user ? ["-l", user] : []), host], process.env);
+      const options = config.text.split(/\r?\n/u);
+      if (config.code !== 0 || !options.includes("hostname " + host) || !options.includes("port " + (port || "22"))
+        || !options.includes("user " + (user || os.userInfo().username))
+        || options.some(line => /^proxy(?:command|jump) (?!none$)/u.test(line))) throw failure("remote_rewritten");
+      // Keep the identities and host-key policy from this lookup. SSH will
+      // read only these options when Git connects to the literal destination.
+      const settings = options.filter(line => /^(?:identitiesonly|stricthostkeychecking|hostkeyalias|userknownhostsfile|globalknownhostsfile) /u.test(line));
+      for (const line of options) {
+        const identity = /^(identityfile|certificatefile|identityagent) (.+)$/u.exec(line);
+        if (identity) settings.push(identity[1] + " " + JSON.stringify(identity[2]));
+      }
+      this.sshConfig = { url: storage.url, text: settings.join("\n") + "\n" };
+    }
     if (await this.anonymousRead(address.https)) throw failure("remote_public");
     if (address.github) {
       if (!await this.forgePrivate(address.slug)) throw failure("remote_public");
@@ -109,22 +127,52 @@ export class ProfileTransport {
 
   /** Restrict protocol and refuse destination rewrites, except the publisher's
       authenticated spelling of the very same repository. */
-  async transport(url: string, args: string[], beforePush?: () => Promise<void>) {
+  private async transport(url: string, args: string[], refspec: string[], beforePush?: () => Promise<void>) {
     const address = remoteAddress(url);
     const env: NodeJS.ProcessEnv = { ...process.env, ...engineForgeWriteEnv(), GIT_ALLOW_PROTOCOL: "https:ssh",
       GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull };
     for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
       "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE"]) delete env[key];
-    const prefix = ["--git-dir", this.directory, "-c", "core.hooksPath=" + os.devNull, "-c", "http.followRedirects=false",
-      "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "remote.profile-endpoint.url=" + url,
-      "-c", "remote.profile-endpoint.mirror=false", "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no", "-c", "fetch.recurseSubmodules=false"];
-    const resolved = await this.command("git", [...prefix, "remote", "get-url",
+    const resolved = await this.command("git", ["--git-dir", this.directory, "-c", "remote.profile-endpoint.url=" + url, "remote", "get-url",
       ...(beforePush ? ["--push"] : []), "--all", "profile-endpoint"], env);
     const appUrl = FORGE_PUSH_BASE + "/" + address.slug;
     if (resolved.code !== 0 || (resolved.text !== url && !(beforePush && address.github && [appUrl, appUrl + ".git"].includes(resolved.text))))
       throw failure("remote_rewritten");
-    await beforePush?.();
-    return this.command("git", [...prefix, ...args], env);
+    // Only authentication settings cross into the transfer repository. The
+    // checked URL is literal there even if an include, pushurl or rewrite
+    // changes while the pending push is being recorded.
+    const credentials = await this.command("git", ["--git-dir", this.directory, "config", "--null", "--get-regexp", "^credential\\."], env);
+    if (credentials.code !== 0 && credentials.code !== 1) throw failure("remote_command_unavailable");
+    const pinned: NodeJS.ProcessEnv = { ...env };
+    for (const key of Object.keys(pinned)) {
+      if (key.startsWith("GIT_") && !["GIT_ASKPASS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"].includes(key)) delete pinned[key];
+    }
+    Object.assign(pinned, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_ALLOW_PROTOCOL: "https:ssh",
+      GIT_TERMINAL_PROMPT: "0", GIT_SSH_VARIANT: "ssh",
+      GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull });
+    const entries = credentials.text.split("\0").filter(Boolean);
+    pinned.GIT_CONFIG_COUNT = String(entries.length);
+    entries.forEach((entry, index) => {
+      const split = entry.indexOf("\n");
+      pinned["GIT_CONFIG_KEY_" + index] = split < 0 ? entry : entry.slice(0, split);
+      pinned["GIT_CONFIG_VALUE_" + index] = split < 0 ? "true" : entry.slice(split + 1);
+    });
+    const directory = await mkdtemp(path.join(os.tmpdir(), "profile-transfer-"));
+    try {
+      const init = await this.command("git", ["init", "--bare", "--template=", "--object-format=sha1", "."], pinned, directory);
+      if (init.code !== 0) throw failure("remote_command_unavailable");
+      pinned.GIT_OBJECT_DIRECTORY = path.join(this.directory, "objects");
+      if (address.ssh) {
+        if (this.sshConfig?.url !== url) throw failure("visibility_unknown");
+        pinned.LLV_PROFILE_SSH_CONFIG = path.join(directory, "ssh-config");
+        await writeFile(pinned.LLV_PROFILE_SSH_CONFIG, this.sshConfig.text, { mode: 0o600, flag: "wx" });
+        pinned.GIT_SSH_COMMAND = 'ssh -F "$LLV_PROFILE_SSH_CONFIG" -o BatchMode=yes';
+      }
+      await beforePush?.();
+      return await this.command("git", ["--git-dir", directory, "-c", "core.hooksPath=" + os.devNull,
+        "-c", "http.followRedirects=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+        ...args, "--", resolved.text, ...refspec], pinned, directory);
+    } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
   private local(args: string[]) {
@@ -149,15 +197,15 @@ export class ProfileTransport {
   }
 
   async fetchHead(url: string, retained: string | null) {
-    let refs = await this.transport(url, ["ls-remote", "--", "profile-endpoint", PROFILE_REF]);
+    let refs = await this.transport(url, ["ls-remote"], [PROFILE_REF]);
     // An absent main is empty only if there are no other refs either.
-    if (refs.code === 0 && !refs.text) refs = await this.transport(url, ["ls-remote", "--", "profile-endpoint"]);
+    if (refs.code === 0 && !refs.text) refs = await this.transport(url, ["ls-remote"], []);
     if (refs.code !== 0) throw failure("remote_unreachable");
     if (!refs.text) return null;
     const head = refs.text.split("\n").map(line => line.split("\t")).find(([, ref]) => ref === PROFILE_REF)?.[0];
     if (!head || !objectId.test(head)) throw failure("not_profile_repository");
     if (retained === head) return head;
-    const fetch = await this.transport(url, ["fetch", "--no-tags", "--no-write-fetch-head", "--", "profile-endpoint", head]);
+    const fetch = await this.transport(url, ["fetch", "--no-tags", "--no-write-fetch-head"], [head]);
     if (fetch.code !== 0) throw failure("remote_fetch_failed");
     const manifest = await this.local(["show", head + ":profile.json"]);
     if (manifest.code !== 0) throw failure("not_profile_repository");
@@ -193,7 +241,14 @@ export class ProfileTransport {
     };
     // A move changes the path but keeps its rule id.
     const incoming = new Set((await paths(remote)).map(file => path.posix.basename(file)));
-    if ((await paths(local)).some(file => incoming.has(path.posix.basename(file)))) throw failure("profile_merge_required");
+    for (const file of await paths(local)) {
+      if (!incoming.has(path.posix.basename(file))) continue;
+      if (file === "profile.json") {
+        const manifest = await this.local(["diff", "--quiet", remote, local, "--", file]);
+        if (manifest.code === 0) continue;
+      }
+      throw failure("profile_merge_required");
+    }
     const tree = await this.local(["merge-tree", "--write-tree", "--no-messages", remote, local]);
     if (tree.code !== 0 || !objectId.test(tree.text)) throw failure("profile_merge_required");
     const diff = await this.local(["diff", "--no-renames", "--name-status", remote, tree.text, "--", "*.md"]);
@@ -211,8 +266,8 @@ export class ProfileTransport {
   }
 
   async push(url: string, head: string, expected: string | null, beforePush: () => Promise<void>) {
-    const result = await this.transport(url, ["push", "--porcelain", "--force-with-lease=" + PROFILE_REF + ":" + (expected ?? ""),
-      "--", "profile-endpoint", head + ":" + PROFILE_REF], beforePush);
+    const result = await this.transport(url, ["push", "--porcelain", "--force-with-lease=" + PROFILE_REF + ":" + (expected ?? "")],
+      [head + ":" + PROFILE_REF], beforePush);
     return result.code === 0;
   }
 }

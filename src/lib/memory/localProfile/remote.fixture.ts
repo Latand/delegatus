@@ -1,10 +1,24 @@
 import os from "node:os";
 import path from "node:path";
 import type { ProfileTransport } from "./remote";
+import { roleMemoryCollection } from "../roleStore";
 import { PROFILE_REF } from "./format";
 
 export const customUrl = "https://tiles.invalid/trays/profile";
 export const forgeUrl = "https://github.com/trays/profile";
+export const forgeSshUrl = "ssh://github.com/trays/profile";
+
+export function addFixtureRule(letter: string, scope: string) {
+  const id = "r_" + letter.repeat(16), at = "2026-01-01T10:00:00.000Z";
+  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+    tx.put({ kind: "rule", scope, id, why: "The trays have matching marks.", rule: "Use tray " + letter + ".",
+      state: "active", hints: [], source: { project: "tiles", pipelineId: "tile-run", stageId: "arrange", attempt: 1,
+      roleId: "builder", fixRound: false, conversationId: "tile-lesson" }, createdAt: at, changedAt: at });
+    const prior = tx.get("s:" + scope);
+    const membership = prior?.kind === "scope" ? prior : { active: [], revision: 0 };
+    tx.put({ kind: "scope", scope, revision: membership.revision + 1, active: [...membership.active, id], history: [] });
+  });
+}
 
 export interface FixturePorts {
   directory: string;
@@ -12,7 +26,8 @@ export interface FixturePorts {
   forge?: () => Promise<{ code: number; text: string }>;
   beforePush?: () => Promise<void>;
   afterPush?: (ok: boolean) => void;
-  hang?: string;
+  sshConfig?: string;
+  hang?: { pidFile: string; started: (deadline: number) => void };
 }
 
 /** Replace only the network endpoints at the child boundary. Git still
@@ -27,11 +42,13 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
       if (args.join(" ") !== "api --hostname github.com repos/trays/profile" || !fixture.forge) throw Error("Unexpected forge read");
       return fixture.forge();
     }
+    if (file === "ssh" && args[0] === "-G" && fixture.sshConfig)
+      return command.call(this, file, ["-F", fixture.sshConfig, ...args], env, cwd);
     if (file !== "git") throw Error("Unexpected executable");
     const network = args.some(arg => ["ls-remote", "push", "fetch"].includes(arg));
     if (!network) return command.call(this, native, args, env, cwd);
     const destination = args.at(args.indexOf("--") + 1);
-    if (!destination || ![customUrl, forgeUrl, "profile-endpoint"].includes(destination)) throw Error("Unexpected fixture destination");
+    if (!destination || ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint"].includes(destination)) throw Error("Unexpected fixture destination");
     const probe = env.GIT_ALLOW_PROTOCOL === "https";
     if (probe) {
       if (!cwd || cwd === this.directory || env.HOME !== cwd || env.XDG_CONFIG_HOME !== cwd
@@ -41,16 +58,18 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
         throw Error("Anonymous read carried ambient credentials");
     }
     if (!probe && fixture.hang) {
-      // Shorten only this child's remaining time. The real timeout owns its stop.
-      const timed = Object.create(this, { deadline: { value: Date.now() + 1200 } }) as ProfileTransport;
-      return command.call(timed, process.execPath, ["-e",
-        "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)", fixture.hang], env, cwd);
+      fixture.hang.started(this.deadline);
+      return command.call(this, process.execPath, ["-e",
+        "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)", fixture.hang.pidFile], env, cwd);
     }
     const push = args.includes("push");
     if (push) await fixture.beforePush?.();
     const target = probe && !fixture.anonymous?.() ? path.join(fixture.directory, "missing") : fixture.directory;
-    const result = await command.call(this, native, args.map(arg => arg === destination ? target : arg),
-      { ...env, GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" }, cwd);
+    // Let Git resolve its destination, including any configuration visible
+    // at send time. Only file transport is available in this fixture.
+    const url = destination === "profile-endpoint" ? customUrl : destination;
+    const result = await command.call(this, native, ["-c", "url." + target + ".insteadOf=" + url, ...args],
+      { ...env, GIT_ALLOW_PROTOCOL: "file" }, cwd);
     if (push) fixture.afterPush?.(result.code === 0);
     return result;
   };

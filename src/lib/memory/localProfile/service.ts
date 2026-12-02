@@ -89,10 +89,10 @@ function bindingRow(store: SqliteStateCollection<ProfileRow> | null) {
   return row ?? null;
 }
 async function save(prior: Binding | null, next: Binding, options: {
-  delta?: Awaited<ReturnType<typeof projectChanges>>; pack?: AcceptedPack; revision?: number; database?: string | null;
+  delta?: Awaited<ReturnType<typeof projectChanges>>; pack?: AcceptedPack; revision?: number; database?: string | null; deadline?: number;
 } = {}) {
   const store = (await bindings(true))!;
-  const deadline = next.attempt?.deadline;
+  const deadline = next.attempt?.deadline ?? options.deadline;
   await waitForStateLock("memory.profile.commit", () => SqliteStateCollection.commitPatchesSync([{
     collection: store as SqliteStateCollection<unknown>, records: [next, ...(options.delta?.records ?? []), ...(options.pack ? [options.pack] : [])], deleteKeys: options.delta?.deleteKeys,
   }], { beforeMerge: read => {
@@ -308,16 +308,18 @@ export async function unbindRemote() {
     deliveredLocal: undefined, pendingPush: undefined, incoming: undefined, attempt: undefined, lastStart: undefined, observed: undefined, lastSync: null }));
 }
 
-export async function syncProfile() {
-  return startSync(await getBinding(), "owner");
+export async function syncProfile(budgetMs = SYNC_MS) {
+  if (!Number.isSafeInteger(budgetMs) || budgetMs <= 0) throw new ProfileError("invalid_deadline", 400);
+  const row = await getBinding();
+  return startSync(row, "owner", row, Math.min(SYNC_MS, budgetMs));
 }
 
-async function startSync(prior: Binding, origin: SyncOrigin, next = prior) {
+async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budgetMs = SYNC_MS) {
   assertAvailable(prior);
   if (next.storage.kind !== "remote") throw new ProfileError("no_remote", 409);
   const storage = next.storage;
   const now = Date.now();
-  const attempt = { id: randomUUID(), deadline: now + SYNC_MS, origin };
+  const attempt = { id: randomUUID(), deadline: now + budgetMs, origin };
   let row = await save(prior, { ...next, attempt, lastStart: now, generation: randomUUID() });
   const transport = new ProfileTransport(new ProfileRepository(row.profileId).directory, attempt.deadline);
   const guard = async () => {
@@ -334,9 +336,9 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior) {
       // A stopped child or Viewer can lose the response after the server
       // accepted the lease. Recover only a candidate the remote actually has.
       const pending = row.pendingPush;
-      if (pending && remote && await transport.containsPending(pending.head, remote)) {
-        row = await save(row, { ...row, generation: randomUUID(), base: pending.head, deliveredLocal: pending.local, pendingPush: undefined });
-      }
+      const recovered = pending && remote && await transport.containsPending(pending.head, remote) ? pending : undefined;
+      const agreedBase = recovered?.head ?? row.base;
+      const deliveredLocal = recovered?.local ?? row.deliveredLocal;
       // Record locally only after the remote has answered. Remote failure never
       // writes learned rules. S1 keeps its own projection head and recovery pack.
       if (dirty(row)) {
@@ -349,7 +351,7 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior) {
       const local = row.localHead!;
       for (let tries = 0; tries < 3; tries++) {
         await guard();
-        if (row.deliveredLocal && row.base && (!remote || !await transport.ancestor(row.base, remote)))
+        if (deliveredLocal && agreedBase && (!remote || !await transport.ancestor(agreedBase, remote)))
           throw new ProfileError("remote_rewritten", 409);
         const candidate = await transport.candidate(local, remote, machineLabel());
         const outgoing = candidate !== remote;
@@ -377,9 +379,9 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior) {
         // A fetch alone never acknowledges incoming edits on behalf of the store.
         const delivered = outgoing || candidate === local;
         return panel(await save(row, { ...row, generation: randomUUID(), attempt: undefined, pendingPush: undefined, incoming,
-          storage: { ...storage, visibility }, base: delivered ? candidate : row.base,
-          deliveredLocal: delivered ? local : row.deliveredLocal,
-          lastSync: { at: new Date().toISOString(), outcome: "synced", origin } }));
+          storage: { ...storage, visibility }, base: delivered ? candidate : agreedBase,
+          deliveredLocal: delivered ? local : deliveredLocal,
+          lastSync: { at: new Date().toISOString(), outcome: "synced", origin } }, { deadline: attempt.deadline }));
       }
       throw new ProfileError("remote_changed", 409);
     });
