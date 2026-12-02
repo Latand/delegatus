@@ -21,6 +21,7 @@ import type {
   ViewerRuntimeHostProbeEvidence,
   ViewerDeploymentRetry,
 } from "@/lib/runtime/contracts";
+import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { CandidateBuildRefusal } from "@/lib/runtime/contracts";
 
 import type { ViewerDeploymentAdapter } from "./deployment";
@@ -556,29 +557,32 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
   static fromExecutable(executable: string, options: HostCommandViewerDeploymentAdapterOptions = {}): HostCommandViewerDeploymentAdapter {
     if (!executable.startsWith("/")) throw new Error("viewer deployment adapter path must be absolute");
     const stateFile = options.stateFile ?? statePath("viewer-deployment-adapter-process.json");
-    const phaseFile = `${stateFile}.phase`;
+    const lookupFile = `${stateFile}.resolve`;
     const proc = options.proc ?? procBackend;
     const log = options.log ?? console.error;
     const phaseLogIntervalMs = Math.max(1, options.phaseLogIntervalMs ?? PHASE_LOG_INTERVAL_MS);
     const timeouts = { ...ACTION_TIMEOUTS, ...options.timeouts };
     const progressCeilings = { ...PROGRESS_CEILINGS, ...options.progressCeilings };
-    const reconcile = async () => {
-      const previous = readProcessRecord(stateFile);
+    const reconcile = async (processFile: string) => {
+      const phaseFile = `${processFile}.phase`;
+      const previous = readProcessRecord(processFile);
       if (!previous) {
-        clearProcessRecord(stateFile);
+        clearProcessRecord(processFile);
         fs.rmSync(phaseFile, { force: true });
         return;
       }
       await terminateAdapterProcess(previous, proc);
-      clearProcessRecord(stateFile, previous);
+      clearProcessRecord(processFile, previous);
       fs.rmSync(phaseFile, { force: true });
     };
     const runAction = async (
       action: AdapterAction,
       input: Record<string, unknown>,
+      processFile: string,
       healthAdmissions?: Pick<McpHealthProbeAdmissions, "consume">,
       signal?: AbortSignal,
     ): Promise<unknown> => {
+      const phaseFile = `${processFile}.phase`;
       signal?.throwIfAborted();
       const timeoutMs = timeouts[action] === null ? null : Math.max(1, timeouts[action]!);
       const ceilingMs = timeoutMs === null || progressCeilings[action] === undefined
@@ -641,7 +645,7 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
         throw error;
       }
       const record: AdapterProcessRecord = { pid: child.pid, startIdentity, action };
-      try { writeProcessRecord(stateFile, record); }
+      try { writeProcessRecord(processFile, record); }
       catch (error) {
         await terminateAdapterProcess(record, proc);
         await exitPromise;
@@ -714,32 +718,37 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
         if (onAbort) signal?.removeEventListener("abort", onAbort);
         clearInterval(phaseLog);
         closeHealthAdmission?.();
-        clearProcessRecord(stateFile, record);
+        clearProcessRecord(processFile, record);
         fs.rmSync(phaseFile, { force: true });
       }
     };
     const run: CommandRunner = async (rawAction, input, signal) => {
       const action = rawAction as AdapterAction;
-      await reconcile();
+      const processFile = action === "resolve-revision" ? lookupFile : stateFile;
+      await reconcile(processFile);
       if (!MCP_HEALTH_PROBE_ACTIONS.has(action) || !options.mcpHealthProbeAdmissions) {
-        return runAction(action, input, undefined, signal);
+        return runAction(action, input, processFile, undefined, signal);
       }
       const healthProbeCapability = options.mcpHealthProbeAdmissions.issue();
       try {
-        return await runAction(action, { ...input, healthProbeCapability }, options.mcpHealthProbeAdmissions, signal);
+        return await runAction(action, { ...input, healthProbeCapability }, processFile, options.mcpHealthProbeAdmissions, signal);
       } finally {
         options.mcpHealthProbeAdmissions.revoke(healthProbeCapability);
       }
     };
-    return new HostCommandViewerDeploymentAdapter(run, reconcile, () =>
+    return new HostCommandViewerDeploymentAdapter(run, async () => {
+      await reconcile(lookupFile);
+      await reconcile(stateFile);
+    }, () =>
       readProcessRecord(stateFile)?.action === "verify-promoted"
-        ? readAdapterPhase(phaseFile, "verify-promoted") : null);
+        ? readAdapterPhase(`${stateFile}.phase`, "verify-promoted") : null);
   }
 
   reconcile(): Promise<void> { return this.reconcileProcess(); }
 
-  async resolveRevision(revision: string): Promise<string> {
-    const result = object(await this.run("resolve-revision", { revision }));
+  async resolveRevision(revision: string, trackedBranch = false): Promise<string> {
+    const result = object(await this.run("resolve-revision", trackedBranch ? { trackedRevision: revision } : { revision }));
+    if (typeof result.revisionRefused === "string") throw new DeploymentRevisionRefused(result.revisionRefused);
     if (typeof result.revision !== "string") throw new Error("deployment adapter did not resolve a revision");
     return result.revision;
   }

@@ -123,3 +123,28 @@ test("a conversation's attention card draws the given answer in place of its con
   expect(document.querySelector("[data-attention-answered]")?.textContent).toBe(en["runtime.attention.answered"].replace("{answer}", en["runtime.attention.allowOnce"]));
   expect([...document.querySelectorAll("button")].map((button) => button.textContent?.trim())).not.toContain(en["runtime.attention.deny"]);
 });
+
+test("the Legatus column's wait row answers a tool permission in place: its age, Allow once and Deny under it, one request per press", async () => {
+  const { NeedsYouWaitRows } = await import("../legatus/NeedsYouWaitRows");
+  const { attentionReason } = await import("../attention");
+  const { calls } = holdFetch();
+  const asking = { ...file(), title: "Clean the build" } as FileEntry;
+  const reason = attentionReason(asking, Date.parse("2026-10-16T10:05:00.000Z") / 1000)!;
+  expect(reason.kind).toBe("permission");
+  const entry = { kind: "conversation" as const, id: reason.id, item: { id: reason.id, file: asking, project: "atlas", tier: "act" as never, since: reason.since, reason } };
+  const opened: string[] = [];
+  await mount(<NeedsYouWaitRows entries={[entry]} onOpen={(row) => opened.push(row.id)} />);
+  const row = document.querySelector<HTMLElement>(`[data-attention-row="${reason.id}"]`)!;
+  expect(row.getAttribute("data-legatus-wait")).toBe("conversation");
+  expect(row.querySelector("[data-attention-age]")).not.toBeNull();
+  /* The buttons sit beside the row, never inside its own button. */
+  const actions = row.nextElementSibling as HTMLElement;
+  expect(actions.getAttribute("data-permission-actions")).toBe("request-1");
+  expect(row.querySelector("[data-permission-allow]")).toBeNull();
+  expect([actions.querySelector("[data-permission-allow]")!.textContent, actions.querySelector("[data-permission-deny]")!.textContent]).toEqual(["Allow once", "Deny"]);
+  await act(async () => { actions.querySelector<HTMLButtonElement>("[data-permission-deny]")!.click(); });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ url: "/api/conversation-host", body: { action: "permission", decision: "deny", requestId: "request-1" } });
+  await act(async () => { row.click(); });
+  expect(opened).toEqual([reason.id]);
+});

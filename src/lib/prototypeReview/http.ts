@@ -5,13 +5,13 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { NextRequest, NextResponse } from "next/server";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { keysOwnerRequest } from "@/lib/keys/access";
-import { operatorSecretRequests } from "@/lib/secretRequests/operatorRead";
+import { operatorSecretRequests, operatorSecretRequestsAcross } from "@/lib/secretRequests/operatorRead";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { refuseAnonymous, teamActor } from "@/lib/team";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
-import { operatorDecisions, readPrototypeReviews, readSeatRounds } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
@@ -252,6 +252,24 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
     return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
       { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions"); }
+}
+/** Every project's open decisions in one list (`?scope=all`), the Legatus
+    column's read (docs/design/legatus/build-plan.md, slice 4). `allows` is the
+    caller's workspace reach, computed by the route from the same scope the
+    project read is gated by; an agent is refused, since its read is limited to
+    its own project. */
+export async function decisionsAcrossGET(request: NextRequest, allows: (project: string) => boolean, world: PrototypeWorld = prototypeWorld): Promise<NextResponse> {
+  const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
+  const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+  try {
+    const caller = world.caller(request);
+    if (caller.conversationId) throw new PrototypeError("prototype access is limited to the caller's project",403);
+    const owner = keysOwnerRequest(request);
+    const secretRequests = owner ? await operatorSecretRequestsAcross(allows) : undefined;
+    const decisions = operatorDecisionsAcross(allows);
+    return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
+      { headers: { "cache-control": "private, no-store" } });
+  } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions?scope=all"); }
 }
 /** One answer from the column: a seat's question or a task's waiting round,
     found by its id within the project, decided through the same decision path

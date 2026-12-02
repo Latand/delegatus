@@ -6,7 +6,7 @@ import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { saveTasks, loadTasks } from "@/lib/tasks/store";
 import { GET as imageGET } from "@/app/api/image/route";
 import { prototypeMediaGET } from "./media";
-import { decisionsGET, decisionsPOST as decisionsRoutePOST, publishPOST, reviewReadPOST, reviewScopePOST } from "./http";
+import { decisionsAcrossGET, decisionsGET, decisionsPOST as decisionsRoutePOST, publishPOST, reviewReadPOST, reviewScopePOST } from "./http";
 import { resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests, sweepPrototypeDeliveries } from "./deliveryWorker";
 import { decidePrototype, prototypeDecisionText } from "./decision";
 import { seatDecisionNotices } from "./read";
@@ -153,6 +153,30 @@ test("a round of another project is not answered through this one", async () => 
   const agent = await decisionsGET(request("/api/projects/decisions"), "project-a", { ...seat, caller: () => ({ conversationId: "conversation_b", project: "project-b" }) });
   expect(agent.status).toBe(403);
   expect(sent).toEqual([]);
+});
+
+test("the cross-project read lists every reachable project's forms with their own project, and refuses what the project read refuses", async () => {
+  const seatB: PrototypeWorld = { ...seat, caller: () => ({ conversationId: "conversation_seat", project: "project-b" }) };
+  const aSeat = (await (await publishAs(seat, { clientRequestId: "seat-a", title: "Deploy A?", questions: one })).json()).reviewId as string;
+  const aTask = (await (await publishAs(operator, { clientRequestId: "task-a", taskId: "task-prototype", title: "Before work", questions })).json()).reviewId as string;
+  const bSeat = (await (await publishAs(seatB, { clientRequestId: "seat-b", title: "Deploy B?", questions: one })).json()).reviewId as string;
+  const across = async (allows: (project: string) => boolean, world: PrototypeWorld = operator) => decisionsAcrossGET(request("/api/projects/decisions?scope=all"), allows, world);
+
+  const all = await (await across(() => true)).json() as OperatorDecisionsRead;
+  expect(all.project).toBe("*");
+  expect(all.decisions.map(d => [d.id, d.project, d.taskId]).sort()).toEqual([[aSeat, "project-a", null], [aTask, "project-a", "task-prototype"], [bSeat, "project-b", null]].sort());
+  /* A project outside the caller's reach is left out whole: its seat's form and its tasks' rounds. */
+  const onlyB = await (await across((project) => project === "project-b")).json() as OperatorDecisionsRead;
+  expect(onlyB.decisions.map(d => d.id)).toEqual([bSeat]);
+  expect((await (await across(() => false)).json() as OperatorDecisionsRead).decisions).toEqual([]);
+  /* An agent's read is limited to its own project, so the cross-project read refuses it. */
+  expect((await across(() => true, seat)).status).toBe(403);
+
+  /* An answer from the cross-project list names the form's own project, and the form leaves the list. */
+  const { delivery } = recorder();
+  const answered = await decisionsPOST(request("/api/projects/decisions", { project: "project-b", reviewId: bSeat, chosen: [], comment: "", answers: [{ questionId: "deploy", options: [0] }] }), operator, delivery);
+  expect(answered.status).toBe(200);
+  expect((await (await across(() => true)).json() as OperatorDecisionsRead).decisions.map(d => d.id).sort()).toEqual([aSeat, aTask].sort());
 });
 
 test("the seat reads its own questions and the receipt scope names them", async () => {

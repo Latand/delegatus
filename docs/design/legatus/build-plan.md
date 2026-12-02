@@ -296,7 +296,8 @@ privacy hints still run on every new rule.
 - Orchestrator grid: one collapsed `.kb .card` per seat on any machine (one
   row on a desktop, as many 220 px columns as fit, two cards on a phone, then
   «All N (M more)»); a stalling seat first; a remote card has the remote look,
-  a static dashed tick with a lock, and opens that machine's own Delegatus; a
+  one plain line with a lock saying its tick is set there (no box: the
+  machine is named on the line above), and opens that machine's own Delegatus; a
   local card opens the project's board with its seat. Its count badge is
   named «Needs you N» for a screen reader.
 - «Needs you», from any screen, opens the Legatus screen with its column on
