@@ -5635,7 +5635,7 @@ function publicationDeadlineCause(published: RefusedPublication): string | null 
   if (publicationDependencyValidationDeadline(published)) return "validation of the existing dependency installation reached its deadline";
   if (!published.failure?.retryableDeadline) return null;
   if (published.failure.memoryAdmissionDeferred) return PUBLICATION_MEMORY_DEFERRAL;
-  return published.failure.admissionDeadline ? "the pre-push hook's CPU admission lock-wait budget expired before checks started"
+  return published.failure.admissionDeadline ? "waiting for CPU admission for publication checks"
     : "a check reached its execution deadline without a verdict";
 }
 
@@ -5723,7 +5723,7 @@ async function retryRefusedPublication(
     ports.scheduleTick?.(0);
     return true;
   }
-  const schedule = app403 ? `${unixMs(record.retryAt) === appDeadline ? "automatic retry window ends" : "next automatic retry"} at ${record.retryAt}` : deadlineCause ? `automatic capacity retry ${record!.failures} at ${record!.retryAt}`
+  const schedule = failure?.admissionDeadline ? `next automatic retry at ${record.retryAt}` : app403 ? `${unixMs(record.retryAt) === appDeadline ? "automatic retry window ends" : "next automatic retry"} at ${record.retryAt}` : deadlineCause ? `automatic capacity retry ${record!.failures} at ${record!.retryAt}`
     : `automatic retry ${record!.failures} of ${PUBLICATION_RETRY_DELAYS_MS.length} at ${record!.retryAt}`;
   await keepPassedStageUnpublished(pipeline, attempt, app403 ? `${APP_PUSH_WAIT_REASON}; ${schedule}` : deadlineCause ? `${deadlineCause}; ${schedule}`
     : notLanded ? `${publicationInterruptionCause(failure)}; ${schedule}`

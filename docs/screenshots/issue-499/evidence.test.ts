@@ -24,10 +24,11 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 
 import { capabilitiesFor } from "@/components/agentCapabilities";
-import { translate, type MessageKey } from "@/lib/i18n";
+import { translate } from "@/lib/i18n";
 
 import {
   GEOMETRY_CONTROLS,
+  RETIRED_DEAD_HOST_BANNER,
   STILLS,
   captureDigest,
   evidenceFixtures,
@@ -235,11 +236,12 @@ test("dead-recovery frames render the truthful banner copy and all three recover
     .toEqual(["en:600", "en:844", "uk:600", "uk:844"]);
   for (const spec of deadStills) {
     const svg = readFileSync(join(DIR, spec.name), "utf8");
-    for (const key of ["deadHost.respawn", "deadHost.attach", "deadHost.recheck"] as MessageKey[]) {
-      expect(svg).toContain(xmlEscape(translate(spec.lang, key)));
+    const copy = RETIRED_DEAD_HOST_BANNER[spec.lang];
+    for (const label of [copy.respawn, copy.attach, copy.recheck]) {
+      expect(svg).toContain(xmlEscape(label));
     }
     // The truthful body reaches the frame (word-wrapped, so check the head).
-    expect(svg).toContain(xmlEscape(translate(spec.lang, "deadHost.body")).split(" ").slice(0, 3).join(" "));
+    expect(svg).toContain(xmlEscape(copy.body).split(" ").slice(0, 3).join(" "));
     // The retired false claim must be gone from committed evidence.
     expect(svg).not.toContain("can't be delivered");
     expect(svg).not.toContain("не доставляються");
