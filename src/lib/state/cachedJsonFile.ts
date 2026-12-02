@@ -6,7 +6,7 @@ export interface CachedJsonFile<T> {
   invalidate(): void;
 }
 
-function fileToken(file: string): string | null {
+export function fileToken(file: string): string | null {
   try {
     const stat = fs.statSync(file, { bigint: true });
     return `${file}\0${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;

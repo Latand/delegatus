@@ -1236,25 +1236,24 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
         const { context, page } = await open();
         try {
           await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
-          const rows = page.locator(phone ? '[data-mobile2-row="secret-request"]' : "[data-attention-secret]");
+          /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
+          /* The list opens its first entry as a card; the other is a folded row. */
+          const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
+          const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
           await rows.first().waitFor();
           expect(await rows.count()).toBe(2);
           const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
-          const age = await rows.evaluateAll(nodes => nodes.map(node => Boolean(node.querySelector("[data-attention-age]"))));
           expect(new Set(texts).size, `${tag}: two requests read differently: ${JSON.stringify(texts)}`).toBe(2);
-          expect(age).toEqual([true, true]);
           for (const row of [first, second]) expect(texts.some(text => text.includes(target(row).split(" ")[0]!))).toBe(true);
-          /* Each row keeps where the secret goes whole; only a long variable name gives way. */
-          const files = await rows.evaluateAll(nodes => nodes.map(node => {
-            const part = node.querySelector("[data-needs-you-title-line] > span:last-child") as HTMLElement;
-            return { text: part.textContent, whole: part.scrollWidth <= part.clientWidth };
-          }));
-          expect(files.sort((a, b) => String(a.text).localeCompare(String(b.text))), `${tag}: target files`).toEqual([{ text: "\u00a0→\u00a0.env", whole: true }, { text: "report-token.txt", whole: true }]);
           await rows.first().scrollIntoViewIfNeeded();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
-          await rows.first().click();
-          await page.locator("[data-secret-request]").first().waitFor();
+          /* The folded request opens in place: its card takes the row's place. */
+          const folded = page.locator(`${list} [data-decision-row^="sr_"]`).first();
+          const opening = await folded.getAttribute("data-decision-row");
+          await folded.click();
+          await page.locator(`${list} [data-decision-row="${opening}"]`).waitFor({ state: "detached" });
+          await page.locator(`${list} [data-secret-request]`).first().waitFor();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-c05-opened-from-needs-you.png`) });
         } catch (error) {
