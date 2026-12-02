@@ -3,6 +3,8 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { initializeStateCollections, readStateCollectionRevisions, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { readIssueReportText } from "@/lib/issueReports/store";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
 import { prototypeDeliverySettled } from "./deliveryPolicy";
@@ -221,17 +223,88 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
   return collection("read")?.get(reviewId) ?? undefined;
 }
 
+interface ReportConsent { digest: string; approved: boolean }
+
+function reportDigest(round: PrototypeReviewRound | undefined): string | undefined {
+  const question = round?.questions?.[0];
+  if (!round || question?.id !== ISSUE_REPORT_QUESTION_ID) return;
+  const digest = issueReportOptionDigest(question.options[0]?.label);
+  const preview = digest && readIssueReportText(digest);
+  return preview && issueReportFormLanguage(round, preview) ? digest : undefined;
+}
+
+function humanDecision(round: PrototypeReviewRound) {
+  const actor = round.decision?.decidedBy;
+  return actor?.kind === "member" || actor?.kind === "operator";
+}
+
+// Keep the last human choice after the answering round leaves seat history.
+// Older installations seed the ledger from their retained decisions.
+const consentSeed: StateCollectionSeed<unknown> = {
+  collection: "issue-report-consent", schemaVersion: 1, migrationId: "issue-report-consent-v1",
+  key: raw => (raw as ReportConsent).digest,
+  loadRecords: () => {
+    const rows = new Map<string, ReportConsent>();
+    const human = loadSeatRounds().filter(humanDecision).sort((a, b) =>
+      a.decision!.at.localeCompare(b.decision!.at)
+        || Number(issueReportDecisionApproves(b.decision)) - Number(issueReportDecisionApproves(a.decision)));
+    for (const round of human) {
+      const digest = reportDigest(round);
+      if (digest) rows.set(digest, { digest, approved: issueReportDecisionApproves(round.decision) });
+    }
+    return [...rows.values()];
+  },
+};
+
+let cachedConsent: { identity: string; store: SqliteStateCollection<ReportConsent> } | undefined;
+
+function consentStore() {
+  const filename = statePath("state.sqlite");
+  const key = identity(filename);
+  if (cachedConsent?.identity === key && cachedConsent.store.filename === filename) return cachedConsent.store;
+  cachedConsent?.store.close();
+  cachedConsent = undefined;
+  if (!stateCollectionsInitialized(filename, [consentSeed])) initializeStateCollections(filename, [consentSeed]);
+  const store = new SqliteStateCollection<ReportConsent>(filename, {
+    collection: consentSeed.collection, schemaVersion: 1, readOnlyOpen: true, strictDecode: true, busyMessage: "report consent is busy",
+    key: row => row.digest, clone: structuredClone,
+    decode: raw => {
+      const row = raw as Partial<ReportConsent> | null;
+      return typeof row?.digest === "string" && typeof row.approved === "boolean" ? { digest: row.digest, approved: row.approved } : null;
+    },
+  });
+  cachedConsent = { identity: identity(filename), store };
+  return store;
+}
+
+/** Open before decision admission so the migration never nests a write. */
+export function issueReportConsent(digest: string): () => boolean {
+  const store = consentStore();
+  return () => {
+    if (cachedConsent?.store !== store || cachedConsent.identity !== identity(store.filename)) return false;
+    const consent = store.get(digest);
+    return consent === null || (consent.digest === digest && consent.approved);
+  };
+}
+
 /** One round's read-modify-write; nothing is written when the change leaves it as it was. */
-export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeReviewRound) => T): T {
+export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeReviewRound) => T, recordConsent = false): T {
   const store = collection("write")!;
-  return store.boundedPatch(2, tx => {
+  const digest = recordConsent ? reportDigest(store.get(reviewId) ?? undefined) : undefined;
+  const consent = digest ? consentStore() : undefined;
+  const records: ReportConsent[] = [];
+  return store.boundedPatch(consent ? 3 : 2, tx => {
     const round = tx.get(reviewId);
     if (!round) throw new PrototypeError("review not found", 404);
     const before = JSON.stringify(round);
+    const previousRevision = round.decision?.revision;
     const result = change(round);
+    if (digest && humanDecision(round) && round.decision?.revision !== previousRevision) {
+      records.push({ digest, approved: issueReportDecisionApproves(round.decision) });
+    }
     if (JSON.stringify(round) !== before) tx.put(round);
     return result;
-  });
+  }, undefined, consent ? { collection: consent, prepare: () => ({ records }) } : undefined);
 }
 
 /** Store a new seat round. Past the limit the oldest delivered or retired rounds leave,
@@ -249,6 +322,7 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
     removed.push(old.id); count--;
   }
   if (count > SEAT_ROUNDS_LIMIT) throw new PrototypeError(`the orchestrator already has ${SEAT_ROUNDS_LIMIT} questions waiting; nothing was published`, 409);
+  if (held.some(old => removed.includes(old.id) && humanDecision(old) && reportDigest(old))) consentStore();
   if (removed.length) historyStore().boundedPatch(removed.length * 2, tx => {
     for (const id of removed) {
       const old = held.find(item => item.id === id)!;

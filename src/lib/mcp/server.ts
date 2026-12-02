@@ -5469,7 +5469,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   issue_report: z.object({
     clientRequestId: clientRequestIdSchema,
-    action: z.enum(["hints", "preview", "show", "publish"]).describe("hints: advisory pointers without storage. preview: store text and agent judgment. show: read a preview back. publish: file an approved preview."),
+    action: z.enum(["hints", "preview", "show", "publish"]).describe("hints: retain privacy findings by digest. preview: store text and agent judgment. show: read a preview back. publish: file an approved preview."),
     title: z.string().optional().describe("preview only: the public issue title in English, one line."),
     body: z.string().optional().describe("preview only: the public issue body in English in the repository's issue style: symptom, observed evidence, impact, expected behaviour, suggested investigation."),
     privacyJudgment: z.object({

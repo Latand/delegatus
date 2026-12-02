@@ -6,7 +6,7 @@ import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { legatusDecisionsEnabled, type LegatusSetting } from "@/lib/operator/settings";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import { issueReportFormLanguage } from "./approvalForm";
+import { issueReportFormLanguage, issueReportOptionDigest } from "./approvalForm";
 import { readIssueReportText } from "./store";
 
 const policyFile = () => statePath("legatus-issue-report-policy.json");
@@ -49,7 +49,7 @@ export function legatusReportApproval(round: PrototypeReviewRound, target: strin
     || !legatusDecisionsEnabled()) return null;
   const policy = readIssueReportPolicy();
   if (!policy?.enabled) return null;
-  const digest = round.questions?.[0]?.options[0]?.label.match(/ [a-f0-9]{64}$/)?.[0].trim();
+  const digest = issueReportOptionDigest(round.questions?.[0]?.options[0]?.label);
   const preview = digest && readIssueReportText(digest, directory);
   if (!preview || !preview.privacyJudgment || preview.hints?.length !== 0 || preview.hintWarnings?.length !== 0
     || !issueReportFormLanguage(round, preview)) return null;

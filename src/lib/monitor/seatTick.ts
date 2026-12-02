@@ -1176,6 +1176,7 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
     label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
+      : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
     itemVersion: agendaVersionFor(entry),

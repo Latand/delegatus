@@ -33,6 +33,12 @@ export function issueReportApprovalReplies(digest: string): Record<IssueReportLa
   return { en: `Yes, publish report ${digest}`, uk: `Так, публікуй звіт ${digest}` };
 }
 
+export function issueReportOptionDigest(label: unknown): string | undefined {
+  if (typeof label !== "string") return;
+  const digest = label.match(/ ([a-f0-9]{64})$/)?.[1];
+  return digest && Object.values(issueReportApprovalReplies(digest)).includes(label) ? digest : undefined;
+}
+
 /** The decision form that asks the operator to approve one preview, in their language. */
 export function issueReportApprovalForm(preview: { digest: string; title: string }, language: IssueReportLanguage): { title: string; questions: PrototypeQuestion[] } {
   const uk = language === "uk";

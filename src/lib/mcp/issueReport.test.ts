@@ -1,7 +1,14 @@
+import { Database } from "bun:sqlite";
+import * as reportStore from "@/lib/issueReports/store";
+import * as settings from "@/lib/operator/settings";
+import { roleMemoryCollection } from "@/lib/memory/roleStore";
+import { pendingSeatAgenda } from "@/lib/monitor/seatAgenda";
+import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
+import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { updateOperatorSettings } from "@/lib/operator/settings";
 import { resolvePrototypeReviewId } from "@/lib/prototypeReview/store";
 import { shortId } from "@/lib/shortIds";
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -115,7 +122,7 @@ const YES = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [0] }] 
 const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [1] }] };
 const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [2] }] };
 
-function harness(options: { readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string> } = {}) {
+function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string> } = {}) {
   updateOperatorSettings({ locale: options.locale ?? "en", source: "chosen" });
   const published: { title: string; body: string; repository: string }[] = [];
   /* Every caller gets its own service and receipt store, as every agent has
@@ -126,6 +133,12 @@ function harness(options: { readDenyList?: () => PublicDenyList; repository?: ()
         ? { kind: "worker", conversationId: caller.conversationId, role: caller.role }
         : { kind: "unidentified" }),
       callerAttribution: () => caller,
+      authorizedSeats: () => {
+        const sources = productionManagerAuthoritySources();
+        return authorizedManagerSeats({ ...sources, conversationFacts: id => id === legatusCaller.conversationId
+          ? { hasGeneration: true, superseded: false, project: options.legatusProject?.() ?? null }
+          : sources.conversationFacts(id) });
+      },
       publicDenyList: options.privacyRead || options.controlRead ? undefined : options.readDenyList ?? (() => options.deny ?? DENY),
       viewerProjects: () => [PROJECT],
       issueReportsDir: () => sandbox,
@@ -134,7 +147,7 @@ function harness(options: { readDenyList?: () => PublicDenyList; repository?: ()
       issueReportFinder: async (report: { title: string; body: string }) => (options.finder ? options.finder(report) : null),
       issueReportPublisher: async (report: { title: string; body: string }, repository: string) => {
         published.push({ ...report, repository });
-        return options.publisher ? options.publisher(report, repository) : ISSUE_URL;
+        return options.publisher ? options.publisher(report, repository) : ISSUE_URL.replace(REPOSITORY, repository);
       },
     };
     /* The Viewer's own prototype routes, with the caller as the project's seat. */
@@ -810,7 +823,7 @@ test("a preview needs an identified session and a one-line title", async () => {
 });
 
 
-test("the reporter's hint tool returns class and matched span without storage", async () => {
+test("the reporter's hint tool retains findings before a preview exists", async () => {
   const h = harness();
   const body = `The log is under ${["", "home", "someone", "work"].join("/")}.`;
   const answer = await h.call(REPORTER, { action: "hints", title: REPORT.title, body });
@@ -820,7 +833,9 @@ test("the reporter's hint tool returns class and matched span without storage", 
   expect(hint.where).toBe("body");
   expect(body.slice(hint.span.start, hint.span.end)).toBe(hint.span.text);
   expect(hint.span.text).toContain("someone");
-  expect(fs.readdirSync(sandbox)).toEqual([]);
+  const digest = issueReportDigest({ title: REPORT.title, body });
+  expect(readIssueReportPreview(digest, sandbox)).toBeNull();
+  expect(await h.call(REPORTER, { action: "preview", title: REPORT.title, body })).toMatchObject({ hints });
 });
 
 test.each([
@@ -1000,6 +1015,83 @@ test.each(["publish twice", "text changed", "target changed", "policy revoked", 
     expect(h.published).toEqual([{ ...REPORT, repository }]);
     expect(readIssueReportPreview(digest, sandbox)?.publication).toMatchObject({
       by: legatusCaller.conversationId, approvedBy, approvalPolicy: "legatus-issue-report", policyRevision: policy.revision,
-      textHash: digest, repository, reviewId, issueUrl: ISSUE_URL,
+      textHash: digest, repository, reviewId, issueUrl: ISSUE_URL.replace(REPOSITORY, repository),
     });
+  });
+
+test("repeat previews accumulate a source warning and a later private name", async () => {
+  let available = false;
+  const h = harness({ readDenyList: () => {
+    if (!available) throw new Error("unavailable");
+    return { ...DENY, people: ["recipient"] };
+  } });
+  const first = await h.call(REPORTER, { action: "preview", ...REPORT });
+  expect(first.hintWarnings).toHaveLength(1);
+  available = true;
+  const repeat = await h.call(REPORTER, { action: "preview", ...REPORT });
+  expect(repeat).toMatchObject({ hints: expect.arrayContaining([expect.objectContaining({ class: "person" })]), hintWarnings: first.hintWarnings });
+  expect(await h.call(SEAT_CALLER, { action: "show", digest: first.digest })).toMatchObject({ hints: repeat.hints, hintWarnings: first.hintWarnings });
+});
+
+test.each(["declined digest", "hints only", "conflict before decision", "conflict before claim", "amendment at admission", "lesson at admission", "clean"] as const)(
+  "a separate publishing seat observes the report's current authority and privacy evidence: %s", async change => {
+    const project = ensureLegatusProject();
+    designate(project, legatusCaller.conversationId!);
+    designate(PROJECT, SEAT);
+    updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+    setIssueReportPolicy(true, operator);
+    let ownership = project;
+    const people: string[] = [];
+    const h = harness({ legatusProject: () => ownership, repository: () => ownRepository, readDenyList: () => ({ ...DENY, people }) });
+    const digest = await previewed(h);
+    let reviewId = await h.asks(digest);
+    expect(pendingSeatAgenda(project, 10).find(item => item.ref === reviewId)?.reportDigest).toBe(digest);
+    if (change === "declined digest") {
+      await h.decides(reviewId, NO);
+      reviewId = await h.asks(digest);
+    }
+    if (change === "hints only") {
+      people.push("recipient");
+      const observed = await h.call(REPORTER, { action: "hints", ...REPORT });
+      expect(observed.hints).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person" })]));
+      people.length = 0;
+    }
+    if (change === "conflict before decision") ownership = PROJECT;
+    const answer = await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "decide-report", reviewId, ...YES });
+    const canDecide = !["declined digest", "hints only", "conflict before decision"].includes(change);
+    expect(answer.ok).toBe(canDecide);
+    await settlePrototypeDeliveriesForTests();
+    if (change === "conflict before claim") ownership = PROJECT;
+    const original = settings.withLegatusDecisionSetting;
+    const admission = spyOn(settings, "withLegatusDecisionSetting").mockImplementationOnce(commit => {
+      if (change === "amendment at admission") {
+        decidePrototype(request("/api/projects/decisions", {}), null, { reviewId, chosen: [], comment: "", ...NO });
+      }
+      if (change === "lesson at admission") {
+        roleMemoryCollection(true)!.boundedPatch(1, tx => tx.put({
+          kind: "rule", id: "r_report_admission", scope: "machine", rule: "A reviewer stage waited on a message that never arrived.", why: "", state: "active", hints: [],
+          source: { project: PROJECT, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: SEAT },
+          createdAt: new Date().toISOString(), changedAt: new Date().toISOString(),
+        }));
+      }
+      return original(commit);
+    });
+    const takeClaim = reportStore.claimIssueReportPublication;
+    const claim = spyOn(reportStore, "claimIssueReportPublication").mockImplementation((...args) => {
+      const peer = new Database(path.join(privacyState, "state.sqlite"));
+      try {
+        peer.exec("PRAGMA busy_timeout=0");
+        expect(() => peer.exec("BEGIN IMMEDIATE")).toThrow(/locked|busy/i);
+      } finally { peer.close(); }
+      return takeClaim(...args);
+    });
+    try {
+      expect((await h.call(SEAT_CALLER, { action: "publish", digest })).ok).toBe(change === "clean");
+      expect(h.published).toHaveLength(change === "clean" ? 1 : 0);
+      if (change === "lesson at admission") expect(readIssueReportPreview(digest, sandbox)?.hints?.length).toBeGreaterThan(0);
+    } finally { claim.mockRestore(); admission.mockRestore(); }
+    if (change === "declined digest") {
+      await h.decides(reviewId, YES);
+      expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
+    }
   });
