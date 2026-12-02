@@ -23117,6 +23117,109 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /* The orchestrators' order (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on a linked
+     machine. Ticking seats come first, the shortest interval first and, at one interval, the most recently active;
+     the seats with no active tick follow by recent activity. Every ticking seat shows without «All N». */
+  const ORDER_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-order");
+  const ORDER_NAMES = ["delegatus", "forge-api", "shop-web", "atlas-docs", "ledger", "billing", "repo-mobile", "search-index", "notes-sync"];
+  const ORDER_TICKING = 5;
+  browserTest("the orchestrators: ticking seats first by interval then recent activity, all of them shown, the rest by activity", async () => {
+    const work = path.resolve(".artifacts/legatus-order-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(ORDER_OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [1440, 1000, 768] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=order&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          const settingsReads: string[] = [];
+          page.on("request", (request) => { if (request.url().includes("/api/monitor/seat-tick/settings")) settingsReads.push(new URL(request.url()).searchParams.get("project") ?? ""); });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-grid] [data-legatus-card]", { timeout: 20_000 });
+          await page.waitForTimeout(1_000);
+          /* What the board made before the screen opened is not the cards' doing. */
+          settingsReads.length = 0;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          const read = () => page.evaluate(() => {
+            const grid = document.querySelector<HTMLElement>("[data-legatus-grid]")!;
+            const list = grid.querySelector<HTMLElement>(".grid")!;
+            const cards = [...grid.querySelectorAll<HTMLElement>("[data-legatus-card]")];
+            const boxes = cards.map((card) => card.getBoundingClientRect());
+            return {
+              names: cards.map((card) => card.querySelector("[data-legatus-card-name]")?.textContent ?? ""),
+              faces: cards.map((card) => card.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? "remote"),
+              columns: getComputedStyle(list).gridTemplateColumns.split(" ").length,
+              button: grid.querySelector("[data-legatus-grid-all]")?.textContent?.trim() ?? null,
+              total: Number(grid.getAttribute("data-legatus-grid")),
+              overlap: boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)),
+              outside: boxes.some((box) => box.left < -0.5 || box.right > innerWidth + 0.5),
+              cut: cards.flatMap((card) => [...card.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5 && node.getAttribute("title") !== node.textContent).map((node) => node.textContent ?? "")),
+            };
+          });
+          const closed = await read();
+          const shownCount = Math.max(ORDER_TICKING, closed.columns);
+          readings[`${name}-closed`] = closed;
+          if (JSON.stringify(closed.names) !== JSON.stringify(ORDER_NAMES.slice(0, shownCount))) fail(`closed order ${JSON.stringify(closed.names)}`);
+          const more = ORDER_NAMES.length - shownCount;
+          if (more > 0 && closed.button !== translate(lang, "legatus.grid.all", { count: ORDER_NAMES.length, more })) fail(`button «${closed.button}» for ${more} more`);
+          if (more <= 0 && closed.button !== null) fail(`a button «${closed.button}» with nothing left to show`);
+          const tickingFaces = new Set(closed.faces.slice(0, ORDER_TICKING));
+          if (tickingFaces.size < 3) fail(`the ticking seats show one face ${JSON.stringify(closed.faces)}`);
+          if (closed.overlap || closed.outside || closed.cut.length) fail(`cards overlap, leave the window or cut text ${JSON.stringify({ overlap: closed.overlap, outside: closed.outside, cut: closed.cut })}`);
+          await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await page.screenshot({ path: path.join(ORDER_OUT, `${name}-closed.png`) });
+          if (more > 0) {
+            await page.click("[data-legatus-grid-all]");
+            await page.waitForTimeout(300);
+            const all = await read();
+            readings[`${name}-all`] = all;
+            if (JSON.stringify(all.names) !== JSON.stringify(ORDER_NAMES)) fail(`full order ${JSON.stringify(all.names)}`);
+            const faces = all.faces.slice(ORDER_TICKING, ORDER_TICKING + 3).filter((face) => face !== "remote");
+            if (new Set(faces).size !== 1 || tickingFaces.has(faces[0]!)) fail(`the seats with the tick off do not read alike ${JSON.stringify(all.faces)}`);
+            if (all.overlap || all.outside || all.cut.length) fail(`the full grid overlaps, leaves the window or cuts text ${JSON.stringify({ overlap: all.overlap, outside: all.outside, cut: all.cut })}`);
+            await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all.png`) });
+            /* A card's menu opened in the full grid holds it, and «Fewer» stays under the cards. */
+            await page.locator("[data-legatus-grid-all]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+            await page.locator("[data-legatus-card] [data-legatus-card-menu]").last().click();
+            await page.waitForSelector('[role="menu"]', { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const held = await read();
+            readings[`${name}-all-menu`] = held;
+            if (JSON.stringify(held.names) !== JSON.stringify(ORDER_NAMES)) fail(`order under an open menu ${JSON.stringify(held.names)}`);
+            if (held.button !== translate(lang, "legatus.grid.fewer")) fail(`button under an open menu «${held.button}»`);
+            const reached = await page.locator("[data-legatus-grid-all]").evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              return box.bottom <= innerHeight + 0.5 && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+            }).catch(() => false);
+            if (!reached) fail("«Fewer» is not on screen under an open menu");
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all-menu.png`) });
+            await page.keyboard.press("Escape");
+          }
+          /* Opening the screen and waiting makes no settings request for any card. */
+          await page.waitForTimeout(1_500);
+          const perCard = settingsReads.filter((project) => ORDER_NAMES.includes(project));
+          readings[`${name}-requests`] = { settingsReads };
+          if (perCard.length) fail(`${perCard.length} per-card settings reads ${JSON.stringify(perCard)}`);
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(ORDER_OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 });
 
 describe("attention auto resolve", () => {
