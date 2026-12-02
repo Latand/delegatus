@@ -1744,6 +1744,8 @@ function trackMutableJson<T>(
 }
 
 export interface RegistrySnapshotPreparationOptions {
+  /** Keep replay of stale collections off the synchronous startup path. */
+  cooperativeOnly?: boolean;
   recoveryIndexes?: boolean;
   onSlice?: () => void;
 }
@@ -2588,6 +2590,32 @@ export class SqliteAgentRegistryStore {
     }));
   }
 
+  hotStructuredEntryKeys(kinds: readonly string[]): string[] {
+    return this.withCallerRead(() => this.matchingRowKeys("entries", "structuredHost.kind", kinds, false, true));
+  }
+
+  /** Select only candidate identities. A keyed, normalized receipt is still
+      authoritative when a reservation or its retry changes during selection. */
+  pendingSettlementOperationIds(): string[] {
+    const source = this.recordsSource === "registry_records" ? "registry_hot_rows" : "registry_rows";
+    return this.withCallerRead(() => {
+      const deliveries = this.db.query<{ id: string; row_order: number }, [string | null]>(`SELECT
+        COALESCE(NULLIF(json_extract(value_json,'$.command.operationId'),''),row_key) AS id,row_order
+        FROM ${source} WHERE collection='heldDeliveries' AND json_extract(value_json,'$.state') IS ?`);
+      // A predecessor reservation with no state normalizes to held.
+      const ids = ["held", "assigned", "delivery-uncertain", null].flatMap(state => deliveries.all(state))
+        .sort((a, b) => a.row_order - b.row_order).map(row => row.id);
+      const index = this.pendingDeliveryOwnerOriginIndexReady ? " INDEXED BY registry_pending_delivery_owner_origin" : "";
+      const hot = source === "registry_hot_rows"
+        ? "AND NOT EXISTS (SELECT 1 FROM registry_cold c WHERE c.collection=r.collection AND c.row_key=r.row_key)" : "";
+      const owners = this.db.query<{ row_key: string }, []>(`SELECT row_key FROM registry_rows r${index}
+        WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL
+          AND (json_extract(value_json,'$.retryOfOperationId') <> '' OR json_extract(value_json,'$.directAdmission')='native-queue-add')
+          ${hot} ORDER BY row_order`).all();
+      return [...new Set([...ids, ...owners.map(row => row.row_key)])];
+    });
+  }
+
   /** Indexed keys only, including cold history. Payload reads are bounded by
       the caller's page, and a quiet pass reads no receipt payloads. */
   failedLaunchRepairKeys(limit: number, legacy: boolean): string[] {
@@ -2870,11 +2898,11 @@ export class SqliteAgentRegistryStore {
   prepareReadOnlySnapshot(signal?: AbortSignal, options: RegistrySnapshotPreparationOptions = {}): Promise<SqliteRegistrySnapshot> {
     return withViewerOperation("registry.prepare", async () => {
       if (options.recoveryIndexes !== false) await this.prepareRecoveryIndexes(signal, options.onSlice);
-      return this.prepareReadOnlySnapshotWork(signal, options.onSlice);
+      return this.prepareReadOnlySnapshotWork(signal, options);
     });
   }
 
-  private prepareReadOnlySnapshotWork(signal?: AbortSignal, onSlice?: () => void): Promise<SqliteRegistrySnapshot> {
+  private prepareReadOnlySnapshotWork(signal: AbortSignal | undefined, { onSlice, cooperativeOnly }: RegistrySnapshotPreparationOptions): Promise<SqliteRegistrySnapshot> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const reader = this.preparedReader;
     if (reader?.readOnlyCache) {
@@ -2893,7 +2921,7 @@ export class SqliteAgentRegistryStore {
          Opening a reader and assembling the whole view for each of them left
          one connection and one complete set of row accessors behind for every
          view a caller still held. */
-      if (cached) {
+      if (cached && !cooperativeOnly && !this.preparingReader) {
         let replayed: StampedSnapshot | null = null;
         try { replayed = reader.replayBoundedJournal(); }
         catch (error) {
@@ -3078,7 +3106,8 @@ export class SqliteAgentRegistryStore {
             // Do not call readOnlySnapshot here: after a peer archive it can
             // synchronously replay the journal and rebuild every cold header
             // before this async preparation returns.
-            const current = await reader.refreshSnapshotForPreparation(signal, onSlice) ?? prepared;
+            const current = prepared.stamp === reader.storeStamp() && reader.readOnlyCache === prepared
+              ? prepared : await reader.refreshSnapshotForPreparation(signal, onSlice);
             signal?.throwIfAborted();
             if (identity !== databaseFileIdentity(this.filename)) {
               reader.onDatabaseReopened(reader.db);

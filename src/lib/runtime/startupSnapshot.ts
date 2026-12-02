@@ -55,7 +55,7 @@ export function startupHostSnapshot(registry: AgentRegistry, key: SessionKey, in
   return typeof registry.startupHostSnapshot === "function" ? registry.startupHostSnapshot(key, includeArtifactPath) : startupSnapshot(registry);
 }
 
-const structuredKinds = ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"];
+export const structuredKinds = ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"];
 export type StartupWorkKeys = Set<string>;
 
 const startupWork = new AsyncLocalStorage<StartupWorkKeys>();

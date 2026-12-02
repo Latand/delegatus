@@ -115,7 +115,7 @@ test("bulk membership preparation yields, validates its revision and observes ca
     const file = seeded(root, 128);
     for (const entry of Object.values(file.entries)) entry.structuredHost = { ...file.entries["codex:reader-0"]!.structuredHost! };
     let current = file;
-    const registry = { readOnlySnapshot: () => current } as AgentRegistry;
+    const registry = { readOnlySnapshot: () => current, prepareReadOnlySnapshot: async () => current } as AgentRegistry;
     let serviced = false;
     setImmediate(() => { serviced = true; });
     const selected = await pipelineStartupMembershipsAsync(registry);
@@ -159,7 +159,7 @@ test("membership retries finish a census larger than one budget and discard a ch
     };
     for (const entry of Object.values(file.entries)) entry.structuredHost = host;
     let current = view(file);
-    const registry = { readOnlySnapshot: () => current } as AgentRegistry;
+    const registry = { readOnlySnapshot: () => current, prepareReadOnlySnapshot: async () => current } as AgentRegistry;
     const checkpoint = {};
     let progress = { completed: 0, remaining: 0 };
     const read = () => pipelineStartupMembershipsAsync(registry, {
@@ -447,7 +447,8 @@ test("bulk selection survives unrelated registry writes but refuses moved member
     const store = new SqliteAgentRegistryStore(path.join(root,"registry.sqlite"), { initialSnapshot: initial, normalize: normalizeRegistry });
     try {
       await store.prepareReadOnlySnapshot();
-      const registry = { readOnlySnapshot: () => store.readOnlySnapshot().file } as AgentRegistry;
+      const registry = { readOnlySnapshot: () => store.readOnlySnapshot().file,
+        prepareReadOnlySnapshot: async () => (await store.prepareReadOnlySnapshot(undefined, { cooperativeOnly: true })).file } as AgentRegistry;
       setImmediate(() => store.mutate(file => { file.entries["codex:reader-0"]!.updatedAt = "2026-10-22T00:00:00.000Z"; }, false));
       const selected = await pipelineStartupMembershipsAsync(registry);
       expect(selected.byPipeline.has("lane-0")).toBe(true);

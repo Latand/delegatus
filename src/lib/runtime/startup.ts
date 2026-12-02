@@ -9,7 +9,7 @@ import { checkoutMergerCustody, checkoutMergerHostKey, checkoutMergerOperationId
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
-import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
+import { structuredKinds, startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
 import { readStartupPendingOperationSet, startupPendingOperationSetDigest } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
@@ -795,8 +795,7 @@ async function readStartupRegistry(registry: AgentRegistry, budget: StartupReadB
   const cutoff = remaining === undefined ? undefined : AbortSignal.timeout(Math.max(1, remaining));
   const signal = budget.signal && cutoff ? AbortSignal.any([budget.signal, cutoff]) : budget.signal ?? cutoff;
   try {
-    const file = typeof registry.prepareReadOnlySnapshot === "function"
-      ? await registry.prepareReadOnlySnapshot(signal) : registry.readOnlySnapshot();
+    const file = await registry.prepareReadOnlySnapshot(signal, { cooperativeOnly: true });
     assertStartupBudget(budget, deadline);
     return file;
   } catch (error) {
@@ -1970,23 +1969,20 @@ async function refreshStructuredTranscriptState(
   assertActive: () => void,
   lastEventByHost: Map<string, number | null>,
   hostKeys: ReadonlySet<string> | null,
-  prepared: RegistryFile,
   checkpoint = new Map<string, TranscriptRefreshCheckpoint>(),
   onProgress?: (completed: number, total: number) => void,
 ): Promise<ReadonlySet<string>> {
-  const reuse = registryStartupSelectionUnchanged(prepared) === true;
-  const snapshot = reuse ? prepared : await preparedStartupSnapshot(registry);
   const candidates: TranscriptRefreshCandidate[] = [];
-  for await (const conversation of startupHostedConversationRows(snapshot)) {
-    const generation = conversation.generations.at(-1);
-    if (!generation) continue;
-    const hostKey = sessionKeyId({ engine: conversation.engine, sessionId: generation.id });
-    const entry = snapshot.entries[hostKey];
-    if (!entry?.structuredHost || (hostKeys && !hostKeys.has(hostKey))) continue;
-    const current = reuse ? startupHostSnapshot(registry, entry.key) : snapshot;
-    const candidate = transcriptRefreshCandidate(current, hostKey, conversation.id);
-    if (candidate) candidates.push(candidate);
-  }
+  const keys = new Set([...registry.hotStructuredEntryKeys(structuredKinds), ...(startupWorkKeys() ?? [])]);
+  await forEachCooperatively([...keys], hostKey => {
+    assertActive();
+    if ((hostKeys && !hostKeys.has(hostKey)) || !startupHostInScope(registry, hostKey)) return;
+    const current = registry.startupHostSnapshot(hostKey);
+    for (const id of Object.keys(current.conversations)) {
+      const candidate = transcriptRefreshCandidate(current, hostKey, id);
+      if (candidate) candidates.push(candidate);
+    }
+  }, { batchSize: 16, timeBudgetMs: 8 });
   const selected = new Set(candidates.map(candidate => candidate.hostKey));
   for (const key of checkpoint.keys()) if (!selected.has(key)) checkpoint.delete(key);
   const unreadable = new Set<string>();
@@ -3683,7 +3679,7 @@ async function adoptStructuredHostsPass(
   const lastEventByHost = new Map<string, number | null>();
   const unreadableTranscripts = await (dependencies.refreshTranscriptState && !resumeDeferred
     ? dependencies.refreshTranscriptState(registry)
-    : refreshStructuredTranscriptState(registry, assertActive, lastEventByHost, resumeDeferred, recoveryBoundarySnapshot,
+    : refreshStructuredTranscriptState(registry, assertActive, lastEventByHost, resumeDeferred,
       checkpoint?.transcripts, (completedHosts, totalHosts) => {
         if (!resumeDeferred) markStructuredHostStartupProgress({ phase: "refreshing transcripts", completedHosts, totalHosts });
       }))

@@ -25,7 +25,6 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -896,6 +895,10 @@ export interface SettlementSweepResult {
   settled: SettledSend[];
 }
 
+// Each controller owns its running set. Release selection before awaiting
+// settlement I/O so a slow conversation cannot delay another sweep.
+const selectingSends = new WeakSet<Set<string>>();
+
 /**
  * Ends every accepted send past its deadline, with no caller asking (incident
  * 2026-10-06). Runs the same {@link resolveSendReceipt} a receipt read runs,
@@ -932,8 +935,6 @@ export async function settleDueSends(
       if (performance.now() >= selectionDeadline) throw new Error("send settlement selection deadline exceeded");
     };
     checkSelection();
-    const file = await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000), { recoveryIndexes: false });
-    checkSelection();
     let sliceStarted = performance.now(), sliceCount = 0;
     const selectionTurn = async () => {
       checkSelection();
@@ -941,38 +942,34 @@ export async function settleDueSends(
       await yieldToRuntime(); checkSelection();
       sliceStarted = performance.now(); sliceCount = 0;
     };
-    const operations = new Set<string>();
-    /* Open sends are never archived: only hot rows can be due (#2761). */
-    for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
-      await selectionTurn(); checkSelection();
-      if (!SETTLEABLE_DELIVERY_STATES.has(delivery.state) || !delivery.command.operationId) continue;
-      operations.add(delivery.command.operationId);
-    }
-    for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
-      await selectionTurn(); checkSelection();
-      if (ownsItsSettlement(owner) && owner.terminalState === null) operations.add(operationId);
-    }
     const result: SettlementSweepResult = { examined: 0, settled: [] };
     const running = ports.running ?? new Set<string>();
     const limit = ports.limit ?? 64;
     const due = new Map<string, string[]>();
-    let started = 0;
-    for (const operationId of operations) {
-      await selectionTurn(); checkSelection();
-      const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-      const subject = settlementSubject(current, operationId, ports);
-      if (!subject) continue;
-      result.examined += 1;
-      // A dead recipient's deadline and this comparison use the same clock
-      // sample, even when the sweep has yielded since the row was selected.
-      const now = (ports.now ?? Date.now)();
-      const deadline = settlementDeadline(registry, current, subject, ports, now);
-      ports.onDeadline?.(operationId, subject.conversationId, deadline);
-      if (deadline && Date.parse(deadline.deadlineAt) > now) continue;
-      if (!pastSettlementDeadline(registry, current, subject, ports)) continue;
-      if (running.has(subject.conversationId) || started >= limit) continue;
-      started += 1;
-      due.set(subject.conversationId, [...due.get(subject.conversationId) ?? [], operationId]);
+    if (selectingSends.has(running)) return result;
+    selectingSends.add(running);
+    try {
+      let started = 0;
+      for (const operationId of registry.pendingSettlementOperationIds()) {
+        await selectionTurn(); checkSelection();
+        const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+        const subject = settlementSubject(current, operationId, ports);
+        if (!subject?.settleable) continue;
+        result.examined += 1;
+        // A dead recipient's deadline and this comparison use the same clock
+        // sample, even when the sweep has yielded since the row was selected.
+        const now = (ports.now ?? Date.now)();
+        const deadline = settlementDeadline(registry, current, subject, ports, now);
+        ports.onDeadline?.(operationId, subject.conversationId, deadline);
+        if (deadline && Date.parse(deadline.deadlineAt) > now) continue;
+        if (!pastSettlementDeadline(registry, current, subject, ports)) continue;
+        if (running.has(subject.conversationId) || started >= limit) continue;
+        started += 1;
+        due.set(subject.conversationId, [...due.get(subject.conversationId) ?? [], operationId]);
+      }
+      checkSelection();
+    } finally {
+      selectingSends.delete(running);
     }
     await Promise.all([...due].map(async ([conversationId, operationIds]) => {
       checkSelection();

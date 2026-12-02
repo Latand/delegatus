@@ -579,6 +579,39 @@ test("a caller joining snapshot preparation sees its completed slices", async ()
   expect(slices).toBeGreaterThan(0);
 });
 
+test("settlement selects a legacy reservation and independent open attempts in registry order", () => {
+  const { open, initial, delivery, filename } = fixture();
+  const owner = initial.deliveryOperationOwners[delivery.command.operationId]!;
+  for (const id of ["retry", "direct", "finished"]) {
+    initial.deliveryOperationOwners[id] = { ...owner, command: { ...owner.command, operationId: id },
+      retryOfOperationId: id === "retry" ? delivery.command.operationId : null,
+      directAdmission: id === "retry" ? undefined : "native-queue-add",
+      terminalState: id === "finished" ? "delivered" : null };
+  }
+  const store = open();
+  const peer = new Database(filename);
+  try {
+    peer.query("UPDATE registry_rows SET value_json=json_remove(value_json,'$.state','$.command') WHERE collection='heldDeliveries' AND row_key=?").run(delivery.id);
+    expect(store.pendingSettlementOperationIds()).toEqual([delivery.id, "retry", "direct"]);
+    peer.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.state','delivered') WHERE collection='heldDeliveries' AND row_key=?").run(delivery.id);
+    expect(store.pendingSettlementOperationIds()).toEqual(["retry", "direct"]);
+  } finally { peer.close(); }
+});
+
+test("startup preparation yields after a single journaled write and preserves the prior view on abort", async () => {
+  const { open, kept } = fixture();
+  const reader = open(), writer = open();
+  const initial = await reader.prepareReadOnlySnapshot();
+  writer.mutate(file => { file.receipts[kept]!.error = "peer write"; }, false);
+  const controller = new AbortController();
+  const prepare = reader.prepareReadOnlySnapshot(controller.signal, { recoveryIndexes: false, cooperativeOnly: true,
+    onSlice: () => controller.abort(new Error("startup retired")) });
+  await expect(prepare).rejects.toThrow("startup retired");
+  expect(initial.file.receipts[kept]!.error).toBeNull();
+  const retried = await reader.prepareReadOnlySnapshot(undefined, { cooperativeOnly: true });
+  expect(retried.file.receipts[kept]!.error).toBe("peer write");
+});
+
 test("a prepared reader cooperatively rebuilds its view after a peer archives a row", async () => {
   const { open, kept } = fixture();
   const reader = open();

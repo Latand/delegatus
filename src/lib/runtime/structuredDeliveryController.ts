@@ -2667,7 +2667,7 @@ export async function bindStructuredDeliveryQueue(
       // This is a selection only. Marker repair, publication and terminal
       // settlement still read current ownership under their existing guards.
       const markerSnapshot = prepared?.registry === registry && registryStartupSelectionUnchanged(prepared.snapshot) === true
-        ? prepared.snapshot : await registry.prepareReadOnlySnapshot();
+        ? prepared.snapshot : await registry.prepareReadOnlySnapshot(undefined, { cooperativeOnly: true });
       assertActive();
       const markerKeys = [...startupStructuredHostKeys(markerSnapshot, prepared?.work)];
       await forEachStartupBatch(markerKeys, async key => {
@@ -2704,7 +2704,7 @@ export async function bindStructuredDeliveryQueue(
         fallbackJournal = journal;
       }
       const sweep = registry.startupFallbackSweep?.(journal);
-      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot() : markerSnapshot;
+      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot(undefined, { cooperativeOnly: true }) : markerSnapshot;
       const fallbackKeys = new Set([...markerKeys, ...(sweep?.keys ?? [])]);
       /* Read only to skip republishing a projection that already says what
          this pass would say. It decides nothing else: the state published
