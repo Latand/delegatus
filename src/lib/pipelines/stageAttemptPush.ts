@@ -5,7 +5,7 @@ import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
-import { readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
+import { BRANCH_RULES_PER_PAGE, readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
 import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
@@ -13,40 +13,6 @@ import type { Pipeline, PipelineStageAttempt } from "./types";
 
 class StagePushRemoteUnavailable extends Error {}
 class StageIntegrationChecksPending extends Error {}
-
-function hasNextLink(value: string): boolean {
-  // Consume targets and quoted parameter values whole: both can contain delimiters.
-  const target = /<([^>]*)>[ \t]*/y;
-  const parameter = /;[ \t]*([!#$%&'*+.^_\x60|~\w-]+)[ \t]*(?:=[ \t]*(?:"((?:\\.|[^"\\])*)"|([!#$%&'*+.^_\x60|~\w-]+))[ \t]*)?/y;
-  let nextTarget: string | undefined;
-  let offset = 0;
-  while (offset < value.length) {
-    if (/[,\t ]/.test(value[offset])) {
-      offset++;
-      continue;
-    }
-    target.lastIndex = offset;
-    const link = target.exec(value);
-    if (!link) throw new Error("GitHub returned an invalid Link header");
-    offset = target.lastIndex;
-    let seenRel = false;
-    while (value[offset] === ";") {
-      parameter.lastIndex = offset;
-      const match = parameter.exec(value);
-      if (!match) throw new Error("GitHub returned an invalid link parameter");
-      offset = parameter.lastIndex;
-      if (match[1].toLowerCase() !== "rel" || seenRel) continue;
-      seenRel = true;
-      const relations = match[2]?.replace(/\\(.)/g, "$1") ?? match[3] ?? "";
-      if (relations.toLowerCase().split(/ +/).includes("next")) {
-        if (nextTarget !== undefined && nextTarget !== link[1]) throw new Error("GitHub returned conflicting next links");
-        nextTarget = link[1];
-      }
-    }
-    if (offset < value.length && value[offset] !== ",") throw new Error("GitHub returned an invalid link separator");
-  }
-  return nextTarget !== undefined;
-}
 
 /** A missing creation receipt is excused only for a published, tested clean
  * integration. Read the forge for this exact head and origin's default branch;
@@ -142,21 +108,20 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
   const required = await readBranchRequiredChecks(repository, pipeline.baseBranch,
     path => read(["api", path]),
     async path => {
-      // gh skips the body of a 204, so retain each response's status and headers.
-      const raw = await readText(["api", path, "--paginate", "--include", "--jq", "@json"]);
-      const responses = raw.replace(/\r\n/g, "\n").split(/\n(?=HTTP\/)/);
-      return responses.flatMap((response, index) => {
+      const rules: unknown[] = [];
+      for (let page = 1; page <= 20; page++) {
+        const raw = await readText(["api", `${path}&page=${page}`, "--include"]);
+        const response = raw.replace(/\r\n/g, "\n");
         const end = response.indexOf("\n\n");
-        const headers = response.slice(0, end);
-        const links = headers.split("\n").filter(line => /^link:/i.test(line)).map(line => line.slice(5));
-        const hasNext = hasNextLink(links.join(","));
-        if (end < 0 || !/^HTTP\/[\d.]+ 200\b/.test(headers) || hasNext !== (index + 1 < responses.length)) {
+        if (end < 0 || !/^HTTP\/[\d.]+ 200(?: |\n)/.test(response)) {
           throw new Error("GitHub returned an incomplete branch rules response");
         }
-        const page: unknown = JSON.parse(response.slice(end + 2));
-        if (!Array.isArray(page)) throw new Error("GitHub returned an invalid branch rules page");
-        return page;
-      });
+        const items: unknown = JSON.parse(response.slice(end + 2));
+        if (!Array.isArray(items) || items.length > BRANCH_RULES_PER_PAGE) throw new Error("GitHub returned an invalid branch rules page");
+        rules.push(...items);
+        if (items.length < BRANCH_RULES_PER_PAGE) return rules;
+      }
+      throw new Error("GitHub returned too many branch rules pages");
     }).catch(() => { throw new StageIntegrationChecksPending("the published integration's required checks are unavailable"); });
   const requiredSatisfied = required.every(({ name, appId }) => checks.some(check =>
     check.name === name && check.verdict === "green" && (appId === null || (check.source === "check" && check.appId === appId))));

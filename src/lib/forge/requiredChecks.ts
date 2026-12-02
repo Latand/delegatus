@@ -1,3 +1,5 @@
+export const BRANCH_RULES_PER_PAGE = 100;
+
 export type RequiredCheck = { name: string; appId: number | null };
 
 /** Read classic protection and all active rules (including inherited rulesets)
@@ -8,7 +10,7 @@ export async function readBranchRequiredChecks(repository: string, branch: strin
   const ref = encodeURIComponent(branch);
   const [branchBody, rules] = await Promise.all([
     read(`${api}/branches/${ref}`),
-    list(`${api}/rules/branches/${ref}?per_page=100`),
+    list(`${api}/rules/branches/${ref}?per_page=${BRANCH_RULES_PER_PAGE}`),
   ]);
   const branchView = branchBody as { protected?: unknown; protection?: unknown } | null;
   if (!branchView || typeof branchView !== "object" || typeof branchView.protected !== "boolean") {
