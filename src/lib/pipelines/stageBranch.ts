@@ -8,7 +8,8 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import path from "node:path";
 
-import { commitPipelineStage, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
+import { checkStageCommitMailboxes, commitPipelineStage, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
+import { pipelinePublishesRemoteBranch } from "./publication";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
 const pipelineTerminal = (pipeline: Pipeline) => pipeline.state === "completed" || pipeline.state === "closed";
@@ -249,6 +250,11 @@ export async function commitAndAdoptStageBranch(
     : other.branch === name && !pipelineTerminal(other));
   const sourceOwner = ownerOf(source);
   if (sourceOwner) return refused(`another pipeline owns the stage branch (pipeline ${sourceOwner.id})`);
+  const checkMailboxes = async (head: string): Promise<PipelineGitResult | null> => {
+    if (!attempt || !pipelinePublishesRemoteBranch(pipeline)) return null;
+    const error = await checkStageCommitMailboxes(pipeline, head, exec);
+    return error ? { ok: false, error: `settling the stage push: stage head ${head}: ${error}` } : null;
+  };
   let custodyHead: string | null = null;
   if (!adoption && attempt && now && (source === pipeline.branch || source === deliveryBranch)) {
     const pushed = await performanceSpans.wait("pipeline.attempt-push-proof", async () => {
@@ -256,7 +262,13 @@ export async function commitAndAdoptStageBranch(
       if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) return { ok: false as const,
         error: "settling the stage push: the lane head cannot be read; both tips are preserved" };
       custodyHead = head.stdout.trim();
-      return settleStageAttemptPush(pipeline, attempt, exec, now);
+      const mailboxRefusal = await checkMailboxes(custodyHead);
+      if (mailboxRefusal) return mailboxRefusal;
+      const settled = await settleStageAttemptPush(pipeline, attempt, exec, now);
+      // A proved push can fast-forward the checkout. Check the resulting SHA
+      // before handing it to the controller as the accepted stage head.
+      if (settled?.ok && settled.sha !== custodyHead) return await checkMailboxes(settled.sha) ?? settled;
+      return settled;
     });
     if (pushed) {
       if (!pushed.ok && pushed.deferred) pipeline.stateDetail = pushed.error;
@@ -307,6 +319,8 @@ export async function commitAndAdoptStageBranch(
   if (adoption && sha !== adoption.head) return refused("the recorded stage branch head moved before adoption finished");
   const based = (await exec("git", ["merge-base", "--is-ancestor", pipeline.baseRef, sha], cwd));
   if (based.code !== 0) return refused(`the stage head does not descend from the pipeline base; ${based.stderr.trim()}`);
+  const mailboxRefusal = await checkMailboxes(sha);
+  if (mailboxRefusal) return mailboxRefusal;
   // Validate before the controller commits: a protected or foreign branch must
   // never receive even an automatic stage commit.
   const changes = adoption ? (await exec("git", ["status", "--porcelain"], cwd)) : null;
@@ -317,6 +331,10 @@ export async function commitAndAdoptStageBranch(
   const retained = (await exec("git", ["merge-base", "--is-ancestor", sha, committed.sha], cwd));
   if (stillOnSource.code !== 0 || stillOnSource.stdout.trim() !== checkedOut || retained.code !== 0) {
     return refused("the stage branch or history moved during its commit");
+  }
+  if (committed.sha !== sha) {
+    const refusal = await checkMailboxes(committed.sha);
+    if (refusal) return refusal;
   }
   if (!adoption) {
     const stageHead = committed.sha;

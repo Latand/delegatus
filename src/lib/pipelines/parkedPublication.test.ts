@@ -451,6 +451,121 @@ test("publish acceptedSha accepts a custody-parked head equal to the passed comm
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
+test.each(["stage author", "stage committer", "publication author"] as const)("a refused %s can be repaired in place with the same tree", async mode => {
+  const h = fixture();
+  const launchId = `mailbox-refusal-${mode.replaceAll(" ", "-")}`;
+  try {
+    const started = "2026-10-20T10:00:00.000Z";
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
+    const early = mode.startsWith("stage");
+    h.git("reset", "--hard", h.passed);
+    h.git("push", "-q", "origin", `HEAD:refs/heads/${h.lane.branch}`);
+    if (early) await prepareStageGitGuard(launchId, h.repo, realExec, started, async () => {});
+
+    const goodMailbox = ["noreply", "example.invalid"].join("@");
+    const refusedMailbox = ["fixture", "example.invalid"].join("@");
+    fs.writeFileSync(path.join(h.repo, "output.txt"), "reviewed stage work\n");
+    h.git("add", "output.txt");
+    const committed = await realExec("git", ["commit", "-m", "stage output"], h.repo, {
+      ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
+      GIT_AUTHOR_EMAIL: mode.endsWith("author") ? refusedMailbox : goodMailbox,
+      GIT_COMMITTER_EMAIL: mode.endsWith("committer") ? refusedMailbox : goodMailbox,
+      GIT_AUTHOR_DATE: started, GIT_COMMITTER_DATE: started,
+    });
+    expect(committed.code, committed.stderr).toBe(0);
+    const refused = h.git("rev-parse", "HEAD");
+    h.lane.lastPassedCommit = early ? h.passed : refused;
+    h.lane.publishedCommit = h.passed;
+    h.lane.createdAt = started;
+    h.lane.state = "running"; h.lane.stateDetail = null;
+    const attempt = h.lane.runs[0]!.attempts[0]!;
+    attempt.state = early ? "committing" : "passed";
+    attempt.launchId = early ? launchId : null;
+    attempt.startedAt = started;
+    attempt.completedAt = early ? null : started;
+    savePipelines([h.lane]);
+    for (let n = 0; n < 3; n++) await tickPipelines([], ports);
+
+    const parked = h.current();
+    expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.lane.lastPassedCommit });
+    expect(parked.stateDetail?.split("\n")[0]).toMatch(early ? /^settling the stage push:/ : /^publishing the passed stage:/);
+    expect(parked.stateDetail).toContain(`${mode.endsWith("author") ? "author" : "committer"} identity`);
+    expect(parked.stateDetail).toContain("pipeline_action publish with acceptedSha");
+    expect(parked.stateDetail).not.toContain(refusedMailbox);
+    if (early) expect(parked.delivery!.operation).toBeUndefined();
+    expect(h.pushes()).toBe(0);
+
+    fs.writeFileSync(path.join(h.repo, "output.txt"), "different work\n");
+    h.git("add", "output.txt"); h.git("commit", "--amend", "--no-edit", "--reset-author");
+    const changed = h.git("rev-parse", "HEAD");
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: changed }, ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("changes the reviewed tree") });
+    expect(h.current().lastPassedCommit).toBe(parked.lastPassedCommit);
+
+    h.git("reset", "--hard", refused);
+    h.git("commit", "--amend", "--no-edit", "--reset-author");
+    const repaired = h.git("rev-parse", "HEAD");
+    expect(repaired).not.toBe(refused);
+    expect(h.git("rev-parse", `${repaired}^{tree}`)).toBe(h.git("rev-parse", `${refused}^{tree}`));
+    expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: repaired }, ports)).error).toBeUndefined();
+    for (let n = 0; n < 3; n++) await tickPipelines([], ports);
+    expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: repaired, publishedCommit: repaired });
+    expect(h.current().runs[0]!.attempts).toHaveLength(1);
+    expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+    expect(h.pushes()).toBe(1);
+  } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
+});
+
+test("custody acceptance can replace a pinned unpublished base with the same reviewed tree", async () => {
+  const h = fixture();
+  try {
+    const base = h.lane.baseRef;
+    h.git("push", "-q", "origin", `${base}:refs/heads/${h.lane.branch}`);
+    h.lane.baseRef = h.passed;
+    h.lane.publishedCommit = base;
+    h.lane.stateDetail = "settling the stage push: the replacement dropped its starting history";
+    const attempt = h.lane.runs[0]!.attempts[0]!;
+    attempt.state = "needs_decision"; attempt.completedAt = null;
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
+    savePipelines([h.lane]);
+
+    const changed = h.git("commit-tree", `${h.head}^{tree}`, "-p", base, "-m", "different tree");
+    h.git("reset", "--hard", changed);
+    // A replacement object cannot impersonate the reviewed tree.
+    h.git("replace", h.passed, changed);
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: changed }, ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("changes the reviewed tree") });
+    h.git("replace", "-d", h.passed);
+
+    const noPublishedParent = h.git("commit-tree", `${h.passed}^{tree}`, "-m", "unrelated same tree");
+    h.git("reset", "--hard", noPublishedParent);
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: noPublishedParent }, ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("does not preserve the published commit") });
+    expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: h.passed });
+    expect(h.pushes()).toBe(0);
+
+    const head = h.git("commit-tree", `${h.passed}^{tree}`, "-p", base, "-m", "rewrite unpublished commit");
+    h.git("reset", "--hard", head);
+    const racedPorts = { ...ports, exec: async (...args: Parameters<typeof realExec>) => {
+      const result = await ports.exec(...args);
+      if (args[0] === "git" && args[1][0] === "rev-parse" && args[1][2] === `${head}^{tree}`) {
+        h.git("reset", "--hard", changed);
+      }
+      return result;
+    } };
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, racedPorts)).toMatchObject({ status: 409,
+      error: expect.stringContaining("HEAD changed during acceptance") });
+    expect(h.current().lastPassedCommit).toBe(h.passed);
+    h.git("reset", "--hard", head);
+    expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, ports)).error).toBeUndefined();
+    for (let n = 0; n < 3; n++) await tickPipelines([], ports);
+    expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: head, publishedCommit: head });
+    expect(h.current().runs[0]!.attempts).toHaveLength(1);
+    expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+    expect(h.pushes()).toBe(1);
+  } finally { h.cleanup(); }
+});
+
 for (const alreadyRemote of [false, true]) test(`parked publication accepts a clean merge descendant and advances (already remote: ${alreadyRemote})`, async () => {
   const h = fixture();
   try {
