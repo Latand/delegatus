@@ -13,7 +13,6 @@ import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { readReleaseProject, mutateReleaseProject } from "./store";
 import { defaultSeatTickSettings, effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
-import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 
 let directory: string; const originalState = process.env.LLV_STATE_DIR;
 beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), "release-run-test-")); process.env.LLV_STATE_DIR = directory; });
