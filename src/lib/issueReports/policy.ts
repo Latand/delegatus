@@ -1,0 +1,61 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import manifest from "../../../package.json";
+import { statePath } from "@/lib/configDir";
+import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { legatusDecisionsEnabled, type LegatusSetting } from "@/lib/operator/settings";
+import { writeJsonDurably } from "@/lib/state/durableJson";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import { issueReportFormLanguage } from "./approvalForm";
+import { readIssueReportText } from "./store";
+
+const policyFile = () => statePath("legatus-issue-report-policy.json");
+const ownRepository = githubRepositoryOfRemote(manifest.repository.url);
+
+interface IssueReportPolicy extends LegatusSetting {
+  revision: string;
+}
+
+export interface LegatusReportApproval {
+  digest: string;
+  repository: string;
+  policyRevision: string;
+}
+
+export function readIssueReportPolicy(): IssueReportPolicy | null {
+  try {
+    const policy = JSON.parse(readFileSync(policyFile(), "utf8")) as IssueReportPolicy;
+    if (typeof policy.enabled !== "boolean" || typeof policy.revision !== "string" || !policy.revision
+      || !Number.isFinite(Date.parse(policy.changedAt))) return null;
+    const actor = policy.changedBy;
+    if (actor?.kind !== "operator" && !(actor?.kind === "member" && typeof actor.memberId === "string" && actor.memberId)) return null;
+    return policy;
+  } catch { return null; }
+}
+
+/** The owner route holds the installation decision-setting lock for this write. */
+export function setIssueReportPolicy(enabled: boolean, changedBy: LegatusSetting["changedBy"]): IssueReportPolicy {
+  const prior = readIssueReportPolicy();
+  if (prior?.enabled === enabled) return prior;
+  const policy = { enabled, changedBy, changedAt: new Date().toISOString(), revision: randomUUID() };
+  writeJsonDurably(policyFile(), policy);
+  return policy;
+}
+
+/** Recover the full digest from the option, then check the entire server-built
+ * form against the immutable preview. Legacy previews need human approval. */
+export function legatusReportApproval(round: PrototypeReviewRound, target: string | null, directory?: string): LegatusReportApproval | null {
+  if (!ownRepository || target?.toLowerCase() !== ownRepository || round.taskId !== null || round.nativeAssociation
+    || !legatusDecisionsEnabled()) return null;
+  const policy = readIssueReportPolicy();
+  if (!policy?.enabled) return null;
+  const digest = round.questions?.[0]?.options[0]?.label.match(/ [a-f0-9]{64}$/)?.[0].trim();
+  const preview = digest && readIssueReportText(digest, directory);
+  if (!preview || !preview.privacyJudgment || preview.hints?.length !== 0 || preview.hintWarnings?.length !== 0
+    || !issueReportFormLanguage(round, preview)) return null;
+  return { digest: preview.digest, repository: ownRepository, policyRevision: policy.revision };
+}
+
+export function sameReportApproval(left: LegatusReportApproval | null | undefined, right: LegatusReportApproval | null | undefined): boolean {
+  return !!left && !!right && left.digest === right.digest && left.repository === right.repository && left.policyRevision === right.policyRevision;
+}

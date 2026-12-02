@@ -1,5 +1,5 @@
 import { legatusMessageReceipt, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
-import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -42,7 +42,7 @@ import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { PrototypeError } from "@/lib/prototypeReview/input";
 import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
-import type { DecidePrototypeInput } from "@/lib/prototypeReview/types";
+import type { DecidePrototypeInput, PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -169,11 +169,12 @@ import { BRIDGE_REPORT_COMPLETE_MAX_BYTES, isBridgeReportClass, isBridgeReportOu
 import { bridgeReportComplete, findBridgeReport, recordBridgeReportTelegram, scopedReportId } from "@/lib/bridge/store";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { EMPTY_DENY_LIST, type PublicDenyList } from "@/lib/bridge/publicSafe";
-import { ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalForm, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
+import { legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
+import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalForm, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
 import { delegatusIssueRepository, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import { ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
-import { claimIssueReportPublication, markIssueReportShown, readIssueReportPreview, recordIssueReportPreview, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
+import { claimIssueReportPublication, markIssueReportShown, readIssueReportPreview, readIssueReportText, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
 import { ForgeAppWriteRefused } from "@/lib/forge/appWrite";
 import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
@@ -2253,23 +2254,28 @@ async function issueReportDenyList(control: ViewerControlDependencies | null, de
   }
 }
 
+function issueReportTarget(dependencies: ViewerMcpDomainDependencies) {
+  return dependencies.issueReportRepository ? dependencies.issueReportRepository() : delegatusIssueRepository(viewerPackageManifest.repository.url);
+}
+
+async function collectIssueReportHints(report: { title: string; body: string }, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies) {
+  let deny = EMPTY_DENY_LIST;
+  const hintWarnings: string[] = [];
+  try { deny = await issueReportDenyList(control, dependencies); }
+  catch { hintWarnings.push("Known-name hints are unavailable; review names and identities yourself."); }
+  for (const part of ["title", "body"] as const) {
+    for (const hint of publicationLanguageHints(part, report[part])) hintWarnings.push(`Publication language hint: ${part} line ${hint.line} uses another script; write public GitHub prose in English.`);
+  }
+  return { hints: await scrubIssueReportAsync(report, deny), hintWarnings };
+}
+
 /** Advisory hints and an agent judgment accompany the exact report text.
     Approval remains bound to that text's digest and the operator's conversation. */
-async function issueReportTool(args: McpToolArgs, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
+async function issueReportTool(args: McpToolArgs, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const action = text(args.action);
   const caller = attributionOf(dependencies);
   const directory = dependencies.issueReportsDir?.();
   const refuse = (message: string, code: string, extra: McpToolPayload = {}) => new McpToolRefusal(message, { code, status: 400, retryable: false, ...extra });
-  const collectHints = async (report: { title: string; body: string }) => {
-    let deny = EMPTY_DENY_LIST;
-    const hintWarnings: string[] = [];
-    try { deny = await issueReportDenyList(control, dependencies); }
-    catch { hintWarnings.push("Known-name hints are unavailable; review names and identities yourself."); }
-    for (const part of ["title", "body"] as const) {
-      for (const hint of publicationLanguageHints(part, report[part])) hintWarnings.push(`Publication language hint: ${part} line ${hint.line} uses another script; write public GitHub prose in English.`);
-    }
-    return { hints: await scrubIssueReportAsync(report, deny), hintWarnings };
-  };
   /* The preview's own lines follow the operator's interface language, English while none is known. */
   const previewLanguage = (dependencies.operatorLocale ? dependencies.operatorLocale() : operatorLocale()) ?? "en";
   const view = (preview: IssueReportPreview): McpToolPayload => ({
@@ -2289,7 +2295,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     if (!title || !body) throw refuse("a report needs a title and a body", "issue_report_invalid");
     if (/[\r\n]/.test(title) || title.length > ISSUE_REPORT_MAX_TITLE_CHARS) throw refuse(`the title is one line of at most ${ISSUE_REPORT_MAX_TITLE_CHARS} characters`, "issue_report_invalid", { field: "title" });
     if (body.length > ISSUE_REPORT_MAX_BODY_CHARS) throw refuse(`the body is at most ${ISSUE_REPORT_MAX_BODY_CHARS} characters`, "issue_report_invalid", { field: "body" });
-    const review = await collectHints({ title, body });
+    const review = await collectIssueReportHints({ title, body }, control, dependencies);
     if (action === "hints") return {
       ...review,
       next: "Re-read the whole title and body yourself. A hint may be a false alarm; a clean result proves nothing. Rewrite private content and provide your own privacyJudgment with the preview.",
@@ -2306,7 +2312,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     const preview = recordIssueReportPreview({ title, body, privacyJudgment, ...review }, caller.conversationId, { directory });
     return {
       ...view(preview),
-      next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator decides last and may approve text with hints. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator reviews hinted reports. Under the installation’s issue-report policy, Legatus can explicitly approve a clean report for the Delegatus repository. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
   const givenDigest = text(args.digest);
@@ -2323,12 +2329,12 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   }
   const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
   if (action === "show") {
-    if (!stored.hints) Object.assign(stored, await collectHints(stored));
+    if (!stored.hints) Object.assign(stored, await collectIssueReportHints(stored, control, dependencies));
     if (!seat) return view(stored);
     return {
       ...view({ ...(markIssueReportShown(digest, seat, { directory }) ?? stored), hints: stored.hints, hintWarnings: stored.hintWarnings }),
       approvalForm: { issueReport: resolvedDigest.reference ?? shortId(stored.digest) },
-      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person. A form taken on its recommendations, a set-aside question, «Other», a custom note or an agent's decision does not approve it. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
   if (action !== "publish") throw refuse("action is hints, preview, show or publish", "issue_report_invalid", { field: "action" });
@@ -2336,14 +2342,14 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     throw refuse("only a designated orchestrator seat publishes a report, after the operator approved its preview in the project's seat lineage", "issue_report_publish_refused", { status: 403 });
   }
   if (stored.state === "published" && stored.publication?.issueUrl) return { ...view(stored), published: true, replay: true };
-  const repository = dependencies.issueReportRepository ? dependencies.issueReportRepository() : delegatusIssueRepository(viewerPackageManifest.repository.url);
+  const repository = issueReportTarget(dependencies);
   if (!repository) throw refuse("this Delegatus install names no GitHub repository to file a report in", "issue_report_repository_unknown");
   const report = { title: stored.title, body: stored.body };
   /* An unsettled claim is settled only by finding the issue it may have
      filed. Not finding it proves nothing, so nothing is filed again. */
   const reconciled = async (claim: IssueReportPublication): Promise<McpToolPayload | null> => {
     let issueUrl: string | null = null;
-    try { issueUrl = await (dependencies.issueReportFinder ?? issueReportFinder())(report, repository); } catch { /* Still unknown. */ }
+    try { issueUrl = await (dependencies.issueReportFinder ?? issueReportFinder())(report, claim.repository ?? repository, claim.approvalPolicy === "legatus-issue-report"); } catch { /* Still unknown. */ }
     if (!issueUrl) return null;
     settleIssueReportPublication(digest, { ...claim, publishedAt: new Date().toISOString(), issueUrl }, directory);
     return { ...view(readIssueReportPreview(digest, directory) ?? stored), issueUrl, published: true, reconciled: true };
@@ -2367,14 +2373,17 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   if (!shownAt) {
     throw refuse("read this preview back with action show and show the operator that exact text before you publish it", "issue_report_not_shown", { status: 409 });
   }
-  /* The operator's answer is the newest approval form of this preview any
-     lineage seat asked after its first reading. Hints never govern publication,
-     and nothing asynchronous runs between this check and the claim. */
-  const form = loadSeatRounds(project)
+  /* A later form or amendment takes precedence throughout the seat lineage. */
+  const latestForm = () => loadSeatRounds(project)
     .filter((round) => round.taskId === null && lineage.has(round.source.conversationId ?? "")
       && Date.parse(round.createdAt) >= Date.parse(shownAt) && issueReportFormLanguage(round, stored) !== null)
     .at(-1);
-  const approved = form?.decision && issueReportDecisionApproves(form.decision) ? form.decision : null;
+  const form = latestForm();
+  const decision = form?.decision;
+  const author = decision?.decidedBy;
+  const delegated = author?.kind === "legatus" && decision?.issueReportApproval;
+  const approved = decision && (issueReportDecisionApproves(decision) || (delegated && !decision.skipped && !decision.rejected
+    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers))) ? decision : null;
   if (!form || !approved) {
     const reason = !form ? "no_form" : !form.decision ? "not_answered" : "not_an_approval";
     const label = issueReportApprovalReplies(digest)[previewLanguage];
@@ -2395,11 +2404,41 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     throw refuse(explanation[previewLanguage], "issue_report_approval_required", { status: 403, reason, ...(form ? { reviewId: form.id } : {}) });
   }
   const claim: IssueReportPublication = {
+    approvedBy: author?.kind === "agent" ? undefined : author, textHash: digest, repository,
+    approvalPolicy: delegated ? "legatus-issue-report" : "operator-form",
+    ...(delegated ? { policyRevision: delegated.policyRevision } : {}),
     by: seat, approval: form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
   };
   /* The claim is the one moment a preview turns into a publication. Of any
      number of seats and processes publishing one digest, one creates it. */
-  if (!claimIssueReportPublication(digest, claim, directory)) {
+  const takeClaim = () => claimIssueReportPublication(digest, claim, directory);
+  let claimed: boolean;
+  if (delegated) {
+    const operatorRequired = () => refuse("This report requires operator approval. Show the current preview and have the operator decide the form.",
+      "issue_report_approval_required", { status: 403, reviewId: form.id });
+    const hints = await collectIssueReportHints(report, control, dependencies);
+    if (hints.hints.length || hints.hintWarnings.length) {
+      retainIssueReportHints(digest, hints, directory);
+      throw operatorRequired();
+    }
+    claimed = await waitForStateLock("issue-report.publish", () => withLegatusDecisionSetting(() => {
+      context?.assertCaller?.();
+      context?.signal?.throwIfAborted();
+      const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
+      const current = latestForm();
+      const legatus = author?.kind === "legatus" && currentLegatusSeat(author.conversationId);
+      const active = project && orchestratorSeatFor(project).active;
+      if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
+        || publisher.kind !== "manager" || publisher.via || publisher.conversationId !== seat) throw operatorRequired();
+      if (!legatus || !legatusSeatProjectAccess(legatus)(form.project) || author?.kind !== "legatus"
+        || !current || current.id !== form.id || current.decision?.revision !== approved.revision
+        || current.decision?.decidedBy?.kind !== "legatus" || current.decision.decidedBy.conversationId !== author.conversationId
+        || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))
+        || delegated.digest !== digest || delegated.repository !== repository.toLowerCase()) throw operatorRequired();
+      return takeClaim();
+    }), { signal: context?.signal });
+  } else claimed = takeClaim();
+  if (!claimed) {
     const current = readIssueReportPreview(digest, directory);
     if (current?.state === "published" && current.publication?.issueUrl) return { ...view(current), published: true, replay: true };
     throw refuse(outcomeUnknown, "issue_report_outcome_unknown", { status: 409 });
@@ -9110,20 +9149,41 @@ function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, contex
   return { conversationId, assert };
 }
 
-function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
+function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies): McpToolBinding {
   return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
     const { conversationId, assert } = legatusDecisionCaller(dependencies, context);
     const reviewId = text(args.reviewId);
     const input: DecidePrototypeInput = { reviewId, chosen: [], comment: "",
       ...(args.skip === true ? { skip: true } : { answers: args.answers as DecidePrototypeInput["answers"] }) };
     try {
+      const round = findSeatRound(reviewId);
+      const directory = dependencies.issueReportsDir?.();
+      const checkReport = (form: PrototypeReviewRound) => legatusReportApproval(form, issueReportTarget(dependencies), directory);
+      const reportForm = round?.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID) ? round : undefined;
+      if (reportForm) {
+        assert(reportForm.project);
+        const seat = currentLegatusSeat(conversationId);
+        if (!seat || !legatusSeatProjectAccess(seat)(reportForm.project)) throw new PrototypeError("Report form is outside this seat's project access", 403);
+      }
+      const checked = reportForm ? checkReport(reportForm) : null;
+      if (checked) {
+        const preview = readIssueReportText(checked.digest, directory);
+        if (!preview) throw new PrototypeError("Report text changed; ask the operator", 409);
+        const hints = await collectIssueReportHints({ title: preview.title, body: preview.body }, viewerControlForCall(control, context), dependencies);
+        if (hints.hints.length || hints.hintWarnings.length) {
+          retainIssueReportHints(checked.digest, hints, directory);
+          throw new PrototypeError("This report requires operator privacy review", 403);
+        }
+      }
+      const approveIssueReport = (current: PrototypeReviewRound) =>
+        checked && sameReportApproval(checked, checkReport(current)) ? checked : undefined;
       const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
         assert();
         if (!legatusDecisionsEnabled()) throw new PrototypeError("Legatus decisions are off for this installation", 403);
         const seatRound = findSeatRound(reviewId);
         const taskId = seatRound ? null : legatusReviewTask(reviewId);
         if (!seatRound && !taskId) throw new PrototypeError("no local waiting form with this review id", 404);
-        decidePrototype({ kind: "legatus", conversationId, ruleId: args.ruleId as string | undefined, authorize: assert }, taskId, input);
+        decidePrototype({ kind: "legatus", conversationId, ruleId: args.ruleId as string | undefined, authorize: assert, approveIssueReport }, taskId, input);
         return taskId;
       }), { signal: context?.signal });
       void deliverPrototypeDecision(taskId, reviewId).catch(() => {
@@ -9910,7 +9970,7 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
-    legatus_decide: legatusDecideBinding(domainDependencies),
+    legatus_decide: legatusDecideBinding(domainDependencies, controlDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */
     request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {
@@ -10057,7 +10117,7 @@ export function viewerMcpBindings(
       const caller = attributionOf(domainDependencies);
       if (!caller.conversationId || caller.via || !["manager", "gateway"].includes(caller.kind)) throw new McpToolRefusal("Only a project's designated seat or the operator's own session asks to connect a repository.", { code: "not_permitted", status: 403, retryable: false });
     }, receiptScope: async () => `forge-connect:${attributionOf(domainDependencies).conversationId}` }),
-    issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
+    issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),

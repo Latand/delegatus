@@ -39,7 +39,7 @@ import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
-import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
 import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
@@ -62,7 +62,9 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: (project?: string) => void };
+export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
+  | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: (project?: string) => void;
+      approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
@@ -280,6 +282,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
   if (inProcess(request)) request.authorize();
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
     const project = task?.project ?? round.project;
+    let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {
       request.authorize(project);
       if (request.kind === "legatus") {
@@ -287,9 +290,13 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         if (!legatusDecisionsEnabled() || !seat || !legatusSeatProjectAccess(seat)(project)) {
           throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
         }
-        if (round.nativeAssociation || isLegatusProject(project) || !round.questions?.length || round.variants.length
-          || (taskId === null && round.questions.some(question => question.skippable === false
-            || question.id === APP_CONNECT_QUESTION || question.id === ISSUE_REPORT_QUESTION_ID))
+        if (taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)) {
+          issueReportApproval = request.approveIssueReport?.(round);
+          if (!issueReportApproval) throw new PrototypeError("This report requires operator approval", 403);
+        }
+        const ownReportForm = issueReportApproval && project === seat.project;
+        if (round.nativeAssociation || (isLegatusProject(project) && !ownReportForm) || !round.questions?.length || round.variants.length
+          || (taskId === null && round.questions.some(question => question.skippable === false || question.id === APP_CONNECT_QUESTION))
           || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }
@@ -347,6 +354,9 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     let answers: PrototypeDecision["answers"];
     try { if (questionnaire) answers = input.skip ? recommendedAnswers(round.questions!) : normalizePrototypeAnswers(round.questions!, input.answers, input.comment, ownerReply, ownerReply || inProcess(request) && request.kind === "autonomous-seat"); }
     catch (error) { throw new PrototypeError((error as Error).message); }
+    if (issueReportApproval && (input.skip || !explicitIssueReportApproval(answers))) {
+      throw new PrototypeError("Choose the exact report approval option explicitly or leave this form for the operator", 403);
+    }
     const skipped = input.skip ? true : undefined;
     const chosen = [...input.chosen].sort((a,b) => a-b);
     if (round.nativeAssociation && !input.skip && !input.reject && !input.recommendedWithReservation
@@ -382,6 +392,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
     round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
+      ...(issueReportApproval ? { issueReportApproval } : {}),
       decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;

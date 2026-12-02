@@ -43,6 +43,11 @@ export interface IssueReportPublication {
   approval: string;
   /** The decision form that approved it; absent on those older records. */
   reviewId?: string;
+  approvedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "legatus"; conversationId: string };
+  approvalPolicy?: "operator-form" | "legatus-issue-report";
+  policyRevision?: string;
+  textHash?: string;
+  repository?: string;
   approvedAt: string;
   startedAt: string;
   publishedAt?: string;
@@ -123,7 +128,15 @@ function publicationOf(digest: string, directory: string): IssueReportPublicatio
     return fs.existsSync(file) ? { by: "", approval: "", approvedAt: "", startedAt: "" } : null;
   }
   const word = (key: string) => (typeof parsed[key] === "string" ? parsed[key] as string : "");
+  const actor = parsed.approvedBy as IssueReportPublication["approvedBy"];
+  const approvedBy = actor?.kind === "operator" || (actor?.kind === "member" && typeof actor.memberId === "string")
+    || (actor?.kind === "legatus" && typeof actor.conversationId === "string") ? actor : undefined;
   return {
+    ...(approvedBy ? { approvedBy } : {}),
+    ...(parsed.approvalPolicy === "operator-form" || parsed.approvalPolicy === "legatus-issue-report" ? { approvalPolicy: parsed.approvalPolicy } : {}),
+    ...(word("textHash") ? { textHash: word("textHash") } : {}),
+    ...(word("policyRevision") ? { policyRevision: word("policyRevision") } : {}),
+    ...(word("repository") ? { repository: word("repository") } : {}),
     by: word("by"), approval: word("approval"), approvedAt: word("approvedAt"), startedAt: word("startedAt"),
     ...(word("reviewId") ? { reviewId: word("reviewId") } : {}),
     ...(word("publishedAt") ? { publishedAt: word("publishedAt") } : {}),
@@ -131,13 +144,45 @@ function publicationOf(digest: string, directory: string): IssueReportPublicatio
   };
 }
 
+type ReportHints = Pick<IssueReportReview, "hints" | "hintWarnings">;
+const reviewFile = (digest: string, directory: string) => path.join(directory, `${digest}.privacy-review.json`);
+
+/** A later check can discover a private name absent when these bytes were
+ * previewed. Keep that finding for the operator even if the source changes. */
+export function retainIssueReportHints(digest: string, review: ReportHints, directory = issueReportsDir()): void {
+  if (ISSUE_REPORT_DIGEST.test(digest) && (review.hints.length || review.hintWarnings.length)) {
+    createOnce(reviewFile(digest, directory), { hints: review.hints, hintWarnings: review.hintWarnings });
+  }
+}
+
 /** The stored preview, or null when there is none or its text no longer
     matches the digest it is filed under. */
-export function readIssueReportPreview(digest: string, directory = issueReportsDir()): IssueReportPreview | null {
+export function readIssueReportText(digest: string, directory = issueReportsDir()): Omit<IssueReportPreview, "shown" | "state" | "publication"> | null {
   if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
   const parsed = readJson(textFile(digest, directory));
   if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.title !== "string" || typeof parsed.body !== "string") return null;
   if (parsed.digest !== digest || issueReportDigest({ title: parsed.title, body: parsed.body }) !== digest) return null;
+  const file = reviewFile(digest, directory);
+  const hasReview = fs.existsSync(file);
+  const review = hasReview ? readJson(file) : null;
+  const hints = Array.isArray(review?.hints) ? review.hints : [];
+  const warnings = Array.isArray(review?.hintWarnings) ? review.hintWarnings : [];
+  if (!hints.length && !warnings.length && hasReview) warnings.push("Stored privacy review is unavailable.");
+  return {
+    schemaVersion: 1, digest, title: parsed.title, body: parsed.body,
+    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+    ...(parsed.privacyJudgment ? { privacyJudgment: parsed.privacyJudgment as IssueReportPrivacyJudgment } : {}),
+    ...(Array.isArray(parsed.hints) ? { hints: parsed.hints as IssueReportFinding[] } : {}),
+    ...(Array.isArray(parsed.hintWarnings) ? { hintWarnings: parsed.hintWarnings as string[] } : {}),
+    ...(hints.length ? { hints: hints as IssueReportFinding[] } : {}),
+    ...(warnings.length ? { hintWarnings: warnings as string[] } : {}),
+  };
+}
+
+export function readIssueReportPreview(digest: string, directory = issueReportsDir()): IssueReportPreview | null {
+  const preview = readIssueReportText(digest, directory);
+  if (!preview) return null;
   let names: string[] = [];
   try { names = fs.readdirSync(directory); } catch { /* No one read it back. */ }
   const shown = names
@@ -147,12 +192,7 @@ export function readIssueReportPreview(digest: string, directory = issueReportsD
     .map((row) => ({ seat: row.seat, at: row.at }));
   const publication = publicationOf(digest, directory);
   return {
-    schemaVersion: 1, digest, title: parsed.title, body: parsed.body,
-    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
-    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
-    ...(parsed.privacyJudgment ? { privacyJudgment: parsed.privacyJudgment as IssueReportPrivacyJudgment } : {}),
-    ...(Array.isArray(parsed.hints) ? { hints: parsed.hints as IssueReportFinding[] } : {}),
-    ...(Array.isArray(parsed.hintWarnings) ? { hintWarnings: parsed.hintWarnings as string[] } : {}),
+    ...preview,
     shown,
     state: !publication ? "preview" : publication.issueUrl ? "published" : "publishing",
     ...(publication ? { publication } : {}),
@@ -171,6 +211,10 @@ export function recordIssueReportPreview(
   const now = options.now ?? new Date();
   const digest = issueReportDigest(report);
   const existing = readIssueReportPreview(digest, directory);
+  if (report.hints?.length || report.hintWarnings?.length) {
+    retainIssueReportHints(digest, { hints: report.hints ?? [], hintWarnings: report.hintWarnings ?? [] }, directory);
+    if (existing) return readIssueReportPreview(digest, directory)!;
+  }
   if (existing) return existing;
   /* Text filed under this digest that is not this text is replaced whole. */
   fs.rmSync(textFile(digest, directory), { force: true });

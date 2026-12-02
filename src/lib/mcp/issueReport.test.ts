@@ -12,7 +12,10 @@ import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { VIEWER_SPAWN_CAPABILITY_ENV } from "@/lib/agent/spawnPolicy";
 import type { PublicDenyList } from "@/lib/bridge/publicSafe";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, forgeAppWriter } from "@/lib/forge/appWrite";
-import { issueReportPublisher } from "@/lib/issueReports/publish";
+import manifest from "../../../package.json";
+import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { setIssueReportPolicy } from "@/lib/issueReports/policy";
+import { delegatusIssueRepository, issueReportPublisher } from "@/lib/issueReports/publish";
 import { fakeAppConnection, CONNECT_SOURCE } from "@/lib/forge/appConnect.fixture";
 import { FORGE_APP_ISSUE_PERMISSIONS, mintInstallationToken } from "../../../bin/forge-app-token.mjs";
 import { ISSUE_REPORT_QUESTION_ID, issueReportApprovalForm, issueReportApprovalReplies } from "@/lib/issueReports/approvalForm";
@@ -109,7 +112,7 @@ const YES = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [0] }] 
 const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [1] }] };
 const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [2] }] };
 
-function harness(options: { publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string> } = {}) {
+function harness(options: { readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string> } = {}) {
   updateOperatorSettings({ locale: options.locale ?? "en", source: "chosen" });
   const published: { title: string; body: string; repository: string }[] = [];
   /* Every caller gets its own service and receipt store, as every agent has
@@ -120,10 +123,10 @@ function harness(options: { publisher?: Publisher; finder?: (report: { title: st
         ? { kind: "worker", conversationId: caller.conversationId, role: caller.role }
         : { kind: "unidentified" }),
       callerAttribution: () => caller,
-      publicDenyList: options.privacyRead || options.controlRead ? undefined : () => options.deny ?? DENY,
+      publicDenyList: options.privacyRead || options.controlRead ? undefined : options.readDenyList ?? (() => options.deny ?? DENY),
       viewerProjects: () => [PROJECT],
       issueReportsDir: () => sandbox,
-      issueReportRepository: () => REPOSITORY,
+      issueReportRepository: options.repository ?? (() => REPOSITORY),
       operatorLocale: () => options.locale ?? "en",
       issueReportFinder: async (report: { title: string; body: string }) => (options.finder ? options.finder(report) : null),
       issueReportPublisher: async (report: { title: string; body: string }, repository: string) => {
@@ -276,7 +279,8 @@ test("the seat asks in a decision form, and the operator's approving choice file
   const decision = loadSeatRounds(PROJECT)[0]!.decision!;
   expect(decision.decidedBy).toEqual({ kind: "operator" });
   expect(readIssueReportPreview(digest, sandbox)?.publication).toMatchObject({
-    by: SEAT, approval: issueReportApprovalReplies(digest).en, reviewId, approvedAt: decision.at, issueUrl: ISSUE_URL,
+    by: SEAT, approvedBy: { kind: "operator" }, approvalPolicy: "operator-form", textHash: digest,
+    approval: issueReportApprovalReplies(digest).en, reviewId, approvedAt: decision.at, issueUrl: ISSUE_URL,
   });
 
   /* A second publication of the same preview answers the issue that exists. */
@@ -910,3 +914,89 @@ test("public issue language hints stay separate from the localized operator prev
   expect(shown.hintWarnings).toEqual(answer.hintWarnings);
   expect(shown.previewText).not.toContain((answer.hintWarnings as string[])[0]!);
 });
+
+const ownRepository = delegatusIssueRepository(manifest.repository.url, "")!;
+const legatusCaller: CallerAttribution = { kind: "manager", conversationId: "conversation_report_legatus", role: "legatus" };
+const operator = { kind: "operator" as const };
+
+test.each(["policy off", "installation off", "privacy hint", "missing hint source", "foreign repository", "agent claims designation", "skip"] as const)(
+  "a report stays on its operator form with %s", async reason => {
+    designate(ensureLegatusProject(), legatusCaller.conversationId!);
+    if (reason !== "installation off") updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+    if (reason !== "policy off") setIssueReportPolicy(true, operator);
+    const repository = reason === "foreign repository" ? REPOSITORY : ownRepository;
+    const h = harness({ repository: () => repository,
+      readDenyList: () => { if (reason === "missing hint source") throw new Error("unavailable"); return DENY; } });
+    const report = reason === "privacy hint" ? { ...REPORT, body: "It could not reach local" + "host." } : REPORT;
+    const digest = await previewed(h, report);
+    const reviewId = await h.asks(digest);
+    const caller = reason === "agent claims designation" ? { ...OTHER_SEAT_CALLER, role: "legatus" } : legatusCaller;
+    const choice = reason === "skip" ? { skip: true } : YES;
+    const refused = await h.as(caller).callTool("legatus_decide", {
+      clientRequestId: "report-decision", reviewId, ...choice,
+    });
+    expect(refused).toMatchObject({ ok: false, code: reason === "agent claims designation" ? "legatus_seat_required" : "legatus_decision_refused" });
+    expect(loadSeatRounds(PROJECT)[0]!.decision).toBeUndefined();
+    expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+    expect(h.published).toEqual([]);
+    await h.decides(reviewId);
+    expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
+    expect(h.published).toEqual([{ ...report, repository }]);
+  });
+
+test.each(["publish twice", "text changed", "target changed", "policy revoked", "installation disabled", "new hint", "operator amends"] as const)(
+  "Legatus approves its exact preview and the publication claim checks it again: %s", async change => {
+    const project = ensureLegatusProject();
+    designate(project, legatusCaller.conversationId!);
+    updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+    const policy = setIssueReportPolicy(true, operator);
+    const deny = { ...DENY, local: [] as string[] };
+    let repository = ownRepository;
+    let duringCheck: (() => void) | undefined;
+    const h = harness({ repository: () => repository, readDenyList: () => { duringCheck?.(); return deny; }, projects: { [legatusCaller.conversationId!]: project } });
+    const digest = await previewed(h);
+    const reviewId = await h.asks(digest, legatusCaller);
+    const service = h.as(legatusCaller);
+    const input = { clientRequestId: "approve-report", reviewId, ...YES };
+    expect(await service.callTool("legatus_decide", input)).toMatchObject({ ok: true });
+    expect(await service.callTool("legatus_decide", input)).toMatchObject({ ok: true, replayed: true });
+    await settlePrototypeDeliveriesForTests();
+    const approvedBy = { kind: "legatus", conversationId: legatusCaller.conversationId };
+    expect(loadSeatRounds(project)[0]!.decision).toMatchObject({
+      decidedBy: approvedBy, issueReportApproval: { digest, repository, policyRevision: policy.revision },
+    });
+    if (change === "text changed") duringCheck = () => {
+      const file = path.join(sandbox, `${digest}.json`);
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), body: "Edited after approval." }));
+    };
+    if (change === "target changed") duringCheck = () => { repository = REPOSITORY; };
+    if (change === "policy revoked") duringCheck = () => {
+      setIssueReportPolicy(false, operator);
+      setIssueReportPolicy(true, operator);
+    };
+    if (change === "installation disabled") updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } });
+    if (change === "new hint") deny.local.push("recipient");
+    if (change === "operator amends") await h.decides(reviewId, NO);
+    const publish = () => h.call(legatusCaller, { action: "publish", digest });
+    if (change !== "publish twice") {
+      expect(await publish()).toMatchObject({ ok: false });
+      if (change === "new hint") {
+        deny.local.length = 0;
+        expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+        expect((await h.call(legatusCaller, { action: "show", digest })).hints).toEqual(expect.arrayContaining([expect.objectContaining({ class: "host" })]));
+        await h.decides(reviewId);
+        expect(await publish()).toMatchObject({ ok: true, published: true });
+        expect(h.published).toHaveLength(1);
+        return;
+      }
+      expect(h.published).toEqual([]);
+      return;
+    }
+    expect(await publish()).toMatchObject({ ok: true, published: true });
+    expect(await publish()).toMatchObject({ ok: true, replay: true });
+    expect(h.published).toEqual([{ ...REPORT, repository }]);
+    expect(readIssueReportPreview(digest, sandbox)?.publication).toMatchObject({
+      by: legatusCaller.conversationId, approvedBy, approvalPolicy: "legatus-issue-report", policyRevision: policy.revision,
+      textHash: digest, repository, reviewId, issueUrl: ISSUE_URL,
+    });
+  });

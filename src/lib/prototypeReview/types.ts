@@ -81,6 +81,8 @@ export interface PrototypeDecision {
   at: string;
   /** The person who decided; the background delivery sends in their name. Local only. */
   decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string };
+  /** Bound to the local report preview and the operator policy in force at approval. */
+  issueReportApproval?: import("@/lib/issueReports/policy").LegatusReportApproval;
   /** Verified relay owner, local only; revalidated against the same member before dispatch. */
   telegramUserId?: string;
   /** Local proof recorded only after the native-association authorization gate. */
@@ -160,7 +162,7 @@ export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicat
     frames: Array<Omit<PrototypeFrame, "image" | "original"> & { image: PrototypeMediaView; original?: PrototypeMediaView }>;
     videos: Array<{ media: PrototypeMediaView; caption: string }>;
   }>;
-  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] } };
+  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] } };
 }
 /** A read's round. Superseded rounds name the later decided round that retired
     them; the mark is derived on read and never crosses to another installation. */

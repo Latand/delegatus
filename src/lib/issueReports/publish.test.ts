@@ -73,6 +73,8 @@ test("the finder answers an issue only when its title and body are the report's"
   expect(calls[0]).toEqual(["issue", "list", "--repo", REPOSITORY, "--state", "all", "--limit", "30", "--search", `"${REPORT.title}" in:title`, "--json", "url,title,body"]);
   /* A similar issue is another report, and an empty answer proves nothing. */
   expect(await rows([{ url: issueUrl(REPOSITORY, 8), title: `${REPORT.title} again`, body: REPORT.body }])(REPORT, REPOSITORY)).toBeNull();
+  expect(await rows([mine])(REPORT, REPOSITORY, true)).toBeNull();
+  expect(await rows([{ ...mine, ...REPORT }])(REPORT, REPOSITORY, true)).toBe(mine.url);
   expect(await rows([])(REPORT, REPOSITORY)).toBeNull();
   expect(await rows({ message: "not a list" })(REPORT, REPOSITORY)).toBeNull();
 });
