@@ -13,6 +13,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 
 import { RuntimeHostUnavailableError, UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
+import type { RuntimeEventInput } from "./contracts";
 import type { EngineHost, HostState, QueueEntry, RuntimeEvent } from "./engineHost";
 import { StructuredSendRefusedError } from "./engineHost";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
@@ -903,20 +904,8 @@ test("a queued hosted send survives restart without an adopted host through one 
   });
   const runtimeFilename = path.join(directory, "runtime.sqlite");
   let journal = new RuntimeJournal(runtimeFilename, { structuredHosts: true });
-  const projections: string[] = [];
-  const clientFor = (target: RuntimeJournal): RuntimeHostClient => {
-    const base = runtimeJournalClient(target);
-    return {
-      ...base,
-      append: async (event) => {
-        if (event.kind === "session-status" && typeof event.payload.host === "string") {
-          projections.push(event.payload.host);
-        }
-        return await base.append(event);
-      },
-    };
-  };
-  let client = clientFor(journal);
+  let client = runtimeJournalClient(journal);
+  const session = () => journal.readSession({ conversationId: conversation.id });
   const predecessorLedger = createFakeDeliveryLedger();
   const predecessor = statefulObservableFakeHost({
     status: "active",
@@ -960,7 +949,7 @@ test("a queued hosted send survives restart without an adopted host through one 
   const recover = async (recoveryRequest: { conversationId?: string | null }) => {
     recoveryCalls += 1;
     expect(recoveryRequest.conversationId).toBe(conversation.id);
-    expect(projections.at(-1)).toBe("dead");
+    expect(session()).toMatchObject({ sessionKey: key, host: "dead" });
     expect(journal.operationResult(request.operationId)?.receipt).toMatchObject({
       operationId: request.operationId,
       idempotencyKey: request.clientMessageId,
@@ -982,6 +971,7 @@ test("a queued hosted send survives restart without an adopted host through one 
 
   try {
     await bindStructuredDeliveryQueue([{ key, host: predecessor.host }], { registry, client, recover });
+    expect(session()).toMatchObject({ sessionKey: key, host: "hosted", activeTurnId: "turn:blocking" });
     const admitted = await enqueueStructuredMessage(request, {
       enabled: () => true,
       client: () => client,
@@ -1024,15 +1014,13 @@ test("a queued hosted send survives restart without an adopted host through one 
     journal.close();
     registry = new AgentRegistry(registry.filename);
     journal = new RuntimeJournal(runtimeFilename, { structuredHosts: true });
-    client = clientFor(journal);
+    client = runtimeJournalClient(journal);
 
     await bindStructuredDeliveryQueue([], { registry, client, recover });
 
     await waitForCondition(() => journal.operationResult(request.operationId)?.receipt.status === "delivered");
     expect(recoveryCalls).toBe(1);
-    expect(projections[0]).toBe("hosted");
-    expect(projections).toContain("dead");
-    expect(projections.at(-1)).toBe("hosted");
+    expect(session()).toMatchObject({ sessionKey: key, host: "hosted" });
     expect(predecessorLedger.writes).toEqual([]);
     expect(successorLedger.writes).toEqual([expect.objectContaining({
       id: request.operationId,
@@ -1054,7 +1042,7 @@ test("a queued hosted send survives restart without an adopted host through one 
     journal.close();
     const replayRegistry = new AgentRegistry(registry.filename);
     journal = new RuntimeJournal(runtimeFilename, { structuredHosts: true });
-    client = clientFor(journal);
+    client = runtimeJournalClient(journal);
     await bindStructuredDeliveryQueue([{ key, host: successor.host }], {
       registry: replayRegistry,
       client,
@@ -3245,10 +3233,10 @@ test("startup fallback projection reads one runtime snapshot and publishes only 
     fullSnapshotReads += 1;
     return readSnapshot();
   };
-  let projections = 0;
+  const projections: RuntimeEventInput["payload"][] = [];
   let runtimeSnapshots = 0;
   const client = {
-    append: async () => { projections += 1; return {}; },
+    append: async (event: RuntimeEventInput) => { projections.push(event.payload); return {}; },
     snapshot: async () => {
       runtimeSnapshots += 1;
       return {
@@ -3272,7 +3260,10 @@ test("startup fallback projection reads one runtime snapshot and publishes only 
 
   await bindStructuredDeliveryQueue([], { registry, client });
 
-  expect(projections).toBe(1);
+  expect(projections).toHaveLength(1);
+  expect(projections[0]).toMatchObject({ conversationId: conversations[0]!.conversationId, host: "dead" });
+  expect(projections[0]).not.toHaveProperty("idleSubject");
+  expect(projections[0]).not.toHaveProperty("idleBoundary");
   expect(runtimeSnapshots).toBe(1);
   expect(fullSnapshotReads).toBe(0);
   await bindStructuredDeliveryQueue([], { registry, client: null });

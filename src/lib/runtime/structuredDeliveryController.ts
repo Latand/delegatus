@@ -675,6 +675,7 @@ type RegistrySessionProjection = Pick<RuntimeSession,
     supports while no live host publishes for it. */
 function registrySessionProjection(
   registry: AgentRegistry,
+  client: RuntimeHostClient,
   conversationId: string,
 ): RegistrySessionProjection | null {
   if (!conversationId.startsWith("conversation_")) return null;
@@ -712,7 +713,9 @@ function registrySessionProjection(
     /* A copy of the registry names no writer, so no writer's fence survives
        onto a row this copy relabels (docs/design/update-drain-liveness.md, R5). */
     writerClaim: null,
-    ...(entry ? { idleSubject: subjectId(entry), idleBoundary: turnBinding(entry) } : {}),
+    // Snapshot-only peers use the exact session revision for idle commands.
+    ...(entry && client.readSession && client.appendSessionFenced
+      ? { idleSubject: subjectId(entry), idleBoundary: turnBinding(entry) } : {}),
     producerKind: structuredKind ?? "structured-delivery-controller",
     entryUpdatedAt: entry?.updatedAt ?? null,
   };
@@ -2144,7 +2147,7 @@ export async function bindStructuredDeliveryQueue(
     current?: RuntimeSession,
     expectedSessionRevision?: number,
   ): Promise<void> => {
-    const projection = registrySessionProjection(registry, conversationId);
+    const projection = registrySessionProjection(registry, client, conversationId);
     if (!projection) return;
     const { producerKind, entryUpdatedAt: _entryUpdatedAt, ...payload } = projection;
     if (current
@@ -2890,7 +2893,7 @@ export async function bindStructuredDeliveryQueue(
         if (registrations.has(id)) return;
         const entry = startupSnapshot.entries[id];
         if (!entry?.structuredHost) return;
-        const publicationKey = JSON.stringify(registrySessionProjection(registry, conversation.id));
+        const publicationKey = JSON.stringify(registrySessionProjection(registry, client, conversation.id));
         if (publishedFallbacks.get(conversation.id) === publicationKey) return;
         const current = client.readSession
           ? await client.readSession({ conversationId: conversation.id }).catch(() => null)
