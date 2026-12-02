@@ -1074,6 +1074,10 @@ function isFinished(pipeline: Pipeline): boolean {
   return !pipeline.hiddenAt && (!!pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed");
 }
 
+function showsLocalFinishedWork(pipeline: Pipeline): boolean {
+  return isFinished(pipeline) && pipeline.state !== "closed" && !pipeline.dismissedAt;
+}
+
 /** The projection `evidence.ts` correlates on, built in-process rather than
     fetched over HTTP: movement is attempt-level, never `createdAt`. */
 export function pipelineSummary(pipeline: Pipeline): PipelineSummary {
@@ -2109,7 +2113,7 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
   const canonicalProject = seatProjectResolver();
   const cache = forgeCacheView();
   const finished = [...new Map(pipelines
-    .filter((pipeline) => canonicalProject(pipeline.project) === project && !pipeline.hiddenAt && isFinished(pipeline)
+    .filter((pipeline) => canonicalProject(pipeline.project) === project && showsLocalFinishedWork(pipeline)
       && !(pipeline.merge && (PIPELINE_MERGE_LIVE_STATES.has(pipeline.merge.state) || pipeline.merge.state === "refreshing")))
     .map((pipeline) => [pipeline.id, pipeline] as const)).values()]
     .sort((left, right) => {
@@ -2153,7 +2157,13 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
         try {
           const common = (await git(["merge-base", `${sha}^{commit}`, `${ref}^{commit}`])).trim();
           if (common === sha) return null;
-          try { return await localLaneContentMissing(common, sha, ref, git) ? { pipeline, sha } : null; }
+          try {
+            if (!await localLaneContentMissing(common, sha, ref, git)) return null;
+            // A cherry-pick can preserve the patch while changing the file's
+            // full postimage. Unique merge commits also appear in this walk.
+            const unique = await git(["-c", "diff.ignoreSubmodules=none", "rev-list", "--cherry-pick", "--right-only", "--max-count=1", `${ref}...${sha}`, "--"]);
+            return unique.trim() ? { pipeline, sha } : null;
+          }
           catch { noteLocalProbeFailure(`${pipeline.id}: content unavailable`); return null; }
         } catch (error) {
           const code = String((error as NodeJS.ErrnoException).code);
@@ -3393,11 +3403,14 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
   const currentlyOwned = (ids: ReadonlySet<string>) => {
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
-    const currentLanes = [...sources.pipelines(), ...sources.archivedPipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project && !lane.hiddenAt);
-    return new Map(currentLanes.map(lane => [lane.id,
-      lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
-        ? "owned" : localLaneDelivery(lane, cache)] as const));
+    const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
+      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
+    return new Map(currentLanes.map(lane => {
+      const delivery = lane.hiddenAt ? "none"
+        : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
+          ? "owned" : localLaneDelivery(lane, cache);
+      return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
+    }));
   };
   const excludeCurrentlyOwned = (value: SeatTickCheckInput): SeatTickCheckInput => {
     if (!value.pullRequests.length && !value.signals.some(signal => signal.id.startsWith("local-unmerged-lane:"))) return value;
@@ -3406,10 +3419,12 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
       .map(signal => signal.id.slice("local-unmerged-lane:".length))]));
     return {
       ...value,
-      pullRequests: value.pullRequests.filter(pr => owners.get(pr.pipelineId) !== "owned" && owners.get(pr.pipelineId) !== "merged"),
+      pullRequests: value.pullRequests.filter(pr => {
+        const delivery = owners.get(pr.pipelineId)?.delivery;
+        return delivery !== "owned" && delivery !== "merged";
+      }),
       signals: value.signals.filter(signal => !signal.id.startsWith("local-unmerged-lane:")
-        || !owners.has(signal.id.slice("local-unmerged-lane:".length))
-        || owners.get(signal.id.slice("local-unmerged-lane:".length)) === "pending"),
+        || owners.get(signal.id.slice("local-unmerged-lane:".length))?.local !== false),
     };
   };
   if (key === input.pullRequestEvidenceKey) return excludeCurrentlyOwned(fresh);

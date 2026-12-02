@@ -217,7 +217,7 @@ export function withWorkspaceMcpFence(
         return source ? source.read(id)?.project : (dependencies.listTaskRecords?.() ?? dependencies.loadTasks()).find(row => row.id === id)?.project;
       };
       const pipeline = (id: string) => {
-        const source = dependencies.pipelineSelectionSource?.();
+        const source = dependencies.pipelineSelectionSource?.(true);
         if (source) return source.read(id)?.project;
         return dependencies.readPipelineRecord ? dependencies.readPipelineRecord(id)?.project
           : (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines).find(row => row.id === id)?.project;

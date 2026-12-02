@@ -5,6 +5,7 @@ import { NextRequest } from "next/server";
 
 // The command isolates HOME, config, state and TMPDIR before loading this graph.
 const { harness, create, createPipelineFromRequest, closeAndDrain, RUN_STAGES, loadPipelines, savePipelines, tickPipelines, patchPipeline, setPipelineDismissal } = await import("@/lib/pipelines/engine.fixture");
+const { archiveSettledPipelines, buildPipeline, findPipelineRecord, loadArchivedPipelines } = await import("@/lib/pipelines/store");
 const { viewerMcpBindings, viewerMcpToolPolicy, productionDomainDependencies } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
 const { setMcpHttpDependenciesForTests } = await import("./http");
@@ -23,7 +24,7 @@ afterEach(async () => {
   setMcpHttpDependenciesForTests(null);
 });
 
-async function protocol(h: ReturnType<typeof harness>) {
+async function protocol(h: ReturnType<typeof harness>, beforeDismissalWrite?: () => Promise<unknown>) {
   const domain: ViewerMcpDomainDependencies = {
     ...productionDomainDependencies,
     callerAttribution: () => ({ kind: "manager", conversationId: SEAT, role: "orchestrator" }),
@@ -32,8 +33,11 @@ async function protocol(h: ReturnType<typeof harness>) {
     patchPipeline: (id, request) => patchPipeline(id, request, h.ports),
     dismissalPorts: {
       now: () => new Date(h.ports.now()), resolveConversation: () => null, task: () => null,
-      pipelines: loadPipelines, pipeline: id => loadPipelines().find(row => row.id === id) ?? null,
-      setPipelineDismissal: (id, dismiss, by, moved, note) => setPipelineDismissal(id, dismiss, by, h.ports, moved, note),
+      pipelines: loadPipelines, pipeline: findPipelineRecord,
+      setPipelineDismissal: async (id, dismiss, by, moved, note, assertCurrent) => {
+        await beforeDismissalWrite?.();
+        return setPipelineDismissal(id, dismiss, by, h.ports, moved, note, assertCurrent);
+      },
       resolveReports: () => ({ resolved: [], alreadyClear: [], unknown: [] }),
     },
   };
@@ -187,4 +191,65 @@ test("a dismissed completed lane with a blocked merge is hidden consistently ove
   const dismissedAt = loadPipelines()[0]!.dismissedAt!;
   savePipelines([{ ...loadPipelines()[0]!, merge: { ...loadPipelines()[0]!.merge!, blockedAt: new Date(Date.parse(dismissedAt) + 1).toISOString() } }]);
   await lists(false);
+});
+
+function completedLane(id: string): Pipeline {
+  const now = "2026-11-03T12:00:00.000Z";
+  const draft = buildPipeline({ id, project: "viewer", task: "Completed design lane", spec: "Design notes\n".repeat(100),
+    repoDir: "/repo", stages: [], state: "draft", srcPath: null, srcConversationId: null, now });
+  return { ...draft, state: "completed", closedAt: now, cursor: null, dismissedAt: null };
+}
+
+test("an archived completed lane accepts dismissal by id and close reports archival", async () => {
+  const h = harness();
+  h.ports.now = () => "2026-11-08T12:00:00.000Z";
+  const lane = completedLane("pipeline_archived");
+  const foreign: Pipeline = { ...lane, id: "pipeline_foreign_archive", project: "foreign-project" };
+  savePipelines([lane, foreign]);
+  expect(await archiveSettledPipelines(Date.parse(h.ports.now()))).toBe(2);
+  const call = await protocol(h);
+  const action = (action: string, pipelineId = lane.id) => call("pipeline_action", { pipelineId, action });
+  expect((await call("get_pipeline", { pipelineId: lane.id })).data).toMatchObject({ ok: true, pipelineId: lane.id, state: "completed" });
+  expect((await call("list_pipelines", { ids: [lane.id, foreign.id], project: "viewer" })).data)
+    .toMatchObject({ ok: true, total: 1, pipelines: [{ id: lane.id }] });
+  expect((await action("close")).data).toMatchObject({ ok: false, code: "PIPELINE_ARCHIVED", retryable: false });
+  expect((await action("dismiss", foreign.id)).data).toMatchObject({ ok: false, details: { code: "DISMISS_NOT_PERMITTED", refusedAs: "cross-project" } });
+  expect(findPipelineRecord(foreign.id)?.dismissedAt).toBeNull();
+  expect((await action("dismiss", "pipeline_missing")).data).toMatchObject({ ok: false, code: "PIPELINE_NOT_FOUND", retryable: false });
+  expect((await action("dismiss")).data).toMatchObject({ ok: true, dismissal: { dismissed: true } });
+  expect((await action("dismiss")).data).toMatchObject({ ok: true, dismissal: { alreadyClear: true } });
+  expect(loadPipelines()).toEqual([]);
+  expect(loadArchivedPipelines().find(row => row.id === lane.id)).toMatchObject({
+    state: "completed", dismissedAt: h.ports.now(), spec: lane.spec, runs: lane.runs,
+  });
+  expect((await action("undismiss")).data).toMatchObject({ ok: true, dismissal: { dismissed: true } });
+  expect(findPipelineRecord(lane.id)?.dismissedAt).toBeNull();
+  expect(h.killedPanes).toEqual([]);
+});
+
+test("dismiss follows a completed lane archived after authorization", async () => {
+  const h = harness();
+  h.ports.now = () => "2026-11-08T12:00:00.000Z";
+  const lane = completedLane("pipeline_archived_during_dismissal");
+  savePipelines([lane]);
+  const call = await protocol(h, async () => {
+    expect(await archiveSettledPipelines(Date.parse(h.ports.now()))).toBe(1);
+  });
+  expect((await call("pipeline_action", { pipelineId: lane.id, action: "dismiss" })).data)
+    .toMatchObject({ ok: true, dismissal: { dismissed: true } });
+  expect(loadPipelines()).toEqual([]);
+  expect(loadArchivedPipelines().find(row => row.id === lane.id)).toMatchObject({ dismissedAt: h.ports.now() });
+});
+
+test("dismiss rechecks the lane's project after authorization", async () => {
+  const h = harness();
+  const lane = completedLane("pipeline_project_changed_during_dismissal");
+  savePipelines([lane]);
+  const call = await protocol(h, async () => {
+    savePipelines([{ ...lane, project: "foreign-project" }]);
+    expect(await archiveSettledPipelines(Date.parse("2026-11-08T12:00:00.000Z"))).toBe(1);
+  });
+  expect((await call("pipeline_action", { pipelineId: lane.id, action: "dismiss" })).data)
+    .toMatchObject({ ok: false, code: "DISMISS_NOT_PERMITTED", retryable: false });
+  expect(findPipelineRecord(lane.id)).toMatchObject({ project: "foreign-project", dismissedAt: null });
 });
