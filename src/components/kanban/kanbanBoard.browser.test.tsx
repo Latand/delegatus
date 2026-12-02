@@ -40891,7 +40891,7 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           if (reading.heading.text !== "Легат") fail(`the bar says «${reading.heading.text}»`);
           if (reading.heading.marks.length !== 1 || reading.heading.marks[0]!.role !== "legatus" || reading.heading.marks[0]!.height !== 18) fail(`the bar's mark ${JSON.stringify(reading.heading.marks)}`);
           /* The mark fits the heading's own line, so the bar keeps its height. */
-          if (reading.heading.height === null || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
+          if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
           if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
           if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
           if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
