@@ -26,7 +26,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts } from "./roleViewSource";
+import { roleRowsWithPrefix, scopeMembershipRows, storedProfileConflictTexts, storedRuleTexts } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -321,7 +321,7 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   delete prior.mergedInto;
   tx.put(prior);
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
-    revisedBy, wordingRevision: revisedBy, versions: [...(current.versions ?? []), version] };
+    revisedBy, wordingRevision: text.rule === current.rule ? current.wordingRevision : revisedBy, versions: [...(current.versions ?? []), version] };
   tx.put(updated);
   return { updated, version };
 }
@@ -1055,7 +1055,7 @@ export function refreshLessonKnownValues(): string {
   const directory = path.dirname(file);
   try {
     roleMemoryCollection(true)!.patchSync(() => {
-      const texts = lessonTextsOf(readableRuleTexts());
+      const texts = lessonTextsOf([...readableRuleTexts(), ...storedProfileConflictTexts()]);
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
       const temporary = path.join(directory, `.${crypto.randomUUID()}.tmp`);
       try {

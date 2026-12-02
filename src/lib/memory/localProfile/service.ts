@@ -32,6 +32,8 @@ export interface Binding {
   heldBack: string[];
   autoApply: boolean;
   lastMerge?: string;
+  converged?: boolean;
+  deferredImports?: string[];
   conflictCount?: number;
   keptBoth?: Record<string, string>;
   sharedRuleCount?: number;

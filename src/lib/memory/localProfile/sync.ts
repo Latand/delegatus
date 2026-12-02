@@ -97,13 +97,21 @@ async function prepare(input: MergeInput) {
   const pinned = new Set(heldBack);
   for (const id of remote.keys()) if (!local.has(id) && active(id)) pinned.add(id);
   const aliases = projectAliasSnapshot();
+  // Older applies advanced Base without saving deferred IDs. Local removals
+  // leave archived rule rows, so a folder rule never stored here is distinct.
+  const deferredImports = binding.deferredImports ?? (binding.lastMerge ? [...base.values()]
+    .filter(row => scopeProject(row.scope)?.startsWith("dir-") && !local.has(row.id) && !roleMemoryCollection()?.get("r:" + row.id))
+    .map(row => row.id) : []);
   const options = { folderMap: binding.folderMap, localFolders: folders, canonicalProject: projectAliasResolver(aliases),
-    excluded: binding.excluded, heldBack: [...pinned], conflicts, keptBoth: binding.keptBoth, curatorWording, afterFirstMerge: !!binding.lastMerge };
+    excluded: binding.excluded, heldBack: [...pinned], conflicts, keptBoth: binding.keptBoth, curatorWording,
+    deferredImports, afterFirstMerge: binding.autoApply || binding.converged };
   const plan = planProfileMerge(base, local, remote, options);
   if (memoryRevision() !== delta.projection.revision) throw stale();
   const incoming = plan.changes.length > 0 || plan.conflicts.length > 0;
   const review = digest([binding.generation, delta.projection.revision, input.remote.ref, plan.changes, plan.conflicts, [...plan.tree]]);
-  return { plan, binding, delta, database, review, aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
+  const previous = new Map(conflicts.map(row => [row.id, row]));
+  const changedConflicts = plan.conflicts.filter(row => digest(previous.get(row.id) ?? null) !== digest(row));
+  return { plan, binding, delta, database, review, changedConflicts, aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
 }
 
 export async function previewProfileMerge(input: MergeInput) {
@@ -117,6 +125,7 @@ async function commit(binding: Binding, database: string | null, revision: numbe
   const profile = (await bindings())!;
   const writes = await profileWrites(changes, record.id, record.at);
   record.scopes = writes.scopes;
+  const refreshPrivacy = writes.records.length > 0 || conflicts.length > 0 || deleteKeys.length > 0;
   await waitForStateLock("memory.profile.apply", () => SqliteStateCollection.commitPatchesSync([
     { collection: memory as SqliteStateCollection<unknown>, records: writes.records },
     { collection: profile as SqliteStateCollection<unknown>, records: [next, record, ...conflicts, ...(delta?.records ?? [])],
@@ -125,32 +134,34 @@ async function commit(binding: Binding, database: string | null, revision: numbe
     const current = profile.get("binding");
     if (current?.kind !== "binding" || current.generation !== binding.generation || databaseFileIdentity(file()) !== database
       || read.revision("role_memory") !== revision || digest(projectAliasSnapshot().aliases) !== aliases) throw stale();
-    if (writes.records.length) fs.rmSync(lessonKnownValuesFile(), { force: true });
+    if (refreshPrivacy) fs.rmSync(lessonKnownValuesFile(), { force: true });
   } }), { subject: collection });
   // A crash after COMMIT leaves publication closed. A retry with no further
   // rule changes also repairs the derived file.
-  if (writes.records.length || !fs.existsSync(lessonKnownValuesFile())) {
+  if (refreshPrivacy || !fs.existsSync(lessonKnownValuesFile())) {
     await waitForStateLock("memory.profile.known-values", refreshLessonKnownValues, { subject: "role_memory" });
   }
 }
 
 export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
-  const { binding, database, delta, plan, review, aliases, heldBack, needsReview } = await prepare(input);
+  const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts } = await prepare(input);
   if (reviewed !== undefined && reviewed !== review) throw stale();
   if (needsReview && !reviewed) throw new ProfileError("review_required", 409);
   const at = new Date().toISOString(), id = randomUUID();
   const record: SyncRecord = { kind: "sync", operation: "apply", id, at, base: binding.base, fetched: input.remote.ref,
     scopes: [], conflicts: plan.conflicts.map(c => c.id), automatic: plan.automatic };
   const keptBoth = Object.fromEntries(Object.entries(binding.keptBoth ?? {}).filter(([localId]) => !input.remote.rules.has(localId)));
+  const pendingPush = plan.tree.size !== input.remote.rules.size || [...plan.tree].some(([key, row]) => {
+    const other = input.remote.rules.get(key);
+    return !other || row.rule !== other.rule || row.scope !== other.scope || row.why !== other.why;
+  });
   const next: Binding = { ...binding, keptBoth, base: input.remote.ref, parent: binding.base === input.remote.ref ? binding.parent : binding.base,
     generation: id, lastMerge: id, conflictCount: plan.conflicts.length, sharedRuleCount: plan.tree.size,
-    pendingPush: plan.tree.size !== input.remote.rules.size || [...plan.tree].some(([key, row]) => {
-      const other = input.remote.rules.get(key);
-      return !other || row.rule !== other.rule || row.scope !== other.scope || row.why !== other.why;
-    }), baseDatabase: database, projection: delta.projection, pendingIds: [],
+    pendingPush, converged: binding.converged || (!pendingPush && !plan.deferredImports.length && !plan.conflicts.length),
+    deferredImports: plan.deferredImports, baseDatabase: database, projection: delta.projection, pendingIds: [],
     acknowledgements: delta.reviewed, heldBack, autoApply: binding.autoApply || needsReview,
     lastSync: { at, outcome: plan.conflicts.length ? "conflicts" : "synced" } };
-  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, plan.conflicts, [], delta);
+  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, changedConflicts, [], delta);
   return { parent: input.remote.ref, tree: plan.tree, record };
 }
 
@@ -165,19 +176,22 @@ export async function confirmProfilePush(syncId: string, pushed: string) {
     if (record?.kind !== "sync" || record.operation !== "apply" || binding?.kind !== "binding") throw stale();
     if (record.pushed === pushed) return;
     if (record.pushed || binding.lastMerge !== syncId || binding.base !== record.fetched) throw stale();
-    tx.put({ ...binding, generation: randomUUID(), pendingPush: false, base: pushed, parent: pushed === binding.base ? binding.parent : binding.base });
+    tx.put({ ...binding, generation: randomUUID(), pendingPush: false, converged: binding.converged || !binding.deferredImports?.length, base: pushed, parent: pushed === binding.base ? binding.parent : binding.base });
     tx.put({ ...record, pushed });
   }), { subject: collection });
 }
 
 function observed(row: Conflict, binding: Binding) {
-  const current = active(row.localId);
-  const local = current ? ruleFields(current) : null;
+  const store = roleMemoryCollection();
+  const current = store?.get("r:" + row.localId);
+  const local = current?.kind === "rule" && current.state === "active" && !current.versionOf ? ruleFields(current) : null;
   const mapping = projectMapping({ folderMap: binding.folderMap, canonicalProject: projectAliasResolver() });
   if (local) local.scope = mapping.treeScope(local.scope, row.local ?? row.remote ?? undefined);
   const reason = !local || !row.remote ? "removal" : local.scope === row.remote.scope ? "wording" : "level";
   const currentRow: Conflict = { ...row, local, reason };
-  return { ...currentRow, review: digest([binding.profileId, currentRow, binding.folderMap, local && mapping.storeScope(local.scope), row.remote && mapping.storeScope(row.remote.scope)]) };
+  const shared = row.localId !== row.id ? store?.get("r:" + row.id) : null;
+  const sharedLocal = shared?.kind === "rule" ? { ...ruleFields(shared), state: shared.state } : null;
+  return { ...currentRow, sharedLocal, review: digest([binding.profileId, currentRow, current, shared, binding.folderMap, local && mapping.storeScope(local.scope), row.remote && mapping.storeScope(row.remote.scope)]) };
 }
 export async function profileConflicts() {
   const binding = await getBinding();

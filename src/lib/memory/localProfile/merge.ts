@@ -22,6 +22,7 @@ export interface MergeOptions {
   keptBoth?: Readonly<Record<string, string>>;
   curatorWording?: ReadonlySet<string>;
   afterFirstMerge?: boolean;
+  deferredImports?: readonly string[];
   folderMap?: Readonly<Record<string, string>>;
   localFolders?: ReadonlySet<string>;
   canonicalProject?: (key: string) => string;
@@ -87,39 +88,22 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
     pinned.add(localId);
   };
   for (const open of options.conflicts ?? []) conflict(open.id, open.localId);
-  for (const id of new Set([...base.keys(), ...remote.keys()])) {
-    if (mapping.waiting(remote.get(id)) || mapping.waiting(base.get(id))) pinned.add(id);
-  }
-
-  // A newly learned local id can meet a different id already in the tree.
-  // Index the exact store comparison once, preserving deterministic tie order.
-  const byText = new Map<string, ProfileRule[]>();
-  for (const id of [...remote.keys()].sort()) {
-    if (pinned.has(id)) continue;
-    const row = remote.get(id)!;
-    if (here.has(id) && !identical(here.get(id), row) || base.has(id) && !here.has(id)) continue;
-    const key = canonicalRuleText(row.rule);
-    const group = byText.get(key) ?? [];
-    group.push(row);
-    byText.set(key, group);
-  }
-  for (const id of [...here.keys()].sort()) {
-    if (pinned.has(id) || base.has(id) || remote.has(id)) continue;
-    const row = here.get(id)!;
-    const matches = byText.get(canonicalRuleText(row.rule))?.filter(other => !pinned.has(other.id) && options.keptBoth?.[id] !== other.id);
-    const sameLevel = matches?.find(other => mapping.storeScope(other.scope) === mapping.storeScope(row.scope));
-    if (sameLevel) {
-      changes.push({ kind: "merge", id, into: sameLevel.id });
-      pinned.add(id);
-    } else {
-      const incoming = matches?.[0];
-      if (incoming) conflict(incoming.id, id);
-    }
-  }
-  const apply = (row: ProfileRule) => changes.push({ kind: "put", row: { ...row, scope: mapping.storeScope(row.scope) } });
+  // A fetched folder can enter Base before this machine can import it.
+  // Its first mapped copy is still an incoming addition.
+  const previouslyDeferred = new Set(options.deferredImports);
+  const deferredImports: string[] = [];
+  const effective = new Map<string, ProfileRule | undefined>();
+  const curatorResolved = new Set<string>();
   for (const id of [...new Set([...base.keys(), ...here.keys(), ...remote.keys()])].sort()) {
-    if (pinned.has(id)) continue;
-    const before = base.get(id), left = here.get(id), right = remote.get(id);
+    const left = here.get(id), right = remote.get(id);
+    const wasDeferred = previouslyDeferred.has(id);
+    const before = wasDeferred ? undefined : base.get(id);
+    const waiting = mapping.waiting(right);
+    if (waiting || mapping.waiting(before)) pinned.add(id);
+    if (pinned.has(id)) {
+      if (right && !left && (wasDeferred || (waiting && !before))) deferredImports.push(id);
+      continue;
+    }
     let result: ProfileRule | undefined;
     if (identical(left, right)) result = right;
     else if (identical(left, before)) result = right;
@@ -130,18 +114,58 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
       result = { ...content, why: right.why === before?.why ? left.why : right.why };
     } else if (left && right && left.scope === right.scope
       && options.afterFirstMerge && options.curatorWording?.has(id)) {
-      automatic.push(id);
+      curatorResolved.add(id);
       result = right;
     } else {
       conflict(id, id);
       continue;
     }
+    effective.set(id, result);
+  }
+
+  const byText = new Map<string, ProfileRule[]>();
+  for (const [id, row] of effective) {
+    if (!row || !remote.has(id)) continue;
+    const key = canonicalRuleText(row.rule);
+    const group = byText.get(key) ?? [];
+    group.push(row);
+    byText.set(key, group);
+  }
+  // Additional local copies must also wait when the survivor is pinned by
+  // a level conflict. Reconsider them once the owner chooses a level.
+  const waitingWords = new Set(conflicts.flatMap(c => c.id !== c.localId && c.remote ? [canonicalRuleText(c.remote.rule)] : []));
+  const duplicates = new Map<string, string>();
+  for (const id of [...here.keys()].sort()) {
+    if (pinned.has(id) || base.has(id) || remote.has(id)) continue;
+    const row = here.get(id)!;
+    const wording = canonicalRuleText(row.rule);
+    const matches = byText.get(wording)?.filter(other => !pinned.has(other.id) && options.keptBoth?.[id] !== other.id);
+    const sameLevel = matches?.find(other => mapping.storeScope(other.scope) === mapping.storeScope(row.scope));
+    if (sameLevel) {
+      duplicates.set(id, sameLevel.id);
+      pinned.add(id);
+    } else {
+      const incoming = matches?.[0];
+      if (incoming) {
+        conflict(incoming.id, id);
+        waitingWords.add(wording);
+      } else if (waitingWords.has(wording)) pinned.add(id);
+    }
+  }
+  for (const [id, result] of effective) {
+    if (pinned.has(id)) continue;
+    const left = here.get(id);
+    if (curatorResolved.has(id)) automatic.push(id);
     if (result) tree.set(id, result);
     else tree.delete(id);
     if (!identical(left, result)) {
-      if (result) apply(result);
+      if (result) changes.push({ kind: "put", row: { ...result, scope: mapping.storeScope(result.scope) } });
       else changes.push({ kind: "archive", id });
     }
   }
-  return { tree, changes, conflicts, automatic };
+  for (const [id, into] of duplicates) {
+    // A later level conflict can pin the proposed survivor before it arrives.
+    if (!pinned.has(into)) changes.push({ kind: "merge", id, into });
+  }
+  return { tree, changes, conflicts, automatic, deferredImports };
 }

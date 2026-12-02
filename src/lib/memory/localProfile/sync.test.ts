@@ -2,11 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { persistProjectAliases } from "@/lib/projects/aliases";
+import { sqliteRuntimeVersion } from "@/lib/state/schemaCompatibility";
 import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { applyCuration } from "../curation/apply";
 import { claimPass } from "../curation/store";
 import { learnedRulesForLaunchProfile } from "../roleLaunch";
-import { deleteRule, leaveSeatLessons, lessonKnownValuesFile, revertRule, roleMemoryCollection } from "../roleStore";
+import { deleteRule, leaveSeatLessons, lessonKnownValuesFile, refreshLessonKnownValues, revertRule, roleMemoryCollection } from "../roleStore";
 import type { ProfileRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
 import { bindings, createProfile, getBinding } from "./service";
@@ -117,13 +118,28 @@ test.each([false, true])("re-merge after a rejected push, fresh process %p", fre
   expect(stored(added.id).state).toBe("active");
   const remote = snapshot(ref(3), original);
   if (fresh) {
-    const script = `import { applyProfileMerge } from ${JSON.stringify(path.join(import.meta.dir, "sync.ts"))};
+    const version = sqliteRuntimeVersion();
+    const minimum = process.env.LLV_MINIMUM_SQLITE_LIBRARY || version === "3.39.4";
+    if (minimum) expect(version).toBe("3.39.4");
+    const script = `
+      if (${!!minimum}) {
+        const { minimumSqliteModule, minimumSqliteLibrary } = await import("@/lib/state/minimumSqlite.fixture");
+        const sqlite = minimumSqliteModule(minimumSqliteLibrary());
+        const builtin = process.getBuiltinModule.bind(process);
+        process.getBuiltinModule = id => id === "bun:sqlite" ? sqlite : builtin(id);
+      }
+      const { applyProfileMerge } = await import(${JSON.stringify(path.join(import.meta.dir, "sync.ts"))});
+      const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
+      const { sqliteRuntimeVersion } = await import("@/lib/state/schemaCompatibility");
       const result = await applyProfileMerge({base:{ref:${JSON.stringify(fetched.ref)},rules:new Map(${JSON.stringify([...fetched.rules])})},
         remote:{ref:${JSON.stringify(remote.ref)},rules:new Map(${JSON.stringify([...remote.rules])})}});
-      console.log(JSON.stringify([...result.tree]));`;
+      const archived = roleMemoryCollection().get(${JSON.stringify("r:" + added.id)});
+      console.log(JSON.stringify({ tree: [...result.tree], state: archived.state, reason: archived.reason, version: sqliteRuntimeVersion() }));`;
     const child = Bun.spawnSync([process.execPath, "-e", script], { timeout: 30_000, stdout: "pipe", stderr: "pipe" });
     expect({ exit: child.exitCode, stderr: child.exitCode ? child.stderr.toString() : "" }).toEqual({ exit: 0, stderr: "" });
-    expect(new Map(JSON.parse(child.stdout.toString().trim().split("\n").at(-1)!))).toEqual(tree(local));
+    expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1)!)).toEqual({
+      tree: [...tree(local)], state: "archived", reason: "profile", version,
+    });
   } else {
     await expect(applyProfileMerge({ base, remote })).rejects.toThrow("base_changed");
     const retry = await applyProfileMerge({ base: fetched, remote });
@@ -162,6 +178,70 @@ test("a real curator rewrite is eligible only after the first reviewed apply", (
     const next = await previewProfileMerge({ base: conflict, remote: snapshot(ref(4), { ...original, rule: "Stack each tile in the tall rack." }) });
     expect(next.conflicts).toHaveLength(1);
     expect(next.automatic).toEqual([]);
+  }
+}));
+
+test("a curator reason edit preserves agent wording in the conflict queue", () => inProfileInstall(async root => {
+  const base = await start();
+  const agreed = snapshot(ref(2), original, example(2, "role:*:builder"));
+  await reviewed(base, agreed);
+  leaveSeatLessons({ lessons: [], source: { origin: "seat", roleId: "orchestrator", project: "tiles",
+    fixRound: false, conversationId: "tile-seat" }, rewrite: { id: original.id, rule: localText, why: original.why }, now });
+  const author = stored().wordingRevision;
+  expect(author?.by).toBe("agent");
+  const pass = claimPass({ project: "tiles", repoDir: root, now: Date.parse(now) })!;
+  const why = "Each tray has space for a single stripe pattern.";
+  applyCuration(pass, { scopes: [{ scope: "machine", revision: scope().revision, order: [original.id] }],
+    rewrite: [{ id: original.id, rule: localText, why, note: "Explain the tray capacity." }] }, now);
+  expect(stored()).toMatchObject({ why, revisedBy: { by: "curator" }, wordingRevision: author });
+  const remote = snapshot(ref(3), { ...original, rule: remoteText }, example(2, "role:*:builder"));
+  const { record } = await applyProfileMerge({ base: agreed, remote });
+  expect(record.automatic).toEqual([]);
+  expect(await profileConflicts()).toMatchObject([{ id: original.id, local: { rule: localText, why } }]);
+  expect(stored().rule).toBe(localText);
+}));
+
+test.each([false, true])("curator resolution after the first outgoing push, confirmed %p", confirmed => inProfileInstall(async root => {
+  const base = await start();
+  const pass = claimPass({ project: "tiles", repoDir: root, now: Date.parse(now) })!;
+  applyCuration(pass, { scopes: [{ scope: "machine", revision: scope().revision, order: [original.id] }],
+    rewrite: [{ id: original.id, rule: localText, note: "Specify the tray arrangement." }] }, now);
+  const pending = await applyProfileMerge({ base, remote: base });
+  expect((await getBinding()).pendingPush).toBe(true);
+  let agreed = base;
+  if (confirmed) {
+    agreed = { ref: ref(2), rules: pending.tree };
+    await confirmProfilePush(pending.record.id, agreed.ref);
+    applyCuration(pass, { scopes: [{ scope: "machine", revision: scope().revision, order: [original.id] }],
+      rewrite: [{ id: original.id, rule: "Use separate trays for each striped tile.", note: "Clarify tile placement." }] }, now);
+  }
+  const remote = snapshot(ref(3), { ...original, rule: remoteText });
+  const { record } = await reviewed(agreed, remote);
+  expect(record.automatic).toEqual(confirmed ? [original.id] : []);
+  expect(record.conflicts).toEqual(confirmed ? [] : [original.id]);
+  expect(stored().rule).toBe(confirmed ? remoteText : localText);
+  if (!confirmed) expect(await profileConflicts()).toMatchObject([{ local: { rule: localText }, remote: { rule: remoteText } }]);
+}));
+
+test("queued incoming text enters the existing publication catalog on apply, refresh and rebuild", () => inProfileInstall(async () => {
+  let base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const file = refreshLessonKnownValues();
+  for (const [index, rule, why] of [
+    [2, remoteText, "The circular tiles share a matching pattern."],
+    [3, "Sort the amber tiles into pairs.", "The amber pattern identifies the matching tray."],
+  ] as const) {
+    const remote = snapshot(ref(index), { ...original, rule, why });
+    const { record } = await reviewed(base, remote);
+    expect(record.scopes).toEqual([]);
+    expect(record.conflicts).toEqual([original.id]);
+    for (const rebuild of [false, true]) {
+      if (rebuild) refreshLessonKnownValues();
+      const values = fs.readFileSync(file, "utf8").split("\n");
+      expect(values).toContain(rule);
+      expect(values).toContain(why);
+    }
+    base = remote;
   }
 }));
 
@@ -211,6 +291,58 @@ test("duplicate lineage, level conflicts and rejected stale reviews", () => inPr
   const next = await applyProfileMerge({ base: remote, remote });
   expect(next.tree.get(other.id)?.scope).toBe("machine");
   expect(next.tree.has(level.id)).toBe(false);
+}));
+
+test.each(["machine", "role:*:builder"])("matches the incoming rewrite against a new local rule at %s", level => inProfileInstall(async () => {
+  const base = await start();
+  const local = { ...example(2, level), rule: remoteText };
+  seed(level === "machine" ? [original, local] : [local]);
+  const remote = snapshot(ref(2), { ...original, rule: remoteText });
+  const applied = await reviewed(base, remote);
+  expect(applied.tree).toEqual(remote.rules);
+  if (level === "machine") {
+    expect(stored()).toMatchObject({ state: "active", rule: remoteText, mergedFrom: [local.id] });
+    expect(stored(local.id)).toMatchObject({ state: "merged", mergedInto: original.id });
+    expect(scope().active).toEqual([original.id]);
+    expect((await applyProfileMerge({ base: remote, remote })).tree).toEqual(remote.rules);
+  } else {
+    const [open] = await profileConflicts();
+    expect(open).toMatchObject({ id: original.id, localId: local.id, reason: "level", sharedLocal: { rule: original.rule } });
+    expect(stored().rule).toBe(original.rule);
+    expect(stored(local.id).state).toBe("active");
+    const edited = { ...stored(), rule: localText };
+    roleMemoryCollection()!.boundedPatch(1, tx => tx.put(edited));
+    await expect(resolveProfileConflict(open.id, "remote", open.review)).rejects.toThrow("review_changed");
+    expect(stored()).toEqual(edited);
+    expect(stored(local.id)).toEqual(local);
+    const [refreshed] = await profileConflicts();
+    expect(refreshed).toMatchObject({ id: original.id, sharedLocal: { rule: localText }, local: { rule: remoteText } });
+    expect(refreshed.review).not.toBe(open.review);
+  }
+}));
+
+test.each(["map", "move"])("a deferred folder import survives the base move and a later %s", transition => inProfileInstall(async () => {
+  const base = await start();
+  const folder = "dir-" + "a".repeat(32), target = "repo-" + "b".repeat(32);
+  const incoming = example(2, "project:" + folder);
+  const waiting = snapshot(ref(2), original, incoming);
+  expect((await reviewed(base, waiting)).tree).toEqual(waiting.rules);
+  expect((await getBinding()).base).toBe(waiting.ref);
+  expect(roleMemoryCollection()!.get("r:" + incoming.id)).toBeNull();
+  let ready = waiting;
+  if (transition === "map") {
+    const binding = await getBinding();
+    (await bindings())!.boundedPatch(1, tx => tx.put({ ...binding, folderMap: { [folder]: target } }));
+  } else {
+    ready = snapshot(ref(3), original, { ...incoming, scope: "machine" });
+  }
+  expect((await reviewed(waiting, ready)).tree).toEqual(ready.rules);
+  expect(stored(incoming.id)).toMatchObject({ scope: transition === "map" ? "project:" + target : "machine", state: "active" });
+  const revision = roleMemoryCollection()!.revision();
+  expect((await applyProfileMerge({ base: ready, remote: ready })).tree).toEqual(ready.rules);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  deleteRule(incoming.id, now);
+  expect((await applyProfileMerge({ base: ready, remote: ready })).tree.has(incoming.id)).toBe(false);
 }));
 
 test.each(["folder", "alias"] as const)("applies a %s under its local key and exports the edit under its original key", kind => inProfileInstall(async () => {

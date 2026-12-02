@@ -219,7 +219,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
           const id = newRuleId({ get: key => created.has(key.slice(2)) ? created.get(key.slice(2))! : tx.get(key) });
           const row: RoleMemoryRule = { ...rule, ...fields, id, scope: part.to, createdAt: now, changedAt: now, versions: [], splitFrom: rule.id, splitAt: now, note: item.note };
           if (row.rule !== rule.rule || row.why !== rule.why) {
-            row.revisedBy = row.wordingRevision = { by: "curator", at: now };
+            row.revisedBy = { by: "curator", at: now };
+            if (row.rule !== rule.rule) row.wordingRevision = row.revisedBy;
           }
           // A new part has left nothing yet: the source's departures stay the source's.
           delete row.keptByOperatorAt; delete row.versionOf; delete row.departures;
@@ -324,7 +325,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const edited = next.rule !== original.rule || next.why !== original.why;
       const revision = edited ? { by: "curator" as const, at: now } : undefined;
       const saved = revision ? versionedRule(tx, original, next, revision) : undefined;
-      tx.put({ ...next, ...(saved ? { versions: saved.updated.versions, revisedBy: revision, wordingRevision: revision } : {}),
+      tx.put({ ...next, ...(saved ? { versions: saved.updated.versions, revisedBy: revision, wordingRevision: saved.updated.wordingRevision } : {}),
         curatedAt: now, changedAt: now });
     }
     const counts = { calls: 1, changed: touched.size + created.size, rewritten: input.rewrite?.length ?? 0, merged: input.merge?.reduce((n, m) => n + m.from.length, 0) ?? 0, moved: input.move?.length ?? 0, split: input.split?.length ?? 0, archived: (input.archive?.length ?? 0) + (input.problem?.length ?? 0), restored: input.restore?.length ?? 0 };

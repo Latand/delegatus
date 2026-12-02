@@ -1036,6 +1036,24 @@ export function storedRuleTexts(): { rule: string; why: unknown }[] {
     return { rule, why };
   });
 }
+/** A waiting conflict can hold private wording that has never been a rule
+ * in this store. Include both persisted sides whenever publication rebuilds. */
+export function storedProfileConflictTexts(): { rule: string; why: string }[] {
+  const rows = reader("__llvCurationVersionReader").query<{ value_json: string }, []>(`
+    SELECT value_json FROM state_rows WHERE collection='memory_profile_sync'
+      AND row_key >= 'conflict:' AND row_key < 'conflict;'
+  `).all();
+  return rows.flatMap(row => {
+    const conflict = JSON.parse(row.value_json) as import("./localProfile/merge").Conflict;
+    if (conflict?.kind !== "conflict") throw new Error("profile conflict row is malformed");
+    return [conflict.local, conflict.remote].flatMap(side => {
+      if (side === null) return [];
+      if (typeof side?.rule !== "string" || typeof side.why !== "string") throw new Error("profile conflict text is malformed");
+      return [{ rule: side.rule, why: side.why }];
+    });
+  });
+}
+
 /** The decoded rows under one key prefix (`r:` rules, `q:` lesson requests), in key order. */
 export function roleRowsWithPrefix(prefix: "r:" | "q:"): RoleMemoryRow[] {
   const held = roleMemoryCollection();
