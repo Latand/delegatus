@@ -96,7 +96,7 @@ export class ShadowStore {
   private readonly projects = new Map<string, { sequence: number; rows: Map<string, EntityRow> }>();
   constructor(filename: string) {
     initializeStateCollections(filename, [{ collection, migrationId: "seat-feed-v1", schemaVersion: 1, loadRecords: () => [], key: (r: Row) => r.key }]);
-    this.rows = new SqliteStateCollection(filename, { collection, schemaVersion: 1, key: r => r.key,
+    this.rows = new SqliteStateCollection<Row>(filename, { collection, schemaVersion: 1, key: r => r.key,
       clone: structuredClone, strictDecode: true, busyMessage: "seat feed busy",
       decode: raw => {
         const row = raw as Row | null;
