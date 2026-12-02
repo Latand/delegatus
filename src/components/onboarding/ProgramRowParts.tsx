@@ -48,9 +48,9 @@ const noSubscription = () => () => {};
 
 /**
  * Whether "this computer" is true: the browser runs on the computer that runs
- * Delegatus. The signal is the one the ChatGPT plan route reads for its
- * "browser on another device" state: the page was reached at a loopback
- * address. A phone is always another device.
+ * Delegatus: the page was reached at a loopback address. A phone is always
+ * another device. It only picks words: a proxy that rewrites the address
+ * can make it wrong, so no action depends on it.
  */
 export function useOnHost(): boolean {
   const phone = useIsMobile();

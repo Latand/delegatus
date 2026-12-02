@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
 import { reasoningTierLabel } from "@/components/RuntimePill";
 import { modelDisplayName } from "@/lib/agent/models";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { FileEntry } from "@/lib/types";
@@ -92,7 +93,7 @@ export function IncumbentHeader({
       Legatus seat counts the machine's workers, as its phone card does. */
   workersFact?: ReactNode;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const designated = incumbent?.designated ? incumbent : null;
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
   const model = designated?.model ?? file?.model ?? null;
