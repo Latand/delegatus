@@ -2217,16 +2217,22 @@ test("the dock names and draws Legatus's own seat as Legatus, and a project's se
     return {
       role: dock.host.querySelector('[data-role-host="dock"]')!.getAttribute("data-role"),
       mark: header.querySelector("[data-role-mark]")!.getAttribute("data-role-mark"),
+      /* The frame mark's emblem: Legatus's own columns, never the role-less agent's Bot. */
+      emblem: [...header.querySelector("[data-role-mark] svg")!.classList].find((name) => name !== "lucide" && name.startsWith("lucide-")),
       avatar: header.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar"),
       title: header.querySelector(".font-semibold")!.textContent,
+      /* The line under the title: the project's name, which for Legatus is the title again. */
+      subtitle: header.querySelector(".font-semibold")!.parentElement!.querySelector(".text-caption")?.textContent ?? null,
+      /* The header keeps its fixed height whether it carries one line or two. */
+      height: header.classList.contains("h-11"),
     };
   };
   dock.open("legatus:install-1");
   await settle();
-  expect(read()).toEqual({ role: "legatus", mark: "legatus", avatar: "legatus", title: "Legatus" });
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-landmark", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
   dock.open("atlas");
   await settle();
-  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", avatar: "orchestrator", title: "Orchestrator" });
+  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", emblem: "lucide-waypoints", avatar: "orchestrator", title: "Orchestrator", subtitle: "atlas", height: true });
 });
 
 test("the Legatus seat wears its own title and mark, draws its lines under the header and its column, and «Needs you» pressed anywhere opens that column", async () => {

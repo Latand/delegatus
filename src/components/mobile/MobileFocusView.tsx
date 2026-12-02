@@ -17,7 +17,7 @@ import { projectDisplayName } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
-import { conversationFrameRole, seatTitleKey } from "@/lib/roleFrames";
+import { conversationFrameRole, seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
@@ -619,6 +619,9 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
   const displayName = projectDisplayName(project, projectName);
+  /* Where the seat's composer asks what to do: the project, or on Legatus's
+     own seat its name («Легат»), as the desktop seat's composer has it. */
+  const seatPlaceName = seatRole(project) === "legatus" ? t(seatTitleKey(project)) : displayName;
   /* The role frame: the seat's conversation is the orchestrator (Legatus on
      Legatus's own seat), a stage attempt wears its stage's role, a review
      deck is a review. */
@@ -746,7 +749,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           isRoot={activeNode.isRoot}
           showFavorite
           chromeInMenu
-          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: displayName }) } : {})}
+          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: seatPlaceName }) } : {})}
           onClose={() => onClose(activeNode.file.path)}
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}

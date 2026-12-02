@@ -708,7 +708,9 @@ export function OrchestratorPanel({
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-body font-semibold text-primary">{t(seatTitleKey(project))}</span>
-          <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
+          {/* Legatus's project name is the seat's own title («Легат»), so its
+              dock names the holder once; a project seat keeps its project. */}
+          {role === "legatus" ? null : <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>}
         </span>
         {liveDeputy ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
         <StateBadge state={state} file={file} />

@@ -71,7 +71,7 @@ describe("role costumes", () => {
     expect(svg).toContain('<circle cx="42" cy="31" r="2.3"');
     /* One costume layer over a hidden head of hair: neither the swept hair nor its trimmed copy is drawn. */
     expect(svg).not.toContain('fill="#7B6D68"');
-    /* Read the pixels at the 64 grid: steel at the bowl's side, gold on the brow band, the red crest above the crown, the helmet's red-free cheek guards. */
+    /* Read the pixels at the 64 grid. */
     const scale = 4;
     const { data, info } = await sharp(Buffer.from(costumeSvg("legatus", "dark")), { density: 72 * scale }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
     const at = (x: number, y: number) => {
@@ -82,14 +82,24 @@ describe("role costumes", () => {
       const target = [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16));
       return pixel[3]! > 240 && target.every((value, channel) => Math.abs(value - pixel[channel]!) <= 6);
     };
-    expect(near(at(16, 13.5), "#C3CDD9")).toBe(true); // the bowl
-    expect(near(at(11.6, 26), "#C3CDD9")).toBe(true); // the left cheek guard
-    expect(near(at(52.2, 26), "#C3CDD9")).toBe(true); // the right cheek guard
-    expect(near(at(32, 18.4), "#F2B530")).toBe(true); // the brow band
-    expect(near(at(40, 6.6), "#E11D2E")).toBe(true); // the crest
-    expect(near(at(50, 8), "#E11D2E")).toBe(true); // the crest's sweep above the bowl
-    /* The crest stands above the bowl: nothing of the helmet is drawn over the top left of the canvas, so the crest is the silhouette's top. */
-    expect(at(14, 6)[3]).toBe(0);
+    /* A steel bowl on both sides of the crest and across the brow. */
+    expect(near(at(13, 16), "#C3CDD9")).toBe(true);
+    expect(near(at(51, 16), "#C3CDD9")).toBe(true);
+    expect(near(at(20, 18), "#C3CDD9")).toBe(true);
+    /* The cheek guards show below the glasses on both sides. */
+    expect(near(at(15.5, 39), "#C3CDD9")).toBe(true);
+    expect(near(at(48.5, 39), "#C3CDD9")).toBe(true);
+    /* The crimson crest stands on a gold holder at the midline. */
+    expect(near(at(28.6, 6.6), "#B91C1C")).toBe(true);
+    expect(near(at(35.4, 6.6), "#B91C1C")).toBe(true);
+    expect(near(at(32, 15.7), "#F2B530")).toBe(true);
+    /* The crest is narrower than the bowl, so the canvas is clear above the bowl's shoulders on both sides,
+       and clear where the plain mark's hair sweeps to its tip at the top right. */
+    expect(at(12, 8)[3]).toBe(0);
+    expect(at(52, 8)[3]).toBe(0);
+    expect(at(57, 3)[3]).toBe(0);
+    /* No gold sits on the brow between the bowl's rim and the glasses, so nothing reads as a goggle strap. */
+    for (let y = 19; y <= 24; y += 0.25) for (let x = 10; x <= 54; x += 0.25) expect(near(at(x, y), "#F2B530")).toBe(false);
   });
 
   test("all ink sits inside x 3–61, y 2–62 of the 64 grid, so the keyline never meets the edge", async () => {

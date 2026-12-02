@@ -1,6 +1,6 @@
 "use client";
 
-import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Radar, Rocket, ScanEye, Waypoints, type LucideIcon } from "lucide-react";
+import { GitMerge, BadgeCheck, Bot, Brush, BrushCleaning, Bug, DraftingCompass, Eye, Hammer, Landmark, Radar, Rocket, ScanEye, Waypoints, type LucideIcon } from "lucide-react";
 
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { FrameRole } from "@/lib/roleFrames";
@@ -9,7 +9,8 @@ import { roleNameById } from "./builderCopy";
 
 const EMBLEM: Record<FrameRole, LucideIcon> = {
   orchestrator: Waypoints,
-  legatus: Bot,
+  /* The Roman columns «Start Legatus» already wears; no other role draws them. */
+  legatus: Landmark,
   architect: DraftingCompass,
   builder: Hammer,
   reviewer: ScanEye,
