@@ -497,14 +497,35 @@ if (legatusSeat && LEGATUS_STATE !== "empty") {
   });
 }
 const REMOTE_MACHINES = { work: { label: say("робочий сервер", "work server"), install: "install-work", url: "https://work.example.test/" }, staging: { label: "staging", install: "install-staging", url: null } } as const;
-const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, state: "working" | "waiting" | "done", engine = "codex") => ({
+const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, state: "working" | "waiting" | "done", engine = "codex", ago = 20 * MIN) => ({
   project, conversationId: null, path: null, engine, model: engine === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5", remote: true,
-  machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url,
+  machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url, at: (now - ago) * 1_000,
 });
+/* ?legatus=order: eight seats on this machine and one on a linked one, to show the grid's order. Minutes
+   between wakes (null: the tick is off) and when each last worked, in minutes ago. Two seats share
+   five minutes, three have the tick off, and the remote seat publishes only its activity. */
+const ORDER_STATE = LEGATUS_STATE === "order";
+const ORDER_SEATS: Array<{ project: string; every: number | null; ago: number }> = [
+  { project: "ledger", every: 60, ago: 180 }, { project: "forge-api", every: 5, ago: 40 }, { project: "billing", every: null, ago: 10 },
+  { project: "atlas-docs", every: 30, ago: 700 }, { project: "search-index", every: null, ago: 300 }, { project: "notes-sync", every: null, ago: 2_880 },
+];
+/* The two seats the board already has: delegatus works now on five minutes; shop-web on fifteen. */
+const ORDER_EVERY: Record<string, number | null> = { [KEYS.delegatus]: 5, [KEYS.shop]: 15, ...Object.fromEntries(ORDER_SEATS.map((seat) => [seat.project, seat.every])) };
+if (ORDER_STATE) {
+  for (const seat of ORDER_SEATS) {
+    NAMES[seat.project] = seat.project;
+    seats[seat.project] = conversation(seat.project, seat.project, {
+      ...role("orchestrator"), projectName: seat.project, activity: "idle", proc: "running", mtime: now - seat.ago * MIN, lastAgentWorkAt: (now - seat.ago * MIN) * 1_000,
+    });
+  }
+}
 function legatusRead() {
   const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
-    project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null }));
-  const remote = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
+    project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null,
+    /* Only the owner's read carries a seat's tick. */
+    ...(LEGATUS_STATE === "member" ? {} : { tick: { view: "summary", ...tickAnswer(project) } }) }));
+  const remote = ORDER_STATE ? [remoteCard("repo-mobile", "work", "working", "codex", 75 * MIN)]
+    : LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [remoteCard(D, "work", "working"), remoteCard(S, "work", "waiting"), remoteCard(B, "work", "working", "claude"), remoteCard(D, "staging", "done"),
       remoteCard(S, "staging", "working"), remoteCard(B, "staging", "waiting", "claude"), remoteCard("repo-notes", "work", "working")]
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
@@ -529,11 +550,14 @@ function legatusDecisions(project: string | null) {
    20 minutes, woken 7 minutes ago; every other seat on the hourly default. */
 function tickAnswer(project: string) {
   const legatus = project === LEGATUS_KEY;
-  const minutes = legatus ? 20 : 60;
-  const settings = { project, enabled: true, wakeIntervalMinutes: legatus ? 20 : null, reason: null, monitorPrompt: null, until: null, updatedAt: legatus ? iso(3 * 3_600) : null, setBy: null };
+  const ordered = project in ORDER_EVERY;
+  const every = ordered ? ORDER_EVERY[project]! : null;
+  const minutes = legatus ? 20 : every ?? 60;
+  const on = !ordered || every !== null;
+  const settings = { project, enabled: on, wakeIntervalMinutes: legatus ? 20 : ordered && every !== 60 ? every : null, reason: null, monitorPrompt: null, until: null, updatedAt: legatus ? iso(3 * 3_600) : null, setBy: null };
   return {
     project, changed: false, at: iso(0), actor: { kind: "gateway", conversationId: null, project: null, seatEpoch: null },
-    settings, effective: { enabled: true, wakeIntervalMinutes: minutes, reason: null, monitorPrompt: null, until: null, isDefault: !legatus, configured: legatus, lapsed: false, updatedAt: settings.updatedAt },
+    settings, effective: { enabled: on, wakeIntervalMinutes: minutes, reason: null, monitorPrompt: null, until: null, isDefault: !legatus && !ordered, configured: legatus || ordered, lapsed: false, updatedAt: settings.updatedAt },
     defaults: { project, enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null },
     defaultWakeIntervalMinutes: 60, monitorPromptLength: 0, cardText: null,
     policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 },
@@ -751,7 +775,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return [String(index), { offset: 0, start: 0, size: 0, data: "" }];
     })) });
   }
-  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") return json(tickAnswer(url.searchParams.get("project") ?? D));
+  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") {
+    /* The settings route is the owner's: a member's card asks and is refused. */
+    if (LEGATUS_STATE === "member") return json({ error: "workspace access denied (route-target)", code: "workspace_forbidden", check: "route-target" }, 403);
+    return json(tickAnswer(url.searchParams.get("project") ?? D));
+  }
   if (url.pathname === "/api/accounts") return json({ claude: { active: "main", accounts: [{ id: "main", label: "main", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }], migration: null, autoBalance: null }, codex: { active: "", accounts: [], migration: null, autoBalance: null } });
   if (url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (url.pathname === "/api/telegram/bot") return json({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });
