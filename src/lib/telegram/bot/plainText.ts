@@ -6,9 +6,29 @@ type LinkEntity = { offset: number; length: number } & (
 );
 export interface MessageText { text: string; entities?: LinkEntity[]; parse_mode?: "HTML" }
 
-function usableWebUrl(target: string): boolean {
-  if (!/^https?:\/\/[^/\\\s]/i.test(target) || /[\s\p{Cc}\\]/u.test(target)) return false;
-  return URL.canParse(target);
+function usableWebUrl(target: string): URL | null {
+  if (/[\s\p{Cc}\\]/u.test(target)) return null;
+  const authority = /^https?:\/\/(?:([^@/?#]*)@)?(\[[\da-f:.]+\]|[^:/?#@[\]]+)(?::\d+)?(?=[/?#]|$)/i.exec(target);
+  if (!authority) return null;
+  // TDLib checks the authority as written, before browser-style host normalization.
+  const [, userInfo = "", host] = authority;
+  const ipv6 = host.startsWith("[");
+  if (!ipv6 && (!host.includes(".") || host === ".")) return null;
+  const allowed = /^(?:[\w.!$&'()*+,;=:~-]|\P{ASCII}|%[\da-fA-F]{2})*$/u;
+  if (!allowed.test(userInfo) || (!ipv6 && !allowed.test(host))) return null;
+  const url = URL.parse(target);
+  return url?.port === "0" ? null : url;
+}
+
+function misleadingLinkLabel(label: string, target: URL): boolean {
+  const value = label.trim();
+  const prefix = /^(?:[a-z][a-z\d+.-]*:)?\/\//i.exec(value);
+  const remainder = value.slice(prefix?.[0].length ?? 0);
+  const [authority] = remainder.split(/[/?#]/, 1);
+  if (!prefix && !authority.includes(".") && !authority.startsWith("[")) return false;
+  const address = URL.parse(`https://${remainder}`);
+  if (!address) return !!prefix;
+  return address.hostname !== target.hostname || !!address.username || !!address.password;
 }
 
 export function plainTelegramText(source: string): MessageText {
@@ -17,14 +37,16 @@ export function plainTelegramText(source: string): MessageText {
   for (const { start, labelEnd, end, target } of inlineLinks(source)) {
     const label = source.slice(start + 1, labelEnd);
     if (!label.trim()) continue;
-    text += source.slice(cursor, start);
-    const span = { offset: text.length, length: label.length };
-    if (span.length <= BOT_TEXT_PART_CHARS) {
+    const span = { offset: text.length + (start - cursor), length: label.length };
+    if (/^tg:\/\/user(?:\?|$)/i.test(target)) {
       const id = mentionId(target);
-      if (id) entities.push({ ...span, type: "text_mention", user: { id } });
-      else if (usableWebUrl(target)) entities.push({ ...span, type: "text_link", url: target });
+      if (id && span.length <= BOT_TEXT_PART_CHARS) entities.push({ ...span, type: "text_mention", user: { id } });
+    } else {
+      const url = usableWebUrl(target);
+      if (!url || span.length > BOT_TEXT_PART_CHARS || misleadingLinkLabel(label, url)) continue;
+      entities.push({ ...span, type: "text_link", url: target });
     }
-    text += label;
+    text += source.slice(cursor, start) + label;
     cursor = end;
   }
   return { text: text + source.slice(cursor), ...(entities.length ? { entities } : {}) };

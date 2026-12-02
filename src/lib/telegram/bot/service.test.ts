@@ -1466,14 +1466,47 @@ test("plain text sends only link entities, using UTF-16 offsets after astral cha
   expect(transport.callsOf("sendMessage")).toHaveLength(1);
 });
 
-test("plain text keeps literal brackets and code, and shows labels for unusable targets", async () => {
+test("plain text keeps code and unsupported targets literal and shows the name for an invalid mention", async () => {
   await allowedTeam();
   const example = "[example](https://example.org)";
-  const literal = ["array[index] [incomplete](here", `\`${example}\` \\${example}`, "~~~", example, "~~~"].join("\n");
+  const literal = [
+    "array[index] [incomplete](here", `\`${example}\` \\${example}`, "~~~", example, "~~~",
+    "see [step 1](note: do this) now", String.raw`file [cfg](C:\config\cfg.ini)`, "arr[i](x:y) call",
+    "[docs](mailto:info@example.org)", '[x](https://example.org "title")', "[web](https://)", "[unsupported](file:///example)",
+  ].join("\n");
   transport.script("sendMessage", ok({ message_id: 82, date: T0 }));
   await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "literal",
-    text: `${literal}\n[person](tg://user?id=x) [web](https://) [unsupported](file:///example)` });
-  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: `${literal}\nperson web unsupported` });
+    text: `${literal}\n[person](tg://user?id=x)` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: `${literal}\nperson` });
+});
+
+test("plain sends keep invalid web authorities visible and link an IPv6 destination", async () => {
+  await allowedTeam();
+  const literal = "[app](http://localhost:3000) ok [wiki](https://intranet/) [bad](https://bad{host}.example)";
+  const url = "https://[::1]:3000/app";
+  transport.script("sendMessage", ok({ message_id: 83, date: T0 }));
+  const result = await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-authority",
+    text: `${literal} [app](${url})` });
+  expect(result).toMatchObject({ messageIds: [83] });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{
+    chat_id: TEAM.id, text: `${literal} app`, entities: [{ type: "text_link", offset: literal.length + 1, length: 3, url }],
+  }]);
+});
+
+test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
+  await allowedTeam();
+  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
+  const sameHost = "https://example.org/x";
+  const url = "https://example.org";
+  const text = `${literal} ${sameHost} site 1`;
+  transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
+    text: `${literal} [${sameHost}](${url}/y) [site](${url}) [1](${url})` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text, entities: [
+    { type: "text_link", offset: literal.length + 1, length: sameHost.length, url: `${url}/y` },
+    { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
+    { type: "text_link", offset: text.length - 1, length: 1, url },
+  ] });
 });
 
 test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {
