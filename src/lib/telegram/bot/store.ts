@@ -104,6 +104,7 @@ export type SendRow = {
   parts: number;
   sentAt: string | null;
   errorCode: string | null;
+  cloneDispatchStarted: boolean;
 };
 
 /** Private durable inbound obligation. Completed rows remain as dedup tombstones. */
@@ -322,6 +323,7 @@ export class TelegramBotStore {
         ["chats", "assigned_bot", "TEXT"], ["chats", "last_delivery", "TEXT"],
         ["sends", "bot_id", "TEXT"], ["sends", "bot_identity", "TEXT"], ["sends", "clone_sender_id", "TEXT"],
         ["sends", "resume_plan", "TEXT"], ["sends", "attempts", "TEXT NOT NULL DEFAULT '[]'"], ["sends", "clone_keys", "TEXT NOT NULL DEFAULT '{}'"],
+        ["sends", "clone_dispatch_started", "INTEGER NOT NULL DEFAULT 0"], ["sends", "retain_forever", "INTEGER NOT NULL DEFAULT 0"],
       ]) {
         const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
         if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -595,7 +597,7 @@ export class TelegramBotStore {
         ))
       `);
       for (const chatId of chatIds) prune.run(chatId, cutoff, bounds.messages);
-      this.db.query("DELETE FROM sends WHERE created_at < ?1").run(new Date(cutoff * 1000).toISOString());
+      this.db.query("DELETE FROM sends WHERE created_at < ?1 AND retain_forever = 0").run(new Date(cutoff * 1000).toISOString());
     });
   }
 
@@ -684,16 +686,28 @@ export class TelegramBotStore {
   /** Claims a send key. A new key, or one whose earlier attempt failed with
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
-  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
+  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string,
+    options: { retryUnsentPending?: boolean; retainForever?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
+      const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
+        && !existing.cloneDispatchStarted && existing.botId !== null && existing.cloneSenderId !== null && existing.chatId === chatId
+        && (resumePlan === undefined || existing.resumePlan === resumePlan);
+      const restartUnselected = options.retryUnsentPending === true && existing?.state === "pending"
+        && !existing.cloneDispatchStarted && existing.botId === null && existing.cloneSenderId === null && existing.chatId === chatId
+        && (resumePlan === undefined || existing.resumePlan === resumePlan);
       const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
         && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
-      if (existing && !resume && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      if (existing && !resume && !resumeUnsent && !restartUnselected && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      if (resumeUnsent) {
+        this.db.query("UPDATE sends SET retain_forever = MAX(retain_forever, ?3) WHERE caller_key=?1 AND client_request_id=?2")
+          .run(callerKey, clientRequestId, options.retainForever ? 1 : 0);
+        return { claimed: true as const, resume: existing! };
+      }
       this.db.query(`
-        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at, resume_plan) VALUES (?1, ?2, 'pending', ?3, ?4, ?5)
+        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at, resume_plan, retain_forever) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)
         ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state = 'pending', chat_id = ?3, error_code = NULL,
           message_ids = CASE WHEN sends.error_code = 'rate_limited' THEN sends.message_ids ELSE '[]' END,
           parts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.parts ELSE 0 END,
@@ -702,8 +716,9 @@ export class TelegramBotStore {
           clone_sender_id = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_sender_id ELSE NULL END,
           attempts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.attempts ELSE '[]' END,
           clone_keys = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_keys ELSE '{}' END,
-          resume_plan = CASE WHEN sends.error_code = 'rate_limited' THEN sends.resume_plan ELSE excluded.resume_plan END
-      `).run(callerKey, clientRequestId, chatId, now.toISOString(), resumePlan ?? null);
+          resume_plan = CASE WHEN sends.error_code = 'rate_limited' THEN sends.resume_plan ELSE excluded.resume_plan END,
+          clone_dispatch_started = 0, retain_forever = MAX(sends.retain_forever, excluded.retain_forever)
+      `).run(callerKey, clientRequestId, chatId, now.toISOString(), resumePlan ?? null, options.retainForever ? 1 : 0);
       return { claimed: true as const, ...(resume ? { resume } : {}) };
     });
   }
@@ -736,15 +751,20 @@ export class TelegramBotStore {
   }
 
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
-    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string }, [string, string]>(
-      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
+    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number }, [string, string]>(
+      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
     ).get(callerKey, clientRequestId);
     if (!row) return null;
     let messageIds: number[] = [];
     try { messageIds = (parseSqliteJson(row.message_ids, this.db) as unknown[]).filter((value): value is number => Number.isSafeInteger(value)); } catch { /* none */ }
     return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null,
       cloneSenderId: row.clone_sender_id, resumePlan: row.resume_plan, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"],
-      state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code };
+      state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code,
+      cloneDispatchStarted: row.clone_dispatch_started !== 0 };
+  }
+
+  retainSendForever(callerKey: string, clientRequestId: string): void {
+    this.db.query("UPDATE sends SET retain_forever=1 WHERE caller_key=?1 AND client_request_id=?2").run(callerKey, clientRequestId);
   }
 
   /** Identifies settled legacy receipts so callers can preserve them while

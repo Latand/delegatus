@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { checkForUpdate, readRevision, runGit } from "./git";
+import { pathToFileURL } from "node:url";
+import { checkForUpdate, readRevision, runGit, targetOnCurrentBranch } from "./git";
 import { applyCheck, initialCheck } from "./checkState";
 
 /* A local bare repository stands in for the canonical remote: no network. */
@@ -192,4 +193,25 @@ test("tracked revision prefixes resolve only branch ancestors and refuse ambiguo
   await expect(resolveTrackedRevision(checkout, remote, "main", "ffffffff")).rejects.toThrow("not found");
   const prefix = "12345678";
   await expect(resolveTrackedRevision(checkout, remote, "main", prefix, async () => ({ code: 0, stderr: "", stdout: `${prefix}${"a".repeat(32)}\n${prefix}${"b".repeat(32)}\n` }))).rejects.toThrow("pass more characters");
+});
+
+test("ancestry uses the fetched commit when the branch advances immediately after fetch", async () => {
+  const source = join(root, "advancing.git");
+  await git(root, "init", "--bare", source);
+  await git(source, "fetch", remote, tipSha);
+  await git(source, "update-ref", "refs/heads/main", firstSha);
+  const repo = join(root, "ancestry.git");
+  await git(root, "init", "--bare", repo);
+  let advanced = false;
+  const advanceAfterFetch: typeof runGit = async (args, cwd) => {
+    const result = await runGit(args, cwd);
+    if (args[0] === "fetch" && result.code === 0) {
+      await git(source, "update-ref", "refs/heads/main", tipSha, firstSha);
+      advanced = true;
+    }
+    return result;
+  };
+  expect(await targetOnCurrentBranch(repo, pathToFileURL(source).href, "main", firstSha, advanceAfterFetch)).toBe(true);
+  expect(advanced).toBe(true);
+  expect((await runGit(["cat-file", "-e", tipSha], repo)).code).not.toBe(0);
 });

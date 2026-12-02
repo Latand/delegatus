@@ -17,11 +17,17 @@
 
 import {
   CANDIDATE_BROWSER_BOUNDS,
+  candidateBrowserTimings,
   candidateBrowserBreaches,
   type CandidateBrowserBounds,
   type CandidateBrowserMeasurements,
 } from "./candidateBrowser";
+import { addCandidateBreach, candidateTimingWarning, type CandidateBreach, type CandidateBreachKind, type CandidateTiming } from "./candidatePerformanceMetrics";
+import type { CandidateLoadSummary } from "./candidateLoadSampler";
 import type { CandidateBrowserStartupFailure } from "./candidateRuntimeHost";
+
+export const CANDIDATE_PERFORMANCE_SCENARIO = { id: "retained-history", version: 1 } as const;
+export const CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION = 1;
 
 export const CANDIDATE_PERFORMANCE_REPORT_PREFIX = "[candidate performance] report ";
 /** The candidate's own Bun inside its image; `bun` there is a host shim. */
@@ -240,6 +246,9 @@ export interface CandidatePerformanceEvidence {
   ok: boolean;
   detail?: string;
   log?: string[];
+  load?: CandidateLoadSummary;
+  cpu?: number | null;
+  scenario?: typeof CANDIDATE_PERFORMANCE_SCENARIO;
 }
 
 /** Attach the structured browser refusal to the report crossing the
@@ -257,6 +266,44 @@ export function withBrowserStartupFailure<T extends { breaches: string[] }>(
   };
 }
 
+export function candidatePerformanceTimings(
+  measured: CandidatePerformanceMeasurements,
+  bounds = CANDIDATE_PERFORMANCE_BOUNDS,
+  includeBrowser = true,
+): CandidateTiming[] {
+  const writers = [["grant-bearing write", measured.grantWrites], ["concurrent writer", measured.externalWrites]] as const;
+  return [
+    { label: "runtime-host event-loop gap outside boot", value: measured.hostLoop.maxMs, line: bounds.hostLoop.maxMs, step: "interaction" },
+    { label: "curator history main-loop gap", value: measured.servingHistory.curatorLoopMaxMs, line: bounds.historyRead.maxMs, step: "interaction" },
+    { label: "rules-window history main-loop gap", value: measured.servingHistory.rulesLoopMaxMs, line: bounds.historyRead.maxMs, step: "interaction" },
+    { label: "registry open at first boot", value: measured.firstBoot.registryOpenMs, line: bounds.firstBoot.registryOpenMs, step: "wait" },
+    { label: "first registry snapshot", value: measured.firstBoot.firstSnapshotMs, line: bounds.firstBoot.firstSnapshotMs, step: "wait" },
+    { label: "first boot to a usable board", value: measured.firstBoot.firstUsableMs, line: bounds.firstBoot.firstUsableMs, step: "wait" },
+    { label: "Viewer event-loop delay during first boot", value: measured.firstBoot.eventLoopMaxMs, line: bounds.firstBoot.eventLoopMaxMs, step: "wait" },
+    { label: "incumbent release activation", value: measured.activation.incumbentMs, line: bounds.activation.durationMs, step: "transition" },
+    { label: "successor release activation", value: measured.activation.successorMs, line: bounds.activation.durationMs, step: "transition" },
+    { label: "Viewer event-loop delay during a release activation", value: measured.activation.eventLoopMaxMs, line: bounds.activation.eventLoopMaxMs, step: "transition" },
+    ...writers.flatMap(([label, writes]): CandidateTiming[] => [
+      { label: `${label} p95`, value: writes.p95Ms, line: bounds.grantWrite.p95Ms, step: "interaction" },
+      { label: `${label} max`, value: writes.maxMs, line: bounds.grantWrite.maxMs, step: "interaction" },
+    ]),
+    { label: "Viewer event-loop delay p95", value: measured.eventLoop.p95Ms, line: bounds.eventLoop.p95Ms, step: "interaction" },
+    { label: "Viewer event-loop delay max", value: measured.eventLoop.maxMs, line: bounds.eventLoop.maxMs, step: "interaction" },
+    { label: "cold projection", value: measured.firstBoot.coldProjectionMs, line: bounds.projectionWorker.coldMs, step: "wait" },
+    { label: "warm projection build p95", value: measured.projection.warmBuilds.p95Ms, line: bounds.projectionWorker.warmP95Ms, step: "wait" },
+    { label: "warm projection build max", value: measured.projection.warmBuilds.maxMs, line: bounds.projectionWorker.warmMaxMs, step: "wait" },
+    { label: "scope request p95", value: measured.scopeRequests.p95Ms, line: bounds.scopeRequests.p95Ms, step: "wait" },
+    { label: "scope request max", value: measured.scopeRequests.maxMs, line: bounds.scopeRequests.maxMs, step: "wait" },
+    { label: "successor release ready", value: measured.handover.successor.readyMs, line: bounds.handover.successorReadyMs, step: "transition" },
+    { label: "successor's first projection", value: measured.handover.successor.firstProjectionMs, line: bounds.projectionWorker.coldMs, step: "wait" },
+    { label: "successor re-hosting every live worker", value: measured.handover.successor.adoptionMs, line: bounds.handover.adoptionMs, step: "transition" },
+    { label: "longest live-worker progress gap", value: measured.workers.progressGapMaxMs, line: bounds.handover.workerProgressGapMs, step: "transition" },
+    { label: "runtime-host call p95", value: measured.runtimeRpc.p95Ms, line: bounds.runtimeRpc.p95Ms, step: "interaction" },
+    { label: "runtime-host call max", value: measured.runtimeRpc.maxMs, line: bounds.runtimeRpc.maxMs, step: "wait" },
+    ...(includeBrowser && measured.browser ? candidateBrowserTimings(measured.browser, bounds.browser) : []),
+  ];
+}
+
 /** Classify measured checks. Supplying a timing collector keeps duration
     observations separate from failures; omission includes them for reports
     and callers that explicitly request the full threshold comparison. */
@@ -264,128 +311,133 @@ export function candidatePerformanceBreaches(
   measured: CandidatePerformanceMeasurements,
   bounds: CandidatePerformanceBounds = CANDIDATE_PERFORMANCE_BOUNDS,
   timingWarnings?: string[],
+  kinds?: CandidateBreach[],
 ): string[] {
   const breaches: string[] = [];
-  const over = (label: string, value: number, limit: number) => {
-    if (value > limit) (timingWarnings ?? breaches).push(`${label} ${value}ms exceeds ${limit}ms`);
+  const breach = (kind: CandidateBreachKind, text: string) => addCandidateBreach(breaches, kinds, kind, text);
+  const timings = new Map(candidatePerformanceTimings(measured, bounds, false).map(metric => [metric.label, metric]));
+  const over = (label: string) => {
+    const metric = timings.get(label);
+    const warning = metric && candidateTimingWarning(metric);
+    if (warning) (timingWarnings ?? breaches).push(warning);
   };
   const minimum = CANDIDATE_PERFORMANCE_MINIMUMS;
-  const fewer = (label: string, value: number, wanted: number) => {
-    if (value < wanted) breaches.push(`${label}: measured ${value}, at least ${wanted} required`);
+  const fewer = (label: string, value: number, wanted: number, kind: CandidateBreachKind = "measurement") => {
+    if (value < wanted) breach(kind, `${label}: measured ${value}, at least ${wanted} required`);
   };
-  if (measured.dataset.scale !== 1) breaches.push(`measured at scale ${measured.dataset.scale}; only the full dataset is a verdict`);
-  fewer("registry rows", measured.dataset.rows, minimum.rows);
-  fewer("retained receipts", measured.dataset.receipts.total, 10_971);
-  fewer("failed structured receipts", measured.dataset.receipts.failedStructured, 892);
-  fewer("failed legacy receipts", measured.dataset.receipts.failedLegacy, 122);
-  fewer("conflicted receipts", measured.dataset.receipts.conflicted, 133);
+  if (measured.dataset.scale !== 1) breach("scenario", `measured at scale ${measured.dataset.scale}; only the full dataset is a verdict`);
+  fewer("registry rows", measured.dataset.rows, minimum.rows, "scenario");
+  fewer("retained receipts", measured.dataset.receipts.total, 10_971, "scenario");
+  fewer("failed structured receipts", measured.dataset.receipts.failedStructured, 892, "scenario");
+  fewer("failed legacy receipts", measured.dataset.receipts.failedLegacy, 122, "scenario");
+  fewer("conflicted receipts", measured.dataset.receipts.conflicted, 133, "scenario");
   if (measured.dataset.rows > 0 && measured.dataset.coldRows / measured.dataset.rows < minimum.coldShare) {
-    breaches.push(`only ${measured.dataset.coldRows} of ${measured.dataset.rows} registry rows were cold`);
+    breach("scenario", `only ${measured.dataset.coldRows} of ${measured.dataset.rows} registry rows were cold`);
   }
   fewer("post-warm-up serving window", measured.servingHistory.windowMs, minimum.servingMs);
   fewer("runtime-host loop records read", measured.hostLoop.records, 1);
-  if (measured.hostLoop.malformed) breaches.push("runtime-host loop records were malformed");
+  if (measured.hostLoop.malformed) breach("state", "runtime-host loop records were malformed");
   fewer("curator reads during serving", measured.servingHistory.curatorReads, 1);
   fewer("rules-window views during serving", measured.servingHistory.rulesViews, 1);
   for (const [key, wanted] of Object.entries({ hotPipelines: 270, hotBytes: 33_999_000, hotMaxBytes: 515_000, archivedPipelines: 950, archiveBytes: 110_999_000, archiveMaxBytes: 1_100_000, tasks: 2450, taskBytes: 9_800_000, memoryRows: 3900, memoryBytes: 15_900_000, scopes: 100, historyBytes: 12_600_000, memoryMaxBytes: 2_900_000, curatorPasses: 50 })) {
-    fewer(`generated state history ${key}`, measured.stateHistory[key as keyof typeof measured.stateHistory], wanted);
+    fewer(`generated state history ${key}`, measured.stateHistory[key as keyof typeof measured.stateHistory], wanted, "scenario");
   }
-  over("runtime-host event-loop gap outside boot", measured.hostLoop.maxMs, bounds.hostLoop.maxMs);
-  over("curator history main-loop gap", measured.servingHistory.curatorLoopMaxMs, bounds.historyRead.maxMs);
-  over("rules-window history main-loop gap", measured.servingHistory.rulesLoopMaxMs, bounds.historyRead.maxMs);
-  over("registry open at first boot", measured.firstBoot.registryOpenMs, bounds.firstBoot.registryOpenMs);
-  over("first registry snapshot", measured.firstBoot.firstSnapshotMs, bounds.firstBoot.firstSnapshotMs);
-  over("first boot to a usable board", measured.firstBoot.firstUsableMs, bounds.firstBoot.firstUsableMs);
-  over("Viewer event-loop delay during first boot", measured.firstBoot.eventLoopMaxMs, bounds.firstBoot.eventLoopMaxMs);
-  if (measured.firstBoot.coldBuild.sequence !== 1) breaches.push("the first projection build was not measured");
+  over("runtime-host event-loop gap outside boot");
+  over("curator history main-loop gap");
+  over("rules-window history main-loop gap");
+  over("registry open at first boot");
+  over("first registry snapshot");
+  over("first boot to a usable board");
+  over("Viewer event-loop delay during first boot");
+  if (measured.firstBoot.coldBuild.sequence !== 1) breach("measurement", "the first projection build was not measured");
   for (const [name, duration, completed] of [
     ["incumbent", measured.activation.incumbentMs, measured.activation.incumbentCompleted],
     ["successor", measured.activation.successorMs, measured.activation.successorCompleted],
   ] as const) {
-    if (completed === false) breaches.push(`${name} release activation did not complete`);
+    if (completed === false) breach("deadline", `${name} release activation did not complete`);
     else if (completed === undefined && duration > bounds.activation.durationMs) {
-      breaches.push(`${name} release activation completion was not recorded`);
+      breach("deadline", `${name} release activation completion was not recorded`);
     }
   }
-  over("incumbent release activation", measured.activation.incumbentMs, bounds.activation.durationMs);
-  over("successor release activation", measured.activation.successorMs, bounds.activation.durationMs);
-  over("Viewer event-loop delay during a release activation", measured.activation.eventLoopMaxMs, bounds.activation.eventLoopMaxMs);
+  over("incumbent release activation");
+  over("successor release activation");
+  over("Viewer event-loop delay during a release activation");
   for (const [label, writes] of [["grant-bearing write", measured.grantWrites], ["concurrent writer", measured.externalWrites]] as const) {
-    if (!writes.count) breaches.push(`${label} recorded no writes`);
+    if (!writes.count) breach("measurement", `${label} recorded no writes`);
     else fewer(`${label} samples`, writes.count, minimum.writes);
-    over(`${label} p95`, writes.p95Ms, bounds.grantWrite.p95Ms);
-    over(`${label} max`, writes.maxMs, bounds.grantWrite.maxMs);
-    if (writes.mismatches) breaches.push(`${label} saw ${writes.mismatches} MCP grant decision(s) differ from the registry's`);
-    if (writes.failures) breaches.push(`${writes.failures} ${label}(s) failed`);
+    over(`${label} p95`);
+    over(`${label} max`);
+    if (writes.mismatches) breach("state", `${label} saw ${writes.mismatches} MCP grant decision(s) differ from the registry's`);
+    if (writes.failures) breach("deadline", `${writes.failures} ${label}(s) failed`);
   }
   fewer("keyed operation reads", measured.keyedOperationReads.count, minimum.keyedReads);
-  over("Viewer event-loop delay p95", measured.eventLoop.p95Ms, bounds.eventLoop.p95Ms);
-  over("Viewer event-loop delay max", measured.eventLoop.maxMs, bounds.eventLoop.maxMs);
-  over("cold projection", measured.firstBoot.coldProjectionMs, bounds.projectionWorker.coldMs);
-  if (!measured.projection.warmBuilds.count) breaches.push("no warm projection build was measured");
+  over("Viewer event-loop delay p95");
+  over("Viewer event-loop delay max");
+  over("cold projection");
+  if (!measured.projection.warmBuilds.count) breach("measurement", "no warm projection build was measured");
   else fewer("warm projection builds", measured.projection.warmBuilds.count, minimum.warmBuilds);
-  over("warm projection build p95", measured.projection.warmBuilds.p95Ms, bounds.projectionWorker.warmP95Ms);
-  over("warm projection build max", measured.projection.warmBuilds.maxMs, bounds.projectionWorker.warmMaxMs);
-  if (measured.scopeRequests.scopes !== minimum.scopes) breaches.push(`${measured.scopeRequests.scopes} board scopes measured, ${minimum.scopes} required`);
+  over("warm projection build p95");
+  over("warm projection build max");
+  if (measured.scopeRequests.scopes !== minimum.scopes) breach("scenario", `${measured.scopeRequests.scopes} board scopes measured, ${minimum.scopes} required`);
   fewer("board requests", measured.scopeRequests.count, minimum.scopeRequests);
-  over("scope request p95", measured.scopeRequests.p95Ms, bounds.scopeRequests.p95Ms);
-  over("scope request max", measured.scopeRequests.maxMs, bounds.scopeRequests.maxMs);
+  over("scope request p95");
+  over("scope request max");
   if (measured.scopeRequests.maxQueueDepth > bounds.scopeRequests.maxQueueDepth) {
-    breaches.push(`projection queue reached depth ${measured.scopeRequests.maxQueueDepth}, above ${bounds.scopeRequests.maxQueueDepth}`);
+    breach("state", `projection queue reached depth ${measured.scopeRequests.maxQueueDepth}, above ${bounds.scopeRequests.maxQueueDepth}`);
   }
-  if (measured.scopeRequests.failures) breaches.push(`${measured.scopeRequests.failures} scope request(s) failed`);
+  if (measured.scopeRequests.failures) breach("deadline", `${measured.scopeRequests.failures} scope request(s) failed`);
   if (measured.scopeRequests.refused || measured.scopeRequests.expired) {
-    breaches.push(`projection queue refused ${measured.scopeRequests.refused} and discarded ${measured.scopeRequests.expired} build(s)`);
+    breach("deadline", `projection queue refused ${measured.scopeRequests.refused} and discarded ${measured.scopeRequests.expired} build(s)`);
   }
-  if (measured.worker.timeoutRetirements) breaches.push(`projection worker retired ${measured.worker.timeoutRetirements} time(s) for a timeout`);
-  if (!measured.worker.pidStable) breaches.push("the incumbent's resident projection worker did not stay up until the handover");
+  if (measured.worker.timeoutRetirements) breach("deadline", `projection worker retired ${measured.worker.timeoutRetirements} time(s) for a timeout`);
+  if (!measured.worker.pidStable) breach("state", "the incumbent's resident projection worker did not stay up until the handover");
   const stability = measured.stability;
   fewer("board rounds compared", stability.rounds, minimum.stabilityRounds);
   if (stability.responses < stability.rounds * minimum.scopes) {
-    breaches.push(`${stability.responses} board answers compared over ${stability.rounds} rounds of ${minimum.scopes} scopes`);
+    breach("measurement", `${stability.responses} board answers compared over ${stability.rounds} rounds of ${minimum.scopes} scopes`);
   }
-  if (stability.emptyResponses) breaches.push(`${stability.emptyResponses} board answer(s) carried no rows`);
-  if (stability.missingRows) breaches.push(`${stability.missingRows} board row(s) disappeared from a later answer`);
-  if (stability.extraRows) breaches.push(`${stability.extraRows} board row(s) appeared that the first answer lacked`);
-  if (stability.reattributedRows) breaches.push(`${stability.reattributedRows} board row(s) changed conversation or project`);
-  if (stability.missingPins) breaches.push(`${stability.missingPins} board answer(s) lacked their pinned conversation`);
+  if (stability.emptyResponses) breach("state", `${stability.emptyResponses} board answer(s) carried no rows`);
+  if (stability.missingRows) breach("state", `${stability.missingRows} board row(s) disappeared from a later answer`);
+  if (stability.extraRows) breach("state", `${stability.extraRows} board row(s) appeared that the first answer lacked`);
+  if (stability.reattributedRows) breach("state", `${stability.reattributedRows} board row(s) changed conversation or project`);
+  if (stability.missingPins) breach("state", `${stability.missingPins} board answer(s) lacked their pinned conversation`);
   const successor = measured.handover.successor;
   if (!successor.completed) {
-    breaches.push(`the successor release did not complete (exit ${successor.exitCode ?? "none"}${successor.signal ? `, ${successor.signal}` : ""})`);
+    breach(successor.exitCode !== null && successor.exitCode !== 0 || successor.signal ? "state" : "deadline", `the successor release did not complete (exit ${successor.exitCode ?? "none"}${successor.signal ? `, ${successor.signal}` : ""})`);
   } else if (successor.exitCode !== 0) {
-    breaches.push(`the successor release exited ${successor.exitCode ?? "without a code"}${successor.signal ? ` on ${successor.signal}` : ""}`);
+    breach("state", `the successor release exited ${successor.exitCode ?? "without a code"}${successor.signal ? ` on ${successor.signal}` : ""}`);
   }
-  over("successor release ready", successor.readyMs, bounds.handover.successorReadyMs);
-  over("successor's first projection", successor.firstProjectionMs, bounds.projectionWorker.coldMs);
-  over("successor re-hosting every live worker", successor.adoptionMs, bounds.handover.adoptionMs);
-  if (successor.grantMismatches) breaches.push(`successor release decided ${successor.grantMismatches} MCP grant(s) differently`);
-  if (!measured.handover.switched) breaches.push("the serving target never moved to the successor");
+  over("successor release ready");
+  over("successor's first projection");
+  over("successor re-hosting every live worker");
+  if (successor.grantMismatches) breach("state", `successor release decided ${successor.grantMismatches} MCP grant(s) differently`);
+  if (!measured.handover.switched) breach("deadline", "the serving target never moved to the successor");
   else if (measured.handover.demotionExitCode !== 0) {
-    breaches.push(`the incumbent's demotion ended ${measured.handover.demotionExitCode ?? "without finishing"}`);
+    breach("state", `the incumbent's demotion ended ${measured.handover.demotionExitCode ?? "without finishing"}`);
   }
-  if (measured.handover.serving.failures) breaches.push(`${measured.handover.serving.failures} board request(s) failed across the release transition`);
+  if (measured.handover.serving.failures) breach("deadline", `${measured.handover.serving.failures} board request(s) failed across the release transition`);
   const workers = measured.workers;
-  fewer("live workers", workers.count, minimum.workers);
-  if (workers.rehosted !== workers.count) breaches.push(`${workers.count - workers.rehosted} of ${workers.count} live worker(s) were not re-hosted by the successor`);
-  if (workers.answering !== workers.count) breaches.push(`${workers.count - workers.answering} of ${workers.count} live worker(s) stopped answering`);
-  over("longest live-worker progress gap", workers.progressGapMaxMs, bounds.handover.workerProgressGapMs);
-  if (workers.lostProgress) breaches.push(`${workers.lostProgress} live-worker progress step(s) were lost`);
-  if (workers.repeatedProgress) breaches.push(`${workers.repeatedProgress} live-worker progress step(s) were repeated`);
-  if (workers.failedPings) breaches.push(`${workers.failedPings} live-worker ping(s) went unanswered outside the transition`);
-  if (measured.sqliteBusy) breaches.push(`${measured.sqliteBusy} SQLITE_BUSY failure(s)`);
-  if (measured.runtimeTimeouts) breaches.push(`${measured.runtimeTimeouts} runtime timeout(s)`);
+  fewer("live workers", workers.count, minimum.workers, "scenario");
+  if (workers.rehosted !== workers.count) breach("deadline", `${workers.count - workers.rehosted} of ${workers.count} live worker(s) were not re-hosted by the successor`);
+  if (workers.answering !== workers.count) breach("state", `${workers.count - workers.answering} of ${workers.count} live worker(s) stopped answering`);
+  over("longest live-worker progress gap");
+  if (workers.lostProgress) breach("state", `${workers.lostProgress} live-worker progress step(s) were lost`);
+  if (workers.repeatedProgress) breach("state", `${workers.repeatedProgress} live-worker progress step(s) were repeated`);
+  if (workers.failedPings) breach("deadline", `${workers.failedPings} live-worker ping(s) went unanswered outside the transition`);
+  if (measured.sqliteBusy) breach("deadline", `${measured.sqliteBusy} SQLITE_BUSY failure(s)`);
+  if (measured.runtimeTimeouts) breach("deadline", `${measured.runtimeTimeouts} runtime timeout(s)`);
   fewer("runtime-host calls", measured.runtimeRpc.requests, minimum.runtimeRpcs);
-  over("runtime-host call p95", measured.runtimeRpc.p95Ms, bounds.runtimeRpc.p95Ms);
-  over("runtime-host call max", measured.runtimeRpc.maxMs, bounds.runtimeRpc.maxMs);
-  if (measured.runtimeRpc.failures) breaches.push(`${measured.runtimeRpc.failures} runtime-host call(s) failed on the socket`);
-  if (!measured.runtimeRpc.hostAlive) breaches.push("the runtime host exited during the run");
-  fewer("pending deliveries held as evidence", measured.deliveryEvidence.pending, minimum.pendingDeliveries);
-  fewer("uncertain deliveries held as evidence", measured.deliveryEvidence.uncertain, minimum.uncertainDeliveries);
-  fewer("retained deliveries", measured.deliveryEvidence.retained, 666);
-  fewer("pending launch receipts", measured.deliveryEvidence.pendingLaunches, 20);
-  if (!measured.deliveryEvidence.preserved) breaches.push("retained launch or delivery evidence changed");
-  if (!measured.browser) breaches.push("the board was not measured in a browser");
-  else breaches.push(...candidateBrowserBreaches(measured.browser, bounds.browser, timingWarnings));
+  over("runtime-host call p95");
+  over("runtime-host call max");
+  if (measured.runtimeRpc.failures) breach("state", `${measured.runtimeRpc.failures} runtime-host call(s) failed on the socket`);
+  if (!measured.runtimeRpc.hostAlive) breach("state", "the runtime host exited during the run");
+  fewer("pending deliveries held as evidence", measured.deliveryEvidence.pending, minimum.pendingDeliveries, "scenario");
+  fewer("uncertain deliveries held as evidence", measured.deliveryEvidence.uncertain, minimum.uncertainDeliveries, "scenario");
+  fewer("retained deliveries", measured.deliveryEvidence.retained, 666, "scenario");
+  fewer("pending launch receipts", measured.deliveryEvidence.pendingLaunches, 20, "scenario");
+  if (!measured.deliveryEvidence.preserved) breach("state", "retained launch or delivery evidence changed");
+  if (!measured.browser) breach("measurement", "the board was not measured in a browser");
+  else breaches.push(...candidateBrowserBreaches(measured.browser, bounds.browser, timingWarnings, kinds));
   return breaches;
 }
 
@@ -397,10 +449,10 @@ export function candidatePerformanceBreaches(
  * runtime host, releases, workers and a browser, and what they orphan is
  * reaped there instead of piling up under an interpreter that reaps nothing.
  */
-export function candidatePerformanceDockerArgs(image: string): string[] {
+export function candidatePerformanceDockerArgs(image: string, quota: readonly string[] = []): string[] {
   return [
     "docker", "run", "--rm", "--init",
-    "--network", "none",
+    "--network", "none", ...quota,
     "--label", "dev.live-log-viewer.candidate-performance=1",
     "-e", `LLV_CANDIDATE_PERFORMANCE_BIN=${CANDIDATE_PERFORMANCE_IMAGE_BIN}`,
     "--entrypoint", CANDIDATE_PERFORMANCE_IMAGE_BIN,
@@ -498,7 +550,7 @@ function shapeErrors(value: unknown, shape: Shape, at: string): string[] {
 /** Validate evidence crossing a process boundary and recompute the verdict.
     Exact duration observations from older images become warnings. Missing
     measurements, independent failures and induced faults remain refusals. */
-export function candidatePerformanceEvidence(value: unknown): CandidatePerformanceEvidence {
+export function candidatePerformanceEvidence(value: unknown, kinds?: CandidateBreach[]): CandidatePerformanceEvidence {
   const report = value as CandidatePerformanceEvidence;
   if (!report || typeof report !== "object" || typeof report.ok !== "boolean" || typeof report.runtime !== "string"
     || typeof report.checkedAt !== "string" || !Array.isArray(report.breaches)
@@ -524,7 +576,7 @@ export function candidatePerformanceEvidence(value: unknown): CandidatePerforman
     return refuse(`the candidate performance report lacks or garbles ${named}`, [...report.breaches, `unreadable measurement(s): ${named}`]);
   }
   const timingWarnings: string[] = [];
-  const computed = candidatePerformanceBreaches(report.measurements, CANDIDATE_PERFORMANCE_BOUNDS, timingWarnings);
+  const computed = candidatePerformanceBreaches(report.measurements, CANDIDATE_PERFORMANCE_BOUNDS, timingWarnings, kinds);
   // Older candidate images reported timing thresholds as failures. Recognize
   // only the exact observations recomputed from their complete measurements;
   // an unknown refusal or a distinct failure detail remains a refusal.

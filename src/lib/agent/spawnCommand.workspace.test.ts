@@ -8,17 +8,18 @@ import { NextRequest } from "next/server";
 import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { projectForCwd } from "@/lib/scanner/describe";
 import type { Member } from "@/lib/team/contract";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
-import type { WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
-import { createWorkspace } from "@/lib/team/workspaces";
+import { memberWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { createWorkspace, placeProject } from "@/lib/team/workspaces";
 
 import { defaultModelFor } from "./models";
 import { AgentRegistry } from "./registry";
 import { beginLegacySpawnFixture } from "./registryTestFixtures";
-import { executeSpawnRequest, type SpawnCommandDependencies } from "./spawnCommand";
+import { admittedSpawnCwd, admittedSpawnProject, executeSpawnRequest, type SpawnCommandDependencies } from "./spawnCommand";
 
 /**
  * The workspace binding a seat launch records, through the real spawn
@@ -57,6 +58,15 @@ createWorkspace(store, owner, { id: W, name: "Alpha", projects: [projectForCwd(c
 store.putWorkspaceMember(W, member.id, "member", owner.id, AT);
 const scope: WorkspacePrincipal = { memberId: member.id, workspaceId: W };
 
+test("literal and expanded home cwd resolve to the same admitted launch project", () => {
+  const literal = admittedSpawnCwd("~");
+  const expanded = admittedSpawnCwd(os.homedir());
+  expect(literal).toBe(expanded);
+  expect(projectForCwd(literal)).toBe(projectForCwd(expanded));
+  expect(admittedSpawnProject("~")).toBe(projectForCwd(literal));
+  expect(admittedSpawnProject(os.homedir())).toBe(projectForCwd(expanded));
+});
+
 /** The transcript of a settled conversation a member last wrote to. */
 function fencedParent(): string {
   const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd, role: "orchestrator", origin: { kind: "operator" }, launchProfile: { mcpServers: ["viewer"] } });
@@ -71,13 +81,13 @@ function fencedParent(): string {
   return artifactPath;
 }
 
-async function launch(src: string, overrides: Partial<SpawnCommandDependencies>) {
-  const clientAttemptId = `workspace_${crypto.randomUUID()}`;
+async function launch(src: string | undefined, overrides: Partial<SpawnCommandDependencies>, body: Record<string, unknown> = {}) {
+  const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : `workspace_${crypto.randomUUID()}`;
   const account = { engine: "claude" as const, accountId: "claude-test", kind: "managed" as const,
     home: path.join(sandbox, "claude"), transcriptRoot: path.join(sandbox, "claude", "sessions"), env: { NODE_ENV: "test" as const } };
   // The request the seat command sends in-process, on the Viewer's own authority.
   const request = { headers: new Headers({ host: "127.0.0.1", ...internalServiceHeaders("orchestrator"), [VIEWER_SPAWN_CAPABILITY_HEADER]: ensureOperatorSpawnCapability() }),
-    json: async () => ({ clientAttemptId, title: "Workspace binding", engine: "claude", model: defaultModelFor("claude"), role: "builder", cwd, prompt: "inspect", src }) } as unknown as NextRequest;
+    json: async () => ({ clientAttemptId, title: "Workspace binding", engine: "claude", model: defaultModelFor("claude"), role: "builder", cwd, prompt: "inspect", src, ...body }) } as unknown as NextRequest;
   const response = await executeSpawnRequest(request, {
     registry: () => registry,
     assertStructuredRuntime: () => {},
@@ -103,4 +113,31 @@ test("a caller's message-authority decision is recorded with its marker", async 
   const launched = await launch(fencedParent(), { workspacePrincipal: { ...scope, fromMessage: true } });
   expect(launched).toMatchObject({ status: 202 });
   expect(launched.profile?.workspace).toEqual({ ...scope, fromMessage: true });
+});
+
+test("the verified Legatus service launch keeps its member binding and fences both cwd paths", async () => {
+  const project = ensureLegatusProject();
+  const binding = memberWorkspacePrincipal(store, member.id, project)!;
+  const service = { project, role: "legatus" };
+  const allowed = await launch(undefined, { workspacePrincipal: binding }, { ...service, clientAttemptId: "legatus-permitted" });
+  expect(allowed).toMatchObject({ status: 202, profile: { project, workspace: binding } });
+  const foreign = path.join(sandbox, "foreign");
+  fs.mkdirSync(foreign);
+  const refused = await launch(undefined, { workspacePrincipal: binding }, { ...service, cwd: foreign, clientAttemptId: "legatus-foreign" });
+  expect(refused).toMatchObject({ status: 403, body: { code: "workspace_forbidden" } });
+  expect(refused.profile).toBeUndefined();
+  const allowedRepo = path.join(sandbox, "allowed-repository");
+  fs.mkdirSync(path.join(allowedRepo, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(allowedRepo, ".git", "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(allowedRepo, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+  const link = path.join(allowedRepo, "worktrees", "foreign-target");
+  fs.mkdirSync(path.dirname(link));
+  fs.symlinkSync(foreign, link, "junction");
+  const lexicalProject = projectForCwd(allowedRepo);
+  expect(projectForCwd(link)).toBe(lexicalProject);
+  expect(projectForCwd(fs.realpathSync(link))).not.toBe(lexicalProject);
+  placeProject(store, owner, lexicalProject, W);
+  const escaped = await launch(undefined, { workspacePrincipal: binding }, { ...service, cwd: link, clientAttemptId: "legatus-realpath" });
+  expect(escaped).toMatchObject({ status: 403, body: { code: "workspace_forbidden" } });
+  expect(escaped.profile).toBeUndefined();
 });

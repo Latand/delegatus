@@ -81,3 +81,10 @@ export async function operatorSecretRequests(project: string, now = Date.now()):
     }];
   });
 }
+
+/** Every project's open requests the caller may read, for the cross-project
+    Legatus column. Bounded by the open requests: one project read each. */
+export async function operatorSecretRequestsAcross(allows: (project: string) => boolean, now = Date.now()): Promise<SecretRequestView[]> {
+  const projects = [...new Set((await secretRequestNotices(now)).map(notice => notice.project))].filter(allows).sort();
+  return (await Promise.all(projects.map(project => operatorSecretRequests(project, now)))).flat();
+}

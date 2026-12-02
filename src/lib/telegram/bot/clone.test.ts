@@ -39,6 +39,7 @@ beforeEach(async () => {
     sends.push(body as CloneSendInput); return answer(body as CloneSendInput);
   });
   relay = clonePairing(server.origin);
+  relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),

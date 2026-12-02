@@ -12,6 +12,10 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { seatDeploymentsFor } from "@/lib/orchestrator/seatDeployments";
 import { POST as deploymentPost } from "@/app/api/runtime/deployments/route";
+import { resolveTrackedCommitPrefix } from "@/lib/runtime/canonicalRevision";
+import { ViewerDeploymentCoordinator } from "@/runtime-host/deployment";
+import { FakeDeploymentAdapter } from "@/runtime-host/fixtures/fakeDeploymentAdapter";
+import { RuntimeJournal } from "@/runtime-host/journal";
 import { setDeploymentRuntimeForTests } from "@/lib/runtime/deploymentRuntime";
 import { productionDeps, setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
 import { SelfUpdateService } from "@/lib/selfUpdate/service";
@@ -50,7 +54,13 @@ test("the real stdio deploy command admits and attributes only a live grant for 
   const registry = agentRegistry();
   installSpawnCapabilityResolver(digest => registry.conversationIdForSpawnCapabilityDigest(digest));
   const controlRequests: Array<{ mcp: boolean; agentHeader: boolean }> = [];
-  const admissions: unknown[] = [];
+  const journal = new RuntimeJournal(path.join(state, "grant-deployments.sqlite"));
+  const adapter = new FakeDeploymentAdapter();
+  const build = Promise.withResolvers<void>();
+  adapter.buildGate = build.promise;
+  let history = sha;
+  adapter.resolveRevision = async prefix => resolveTrackedCommitPrefix(history, prefix);
+  const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 10, startIdentity: "10:1" });
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const bearerAuthenticated = request.headers.get("authorization") === `Bearer ${accessKey}`;
     const denied = teamGate(new NextRequest(request), { bearerAuthenticated });
@@ -83,8 +93,7 @@ test("the real stdio deploy command admits and attributes only a live grant for 
   }));
   setDeploymentRuntimeForTests(async (request, authorize) => {
     authorize?.();
-    admissions.push(request);
-    return { state: request.idempotencyKey === "joining" ? "busy" : "accepted", deploymentId: "deploy_fixture", revision: sha, replayed: false };
+    return coordinator.requestViewerDeployment(request);
   });
   const receipts = new SqliteMcpReceiptStore(path.join(state, "fixture-mcp.sqlite"));
   const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies()), receipts, viewerMcpToolPolicy());
@@ -97,6 +106,8 @@ test("the real stdio deploy command admits and attributes only a live grant for 
   const cases = [
     { name: "granted", success: true },
     { name: "joining", success: true },
+    { name: "collision", code: "deploy_revision_refused", history: sha + "\n" + "a".repeat(12) + "b".repeat(28) },
+    { name: "other-match", code: "deploy_revision_refused", history: "a".repeat(12) + "b".repeat(28) },
     { name: "wrong-revision", reason: "revision", revision: "b".repeat(40) },
     { name: "builder", code: "deploy_caller_not_designated", role: "builder", ungranted: true },
     { name: "foreign", reason: "absent", ungranted: true, foreign: true },
@@ -184,7 +195,7 @@ test("the real stdio deploy command admits and attributes only a live grant for 
         receipt.deployGrant = { project, revision: sha, grantedBy,
           issuedAt: receipt.createdAt, expiresAt: "2026-01-01T06:00:00.000Z" };
       });
-      const before = admissions.length;
+      history = "history" in scenario ? scenario.history : sha;
       let callerCapability = capability;
       if ("successor" in scenario) {
         callerCapability = createHash("sha256").update("replacement").digest("base64url");
@@ -198,8 +209,9 @@ test("the real stdio deploy command admits and attributes only a live grant for 
       }
       const result = await run(scenario.name, callerCapability, "revision" in scenario ? scenario.revision : sha.slice(0, 12));
       if ("success" in scenario) {
-        expect(result).toMatchObject({ ok: true, state: "accepted", deploymentId: "deploy_fixture", wakeOnSettle: false });
-        expect(admissions.slice(before)).toEqual([{ revision: sha, idempotencyKey: scenario.name }]);
+        const row = journal.viewerDeploymentByIdempotencyKey(scenario.name);
+        expect(row).toMatchObject({ requestedRevision: sha.slice(0, 12), revision: sha });
+        expect(result).toMatchObject({ ok: true, state: "accepted", deploymentId: row!.deploymentId, wakeOnSettle: false });
         expect(seatDeploymentsFor(conversationId, launchId)).toMatchObject([{ conversationId, launchId, grantedBy, revision: sha }]);
         expect(seatDeploymentsFor(conversationId)).toEqual([]);
         expect((await run(scenario.name, callerCapability, sha.slice(0, 12)))).toMatchObject({ ok: true, replayed: true, wakeOnSettle: false });
@@ -208,15 +220,19 @@ test("the real stdio deploy command admits and attributes only a live grant for 
             ok: false, error: "deployment request key is already attributed to another request",
           });
         }
-        expect(admissions).toHaveLength(before + 1);
+        expect(adapter.calls.filter(call => call.startsWith("build:"))).toHaveLength(1);
       } else {
         expect(result).toMatchObject({ ok: false, code: "code" in scenario ? scenario.code : "deploy_grant_refused",
           ...("reason" in scenario ? { details: { reason: scenario.reason } } : {}) });
-        expect(admissions).toHaveLength(before);
+        expect(journal.viewerDeploymentByIdempotencyKey(scenario.name)).toBeNull();
       }
     }
-    expect(controlRequests).toEqual(Array.from({ length: 4 }, () => ({ mcp: true, agentHeader: false })));
+    expect(controlRequests).toEqual(Array.from({ length: 8 }, () => ({ mcp: true, agentHeader: false })));
   } finally {
+    build.resolve();
+    const admitted = journal.viewerDeploymentByIdempotencyKey("granted");
+    if (admitted) await coordinator.waitForDeployment(admitted.deploymentId);
+    journal.close();
     server.stop(true);
     setMcpHttpDependenciesForTests(null);
     setDeploymentRuntimeForTests(null);

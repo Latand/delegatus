@@ -2244,18 +2244,18 @@ describe("eligibility (#2187 §4.2)", () => {
     expect(h.writes).toEqual([]);
   });
 
-  test("a writable non-reviewer run named review stays out of the queue", async () => {
+  test("a writable non-reviewer run named review supplies no review evidence", async () => {
     const completed = lane("writable-review-name");
     const effectiveRole = completed.stages[0]!.effectiveRole;
     Object.assign(completed.stages[1]!, { effectiveRole, onFail: null });
-    Object.assign(completed.runs[1]!.attempts[0]!, { effectiveRole, reviewHeadSha: HEAD_A });
+    Object.assign(completed.runs[1]!.attempts[0]!, { effectiveRole, reviewHeadSha: HEAD_B });
     const h = harness({ lanes: [completed], prs: [openPr(11)] });
     await h.sweep();
-    expect(h.merge(completed.id)).toBeUndefined();
+    expect(h.merge(completed.id)).toMatchObject({ state: "waiting-checks", head: HEAD_A });
     expect(h.writes).toEqual([]);
   });
 
-  test("a passed review is eligible; no review stage, or one still failed, is not", () => {
+  test("a declared review gate still requires a current attempt that meets the merge bar", () => {
     expect(mergeEligible(lane("ok"))).toBe(true);
     const designReview = lane("design-review");
     designReview.stages[1]!.id = "design-review";
@@ -2263,10 +2263,27 @@ describe("eligibility (#2187 §4.2)", () => {
     designReview.runs[1]!.stageId = "design-review";
     designReview.runs[1]!.attempts[0]!.effectiveRole = BUILDER as Pipeline["runs"][number]["attempts"][number]["effectiveRole"];
     expect(mergeEligible(designReview)).toBe(true);
-    expect(mergeEligible(lane("no-review", {
-      stages: [{ id: "build", kind: "run", prompt: "build", next: null, onFail: null, effectiveRole: BUILDER }],
-    }))).toBe(false);
-    expect(mergeEligible(lane("failed", { reviews: [{ n: 1, state: "failed" }] }))).toBe(false);
+    const missing = lane("missing", { reviews: [] });
+    expect(mergeEligible(missing, true)).toBe(false);
+    const historical = lane("historical");
+    historical.runs[1]!.attempts[0]!.historical = true;
+    expect(mergeEligible(historical, true)).toBe(false);
+    const reassigned = lane("reassigned");
+    reassigned.stages[1]!.onFail = null;
+    reassigned.runs[1]!.attempts[0]!.effectiveRole = reassigned.stages[0]!.effectiveRole;
+    expect(mergeEligible(reassigned, true)).toBe(false);
+    expect(mergeEligible(lane("failed", { reviews: [{ n: 1, state: "failed" }] }), true)).toBe(false);
+  });
+
+  test("reviewless admission is limited to ordinary completed lanes with a PR", () => {
+    const completed = lane("design");
+    completed.stages = [{ ...completed.stages[0]!, next: null }];
+    completed.runs = [completed.runs[0]!];
+    expect(mergeEligible(completed, true)).toBe(true);
+    expect(mergeEligible(completed, false)).toBe(false);
+    expect(mergeEligible({ ...completed, state: "running" }, true)).toBe(false);
+    expect(mergeEligible({ ...completed, refreshOf: { pipelineId: "parent", base: MAIN_1 } }, true)).toBe(false);
+    expect(mergeEligible({ ...completed, proactiveTaskIds: ["proposal"] }, true)).toBe(false);
   });
 
   test("a spent nonterminal budget whose last fix passed is eligible, and so is a skipped or accepted review", () => {

@@ -7,7 +7,7 @@ import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
-import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, blockedSubtrees, inspectAttemptTree,
+import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail } from "./attemptTempDiagnostics";
@@ -92,6 +92,8 @@ export const EXPIRED_HOLD_RETRY_MS = 30 * 60_000;
 const REPEAT_RETENTION_AUDIT = -1;
 /** Retry an unsuccessful full proof less often than a resumable inventory. */
 const EXPIRED_PROOF_RETRY_MS = 15 * 60_000;
+// The cost of checking consumer checkouts is independent of the root's size.
+const extendedWindowReasons = new Set(["checkout_budget", "root_budget", "permission_budget"]);
 /** How long a root waits for the operator to remove what this user cannot. */
 export const BLOCKED_SUBTREE_RETRY_MS = 60 * 60_000;
 /** An unchanged leaf inode cannot authorize a rebound parent, evidence or
@@ -336,6 +338,15 @@ export class AttemptTempStore {
   trashRecoveryOwnerWasBound(directory: string) { return this.recovery.ownerWasBound(directory); }
   has(directory: string) { return !!this.db.query("SELECT 1 FROM roots WHERE directory=?").get(directory); }
   owner(directory: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM roots WHERE directory=?").get(directory); }
+  /** Serialize a synchronous scratch claim or ledger cleanup with register().
+   * The remover renames before its first await. Its child runs outside this transaction. */
+  withUnattributedRoot<T>(directory: string, identity: string, action: (adopted: boolean) => T): T | null {
+    return this.db.transaction(() => {
+      const owner = this.owner(directory);
+      if (owner && (owner.pipelineId !== null || owner.launchId !== "adopted" || owner.identity !== identity)) return null;
+      return action(!!owner);
+    }).immediate();
+  }
   /** Device numbers are not stable across reboots and remounts, so a recorded
    * identity can stop matching the directory it was recorded for. Bind the row
    * to the current device only for that same directory: an admitted path, the
@@ -964,7 +975,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
   // repeated validations inside one reference observation reuse a result of
   // the last few seconds. Each destructive step below still waits for
   // `unchangedAll`, which reads every inventoried directory again.
-  const inventory = new RepositoryLinkInventory({ now, budgetMs: Math.min(30_000, remaining()),
+  const routinePage = options.scheduledOnly && !options.selection;
+  const inventory = new RepositoryLinkInventory({ now, budgetMs: routinePage ? remaining() : Math.min(30_000, remaining()),
+    walkMs: routinePage ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : undefined,
     retained: options.checkoutReads, validationReuseMs: options.checkoutReads ? 5_000 : 0 });
   const recovery = options.selection
     ? { entries: 0, manifestEntries: 0, checks: 0, restored: 0, adopted: 0, recoveredDirectory: null, ledgerOwned: null, outcomes: [] }
@@ -1265,9 +1278,18 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const rootWatches = (directory: string) => [...(namespaceProtection ? [] : [directory]), ...attemptPathWatches([directory], false)];
       const mutationDirectories = (directory: string) => [...rootWatches(directory), ...authorityWatches(),
         ...(dispatchEvidence?.mutationDirectories ?? []), ...inventory.mutationDirectories()];
+      const processScanKnown = (snapshot: ProcessScan) => {
+        if (attemptProcessScanComplete(snapshot)) return true;
+        disposition = "held";
+        reason = "process scan could not establish whether the root has a holder";
+        reasonCode = "process_scan_unverified";
+        return false;
+      };
       const processInputsClear = (directory: string) => {
-        if (!pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))
-          || attemptProcessReferencesClear(owner.directory, directory, options.scan([owner.directory, directory]))) return true;
+        if (!pressure && dispatchState !== "expired" && (dispatchState === undefined || !finished(dispatchState))) return true;
+        const snapshot = options.scan([owner.directory, directory]);
+        if (!processScanKnown(snapshot)) return false;
+        if (attemptProcessReferencesClear(owner.directory, directory, snapshot)) return true;
         disposition = "live";
         reason = "live process reference at dispatch";
         reasonCode = "process_reference";
@@ -1314,6 +1336,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
             }
           }
           const snapshot = scan();
+          if (!processScanKnown(snapshot)) return false;
           let holdCode = "reference_observer_hold";
           const clear = options.references ? await options.references(owner.directory, directory, snapshot)
             : await attemptReferencesClear(owner.directory, directory, snapshot, undefined, inventory, code => { holdCode = code; });
@@ -1676,8 +1699,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // A root still held after its retention ended steps back from the
       // expired share of the page, so the next oldest gets its visit.
       const last = report.outcomes.at(-1), ended = store.retentionExpiry(owner.directory);
-      if (last?.directory === owner.directory && last.reasonCode === "permission_budget")
-        noteFailure("permission_budget");
+      if (last?.directory === owner.directory && (last.reasonCode === "permission_budget" || routinePage && extendedWindowReasons.has(last.reasonCode)))
+        noteFailure(last.reasonCode);
       if (ended !== null && ended <= now() && last?.directory === owner.directory && !options.cleaner?.overCap
         && (!options.scheduledOnly || last.disposition !== "removed")) {
         const current = store.owner(owner.directory);
@@ -1720,7 +1743,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     }
   } else if (!pressure && options.scheduledOnly) {
     for (const owner of store.routineDue(now(), budget)) {
-      const rootWindow = !owner.bytes || owner.failure === "permission_budget" || AttemptProtectionInventory.exists(owner.directory)
+      const rootWindow = !owner.bytes || extendedWindowReasons.has(owner.failure ?? "") || AttemptProtectionInventory.exists(owner.directory)
         ? ATTEMPT_TEMP_LARGE_ROOT_BUDGET_MS : attemptTempRootWindow(owner.bytes);
       const window = Math.min(rootWindow, remaining());
       // Keep a root at the head of the continuation when the preceding work

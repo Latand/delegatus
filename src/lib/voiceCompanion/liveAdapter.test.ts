@@ -83,24 +83,6 @@ test("media starts on request, mouth follows played output, microphone echo pres
   unsubscribe();
 });
 
-test("a three-second ICE episode mid-reply posts one connection row and keeps the call up", async () => {
-  const f = fixture();
-  await f.adapter.start({ project: "fixture", locale: "en" });
-  f.callbacks.playback({ speaking: true, rms: 0.6, playedMs: 800 });
-  f.callbacks.connection("disconnected");
-  f.callbacks.connection("disconnected");
-  f.advance(3000);
-  f.callbacks.connection("connected");
-  f.callbacks.connection("connected");
-  await f.adapter.refresh();
-  expect(f.requests.filter(row => row.action === "command")).toEqual([
-    { action: "command", sessionId: "fixture-session", command: { type: "episode", ms: 3000, speaking: "voice" } },
-  ]);
-  expect(f.requests.filter(row => row.action === "start")).toHaveLength(1);
-  expect(f.requests.filter(row => row.action === "close")).toHaveLength(0);
-  await f.adapter.dispose();
-});
-
 test("a server-admitted Live proposal is displayed with missing input and remains pending during partial duplex speech", async () => {
   const f = fixture();
   let state = INITIAL_COMPANION_STATE;
@@ -158,7 +140,7 @@ test("a confirmed delivery receives its correlated card after hangup without ope
   await f.adapter.dispose();
 });
 
-test("a Viewer that stops answering mid-call is a drop: the close says so, and only a real session is closed as one", async () => {
+test("operator hang-up and audio refusal keep their close semantics during poll failures", async () => {
   const f = fixture({ pollMs: 500 });
   const events: CompanionEvent[] = [];
   f.adapter.subscribe(event => events.push(event));
@@ -166,8 +148,8 @@ test("a Viewer that stops answering mid-call is a drop: the close says so, and o
   f.failPolls();
   f.advance(600);
   await f.adapter.close();
-  expect(events.filter(event => event.type === "error").map(event => (event as { code: string }).code)).toContain("CONNECTION_LOST");
-  expect(f.requests.filter(row => row.action === "close")).toEqual([{ action: "close", sessionId: "fixture-session", reason: "transport", cause: "viewer-unreachable" }]);
+  expect(events.some(event => event.type === "error" && event.code === "CONNECTION_LOST")).toBe(false);
+  expect(f.requests.filter(row => row.action === "close")).toEqual([{ action: "close", sessionId: "fixture-session" }]);
   /* An operator's own hang-up of the next call carries no reason. */
   f.healPolls();
   await f.adapter.start({ project: "fixture", locale: "en" });
@@ -820,16 +802,18 @@ for (const lost of [false, true]) test(`returning to the acknowledged project ke
 
 
 /** Loss occurs after the real service minted. Other requests, especially close, still reach it. */
-async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: number; failFirstPoll?: boolean; audioRefused?: boolean; answerError?: string; holdAnswer?: boolean; holdOffer?: boolean; closeAfterLost?: boolean; loseClose?: boolean; refusal?: string; contentClose?: boolean } = {}) {
+async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: number; failFirstPoll?: boolean; audioRefused?: boolean; answerError?: string; holdAnswer?: boolean; holdOffer?: boolean; closeAfterLost?: boolean; loseClose?: boolean; refusal?: string; contentClose?: boolean; backend?: "api" | "codex"; pollMs?: number; operatorSpeaking?: boolean; empty?: boolean } = {}) {
   const { createCompanionStore } = await import("@/hooks/useVoiceCompanion");
   const { CompanionStorage } = await import("./storage");
   const { CompanionAdmission } = await import("./admission");
   const { CompanionLiveSessions } = await import("./liveSession");
   let now = Date.UTC(2026, 10, 4, 12);
   process.env.LLV_STATE_DIR = path.join(root, `reconnect-${++reconnectFixture}`);
-  const storage = new CompanionStorage(() => now); storage.updateSettings({ enabled: true });
-  const admission = new CompanionAdmission(storage, { recipient: () => null, reports: () => [], send: async () => { throw new Error("unexpected send"); } }, () => now);
+  const storage = new CompanionStorage(() => now); storage.updateSettings({ enabled: true, backend: options.backend ?? "api" });
+  const reports: import("@/lib/bridge/types").BridgeReportV1[] = [];
+  const admission = new CompanionAdmission(storage, { recipient: () => null, reports: () => reports, send: async () => { throw new Error("unexpected send"); } }, () => now);
   const provider = new FakeLiveProvider();
+  if (options.backend === "codex") Object.defineProperty(provider, "backend", { value: "codex" });
   const liveAtMint: number[] = [];
   const create = provider.create.bind(provider);
   provider.create = async (...args: Parameters<typeof create>) => { liveAtMint.push(provider.attached); return create(...args); };
@@ -838,6 +822,10 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
     provider, { now: () => now, key: () => "synthetic-credential", timers: false, closeTimeoutMs: 20 });
   let callbacks!: MediaCallbacks;
   let opens = 0, peers = 0, muted = false, failures = options.lostAnswers ?? 0, preMintFailures = options.failBeforeMint ?? 0, failPoll = false;
+  let pollOutage = false, closeOnCut = false, outputReleases = 0;
+  let holdPoll = false, holdCutAnswer = false;
+  const pollTimes: number[] = [];
+  const dropAnswers = new Map<string, number>();
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const requests: Record<string, unknown>[] = [];
@@ -847,11 +835,14 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
     answer: async () => {
       callbacks.connection("connected");
       if (peers > 1 && (options.audioRefused || options.answerError)) { const code = options.audioRefused ? "AUDIO_REFUSED" : options.answerError; options.audioRefused = false; options.answerError = undefined; throw new Error(code); }
-    }, mute: value => { muted = value; }, interrupt() {}, close: async () => {} };
-  const adapter = new OfficialVoiceCompanionAdapter({ now: () => now, pollMs: 100_000, media: cb => { callbacks = cb; return media; }, cues,
+    }, mute: value => { muted = value; }, interrupt() {}, releaseInterrupt() { outputReleases++; }, close: async () => {} };
+  const adapter = new OfficialVoiceCompanionAdapter({ now: () => now, pollMs: options.pollMs ?? 100_000, media: cb => { callbacks = cb; return media; }, cues,
     fetch: (async (url, init) => {
       if (String(url).includes("/resume")) return Response.json({ resumable: service.resumable({ operator: true }) });
       if (!init?.body) {
+        pollTimes.push(now);
+        if (holdPoll) { holdPoll = false; await held; }
+        if (pollOutage) throw new TypeError("poll unavailable");
         if (failPoll) { failPoll = false; throw new TypeError("lost poll"); }
         const query = new URL(String(url), "http://127.0.0.1").searchParams;
         return Response.json({ events: await service.events(query.get("sessionId")!, Number(query.get("after"))) });
@@ -879,7 +870,13 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
           if (options.loseClose && body.sessionId && body.reason === "transport") { options.loseClose = false; throw new TypeError("lost close request"); }
           await (body.sessionId ? service.close(body.sessionId, body.reason, body.cause, body.episode) : service.closeRequest(body.requestId));
         }
-        if (body.action === "command") await service.command(body.sessionId, body.command);
+        if (body.action === "command") {
+          if (body.command.type === "cut" && closeOnCut) await service.close(body.sessionId, "transport", "watchdog");
+          await service.command(body.sessionId, body.command);
+          if (body.command.type === "cut" && holdCutAnswer) { holdCutAnswer = false; await held; }
+          const lost = dropAnswers.get(body.command.type) ?? 0;
+          if (lost > 0) { if (lost === 1) dropAnswers.delete(body.command.type); else dropAnswers.set(body.command.type, lost - 1); throw new TypeError("lost command answer"); }
+        }
         return Response.json({ ok: true });
       } catch (error) { if (error instanceof TypeError) throw error; return Response.json({ code: (error as Error).message }, { status: 409 }); }
     }) as typeof fetch });
@@ -887,18 +884,406 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
   const disconnect = store.connect();
   await store.start({ project: "fixture", locale: "en" });
   const first = Object.values(storage.read().sessions).at(-1)!;
-  provider.replay(first.providerId!, { type: "session.output_transcript.delta", event_id: "reply", delta: "The build passed.", start_ms: 0, end_ms: 1000 });
-  await service.drain(first.id); await adapter.refresh();
-  callbacks.playback({ speaking: true, rms: 0.5, playedMs: 400 });
+  if (!options.empty) {
+    provider.replay(first.providerId!, options.operatorSpeaking
+      ? { type: "session.input_transcript.delta", event_id: "opener", delta: "Please check the", start_ms: 0, end_ms: 1000 }
+      : { type: "session.output_transcript.delta", event_id: "reply", delta: "The build passed.", start_ms: 0, end_ms: 1000 });
+    await service.drain(first.id); await adapter.refresh();
+    if (!options.operatorSpeaking) callbacks.playback({ speaking: true, rms: 0.5, playedMs: 400 });
+  }
   const flush = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
-  return { adapter, store, service, provider, storage, requests, sounds, liveAtMint, first, release,
+  return { adapter, store, service, provider, storage, requests, sounds, liveAtMint, first, release, pollTimes, reports,
+    get outputReleases() { return outputReleases; },
+    pollsUnavailable(value: boolean) { pollOutage = value; },
+    holdNextPoll() { holdPoll = true; },
+    holdNextCutAnswer() { holdCutAnswer = true; },
+    loseCommandAnswer(type: string) { dropAnswers.set(type, 1); },
+    loseCommandAnswers(type: string, count: number) { dropAnswers.set(type, count); },
+    closeBeforeCut() { closeOnCut = true; },
     get callbacks() { return callbacks; }, get opens() { return opens; }, get muted() { return muted; },
-    async drop(poll = false, cause: "ice-failed" | "channel-closed" = "ice-failed") { if (poll) { failPoll = true; jest.advanceTimersByTime(100_000); } else callbacks.lost("PROVIDER_ERROR", cause); await flush(); },
+    async drop(cause: "ice-failed" | "channel-closed" = "ice-failed") { callbacks.lost("PROVIDER_ERROR", cause); await flush(); },
     async tick(ms: number) { now += ms; jest.advanceTimersByTime(ms); await flush(); },
     async dispose() { release(); await store.stop(); disconnect(); await flush(); },
   };
 }
 let reconnectFixture = 0;
+
+const recoveryCommands = (f: Awaited<ReturnType<typeof reconnecting>>, type: string) =>
+  f.requests.filter(row => row.action === "command" && (row.command as { type: string }).type === type);
+const interrupts = (f: Awaited<ReturnType<typeof reconnecting>>) =>
+  f.provider.commands.filter(row => row.type === "session.instructions.append" && String(row.content).startsWith("Yield to the operator"));
+const resumeLines = (f: Awaited<ReturnType<typeof reconnecting>>) =>
+  f.provider.commands.filter(row => row.type === "session.commentary.append" && /Shall I go on\?|ask whether to go on/.test(String(row.content)));
+
+async function recoverUntranscribedPlayback(f: Awaited<ReturnType<typeof reconnecting>>, afterOpeningReply = true) {
+  if (afterOpeningReply) {
+    f.provider.replay(f.first.providerId!, { type: "session.output_transcript.done", event_id: "opening-done", offset_ms: 1_000 });
+    await f.service.drain(f.first.id);
+    f.callbacks.playback({ speaking: false, rms: 0, playedMs: 1_000 });
+    await f.tick(1_501);
+    await f.tick(1_501);
+  }
+  f.callbacks.playback({ speaking: true, rms: 0.5, playedMs: 600 });
+  f.callbacks.connection("disconnected"); await f.tick(3_000);
+  f.callbacks.connection("connected"); await f.tick(0);
+  f.callbacks.outputUnmuted?.(); await f.tick(0);
+}
+
+async function recoveryReply(f: Awaited<ReturnType<typeof reconnecting>>, text: string, startMs = 4_000) {
+  f.provider.replay(f.first.providerId!, { type: "session.output_transcript.delta", event_id: `recovery-${startMs}`,
+    delta: text, start_ms: startMs, end_ms: startMs + 1_000 });
+  await f.service.drain(f.first.id);
+  await f.adapter.refresh();
+  await f.tick(0);
+}
+
+for (const backend of ["api", "codex"] as const) {
+  for (const lost of [false, true]) test(`recovery 1: ${backend} keeps a transcript before the cut acknowledgement (${lost ? "lost answer" : "delayed answer"})`, async () => {
+    const f = await reconnecting({ backend });
+    try {
+      f.holdNextCutAnswer();
+      if (lost) f.loseCommandAnswer("cut");
+      await recoverUntranscribedPlayback(f);
+      const originalCut = recoveryCommands(f, "cut")[0];
+      expect(originalCut?.command).toMatchObject({ cursor: { uncertain: true } });
+      await recoveryReply(f, "The second step is running.");
+      expect(recoveryCommands(f, "cut")).toHaveLength(1);
+      expect(resumeLines(f)).toHaveLength(0);
+      f.release(); await f.tick(0);
+      for (let poll = 0; poll < 4; poll++) { await f.adapter.refresh(); await f.tick(0); }
+      const cuts = recoveryCommands(f, "cut");
+      expect(cuts.slice(0, lost ? 2 : 1)).toEqual(Array(lost ? 2 : 1).fill(originalCut));
+      expect(cuts.slice(lost ? 2 : 1)).toEqual([expect.objectContaining({
+        command: expect.objectContaining({ cursor: { heard: { itemId: "live-companion-2", playedMs: 600 }, unplayed: [] } }),
+      })]);
+      expect(resumeLines(f).map(row => String(row.content))).toEqual([expect.stringContaining("The second")]);
+      expect(f.provider.sessions).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`recovery 2: ${backend} fallback transcript leaves one cut and one prompt`, async () => {
+    const f = await reconnecting({ backend });
+    try {
+      await recoverUntranscribedPlayback(f);
+      await f.tick(1_500); await f.adapter.refresh();
+      expect(resumeLines(f)).toHaveLength(1);
+      f.callbacks.playback({ speaking: true, rms: 0.5, playedMs: 200 });
+      await recoveryReply(f, "The connection dropped at an unknown point. Shall I go on?");
+      await f.adapter.refresh();
+      expect(recoveryCommands(f, "cut")).toHaveLength(1);
+      expect(resumeLines(f)).toHaveLength(1);
+      expect(f.store.get().lines.at(-1)).toMatchObject({ playback: "playing" });
+    } finally { await f.dispose(); }
+  });
+
+  test(`recovery 3: ${backend} asks once at the fallback deadline with no reply rows`, async () => {
+    const f = await reconnecting({ backend, empty: true });
+    try {
+      await recoverUntranscribedPlayback(f, false);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.some(row => row.kind === "reply")).toBe(false);
+      await f.tick(1_499); await f.adapter.refresh();
+      expect(resumeLines(f)).toHaveLength(0);
+      await f.tick(1); await f.adapter.refresh(); await f.adapter.refresh();
+      expect(resumeLines(f).map(row => row.content)).toEqual([expect.stringContaining("The connection dropped at an unknown point. Shall I go on?")]);
+      expect(f.provider.sessions).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`recovery 4: ${backend} carries a late open operator turn through ICE grace expiry`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500, empty: true });
+    try {
+      f.callbacks.connection("disconnected", true);
+      await f.tick(500);
+      f.provider.replay(f.first.providerId!, { type: "session.input_transcript.delta", event_id: "late-input",
+        delta: "Please finish the audit", start_ms: 300, end_ms: 800 });
+      await f.service.drain(f.first.id);
+      await f.adapter.refresh();
+      await f.tick(4_500);
+      await f.tick(150);
+      const replacement = Object.values(f.storage.read().sessions).find(row => row.id !== f.first.id)!;
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({
+        resume: f.first.id, cursor: { operatorOpen: "live-operator-1" }, reconnect: { tier: 2 },
+      });
+      expect(f.service.admission.transcriptRecord(replacement.id).entries.find(row => row.kind === "session_start")?.data.resumePoint)
+        .toMatchObject({ kind: "operator", cut: true, heard: "Please finish the audit" });
+      expect(f.provider.commands.filter(row => row.type === "session.commentary.append").map(row => row.content))
+        .toEqual([expect.stringContaining("The connection dropped after «Please finish the audit». Go on.")]);
+    } finally { await f.dispose(); }
+  });
+
+  for (const exact of [false, true]) test(`recovery 5: ${backend} defers an owed report until the ${exact ? "exact" : "fallback"} continuation question`, async () => {
+    const f = await reconnecting({ backend });
+    try {
+      await recoverUntranscribedPlayback(f);
+      f.reports.push({ id: "owed-report", seq: 1, project: "fixture", at: new Date(f.first.createdAt).toISOString(),
+        class: "completed", body: "Audit complete.", origin: { kind: "manager", conversationId: "conversation_fixture", role: "orchestrator" } });
+      const speech = () => f.provider.commands.filter(row => row.type === "session.commentary.append").map(row => row.content);
+      await f.adapter.refresh();
+      expect(speech()).toEqual([]);
+      expect(f.service.admission.reportSpeech(f.first.id).map(entry => entry.handed)).toEqual([0, 0]);
+      if (exact) await recoveryReply(f, "The second step is running.");
+      else await f.tick(1_500);
+      await f.adapter.refresh();
+      expect(speech()).toEqual([expect.stringContaining(exact ? "The second" : "The connection dropped at an unknown point.")]);
+      await recoveryReply(f, "Shall I go on?", 8_000);
+      expect(speech()).toEqual([expect.stringContaining(exact ? "The second" : "The connection dropped at an unknown point."), expect.stringContaining("Audit complete.")]);
+    } finally { await f.dispose(); }
+  });
+}
+
+for (const backend of ["api", "codex"] as const) {
+  for (const failedPolls of [false, true]) test(`slice 4: ${backend} stays in the same part through a 3 s ICE gap with ${failedPolls ? "unanswered" : "answered"} polls`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.pollsUnavailable(failedPolls);
+      f.callbacks.connection("disconnected"); f.callbacks.connection("disconnected");
+      await f.tick(500);
+      expect(interrupts(f)).toHaveLength(failedPolls ? 0 : 1);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(500);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      await f.tick(2_000);
+      f.callbacks.connection("connected"); f.callbacks.connection("connected");
+      f.pollsUnavailable(false);
+      await f.adapter.refresh(); await f.tick(0);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      expect(interrupts(f)).toHaveLength(1);
+      expect(f.outputReleases).toBe(1);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      expect(resumeLines(f)).toHaveLength(0);
+      f.callbacks.outputUnmuted?.();
+      await f.tick(0); await f.adapter.refresh();
+      expect(recoveryCommands(f, "cut")).toHaveLength(1);
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { heard: { itemId: "live-companion-1", playedMs: 400 } } });
+      expect(resumeLines(f)).toHaveLength(1);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(f.sounds).toEqual(["connect"]);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.filter(row => row.kind === "connection" && row.data.speaking === "voice"))
+        .toMatchObject([{ data: { ms: 3000, speaking: "voice" } }]);
+      expect(f.storage.read().sessions[f.first.id].backend ?? "api").toBe(backend);
+      expect(f.storage.read().sessions[f.first.id].closed).toBe(false);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} expires ICE grace and automatically mints with the original cut`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.callbacks.connection("disconnected");
+      await f.tick(500); await f.tick(4_499);
+      expect(f.provider.sessions).toHaveLength(1);
+      await f.tick(1);
+      expect(f.store.get().phase).toBe("reconnecting");
+      await f.tick(150); await f.tick(850);
+      expect(f.provider.sessions).toHaveLength(2);
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({
+        resume: f.first.id, cursor: { heard: { itemId: "live-companion-1", playedMs: 400 } }, reconnect: { tier: 2 },
+      });
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.find(row => row.kind === "session_end")?.data)
+        .toMatchObject({ cause: "ice-grace", episode: { ms: 5000, speaking: "voice" } });
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} invites the operator to finish their cut turn as soon as playback is ready`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500, operatorSpeaking: true });
+    try {
+      f.callbacks.connection("disconnected", true);
+      await f.tick(500); await f.tick(2_500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      await f.adapter.refresh();
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { operatorOpen: "live-operator-1" } });
+      await f.service.events(f.first.id, 0);
+      expect(f.provider.commands.filter(row => row.type === "session.commentary.append").map(row => row.content))
+        .toEqual([expect.stringContaining("Please check the")]);
+      expect(f.provider.sessions).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} keeps audio live during 20 s of poll failures and retries at the capped backoff`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      const start = f.pollTimes.length;
+      f.pollsUnavailable(true);
+      for (const delay of [500, 500, 1000, 2000, 4000, 2499]) await f.tick(delay);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(1);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      for (const delay of [1500, 4000, 4000, 500]) await f.tick(delay);
+      const times = f.pollTimes.slice(start);
+      expect(times.map(at => at - times[0])).toEqual([0, 500, 1500, 3500, 7500, 11500, 15500, 19500]);
+      f.callbacks.playback({ speaking: true, rms: 0.6, playedMs: 500 });
+      expect(f.store.get().mouth).toBe(0.6);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(f.sounds).toEqual(["connect"]);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      await f.service.close(f.first.id, "transport", "watchdog");
+      f.pollsUnavailable(false);
+      await f.adapter.refresh();
+      expect(f.store.get().phase).toBe("reconnecting");
+      await f.tick(150);
+      expect(f.provider.sessions).toHaveLength(2);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} detects a 10 s poll deadline and records recovery without a drop`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.holdNextPoll();
+      const start = f.pollTimes.length;
+      await f.tick(500); await f.tick(9_999);
+      expect(f.pollTimes.slice(start)).toHaveLength(1);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(1);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      await f.tick(499);
+      expect(f.pollTimes.slice(start)).toHaveLength(1);
+      await f.tick(1);
+      expect(f.pollTimes.slice(start)).toHaveLength(2);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      f.release(); await f.tick(0);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.filter(row => row.kind === "connection"))
+        .toMatchObject([{ data: { leg: "viewer", failures: 1, ms: 10_500 } }]);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} reuses interrupt and cut identities after lost answers`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.loseCommandAnswer("interrupt"); f.loseCommandAnswer("cut");
+      f.callbacks.connection("disconnected");
+      await f.tick(500);
+      expect(interrupts(f)).toHaveLength(1);
+      await f.tick(500);
+      f.callbacks.connection("connected");
+      await f.tick(0);
+      f.callbacks.outputUnmuted?.();
+      await f.tick(0); await f.tick(500); await f.tick(500);
+      for (const type of ["interrupt", "cut"]) {
+        const requests = recoveryCommands(f, type);
+        expect(requests).toHaveLength(2);
+        expect(requests[0]).toEqual(requests[1]);
+      }
+      expect(interrupts(f)).toHaveLength(1);
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} sends the ICE cut on the next start when the cut command finds a closed part`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.closeBeforeCut();
+      f.callbacks.connection("disconnected");
+      await f.tick(500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      expect(f.store.get().phase).toBe("reconnecting");
+      const cut = recoveryCommands(f, "cut")[0].command as { cursor: unknown };
+      await f.tick(150);
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({ resume: f.first.id, cursor: cut.cursor });
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4 review: ${backend} resumes the newest playback after two lost cut acknowledgements`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.loseCommandAnswers("cut", 2);
+      f.callbacks.connection("disconnected"); await f.tick(500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      expect(recoveryCommands(f, "cut")).toHaveLength(1);
+      await f.tick(500); // Retry the accepted command; lose that acknowledgement too.
+      expect(recoveryCommands(f, "cut")).toHaveLength(2);
+
+      f.provider.replay(f.first.providerId!, { type: "session.output_transcript.delta", event_id: "reply-2", delta: "The second step is running.", start_ms: 4000, end_ms: 5000 });
+      await f.service.drain(f.first.id); await f.adapter.refresh();
+      expect(f.store.get().lines.map(line => line.text)).toContain("The second step is running.");
+      f.callbacks.playback({ speaking: true, rms: 0.6, playedMs: 600 });
+      expect((f.adapter as unknown as { playing: { itemId: string; playedMs: number; bound: boolean } | null }).playing)
+        .toMatchObject({ itemId: "live-companion-2", playedMs: 600, bound: true });
+      f.callbacks.connection("disconnected");
+      await f.drop(); await f.tick(150);
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({
+        resume: f.first.id, cursor: { heard: { itemId: "live-companion-2", playedMs: 600 } },
+      });
+      expect(resumeLines(f).filter(row => String(row.content).includes("second"))).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4 review: ${backend} waits for the delayed output transcript and records unknown playback at the bound`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.callbacks.playback({ speaking: false, rms: 0, playedMs: 0 });
+      await f.tick(1_501);
+      f.callbacks.playback({ speaking: true, rms: 0.5, playedMs: 600 });
+      f.callbacks.connection("disconnected"); await f.tick(500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      await f.tick(1_500);
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { uncertain: true } });
+      expect((recoveryCommands(f, "cut")[0].command as { cursor: Record<string, unknown> }).cursor).not.toHaveProperty("heard");
+      expect(resumeLines(f)).toHaveLength(0);
+      await f.tick(1_500);
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4 review: ${backend} replaces an unknown cut when its delayed transcript arrives after the cut post`, async () => {
+    const f = await reconnecting({ backend, pollMs: 100_000 });
+    try {
+      f.provider.replay(f.first.providerId!, { type: "session.output_transcript.done", event_id: "reply-1-done", offset_ms: 1_000 });
+      await f.service.drain(f.first.id);
+      f.callbacks.playback({ speaking: false, rms: 0, playedMs: 1_000 });
+      await f.tick(1_501);
+      await f.tick(1_501);
+      f.callbacks.playback({ speaking: true, rms: 0.5, playedMs: 600 });
+      f.callbacks.connection("disconnected"); await f.tick(3_000);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      const firstCut = recoveryCommands(f, "cut")[0].command as { cursor: Record<string, unknown> };
+      expect(firstCut.cursor).toMatchObject({ uncertain: true });
+      expect(f.service.admission.reportSpeech(f.first.id)[0]?.text).toBe("The connection dropped at an unknown point. Shall I go on?");
+
+      f.provider.replay(f.first.providerId!, { type: "session.output_transcript.delta", event_id: "reply-2", delta: "The second step is running.", start_ms: 4_000, end_ms: 5_000 });
+      await f.service.drain(f.first.id);
+      await f.adapter.refresh(); await f.tick(0);
+      const cuts = recoveryCommands(f, "cut");
+      expect(cuts).toHaveLength(2);
+      expect(cuts[1]!.command).toMatchObject({ cursor: { heard: { itemId: "live-companion-2", playedMs: 600 } } });
+      await f.adapter.refresh();
+      const lines = resumeLines(f).map(row => String(row.content));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("The second");
+      expect(lines[0]).not.toContain("The build passed.");
+      expect(f.provider.sessions).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4 review: ${backend} carries an operator snapshot that arrives during the reconnect gap`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.callbacks.connection("disconnected", true);
+      f.provider.replay(f.first.providerId!, { type: "session.input_transcript.delta", event_id: "operator-gap", delta: "Please finish the audit", start_ms: 4000, end_ms: 4800 });
+      await f.service.drain(f.first.id);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.map(row => ({ id: row.id, kind: row.kind, text: row.data.text })))
+        .toContainEqual({ id: "live-operator-2", kind: "utterance", text: "Please finish the audit" });
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      await f.tick(500);
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { operatorOpen: "live-operator-2" } });
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.map(row => ({ id: row.id, kind: row.kind, text: row.data.text })))
+        .toContainEqual({ id: "live-operator-2", kind: "utterance", text: "Please finish the audit" });
+      expect(f.service.admission.reportSpeech(f.first.id)).toMatchObject([{ kind: "resume", resumeOf: { part: f.first.id, item: "live-operator-2" }, text: expect.stringContaining("Please finish the audit") }]);
+    } finally { await f.dispose(); }
+  });
+}
 
 test("notice-to-request timing includes the replacement offer's preparation", async () => {
   const f = await reconnecting({ holdOffer: true });
@@ -948,11 +1333,11 @@ test("a lost browser close carries its cause into the resume that closes the ori
   } finally { await f.dispose(); }
 });
 
-for (const poll of [false, true]) test(`${poll ? "failed poll" : "failed peer"} mid-reply resumes within 300ms, keeps mute and one microphone, and sounds one cue each`, async () => {
+test("a failed peer mid-reply resumes within 300ms, keeps mute and one microphone, and sounds one cue each", async () => {
   const f = await reconnecting();
   try {
     await f.store.command({ type: "mute", muted: true });
-    await f.drop(poll);
+    await f.drop();
     expect(f.store.get().phase).toBe("reconnecting");
     expect(f.store.get().reconnected).toBe(false);
     await f.tick(150);
@@ -1098,7 +1483,7 @@ for (const cause of ["ice-failed", "channel-closed"] as const) test(`six automat
   const f = await reconnecting();
   try {
     for (let i = 0; i < 6; i++) { await f.drop(); await f.tick(150); expect(f.store.get().reconnected).toBe(true); }
-    await f.drop(false, cause); await f.tick(60_000);
+    await f.drop(cause); await f.tick(60_000);
     expect(f.provider.sessions).toHaveLength(7); expect(f.store.get().error).toBe("RECONNECT_GAVE_UP");
     expect(f.sounds.slice(-2)).toEqual(["disconnect", "give-up"]);
     const capped = Object.values(f.storage.read().sessions).at(-1)!;

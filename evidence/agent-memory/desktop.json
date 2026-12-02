@@ -3,15 +3,15 @@
   "cases": [
     {
       "locale": "en",
-      "width": 307,
-      "right": 1434,
+      "width": 1014,
+      "right": 1351,
       "overflow": false,
       "errors": []
     },
     {
       "locale": "uk",
-      "width": 307,
-      "right": 1434,
+      "width": 1014,
+      "right": 1351,
       "overflow": false,
       "errors": []
     }

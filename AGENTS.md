@@ -117,9 +117,14 @@ The command defaults to the committed `scripts/privacy-known-value-fingerprints.
 beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
 an empty value disables the default and still requires another known-value source.
 
-Touched tests run the branch first with up to eight file workers. Gate-harness
-and privacy files share a limit of two workers because they launch nested
-commands. Ordinary files can use the remaining workers in the same selection.
+Pre-push schedules at most four Bun test runners per invocation, including
+both sides of whole-file retries and confirmations. The hook prints its cap.
+Set `LLV_GATE_TEST_RUNNERS` to `1`, `2`, or `3` for a lower cap. Touched tests
+run the branch first. A gate-harness or privacy file reserves up to three
+slots for its own runner and nested comparisons. Ordinary files can use
+unreserved slots. Process integration fixtures that need an additional
+runner run in direct file checks and nightly CI. Within a one-slot hook they
+require an in-process or report-based fixture to exercise the same logic.
 When Linux portable runners share their parent service, a selection containing
 gate-harness or privacy files uses one worker. Each explicit head file runs
 with fresh state, HOME and TMPDIR under the OS temp root. Only files failing on
@@ -316,20 +321,15 @@ in-container rehearsal under `bun-container` remains in `verify-candidate`
 before promotion. Docker images still build and publish on main and v* tags;
 PRs build only when image install, build or runtime inputs change.
 
-`verify-candidate` also runs the candidate performance gate
-(`src/runtime-host/candidatePerformanceRun.ts`, bounds and reasons in
-`docs/design/candidate-performance-gate.md`) in another throwaway container,
-from the `candidate-gate` image (the candidate plus Chromium, never served):
-a synthetic registry of 53,299 rows of retained history, two Viewer
-releases as their own processes, live workers handed from one to the other
-through the real demotion and startup adoption, two concurrent writers, eight
-board scopes, and then eight Chromium views of the candidate's own production
-build while two writers run. Duration thresholds are diagnostic warnings.
-A missing measurement, a
-missing report or a successor that fails refuses the candidate and the serving
-release keeps serving. Run it locally with `bun scripts/verify-viewer-runtime.ts
---performance` after `bun run build`, with `CHROME_BIN` set; an empty registry
-proves nothing about a release that has to read history.
+The candidate performance workflow measures each release artifact in the
+`candidate-gate` image. The scenario uses 53,299 synthetic registry rows,
+two Viewer processes, live-worker adoption, concurrent writers, eight board
+scopes and eight Chromium views. Managed installs verify evidence for the
+candidate's commit and tree before building. They rehearse storage and a board
+read over a copy of local history and verify readiness, rollback availability
+and live-work handoff. Older revisions and other remotes keep the local
+synthetic gate. The conditions, refusal controls and transition procedure are
+in `docs/design/candidate-performance-gate.md`.
 
 Three consequences worth keeping:
 
