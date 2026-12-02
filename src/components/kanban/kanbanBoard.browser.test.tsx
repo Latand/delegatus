@@ -35,6 +35,7 @@ import { CONTROL_SELECTOR, LANE_HEIGHTS, NARROW_LANE_WIDTHS } from "@/lib/voiceC
 import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "@/lib/voiceCompanion/scenarios";
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { costumeSvg } from "@/components/brand/roleCostumes";
 import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
@@ -40876,6 +40877,281 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 900_000);
+});
+
+describe("Legatus identity: the crested helmet, its name and its marks (slice 14a)", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 14a: Legatus wears a Roman
+   * legate's helmet (src/components/brand/roleCostumes.ts) wherever it is drawn,
+   * and its seat is named «Легат» / «Legatus». Two cases:
+   *
+   *  - the drawing at 14, 18, 26 and 64 px beside the orchestrator, merger,
+   *    builder and neutral costumes, on the light and the dark card, at 1× and 2×;
+   *  - the Legatus screen at 1440 px over
+   *    `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal`, uk,
+   *    light and dark: the bar, the seat's head and the rail's Legatus row, each
+   *    read before it is shot. The phone's frames are the phone driver's.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/` (else
+   * `.artifacts/legatus-identity/`) with `readings-desktop.json`.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity");
+  const SHEET_ROLES = ["legatus", "orchestrator", "merger", "builder", "neutral"] as const;
+  const SHEET_SIZES = [14, 18, 26, 64] as const;
+  const CARD = { light: "#fffdfa", dark: "#191b23" } as const;
+
+  browserTest("the helmet at 14, 18, 26 and 64 px beside the other costumes, light and dark", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const uri = (role: string, scheme: "light" | "dark") => `data:image/svg+xml;utf8,${encodeURIComponent(costumeSvg(role, scheme))}`;
+    const sheet = (["light", "dark"] as const).map((scheme) => `<section data-scheme="${scheme}" style="background:${CARD[scheme]};color:${scheme === "light" ? "#1f2330" : "#e7e8ee"};padding:12px 16px">`
+      + `<div style="display:grid;grid-template-columns:96px repeat(${SHEET_SIZES.length}, 80px);align-items:center;row-gap:10px">`
+      + `<span></span>${SHEET_SIZES.map((size) => `<span style="font:600 11px system-ui">${size} px</span>`).join("")}`
+      + SHEET_ROLES.map((role) => `<span style="font:600 12px system-ui">${translate("uk", role === "neutral" ? "roleFrame.neutral" : `roleCopy.${role}.name` as Parameters<typeof translate>[1])}</span>`
+        + SHEET_SIZES.map((size) => `<span><img data-sheet-role="${role}" data-sheet-size="${size}" src="${uri(role, scheme)}" width="${size}" height="${size}" alt=""></span>`).join("")).join("")
+      + `</div></section>`).join("");
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const scale of [1, 2] as const) {
+        const context = await browser.newContext({ viewport: { width: 460, height: 720 }, deviceScaleFactor: scale });
+        try {
+          const page = await context.newPage();
+          await page.setContent(`<!doctype html><html><body style="margin:0">${sheet}</body></html>`);
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete && image.naturalWidth > 0), undefined, { timeout: 10_000 });
+          const drawn = await page.evaluate(() => [...document.querySelectorAll<HTMLImageElement>("img[data-sheet-role]")].map((image) => ({
+            role: image.dataset.sheetRole, size: Number(image.dataset.sheetSize), box: Math.round(image.getBoundingClientRect().width) })));
+          for (const image of drawn) if (image.box !== image.size) failures.push(`${scale}x: ${image.role} at ${image.size} px draws ${image.box} px`);
+          for (const scheme of ["light", "dark"] as const) {
+            await page.locator(`section[data-scheme="${scheme}"]`).screenshot({ path: path.join(OUT, `sheet-${scheme}-${scale}x.png`) });
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("the Legatus screen names Legatus and draws its helmet in the bar, the seat and the rail, uk, light and dark", async () => {
+    const work = path.resolve(".artifacts/legatus-identity-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const theme of ["light", "dark"] as const) {
+        const name = `1440-uk-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2`, { width: 1440, height: 900 }, theme, "uk", "reduce");
+        try {
+          const page = opened.page;
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] .seat-head", { timeout: 20_000 });
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete), undefined, { timeout: 10_000 }).catch(() => undefined);
+          await page.waitForTimeout(700);
+          const reading = await page.evaluate(() => {
+            const box = (element: Element | null) => {
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { top: Math.round(rect.top * 10) / 10, height: Math.round(rect.height * 10) / 10, width: Math.round(rect.width * 10) / 10 };
+            };
+            const mark = (scope: string) => [...document.querySelectorAll(`${scope} img[data-role-avatar]`)].map((image) => ({
+              role: image.getAttribute("data-role-avatar"), ...box(image),
+              dark: getComputedStyle(image).content.startsWith("url("),
+            }));
+            const heading = document.querySelector("[data-legatus-screen] h1");
+            const seat = document.querySelector("[data-legatus-seat]");
+            const rail = document.querySelector("[data-rail-legatus]");
+            const railLabel = rail?.querySelector("[data-rail-label]") ?? null;
+            const range = document.createRange();
+            if (railLabel) range.selectNodeContents(railLabel);
+            return {
+              heading: { text: heading?.textContent?.trim() ?? null, ...box(heading), lineHeight: heading ? parseFloat(getComputedStyle(heading).lineHeight) : null, marks: mark("[data-legatus-screen] h1") },
+              seat: {
+                role: seat?.getAttribute("data-role") ?? null,
+                frameMark: seat?.querySelector(".seat-head [data-role-mark]")?.getAttribute("data-role-mark") ?? null,
+                title: seat?.querySelector(".seat-title strong")?.textContent ?? null,
+                head: box(seat?.querySelector(".seat-head") ?? null),
+                marks: mark("[data-legatus-seat] .seat-head"),
+              },
+              rail: { label: railLabel?.textContent ?? null, ...box(rail), labelCut: railLabel ? Math.round((range.getBoundingClientRect().width - railLabel.getBoundingClientRect().width) * 10) / 10 : null, marks: mark("[data-rail-legatus]") },
+              /* The Landmark glyph stood for Legatus here before: none is left on the screen, the bar or the rail. */
+              landmarks: document.querySelectorAll("[data-legatus-screen] svg.lucide-landmark, [data-rail-legatus] svg.lucide-landmark").length,
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          readings[name] = { ...reading, pageErrors: opened.pageErrors };
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          if (reading.heading.text !== "Легат") fail(`the bar says «${reading.heading.text}»`);
+          if (reading.heading.marks.length !== 1 || reading.heading.marks[0]!.role !== "legatus" || reading.heading.marks[0]!.height !== 18) fail(`the bar's mark ${JSON.stringify(reading.heading.marks)}`);
+          /* The mark fits the heading's own line, so the bar keeps its height. */
+          if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
+          if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
+          if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
+          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
+          if ((reading.rail.labelCut ?? 0) > 0.5) fail(`the rail's label is cut by ${reading.rail.labelCut} px`);
+          if (reading.landmarks) fail(`${reading.landmarks} Landmark glyphs left`);
+          const marks = [...reading.heading.marks, ...reading.seat.marks, ...reading.rail.marks];
+          if (marks.some((image) => image.dark !== (theme === "dark"))) fail(`the ${theme} theme draws the wrong picture ${JSON.stringify(marks)}`);
+          if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(OUT, `screen-${name}.png`) });
+          const rail = page.locator("[data-rail-legatus]");
+          const railBox = await rail.boundingBox();
+          if (railBox) await page.screenshot({ path: path.join(OUT, `rail-${name}.png`), clip: { x: Math.max(0, railBox.x - 12), y: Math.max(0, railBox.y - 60), width: railBox.width + 24, height: railBox.height + 120 } });
+          await page.locator("[data-legatus-seat] .seat-head").screenshot({ path: path.join(OUT, `seat-head-${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * The surfaces that name a seat's holder, on Legatus's seat and beside a
+   * project's own, at 1440 and 900 px, uk and en, light and dark, over
+   * `needsYouPanel.fixture.tsx?legatus=normal&legatusRotated=1`: the rotated,
+   * finished seat's header and its previous-seats popover, the tick's panel, the report log, the
+   * conversation opened from a report's author with the board and reader it
+   * opens on, the dock (`legatusSurface=dock`) and two received messages
+   * (`legatusSurface=feed`). Each is read before it is shot: a Legatus surface
+   * says no «orchestrator», a project's keeps its words and its headset.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/surfaces/` with `readings-surfaces.json`.
+   */
+  browserTest("every surface that names the seat's holder, Legatus's and a project's, two widths, both languages and themes", async () => {
+    const out = path.join(OUT, "surfaces");
+    const work = path.resolve(".artifacts/legatus-surfaces-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    /* What a person reads or hears under `scope`: text, accessible names and tooltips. */
+    const said = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(scope)].flatMap((root) => [
+      (root as HTMLElement).innerText,
+      ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""]),
+    ]).filter(Boolean).join(" | "), scope);
+    const avatars = (page: Page, scope: string) => page.evaluate((scope) => [...new Set([...document.querySelectorAll(scope)].flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))], scope);
+    const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+    try {
+      for (const width of [1440, 900] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `${width}-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string, ready: string) => {
+          const opened = await openFixture(browser, `${server.base}?lang=${lang}&${query}`, { width, height: 900 }, theme, lang, "reduce");
+          await opened.page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await opened.page.addStyleTag({ content: roleAvatarDarkCss() });
+          await opened.page.waitForSelector(ready, { timeout: 20_000 });
+          await opened.page.waitForTimeout(700);
+          return opened;
+        };
+        /* A Legatus surface: read it, refuse the orchestrator's word, and shoot it. */
+        const legatus = async (page: Page, frame: string, scope: string, shoot: () => Promise<unknown>, helmet = true) => {
+          const text = await said(page, scope);
+          const drawn = await avatars(page, scope);
+          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          readings[`${base}-${frame}`] = { text: text.slice(0, 1200), avatars: drawn, sideways };
+          if (!text) fail(frame, `nothing drawn under ${scope}`);
+          const found = text.match(new RegExp(`.{0,60}(${ORCHESTRATOR_WORD.source}).{0,60}`, "i"));
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (helmet && (!drawn.includes("legatus") || drawn.includes("orchestrator"))) fail(frame, `draws ${JSON.stringify(drawn)}`);
+          if (sideways > 0) fail(frame, `scrolls ${sideways}px sideways`);
+          await shoot();
+        };
+        const shot = (page: Page, frame: string) => () => page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2", "[data-attention-count]");
+        try {
+          const page = screen.page;
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-previous-seats]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "seat", "[data-legatus-seat] .seat-head, [data-legatus-seat] [data-orchestrator-panel] [role='status']", shot(page, "seat"));
+          const head = await page.evaluate(() => {
+            const header = document.querySelector("[data-legatus-seat] .seat-head") as HTMLElement;
+            const control = header.querySelector("[data-previous-seats]") as HTMLElement;
+            const range = document.createRange();
+            const word = control.querySelector(".word");
+            if (word) range.selectNodeContents(word);
+            return { height: Math.round(header.getBoundingClientRect().height), previous: word?.textContent ?? control.getAttribute("aria-label"),
+              cut: word ? Math.round((range.getBoundingClientRect().width - word.getBoundingClientRect().width) * 10) / 10 : 0 };
+          });
+          readings[`${base}-seat-head`] = head;
+          if (head.cut > 0.5) fail("seat", `«${head.previous}» is cut by ${head.cut} px`);
+          await page.click("[data-legatus-seat] [data-previous-seats]");
+          await page.waitForSelector("[data-previous-seats-popover]", { timeout: 10_000 });
+          await legatus(page, "previous-seats", "[data-previous-seats-popover]", shot(page, "previous-seats"), false);
+          await page.keyboard.press("Escape");
+          await page.click("[data-legatus-seat] .seat-head [data-seat-tick-chip]");
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          await page.keyboard.press("Escape");
+          await page.waitForSelector("[data-seat-tick-popover]", { state: "detached", timeout: 10_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="reports"]');
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "reports", "[data-legatus-column] [data-report-log]", shot(page, "reports"), false);
+          const authors = await page.evaluate(() => [...document.querySelectorAll("[data-legatus-column] [data-report-author]")].map((node) => node.textContent));
+          if (!authors.length || authors.some((author) => author !== name)) fail("reports", `signed ${JSON.stringify(authors)}`);
+          /* A report's author opens Legatus's own conversation: the board and reader it opens on. */
+          await page.locator('[data-legatus-column] [data-report-link="author"]').first().click();
+          await page.waitForSelector("[data-legatus-screen]", { state: "detached", timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(1_800);
+          const opened = await page.evaluate(() => ({
+            hash: location.hash,
+            hosts: [...document.querySelectorAll<HTMLElement>("[data-role-host]")].map((host) => `${host.getAttribute("data-role-host")}:${host.getAttribute("data-role")}`),
+          }));
+          readings[`${base}-opened-hosts`] = opened;
+          if (!opened.hosts.length || opened.hosts.some((host) => host.endsWith(":orchestrator"))) fail("opened", `framed ${JSON.stringify(opened)}`);
+          /* Its chrome: the open-agents list, the reader's head and the bar's seat toggle. The feed's own words are the transcript's. */
+          await legatus(page, "opened", "[data-agent-window] .aw-list, [data-agent-window] .conv-head, [data-bar-group='panels']", shot(page, "opened"));
+          if (screen.pageErrors.length) fail("screen", `page errors ${screen.pageErrors.join("; ")}`);
+        } finally { await screen.context.close(); }
+
+        const dock = await open("legatus=normal&legatusRotated=1&legatusSurface=dock", "[data-legatus-surface] [data-orchestrator-conversation]");
+        try {
+          await legatus(dock.page, "dock", "[data-seat-head='dock'], [data-legatus-surface] [data-orchestrator-incumbent], [data-legatus-surface] [role='status']", shot(dock.page, "dock"));
+          if (dock.pageErrors.length) fail("dock", `page errors ${dock.pageErrors.join("; ")}`);
+        } finally { await dock.context.close(); }
+
+        const projectDock = await open("legatus=normal&legatusSurface=dock-project", "[data-legatus-surface] [data-seat-head='dock'] img[data-role-avatar]");
+        try {
+          const text = await said(projectDock.page, "[data-seat-head='dock']");
+          const drawn = await avatars(projectDock.page, "[data-seat-head='dock']");
+          readings[`${base}-dock-project`] = { text, avatars: drawn };
+          if (!text.includes(translate(lang, "orchPanel.title")) || drawn.join() !== "orchestrator") fail("dock-project", `reads ${text} and draws ${drawn}`);
+          await shot(projectDock.page, "dock-project")();
+        } finally { await projectDock.context.close(); }
+
+        const feed = await open("legatus=normal&legatusSurface=feed", "[data-legatus-surface='feed'] [data-agent-author]");
+        try {
+          await legatus(feed.page, "message", "[data-from='legatus']", shot(feed.page, "message"));
+          const authors = await feed.page.evaluate(() => [...document.querySelectorAll("[data-agent-author]")].map((node) => node.textContent?.trim()));
+          const drawn = await avatars(feed.page, "[data-from='orchestrator']");
+          if (authors.join("|") !== `${name}|${translate(lang, "render.senderRoleOrchestrator")}` || drawn.join() !== "orchestrator") fail("message", `authors ${authors.join("|")}, the project's draws ${drawn}`);
+        } finally { await feed.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
 });
 
 describe("Celestia clone creation in the relay card", () => {

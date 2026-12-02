@@ -1,5 +1,6 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
@@ -30,6 +31,8 @@ type Hours = "1" | "2" | "4" | "8" | "off";
 export type TurboControlState = "off" | "dialog" | "switching" | "on" | "ending" | "disabled";
 
 export interface TurboControl {
+  /** The project whose seat is being tuned. */
+  project: string;
   answer: TurboAnswer | null;
   /** What the control shows, the optimistic choice included. */
   on: boolean;
@@ -90,7 +93,7 @@ export function useTurboControl(read: SeatTickSettingsRead, now: number): TurboC
   }, [read]);
 
   return {
-    answer, on, state, saving, error: read.errorScope === "turbo" ? read.error : null, dialogOpen,
+    project, answer, on, state, saving, error: read.errorScope === "turbo" ? read.error : null, dialogOpen,
     open, close: () => setDialogOpen(false),
     confirm: async ({ hours, credits, creditAccounts }) => {
       setDialogOpen(false);
@@ -291,7 +294,7 @@ export function TurboDialog({ control, phone, locale }: { control: TurboControl;
 }
 
 function OpenTurboDialog({ control, phone, locale }: { control: TurboControl; phone: boolean; locale: string }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(control.project);
   const [hours, setHours] = useState<Hours>("2");
   const [credits, setCredits] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
