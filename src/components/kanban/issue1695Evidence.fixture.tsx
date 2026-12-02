@@ -2522,6 +2522,8 @@ if (SCENARIO === "done-expiry") {
   );
 }
 if (EMPTY_COLUMN) for (const entry of tasks) if (entry.status === EMPTY_COLUMN) entry.status = "done";
+/* `&empty=board`: a project with no task, no lane and no agent, its ground in full view. */
+if (EMPTY_COLUMN === "board") for (const list of [tasks, pipelines, files] as unknown[][]) list.splice(0);
 
 if (FLAT) {
   const retitle: Record<string, [string, string, string, string]> = {

@@ -11,7 +11,7 @@ import type { MemorySettingView } from "@/lib/memory/viewTypes";
     phone's two device rows. `memorySource` is the installation's one memory
     (docs/design/memory-source-switch.md §3.4), on the overview too. */
 export const HEADER_ITEMS = [
-  "activity", "team", "update", "qr", "language", "push", "memory", "memorySource", "key",
+  "activity", "team", "update", "qr", "language", "push", "shade", "memory", "memorySource", "key",
   "mapping", "workers", "dictation", "telegram", "voice", "linked", "relay", "ping", "guide", "walk", "signOut", "sound", "awake", "stop",
 ] as const;
 export type HeaderItem = (typeof HEADER_ITEMS)[number];
@@ -44,7 +44,7 @@ export const HEADER_LAYOUTS: Record<HeaderSurface, HeaderLayout> = {
     cells: CELLS,
     rows: [
       { kind: "item", item: "qr" },
-      { kind: "page", id: "settings", items: ["language", "push", "memory", "memorySource", "key", "mapping", "workers", "dictation", "ping", "telegram", "voice", "linked", "relay"] },
+      { kind: "page", id: "settings", items: ["language", "push", "shade", "memory", "memorySource", "key", "mapping", "workers", "dictation", "ping", "telegram", "voice", "linked", "relay"] },
       { kind: "fold", id: "help", items: HELP_ITEMS },
       /* `delegatus stop --all` from the page: with the session-ending row. */
       { kind: "item", item: "stop" },
@@ -55,7 +55,7 @@ export const HEADER_LAYOUTS: Record<HeaderSurface, HeaderLayout> = {
     cells: CELLS,
     rows: [
       /* The sheet at rest has no room left, so stopping is the last row of Settings. */
-      { kind: "page", id: "settings", items: ["sound", "awake", "stop", "memory", "memorySource", "key", "mapping", "workers", "dictation", "ping", "telegram", "voice", "linked", "relay"] },
+      { kind: "page", id: "settings", items: ["sound", "awake", "stop", "shade", "memory", "memorySource", "key", "mapping", "workers", "dictation", "ping", "telegram", "voice", "linked", "relay"] },
       /* A page on the phone: the sheet at rest already stands near today's 743 px, and in place it would scroll. */
       { kind: "page", id: "help", items: HELP_ITEMS },
     ],
@@ -63,7 +63,7 @@ export const HEADER_LAYOUTS: Record<HeaderSurface, HeaderLayout> = {
 };
 
 const SECTION_OF: Partial<Record<HeaderItem, SettingsSection>> = {
-  language: "general", push: "general", sound: "general", awake: "general", stop: "general",
+  language: "general", push: "general", sound: "general", awake: "general", stop: "general", shade: "appearance",
   memory: "memory", memorySource: "memory", key: "keys", mapping: "roles", workers: "roles",
   dictation: "dictation", ping: "privacy", telegram: "telegram", voice: "voice", linked: "linked", relay: "relay",
 };

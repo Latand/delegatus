@@ -6,7 +6,7 @@ import { useSyncExternalStore } from "react";
  * window event. The host mounted by the Viewer answers.
  */
 
-export const SETTINGS_SECTIONS = ["general", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"] as const;
+export const SETTINGS_SECTIONS = ["general", "appearance", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 /** A row's own page: it opens in the section's place, under a back row naming the section. */

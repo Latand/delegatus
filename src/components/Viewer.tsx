@@ -39,6 +39,7 @@ import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/d
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
 import { BootShell } from "./BootShell";
+import { BoardShade } from "./brand/BoardShade";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { needsYouCounts } from "./attention/needsYouPanel";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -1778,6 +1779,7 @@ function ViewerApp() {
           empty band stayed under its composer. Clipping the slide here keeps the
           page the phone's width. */}
       <main ref={mainRef} data-needs-only={needsOnly && needsOnlyAvailable ? "" : undefined} className={`flex min-w-0 flex-1 flex-col${isMobile ? " overflow-x-clip" : ""}`}>
+        <BoardShade />
         {/* Desktop: the corner attention anchor — the badge pill sits where the
             toast appears, so a new toast visually docks into it (D7). On the
             phone the badge lives in the board header and the toast docks in flow

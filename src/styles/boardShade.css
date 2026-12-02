@@ -1,0 +1,60 @@
+/* The Delegatus shade behind the board (src/components/brand/BoardShade.tsx):
+   the mascot seen through a big sheet of frosted glass, in warm red and
+   orange, so faint that its outline reads from across the room only.
+   Dark theme only; the light theme draws nothing and loads nothing.
+
+   The silhouette is the brand file itself (--board-shade-mark, set by the
+   component), as the mask and as the light and dark of the face, so a redrawn
+   mark changes the shade with it. */
+.board-shade {
+  display: none;
+  /* In the flow with no height: main's own box gives the width, the window
+     gives the height, and main itself stays unpositioned. */
+  position: relative; flex: 0 0 0px; height: 0;
+  pointer-events: none;
+}
+/* Under everything the page draws and over the page's own ground (the body's
+   canvas colour). The boards' dark surfaces let it through, below. */
+.board-shade-pane { position: absolute; z-index: -1; top: 0; left: 0; right: 0; height: 100dvh; overflow: hidden; contain: strict; container-type: inline-size; }
+/* The one layer that moves. The blur is inside it, so it is painted into the
+   layer once and every lean only moves the finished picture. */
+.board-shade-layer {
+  --board-shade-size: min(108dvh, 140cqw);
+  /* Off to the right, so that on a wide screen it looks out from behind the
+     Orchestrator's panel; no further than its right cheek stays in view. */
+  position: absolute; left: min(74%, 100% - var(--board-shade-size) * 0.36); bottom: calc(var(--board-shade-size) * -0.12);
+  width: var(--board-shade-size); height: var(--board-shade-size); margin-left: calc(var(--board-shade-size) / -2);
+  opacity: 0.075;
+  transform-origin: 50% 85%;
+  transition: transform 1.7s cubic-bezier(0.45, 0, 0.2, 1);
+  will-change: transform;
+}
+.board-shade-glass { position: absolute; inset: 0; filter: blur(calc(var(--board-shade-size) * 0.036)); transform: rotate(-5deg); }
+/* The mark under a warm glaze: the first gradient lifts its dark parts (the
+   hair, the rims) into the same warmth, the second tints all of it. */
+.board-shade-glass::before {
+  content: ""; position: absolute; inset: 0;
+  background:
+    linear-gradient(170deg, rgb(255 122 60 / 0.4), rgb(224 57 43 / 0.34)),
+    linear-gradient(170deg, #ff9a50 8%, #ff7a3c 45%, #e0392b 92%),
+    var(--board-shade-mark) center / contain no-repeat;
+  background-blend-mode: normal, multiply, normal;
+  mask: var(--board-shade-mark) center / contain no-repeat;
+}
+@media (prefers-reduced-motion: reduce) {
+  .board-shade-layer { transition: none; will-change: auto; }
+}
+
+/* Where it shows. The board's ground, its workspace column and the phone's
+   board screen are the page's own canvas colour, so clear is the same colour;
+   a shelf is a veil that lands on --surface-well (#15161d) over that canvas. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .board-shade { display: block; }
+  :root:not([data-theme="light"]) :is(.kb[data-kanban-board], .kb[data-kanban-skeleton], [data-mobile2-screen="board"]) { background-color: transparent; }
+  :root:not([data-theme="light"]) .kb[data-kanban-board] .column { background-color: rgb(199 200 251 / 0.022); }
+  :root:not([data-theme="light"]) .kb[data-kanban-board] .column:is([data-status="assigned"]:not(.shelf), .wide) { background-color: transparent; }
+}
+:root[data-theme="dark"] .board-shade { display: block; }
+:root[data-theme="dark"] :is(.kb[data-kanban-board], .kb[data-kanban-skeleton], [data-mobile2-screen="board"]) { background-color: transparent; }
+:root[data-theme="dark"] .kb[data-kanban-board] .column { background-color: rgb(199 200 251 / 0.022); }
+:root[data-theme="dark"] .kb[data-kanban-board] .column:is([data-status="assigned"]:not(.shelf), .wide) { background-color: transparent; }

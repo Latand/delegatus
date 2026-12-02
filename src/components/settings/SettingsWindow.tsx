@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, AudioLines, Brain, ChevronLeft, ChevronRight, KeyRound, Link2, MessagesSquare, Mic, Send, Settings, ShieldCheck, SlidersHorizontal, X, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, AudioLines, Brain, ChevronLeft, ChevronRight, KeyRound, Link2, MessagesSquare, Mic, Palette, Send, Settings, ShieldCheck, SlidersHorizontal, X, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
@@ -30,6 +30,7 @@ import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { KeyId } from "@/lib/keys/shared";
 
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
+import { BoardShadeRow } from "./BoardShadeRow";
 import { DiskCleanerRow } from "./DiskCleanerRow";
 import { LegatusRow } from "./LegatusRow";
 import { PrivacySection } from "./PrivacySection";
@@ -48,6 +49,7 @@ import { VoiceSection } from "./VoiceSection";
 
 const SECTION: Record<SettingsSection, { icon: LucideIcon; title: MessageKey; desktop: string; phone: string }> = {
   general: { icon: Settings, title: "settings.section.general", desktop: "data-rail-menu-general", phone: "general" },
+  appearance: { icon: Palette, title: "settings.section.appearance", desktop: "data-rail-menu-appearance", phone: "appearance" },
   memory: { icon: Brain, title: "headerMenu.memory", desktop: "data-rail-menu-memory", phone: "memory" },
   keys: { icon: KeyRound, title: "keys.title", desktop: "data-rail-menu-keys", phone: "keys" },
   roles: { icon: SlidersHorizontal, title: "settings.section.roles", desktop: "data-rail-menu-roles", phone: "roles" },
@@ -139,6 +141,7 @@ function SectionBody({ section, sub, go, back, phone, project, close, keysFocus 
   const inset = phone ? "" : "px-3 pt-2";
   switch (section) {
     case "general": return <GeneralSection phone={phone} sub={sub} go={go} back={back} />;
+    case "appearance": return <Rows data-header-menu-page="appearance"><BoardShadeRow /></Rows>;
     case "memory": return (
       <div data-header-menu-page="memory" className="pt-2 settings-sheet:pt-0">
         {project ? <MemoryPanel size={size} /> : null}

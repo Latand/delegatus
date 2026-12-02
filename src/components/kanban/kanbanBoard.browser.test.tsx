@@ -53442,3 +53442,192 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+/* The mascot's shade behind the dark board (src/styles/boardShade.css). `LLV_BOARD_SHADE_VIDEO=1` also records the
+   mouse take: lossless screencast frames through ffmpeg, because a browser's own recorder smears a 7% shade away. */
+describe("the Delegatus shade behind the board", () => {
+  const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "delegatus-shade");
+  const LAYER = "[data-board-shade-layer]";
+  const foldSeat = async (page: Page) => {
+    await page.locator(".kb .seat:not(.folded) .seat-fold").first().dispatchEvent("click");
+    await page.locator(".kb .seat.folded").waitFor();
+    await page.waitForTimeout(400);
+  };
+  /* The bundle stays out of the evidence folder. */
+  const serve = async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const assets = fs.mkdtempSync(path.join(os.tmpdir(), "shade-"));
+    const server = await serveEvidenceFixture(assets);
+    return { base: server.base, stop: () => { server.stop(); fs.rmSync(assets, { recursive: true, force: true }); } };
+  };
+  const settle = async (page: Page, empty: boolean, phone: boolean) => {
+    await page.locator(empty ? "[data-testid='project-empty'], [data-phone-kanban-empty]" : phone ? "[data-phone-card]" : ".kb .card").locator("visible=true").first().waitFor({ timeout: 30_000 });
+    await page.locator("[data-board-shade]").waitFor({ state: "attached" });
+    /* The badge of the empty board and the mark inside the mask. */
+    await page.waitForLoadState("networkidle").catch(() => undefined);
+    await page.evaluate(() => document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    await page.waitForTimeout(600);
+  };
+  const pixels = async (png: Buffer) => { const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true }); return { data, width: info.width, height: info.height }; };
+  const luminance = (r: number, g: number, b: number) => { const [x, y, z] = [r, g, b].map((v) => v / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+  const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+
+  browserTest("it shows at the back of the dark board alone: cards keep their pixels, text its contrast, and the light theme has none", async () => {
+    const server = await serve();
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [1920, 1440, 1024, 768, 390]) for (const lang of ["en", "uk"] as const) for (const state of ["empty", "cards", "seat"] as const) {
+        const phone = width === 390;
+        if (phone && state === "seat") continue;
+        const name = `${state}-${width}-${lang}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}${state === "empty" ? "?empty=board" : ""}`, { width, height: phone ? 844 : 900 }, "dark", lang, "reduce", phone, phone ? 2 : 1);
+        try {
+          await settle(page, state === "empty", phone);
+          if (state === "cards" && !phone) await foldSeat(page);
+          await page.mouse.move(2, 2);
+          await page.waitForTimeout(400);
+          const withShade = await page.screenshot({ path: path.join(out, `${name}.png`), animations: "disabled" });
+          const opaque = await page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)].map((node) => node.getBoundingClientRect())
+            .filter((box) => box.width > 0 && box.bottom > 0 && box.top < innerHeight).map((box) => [box.left + 2, box.top + 2, box.right - 2, box.bottom - 2] as const), phone ? "[data-phone-card]" : ".kb .card, .kb .seat:not(.folded)");
+          const hit = await page.evaluate(() => { let count = 0; for (let x = 4; x < innerWidth; x += 40) for (let y = 4; y < innerHeight; y += 40) if (document.elementFromPoint(x, y)?.closest("[data-board-shade]")) count += 1; return count; });
+          if (hit) failures.push(`${name}: the shade takes ${hit} presses`);
+          await page.evaluate(() => { document.querySelector<HTMLElement>("[data-board-shade]")!.style.display = "none"; });
+          const bare = await page.screenshot({ animations: "disabled" });
+          await page.evaluate(() => { document.querySelector<HTMLElement>("[data-board-shade]")!.style.display = ""; });
+          const again = await page.screenshot({ animations: "disabled" });
+          const [a, b, c] = [await pixels(withShade), await pixels(bare), await pixels(again)];
+          const scale = a.width / width;
+          let shown = 0, moved = 0, brightest = 0, strongest = 0;
+          for (let y = 0; y < a.height; y += 2) for (let x = 0; x < a.width; x += 2) {
+            const at = (y * a.width + x) * 3;
+            const delta = Math.max(Math.abs(a.data[at]! - b.data[at]!), Math.abs(a.data[at + 1]! - b.data[at + 1]!), Math.abs(a.data[at + 2]! - b.data[at + 2]!));
+            /* A clock, a pulse or a late row steps between the frames; what the shade did is there again when it returns. */
+            if (delta < 2 || [0, 1, 2].some((band) => Math.abs(a.data[at + band]! - c.data[at + band]!) > 1)) continue;
+            const [cx, cy] = [x / scale, y / scale];
+            if (opaque.some(([left, top, right, bottom]) => cx > left && cx < right && cy > top && cy < bottom)) { moved += 1; continue; }
+            shown += 1;
+            if (luminance(b.data[at]!, b.data[at + 1]!, b.data[at + 2]!) < 0.012) { strongest = Math.max(strongest, delta); brightest = Math.max(brightest, luminance(a.data[at]!, a.data[at + 1]!, a.data[at + 2]!)); }
+          }
+          const samples = (a.width / 2) * (a.height / 2);
+          const inks = await page.evaluate(() => ["--color-muted", "--color-secondary", "--color-primary"].map((token) => { const probe = document.createElement("i"); probe.style.color = `var(${token})`; document.body.append(probe); const value = getComputedStyle(probe).color.match(/\d+/g)!.map(Number); probe.remove(); return [token, value] as const; }));
+          const ratios = Object.fromEntries(inks.map(([token, [r, g, blue]]) => [token, Number(contrast(luminance(r!, g!, blue!), brightest).toFixed(2))]));
+          readings[name] = { shownShare: Number((shown / samples).toFixed(3)), cardShare: Number((moved / samples).toFixed(5)), strongest, ratios };
+          if (shown / samples < (state === "empty" ? 0.2 : 0.01)) failures.push(`${name}: the shade shows on ${(100 * shown / samples).toFixed(1)}% of the screen`);
+          if (moved / samples > 0.002) failures.push(`${name}: ${(100 * moved / samples).toFixed(2)}% of the screen changed inside cards`);
+          if (strongest > 24) failures.push(`${name}: the shade lifts the ground by ${strongest} levels`);
+          for (const [token, ratio] of Object.entries(ratios)) if (ratio < 4.5) failures.push(`${name}: ${token} reads ${ratio}:1 over the brightest of it`);
+          if (pageErrors.length) failures.push(`${name}: ${pageErrors.join(" | ")}`);
+        } finally { await context.close(); }
+      }
+      for (const width of [1440, 390]) {
+        const { context, page } = await openFixture(browser, server.base, { width, height: width === 390 ? 844 : 900 }, "light", "en", "no-preference", width === 390);
+        try {
+          await settle(page, false, width === 390);
+          expect(await page.locator("[data-board-shade]").evaluate((node) => getComputedStyle(node).display)).toBe("none");
+          await page.screenshot({ path: path.join(out, `light-${width}.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings, failures }, null, 2)}\n`);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+
+  browserTest("a glance is one compositor move: no layout, no board change, then back; reduced motion and a switched-off shade never move", async () => {
+    const server = await serve();
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const open = await openFixture(browser, server.base, { width: 1440, height: 900 }, "dark", "uk");
+      try {
+        const { page } = open;
+        await settle(page, false, false);
+        const layer = page.locator(LAYER);
+        await page.evaluate((selector) => {
+          const node = document.querySelector<HTMLElement>(selector)!;
+          const seen = { writes: [] as number[], ends: 0 };
+          Object.assign(window, { shadeSeen: seen });
+          new MutationObserver(() => seen.writes.push(performance.now())).observe(node, { attributes: true, attributeFilter: ["style"] });
+          node.addEventListener("transitionend", () => { seen.ends += 1; });
+        }, LAYER);
+        const cdp = await open.context.newCDPSession(page);
+        await cdp.send("Performance.enable");
+        const counters = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(({ name, value }) => [name, value]));
+        /* At the board's right edge, where nothing is hovered. */
+        await page.mouse.move(1430, 600);
+        await page.waitForFunction((selector) => document.querySelector<HTMLElement>(selector)!.style.transform !== "", LAYER, { timeout: 10_000 });
+        const before = await counters();
+        await page.waitForTimeout(900);
+        const mid = await layer.evaluate((node) => ({ now: getComputedStyle(node).transform, animations: node.getAnimations().map((animation) => (animation as CSSTransition).transitionProperty) }));
+        const after = await counters();
+        expect(mid.animations).toEqual(["transform"]);
+        expect(mid.now).not.toBe("none");
+        /* Held, then back by itself. */
+        await page.waitForFunction((selector) => document.querySelector<HTMLElement>(selector)!.style.transform === "" && document.querySelector(selector)!.getAnimations().length === 0, LAYER, { timeout: 15_000 });
+        const seen = await page.evaluate(() => (window as unknown as { shadeSeen: { writes: number[]; ends: number } }).shadeSeen);
+        expect(seen.writes.length).toBe(2);
+        expect(seen.writes[1]! - seen.writes[0]!).toBeGreaterThan(3_500);
+        expect(seen.ends).toBe(2);
+        fs.writeFileSync(path.join(out, "glance.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", overMs: 900, layouts: after.LayoutCount! - before.LayoutCount!, scriptMs: Number((1000 * (after.ScriptDuration! - before.ScriptDuration!)).toFixed(2)), writesApartMs: Math.round(seen.writes[1]! - seen.writes[0]!) }, null, 2)}\n`);
+        expect(open.pageErrors).toEqual([]);
+      } finally { await open.context.close(); }
+
+      const reduced = await openFixture(browser, server.base, { width: 1440, height: 900 }, "dark", "en", "reduce");
+      try {
+        await settle(reduced.page, false, false);
+        for (let i = 0; i < 20; i += 1) { await reduced.page.mouse.move(300 + i * 50, 300 + i * 20); await reduced.page.waitForTimeout(80); }
+        expect(await reduced.page.locator(LAYER).evaluate((node) => [getComputedStyle(node).transform, getComputedStyle(node).transitionDuration])).toEqual(["none", "0s"]);
+        /* Off in this browser: nothing is mounted. */
+        await reduced.page.evaluate(() => localStorage.setItem("llv:board-shade:v1", "off"));
+        await reduced.page.reload();
+        await reduced.page.locator(".kb .card").locator("visible=true").first().waitFor({ timeout: 30_000 });
+        expect(await reduced.page.locator("[data-board-shade]").count()).toBe(0);
+      } finally { await reduced.context.close(); }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
+  browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_BOARD_SHADE_VIDEO === "1")("records the mouse take", async () => {
+    const server = await serve();
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [take, query] of [["mouse-empty", "?empty=board"], ["mouse-cards", ""]] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}${query}`, { width: 1440, height: 900 }, "dark", "uk");
+        const dir = path.join(out, `.frames-${take}`);
+        try {
+          await settle(page, take === "mouse-empty", false);
+          if (take === "mouse-cards") await foldSeat(page);
+          await page.evaluate(() => {
+            const arrow = document.createElement("div");
+            arrow.innerHTML = '<svg width="20" height="24" viewBox="0 0 20 24"><path d="M2 1v18l5-4 3 7 3-1-3-7h6z" fill="#fff" stroke="#000" stroke-width="1.2"/></svg>';
+            arrow.style.cssText = "position:fixed;left:0;top:0;z-index:99999;pointer-events:none";
+            document.body.append(arrow);
+            addEventListener("pointermove", (event) => { arrow.style.transform = `translate(${event.clientX}px, ${event.clientY}px)`; }, true);
+          });
+          const cdp = await context.newCDPSession(page);
+          const frames: Array<{ data: string; time: number }> = [];
+          cdp.on("Page.screencastFrame", (event) => {
+            frames.push({ data: event.data, time: event.metadata.timestamp ?? Date.now() / 1000 });
+            void cdp.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => undefined);
+          });
+          await cdp.send("Page.startScreencast", { format: "png", maxWidth: 1440, maxHeight: 900, everyNthFrame: 2 });
+          /* To the left and back to the right, each far enough apart for a glance to start, be held and end. */
+          const started = Date.now();
+          const route: Array<[number, number]> = [[900, 420], [320, 700], [420, 640], [1380, 160], [1300, 260], [330, 760]];
+          for (let leg = 1; Date.now() - started < 18_000; leg = leg % (route.length - 1) + 1) {
+            for (const [x, y] of pointerPath([route[leg - 1]!, route[leg]!], 1400, 24)) { await page.mouse.move(x, y); await page.waitForTimeout(20); }
+            await page.waitForTimeout(1_600);
+          }
+          await cdp.send("Page.stopScreencast");
+          fs.rmSync(dir, { recursive: true, force: true });
+          fs.mkdirSync(dir, { recursive: true });
+          frames.forEach((frame, index) => fs.writeFileSync(path.join(dir, `${String(index).padStart(4, "0")}.png`), Buffer.from(frame.data, "base64")));
+          fs.writeFileSync(path.join(dir, "frames.txt"), `${frames.map((frame, index) => `file '${String(index).padStart(4, "0")}.png'\nduration ${Math.max(0.001, (frames[index + 1]?.time ?? frame.time + 0.04) - frame.time)}`).join("\n")}\n`);
+          const encode = (filter: string, file: string) => execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", path.join(dir, "frames.txt"), "-vf", `${filter}fps=25`, "-t", "19", "-c:v", "libx264", "-crf", "10", "-preset", "slow", "-tune", "grain", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path.join(out, file)]);
+          encode("", `${take}.mp4`);
+          /* The same take with the darks lifted four times, to judge the movement itself. */
+          encode("lutrgb=r='min(val*4,255)':g='min(val*4,255)':b='min(val*4,255)',", `${take}-exposed-x4.mp4`);
+        } finally { await context.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+});

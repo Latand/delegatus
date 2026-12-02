@@ -867,7 +867,7 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
-      if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
+      if (pathname === "/brand/delegatus-mark.svg" || pathname === "/brand/delegatus-badge.svg") return new Response(Bun.file(`public${pathname}`), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
       return new Response(
@@ -2737,6 +2737,8 @@ const PLAN_FRAMES = [
 
 const SETTINGS_FRAMES: SettingsFrame[] = [
   /* The window. */
+  { surface: "window", name: "appearance", scene: "telegram-rest", section: "appearance", defining: "[data-board-shade-setting='true'] [role=switch]" },
+  { surface: "window", name: "appearance-off", scene: "telegram-rest", section: "appearance", steps: async (page) => page.locator("[data-board-shade-setting] [role=switch]").click(), defining: "[data-board-shade-setting='false'] [role=switch]" },
   { surface: "window", name: "from-menu", scene: "telegram-rest", steps: OPEN_MENU, defining: "[data-settings-title], [data-settings-section-row='general']" },
   { surface: "window", name: "keys-on-key", scene: "voice-file", steps: async (page) => page.evaluate(() => window.dispatchEvent(new CustomEvent("delegatus:open-keys", { detail: { key: "openai" } }))), defining: "[data-header-menu-page='keys'] [data-keys-row='openai']" },
   /* A feature the OpenAI key serves, opened from its row under «Keys»: its choices are rows of the page, with no box around them. */

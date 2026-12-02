@@ -130,7 +130,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: at rest, three cells an
   const settings = host.querySelector("[data-rail-menu-settings]")!;
   expect(settings.textContent).toContain(translate(lang, "headerMenu.settings"));
   expect(settings.querySelector("[data-memory-state]")!.textContent).toBe(translate(lang, "memoryState.short", { state: translate(lang, "memoryState.short.working") }));
-  expect(settings.textContent).toContain("10");
+  expect(settings.textContent).toContain("11");
   /* Nothing of the settings shows at rest, and no entry appears twice. */
   expect(host.querySelector("[data-rail-menu-agent-mapping]")).toBeNull();
   expect(host.querySelector("[data-rail-menu-memory]")).toBeNull();
@@ -144,10 +144,13 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: Settings closes the men
   expect(document.querySelector("[data-settings-window]")).toBeNull();
   await click(host.querySelector("[data-rail-menu-settings]"));
   expect(closed).toBe(1);
-  expect([...document.querySelectorAll("[data-settings-section-row]")].map((row) => row.getAttribute("data-settings-section-row"))).toEqual(["general", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"]);
+  expect([...document.querySelectorAll("[data-settings-section-row]")].map((row) => row.getAttribute("data-settings-section-row"))).toEqual(["general", "appearance", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"]);
   expect(section("general")!.getAttribute("aria-current")).toBe("page");
   expect(inWindow("[data-header-menu-language]")!.textContent).toContain(translate(lang, "rail.menuLanguage"));
   expect(inWindow("[data-header-menu-push]")).not.toBeNull();
+
+  await click(section("appearance"));
+  expect(inWindow("[data-board-shade-setting]")!.textContent).toContain(translate(lang, "settings.appearance.shade"));
 
   await click(section("memory"));
   expect(inWindow("[data-memory-state]")!.textContent).toBe(translate(lang, "memoryState.working", { count: 61 }));
@@ -349,7 +352,7 @@ test("phone: the General section holds sound, keep awake's place and Stop Delega
   await mountPhone();
   await click(document.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="settings"]'));
   const sheet = () => document.querySelector<HTMLElement>("[data-mobile2-sheet='settings']")!;
-  expect([...sheet().querySelectorAll("[data-settings-section-row]")].map((row) => row.getAttribute("data-settings-section-row"))).toEqual(["general", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"]);
+  expect([...sheet().querySelectorAll("[data-settings-section-row]")].map((row) => row.getAttribute("data-settings-section-row"))).toEqual(["general", "appearance", "memory", "keys", "roles", "dictation", "privacy", "telegram", "voice", "linked", "relay"]);
   await click(sheet().querySelector('[data-settings-section-row="general"]'));
   expect(sheet().textContent).toContain(translate("en", "mobile2.menu.sound"));
   await click(sheet().querySelector("[data-mobile2-menu-row='stop-all']"));
