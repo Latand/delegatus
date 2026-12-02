@@ -2467,7 +2467,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
   const execPath = process.execPath;
   const { CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS } = process.env;
   const ledger = path.join(box.root, "privacy-wait");
-  const acquireSlot = capability === 3 ? installedPrivacyAdmission(path.join(process.cwd(), "scripts")) : undefined;
+  const acquireSlot = capability === 3 ? installedPrivacyAdmission() : undefined;
   let owner: PublicationPrivacySlot | undefined;
   let watcher: fs.FSWatcher | undefined;
   let observedWait = false;

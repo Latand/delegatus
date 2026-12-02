@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { createRequire } from "node:module";
 import path from "node:path";
 
 /** One publication owns one handoff. No credential is written here. */
@@ -11,14 +10,19 @@ export const PRIVACY_SLOT_UNAVAILABLE = "privacy publication slot unavailable";
 export interface PublicationPrivacySlot { fd: number; release(): void }
 type AcquirePrivacySlot = (env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<PublicationPrivacySlot>;
 
-/** Older installations run the same scan directly. Resolve only the installed
- * helper here, never a module supplied by the shipment or candidate checkout. */
-export function installedPrivacyAdmission(scriptsDirectory: string): AcquirePrivacySlot | undefined {
-  const file = path.join(scriptsDirectory, "privacy-publication-slot.ts");
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
-  const { acquirePrivacyPublicationSlot } = createRequire(file)(file);
-  if (typeof acquirePrivacyPublicationSlot !== "function") throw new Error(PRIVACY_SLOT_UNAVAILABLE);
-  return acquirePrivacyPublicationSlot;
+/** A literal optional dependency lets the packaged runner and Viewer include
+ * their own helper. Older installations run the same scan directly. */
+export function installedPrivacyAdmission(): AcquirePrivacySlot | undefined {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- A static import would prevent older gates from loading.
+    const slot = require("../../../scripts/privacy-publication-slot") as { acquirePrivacyPublicationSlot?: AcquirePrivacySlot };
+    if (typeof slot.acquirePrivacyPublicationSlot !== "function") throw new Error(PRIVACY_SLOT_UNAVAILABLE);
+    return slot.acquirePrivacyPublicationSlot;
+  } catch (error) {
+    const cause = error as NodeJS.ErrnoException;
+    if (cause.code === "MODULE_NOT_FOUND" && cause.message.startsWith("Cannot find module '../../../scripts/privacy-publication-slot'")) return;
+    throw error;
+  }
 }
 
 /** Read a declaration without executing an older gate's unknown arguments. */

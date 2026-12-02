@@ -2864,7 +2864,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
       }
       // An older or failed gate cannot turn an exit code into a check receipt.
       const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission")
-        ? installedPrivacyAdmission(path.dirname(canonicalGate)) : undefined;
+        ? installedPrivacyAdmission() : undefined;
       const binding = publicationCheckBinding(pushEnv);
       // Claim preparation's single-use result while fresh. Only an admitted
       // operation issues a transport receipt, with its own 60-second lifetime.

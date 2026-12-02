@@ -386,7 +386,7 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
   const budget = scanBudgetMs(env);
   let slot;
   if (tree.kind === "git" && env.CI === undefined) {
-    try { slot = await installedPrivacyAdmission(path.resolve(import.meta.dir, ".."))?.(asProcessEnv(env), signal); }
+    try { slot = await installedPrivacyAdmission()?.(asProcessEnv(env), signal); }
     catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
   }
   let verdict: ScanVerdict;
