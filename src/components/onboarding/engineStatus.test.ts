@@ -126,3 +126,22 @@ test("Antigravity: signed in when recorded on an installed agy, absent when miss
   /* The read ended with no answer: nothing says whether agy is there. */
   expect(antigravityEngineStatus({ auth: "unknown", loaded: true }, null)).toEqual({ connected: false, unknown: "failed", account: null });
 });
+
+/* The operator measured five seconds for this read. A read slower than that, inside the store's ten-second deadline, stays
+   not known for its whole wait (no «not connected», nothing absent) and then lands as what it found. Real time, on purpose:
+   the deadline is the store's own timer. */
+test("a read that takes more than five seconds stays not known for the whole wait, then lands connected", async () => {
+  let land!: (response: Response) => void;
+  const store = storeOver((_url, init) => new Promise<Response>((resolve, reject) => {
+    land = resolve;
+    init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+  }));
+  const reading = store.refresh();
+  await new Promise((resolve) => setTimeout(resolve, 5_500));
+  const waiting = engineStatus(store.getSnapshot(), null);
+  expect(waiting).toEqual({ connected: false, unknown: "loading", account: null });
+  expect(engineAbsent(waiting)).toBe(false);
+  land(answer({ active: "main", cli: "found", accounts: [operatorAccount("main", "idle", 100), operatorAccount("backup", "idle", 99)] }));
+  expect(await reading).toBe(true);
+  expect(engineStatus(store.getSnapshot(), store.getSnapshot().cli ?? null).connected).toBe(true);
+}, 20_000);
