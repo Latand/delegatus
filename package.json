@@ -1,6 +1,6 @@
 {
   "name": "delegatus-cli",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "bin": {
     "delegatus": "bin/cli.mjs",
     "dlg": "bin/cli.mjs",
@@ -66,7 +66,7 @@
     "react-dom": "19.2.8",
     "saxes": "6.0.0",
     "sharp": "0.35.5",
-    "ws": "8.21.0",
+    "ws": "8.23.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -115,7 +115,9 @@
   "license": "MIT",
   "overrides": {
     "body-parser": "^2.4.0",
-    "fast-uri": "^3.1.6"
+    "fast-uri": "^3.1.6",
+    "cross-spawn": "7.1.0",
+    "tar": "8.0.0"
   },
   "patchedDependencies": {
     "braces@3.0.3": "patches/braces-3.0.3.patch"
