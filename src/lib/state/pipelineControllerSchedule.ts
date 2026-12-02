@@ -68,8 +68,14 @@ export type PipelineTickWork = { row_key: string; row_order: number; generation:
 
 /** Reserve capacity for the fair walk even under continuous dirty writes.
  * It also covers runtime/account events that do not write a pipeline row. */
-export function selectPipelineTickWork(db: Database, now: number, excluded: readonly string[], limit: number): PipelineTickWork[] {
+export function selectPipelineTickWork(db: Database, now: number, excluded: readonly string[], limit: number, preferred: readonly string[] = []): PipelineTickWork[] {
   if (!Number.isInteger(limit) || limit < 1 || limit > 4) throw new Error("invalid controller lane budget");
+  if (preferred.length) {
+    const byId = db.query<PipelineTickWork, [string]>("SELECT * FROM pipeline_tick_work WHERE row_key=?");
+    const ready = [...new Set(preferred)].filter(id => !excluded.includes(id)).flatMap(id => byId.get(id) ?? []).slice(0, limit);
+    if (ready.length === limit) return ready;
+    return [...ready, ...selectPipelineTickWork(db, now, [...excluded, ...ready.map(row => row.row_key)], limit - ready.length)];
+  }
   const cursor = db.query<{ row_order: number; row_key: string; dirty: number | null }, []>(`
     SELECT cursor.row_order,cursor.row_key,work.dirty FROM pipeline_tick_cursor cursor
     LEFT JOIN pipeline_tick_work work ON work.row_key=cursor.row_key

@@ -39,6 +39,8 @@ test.each([100, 50_000])("due selection seeks past the cursor without statistics
     expect(selectPipelineTickWork(traced, 130, [], 4).map(row => row.row_key)).toEqual([
       `due-${size - 2}`, `due-${size - 1}`, "due-0", "dirty-peer",
     ]);
+    expect(selectPipelineTickWork(db, 130, ["due-2"], 3, ["missing", "due-2", "due-4", "due-3"]).map(row => row.row_key))
+      .toEqual(["due-4", "due-3", `due-${size - 2}`]);
     expect(duePlans).toEqual(expect.arrayContaining([expect.stringMatching(/SEARCH .*pipeline_tick_clean_due .*\(due_at,row_order,row_key\)>/)]));
     expect(duePlans.some(detail => /TEMP B-TREE|pipeline_tick_dirty|SCAN pipeline_tick_work/.test(detail))).toBe(false);
   } finally {

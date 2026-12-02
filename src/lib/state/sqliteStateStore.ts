@@ -2509,8 +2509,8 @@ export class SqliteStateCollection<T> {
     return rows;
   }
 
-  pipelineTickWork(now: number, excluded: readonly string[], limit = 4): PipelineTickWork[] {
-    return selectPipelineTickWork(sharedStateReadonlyDatabase(this.filename), now, excluded, limit);
+  pipelineTickWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []): PipelineTickWork[] {
+    return selectPipelineTickWork(sharedStateReadonlyDatabase(this.filename), now, excluded, limit, preferred);
   }
 
   dueExcludedProvisioning(now: number, excluded: readonly string[]): PipelineTickWork | null {

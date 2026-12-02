@@ -174,7 +174,7 @@ test("a publication startup read failure releases settlement custody before retr
   expect(recovered.spawns).toHaveLength(0);
 }, 120_000);
 
-test.each(["retry-stage", "publish", "publish-head", "custody", "custody-head"] as const)("explicit publication recovery renews admission across immediate polls and restart: %s", async action => {
+test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-head", "custody", "custody-head"] as const)("legacy capacity parks re-reserve the passed head across immediate polls and restart: %s", async action => {
   const h = harness();
   const publisher = publishHarness(h);
   h.ports.now = () => "2026-10-29T08:00:00.000Z";
@@ -187,34 +187,45 @@ test.each(["retry-stage", "publish", "publish-head", "custody", "custody-head"] 
   reported.cursor!.state = "committing";
   Object.assign(reported.runs[0]!.attempts[0]!, { state: "committing", verdict: { status: "pass" } });
   savePipelines([reported]);
-  let now = Date.parse("2026-10-29T12:00:00.000Z");
+  const now = Date.parse("2026-10-29T12:00:00.000Z");
   const first = await restartedTick(new Date(now).toISOString(), "publication-block", undefined, lane.id);
-  expect(first.lane.state).toBe("running");
-  expect(first.lane.runs[0]!.attempts[0]!.settlementAdmissionRetry).toEqual({ failures: 0, retryAt: new Date(now).toISOString() });
-  for (const delay of [0, 60_000, 5 * 60_000, 15 * 60_000]) {
-    now += 15 * 60_000 + delay;
-    await restartedTick(new Date(now).toISOString(), "publication-block", undefined, lane.id);
+  const parked = first.lane;
+  expect(parked.state).toBe("running");
+  expect(parked.stateDetail).toContain("publication pool since");
+  const oldOperation = parked.delivery!.operation!;
+  expect(oldOperation.state).toBe("pending");
+  if (action !== "custody") {
+    oldOperation.state = "settled";
+    oldOperation.result = { ok: false, error: "publication admission superseded by the passed-stage settlement decision" };
   }
-  const parked = loadPipelines()[0]!;
-  expect(parked.state).toBe("needs_decision");
+  parked.runs[0]!.attempts[0]!.settlementAdmissionRetry = { retryAt: new Date(now).toISOString(), failures: 3 };
+  parked.state = action === "legacy-running" ? "running" : "needs_decision";
+  parked.stateDetail = "publishing the passed stage: no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
   if (action.startsWith("custody")) {
     parked.stateDetail = "settling the stage push: stage custody requires reconciliation";
     parked.runs[0]!.attempts[0]!.state = "needs_decision";
-    savePipelines([parked]);
   }
-  const oldOperation = parked.delivery!.operation!;
+  savePipelines([parked]);
   const oldReport = parked.runs[0]!.attempts[0]!.report;
   publisher.setLocalHead(parked.lastPassedCommit); publisher.setDirty(false);
   const manualAt = new Date(now + 24 * 60 * 60_000).toISOString();
   h.ports.now = () => manualAt;
   const request = action === "retry-stage" ? { action: "retry-stage" as const }
     : { action: "publish" as const, ...(action.endsWith("head") ? { acceptedSha: parked.lastPassedCommit } : {}) };
-  expect((await engineModule.patchPipeline(lane.id, request, h.ports)).error).toBeUndefined();
+  const automatic = action === "automatic" || action === "legacy-running";
+  if (!automatic) expect((await engineModule.patchPipeline(lane.id, request, h.ports)).error).toBeUndefined();
+  if (action === "custody") expect(loadPipelines()[0]!.delivery!.operation).toMatchObject({
+    id: oldOperation.id, state: "settled", result: { ok: false, outcome: "superseded" } });
   let reservation: string | undefined;
   for (let poll = 0; poll < 2; poll++) {
     const waiting = await restartedTick(manualAt, "publication-block", undefined, lane.id);
     expect(waiting.lane.state, waiting.lane.stateDetail ?? undefined).toBe("running");
-    expect(waiting.lane.runs[0]!.attempts[0]!.settlementAdmissionRetry).toEqual({ failures: 0, retryAt: manualAt });
+    expect(waiting.lane.stateDetail).toBe(`passed-stage handoff waiting for the publication pool since ${manualAt}`);
+    if (automatic || action === "custody") {
+      expect(waiting.lane.publicationRecovery?.[oldOperation.sha]?.history).toContainEqual(expect.objectContaining({
+        operationId: oldOperation.id, cause: "superseded", retryAt: null }));
+      expect(waiting.lane.runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
+    }
     reservation ??= waiting.lane.delivery!.operation!.id;
     expect(reservation).not.toBe(oldOperation.id);
     expect(waiting.lane.delivery!.operation!.id).toBe(reservation);
@@ -239,8 +250,7 @@ test.each(["retry-stage", "publish", "publish-head", "custody", "custody-head"] 
   expect(after.publicationOrder).toHaveLength(0);
 }, 240_000);
 
-test.each(["settles", "exhausts"] as const)("settlement admission survives process restarts: %s", async outcome => {
-  const exhausted = outcome === "exhausts";
+test("settlement capacity retains the passed attempt across controller restarts", async () => {
   const h = harness();
   await create(h.ports, BUILD_ONLY as never);
   await tickPipelines([], h.ports); await tickPipelines([], h.ports);
@@ -257,30 +267,11 @@ test.each(["settles", "exhausts"] as const)("settlement admission survives proce
     expect(retry.lane.lastPassedCommit).toBe(lane.lastPassedCommit);
     expect(retry.spawns).toHaveLength(0);
   }
-  now += exhausted ? 30 * 60_000 : 15 * 60_000;
-  const final = await restartedTick(new Date(now).toISOString(), exhausted ? "settlement-block" : "settlement-free");
-  expect(final.lane.state).toBe(exhausted ? "needs_decision" : "completed");
-  if (exhausted) expect(final.lane.stateDetail).toContain("after 3 automatic retries");
-  expect(final.spawns).toHaveLength(0);
-  expect(final.lane.runs[0]!.attempts).toHaveLength(1);
+  const waiting = await restartedTick(new Date(now + 24 * 60 * 60_000).toISOString(), "settlement-block");
+  expect(waiting.lane.state).toBe("running");
+  expect(waiting.lane.stateDetail).toBe("passed-stage handoff waiting for the settlement pool since 2026-10-29T08:48:00.000Z");
   const after = await restartedTick(new Date(now + 24 * 60 * 60_000).toISOString(), "settlement-free");
-  expect(after.lane.state).toBe(exhausted ? "needs_decision" : "completed");
+  expect(after.lane.state).toBe("completed");
+  expect(after.lane.runs[0]!.attempts).toHaveLength(1);
   expect(after.spawns).toHaveLength(0);
-  if (exhausted) {
-    const manualAt = new Date(now + 24 * 60 * 60_000).toISOString();
-    const ports = { ...h.ports, now: () => manualAt };
-    expect((await engineModule.patchPipeline(lane.id, { action: "retry-stage" }, ports)).error).toBeUndefined();
-    for (let poll = 0; poll < 2; poll++) {
-      const waiting = await restartedTick(manualAt, "settlement-block");
-      expect(waiting.lane.state).toBe("running");
-      expect(waiting.lane.runs[0]!.attempts[0]!.settlementAdmissionRetry).toEqual({ failures: 0, retryAt: manualAt });
-      expect(waiting.lane.lastPassedCommit).toBe(lane.lastPassedCommit);
-      expect(waiting.lane.runs[0]!.attempts).toHaveLength(1);
-      expect(waiting.spawns).toHaveLength(0);
-    }
-    const resumed = await restartedTick(manualAt, "settlement-free");
-    expect(resumed.lane.state).toBe("completed");
-    expect(resumed.lane.runs[0]!.attempts).toHaveLength(1);
-    expect(resumed.spawns).toHaveLength(0);
-  }
 }, 240_000);

@@ -8,7 +8,7 @@ import { assertOperationLease, awaitLeasedOperation, currentOperationLease } fro
 import type { FileEntry } from "@/lib/types";
 import { admitQueuedPipelineCreations } from "./creationQueue";
 import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engine";
-import { pipelineControllerJobLanes, reportProvisioningPhase, takePipelineControllerJobChanges } from "./controllerJobs";
+import { pipelineControllerJobLanes, reportProvisioningPhase, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
 import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, reconcileExcludedProvisioning } from "./provisioningJob";
@@ -24,6 +24,7 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
  * fair cursor also observes host/account events without a pipeline write. */
 export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
+  let grants: ReturnType<typeof takeControllerCapacityGrants> = [];
   const pass = awaitLeasedOperation("pipelines.controller-schedule", () => withViewerOperation("pipelines.controller-schedule", async () => {
     // Let the caller's reader work finish its turn before scheduler admission.
     // Capture changes, deadlines and ownership only after this checkpoint.
@@ -33,7 +34,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
     const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now, excluded, slot ? 3 : 4));
+    grants = takeControllerCapacityGrants(excluded);
+    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now, excluded, slot ? 3 : 4, grants.map(grant => grant.id)));
     if (!slot && !work.length) return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
     let changed = jobChanged || admitted.length > 0;
     const ports = suppliedPorts ?? defaultPipelinePorts();
@@ -119,7 +121,11 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     return { changed, pendingWork: pending.length,
       readyWork: await awaitLeasedOperation("pipelineControllerReady", async () =>
         await pipelineControllerReady(now, pending) || Boolean(await selectExcludedProvisioning(now, pending))) };
-  })).catch(error => {
+  })).finally(() => {
+    // A selected settlement may still be preparing its publication handoff.
+    // Return unused grants even if selection failed or the row disappeared.
+    for (const grant of grants) void waitForPipelineControllerJob(grant.id, "settlement").finally(grant.release);
+  }).catch(error => {
     if (error instanceof StateSnapshotChangedError) return { changed: false, pendingWork: pendingLanes().length, readyWork: true };
     if (!(error instanceof PipelineStoreError)) throw error;
     console.error("[pipelines] skipping tick; registry unreadable", error);
