@@ -241,10 +241,19 @@ async function committed() {
   if (!row.base) throw new ProfileError("no_commit", 409);
   const repo = new ProfileRepository(row.profileId);
   const settled = await settle(repo, row);
-  return { repo, head: settled.base! };
+  return { repo, head: settled.base!, binding: settled };
 }
 export async function profileHistory(cursor: string | null) {
   const { repo, head } = await committed();
   return repo.historyPage(head, cursor);
 }
 export async function exportProfile() { return (await committed()).repo.bundle(); }
+
+// The binding is the authority for the private destination when remote storage is configured.
+export async function publicationSource() {
+  const { repo, head, binding } = await committed();
+  const storage: { kind: string; url?: string } = binding.storage;
+  if (storage.kind !== "local" && !storage.url) throw new ProfileError("invalid_binding", 500);
+  return { repo, head, profileId: binding.profileId, generation: binding.generation,
+    excluded: binding.excluded, privateRemotes: [...new Set([...(storage.url ? [storage.url] : []), ...await repo.remoteUrls()])] };
+}
