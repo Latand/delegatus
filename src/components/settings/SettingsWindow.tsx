@@ -396,7 +396,7 @@ export function SettingsWindowHost({ project }: { project: string | null }) {
   useEffect(() => {
     let was = nav.getState().sheet;
     return nav.subscribe(() => {
-      const state = nav.getState() as { sheet: string | null; motion?: string };
+      const state = nav.getState();
       const before = was;
       was = state.sheet;
       if (state.sheet === "settings") { closing.current = false; return; }
