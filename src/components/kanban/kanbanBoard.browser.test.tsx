@@ -23117,6 +23117,109 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /* The orchestrators' order (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on a linked
+     machine. Ticking seats come first, the shortest interval first and, at one interval, the most recently active;
+     the seats with no active tick follow by recent activity. Every ticking seat shows without «All N». */
+  const ORDER_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-order");
+  const ORDER_NAMES = ["delegatus", "forge-api", "shop-web", "atlas-docs", "ledger", "billing", "repo-mobile", "search-index", "notes-sync"];
+  const ORDER_TICKING = 5;
+  browserTest("the orchestrators: ticking seats first by interval then recent activity, all of them shown, the rest by activity", async () => {
+    const work = path.resolve(".artifacts/legatus-order-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(ORDER_OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [1440, 1000, 768] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=order&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          const settingsReads: string[] = [];
+          page.on("request", (request) => { if (request.url().includes("/api/monitor/seat-tick/settings")) settingsReads.push(new URL(request.url()).searchParams.get("project") ?? ""); });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-grid] [data-legatus-card]", { timeout: 20_000 });
+          await page.waitForTimeout(1_000);
+          /* What the board made before the screen opened is not the cards' doing. */
+          settingsReads.length = 0;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          const read = () => page.evaluate(() => {
+            const grid = document.querySelector<HTMLElement>("[data-legatus-grid]")!;
+            const list = grid.querySelector<HTMLElement>(".grid")!;
+            const cards = [...grid.querySelectorAll<HTMLElement>("[data-legatus-card]")];
+            const boxes = cards.map((card) => card.getBoundingClientRect());
+            return {
+              names: cards.map((card) => card.querySelector("[data-legatus-card-name]")?.textContent ?? ""),
+              faces: cards.map((card) => card.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? "remote"),
+              columns: getComputedStyle(list).gridTemplateColumns.split(" ").length,
+              button: grid.querySelector("[data-legatus-grid-all]")?.textContent?.trim() ?? null,
+              total: Number(grid.getAttribute("data-legatus-grid")),
+              overlap: boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5)),
+              outside: boxes.some((box) => box.left < -0.5 || box.right > innerWidth + 0.5),
+              cut: cards.flatMap((card) => [...card.querySelectorAll<HTMLElement>("*")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5 && node.getAttribute("title") !== node.textContent).map((node) => node.textContent ?? "")),
+            };
+          });
+          const closed = await read();
+          const shownCount = Math.max(ORDER_TICKING, closed.columns);
+          readings[`${name}-closed`] = closed;
+          if (JSON.stringify(closed.names) !== JSON.stringify(ORDER_NAMES.slice(0, shownCount))) fail(`closed order ${JSON.stringify(closed.names)}`);
+          const more = ORDER_NAMES.length - shownCount;
+          if (more > 0 && closed.button !== translate(lang, "legatus.grid.all", { count: ORDER_NAMES.length, more })) fail(`button «${closed.button}» for ${more} more`);
+          if (more <= 0 && closed.button !== null) fail(`a button «${closed.button}» with nothing left to show`);
+          const tickingFaces = new Set(closed.faces.slice(0, ORDER_TICKING));
+          if (tickingFaces.size < 3) fail(`the ticking seats show one face ${JSON.stringify(closed.faces)}`);
+          if (closed.overlap || closed.outside || closed.cut.length) fail(`cards overlap, leave the window or cut text ${JSON.stringify({ overlap: closed.overlap, outside: closed.outside, cut: closed.cut })}`);
+          await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await page.screenshot({ path: path.join(ORDER_OUT, `${name}-closed.png`) });
+          if (more > 0) {
+            await page.click("[data-legatus-grid-all]");
+            await page.waitForTimeout(300);
+            const all = await read();
+            readings[`${name}-all`] = all;
+            if (JSON.stringify(all.names) !== JSON.stringify(ORDER_NAMES)) fail(`full order ${JSON.stringify(all.names)}`);
+            const faces = all.faces.slice(ORDER_TICKING, ORDER_TICKING + 3).filter((face) => face !== "remote");
+            if (new Set(faces).size !== 1 || tickingFaces.has(faces[0]!)) fail(`the seats with the tick off do not read alike ${JSON.stringify(all.faces)}`);
+            if (all.overlap || all.outside || all.cut.length) fail(`the full grid overlaps, leaves the window or cuts text ${JSON.stringify({ overlap: all.overlap, outside: all.outside, cut: all.cut })}`);
+            await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all.png`) });
+            /* A card's menu opened in the full grid holds it, and «Fewer» stays under the cards. */
+            await page.locator("[data-legatus-grid-all]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+            await page.locator("[data-legatus-card] [data-legatus-card-menu]").last().click();
+            await page.waitForSelector('[role="menu"]', { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const held = await read();
+            readings[`${name}-all-menu`] = held;
+            if (JSON.stringify(held.names) !== JSON.stringify(ORDER_NAMES)) fail(`order under an open menu ${JSON.stringify(held.names)}`);
+            if (held.button !== translate(lang, "legatus.grid.fewer")) fail(`button under an open menu «${held.button}»`);
+            const reached = await page.locator("[data-legatus-grid-all]").evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              return box.bottom <= innerHeight + 0.5 && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+            }).catch(() => false);
+            if (!reached) fail("«Fewer» is not on screen under an open menu");
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all-menu.png`) });
+            await page.keyboard.press("Escape");
+          }
+          /* Opening the screen and waiting makes no settings request for any card. */
+          await page.waitForTimeout(1_500);
+          const perCard = settingsReads.filter((project) => ORDER_NAMES.includes(project));
+          readings[`${name}-requests`] = { settingsReads };
+          if (perCard.length) fail(`${perCard.length} per-card settings reads ${JSON.stringify(perCard)}`);
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(ORDER_OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 });
 
 describe("attention auto resolve", () => {
@@ -53141,4 +53244,201 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, schemeRequests, readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 3_600_000);
+});
+
+describe("relay target project choice in the relay card", () => {
+  browserTest("a target's project select, its change confirmation and its refused save at 390, 768 and 1440, light and dark, en and uk", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-project");
+    fs.mkdirSync(out, { recursive: true });
+    const assetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-project-browser-"));
+    const server = await serveEvidenceFixture(assetRoot);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    // Invented projects and bots per language; a long project name tests the select's width.
+    const names = {
+      uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+      en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
+        targets: ["Support bot", "Sales bot", "Old bot"] },
+    } as const;
+    const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
+      .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const { lang, width, scheme } of combos) {
+        const phone = width <= 440;
+        const context = await browser.newContext({
+          viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
+          timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}),
+        });
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", error => errors.push(error.message));
+        try {
+          await page.clock.install({ time: new Date("2026-12-02T08:00:00.000Z") });
+          await context.addInitScript(({ lang, words }) => {
+            localStorage.setItem("llv_lang", lang);
+            const projects = [
+              { project: "repo-atlas", label: words.atlas },
+              { project: "repo-beacon", label: words.beacon },
+            ];
+            const settings: Record<string, { project: string | null; grantStatus: string }> = {
+              unset: { project: null, grantStatus: "none" },
+              granted: { project: "repo-atlas", grantStatus: "active" },
+              retired: { project: "repo-retired", grantStatus: "suspended" },
+            };
+            const target = (id: string, name: string) => ({
+              id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
+              model: "opus", effort: null, concurrency: 1, hardCapMinutes: 30, ...settings[id],
+            });
+            const relay = {
+              id: "relay", origin: "https://relay.example", name: words.relay, description: "",
+              owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
+              pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+            };
+            const writes: string[] = [];
+            let refusing = false;
+            const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+            const relayFetch = (url: URL, init?: RequestInit): Response | null => {
+              const method = (init?.method ?? "GET").toUpperCase();
+              if (url.pathname === "/api/accounts") return json({
+                claude: { active: "main", accounts: [{ id: "main", label: "Account A", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }] },
+                codex: { active: "", accounts: [] },
+              });
+              if (!url.pathname.startsWith("/api/external-relay")) return null;
+              if (method !== "GET") { writes.push(`${method} ${url.pathname} ${String(init?.body ?? "")}`); return refusing ? json({ error: "refused_here" }, 400) : json({ relay }); }
+              if (url.pathname === "/api/external-relay") return json({ relays: [relay], pending: [], projects,
+                status: [{ id: "relay", state: { state: "polling" }, running: {} }] });
+              if (url.pathname === "/api/external-relay/known") return json({ known: [] });
+              if (url.pathname === "/api/external-relay/trusted-requesters") {
+                const id = url.searchParams.get("target") ?? "";
+                const own = relay.targets.find(item => item.id === id)!;
+                const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
+                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
+                  entries, pending: null, otherSession: null, history: [] });
+              }
+              return json({ error: "not_found" }, 404);
+            };
+            let fetcher = window.fetch;
+            Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+              fetcher = (async (input: RequestInfo | URL, init?: RequestInit) =>
+                relayFetch(new URL(String(input), location.origin), init) ?? next(input, init)) as typeof fetch;
+            } });
+            Object.assign(window, { relayProjectWrites: () => writes, relayProjectRefuse: (next: boolean) => { refusing = next; } });
+          }, { lang, words: names[lang] });
+          await page.goto(server.base);
+          await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
+          await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
+          const open = async (id: string) => {
+            const row = card.locator(`[data-external-relay-target='${id}']`);
+            const fold = row.locator("[data-external-relay-target-fold]");
+            if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
+            await row.locator("[data-trusted-requesters]").waitFor();
+            return row;
+          };
+          const writes = () => page.evaluate(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites());
+          /** Every line of the element's text is on the screen and is what a pointer there would hit. */
+          const wholeOnScreen = (target: Locator) => target.evaluate(element => {
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            const rects: DOMRect[] = [];
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              rects.push(...range.getClientRects());
+            }
+            const hidden = rects.filter(rect => rect.left < -0.5 || rect.top < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5
+              || [[rect.left + 1, rect.top + 1], [rect.right - 1, rect.bottom - 1], [rect.left + rect.width / 2, rect.top + rect.height / 2]]
+                .some(([x, y]) => !element.contains(document.elementFromPoint(x!, y!))));
+            const box = element.getBoundingClientRect();
+            return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
+          });
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+            const row = await open(id);
+            const select = row.locator("[data-external-relay-project]");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
+              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
+            // No caption: the trusted requesters follow the project row directly.
+            expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
+            await row.scrollIntoViewIfNeeded();
+            const geometry = await row.evaluate((element, phone) => {
+              const viewport = document.documentElement.clientWidth;
+              const controls = [...element.querySelectorAll<HTMLElement>("button, a, input, select")].filter(node => node.getClientRects().length > 0 && !node.hidden);
+              const defects = controls.flatMap(node => {
+                const box = node.getBoundingClientRect();
+                const name = Object.keys(node.dataset)[0] ?? node.getAttribute("aria-label") ?? node.tagName.toLowerCase();
+                const outside = box.left < -0.5 || box.right > viewport + 0.5;
+                const short = phone && box.height < 44 && node.tagName === "SELECT";
+                return outside || short ? [{ name, outside, short }] : [];
+              });
+              const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
+                && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
+              const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+                labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
+            }, phone);
+            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            const file = `${lang}-${width}-${scheme}-${state}.png`;
+            await row.screenshot({ path: path.join(out, file) });
+            readings.push({ lang, width, scheme, state, file, ...geometry });
+          }
+          // A target with active grants asks at the moment of the change, and Cancel writes nothing.
+          const granted = await open("granted");
+          const grantedSelect = granted.locator("[data-external-relay-project]");
+          await grantedSelect.evaluate(node => node.scrollIntoView({ block: "center" }));
+          await grantedSelect.selectOption("repo-beacon");
+          const confirm = granted.locator("[data-external-relay-project-confirm]");
+          await confirm.waitFor();
+          const confirmReading = await wholeOnScreen(confirm);
+          expect(confirmReading).toMatchObject({ hidden: 0 });
+          if (phone) for (const button of await confirm.locator("button").all()) expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-confirm.png`) });
+          readings.push({ lang, width, scheme, state: "confirm", ...confirmReading });
+          const cancel = confirm.locator("[data-external-relay-project-cancel]");
+          await (phone ? cancel.tap() : cancel.click());
+          expect(await confirm.count()).toBe(0);
+          expect(await grantedSelect.inputValue()).toBe("repo-atlas");
+          expect(await writes()).toEqual([]);
+          // A refused save, with the select as low as the dialog scrolls: the whole message stands under it, on the screen.
+          const unsetRow = await open("unset");
+          const unsetSelect = unsetRow.locator("[data-external-relay-project]");
+          await unsetSelect.evaluate(node => node.scrollIntoView({ block: "end" }));
+          const selectAt = await unsetSelect.evaluate(node => ({ bottom: Math.round(node.getBoundingClientRect().bottom), viewport: innerHeight }));
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(true));
+          await unsetSelect.selectOption("repo-atlas");
+          const refusal = unsetRow.locator("[data-external-relay-target-refusal]");
+          await refusal.waitFor();
+          expect(await refusal.innerText()).toBe(translate(lang, "externalRelay.error.refusedHere"));
+          expect(await unsetSelect.inputValue()).toBe("");
+          expect(await refusal.evaluate(node => node.previousElementSibling?.querySelector("[data-external-relay-project]") !== null)).toBe(true);
+          expect(await card.getByRole("alert").count()).toBe(1);
+          const refusalReading = await wholeOnScreen(refusal);
+          expect(refusalReading).toMatchObject({ hidden: 0 });
+          const gap = await refusal.evaluate(node => Math.round(node.getBoundingClientRect().top - node.previousElementSibling!.getBoundingClientRect().bottom));
+          expect(gap).toBeLessThanOrEqual(8);
+          await page.screenshot({ path: path.join(out, `${lang}-${width}-${scheme}-failed.png`) });
+          readings.push({ lang, width, scheme, state: "failed", selectBottomBefore: selectAt.bottom, gap, ...refusalReading });
+          // Choosing again writes through the existing settings route and takes the message away.
+          await page.evaluate(() => (window as unknown as { relayProjectRefuse(next: boolean): void }).relayProjectRefuse(false));
+          await unsetSelect.selectOption("repo-atlas");
+          await page.waitForFunction(() => !document.querySelector("[data-external-relay-target-refusal]"), undefined, { timeout: 10_000 });
+          const write = 'PATCH /api/external-relay/relays/relay {"target":{"id":"unset","project":"repo-atlas"}}';
+          expect(await writes()).toEqual([write, write]);
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally {
+      await browser.close();
+      sockets.close();
+      server.stop();
+      fs.rmSync(assetRoot, { recursive: true, force: true });
+    }
+  }, 300_000);
 });

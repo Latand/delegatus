@@ -30,6 +30,8 @@ import { spawnNoticeFinalMessage, transcriptErrorFromRecords } from "@/lib/spawn
 import { scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
 import { ownerRelayAuthorized, ownerRelayHandoffOutcome } from "./ownerAuthority";
+import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from "./ownerProjectQuestion";
+import type { RelayLanguage } from "./spokenProjects";
 import { noteRelayOutcome } from "./activity";
 import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer } from "./protocol";
 import type { OwnerInstruction } from "./profile";
@@ -419,31 +421,47 @@ function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerIn
   return ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
 }
 
-function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, receipt: ReturnType<typeof ownerRelayHandoffOutcome>) {
-  const ukrainian = /[а-яіїєґ]/iu.test(owner.requestText || owner.text);
-  const reply = (uk: string, en: string) => ownerAnswer(ukrainian ? uk : en, request, owner, [], false, null);
-  if (receipt?.status === "accepted") return reply("Delegatus прийняв запит для передачі оркестратору проєкту.", "Delegatus accepted the request for delivery to the project seat.");
-  if (receipt?.status === "uncertain") return reply("Не вдалося підтвердити доставку запиту оркестратору.", "Delivery to the project seat could not be confirmed.");
-  if (!receipt) return reply("Спроба передачі завершилася без квитанції від Delegatus.", "The handoff attempt ended without a receipt from Delegatus.");
+function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, receipt: ReturnType<typeof ownerRelayHandoffOutcome>, relayId: string | null) {
+  const language = ownerRequestLanguage(request, owner);
+  const reply = (text: Record<RelayLanguage, string>) => ownerAnswer(text[language], request, owner, [], false, null);
+  if (receipt?.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
+    ru: "Delegatus принял запрос для передачи оркестратору проекта.", en: "Delegatus accepted the request for delivery to the project seat." });
+  if (receipt?.status === "uncertain") return reply({ uk: "Не вдалося підтвердити доставку запиту оркестратору.",
+    ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
+  if (!receipt) return reply({ uk: "Спроба передачі завершилася без квитанції від Delegatus.",
+    ru: "Попытка передачи завершилась без квитанции от Delegatus.", en: "The handoff attempt ended without a receipt from Delegatus." });
   switch (receipt.code) {
     case "project_required":
     case "ambiguous_project":
-      return reply("Запит не передано. Уточніть, якому проєкту його надіслати.", "Handoff failed. Which project should receive the request?");
-    case "unknown_project":
-      return reply("Запит не передано. Не вдалося знайти призначеного оркестратора для цього проєкту.", "Handoff failed because Delegatus could not find a designated seat for that project.");
+    case "unknown_project": {
+      // The question this turn left lets the owner answer with just the project.
+      const question = relayId ? projectQuestionFor(relayId, request) : null;
+      if (question) return ownerAnswer(projectQuestionText(question, language), request, owner, [], false, null);
+      if (receipt.code === "unknown_project") return reply({ uk: "Запит не передано. Не вдалося знайти призначеного оркестратора для цього проєкту.",
+        ru: "Запрос не передан. Не удалось найти назначенного оркестратора для этого проекта.",
+        en: "Handoff failed because Delegatus could not find a designated seat for that project." });
+      return reply({ uk: "Запит не передано, бо не вказано проєкт. Надішліть запит ще раз із назвою проєкту.",
+        ru: "Запрос не передан, потому что не указан проект. Отправьте запрос ещё раз с названием проекта.",
+        en: "Not handed over: no project was named. Send the request again with the project's name." });
+    }
     case "orchestrator_not_designated":
-      return reply("Запит не передано. У проєкту немає призначеного оркестратора.", "Handoff failed because the project has no designated seat.");
+      return reply({ uk: "Запит не передано. У проєкту немає призначеного оркестратора.",
+        ru: "Запрос не передан. У проекта нет назначенного оркестратора.", en: "Handoff failed because the project has no designated seat." });
     case "relay_evidence_unavailable":
-      return reply("Запит не передано: Delegatus не зміг перевірити попередню доставку. Повторіть запит пізніше.",
-        "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later.");
+      return reply({ uk: "Запит не передано: Delegatus не зміг перевірити попередню доставку. Повторіть запит пізніше.",
+        ru: "Запрос не передан: Delegatus не смог проверить предыдущую доставку. Повторите запрос позже.",
+        en: "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later." });
     case "idempotency_conflict":
-      return reply("Запит не передано: ключ передачі вже прив'язаний до іншого повідомлення. Надішліть запит повторно з новим ключем.",
-        "Handoff failed because its delivery key is already bound to a different message. Retry the request with a new delivery key.");
+      return reply({ uk: "Запит не передано: ключ передачі вже прив'язаний до іншого повідомлення. Надішліть запит повторно з новим ключем.",
+        ru: "Запрос не передан: ключ передачи уже привязан к другому сообщению. Отправьте запрос повторно с новым ключом.",
+        en: "Handoff failed because its delivery key is already bound to a different message. Retry the request with a new delivery key." });
     case "orchestrator_relay_refused":
-      return reply("Запит не передано: передавати його може лише призначений оркестратор цього проєкту. Відкрийте чат оркестратора проєкту й надішліть запит туди.",
-        "Handoff failed: only the project's designated orchestrator can relay this request. Open that project's orchestrator chat and send the request there.");
+      return reply({ uk: "Запит не передано: передавати його може лише призначений оркестратор цього проєкту. Відкрийте чат оркестратора проєкту й надішліть запит туди.",
+        ru: "Запрос не передан: передавать его может только назначенный оркестратор этого проекта. Откройте чат оркестратора проекта и отправьте запрос туда.",
+        en: "Handoff failed: only the project's designated orchestrator can relay this request. Open that project's orchestrator chat and send the request there." });
     default:
-      return reply("Delegatus відхилив передачу запиту оркестратору.", "Delegatus refused the handoff to the project seat.");
+      return reply({ uk: "Delegatus відхилив передачу запиту оркестратору.", ru: "Delegatus отклонил передачу запроса оркестратору.",
+        en: "Delegatus refused the handoff to the project seat." });
   }
 }
 
@@ -1629,7 +1647,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           diagnose("observation", reason);
           if (guestSeatHandoff) {
             const receipt = custody && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id);
-            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null));
+            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null, custody?.relayId ?? null));
             break;
           }
           cancel("failed"); break;
@@ -1642,7 +1660,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           const parts = sealOwnerAnswer(input.request.request_id);
           if (guestSeatHandoff) {
             const receipt = custody && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id);
-            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null));
+            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null, custody?.relayId ?? null));
             break;
           }
           const handoff = input.handoffOutcome?.();

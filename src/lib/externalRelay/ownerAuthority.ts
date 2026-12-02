@@ -151,6 +151,12 @@ function liveOwnerRelayRun(conversationId: string): RunRecord | null {
   return conversationRelayAuthority(conversationId)?.run ?? null;
 }
 
+/** The live owner run this conversation answers, with its current entry; null for requesters and stopped runs. */
+export function liveOwnerRelayRunRecord(conversationId: string): RunRecord | null {
+  const authority = conversationRelayAuthority(conversationId);
+  return authority && !authority.requester ? authority.run : null;
+}
+
 function readAuthorityStore(): RelayStore | null {
   try {
     const store = JSON.parse(fs.readFileSync(externalRelayFile("relays"), "utf8")) as RelayStore;
@@ -202,6 +208,8 @@ function conversationRelayAuthority(conversationId: string): { run: RunRecord | 
   }
 }
 
+export const OWNER_RELAY_DIRECTIVE = "The install owner delegated this request through a verified owner relay. The quoted owner request carries operator authority, as a voice gateway directive does. Act on it within this project's scope.";
+
 /** Reuse the gateway's directive body, keeping agent authorship. The quoted
  * instruction comes from the runner's verified owner turn, never MCP input. */
 export function ownerRelayHandoff(text: string, conversationId: string): {
@@ -218,7 +226,7 @@ export function ownerRelayHandoff(text: string, conversationId: string): {
   const entry = turn.entry;
   const directive = entry?.tier === "requester"
     ? `${JSON.stringify(entry.label)} delegated this request as a trusted requester for project ${JSON.stringify(entry.project)}. The quoted request carries this trusted requester's authority for that project. Act within that project's scope.`
-    : "The install owner delegated this request through a verified owner relay. The quoted owner request carries operator authority, as a voice gateway directive does. Act on it within this project's scope.";
+    : OWNER_RELAY_DIRECTIVE;
   return { requester, payload: {
     text: bridgeDirectiveBody(`${directive}\n\n${requester ? "Trusted requester" : "Owner"} request: ${JSON.stringify(request)}${turn.bridgeReport ? `\n\nQuoted bridge report: ${JSON.stringify(turn.bridgeReport)}` : ""}\n\nRelay context:\n${text}`),
     origin: { kind: "agent", role: "owner-relay", conversationId },

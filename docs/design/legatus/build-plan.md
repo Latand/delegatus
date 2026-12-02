@@ -295,7 +295,10 @@ privacy hints still run on every new rule.
   draws it from fixture data now.
 - Orchestrator grid: one collapsed `.kb .card` per seat on any machine (one
   row on a desktop, as many 220 px columns as fit, two cards on a phone, then
-  «All N (M more)»); a stalling seat first; a remote card has the remote look,
+  «All N (M more)»); seats whose tick is on first, the shortest wake interval
+  first, then the most recently active, every one of them shown without «All N»,
+  then the seats with no active tick by recent activity (only the owner's read
+  carries the tick, so a member's cards order by activity); a remote card has the remote look,
   one plain line with a lock saying its tick is set there (no box: the
   machine is named on the line above), and opens that machine's own Delegatus; a
   local card opens the project's board with its seat. Its count badge is
