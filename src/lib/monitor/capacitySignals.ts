@@ -7,7 +7,7 @@ import { AGENT_SLICE, WORK_SLICE } from "@/lib/runtime/cpuPlacement";
 
 const counter = z.number().int().nonnegative();
 export const cpuCounters = z.object({
-  total: counter, idle: counter, otherUserUsec: counter.nullable(), cores: counter.positive().nullable(),
+  total: counter, idle: counter, otherUserUsec: counter.nullable(), workUsec: counter.nullable().optional(), cores: counter.positive().nullable(),
 });
 
 export interface CapacitySample {
@@ -77,13 +77,14 @@ export async function sampleCapacity({ platform = process.platform, proc = "/pro
     smallText(path.join(slice, "cpu.stat")), smallText(path.join(users, "cpu.stat")), smallText(path.join(sys, "devices/system/cpu/online")),
   ]);
   const usage = (text: string) => Number(/^usage_usec (\d+)$/m.exec(text)?.[1]);
-  const otherUserUsec = usage(allUsers) - usage(work);
+  const workUsec = usage(work);
+  const otherUserUsec = usage(allUsers) - workUsec;
   const psi = parseCpuPressure(pressure);
   // The general memory view defaults missing swap fields to zero. A governor
   // needs positive evidence even when the machine has no configured swap.
   const memory = /^SwapTotal:\s*\d+ kB$/m.test(mem) && /^SwapFree:\s*\d+ kB$/m.test(mem) ? parseMeminfo(mem) : null;
   return {
-    cpu: ticks && { ...ticks, otherUserUsec: Number.isSafeInteger(otherUserUsec) && otherUserUsec >= 0 ? otherUserUsec : null, cores: coreCount(online) },
+    cpu: ticks && { ...ticks, workUsec: Number.isSafeInteger(workUsec) ? workUsec : null, otherUserUsec: Number.isSafeInteger(otherUserUsec) && otherUserUsec >= 0 ? otherUserUsec : null, cores: coreCount(online) },
     memory: memory && memory.ramAvailable <= memory.ramTotal ? memory : null,
     psi: psi !== null && psi <= 100 ? psi : null, temperatureC,
   };
@@ -98,6 +99,7 @@ export function cpuUse(previous: CapacitySample["cpu"], current: CapacitySample[
   // A reset or unavailable counter leaves its direction unknown.
   let userPercent: number | null = null;
   if (current.otherUserUsec !== null && previous.otherUserUsec !== null && current.otherUserUsec >= previous.otherUserUsec
+    && previous.workUsec != null && current.workUsec != null && current.workUsec >= previous.workUsec
     && current.cores && current.cores === previous.cores) {
     userPercent = Math.min(cpuPercent, 100 * (current.otherUserUsec - previous.otherUserUsec) / (elapsedMs * 1000 * current.cores));
   }

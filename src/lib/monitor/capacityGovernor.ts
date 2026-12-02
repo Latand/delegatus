@@ -1,17 +1,19 @@
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
-import { readOperatorSettings, withLegatusDecisionSetting } from "@/lib/operator/settings";
+import { readOperatorSettings, withLegatusDecisionSettingAsync } from "@/lib/operator/settings";
 import { governWorkerLimits } from "@/lib/operator/workerLimit";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { oldestCapacityWorkSql } from "@/lib/state/capacityQueue";
-import { writeJsonDurably } from "@/lib/state/durableJson";
+import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
+import { queueCapacityIncident } from "./seatAgenda";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { cpuCounters, cpuUse, sampleCapacity, type CapacitySample } from "./capacitySignals";
-import { assertSeatTickWork } from "./seatTickWork";
+import { assertSeatTickWork, seatTickWorkSignal } from "./seatTickWork";
 
 const MINUTE = 60_000;
 const PERIOD = 5 * MINUTE;
@@ -69,6 +71,7 @@ interface GovernorPorts {
   sample(): Promise<CapacitySample>;
   queue(): QueuedWork | null;
   diskFreeBytes(directory: string): Promise<number>;
+  flushCheckpoint?: (file: FileHandle) => Promise<void>;
   counts(): ReturnType<typeof projectWorkerCounts>;
   current(project: string, conversationId: string, epoch: number): boolean;
 }
@@ -89,7 +92,7 @@ function evaluate(sample: CapacitySample, previous: Checkpoint | null, at: numbe
   const elapsed = previous ? at - previous.gauge.at : Infinity;
   // Do not infer a sustained condition across a missed check or a reboot.
   const prior = elapsed > 0 && elapsed <= PERIOD + MINUTE ? previous : null;
-  const cpu = cpuUse(prior?.cpu ?? null, sample.cpu, elapsed);
+  const cpu = cpuUse(previous?.cpu ?? null, sample.cpu, elapsed);
   const memory = sample.memory;
   const gauge: Observation = {
     at, cpuPercent: cpu?.cpuPercent ?? null, userPercent: cpu?.userPercent ?? null,
@@ -105,11 +108,11 @@ function evaluate(sample: CapacitySample, previous: Checkpoint | null, at: numbe
   };
 
   const { psi, temperatureC } = sample;
-  if (!prior || !cpu || !memory || gauge.memoryPercent === null || gauge.swapPercent === null || psi === null || temperatureC === null) {
+  if (!cpu || cpu.userPercent === null || !memory || gauge.memoryPercent === null || gauge.swapPercent === null || psi === null || temperatureC === null) {
     gauge.criticalSince = previous?.gauge.criticalSince ?? null;
     return decision("hold", "Machine signals unavailable");
   }
-  if (cpu.cpuPercent > 85) next.highSince = prior.highSince ?? prior.gauge.at;
+  if (cpu.cpuPercent > 85) next.highSince = prior?.highSince ?? prior?.gauge.at ?? at;
   if (memory.ramAvailable < 2 * GIB || temperatureC >= 90) {
     gauge.criticalSince = previous?.gauge.criticalSince ?? at;
     return decision("critical", memory.ramAvailable < 2 * GIB ? "Less than 2 GiB of RAM available" : "Temperature at or above 90 °C");
@@ -119,13 +122,10 @@ function evaluate(sample: CapacitySample, previous: Checkpoint | null, at: numbe
   if (psi >= 50) return decision("lower", "CPU pressure at or above 50%");
   if (next.highSince !== null && at - next.highSince >= 10 * MINUTE) return decision("lower", "CPU above 85% for 10 minutes");
 
-  // Total host usage also bounds the competing users' share when a work
-  // slice is absent. Leave the unmeasured breakdown null in the gauge.
-  const competingUpperBound = cpu.userPercent ?? cpu.cpuPercent;
-  if (Math.max(cpu.cpuPercent, gauge.memoryPercent, gauge.swapPercent) >= 70 || psi >= 30 || temperatureC >= 80 || competingUpperBound > 25) {
+  if (Math.max(cpu.cpuPercent, gauge.memoryPercent, gauge.swapPercent) >= 70 || psi >= 30 || temperatureC >= 80 || cpu.userPercent > 25) {
     return decision("hold", "Machine load or pressure leaves no headroom for a raise");
   }
-  next.lowSince = prior.lowSince ?? at;
+  next.lowSince = prior?.lowSince ?? at;
   if (at - next.lowSince < 15 * MINUTE) return decision("hold", "Waiting for 15 minutes of headroom");
   let head: QueuedWork | null;
   try { head = queue(); } catch { return decision("hold", "Queue unavailable"); }
@@ -152,36 +152,51 @@ export async function checkCapacity(project: string, conversationId: string, epo
       next.gauge.reason = "Disk headroom below 150 GB or unavailable for queued lane";
     }
   }
-  withLegatusDecisionSetting(() => {
-    const current = readOperatorSettings().legatus;
-    if (!current?.enabled || current.changedAt !== setting.changedAt || !ports.current(project, conversationId, epoch)) return;
-    if (readCheckpoint()?.gauge.at !== saved?.gauge.at || ports.now() - at >= PERIOD) return;
-    if (next.gauge.decision === "raise" && target) {
-      const head = ports.queue();
-      if (head?.project !== target.project || head.diskRoot !== target.diskRoot) {
-        next.gauge.decision = "hold";
-        next.gauge.reason = "Queued work changed during sampling";
-      } else next.lowSince = at;
-    }
-    const kind = next.gauge.decision;
-    // Reserve this observation before changing limits. A crash can defer one
-    // adjustment until the next sample, never apply a step twice.
-    const save = (holdReason?: string) => {
-      if (!ports.current(project, conversationId, epoch)) return false;
-      next.gauge.limitHold = holdReason ?? null;
-      writeJsonDurably(filename(), next, { space: 0 });
-      return true;
+  const signal = seatTickWorkSignal();
+  const current = () => ports.current(project, conversationId, epoch) && ports.now() - at < PERIOD;
+  const queueCurrent = () => {
+    if (next.gauge.decision !== "raise" || !target) return true;
+    const head = ports.queue();
+    return head?.project === target.project && head.diskRoot === target.diskRoot;
+  };
+  await withLegatusDecisionSettingAsync(async () => {
+    const settingNow = readOperatorSettings().legatus;
+    if (!settingNow?.enabled || settingNow.changedAt !== setting.changedAt || !current()) return;
+    if (readCheckpoint()?.gauge.at !== saved?.gauge.at) return;
+    // Replay a critical checkpoint before any later observation can replace it.
+    const report = async (observation: Observation) => {
+      if (observation.decision === "critical" && observation.criticalSince !== null) {
+        await queueCapacityIncident(project, setting.changedAt, observation.criticalSince, observation.reason, current);
+      }
     };
-    if (kind === "hold") { save(); return; }
-    withProjectAliasSnapshot(projectAliasSnapshot({ strict: true }), () => {
+    if (previous?.gauge.decision === "critical") await report(previous.gauge);
+    if (!current()) return;
+    if (!queueCurrent()) {
+      next.gauge.decision = "hold";
+      next.gauge.reason = "Queued work changed during sampling";
+    } else if (next.gauge.decision === "raise") next.lowSince = at;
+    const kind = next.gauge.decision;
+    const valid = () => current() && queueCurrent();
+    let savedObservation = false;
+    const save = async (holdReason?: string) => {
+      next.gauge.limitHold = holdReason ?? null;
+      savedObservation = await writeJsonDurablyIfCurrent(filename(), next, valid, ports.flushCheckpoint);
+      return savedObservation;
+    };
+    if (kind === "hold") { await save(); return; }
+    try {
       let action: Parameters<typeof governWorkerLimits>[0];
       if (kind === "critical") {
-        try { action = { kind, ...ports.counts() }; }
-        catch { save("Running worker count unavailable"); return; }
+        try {
+          const counts = withProjectAliasSnapshot(projectAliasSnapshot({ strict: true }), ports.counts);
+          action = { kind, byProject: counts.byProject };
+        } catch { await save("Running worker count unavailable"); return; }
       } else if (target) action = { kind: "raise", project: target.project };
       else action = { kind: "lower" };
-      governWorkerLimits(action, { kind: "legatus", conversationId, project, via: "capacity-governor" },
-        next.gauge.reason, new Date(at).toISOString(), save);
-    });
-  });
+      await governWorkerLimits(action, { kind: "legatus", conversationId, project, via: "capacity-governor" },
+        next.gauge.reason, new Date(at).toISOString(), save, valid, signal);
+    } finally {
+      if (savedObservation && current()) await report(next.gauge);
+    }
+  }, signal);
 }

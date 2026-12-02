@@ -2440,7 +2440,11 @@ async function check(
      rotation for. */
   const governorSeat = legatus ? sources.seatFor(canonical).active : null;
   if (governorSeat?.conversationId) {
-    await sources.capacityGovernor?.(canonical, governorSeat.conversationId, governorSeat.seatEpoch);
+    try { await sources.capacityGovernor?.(canonical, governorSeat.conversationId, governorSeat.seatEpoch); }
+    catch (error) {
+      assertSeatTickWork();
+      console.error("[seat tick] capacity governor deferred", redactMonitorText(error instanceof Error ? error.message : "unknown error"));
+    }
     await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
   }
   const opening = sources.now();

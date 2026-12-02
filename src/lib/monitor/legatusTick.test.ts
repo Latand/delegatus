@@ -19,7 +19,7 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -730,4 +730,18 @@ test("only the Legatus seat runs the capacity check, including a tick with no mo
     if (active === seat) expect(rig.sent).toHaveLength(0);
   }
   expect(checks).toEqual([`${project}/${LEGATUS}/${seat.seatEpoch}`]);
+}));
+
+test("a governor storage failure leaves incident and launch delivery on the same check", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  await queueCapacityIncident(project, AT, NOW, "Temperature at or above 90 °C", () => true);
+  const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "capacity-agenda.json"),
+    delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "capacity-agenda" } }));
+  rig.deps.sources!.capacityGovernor = async () => { throw new Error("worker limit store is unreadable"); };
+  rig.deps.sources!.reconcileOperatorLaunchAgenda = async () => seedOperatorLaunch(DESTINATION, destinationWorker);
+  const record = await runSeatTickCheck(project, rig.deps);
+  expect(record?.reasons).toEqual(["capacity-critical", "operator-launch"]);
+  expect(rig.sent[0]?.text).toContain("Temperature at or above 90 °C");
+  expect(rig.sent[0]?.text).toContain(destinationWorker);
 }));

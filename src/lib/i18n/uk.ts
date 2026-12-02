@@ -6532,6 +6532,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatTick.reason.permissionRequest": "чекає запит дозволу",
   "seatTick.reason.workerAsk": "запитання воркера чекає на оркестратора",
   "seatTick.reason.legatusQuestion": "форма чекає на відповідь",
+  "seatTick.reason.capacityCritical": "критичне навантаження машини",
   "seatTick.reason.operatorLaunch": "оператор запустив агента",
   "seatTick.reason.legatusMessage": "Легат надіслав повідомлення",
   "seatTick.reason.diskPressure": "мало місця на диску",
