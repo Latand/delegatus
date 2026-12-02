@@ -4176,7 +4176,11 @@ test("an unreadable host state issues no control at all", async () => {
   const transitions: Array<[string, string]> = [];
   const target = host(async () => ({ outcome: "turn-started", turnId: "turn-unused" }));
   target.answer = async (attentionId) => { answers.push(attentionId); };
-  target.health = async () => { throw new Error("structured host socket timed out"); };
+  let healthRead = false;
+  target.health = async () => {
+    healthRead = true;
+    throw new Error("structured host socket timed out");
+  };
   const queue = new StructuredDeliveryQueue({
     effects: async () => [{
       id: "effect:op-answer-unreadable-state",
@@ -4184,6 +4188,7 @@ test("an unreadable host state issues no control at all", async () => {
       eventSeq: 62,
       payload: {
         operationId: "op-answer-unreadable-state",
+        requestBinding,
         conversationId: "conversation-one",
         attentionId: "question-one",
         resolution: { answer: "yes" },
@@ -4194,6 +4199,7 @@ test("an unreadable host state issues no control at all", async () => {
 
   await queue.drain();
 
+  expect(healthRead).toBe(true);
   expect(answers).toEqual([]);
   expect(transitions).toEqual([]);
 });
