@@ -24177,7 +24177,7 @@ describe("an empty column folds to a strip; an open agent leaves the columns as 
               if (strips.length || Math.abs(x - before) > 1) failures.push(`${label}: after «${typed}» ${strips.join(", ") || "no column"} folded and Assigned moved ${before} -> ${x}`);
             }
             await page.screenshot({ path: path.join(pngDir, `${label}-Rest.png`) });
-            readings[label] = { address, before, steps, pageErrors };
+            readings[label] = { before, steps, pageErrors };
             if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
           } finally {
             await context.close();
