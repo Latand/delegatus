@@ -27,10 +27,11 @@ if (action === "seed") {
   try {
     db.exec("PRAGMA busy_timeout=1000");
     const key = fs.readFileSync(path.join(seed, "writer-key"), "utf8");
-    const update = db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.updatedAt',?) WHERE collection='entries' AND row_key=?");
+    const update = db.query<{ row_key: string }, [string, string]>(`UPDATE registry_rows
+      SET value_json=json_set(value_json,'$.updatedAt',?) WHERE collection='entries' AND row_key=? RETURNING row_key`);
     for (let i = 0; i < 9; i++) {
       if (i) await Bun.sleep(20);
-      if (update.run(new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(), key).changes !== 1) throw new Error("missing writer row");
+      if (update.get(new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(), key)?.row_key !== key) throw new Error("missing writer row");
       if (!i) {
         console.log("ready");
         if ((await Bun.stdin.text()).trim() !== "start") throw new Error("startup signal missing");
