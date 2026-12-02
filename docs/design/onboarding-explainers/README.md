@@ -427,7 +427,8 @@ is 132 px with a one-line title and 19 px taller for each further line.
 
 **Tokens** that are no map part: the request bubble (A1), the task rows (A1–A6,
 docked between slides above the board and left of its centre on the wide
-stage, at x 222–398, and left of the board on the narrow one, 4 px apart), the
+stage, at x 222–398, and left of the board on the narrow one, 4 px apart; a
+reviewed row's ✓ follows its column word, clear of a long title), the
 **Needs you** chip under You
 (A2–A6), the **Reports** chip under it (A6), the branch chip (A3), the watch
 (A5) and the papers. A7 removes them all.

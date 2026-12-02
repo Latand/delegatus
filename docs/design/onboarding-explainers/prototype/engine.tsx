@@ -451,14 +451,14 @@ function body(item: Item): ReactNode {
     case "row": {
       const dot = (state: RowState) => state === "progress" ? "bg-accent" : state === "done" ? "bg-success" : state === "waiting" ? "bg-warning" : "border border-muted";
       const check = item.checkAt !== undefined || item.state === "done"
-        ? <Check {...timed({ at: item.checkAt })} aria-hidden width={14} height={14} className={`xp-ink relative shrink-0 text-success ${item.compact ? "" : "ml-auto"}`} />
+        ? <Check {...timed({ at: item.checkAt })} aria-hidden width={14} height={14} className="xp-ink relative shrink-0 text-success" />
         : null;
       const column = (text: string, state: RowState, t?: Timed) => (
         <span {...timed(t)} className="col-start-1 row-start-1 flex items-center gap-1">
           <span className={`xp-ink block h-[7px] w-[7px] shrink-0 rounded-full ${dot(state)}`} />
           <span data-xp-text="" className="whitespace-nowrap text-label leading-[14px] text-secondary">{text}</span>
-          {/* Narrow rows carry the ✓ after the column word, so it never meets the title. */}
-          {item.compact ? check : null}
+          {/* The ✓ follows the column word, so it never meets a long title. */}
+          {check}
         </span>
       );
       return (
@@ -475,7 +475,6 @@ function body(item: Item): ReactNode {
               {item.then ? <>{column(item.column, item.state, { until: item.then.at })}{column(item.then.column, item.then.state, { at: item.then.at })}</> : column(item.column, item.state)}
             </span>
           </span>
-          {item.compact ? null : check}
         </span>
       );
     }
