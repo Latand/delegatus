@@ -349,6 +349,26 @@ test("commit evidence reads exact identities, required check output and legacy s
   expect(view.checks.find(check => check.name === "legacy")?.verdict).toBe("green");
 });
 
+test("post-merge watches require the configured App's result", async () => {
+  const f = fixture();
+  let publisher = 456;
+  f.ports.read = (lane, ref) => readPostMergeChecks(lane, ref, [{ context: "types", appId: 123 }], async args => {
+    if (args[1]?.includes("check-runs")) return JSON.stringify({
+      name: "types", status: "completed", conclusion: "success", app: { id: publisher },
+    });
+    if (args[1]?.includes("/status")) return "";
+    return JSON.stringify({ sha: ref, parents: [{ sha: "parent" }] });
+  });
+  await sweepPostMerge(f.ports);
+  expect(f.lane().merge?.postMergeVerifiedAt).toBeUndefined();
+  expect(f.calls()).toEqual({ createCalls: 0, revertCalls: 0 });
+
+  publisher = 123;
+  f.clock(60_000);
+  await sweepPostMerge(f.ports);
+  expect(f.lane().merge?.postMergeVerifiedAt).toBe(new Date(60_000).toISOString());
+});
+
 test("failed fix admission does not delay the sixty-minute revert", async () => {
   const f = fixture();
   f.ports.create = async () => { throw new Error("busy"); };
