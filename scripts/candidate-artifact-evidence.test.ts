@@ -70,7 +70,7 @@ test("the board's 9% line miss and an imperceptible doubling pass with notes in 
     expect.objectContaining({ metric: loopMetric, ratio: 2, increase: 40 }),
   ]);
   expect(result).toMatchObject({ verdict: "pass", comparison: { notes, regressions: [] } });
-  expect(deployEvidence(result)).toMatchObject({ state: "pass", evidence: { comparison: { notes } } });
+  expect(deployEvidence(result)).toMatchObject({ state: "pass", notes });
 });
 
 test("three fresh paired ratios distinguish a perceptible doubling from one noisy doubling", async () => {
@@ -155,7 +155,7 @@ test("a failed, older-scenario or different-runner ancestor is skipped in order"
     const evidence: CandidateArtifactEvidence = passingArtifact();
     if (item.revision === ancestors[1]?.revision) evidence.scenario.version++;
     if (item.revision === ancestors[2]?.revision) evidence.conditions.memoryGiB--;
-    return { state: "pass" as const, evidence };
+    return { state: "pass" as const, evidence, notes: [] };
   };
   const conditions = passingArtifact().conditions;
   expect(await nearestCandidateArtifactBase(ancestors, conditions, 1, read)).toMatchObject({ revision: ancestors[3]?.revision });

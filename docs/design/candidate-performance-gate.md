@@ -277,14 +277,17 @@ reason in the right-hand column:
 | The envelope parses, is schema version 1 and is within size | "artifact evidence for `<sha>` is malformed: `<first field>`" |
 | `artifact.revision` and `artifact.image.revisionLabel` equal the revision, and `artifact.tree` equals the revision's tree in the mirror | "artifact evidence names `<revision>`/`<tree>`; the candidate is `<sha>`/`<tree>`" |
 | `scenario.version` is at least this release's minimum | "artifact evidence measured scenario `<n>`; this release accepts `<min>` or later" |
-| `verdict` is `pass` | the verdict's detail: the regressions, the failed checks, or "artifact measurement inconclusive: spoiled by outside load three times (`<signal>`); re-run the workflow" |
+| The producer recorded a pass, or a timing regression backed by raw measurements and a clean confirmation pair. The completed check and workflow attempt both report the corresponding conclusion. | A failed or spoiled measurement keeps the producer's reason. Inconsistent conclusions or missing evidence refuse deployment. |
 | Recomputed here: `candidatePerformanceEvidence(final.report)` passes, the load rule finds `final` clean, and §5 against the baseline and recorded pairs finds no regression | the recomputed reason; this release's rules win |
 
 The whole list runs at the start of `build-candidate`, before any image is
 built, so a missing or refused artifact costs no build. The adapter keeps the
 envelope it read in `state/deployments/artifact-evidence/`, keyed by the
 candidate's container identity. `verify-candidate` checks it again against the
-built candidate's digest, revision and tree. The deployment record includes the
+built candidate's digest, revision and tree. A historical timing-only refusal
+for a sub-doubling overrun can pass with its original confirmation pair.
+A perceptible doubling requires three clean pairs under §5. The stored
+envelope retains the producer's verdict and comparison. The deployment record includes the
 recomputed timing notes in `artifactPerformance.notes` and local paired timing
 notes in `localChecks.timing.notes`. GitHub being unreachable or
 rate-limited is "artifact evidence unavailable (`<cause>`, retry after

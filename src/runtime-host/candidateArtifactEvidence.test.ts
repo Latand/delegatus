@@ -50,11 +50,11 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("CPU steal") });
 });
 
-function api(evidence: CandidateArtifactEvidence, workflow: object) {
+function api(evidence: CandidateArtifactEvidence, workflow: object, checkConclusion = "success") {
   return (async (url: string) => {
     expect(new URL(url).host).toBe("api.github.com");
     if (url.includes("/check-runs?")) return Response.json({ check_runs: [{
-      id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: "success",
+      id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: checkConclusion,
       app: { id: 15368 }, head_sha: binding.revision, output: { text: JSON.stringify(evidence) },
       external_id: candidateArtifactExternalId(evidence.producer),
     }] });
@@ -65,6 +65,70 @@ function api(evidence: CandidateArtifactEvidence, workflow: object) {
 
 const successfulRun = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
   path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
+
+function publishedBoardRegression(candidate = 18_412, repeat = 19_103, pairs = 1) {
+  const evidence = passingArtifact();
+  const metric = "browser board drawn";
+  const base = 16_886;
+  const initial = evidence.attempts[0]!;
+  evidence.final!.report.measurements!.browser!.readyMaxMs = candidate;
+  initial.timings![metric] = candidate;
+  evidence.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: evidence.scenario.version,
+    timings: { ...initial.timings, [metric]: base } };
+  evidence.confirmation = {
+    base: { timings: { ...initial.timings, [metric]: 17_445 }, load: clean },
+    candidate: { timings: { ...initial.timings, [metric]: repeat }, load: clean },
+  };
+  for (let index = 0; index < pairs; index++) {
+    evidence.attempts.push(
+      { ...initial, phase: "confirmation-base", ...evidence.confirmation.base },
+      { ...initial, phase: "confirmation-candidate", ...evidence.confirmation.candidate },
+    );
+    evidence.cpu.containerSeconds.push(initial.cpu, initial.cpu);
+  }
+  evidence.verdict = "regression";
+  evidence.comparison.regressions = [{ metric, class: "wait", base, candidate, ratio: candidate / base, increase: candidate - base }];
+  evidence.detail = `confirmed artifact regression: ${metric} ${candidate}ms against ${base}ms`;
+  return evidence;
+}
+
+const failedRun = { ...successfulRun, conclusion: "failure" };
+
+test("a published timing-only refusal with a 9% overrun passes with a note on fetch and replay", async () => {
+  const evidence = publishedBoardRegression();
+  const fetched = await readCandidateArtifactEvidence("example/repo", binding, api(evidence, failedRun, "failure"));
+  expect(fetched).toMatchObject({ state: "pass", evidence, notes: expect.arrayContaining(evidence.comparison.regressions) });
+  if (fetched.state === "pass") {
+    const saved = parseCandidateArtifactEvidence(JSON.stringify(fetched.evidence));
+    expect(candidateArtifactVerdict(saved, binding)).toEqual(fetched);
+  }
+});
+
+test("a published perceptible doubling requires three clean pairs and refuses when reproduced", async () => {
+  for (const [pairs, cause] of [[1, "lack three clean paired measurements"], [3, "artifact timing regression"]] as const) {
+    const evidence = publishedBoardRegression(33_772, 34_890, pairs);
+    expect(await readCandidateArtifactEvidence("example/repo", binding, api(evidence, failedRun, "failure")))
+      .toMatchObject({ state: "refused", detail: expect.stringContaining(cause) });
+  }
+});
+
+test("reconsidering a published timing refusal requires its producer and supporting readings", async () => {
+  const evidence = publishedBoardRegression();
+  const read = (workflow = failedRun, conclusion = "failure") =>
+    readCandidateArtifactEvidence("example/repo", binding, api(evidence, workflow, conclusion));
+  expect(await read({ ...failedRun, run_attempt: 1 })).toMatchObject({ state: "refused", detail: expect.stringContaining("unexpected producer") });
+  expect(await read({ ...failedRun, conclusion: "cancelled" })).toMatchObject({ state: "refused" });
+  expect(await read(failedRun, "success")).toMatchObject({ state: "refused" });
+  const timingDetail = evidence.detail;
+  evidence.detail = "a separate scenario check failed";
+  expect(await read()).toMatchObject({ state: "refused", detail: expect.stringContaining(evidence.detail) });
+  evidence.detail = timingDetail;
+  evidence.comparison.regressions[0]!.base = 16_000;
+  expect(await read()).toMatchObject({ state: "refused" });
+  evidence.comparison.regressions[0]!.base = 16_886;
+  evidence.attempts[2]!.breaches = [{ kind: "state", text: "a scope request failed" }];
+  expect(await read()).toMatchObject({ state: "refused", detail: expect.stringContaining("a scope request failed") });
+});
 
 test("a renamed repository yields the same artifact evidence verdict", async () => {
   const reply = api(passingArtifact(), successfulRun);

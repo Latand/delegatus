@@ -9,6 +9,7 @@ import {
   candidateArtifactAttemptBreaches,
   candidateArtifactExternalId,
   candidateArtifactGitHub,
+  candidateArtifactRegressionDetail,
   candidateArtifactVerdict,
   candidateLoadSummaryValid,
   parseCandidateArtifactEvidence,
@@ -169,7 +170,7 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
     if (regressions.length) {
       return {
         ...result, verdict: "regression",
-        detail: `confirmed artifact regression: ${regressions.map(({ metric, base, candidate }) => `${metric} ${candidate}ms against ${base}ms`).join(", ")}`,
+        detail: candidateArtifactRegressionDetail(regressions),
       };
     }
   }

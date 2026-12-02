@@ -81,7 +81,7 @@ interface CandidateArtifactRefusal {
   detail: string;
   retryAfter?: string;
 }
-export type CandidateArtifactVerdict = { state: "pass"; evidence: CandidateArtifactEvidence } | CandidateArtifactRefusal;
+export type CandidateArtifactVerdict = { state: "pass"; evidence: CandidateArtifactEvidence; notes: CandidateTimingChange[] } | CandidateArtifactRefusal;
 
 type Fields = Record<string, unknown>;
 function fields(value: unknown): Fields {
@@ -216,6 +216,10 @@ export function artifactTimingPairs(attempts: readonly CandidateArtifactAttempt[
   return pairs;
 }
 
+export function candidateArtifactRegressionDetail(regressions: readonly CandidateTimingChange[]): string {
+  return `confirmed artifact regression: ${regressions.map(({ metric, base, candidate }) => `${metric} ${candidate}ms against ${base}ms`).join(", ")}`;
+}
+
 export function candidateArtifactVerdict(
   evidence: CandidateArtifactEvidence, binding: CandidateArtifactBinding,
 ): CandidateArtifactVerdict {
@@ -229,8 +233,8 @@ export function candidateArtifactVerdict(
   if (scenario.version < CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION) {
     return refuse(`artifact evidence measured scenario ${scenario.version}; this release accepts ${CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION} or later`);
   }
-  if (verdict !== "pass") return refuse(evidence.detail);
-  if (!final) return refuse("passing artifact evidence has no final measurement");
+  if (verdict !== "pass" && verdict !== "regression") return refuse(evidence.detail);
+  if (!final) return refuse("artifact evidence has no final measurement");
   const report = candidatePerformanceEvidence(final.report);
   if (!report.ok || !report.measurements) return refuse(report.detail ?? "the artifact scenario refused the release");
   if (report.scenario?.id !== scenario.id || report.scenario.version !== scenario.version
@@ -254,7 +258,23 @@ export function candidateArtifactVerdict(
   if (regressions.length) {
     return refuse(`artifact timing regression: ${regressions.map(item => `${item.metric} ${item.candidate} ms against ${item.base} ms`).join(", ")}`);
   }
-  return { state: "pass", evidence: { ...evidence, comparison: { regressions, notes }, final: { ...final, report } } };
+  if (verdict === "regression") {
+    for (const attempt of evidence.attempts) {
+      const breach = attempt.breaches.find(({ kind }) => !attempt.spoiled || kind === "state" || kind === "scenario");
+      if (breach) return refuse(breach.text);
+    }
+    // An older producer could refuse an absolute-line overrun after one clean pair.
+    // Only reconsider timing observations traceable to the raw readings.
+    if (!confirmation || !pairs.some(pair =>
+      JSON.stringify(pair.base) === JSON.stringify(confirmation.base.timings)
+      && JSON.stringify(pair.candidate) === JSON.stringify(confirmation.candidate.timings))) return refuse(evidence.detail);
+    const stored = evidence.comparison.regressions;
+    const backedByReadings = stored.every(change => change && change.base !== null
+      && Object.hasOwn(confirmation.base.timings, change.metric) && Object.hasOwn(confirmation.candidate.timings, change.metric)
+      && notes.some(note => note.metric === change.metric && note.base === change.base && note.candidate === change.candidate));
+    if (!stored.length || !backedByReadings || evidence.detail !== candidateArtifactRegressionDetail(stored).slice(0, 2_000)) return refuse(evidence.detail);
+  }
+  return { state: "pass", evidence, notes };
 }
 
 export function candidateArtifactExternalId(producer: CandidateArtifactProducer): string {
@@ -364,6 +384,9 @@ export async function readCandidateArtifactEvidence(
     if (workflow.status !== "completed") return { state: "pending", detail: `artifact evidence for ${revision} is still being measured (run ${producer.runId})` };
     if (evidence.verdict === "pass" && (check.conclusion !== "success" || workflow.conclusion !== "success")) {
       return refusal("claimed a pass without a successful producer run");
+    }
+    if (evidence.verdict === "regression" && (check.conclusion !== "failure" || workflow.conclusion !== "failure")) {
+      return refusal("reported a regression with inconsistent producer conclusions");
     }
     return candidateArtifactVerdict(evidence, binding);
   } catch (error) {
