@@ -4,11 +4,14 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as pause } from "node:timers/promises";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayDownloadMedia } from "./client";
+import { reserveDiskSpace } from "./diskBudget";
+import type { FileHandle } from "node:fs/promises";
 import type { PairedRelay } from "./store";
 
-import { inputMediaExtensions as extensions, isInboundImage, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, MAX_INPUT_MEDIA_TOTAL_BYTES, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { hasLargeMedia, inputMediaExtensions as extensions, isInboundImage, isVideoMedia, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, maxInputMediaFileBytes, maxInputMediaTotalBytes, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -16,7 +19,11 @@ const MiB = 1024 * 1024;
 // and framing, while bounding the spool below the engine's request ceiling.
 const MAX_AGENT_INPUT_BYTES = 32 * MiB;
 const fail = (code: string, status: number): never => { throw new ExternalRelayError(code, status); };
-export type InboundFile = { ref: string; path: string; kind: "photo" | "document"; mime_type: string; snapshot?: { dev: number; ino: number; size: number; sha256: string } };
+/** A large transfer keeps this much of the request for the answer itself. */
+export const LARGE_MEDIA_ANSWER_RESERVE_MS = 60_000;
+/** Free space a large transfer leaves on the run directory's filesystem; one budget with the owner media fetch. */
+export { LARGE_MEDIA_DISK_RESERVE_BYTES } from "./diskBudget";
+export type InboundFile = { ref: string; path: string; kind: "photo" | "document" | "video"; mime_type: string; snapshot?: { dev: number; ino: number; size: number; sha256: string } };
 /** Metadata has already rejected separators, controls and dot paths. Keep ordinary
  * names intact, adapting only filesystem restrictions and duplicate basenames. */
 export function documentBasename(name: string, platform: NodeJS.Platform = process.platform) {
@@ -220,7 +227,10 @@ export async function writeInboundAgentInput(files: readonly InboundFile[], prom
   });
 }
 export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
-  options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean }) {
+  options: { signal: AbortSignal; deadlineAt: number; authorize: () => void; seenMessageIds?: ReadonlySet<string>; now?: () => number; pdfValidation?: { workerEntry?: string; memoryLimitMb?: number }; skipRejected?: boolean;
+    /** Test seam for the large-media free-space check. */ freeBytes?: (directory: string) => Promise<number>;
+    /** Test seam for a download's timer, given its budget in milliseconds. */ timer?: (ms: number) => AbortSignal;
+    /** Test seam for the writer of a downloaded original. */ writeStream?: (handle: FileHandle, destination: string) => NodeJS.WritableStream }) {
   return withViewerOperation("relay.media-input", async () => {
     const now = options.now ?? Date.now;
     const check = () => { options.signal.throwIfAborted(); options.authorize(); if (now() >= options.deadlineAt) fail("lease_lost", 409); };
@@ -233,9 +243,15 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
       .flatMap(message => message.media?.map(media => media.ref) ?? []));
     const refs = admitted.filter(media => unseenRefs.has(media.ref) && !seenRefs.has(media.ref));
     const anyDocument = request.features?.includes(RELAY_MEDIA_ANY_DOCUMENT);
+    // Videos keep the service's bare media type, so the response must match it.
+    const video = isVideoMedia;
+    const large = hasLargeMedia(request);
+    const totalLimit = maxInputMediaTotalBytes(request.features);
+    const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
+      ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
     const basenames = new Map(refs.filter(media => media.availability === "ready").map((media, index) => [media.ref,
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
-        : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : ".bin"}`]));
+        : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));
     const reserved = new Set([...basenames.values()].map(filenameKey)), used = new Set<string>();
     let directory: string | null = null, total = 0;
     const dispose = async () => { if (directory) { const owned = directory; directory = null; await fs.promises.rm(owned, { recursive: true, force: true }); } };
@@ -248,6 +264,14 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
         }
         let filename: string | undefined;
         let signal: AbortSignal | undefined;
+        let expiryTimer = false;
+        let releaseSpace: ((kept: boolean) => void) | undefined;
+        // A negotiated large-media video follows the owner media fetch's transfer
+        // contract: TDLib above 20 MB, `202 preparing` polls, the request's own
+        // deadline less an answer reserve instead of 30 seconds, and refusals
+        // that name their reason to the agent instead of ending the request.
+        const largeTransfer = large && video(media);
+        const fileLimit = maxInputMediaFileBytes(media, request.features);
         try {
           if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
           if (!directory) { directory = await fs.promises.mkdtemp(path.join(runDir, "media-")); check(); }
@@ -260,43 +284,73 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
           filename = path.join(directory, basename);
           const destination = filename;
           let sha256 = "";
-          const mime = anyDocument && media.kind === "document"
-            ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
-          signal = AbortSignal.any([options.signal, AbortSignal.timeout(Math.max(1, Math.min(30000, options.deadlineAt - now(), Date.parse(media.expires_at!) - now())))]);
+          const mime = mimeOf(media);
+          const budget = largeTransfer ? options.deadlineAt - LARGE_MEDIA_ANSWER_RESERVE_MS - now() : Math.min(30000, options.deadlineAt - now());
+          if (largeTransfer && budget <= 0) fail("download_deadline", 408);
+          if (largeTransfer && media.byte_size! > MAX_INPUT_MEDIA_FILE_BYTES) {
+            // The owner media fetch's per-filesystem budget: concurrent relay
+            // requests and owner media jobs each debit it before writing.
+            const scratch = directory;
+            const { dev } = await fs.promises.stat(scratch); check();
+            const reservation = await reserveDiskSpace(dev, media.byte_size!,
+              () => options.freeBytes ? options.freeBytes(scratch) : fs.promises.statfs(scratch).then(stat => stat.bavail * stat.bsize), check);
+            if (!reservation.granted) throw new ExternalRelayError("insufficient_space", 507);
+            releaseSpace = reservation.release;
+          }
+          const untilExpiry = Date.parse(media.expires_at!) - now();
+          expiryTimer = untilExpiry < budget;
+          const timeoutMs = Math.max(1, Math.min(budget, untilExpiry));
+          signal = AbortSignal.any([options.signal, options.timer ? options.timer(timeoutMs) : AbortSignal.timeout(timeoutMs)]);
           const downloadSignal = signal;
-          await relayDownloadMedia(relay.api_base, request.request_id, request.lease_id, media.ref, relay.credential, async response => {
-            check();
-            const declared = response.headers["content-length"];
-            if (typeof declared !== "string" || !/^[1-9][0-9]*$/.test(declared)) fail("malformed", 400);
-            const length = Number(declared);
-            if (length > MAX_INPUT_MEDIA_FILE_BYTES || total + length > MAX_INPUT_MEDIA_TOTAL_BYTES) fail("too_large", 413);
-            if (length !== media.byte_size) fail("malformed", 400);
-            if (response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== mime || response.headers["content-encoding"]) fail("unsupported_media_type", 415);
-            const digest = createHash("sha256");
-            let size = 0; const content = Object.hasOwn(extensions, mime) ? contentGuard(mime) : undefined;
-            const guard = new Transform({ transform(chunk: Buffer, _encoding, done) {
-              try {
-                check(); downloadSignal.throwIfAborted();
-                if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
-                size += chunk.length; total += chunk.length;
-                if (size > MAX_INPUT_MEDIA_FILE_BYTES || total > MAX_INPUT_MEDIA_TOTAL_BYTES) fail("too_large", 413);
-                if (size > length) fail("malformed", 400);
-                digest.update(chunk); content?.add(chunk); done(null, chunk);
-              } catch (error) { done(error as Error); }
-            } });
-            const handle = await fs.promises.open(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+          for (;;) {
             try {
-              check(); downloadSignal.throwIfAborted();
-              await pipeline(response, guard, handle.createWriteStream(), { signal: downloadSignal });
-              check(); downloadSignal.throwIfAborted();
-              if (size !== length) fail("malformed", 400);
-              content?.finish(); sha256 = digest.digest("hex");
-              if (mime === "application/pdf") {
-                try { await validatePdfStructure(destination, downloadSignal, check, options.pdfValidation); }
-                catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
-              }
-            } finally { await handle.close().catch(() => {}); }
-          }, { signal: downloadSignal, beforeSend: check });
+              await relayDownloadMedia(relay.api_base, request.request_id, request.lease_id, media.ref, relay.credential, async response => {
+                check();
+                const declared = response.headers["content-length"];
+                if (typeof declared !== "string" || !/^[1-9][0-9]*$/.test(declared)) fail("malformed", 400);
+                const length = Number(declared);
+                if (length > fileLimit || total + length > totalLimit) fail("too_large", 413);
+                if (length !== media.byte_size) fail("malformed", 400);
+                if (response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== mime || response.headers["content-encoding"]) fail("unsupported_media_type", 415);
+                const digest = createHash("sha256");
+                let size = 0; const content = Object.hasOwn(extensions, mime) ? contentGuard(mime) : undefined;
+                const guard = new Transform({ transform(chunk: Buffer, _encoding, done) {
+                  try {
+                    check(); downloadSignal.throwIfAborted();
+                    if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
+                    size += chunk.length; total += chunk.length;
+                    if (size > fileLimit || total > totalLimit) fail("too_large", 413);
+                    if (size > length) fail("malformed", 400);
+                    digest.update(chunk); content?.add(chunk); done(null, chunk);
+                  } catch (error) { done(error as Error); }
+                } });
+                const handle = await fs.promises.open(destination, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+                try {
+                  check(); downloadSignal.throwIfAborted();
+                  try { await pipeline(response, guard, options.writeStream?.(handle, destination) ?? handle.createWriteStream(), { signal: downloadSignal }); }
+                  catch (error) {
+                    // A full disk is a named refusal of a large transfer, never a malformed answer.
+                    if (largeTransfer && (error as NodeJS.ErrnoException)?.code === "ENOSPC" && !downloadSignal.aborted) fail("insufficient_space", 507);
+                    throw error;
+                  }
+                  check(); downloadSignal.throwIfAborted();
+                  if (size !== length) fail("malformed", 400);
+                  content?.finish(); sha256 = digest.digest("hex");
+                  if (mime === "application/pdf") {
+                    try { await validatePdfStructure(destination, downloadSignal, check, options.pdfValidation); }
+                    catch (error) { if (downloadSignal.aborted) throw error; if (error instanceof ExternalRelayError) throw error; fail("unsupported_media_type", 415); }
+                  }
+                } finally { await handle.close().catch(() => {}); }
+              }, { signal: downloadSignal, beforeSend: check, preparing: largeTransfer });
+              break;
+            } catch (error) {
+              // The file is not ready yet: wait as told, within this file's budget.
+              if (!largeTransfer || !(error instanceof ExternalRelayError) || error.code !== "preparing") throw error;
+              await pause(error.retryAfterSeconds! * 1000, undefined, { signal: downloadSignal });
+              check();
+              if (Date.parse(media.expires_at!) <= now()) fail("media_unavailable", 422);
+            }
+          }
           check();
           if (isInboundImage(mime)) {
             const sharp = (await import("sharp")).default;
@@ -306,17 +360,27 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
             check(); downloadSignal.throwIfAborted();
           }
           const stat = await fs.promises.stat(destination); check();
+          releaseSpace?.(true); releaseSpace = undefined;
           files.push({ ref: media.ref, path: destination, kind: media.kind, mime_type: mime, snapshot: { dev: stat.dev, ino: stat.ino, size: stat.size, sha256 } });
         } catch (error) {
           // Refusal never grants custody: cancellation, expiry of the claim and
           // owner replacement still stop the turn after any awaited operation.
           check();
-          if (signal?.aborted && !options.signal.aborted) fail("download_deadline", 408);
+          if (signal?.aborted && !options.signal.aborted) {
+            if (!largeTransfer) fail("download_deadline", 408);
+            // A timer cut short by the ref's expiry means the ref became unavailable.
+            error = new ExternalRelayError(expiryTimer ? "media_unavailable" : "download_deadline", expiryTimer ? 422 : 408);
+          }
           if (!options.skipRejected || !(error instanceof ExternalRelayError)
-            || !["unsupported_media_type", "too_large", "media_unavailable"].includes(error.code)) throw error;
+            || !["unsupported_media_type", "too_large", "media_unavailable", ...(largeTransfer ? ["download_deadline", "insufficient_space"] : [])].includes(error.code)) throw error;
           if (filename) await fs.promises.rm(filename, { force: true });
+          if (releaseSpace) { releaseSpace(false); releaseSpace = undefined; }
           check();
           skipped.push({ ref: media.ref, reason: error.code });
+        } finally {
+          // Kept (or not provably removed) bytes stay on disk until dispose: they
+          // fence probes that started before this release, as the owner fetch does.
+          releaseSpace?.(true);
         }
       }
       const prompt = refs.length ? `<inbound_media>\n${JSON.stringify(refs.map(media => ({ ...media, ...(skipped.some(item => item.ref === media.ref)
