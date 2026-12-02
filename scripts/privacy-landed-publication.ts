@@ -41,6 +41,35 @@ function squashSubjectPullNumber(headline: unknown): number | undefined {
 
 type Lookup = (url: string, init: RequestInit) => Promise<Response>;
 
+type CommitActor = { email: string | null };
+type CommitPageInfo = { hasNextPage: boolean; endCursor: string | null };
+type PullIdentityEvidence = {
+  id: string;
+  number: number;
+  merged: boolean;
+  baseRefName: string;
+  baseRepository: { nameWithOwner: string } | null;
+  headRefOid: string | null;
+  mergeCommit: { oid: string } | null;
+  commits: {
+    nodes: ({ commit: { author: CommitActor | null; committer: CommitActor | null } } | null)[] | null;
+    pageInfo: CommitPageInfo;
+  };
+};
+type RepositoryEvidence = {
+  object?: {
+    oid: string;
+    messageHeadline?: string;
+    signature?: { isValid: boolean; wasSignedByGitHub: boolean } | null;
+    parents?: { totalCount: number };
+    associatedPullRequests?: {
+      pageInfo: { hasNextPage: boolean };
+      nodes: (PullIdentityEvidence | null)[] | null;
+    };
+  } | null;
+  pullRequest?: PullIdentityEvidence | null;
+};
+
 /* A stack can land as one push, one squash per pull request, so each commit the
    forge committed is verified on its own. The bound keeps the request count
    finite; a commit past it keeps its committer and trailers attributable. */
@@ -76,14 +105,17 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
 
   const verify = async (landed: FirstParentCommit) => {
     const signal = AbortSignal.timeout(10_000);
-    const request = async (query: string, variables: { oid: string; after?: string | null } | { number: number; after: string | null }) => {
+    const request = async (
+      query: string,
+      variables: { oid: string; after?: string | null } | { number: number; after: string | null },
+    ): Promise<RepositoryEvidence | null | undefined> => {
       const response = await lookup("https://api.github.com/graphql", {
         method: "POST", redirect: "error", signal,
         headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
         body: JSON.stringify({ query, variables: { owner: repo[1], name: repo[2], ...variables } }),
       });
       if (!response.ok) return undefined;
-      const result = await response.json();
+      const result: { errors?: unknown; data?: { repository?: RepositoryEvidence | null } | null } | null = await response.json();
       return result?.errors ? undefined : result?.data?.repository;
     };
 
@@ -105,7 +137,7 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
       let pullId: string | undefined;
       let pullNumber: number | undefined;
       while (!signal.aborted) {
-        let pull;
+        let pull: PullIdentityEvidence | null | undefined;
         if (pullNumber === undefined) {
           const commit = (await request(associatedIdentitiesQuery, { ...objectVariables, after }))?.object;
           const associated = commit?.associatedPullRequests;
@@ -132,7 +164,7 @@ export async function landedPushEvidence(env: NodeJS.ProcessEnv, range: string, 
             if (typeof person?.email === "string" && person.email) addresses.add(person.email);
           }
         }
-        const page = pull.commits.pageInfo;
+        const page: CommitPageInfo = pull.commits.pageInfo;
         if (page?.hasNextPage === false) return { signed: true, squashAddresses: [...addresses] };
         if (page?.hasNextPage !== true || typeof page.endCursor !== "string" ||
             !page.endCursor || cursors.has(page.endCursor)) break;
