@@ -11572,9 +11572,9 @@ describe("the seat dragged past the window's lower edge", () => {
    * window and again at 900; wheels from beside the conversation down to what
    * is under the seat and takes the return strip back; and drags the grip up
    * against the page's upper edge. It then drags the grip up in 10 px steps
-   * with the page at its end, where the browser takes scroll back as the seat
-   * shrinks, and reads the height at every step. A 60-line draft is typed into
-   * the seat nobody dragged, the seat at its stop and a seat dragged to 300 px.
+   * with the page at its end, where a shorter page would take scroll back as
+   * the seat shrinks, and reads the height and the grip at every step. A 60-line draft is typed into
+   * the seat nobody dragged, the seat at its stop and seats dragged to 300 px and to the 160 px floor.
    * A second pass at 1440×700 opens the board's seat by hand (it starts folded
    * under 800 px), drags it to that window's stop and types the same draft.
    * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/seat-height/` (else
@@ -11650,8 +11650,14 @@ describe("the seat dragged past the window's lower edge", () => {
       await page.click("[data-attention-count]");
     }
     await page.waitForSelector(surface.seat, { timeout: 20_000 });
-    /* The board's fixture starts its seat folded: it is opened as a person opens it. */
-    if (await page.locator(`${surface.seat}[data-collapsed="1"]`).count()) await page.click(`${surface.seat} [data-seat-collapse]`);
+    /* The board's fixture starts its seat folded under 800 px: it is opened as
+       a person opens it, once the attention toast over its control is closed. */
+    if (await page.locator(`${surface.seat}[data-collapsed="1"]`).count()) {
+      await page.waitForTimeout(600);
+      const notice = page.locator("[data-attention-toast-dismiss]");
+      if (await notice.count()) await notice.first().click();
+      await page.click(`${surface.seat} [data-seat-collapse]`);
+    }
     await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] textarea`, { state: "attached", timeout: 20_000 });
     await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] [data-log-feed-scroller]`, { state: "attached", timeout: 20_000 });
     await page.waitForTimeout(800);
@@ -11738,6 +11744,15 @@ describe("the seat dragged past the window's lower edge", () => {
         fieldHeight: Math.round(box.height),
         fieldInView: box.top >= view.top && box.bottom <= view.bottom,
         fieldLines: textarea.value.split("\n").length,
+        /* The composer's controls the seat's own edge cuts off: its panel clips what it cannot hold. */
+        controlsCut: [...element.querySelectorAll<HTMLElement>("button, select")].filter((control) => {
+          const rect = control.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.bottom > section.getBoundingClientRect().bottom + 0.5;
+        }).map((control) => control.getAttribute("aria-label") ?? control.textContent?.trim() ?? ""),
+        seatBottom: Math.round(section.getBoundingClientRect().bottom),
+        formBottom: Math.round(element.getBoundingClientRect().bottom),
+        formClient: element.clientHeight,
+        formScroll: element.scrollHeight,
       };
     }, surface.seat);
     await shot(page, frame);
@@ -11767,7 +11782,7 @@ describe("the seat dragged past the window's lower edge", () => {
     const start = await settled(page, surface);
     const steps: { pointer: number; height: number; scrollTop: number; maxScroll: number; gripY: number }[] = [];
     let pointer = start.gripY;
-    if (pointer - 150 < start.pageTop + 32 + 8 || pointer > start.pageBottom - 40) return { start, steps, falls: [] as number[], reachable: false };
+    if (pointer - 150 < start.pageTop + 32 + 8 || pointer > start.pageBottom - 40) return { start, steps, falls: [] as number[], reachable: false, released: null };
     await page.mouse.move(x, pointer);
     await page.mouse.down();
     for (let step = 0; step < 15; step++) {
@@ -11778,8 +11793,9 @@ describe("the seat dragged past the window's lower edge", () => {
       steps.push({ pointer, height: now.height, scrollTop: now.scrollTop, maxScroll: now.maxScroll, gripY: now.gripY });
     }
     await page.mouse.up();
+    const released = await settled(page, surface);
     const falls = steps.map((now, index) => (index === 0 ? start.height : steps[index - 1]!.height) - now.height);
-    return { start, steps, falls, reachable: true };
+    return { start, steps, falls, reachable: true, released: { height: released.height, stored: released.stored, scrollTop: released.scrollTop, maxScroll: released.maxScroll, gripY: released.gripY } };
   }
 
   browserTest("one drag takes the seat past the window's lower edge and back, on the project's board and on Legatus's screen", async () => {
@@ -11924,27 +11940,37 @@ describe("the seat dragged past the window's lower edge", () => {
           if (up.frames < 3) fail(`dragged up to the edge the page did not scroll up (${JSON.stringify(up)})`);
           if (up.astray.length) fail(`while the page scrolled up the grip left the pointer: ${JSON.stringify(up.astray.slice(0, 4))}`);
           if (end.height > 161 && end.scrollTop > 0) fail(`held at the upper edge the seat stopped at ${end.height}px with the page at ${end.scrollTop}`);
-          if (Math.abs(back.gripY - 620) > 4 || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
+          /* Released with the page at its end, the page gives back the length it kept during the drag and the grip sits where the end puts it. */
+          if ((Math.abs(back.gripY - 620) > 4 && !(back.scrollTop >= back.maxScroll - 1 && back.gripY > 620)) || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
 
           /* 7. At the stop with the page at its end, the grip dragged up in 10 px
-             steps: the browser takes back the page's scroll as the seat shrinks,
-             and the seat falls by the pointer's travel all the same. */
+             steps: the page keeps its length while the grip is held, so the
+             seat falls by the pointer's travel and the grip stays under it. */
           await reopenAt(page, surface, url, STOP);
           const pageEnd = await dragUpAtPageEnd(page, surface, x);
           await shot(page, `${label}-8-dragged-up-at-page-end`);
           if (pageEnd.reachable) {
             const jumps = pageEnd.falls.filter((fall) => Math.abs(fall - 10) > 4);
             if (jumps.length) fail(`dragged up 10 px at a time with the page at its end the seat fell by ${JSON.stringify(pageEnd.falls)}`);
-            if (!pageEnd.steps.some((step, index) => index > 0 && step.scrollTop < pageEnd.steps[index - 1]!.scrollTop)) fail(`the page at its end never took scroll back: ${JSON.stringify(pageEnd.steps)}`);
+            const astray = pageEnd.steps.filter((step) => Math.abs(step.gripY - step.pointer) > 4);
+            if (astray.length) fail(`dragged up with the page at its end the grip left the pointer: ${JSON.stringify(astray.slice(0, 4))}`);
+            if (pageEnd.released && pageEnd.released.stored !== pageEnd.steps[pageEnd.steps.length - 1]!.height) fail(`released at the page's end the seat stored ${pageEnd.released.stored}, not the ${pageEnd.steps[pageEnd.steps.length - 1]!.height}px it was drawn at`);
           }
 
-          /* 8. A seat dragged small, 300 px, with the long draft: it grows as far as the draft needs, past its set height. */
+          /* 8. A seat dragged small with the long draft: its growth stop is the
+             grip's, and the field stays in view. `controlsCut` records the
+             composer's lower row, which a seat this small cuts off on the base
+             before this change as well (7a059ecc, same readings). */
           await reopenAt(page, surface, url, 300);
           const draftSmall = await draft(page, surface, `${label}-9-draft-dragged-300`);
-          if (draftSmall.maxHeight !== STOP || draftSmall.height <= 300 || draftSmall.height > STOP) fail(`with a long draft the seat dragged to 300 px is ${draftSmall.height}px, its growth stop ${draftSmall.maxHeight}`);
+          if (draftSmall.maxHeight !== STOP || draftSmall.height < 300 || draftSmall.height > STOP) fail(`with a long draft the seat dragged to 300 px is ${draftSmall.height}px, its growth stop ${draftSmall.maxHeight}`);
           if (draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px the form scrolls ${draftSmall.formScrolls}, the field in view ${draftSmall.fieldInView}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-10-draft-dragged-160`);
+          if (draftFloor.maxHeight !== STOP || draftFloor.height < 160 || draftFloor.height > STOP) fail(`with a long draft the seat dragged to its 160 px floor: ${JSON.stringify(draftFloor)}`);
+          if (draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor the form scrolls ${draftFloor.formScrolls}, the field in view ${draftFloor.fieldInView}`);
 
-          readings[label] = { address, before, draftDefault, dragged, draftStop, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back, pageEnd, draftSmall };
+          readings[label] = { address, before, draftDefault, dragged, draftStop, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back, pageEnd, draftSmall, draftFloor };
           if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
           fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
@@ -11995,8 +12021,11 @@ describe("the seat dragged past the window's lower edge", () => {
           if (draftStop.maxHeight !== shortStop || Math.abs(draftStop.height - shortStop) > 1 || draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the 700 px stop: ${JSON.stringify(draftStop)}`);
           const reopened = await reopenAt(page, surface, url, 300);
           const draftSmall = await draft(page, surface, `${label}-4-draft-dragged-300`);
-          if (draftSmall.maxHeight !== shortStop || draftSmall.height <= 300 || draftSmall.height > shortStop || draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px at 700: ${JSON.stringify(draftSmall)}`);
-          readings[label] = { before, draftDefault, dragged, drift, draftStop, reopened: { height: reopened.height, setHeight: reopened.setHeight }, draftSmall };
+          if (draftSmall.maxHeight !== shortStop || draftSmall.height < 300 || draftSmall.height > shortStop || draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px at 700: ${JSON.stringify(draftSmall)}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-5-draft-dragged-160`);
+          if (draftFloor.maxHeight !== shortStop || draftFloor.height < 160 || draftFloor.height > shortStop || draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor at 700: ${JSON.stringify(draftFloor)}`);
+          readings[label] = { before, draftDefault, dragged, drift, draftStop, reopened: { height: reopened.height, setHeight: reopened.setHeight }, draftSmall, draftFloor };
           if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
           fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));

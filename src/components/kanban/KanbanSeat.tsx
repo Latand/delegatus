@@ -262,14 +262,14 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
      the page with it: the seat's lower edge follows the pointer, and while the
      pointer is at the page's lower or upper edge the page scrolls and the seat
      keeps growing or shrinking, until it reaches a stop. The seat's top is
-     taken as where it was when the drag began, moved only by the scroll this
-     drag's edge loop added, so the grip stays under the pointer as the page
-     moves. With the page at its end, the browser takes scroll back as the
-     seat shrinks and the seat's top moves down; read from the screen, each
-     step then shrank the seat by that move too, down to its floor. Here the
-     seat follows the pointer's travel, and its grip sits below the pointer
-     by what the page's end took back. While it is dragged the seat does not
-     ease its height
+     where it was when the drag began, moved only by the scroll this drag's
+     edge loop added, so the grip stays under the pointer as the page moves.
+     A shorter seat would shorten the page as well, and with the page at its
+     end the browser would take scroll back and move the seat's top down:
+     read from the screen, each step then shrank the seat by that move too,
+     down to its floor. So while the grip is held the page keeps its length,
+     padded below by what the seat gave up, and lets it go on release. While
+     it is dragged the seat does not ease its height
      (`data-seat-resizing`), and the page does not anchor its scroll to the
      board below, which would move the page by every px the seat grew. */
   const onGripPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
@@ -288,6 +288,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     let latest = initial;
     let frame = 0;
     const anchor = page?.style.overflowAnchor ?? "";
+    const padding = page?.style.paddingBottom ?? "";
+    const paddingBelow = page ? getComputedStyle(page).paddingBottom : "0px";
     const drawn = section.style.getPropertyValue("--seat-h");
     if (page) page.style.overflowAnchor = "none";
     section.setAttribute("data-seat-resizing", "");
@@ -298,6 +300,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     const follow = () => {
       latest = clampSeatHeight(pointer + offset - (box.top - carried), window.innerHeight);
       section.style.setProperty("--seat-h", `${latest}px`);
+      if (page) page.style.paddingBottom = latest < initial ? `calc(${paddingBelow} + ${initial - latest}px)` : padding;
       setDragHeight(latest);
     };
     /* Px per frame the page should scroll: down past the lower edge, up past the upper one, more the further past. */
@@ -331,7 +334,10 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
       grip.removeEventListener("pointercancel", end);
       if (frame) cancelAnimationFrame(frame);
       frame = 0;
-      if (page) page.style.overflowAnchor = anchor;
+      if (page) {
+        page.style.overflowAnchor = anchor;
+        page.style.paddingBottom = padding;
+      }
       section.removeAttribute("data-seat-resizing");
       if (latest !== initial) seat.setHeight(latest);
       /* Nothing stored: the height the seat had comes back, whether or not
