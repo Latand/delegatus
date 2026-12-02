@@ -210,6 +210,7 @@ const sameCandidate = (a: Candidate, b: Candidate) => JSON.stringify(a) === JSON
 type Detector = { source: string; pr?: number; corpus: Record<string, string> };
 type NotApplicable = { source: string; file: string; reason: string };
 type AttributionRecord = TestAttribution & { candidate: Candidate; source: string; stale?: true };
+type HostedAttribution = { candidate: Candidate; tip: string; check: string; prs: number[]; source: "reviewed head" | "privacy diagnostic" };
 type Membership = { number: number; head: string; patch: string }[];
 const membershipOf = (state: RunState): Membership => state.rows.filter(row => row.status === "clean")
   .map(({ number, head, patch }) => ({ number, head, patch }));
@@ -323,17 +324,30 @@ export function noticePrs(log: string, commits: BatchCommit[], lineOwner?: (path
   return [...attributed];
 }
 
-type Check = { name?: string; context?: string; status?: string; conclusion?: string; state?: string; detailsUrl?: string };
-export function requiredVerdict(required: string[], checks: Check[]): "green" | "red" | "pending" {
+type Check = { name?: string; context?: string; status?: string; conclusion?: string; state?: string; detailsUrl?: string;
+  app?: { id?: number | string | null; databaseId?: number | null } | null; app_id?: number | null };
+type RequiredCheck = string | { context: string; app_id?: number | null };
+const requiredName = (check: RequiredCheck) => typeof check === "string" ? check : check.context;
+const requiredApp = (check: RequiredCheck) => typeof check === "string" ? undefined : check.app_id ?? undefined;
+// `app.id` in GitHub's GraphQL rollup is the opaque node ID. Branch
+// protection's app_id is the numeric integration/database ID, exposed as
+// `databaseId` on the App object. Keep numeric REST-shaped fixtures supported.
+const checkApp = (check: Check) => check.app?.databaseId
+  ?? (typeof check.app?.id === "number" ? check.app.id : undefined)
+  ?? check.app_id ?? undefined;
+const matchesRequired = (required: RequiredCheck, check: Check) => (check.name ?? check.context) === requiredName(required)
+  && (requiredApp(required) === undefined || checkApp(check) === requiredApp(required));
+export function requiredVerdict(required: RequiredCheck[], checks: Check[]): "green" | "red" | "pending" {
   if (!required.length) throw new Error("Required checks could not be established");
   let pending = false;
   for (const name of required) {
-    const matches = checks.filter((check) => (check.name ?? check.context) === name);
+    const matches = checks.filter((check) => matchesRequired(name, check));
     if (!matches.length) pending = true;
     for (const check of matches) {
-      const result = check.conclusion ?? check.state;
-      if (["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(result ?? "")) return "red";
-      if (!(check.status === undefined || check.status === "COMPLETED") || !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(result ?? "")) pending = true;
+      const result = (check.conclusion ?? check.state)?.toUpperCase();
+      const complete = check.name === undefined || check.status?.toUpperCase() === "COMPLETED";
+      if (complete && ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(result ?? "")) return "red";
+      if (!complete || !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(result ?? "")) pending = true;
     }
   }
   return pending ? "pending" : "green";
@@ -364,6 +378,7 @@ type PrView = {
 export type BatchRow = ReviewedPr & {
   head: string; reviewBase: string; view: PrView; patch: string; status: "clean" | "deferred" | "culprit" | "head-moved" | "merged" | "needs-review";
   commit: string; paths: string[]; detail: string; resolution?: string;
+  culpritSource?: "commit attribution" | "required check" | "human review";
   resolutionTests?: { main: string; tip: string; files: string[]; decision: BatchTestDecision; confirmed: ConfirmedFailure[] };
 };
 export type Gate = { id: string; args: string[]; report?: boolean; filter?: string[] };
@@ -372,10 +387,13 @@ export type RunState = {
   rows: BatchRow[]; gated: Validation | null; batch: { number: number; url: string } | null;
   published: string | null; refreshes: number; landed: boolean; gates: Gate[];
   resolving?: { number: number; work: string; main: string };
+  building?: true;
   mergeIntent?: string;
-  /** Full browser campaigns are opt-in (`gate --browser`); review ran them per PR. */
+  landingIncident?: string;
+  /** Full browser campaigns are opt-in (`gate --local --browser`); review ran them per PR. */
   browser?: boolean;
   attributionLog: AttributionRecord[];
+  hostedAttribution?: HostedAttribution[];
   /** Durable across CLI restarts; every land iteration spends one poll. */
   landPolls?: number;
   revalidationExhausted?: true;
@@ -448,7 +466,16 @@ function prepareCorpusPath(cwd: string, path: string, createdDirectories: string
 }
 
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
-const BATCH_FIELDS = "number,url,state,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
+const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
+
+type LandingPull = Pick<PrView, "number" | "state" | "baseRefName" | "headRefName" | "headRefOid" | "isDraft">;
+type LandingSnapshot = {
+  main: string;
+  batch: LandingPull & { mergeCommit: { oid: string } | null };
+  members: { reviewed: BatchRow; current: LandingPull }[];
+};
+
+class MergeRefused extends Error {}
 
 /** Mirrors the engine's human-review rule without importing its state graph.
  * The paginated endpoint emits reviews in chronological order. */
@@ -478,6 +505,10 @@ export class MergeBatch {
     readonly now: () => string = () => new Date().toISOString()) {
     this.gh = gh ?? (async (args) => {
       const result = await this.run(repo, ["gh", ...args]);
+      if (result.code && args.includes("--include")) {
+        const status = /^HTTP\/\d+(?:\.\d+)? (403|404|405|409|422)\b/.exec(result.output)?.[1];
+        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})`);
+      }
       if (result.code) throw new Error("GitHub command failed; no merge verdict can be established");
       return result.output.trim();
     });
@@ -514,24 +545,21 @@ export class MergeBatch {
       || git(state.work, ["status", "--porcelain", "--untracked-files=normal"])) throw new Error("Batch worktree changed outside this run");
   }
 
-  private assertValidated(state: RunState): void {
+  private assertCandidate(state: RunState): void {
     this.assertTip(state);
-    const receipt = state.gated;
-    const latest = receipt?.carried?.at(-1);
-    const exact = receipt && receipt.tip === state.tip && sameCandidate(receipt.candidate, candidateOf(state));
-    const carried = latest && latest.main === state.base && latest.tip === state.tip;
-    if (!receipt || (!exact && !carried) || (receipt.members && !sameMembership(receipt.members, membershipOf(state)))
-      || (carried && !receipt.members)) {
-      throw new Error("Run gate before land: exact candidate has not completed full validation");
-    }
-    this.assertMembershipTip(state);
-  }
-
-  private assertMembershipTip(state: RunState): void {
-    const commits = git(state.work, ["rev-list", "--reverse", `${state.base}..${state.tip}`]).split("\n").filter(Boolean);
-    const members = state.rows.filter(row => row.status === "clean").map(row => row.commit);
-    if (JSON.stringify(commits) !== JSON.stringify(members)) {
+    if (state.building || !state.rows.length) throw new Error("Batch build did not complete; rebuild required");
+    const commits = git(state.work, ["rev-list", "--reverse", "--parents", `${state.base}..${state.tip}`]).split("\n").filter(Boolean);
+    const clean = state.rows.filter(row => row.status === "clean");
+    const members = clean.map((row, index) => `${row.commit} ${clean[index - 1]?.commit ?? state.base}`);
+    if ((!clean.length && state.base !== state.tip) || JSON.stringify(commits) !== JSON.stringify(members)) {
       throw new Error("Batch tip does not match its clean membership; rebuild required");
+    }
+    for (const row of clean) {
+      if (!row.head.startsWith(row.reviewed) || row.head !== row.view.headRefOid || !row.patch
+        || patchId(state.work, row.reviewBase, row.head) !== row.patch
+        || patchId(state.work, `${row.commit}^`, row.commit) !== row.patch) {
+        throw new Error(`Batch patch for #${row.number} does not match its reviewed head; rebuild required`);
+      }
     }
   }
 
@@ -583,13 +611,6 @@ export class MergeBatch {
     if (!match || !(Number(match[1]) > 2 || (Number(match[1]) === 2 && Number(match[2]) >= 18))) {
       throw new Error("Missing gh capability: pr view --json headRefOid (requires gh >= 2.18.0)");
     }
-    // Pinning the reviewed head is required for the eventual server-side write.
-    // This flag first shipped in gh 2.13.0; probe help without making a write.
-    let help = "";
-    try { help = await this.gh(["pr", "merge", "--help"]); } catch { /* Refuse an unproven capability. */ }
-    if (!help.includes("--match-head-commit")) {
-      throw new Error("Missing gh capability: pr merge --match-head-commit (requires gh >= 2.13.0)");
-    }
   }
 
   private async view(number: number): Promise<PrView> {
@@ -615,20 +636,6 @@ export class MergeBatch {
       && view.headRefOid === row.head && view.headRefName === row.view.headRefName;
   }
 
-  private async stale(state: RunState): Promise<boolean> {
-    let changed = false;
-    for (const row of state.rows.filter(row => row.status === "clean")) {
-      if (!await this.unchanged(row)) { row.status = "head-moved"; changed = true; }
-    }
-    git(state.work, ["fetch", "origin", "main"]);
-    const main = git(state.work, ["rev-parse", "origin/main"]);
-    if (main !== state.base) {
-      state.base = main; changed = true;
-    }
-    if (changed) this.save(state);
-    return changed;
-  }
-
   async build(input: string): Promise<RunState> {
     if (existsSync(this.stateFile)) throw new Error("A batch already exists in this TMPDIR; use a fresh run directory");
     const pairs = parseReviewedPrs(input);
@@ -643,7 +650,7 @@ export class MergeBatch {
     // The worktree sweep removes only checkouts with a record of who made them.
     recordWorktreeProvenance(work, { creator: "merge-batch", id: branch });
     const state: RunState = { version: 3, repo: realpathSync(this.repo), work, branch, base, tip: base,
-      rows: [], gated: null, batch: null, published: null, refreshes: 0, landed: false, gates: [], attributionLog: [] };
+      rows: [], gated: null, batch: null, published: null, refreshes: 0, landed: false, building: true, gates: [], attributionLog: [] };
     // Save ownership before any batch mutation, so failures remain inspectable.
     this.save(state);
     for (const pair of pairs) {
@@ -664,10 +671,11 @@ export class MergeBatch {
     return state;
   }
 
-  private async rebuild(state: RunState): Promise<void> {
+  private async rebuild(state: RunState, previousMembers?: Membership): Promise<void> {
     this.assertTip(state);
     this.invalidate(state);
     state.gates = [];
+    state.building = true;
     this.save(state);
     git(state.work, ["reset", "--hard", state.base]); // Only this run's owned worktree.
     for (const row of state.rows) {
@@ -700,6 +708,7 @@ export class MergeBatch {
       catch {
         git(state.work, ["reset", "--hard", previous]);
         row.status = "culprit";
+        row.culpritSource = "commit attribution";
         row.detail = "privacy: batch attribution refused";
         continue;
       }
@@ -710,6 +719,8 @@ export class MergeBatch {
       row.status = "clean"; row.detail = "";
     }
     state.tip = git(state.work, ["rev-parse", "HEAD"]);
+    delete state.building;
+    if (previousMembers && !sameMembership(previousMembers, membershipOf(state))) this.revalidate(state);
     this.save(state);
   }
 
@@ -982,7 +993,7 @@ export class MergeBatch {
     if (!selection.browser) for (const detector of active) {
       for (const file of Object.keys(detector.corpus).filter(isBrowserTest)) {
         delete detector.corpus[file];
-        validation.notApplicable.push({ source: detector.source, file, reason: "full browser campaign: opt in with gate --browser" });
+        validation.notApplicable.push({ source: detector.source, file, reason: "full browser campaign: opt in with gate --local --browser" });
       }
     }
     return active.filter(detector => Object.keys(detector.corpus).length);
@@ -1135,14 +1146,6 @@ export class MergeBatch {
             record: decision => { validation.decisions[index] = decision; this.save(state); },
           });
         for (const entry of decision.attributed) state.attributionLog.push({ ...entry, candidate: validation.candidate, source: detector.source });
-        for (const row of state.rows) {
-          if (row.status !== "clean") continue;
-          const failures = decision.attributed.filter(entry => entry.prs.includes(row.number));
-          if (failures.length) {
-            row.status = "culprit";
-            row.detail = failures.map(entry => `${entry.reason}: ${entry.test.file} > ${entry.test.suite} > ${entry.test.name}`).join("; ");
-          }
-        }
         this.save(state);
         if (decision.attributed.length) return false;
       }
@@ -1156,9 +1159,10 @@ export class MergeBatch {
 
   async gate(options?: { browser?: boolean }): Promise<RunState> {
     const state = this.read();
+    if (state.landingIncident) throw new Error(state.landingIncident);
+    if (state.mergeIntent) throw new Error("Resume land to reconcile the recorded merge attempt before local validation");
     if (state.revalidationExhausted) throw new Error("Membership revalidation required more than three times");
-    this.assertTip(state);
-    this.assertMembershipTip(state);
+    this.assertCandidate(state);
     if (options) state.browser = options.browser === true;
     while (true) {
       // Nothing from an earlier iteration can certify this tuple. The only
@@ -1169,27 +1173,26 @@ export class MergeBatch {
       state.gates = batchCommands(plan);
       this.save(state);
       const validation: Validation = { candidate: candidateOf(state), tip: state.tip, members: membershipOf(state), carried: [], decisions: [], notApplicable: [] };
-      let retry = false;
       for (const gate of state.gates) {
         if (gate.id === "tests") continue;
         const result = await this.gateCommand(state.work, gate);
         if (!result.code) continue;
         if (gateCannotRun(gate, result)) throw new Error(`${gate.id} gate cannot run; batch not gated`);
         const row = await this.culprit(state, gate);
-        row.status = "culprit"; row.detail = `${gate.id}: first failing batch commit`;
-        retry = true; break;
+        state.attributionLog.push({ test: { file: gate.id, suite: "local gate", name: "failed", kind: "error" },
+          prs: [row.number], reason: "local diagnostic only", confirmation: [], removals: [], candidate: candidateOf(state), source: "local gate" });
+        this.save(state);
+        return state;
       }
-      if (retry || !await this.validateTests(state, validation, plan)) {
-        this.revalidate(state);
-        await this.rebuild(state); continue;
-      }
+      const testsPassed = await this.validateTests(state, validation, plan);
+      if (!testsPassed) return state;
       // Heads can move while a gate runs. The snapshot remains reviewed, but
       // this tuple is void when any member becomes ineligible.
       this.assertTip(state);
       if (!sameCandidate(validation.candidate, candidateOf(state))) throw new Error("Candidate changed during validation");
       state.gated = validation;
       this.save(state);
-      if (await this.stale(state)) return this.refresh(state);
+      if (await this.refresh(state) && !state.gated) continue;
       return state;
     }
   }
@@ -1199,7 +1202,8 @@ export class MergeBatch {
     const issues = [...new Set(rows.flatMap((row) => row.view.closingIssuesReferences.map((issue) => issue.number)))];
     return ["Reviewed patches, one commit per pull request.", ...rows.map((row) => `- #${row.number} at ${row.head}`),
       "", ...issues.map((number) => `Closes #${number}`),
-      ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog)].join("\n");
+      ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog),
+      ...hostedAttributionReport(state)].join("\n");
   }
 
   private async trustedPrivacy(state: RunState, args: string[], candidate = state.work, base = state.base): Promise<CommandResult> {
@@ -1228,7 +1232,7 @@ export class MergeBatch {
   }
 
   private async publish(state: RunState, repository: string): Promise<boolean> {
-    this.assertValidated(state);
+    this.assertCandidate(state);
     const title = mergeBatchTitle(state.rows.filter((row) => row.status === "clean").map((row) => row.number));
     const bodyFile = join(dirname(this.stateFile), "merge-batch-body.md");
     writeFileSync(bodyFile, this.body(state), { mode: 0o600 });
@@ -1239,8 +1243,8 @@ export class MergeBatch {
     const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile]);
     if (bodyPrivacy.code) throw new Error("Batch PR body failed the publication gate");
     await this.assertMachineForgePrincipal(repository);
-    if (await this.stale(state)) return false;
-    this.assertValidated(state);
+    if (await this.refresh(state)) return false;
+    this.assertCandidate(state);
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
@@ -1248,8 +1252,8 @@ export class MergeBatch {
     state.published = state.tip;
     this.save(state);
     await this.assertMachineForgePrincipal(repository);
-    if (await this.stale(state)) return false;
-    this.assertValidated(state);
+    if (await this.refresh(state)) return false;
+    this.assertCandidate(state);
     if (!state.batch) {
       const url = (await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile])).trim();
       if (!/^https:\/\/[^\s]+\/pull\/[1-9]\d*$/.test(url)) throw new Error("Invalid batch PR URL");
@@ -1261,69 +1265,111 @@ export class MergeBatch {
     return true;
   }
 
-  private async refresh(state: RunState): Promise<RunState> {
-    this.assertTip(state);
-    const receipt = state.gated;
-    const history = state.validationHistory;
+  private async refresh(state: RunState): Promise<boolean> {
+    const clean = state.rows.filter(row => row.status === "clean");
+    const unchanged = await Promise.all(clean.map(row => this.unchanged(row)));
+    const moved = clean.filter((_row, index) => !unchanged[index]);
     git(state.work, ["fetch", "origin", "main"]);
     const base = git(state.work, ["rev-parse", "origin/main"]);
-    state.base = base;
+    if (base === state.base && !moved.length) return false;
+
+    this.assertCandidate(state);
+    const receipt = state.gated;
+    const history = state.validationHistory;
+    const members = membershipOf(state);
     const latest = receipt?.carried?.at(-1) ?? (receipt && { main: receipt.candidate.main, tip: receipt.tip });
-    if (latest?.main === base && latest.tip === state.tip && sameMembership(receipt?.members, membershipOf(state))) return state;
+    const carry = receipt && latest?.main === state.base && latest.tip === state.tip && sameMembership(receipt.members, members)
+      && sameCandidate(receipt.candidate, { main: receipt.candidate.main, prs: candidateOf(state).prs });
+    for (const row of moved) row.status = "head-moved";
+    state.base = base;
+    if (moved.length) this.revalidate(state);
     // Reclassify against the original reviewed patches, including clean rebases.
-    await this.rebuild(state);
-    if (receipt && sameMembership(receipt.members, membershipOf(state))) {
+    await this.rebuild(state, moved.length ? undefined : members);
+    if (receipt && carry && sameMembership(members, membershipOf(state))) {
       const carried = [...receipt.carried ?? []];
       if (carried.length >= MAX_REQUIRED_CHECK_POLLS) throw new Error("Main refresh history reached the polling bound");
       carried.push({ main: state.base, tip: state.tip, at: this.now() });
       state.gated = { ...receipt, carried };
       state.validationHistory = history;
       this.save(state);
-      return state;
     }
-    // Legacy receipts have no immutable patch mapping and cannot be carried.
-    this.revalidate(state);
-    return this.gate();
+    return true;
   }
 
-  private async traceRequiredFailure(state: RunState, required: string[], checks: Check[]): Promise<void> {
-    const red = checks.filter((check) => required.includes(check.name ?? check.context ?? "")
-      && requiredVerdict([check.name ?? check.context!], [check]) === "red");
+  private async traceRequiredFailure(state: RunState, repository: string, required: RequiredCheck[], checks: Check[]): Promise<void> {
+    const red = required.filter(check => requiredVerdict([check], checks) === "red");
+    const clean = state.rows.filter(row => row.status === "clean");
+    const memberChecks = new Map<number, Check[]>();
+    for (const row of clean) {
+      // gh reads the head and its rollup in the same PR query. A new head's
+      // results supply no evidence about the reviewed commit.
+      const view = JSON.parse(await this.gh(["pr", "view", String(row.number), "--json", "number,headRefOid,statusCheckRollup"])) as {
+        number: number; headRefOid: string; statusCheckRollup?: Check[];
+      };
+      if (view.number !== row.number) throw new Error("Invalid member check response; nothing merged");
+      if (view.headRefOid === row.head) memberChecks.set(row.number, [
+        ...(view.statusCheckRollup ?? []), ...await this.checkRuns(repository, row.head),
+      ]);
+    }
+
+    const evidence: HostedAttribution[] = [];
+    const unresolved: string[] = [];
+    for (const requiredCheck of red) {
+      const name = requiredName(requiredCheck);
+      const matching = clean.filter(row => requiredVerdict([requiredCheck], memberChecks.get(row.number) ?? []) === "red").map(row => row.number);
+      if (matching.length) evidence.push({ candidate: candidateOf(state), tip: state.tip, check: name, prs: matching, source: "reviewed head" });
+      else {
+        const diagnostic = await this.privacyCulprits(state, clean, requiredCheck, checks);
+        if (name.startsWith("privacy")) evidence.push({ candidate: candidateOf(state), tip: state.tip, check: name, prs: diagnostic, source: "privacy diagnostic" });
+        unresolved.push(name);
+      }
+    }
+    if (evidence.length) state.hostedAttribution = [...state.hostedAttribution ?? [], ...evidence];
+    this.save(state);
+    if (await this.refresh(state)) return;
+    if (unresolved.length) {
+      throw new Error(`Cannot attribute red required checks on ${state.tip}: ${unresolved.join(", ")}; nothing merged`);
+    }
+
+    this.assertCandidate(state);
+    for (const row of clean) {
+      const attributed = evidence.filter(entry => entry.prs.includes(row.number));
+      if (!attributed.length) continue;
+      row.status = "culprit";
+      row.culpritSource = "required check";
+      row.detail = attributed.map(entry => `${entry.check}: failed on unchanged reviewed head`).join("; ");
+    }
+    this.revalidate(state);
+    await this.rebuild(state);
+  }
+
+  /** GitHub's PR rollup omits the numeric App identity needed by branch
+   * protection. Read check runs by immutable commit SHA; REST exposes app.id. */
+  private async checkRuns(repository: string, sha: string): Promise<Check[]> {
+    const output = await this.gh(["api", `repos/${repository}/commits/${sha}/check-runs?per_page=100`, "--paginate", "--jq",
+      '.check_runs[] | {name,status,conclusion,detailsUrl:.details_url,app_id:.app.id}']);
+    return output.split("\n").filter(Boolean).map(line => JSON.parse(line) as Check);
+  }
+
+  private async privacyCulprits(state: RunState, rows: BatchRow[], required: RequiredCheck, checks: Check[]): Promise<number[]> {
+    const name = requiredName(required);
+    if (!name.startsWith("privacy")) return [];
     const culprits = new Set<number>();
-    let unattributed = false;
-    for (const check of red) {
+    for (const check of checks.filter(entry => matchesRequired(required, entry) && requiredVerdict([required], [entry]) === "red")) {
       const run = /\/actions\/runs\/(\d+)/.exec(check.detailsUrl ?? "");
-      if (!run) throw new Error("Red required check has no readable workflow log; nothing merged");
+      if (!run) return [];
       const log = await this.gh(["run", "view", run[1]!, "--log-failed"]);
-      const attributed = noticePrs(log, state.rows.filter((row) => row.status === "clean"), (path, line) => {
+      const attributed = noticePrs(log, rows, (path, line) => {
         if (path.startsWith("/") || path.split("/").includes("..")) return undefined;
         try {
           const blame = git(state.work, ["blame", "--line-porcelain", "-L", `${line},${line}`, "--", path]);
           return /^([a-f0-9]{40})\s/.exec(blame)?.[1];
         } catch { return undefined; }
       });
-      if (!attributed.length) {
-        unattributed = true;
-      }
-      for (const number of attributed) {
-        culprits.add(number);
-        const row = state.rows.find((entry) => entry.number === number)!;
-        row.detail = `${check.name ?? check.context}: log names its commit or changed path`;
-      }
+      if (!attributed.length) return [];
+      for (const number of attributed) culprits.add(number);
     }
-    if (unattributed) {
-      if (!culprits.size && state.gated?.carried?.length) {
-        // A carried tree has not had local attribution at this main. The
-        // durable invalidation makes this fallback one-shot for this tuple.
-        this.revalidate(state);
-        return;
-      }
-      throw new Error("Red required check names no batch commit or path; nothing merged");
-    }
-    if (!culprits.size) throw new Error("Required failure could not be attributed; nothing merged");
-    for (const row of state.rows) if (culprits.has(row.number)) row.status = "culprit";
-    this.revalidate(state);
-    await this.rebuild(state);
+    return [...culprits];
   }
 
   private async reviewsBlock(repository: string, number: number, decision: unknown): Promise<boolean> {
@@ -1343,21 +1389,61 @@ export class MergeBatch {
     return blocked;
   }
 
+  // Read the destination and all contributing PRs in one forge round trip.
+  // GitHub's merge mutation accepts a precondition only on the batch head.
+  private async landingSnapshot(state: RunState, repository: string): Promise<LandingSnapshot> {
+    const [owner, name] = repository.split("/");
+    const clean = state.rows.filter(row => row.status === "clean");
+    const fields = "number state isDraft baseRefName headRefName headRefOid";
+    const members = clean.map(row => `p${row.number}: pullRequest(number:${row.number}) { ${fields} }`);
+    const query = `query LandingSnapshot($owner:String!,$name:String!) { repository(owner:$owner,name:$name) {
+      main: ref(qualifiedName:"refs/heads/main") { target { oid } }
+      batch: pullRequest(number:${state.batch!.number}) { ${fields} mergeCommit { oid } }
+      ${members.join("\n")} } }`;
+    const response = JSON.parse(await this.gh(["api", "graphql", "--hostname", "github.com", "-f", `owner=${owner}`, "-f", `name=${name}`,
+      "-f", `query=${query}`, "--jq", ".data.repository"])) as Record<`p${number}`, LandingPull> & {
+        batch: LandingSnapshot["batch"]; main: { target: { oid: string } } | null;
+      };
+    if (response?.batch?.number !== state.batch!.number) throw new Error("Cannot verify batch PR at merge boundary");
+    const main = response.main?.target?.oid;
+    if (!main || !/^[a-f0-9]{40}$/.test(main)) throw new Error("Cannot verify main at merge boundary");
+    return { main, batch: response.batch, members: clean.map(reviewed => {
+      const current = response[`p${reviewed.number}`];
+      if (current?.number !== reviewed.number || !/^[a-f0-9]{40}$/.test(current.headRefOid)) {
+        throw new Error(`Cannot verify member #${reviewed.number} at merge boundary`);
+      }
+      return { reviewed, current };
+    }) };
+  }
+
   async land(): Promise<RunState> {
-    let state = this.read();
+    const state = this.read();
+    if (state.landingIncident) throw new Error(state.landingIncident);
     if (state.landed) { await this.closeOriginals(state); return state; }
-    this.assertValidated(state);
-    if (state.mergeIntent === state.tip && state.batch) {
-      const outcome = JSON.parse(await this.gh(["pr", "view", String(state.batch.number), "--json", BATCH_FIELDS])) as { state: string; headRefOid: string };
-      if (outcome.state === "MERGED" && outcome.headRefOid === state.tip) return this.recordLanding(state);
-    }
+    if (state.revalidationExhausted) throw new Error("Membership revalidation required more than three times");
+    this.assertCandidate(state);
+    const unverified = state.rows.find(row => row.status === "culprit" && !["commit attribution", "required check", "human review"].includes(row.culpritSource ?? ""));
+    if (unverified) throw new Error(`Exclusion of #${unverified.number} has no verified source. Reconcile any published PR, then build the original reviewed list in a fresh TMPDIR.`);
     const repository = (await this.gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])).trim();
     if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error("Invalid repository response");
+    if (state.mergeIntent === state.tip && state.batch) {
+      const snapshot = await this.landingSnapshot(state, repository);
+      if (snapshot.batch.state === "MERGED") return this.recordLanding(state, snapshot);
+      if (snapshot.batch.state !== "OPEN" || snapshot.batch.baseRefName !== "main" || snapshot.batch.headRefOid !== state.tip) {
+        throw new Error("Recorded merge attempt has an unexpected PR state, destination or head. Inspect the batch PR.");
+      }
+      throw new Error("Recorded merge attempt is still open. Inspect the batch PR and resume land after GitHub confirms the merge.");
+    }
     const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
-      required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string }[] };
+      required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
     };
-    const required = [...new Set([...(protection.required_status_checks?.contexts ?? []),
-      ...(protection.required_status_checks?.checks ?? []).map((check) => check.context)])];
+    const appBound = protection.required_status_checks?.checks ?? [];
+    const appBoundNames = new Set(appBound.map(check => check.context));
+    const required: RequiredCheck[] = [...new Map([
+      ...(protection.required_status_checks?.contexts ?? []).filter(context => !appBoundNames.has(context))
+        .map(context => [context, { context }] as const),
+      ...appBound.map(check => [JSON.stringify([check.context, check.app_id ?? null]), check] as const),
+    ]).values()];
     if (!required.length || protection.required_status_checks?.strict !== true) throw new Error("Cannot establish strict required checks from branch protection");
     while ((state.landPolls ?? 0) < MAX_REQUIRED_CHECK_POLLS) {
       state.landPolls = (state.landPolls ?? 0) + 1;
@@ -1367,63 +1453,118 @@ export class MergeBatch {
         if (state.batch) await this.gh(["pr", "close", String(state.batch.number), "--comment", "Batch empty after attribution; nothing merged."]);
         state.landed = true; this.save(state); return state;
       }
-      if (await this.stale(state)) { state = await this.refresh(state); continue; }
+      if (await this.refresh(state)) continue;
       await this.assertMachineForgePrincipal(repository);
       if (state.published !== state.tip || !state.batch) {
-        if (!await this.publish(state, repository)) { state = await this.refresh(state); continue; }
+        if (!await this.publish(state, repository)) continue;
       }
       const view = JSON.parse(await this.gh(["pr", "view", String(state.batch!.number), "--json", BATCH_FIELDS])) as {
-        state: string; headRefOid: string; mergeStateStatus: string; statusCheckRollup: Check[]; reviewDecision?: string | null;
+        state: string; baseRefName: string; headRefName: string; headRefOid: string;
+        mergeStateStatus: string; statusCheckRollup: Check[]; reviewDecision?: string | null;
       };
-      if (view.state === "MERGED" && view.headRefOid === state.tip && state.mergeIntent === state.tip) {
-        return this.recordLanding(state);
+      if (view.headRefOid !== state.tip || view.state !== "OPEN" || view.baseRefName !== "main" || view.headRefName !== state.branch) {
+        throw new Error("Batch PR changed outside this run");
       }
-      if (view.headRefOid !== state.tip || view.state !== "OPEN") throw new Error("Batch PR changed outside this run");
-      if (view.mergeStateStatus === "BEHIND") { state = await this.refresh(state); continue; }
-      const verdict = requiredVerdict(required, view.statusCheckRollup ?? []);
-      if (verdict === "red") { await this.traceRequiredFailure(state, required, view.statusCheckRollup); state = await this.gate(); continue; }
+      if (view.mergeStateStatus === "BEHIND") {
+        if (!await this.refresh(state)) await this.sleep();
+        continue;
+      }
+      const checkRuns = await this.checkRuns(repository, state.tip);
+      const checks = [...(view.statusCheckRollup ?? []), ...checkRuns];
+      const verdict = requiredVerdict(required, checks);
+      if (verdict === "red") { await this.traceRequiredFailure(state, repository, required, checks); continue; }
       if (verdict === "green" && ["CLEAN", "HAS_HOOKS", "UNSTABLE"].includes(view.mergeStateStatus)) {
         const blocked = await this.reviewMembers(state, repository);
         if (blocked.length) {
+          if (await this.refresh(state)) continue;
+          this.assertCandidate(state);
           // All review reads succeeded. Persist removals, invalidation and
           // their cap charge together before the rebuild can await.
           for (const row of blocked) {
-            row.status = "culprit"; row.detail = "review: human change request outstanding";
+            row.status = "culprit"; row.culpritSource = "human review"; row.detail = "review: human change request outstanding";
           }
           this.revalidate(state);
-          await this.rebuild(state); state = await this.gate(); continue;
+          await this.rebuild(state); continue;
         }
         if (await this.reviewsBlock(repository, state.batch!.number, view.reviewDecision)) {
           throw new Error("Batch review: human change request outstanding; nothing merged");
         }
-        // Last read of originals immediately precedes the exact-head merge.
+        // Refresh the whole member set concurrently at the merge boundary.
+        // The subsequent batch PR read verifies its destination after those awaits.
         await this.assertMachineForgePrincipal(repository);
-        if (await this.stale(state)) { state = await this.refresh(state); continue; }
-        this.assertValidated(state);
+        if (await this.refresh(state)) continue;
+        const readMemberSnapshot = async () => Promise.all(state.rows.filter(row => row.status === "clean").map(async row => {
+          const view = JSON.parse(await this.gh(["pr", "view", String(row.number), "--json", "number,headRefOid"])) as { number: number; headRefOid: string };
+          if (view.number !== row.number) throw new Error("Invalid final member snapshot; nothing merged");
+          return [row, view.headRefOid] as const;
+        }));
+        const memberSnapshot = await readMemberSnapshot();
+        const confirmedMemberSnapshot = await readMemberSnapshot();
+        if (memberSnapshot.some(([row, head]) => head !== row.head)
+          || confirmedMemberSnapshot.some(([row, head]) => head !== row.head)) {
+          if (await this.refresh(state)) continue;
+          throw new Error("Member head changed at merge boundary; nothing merged");
+        }
+        const finalView = JSON.parse(await this.gh(["pr", "view", String(state.batch!.number), "--json", BATCH_FIELDS])) as {
+          state: string; baseRefName: string; headRefName: string; headRefOid: string;
+        };
+        if (finalView.state !== "OPEN" || finalView.baseRefName !== "main" || finalView.headRefName !== state.branch || finalView.headRefOid !== state.tip) {
+          throw new Error("Batch destination or head changed at merge boundary; nothing merged");
+        }
+        this.assertCandidate(state);
+        const before = await this.landingSnapshot(state, repository);
+        if (before.batch.state !== "OPEN" || before.batch.isDraft || before.batch.baseRefName !== "main"
+          || before.batch.headRefName !== state.branch || before.batch.headRefOid !== state.tip) {
+          throw new Error("Batch destination or head changed at merge boundary; nothing merged");
+        }
+        if (before.main !== state.base || before.members.some(({ reviewed, current }) => current.state !== "OPEN"
+          || current.isDraft || current.baseRefName !== "main" || current.headRefName !== reviewed.view.headRefName || current.headRefOid !== reviewed.head)) {
+          if (await this.refresh(state)) continue;
+          throw new Error("Base or member changed at merge boundary; nothing merged");
+        }
+        // The patch chain was verified before the read and is immutable at
+        // this SHA. Only the local checkout can have changed during the await.
+        this.assertTip(state);
         state.mergeIntent = state.tip; this.save(state);
-        try { await this.gh(["pr", "merge", String(state.batch!.number), "--repo", `https://github.com/${repository}`, "--rebase", "--match-head-commit", state.tip]); }
-        catch (error) {
-          const outcome = JSON.parse(await this.gh(["pr", "view", String(state.batch!.number), "--json", BATCH_FIELDS])) as { state: string; headRefOid: string };
-          if (outcome.state === "MERGED" && outcome.headRefOid === state.tip) return this.recordLanding(state);
-          git(state.work, ["fetch", "origin", "main"]);
-          if (git(state.work, ["rev-parse", "origin/main"]) !== state.base) { state = await this.refresh(state); continue; }
+        try {
+          await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",
+            "--include", "-X", "PUT", "-f", "merge_method=rebase", "-f", `sha=${state.tip}`]);
+        } catch (error) {
+          // A definitive refusal survives even if the following read fails.
+          if (error instanceof MergeRefused) {
+            delete state.mergeIntent;
+            this.save(state);
+          }
+          const outcome = await this.landingSnapshot(state, repository);
+          if (outcome.batch.state === "MERGED") return this.recordLanding(state, outcome);
+          if (!(error instanceof MergeRefused)) {
+            throw new Error("Merge outcome unknown. Resume land to reconcile the recorded attempt.", { cause: error });
+          }
+          if (outcome.batch.state !== "OPEN" || outcome.batch.baseRefName !== "main" || outcome.batch.headRefOid !== state.tip) throw error;
+          if (await this.refresh(state)) continue;
           throw error;
         }
-        return this.recordLanding(state);
+        return this.recordLanding(state, await this.landingSnapshot(state, repository));
       }
       await this.sleep();
     }
     throw new Error("Required checks did not settle within the polling bound");
   }
 
-  private async recordLanding(state: RunState): Promise<RunState> {
+  private async recordLanding(state: RunState, { batch: merged, members }: LandingSnapshot): Promise<RunState> {
     const clean = state.rows.filter((row) => row.status === "clean");
     // GitHub rebases identities and SHAs; map the contiguous landed chain
     // from the batch mergeCommit, verifying every original patch again.
-    const merged = JSON.parse(await this.gh(["pr", "view", String(state.batch!.number), "--json", "state,mergeCommit"])) as {
-      state: string; mergeCommit: { oid: string } | null;
-    };
-    if (merged.state !== "MERGED" || !merged.mergeCommit?.oid) throw new Error("Batch merge did not settle");
+    if (merged.state !== "MERGED" || !merged.mergeCommit?.oid) throw new Error("Batch merge did not settle. Resume land to reconcile the recorded attempt.");
+    const moved = members.filter(({ reviewed, current }) => current.headRefOid !== reviewed.head);
+    if (merged.baseRefName !== "main" || merged.headRefName !== state.branch || merged.headRefOid !== state.tip || moved.length) {
+      state.landingIncident = `GitHub merged batch #${merged.number} into ${merged.baseRefName} at ${merged.mergeCommit.oid}. `
+        + (moved.length ? `Member heads changed: ${moved.map(({ reviewed, current }) => `#${reviewed.number} ${reviewed.head} -> ${current.headRefOid}`).join(", ")}. `
+          : "The merged PR destination or head differs from the verified batch. ")
+        + "Inspect the landed changes before closing originals or starting another batch.";
+      this.save(state);
+      throw new Error(state.landingIncident);
+    }
     git(state.work, ["fetch", "origin", "main"]);
     const tip = merged.mergeCommit.oid;
     git(state.work, ["merge-base", "--is-ancestor", tip, "origin/main"]);
@@ -1560,7 +1701,7 @@ function testDecisionReport(decisions: BatchTestDecision[], log: AttributionReco
     "", "Pre-existing failures (permitted):", ...[...existing.values()].map(site => `- ${describe(site)}`),
     "", "Intermittent failures (permitted):", ...[...intermittent.values()].map(site => `- ${describe(site)}`),
     "", "Not compared (native main could not complete the file):", ...[...uncompared.values()].map(site => `- ${describe(site)}`),
-    "", "Attributed failures (clearing removals or member-added tests; only the named PRs are held):", ...attributed.map(entry => `- ${evidence(entry)}`),
+    "", "Local failure attribution diagnostics (membership is unchanged):", ...attributed.map(entry => `- ${evidence(entry)}`),
     ...unattributed.length ? ["", "Unattributed failures (batch refused):", ...unattributed.map(entry => `- ${describe(entry.test)}: ${entry.reason}`)] : [],
     "", "Historical stale reviewed detectors (recorded by the former stale-copy policy):",
     ...stale.map(entry => `- ${evidence(entry)}`),
@@ -1571,13 +1712,14 @@ export function report(state: RunState): string {
   return ["| PR | Result |", "| --- | --- |", ...state.rows.map((row) => {
     const result = row.status === "merged" ? `merged ${row.commit}` : row.status === "needs-review" ? `needs-review ${row.resolution}`
       : row.status === "culprit" ? `culprit ${row.detail}` : row.status === "deferred" ? `needs-review pending resolution (${row.detail})`
-      : row.status === "head-moved" ? "left: reviewed head moved or is ineligible" : "left: awaiting local gate or publication";
+      : row.status === "head-moved" ? "left: reviewed head moved or is ineligible" : "left: awaiting publication or required checks";
     return `| #${row.number} | ${result.replace(/[\r\n]/g, " ").replaceAll("|", "\\|")} |`;
-  }), "", "Local validation receipts (carried tips require hosted checks):",
+  }), "", "Optional local validation receipts:",
     ...[...state.validationHistory ?? [], ...state.gated ? [state.gated] : []].flatMap(validation => [
       `- Fully validated: ${JSON.stringify(validation.candidate)}; tip ${validation.tip}`,
       ...(validation.carried ?? []).map(entry => `  - Carried: main ${entry.main}; tip ${entry.tip}; at ${entry.at}`),
     ]), ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog ?? []),
+    ...hostedAttributionReport(state),
     ...state.rows.flatMap(row => row.resolutionTests ? [
       "", `Resolution #${row.number}: ${row.resolutionTests.tip}; native main ${row.resolutionTests.main}; per-file comparison:`,
       ...row.resolutionTests.files.map(file => `- ${file}`),
@@ -1593,8 +1735,15 @@ export function report(state: RunState): string {
     "", "Skipped test files:", ...(state.gated?.notApplicable ?? []).map(entry => `- ${entry.source}: ${entry.file}: ${entry.reason}`), ...(state.batch ? ["", state.batch.url] : [])].join("\n");
 }
 
+function hostedAttributionReport(state: RunState): string[] {
+  if (!state.hostedAttribution?.length) return [];
+  return ["", "### Hosted check evidence", ...state.hostedAttribution.map(entry => entry.source === "privacy diagnostic"
+    ? `- ${entry.check} at ${entry.tip}: privacy log diagnostic only; possible member paths ${entry.prs.map(number => `#${number}`).join(", ") || "none identified"}`
+    : `- ${entry.check} at ${entry.tip}: red on unchanged reviewed head for ${entry.prs.map(number => `#${number}`).join(", ")}`)];
+}
+
 if (import.meta.main) {
-  const [command, argument] = process.argv.slice(2);
+  const [command, argument, ...flags] = process.argv.slice(2);
   if (command === "_bisect") {
     try {
       const spec = JSON.parse(readFileSync(argument!, "utf8")) as { repo: string; stateFile: string; gate: Gate };
@@ -1625,10 +1774,11 @@ if (import.meta.main) {
       const batch = new MergeBatch(process.cwd(), stateFile);
       let state: RunState;
       if (command === "build" && argument) state = await batch.build(argument);
-      else if (command === "gate" && (!argument || argument === "--browser")) state = await batch.gate({ browser: argument === "--browser" });
-      else if (command === "land") state = await batch.land();
+      else if (command === "gate" && argument === "--local" && (!flags.length || (flags.length === 1 && flags[0] === "--browser"))) {
+        state = await batch.gate({ browser: flags.includes("--browser") });
+      } else if (command === "land") state = await batch.land();
       else if (command === "resolve" && /^[1-9]\d*$/.test(argument ?? "")) state = await batch.resolve(Number(argument));
-      else throw new Error("Usage: merge-batch.ts build N@sha,... | gate [--browser] | land | resolve N");
+      else throw new Error("Usage: merge-batch.ts build N@sha,... | gate --local [--browser] (diagnostics only) | land | resolve N");
       output = report(state) + "\n";
       process.stdout.write(output);
     } catch (error) {

@@ -10,6 +10,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { MandateDelivery } from "@/lib/runtime/messageOrigin";
+import { roleKey } from "@/lib/seatWords";
 
 import { EngineMark } from "@/components/EngineMark";
 import { Brain, ChevronUp, Check, Mail, Mic, X } from "../icons";
@@ -247,7 +248,7 @@ function FeedItemBody({ item: sourceItem, speakText, speakId, resumesAsk, proven
             {deputyInk ? <DeputyMark engine={item.engine} /> : avatarIcon("h-4 w-4 shrink-0 text-secondary")}
             {/* Inside a deputy's block the row is the parallel self's, and says so:
                 the bare engine name is what the seat's own rows carry. */}
-            <span data-mobile-message-speaker className="shrink-0 font-semibold text-secondary">{deputyInk ? t("deputy.participant") : ENGINE_LABEL[item.engine]}</span>
+            <span data-mobile-message-speaker className="shrink-0 font-semibold text-secondary">{deputyInk ? t(roleKey(conversationRole, "deputy.participant")) : ENGINE_LABEL[item.engine]}</span>
             {time ? <span className="shrink-0 tabular-nums">· {time}</span> : null}
             {/* The seat's one name on the phone stays this header, so the head
                 it continues after a block joins it here (ghost-seat.md §6.1). */}

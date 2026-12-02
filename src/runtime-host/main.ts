@@ -155,9 +155,17 @@ const rollbackResumed = rollbackGeneration
    #1216: a successor parked by an operator bootstrap waits without a deadline,
    because nothing has asked its predecessor to exit yet. Either wait names
    what it is waiting for and how long it has waited. */
+const waitPlan = runtimeHostFenceWaitPlan(process.env);
+const { activateParkedHost, parkedActivationFile } = await import("./parkedActivation");
+const activationFile = waitPlan.parked && bootContainer && process.platform === "linux"
+  ? parkedActivationFile(bootContainer) : null;
 await acquireRuntimeHostFence({
-  acquire: () => fence.acquire(),
-  plan: runtimeHostFenceWaitPlan(process.env),
+  acquire: () => {
+    if (!activationFile) return fence.acquire();
+    const releaseActivation = activateParkedHost(activationFile, () => fence.acquire());
+    process.once("exit", releaseActivation);
+  },
+  plan: waitPlan,
   // A staged successor takes over an entry its predecessor has just closed.
   // Bound the retry contribution to that transfer independently of history.
   pollMs: 25,

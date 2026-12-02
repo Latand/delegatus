@@ -40,6 +40,7 @@ import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { PrototypeError } from "@/lib/prototypeReview/input";
+import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput } from "@/lib/prototypeReview/types";
@@ -9103,7 +9104,7 @@ function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, contex
   const caller = dependencies.attentionAuthority();
   const conversationId = caller.kind === "unidentified" ? null : caller.conversationId;
   const seat = currentLegatusSeat(conversationId);
-  const refused = () => new McpToolRefusal("only the current local Legatus seat can decide forms", { code: "legatus_seat_required", status: 403, retryable: false });
+  const refused = () => new McpToolRefusal("only the current local Legatus seat can access forms by review id", { code: "legatus_seat_required", status: 403, retryable: false });
   if (!conversationId || !seat || caller.kind === "unidentified") throw refused();
   const assert = (project?: string) => {
     context?.assertCaller?.();
@@ -9116,6 +9117,42 @@ function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, contex
   };
   assert();
   return { conversationId, assert };
+}
+
+function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const { conversationId, assert } = legatusDecisionCaller(dependencies, context);
+  const reviewId = text(args.reviewId);
+  try {
+    const target = legatusFormTarget(conversationId, reviewId, args.taskId as string | undefined);
+    assert(target.project);
+    const scope = legatusFormReceiptScope(conversationId, target);
+    if (context?.prototypeReceiptScope && context.prototypeReceiptScope !== scope)
+      throw new McpToolRefusal("form receipt identity changed", { code: "workspace_forbidden", retryable: false });
+    if (context) context.prototypeReceiptScope = scope;
+    retainResponseAuthority(context ?? {}, () => {
+      runWithMcpCallerResolution(() => assert(target.project));
+      const current = legatusFormTarget(conversationId, reviewId, target.taskId);
+      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+        throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
+    });
+    return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
+  } catch (error) {
+    if (error instanceof PrototypeError) throw new McpToolRefusal(error.message, { code: "workspace_forbidden", status: error.status, retryable: false });
+    throw error;
+  }
+}
+
+async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext) {
+  const { scope, caller } = legatusReadTarget(args, dependencies, context);
+  const capability = callerCapability();
+  const body = withoutKeys(args, ["clientRequestId"]);
+  // Receipt admission and dispatch share one authenticated route read within this tool call.
+  const payload = await resolveMcpCallerValue(control, scope, () => withNativeRelayHandoff(body, capability ? null : caller, headers =>
+    viewerControlForCall(control, context).post("/api/prototype-reviews/read", body, {
+      ...headers, ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}),
+      [PROTOTYPE_RECEIPT_SCOPE_HEADER]: encodeURIComponent(scope),
+    }), "form-read"));
+  return { scope, payload };
 }
 
 function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
@@ -9911,13 +9948,15 @@ export function viewerMcpBindings(
       if (!capability) throw new Error("prototype resend requires an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/telegram",args,{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("resend",args,controlDependencies,context) }),
-    read_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
+    read_prototype_review: Object.assign(async (args: McpToolArgs,context?: McpToolCallContext) => {
+      if (args.reviewId !== undefined) return (await readLegatusForm(args, domainDependencies, controlDependencies, context)).payload;
       const capability = callerCapability();
       if (!capability) throw new Error("prototype reads require an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
-    },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
-      replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
+        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+      replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
     legatus_decide: legatusDecideBinding(domainDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */

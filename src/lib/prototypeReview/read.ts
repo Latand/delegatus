@@ -64,6 +64,11 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
       ...(record?.taskId === taskId ? { hidden: { at: record.at, by: record.by } } : {}) };
   });
 }
+/** Expose only the selected round through the existing public media and decision projection. */
+export function readFormRound(round: PrototypeReviewRound) {
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId), waitingReviewId: round.decision ? null : round.id };
+}
+
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
   if (!task.prototypeReviews?.length && task.prototypeReviewReplica) {
     const summary = withPrototypeReviewSummaries([task], index)[0]!.prototypeReview!;
