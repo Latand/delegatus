@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 
 import { VIEWER_SPAWN_CAPABILITY_ENV } from "@/lib/agent/spawnPolicy";
 import type { PublicDenyList } from "@/lib/bridge/publicSafe";
@@ -52,6 +53,7 @@ beforeEach(async () => {
   previousState = process.env.LLV_STATE_DIR;
   previousCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
   process.env.LLV_STATE_DIR = privacyState;
+  setAgentRegistryForTests(new AgentRegistry(path.join(privacyState, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" }));
   sandbox = path.join(privacyState, "issue-reports"); fs.mkdirSync(sandbox);
   /* The seat's own capability; the fake Viewer below names the caller itself. */
   process.env[VIEWER_SPAWN_CAPABILITY_ENV] = "a".repeat(43);
@@ -62,6 +64,7 @@ afterEach(async () => {
   await resetPrototypeDeliveryWorkerForTests();
   const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
   await shutdownTaskPageWorker();
+  closeAgentRegistryForTests();
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousState;
   if (previousCapability === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV];
