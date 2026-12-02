@@ -5,8 +5,8 @@ change here. Code read at `main` `016bc20c` (2026-12-02, after #4711); every
 `file:line` below is from that commit. This document replaces the
 2026-12-01 design of #4699, which offered three presentation variants. It
 describes the one show per role that the operator chose, variant 1, rebuilt in
-the visual language of the Delegatus film. Until the prototype stage rebuilds
-`prototype/` to section 11, that folder still draws the 2026-12-01 variants.
+the visual language of the Delegatus film. `prototype/` draws it (section 11);
+`prototype/README.md` lists where the prototype differs.
 
 ## 0. Originating requirement
 
@@ -62,8 +62,9 @@ through the kanban driver at 1440 and 390, light and dark, uk and en.
 - **Drawn live, with one embedded file.** Every word, line, node, paper and
   character is drawn live; the characters are the product's own `RoleAvatar`,
   the same drawings the film rasterised. The one embedded file is
-  `public/brand/schemes/<lang>/02-tasks.webp`, 53 KB, cropped to the lamp and
-  chair pictures of the review slide (section 7).
+  `public/brand/schemes/<lang>/02-tasks.svg`, 236–281 KB raw and 63–70 KB
+  compressed on the wire, cropped to the lamp and chair pictures of the review
+  slide (section 7). The repository commits no raster image for the shows.
 - **A dark screen in both themes.** The stage is the film's dark screen in the
   light and the dark theme, through the product's own `[data-theme="dark"]`
   scope; the caption and controls around it follow the page (section 8.1,
@@ -109,7 +110,8 @@ about the film. What this design builds on:
   shared set. At its head of 2026-12-02 07:51 UTC it carries the six SVGs per
   language under `docs/design/prototypes/landing-video/assets/{en,uk}/` and
   no WebP files. The agreement to keep one set under
-  `public/brand/schemes/{uk,en}/` came after that head (7.3).
+  `public/brand/schemes/{uk,en}/` came after that head, and that set holds the
+  SVGs only (7.3).
 
 ## 3. What the shows must be true to
 
@@ -783,9 +785,11 @@ timer ring adds 1.0 s to B3 once it lands.
 
 ### 7.2 Embedded
 
-One file: `/brand/schemes/<lang>/02-tasks.webp` (1440×660, en 53 804 B, uk
-53 432 B), shown on A4's catalog paper as two crops through CSS
-`background-image` with `background-size` and `background-position`:
+One file: `/brand/schemes/<lang>/02-tasks.svg` (viewBox 1440×660; en
+280 557 B raw and 69 965 B under `gzip -9`, uk 235 671 B and 62 841 B), shown
+on A4's catalog paper as two crops through CSS `background-image` with
+`background-size` and `background-position`. The crops are vector, so they
+stay crisp at any size and density:
 
 | Crop | Source rectangle | On the wide stage | On the narrow stage |
 |---|---|---|---|
@@ -793,23 +797,34 @@ One file: `/brand/schemes/<lang>/02-tasks.webp` (1440×660, en 53 804 B, uk
 | The chair | x 1115, y 253, 235 × 246 | 41 × 43 | 55 × 58 |
 
 The crops hold no words and are the same in both languages (PSNR 50 dB
-between the uk and en crops); the show loads the file of the shown language.
+between the uk and en crops of the rendered diagrams); the show loads the
+file of the shown language.
 It loads when the player first draws A3, so A4 finds it in the cache; the
 step's first paint fetches nothing. Under reduced motion it loads when A4 is
 shown. If it fails to load, the tiles keep their tone fills (the lamp tile's
 mauve, the chair tile's sage, sampled from the crops) and the story still
 reads from the field and the result line.
 
+**Why the SVG and not a WebP.** The repository's hosted privacy check refuses
+a new raster image unless a generator that already exists on `main` produces
+it, and the film's originals have none. The shared folder therefore holds the
+SVGs only, the shows read the SVG, and this lane commits no image at all. The
+wire weight stays close to the 53 KB WebP the first draft of this section
+used: the SVG compresses to 63–70 KB.
+
 ### 7.3 The shared set
 
-| File | en SVG | uk SVG | en WebP | uk WebP | Used by the shows |
-|---|---|---|---|---|---|
-| 01-project | 158 462 | 131 662 | 45 592 | 45 134 | no |
-| 02-tasks | 280 557 | 235 671 | 53 804 | 53 432 | WebP, two crops on A4 |
-| 03-legat | 215 060 | 153 742 | 60 836 | 53 022 | the basis of Show B, redrawn |
-| 04-review | 384 951 | 312 581 | 73 396 | 76 456 | the review's story, redrawn |
-| 05-ticker | 718 816 | 698 447 | 106 158 | 109 778 | the watch and log, redrawn |
-| 06-orchestrator-map | 230 956 | 220 639 | 53 146 | 53 850 | Show A's map, redrawn |
+The shared folder `public/brand/schemes/{uk,en}/` holds the six SVGs; the
+film's WebP renders stay with the references, outside the repository.
+
+| File | en SVG | uk SVG | Used by the shows |
+|---|---|---|---|
+| 01-project | 158 462 | 131 662 | no |
+| 02-tasks | 280 557 | 235 671 | the SVG, two crops on A4 |
+| 03-legat | 215 060 | 153 742 | the basis of Show B, redrawn |
+| 04-review | 384 951 | 312 581 | the review's story, redrawn |
+| 05-ticker | 718 816 | 698 447 | the watch and log, redrawn |
+| 06-orchestrator-map | 230 956 | 220 639 | Show A's map, redrawn |
 
 Bytes. Every SVG embeds its characters as 384 px PNGs (20–28 KB each) and
 05-ticker its watch as an 870 px PNG. Shown at stage size the files fail
@@ -819,14 +834,12 @@ Report labels fall to about 7.6 px and at 334 px its names to about 7 px
 (8.2); and their cream labels and pale lines disappear on a light ground
 (section 8.1).
 
-**Dependency.** The shows need `02-tasks.webp` at
-`public/brand/schemes/{uk,en}/`. #4722's head of 2026-12-02 07:51 UTC keeps
-SVGs only, under `docs/design/prototypes/landing-video/assets/`. The seat asks
-the landing lane to add the WebP files to the shared folder. If the set
-arrives with SVGs only, the crops come from `02-tasks.svg` through the same
-CSS (236–281 KB per language, crisp at any size); the readings in 11.4 record
+**Dependency.** The shows need `02-tasks.svg` at
+`public/brand/schemes/{uk,en}/`, which the landing's #4722 adds; its head of
+2026-12-02 07:51 UTC still keeps the SVGs under
+`docs/design/prototypes/landing-video/assets/`. The readings in 11.4 record
 which file and how many bytes loaded. Until #4722 lands, the prototype's
-renders copy the reference files into the scratch export's
+renders copy the reference SVGs into the scratch export's
 `public/brand/schemes/` and never commit them.
 
 ## 8. The light theme and the phone
@@ -836,8 +849,13 @@ renders copy the reference files into the scratch export's
 The stage element carries `data-theme="dark"`. The product scopes its dark
 palette to any such subtree: the surface and text tokens (`tokens.css:377`),
 the role frame colours (`roleFrames.css:60`) and the keyline-free role
-drawings (`roleAvatarDarkCss.ts:23`). Inside the stage everything is the
-film's dark screen in both page themes, with one set of colours and one set of
+drawings (`roleAvatarDarkCss.ts:23`). One gap, found by the prototype: the
+surface and border aliases (`--color-sunken: var(--surface-sunken)` and its
+siblings, `tokens.css:64-70`, `:87-88`) resolve once on `:root`, so inside a
+dark subtree of a light page `bg-sunken`, `bg-raised` and `border-strong`
+keep their light values. The stage re-declares those nine aliases on itself
+(`prototype/prototype.css`). Inside the stage everything is then the film's
+dark screen in both page themes, with one set of colours and one set of
 contrast readings. Around it the band's frame, the caption and the controls
 follow the page. In the light theme the step shows a dark picture with an
 8 px radius, framed by the band's light `accent-soft` border, between the
@@ -1031,7 +1049,7 @@ The existing block `describe("onboarding explainers prototype
 `src/components/kanban/kanbanBoard.browser.test.tsx:52635`, gated by
 `LLV_KANBAN_BROWSER_TEST=1`, `CHROME_BIN` and
 `LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1`. Its server's `responses` map serves
-`/brand/schemes/<lang>/02-tasks.webp` from `public/brand/schemes/`. Output goes
+`/brand/schemes/<lang>/02-tasks.svg` from `public/brand/schemes/`. Output goes
 to `$LLV_EVIDENCE_DIR/onboarding-film/`.
 
 - **Slide frames:** every slide's final picture of both shows at 1440 and 390
@@ -1089,7 +1107,7 @@ machine: `umask 022`; a private HOME, XDG_CONFIG_HOME, TMPDIR and
 Playwright Chromium; `PLAYWRIGHT_BROWSERS_PATH` at the real Playwright cache,
 because the test preload moves the XDG cache and the video recorder needs its
 ffmpeg; a short private TMPDIR for Chrome when the export's path is long. The
-reference WebP and SVG files are copied into the export's
+reference SVG files are copied into the export's
 `public/brand/schemes/{uk,en}/` before the run and never committed.
 
 ## 12. Questions for the operator's round
@@ -1137,6 +1155,10 @@ Each question comes with its frames (11.4), the recommended answer first.
   its export from `TourSchematics.tsx`. The keys `onboarding.orchestrator.line1`
   to `line3` go from both locales; nothing else in `src/`, `scripts/` or
   `docs/` reads them (searched 2026-12-02).
+- The stage's dark scope needs the nine `--color-*` surface and border
+  aliases re-declared on the stage (8.1); the build lane either keeps those
+  lines beside the stage or moves the aliases into the `[data-theme="dark"]`
+  block of `tokens.css`, which would serve any future dark subtree.
 - `costNote` (`en.ts:6904`) repeats what A5 shows ("it wakes … when an agent
   finishes"). It keeps the machine's numbers, which the show never states; the
   build lane trims its wake clause to the interval so each fact stands once on
@@ -1145,7 +1167,7 @@ Each question comes with its frames (11.4), the recommended answer first.
   asserted by `OrchestratorPanel.dom.test.tsx:637`) and the getting-started
   guide keep the `todo.py` example; the shows use the film's store. Aligning
   them is a copy decision for the seat.
-- The shows read `02-tasks.webp` from `public/brand/schemes/<lang>/`; no copy
+- The shows read `02-tasks.svg` from `public/brand/schemes/<lang>/`; no copy
   under `src/` or `public/` beside the shared set.
 - New i18n keys in uk and en: 12 captions, 12 screen-reader lines, the
   sub-labels, the paper texts and example content, the controls and the two
