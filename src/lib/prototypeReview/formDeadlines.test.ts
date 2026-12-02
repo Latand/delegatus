@@ -326,6 +326,8 @@ test("an operator answer a moment earlier wins, a cancel or an extension that to
   clock.advance(5 * MINUTE - 1_000);
   const answers = questions.map(q => ({ questionId: q.id, options: [1] }));
   expect((await operatorPOST({ project: PROJECT, reviewId: answered.id, chosen: [], comment: "", answers })).status).toBe(200);
+  // The POST starts delivery in the background. Let it release the decision lock before expiry.
+  await settlePrototypeDeliveriesForTests();
   expect((await operatorPOST({ project: PROJECT, reviewId: cancelled.id, deadline: "cancel" })).status).toBe(200);
   expect((await operatorPOST({ project: PROJECT, reviewId: extended.id, deadline: "extend" })).status).toBe(200);
   clock.advance(1_000);
@@ -344,8 +346,10 @@ test("an operator answer a moment earlier wins, a cancel or an extension that to
   clock.advance(5 * MINUTE);
   expect(expiredFormDeadlines(Date.now()).map(row => row.reviewId)).toEqual([raced.id]);
   expect((await operatorPOST({ project: PROJECT, reviewId: raced.id, chosen: [], comment: "", answers })).status).toBe(200);
+  await settlePrototypeDeliveriesForTests();
   expect(await fireFormDeadline(raced.id, clock.ports)).toBe("answered");
-  expect(findPrototypeRound(null, raced.id)?.decision?.decidedBy).toEqual({ kind: "operator" });
+  expect(readFormDeadline(raced.id)).toMatchObject({ state: "closed", closed: { reason: "answered" } });
+  expect(findPrototypeRound(null, raced.id)?.decision).toMatchObject({ decidedBy: { kind: "operator" }, answers });
 });
 
 test("the switch turned off or Legatus gone holds an expired deadline untouched, and a form that stopped qualifying closes", async () => {
