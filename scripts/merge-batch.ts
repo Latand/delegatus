@@ -10,7 +10,7 @@ import { decodeXML } from "entities";
 import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
-import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
+import { compareTests, parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 import { batchTests, gatePlan, isBrowserTest, reviewedTestReader, selectTreeTests, type GatePlan, type TreeTestFile } from "./gate-plan";
 import { isDeclaredRepository } from "../bin/forge-app-token.mjs";
@@ -24,24 +24,42 @@ export { batchTests as touchedTests, isBrowserTest } from "./gate-plan";
 const testIdentity = (site: TestSite) => site.kind === "error" ? JSON.stringify([site.file, "<file fault>"])
   : JSON.stringify([site.file, site.suite, site.name, site.occurrence ?? 0]);
 const namesakeIdentity = (site: TestSite) => JSON.stringify([site.file, site.suite, site.name]);
+// A focused or confirmation report needs registration evidence before a
+// passing namesake can clear a specific failure.
+const observedIdentity = (site: TestSite) => site.ambiguous
+  ? site.registrationFingerprint && JSON.stringify([testIdentity(site), site.registrationFingerprint])
+  : testIdentity(site);
 export const INCOMPLETE_FILE = "<incomplete file: no usable report>";
 export const fileFault = (file: string, name: string): TestSite => ({ file, suite: "", name, kind: "error" });
 /** A complete focused report without the requested case proves absence, even
  * when the full file aborts. Skipped and unreported cases prove nothing. */
 type BatchTestRun = TestRun & { absent?: TestSite[]; registered?: TestSite[] };
 
-/** Native main's failures and file faults are pre-existing. A file main could
- * not complete is compared on completed cases and cases proven absent from
- * main's registered inventory by a focused rerun (see `mainCases`). */
+/** Failures matched on native main and its file faults are pre-existing.
+ * When main cannot complete a file, use completed cases and cases proven
+ * absent from main's registered inventory by a focused rerun (see `mainCases`). */
 export function compareBatchTests(base: BatchTestRun, candidate: TestRun) {
-  const failed = new Set(base.failures.map(testIdentity));
-  const passed = new Set(base.passed.map(testIdentity));
+  const baseCompleted = new Set(base.completed), candidateCompleted = new Set(candidate.completed);
+  const hasCompletePair = (site: TestSite) => site.kind === "test" && baseCompleted.has(site.file) && candidateCompleted.has(site.file);
+  // The shared matcher consumes complete-report failures in candidate order.
+  const matched = compareTests(base, candidate).preexisting.filter(hasCompletePair);
+  let nextMatch = 0;
+  const failed = new Set(base.failures.filter(site => !site.ambiguous).map(testIdentity));
+  const passed = new Set(base.passed.map(observedIdentity));
   const absent = new Set(base.absent?.map(testIdentity));
   const incomplete = new Set(base.failures.filter(site => site.name === INCOMPLETE_FILE).map(site => site.file));
   const result = { preExisting: [] as TestSite[], introduced: [] as TestSite[], uncompared: [] as TestSite[] };
   for (const site of candidate.failures) {
-    if (failed.has(testIdentity(site))) result.preExisting.push(site);
-    else if (site.kind === "test" && incomplete.has(site.file) && !passed.has(testIdentity(site)) && !absent.has(testIdentity(site))) result.uncompared.push(site);
+    if (hasCompletePair(site)) {
+      if (matched[nextMatch] === site) {
+        nextMatch++;
+        result.preExisting.push(site);
+      } else result.introduced.push(site);
+      continue;
+    }
+    const observed = observedIdentity(site);
+    if (!site.ambiguous && failed.has(testIdentity(site))) result.preExisting.push(site);
+    else if (site.kind === "test" && incomplete.has(site.file) && !(observed && passed.has(observed)) && !absent.has(testIdentity(site))) result.uncompared.push(site);
     else result.introduced.push(site);
   }
   return result;
@@ -62,9 +80,10 @@ export type BatchTestDecision = {
 export const UNATTRIBUTABLE_RULE = "rule: no removal clears it, so nothing narrows it to a PR";
 /** Missing, skipped and unreported assertions provide no passing evidence. */
 function observed(run: TestRun, test: TestSite): "pass" | "fail" {
-  if (run.failures.some(site => testIdentity(site) === testIdentity(test))) return "fail";
+  const identity = observedIdentity(test);
+  if (!identity || run.failures.some(site => observedIdentity(site) === identity)) return "fail";
   if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "fail";
-  return run.passed.some(site => testIdentity(site) === testIdentity(test)) ? "pass" : "fail";
+  return run.passed.some(site => observedIdentity(site) === identity) ? "pass" : "fail";
 }
 const addUnique = (sites: TestSite[], additions: TestSite[]) => {
   for (const site of additions) if (!sites.some(other => testIdentity(other) === testIdentity(site))) sites.push(site);
@@ -826,6 +845,7 @@ export class MergeBatch {
           addUnique(sample.registered ??= [], registeredTests(result.report!, file));
           if ((result.code === 0) !== (parsed.failures.length === 0)) parsed.failures.push(fileFault(file, `<runner exit ${result.code} disagrees with report>`));
           sample.failures.push(...parsed.failures); sample.passed.push(...parsed.passed); sample.completed.push(file);
+          if (parsed.skipped?.length) (sample.skipped ??= []).push(...parsed.skipped);
           continue;
         }
       }

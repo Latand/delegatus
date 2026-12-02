@@ -34,6 +34,29 @@ test("batch comparison permits pre-existing failures and judges new tests on the
   expect(compareBatchTests(recorded([existing]), recorded([added, newFile]))).toEqual({ preExisting: [], introduced: [added, newFile], uncompared: [] });
 });
 
+test("a failing namesake that takes main's failing occurrence is introduced", () => {
+  const first: TestSite = { ...site("shared"), ambiguous: true, sourceLine: 11, registrationFingerprint: "first" };
+  const second: TestSite = { ...first, occurrence: 1, sourceLine: 28, registrationFingerprint: "second" };
+  const base = recorded([first], [second]);
+  const reorderedFailure = { ...second, occurrence: 0 };
+  const reorderedPass = { ...first, occurrence: 1 };
+  expect(compareBatchTests(base, recorded([reorderedFailure], [reorderedPass]))).toEqual({
+    preExisting: [], introduced: [reorderedFailure], uncompared: [],
+  });
+  expect(compareBatchTests(base, recorded([second], [first])).introduced).toEqual([second]);
+  expect(compareBatchTests(base, recorded([first, second]))).toEqual({
+    preExisting: [first], introduced: [second], uncompared: [],
+  });
+});
+
+test("an ambiguous baseline failure without registration evidence grants no match", () => {
+  const first: TestSite = { ...site("shared"), ambiguous: true };
+  const second: TestSite = { ...first, occurrence: 1 };
+  expect(compareBatchTests(recorded([first], [second]), recorded([first, second]))).toEqual({
+    preExisting: [], introduced: [first, second], uncompared: [],
+  });
+});
+
 test("recorded batch results name one culprit among three after bounded confirmation", async () => {
   const failure = site("regression"), calls: number[][] = [];
   const decision = await attributeBatchTests(recorded([], [failure]), recorded([failure]), [12, 13, 14],
