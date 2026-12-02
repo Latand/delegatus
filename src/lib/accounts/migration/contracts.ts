@@ -214,6 +214,14 @@ export interface NativeGeneration {
   archivedAt: string | null;
 }
 
+/** Authority for publishing a verified successor before its generation commits. */
+export interface VerifiedMigrationPublication {
+  conversationId: ViewerConversationId;
+  revision: number;
+  targetId: string;
+  receipt: ProviderReceipt;
+}
+
 export interface ConversationMigration {
   intentId: string;
   /** Automatic paid-credit recovery keeps its project/capacity fence on replay. */
@@ -513,6 +521,7 @@ export interface SuccessorProviderPort {
   }): Promise<ProviderReceipt>;
   verify(receipt: ProviderReceipt, input: { engine: MigrationEngine; targetAccountId: string; launchProfile: LaunchProfile; assertCurrent?: () => void }): Promise<void>;
   publishHost?(receipt: ProviderReceipt, input: {
+    migration?: VerifiedMigrationPublication;
     engine: MigrationEngine;
     conversationId: ViewerConversationId;
     targetAccountId: string;

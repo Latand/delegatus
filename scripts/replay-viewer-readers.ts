@@ -92,7 +92,7 @@ let registryPayloadReads = 0;
 const registry = new SqliteAgentRegistryStore(path.join(root, "replay-registry.sqlite"), { initialSnapshot: initial, normalize: normalizeRegistry,
   onRowPayloadRead: (_collection: string, count: number) => { registryPayloadReads += count; } });
 while (registry.archiveInactive(1000)) { /* Retained history uses the real archive. */ }
-const retired = () => runStructuredHostRetirementSweep({ now: () => Date.parse(now), snapshot: () => registry.readOnlySnapshot().file,
+const retired = () => runStructuredHostRetirementSweep({ journalWork: () => false, now: () => Date.parse(now), snapshot: () => registry.readOnlySnapshot().file,
   handoffRows: () => determined([]), orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
   publicationState: () => "ready", owned: () => false, durableEventTail: () => determined(0), realtimeBound: () => determined(false),
   transcriptStat: () => determined(null), processIdentity: () => determined("fixture"), bootEpoch: () => determined("fixture"), record: () => {} });

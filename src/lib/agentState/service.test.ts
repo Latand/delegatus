@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,8 @@ import { readStructuredHostRecords } from "@/lib/runtime/structuredHostControl";
 import { observeAgentProcess } from "./process";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
 import type { EngineHost } from "@/lib/runtime/engineHost";
+import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
+import { hostControlFactsFromHealth } from "./control";
 import * as deliveryController from "@/lib/runtime/structuredDeliveryController";
 import { runStructuredHostRetirementSweep } from "@/lib/runtime/structuredHostRetirement";
 import { determined } from "@/lib/runtime/determinable";
@@ -37,6 +39,50 @@ function fixture(engine: FixtureEngine = "codex", backgroundWork?: (transcriptPa
   return { root, registry, service, transcript, entry: () => registry.hostEntry({ engine, sessionId: FIXTURE_SESSION })!,
     demote: () => { owns = false; }, advance: (ms: number) => { clock += ms; }, publications: () => publications };
 }
+test.each(["same-process", "new-process"] as const)("a reconciliation publication keeps the running writer ahead of predecessor replay (%s)", async boundary => {
+  const { publishAgentProjection } = await import("./publication");
+  const { projectEngineHostEvent } = await import("@/lib/runtime/engineHostEvents");
+  const f = fixture();
+  const entry = f.entry(), key = entry.key;
+  const claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.reconciliation-owner" }, () => f.registry.agentStateWrite(file => {
+    file.entries[`codex:${key.sessionId}`]!.claimOwner = claimOwner;
+  }));
+  f.service.ports.memory = () => ({ activeTurnRef: "current-turn", eventCursor: 3, pendingAttention: [] });
+  const journal = new RuntimeJournal(path.join(f.root, "reconciliation.sqlite"), { structuredHosts: true, now: f.service.ports.now });
+  const client = {
+    readSession: async request => journal.readSession(request),
+    filesRevision: async () => journal.snapshot().filesRevision,
+    append: async event => journal.append(event),
+  } as import("@/lib/runtime/client").RuntimeHostClient;
+  // Older pending projections carry no cursor evidence. A replacement process
+  // supplies its own observed cursor even if the preceding row was further ahead.
+  f.service.ports.publish = (row, current) => publishAgentProjection(f.registry, client,
+    boundary === "same-process" ? { ...row, cursorEvidence: undefined } : row, current);
+  const writerClaim = `${claimOwner}:${entry.structuredHost!.writerClaimEpoch}`;
+  const conversationId = FIXTURE_CONVERSATION;
+  try {
+    const first = journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "current-turn",
+      idleSubject: boundary === "same-process" ? subjectId(entry) : "b".repeat(48), writerClaim,
+      writerEventCursor: boundary === "same-process" ? 3 : 9 } });
+    await f.service.reconcile(f.entry());
+    expect(journal.readSession({ conversationId })!.revision).toBeGreaterThan(first.revision);
+    for (const event of [{ kind: "turn-started", turnId: "prior-turn", seq: 1 },
+      { kind: "turn-ended", turnId: "prior-turn", seq: 2, status: "completed" }] as const) {
+      journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`, event)!);
+      const session = journal.readSession({ conversationId })!;
+      expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn", writerStatus: { eventCursor: 3 } });
+      const operationId = `retire-after-${event.seq}`;
+      expect(journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId, idempotencyKey: operationId,
+        onlyIfIdle: { revision: session.revision, writerClaim } }).receipt.status).toBe("rejected");
+    }
+    journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`,
+      { kind: "turn-ended", turnId: "current-turn", seq: 4, status: "completed" })!);
+    expect(journal.readSession({ conversationId })?.turn).toBe("idle");
+  } finally { f.service.stop(); journal.close(); }
+});
+
 test("cycle discovery reuses verified processless archive versions and observes peer changes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-discovery-"));
   roots.push(root);
@@ -307,6 +353,24 @@ test("idle Claude conflict has a restart-stable deadline and retains genuinely o
   expect(row.facts.turn).toMatchObject({ determined: true, value: { state: "open" }, evidence: { ref: "native-open-after-idle-conflict-grace" } });
   expect(row.verdict.state).toBe("working");
   expect(centralIdleEligible(row.facts, f.service.ports.now())).toBe(false);
+  const columns = f.entry().structuredHost!;
+  const health = { ...await new FakeEngineHost().health(), sessionKey: FIXTURE_SESSION, pid: columns.process!.pid,
+    processStartIdentity: columns.process!.startIdentity, endpoint: columns.endpoint };
+  const host = Object.assign(new FakeEngineHost(undefined, health), { agentControlState: () => hostControlFactsFromHealth(health) });
+  const idle = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue(host);
+  try {
+    setSystemTime(new Date(f.service.ports.now()));
+    const owner = await f.registry.deliveryWriteOrBusy({ label: "fixture.native-open-send" }, () =>
+      f.registry.holdDelivery(FIXTURE_CONVERSATION, "continue", "native-open-send"));
+    f.advance(500);
+    await successor.request();
+    const { resolveSendReceipt, sendSettlementDeadline } = await import("@/lib/runtime/sendSettlement");
+    const ports = { registry: f.registry, client: null, progress: null, now: f.service.ports.now, windowMs: 100, inTurnCeilingMs: 1000 };
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
+    expect((await resolveSendReceipt(owner.command.operationId, ports))?.state).toBe("in-flight");
+    f.advance(500);
+    expect((await resolveSendReceipt(owner.command.operationId, ports))?.state).toBe("failed");
+  } finally { setSystemTime(); idle.mockRestore(); }
 });
 
 test.each([
@@ -348,6 +412,8 @@ test.each([
     const queue = new StructuredDeliveryQueue({
       effects: async () => journal.effectBatch(100, ["runtime.send"]),
       status: async id => journal.operationResult(id)?.receipt ?? null, hostClaim: async () => "fixture:1",
+      idleContinuationBeforeWrite: (conversationId, _fence, idleContinuationId) =>
+        journal.readSession({ conversationId, idleContinuationId })?.idleContinuationCurrent === true,
       idleContinuationCurrent: async (_id, fence) => {
         const current = journal.readSession({ conversationId })!;
         return runtimeIdleKillMatches({ ...current, retirementBlocked: false }, current.sessionKey, fence);
@@ -418,7 +484,7 @@ for (const scenario of retirementScenarios) test(`retirement with idle memory pr
   setAgentRegistryForTests(f.registry);
   let terminations = 0;
   try {
-    const report = await runStructuredHostRetirementSweep({ snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
+    const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
       handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
       orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
       readCursor: () => null, writeCursor: () => {}, record: () => {}, now: f.service.ports.now, owned: () => scenario.held,
@@ -453,6 +519,7 @@ test("an unreported Claude background task remains a central obligation and bloc
   fs.utimesSync(f.transcript, new Date(FIXTURE_NOW), new Date(FIXTURE_NOW));
   f.advance(7 * 3600_000);
   await f.registry.deliveryWriteOrBusy({ label: "fixture.idle-background-host" }, () => f.registry.agentStateWrite(file => {
+    file.conversations[FIXTURE_CONVERSATION]!.turn = { state: "terminal", source: "lifecycle", terminalAt: new Date(FIXTURE_NOW).toISOString(), observedAt: new Date(FIXTURE_NOW).toISOString() };
     file.entries[`claude:${FIXTURE_SESSION}`]!.structuredHost!.activeTurnRef = null;
   }));
   f.service.ports.memory = () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: 1 });
@@ -464,12 +531,17 @@ test("an unreported Claude background task remains a central obligation and bloc
 
   const unexpected = () => { throw new Error("retirement must use central facts without host actuation"); };
   const idleHost: EngineHost = { agentStateMemory: () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: 1 }),
+    agentControlState: () => {
+      const columns = f.entry().structuredHost!;
+      return { sessionKey: FIXTURE_SESSION, status: "idle", turnId: null, idle: true, attentionPending: false, activeFlags: [],
+        transport: { pid: columns.process!.pid, startIdentity: columns.process!.startIdentity, endpoint: columns.endpoint } };
+    },
     attach: unexpected, health: unexpected, send: unexpected, interrupt: unexpected, answer: unexpected, release: unexpected };
   const memory = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue(idleHost);
   setAgentRegistryForTests(f.registry);
   let terminations = 0;
   try {
-    const report = await runStructuredHostRetirementSweep({ snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
+    const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
       handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
       orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
       readCursor: () => null, writeCursor: () => {}, record: () => {}, now: f.service.ports.now, owned: () => false,
@@ -478,7 +550,22 @@ test("an unreported Claude background task remains a central obligation and bloc
     expect(terminations).toBe(0);
     expect(report.retired).toEqual([]);
     expect(report.refused).toContainEqual(expect.objectContaining({ clause: "turn-settled" }));
-  } finally { memory.mockRestore(); setAgentRegistryForTests(null); }
+    setSystemTime(new Date(f.service.ports.now()));
+    const owner = f.registry.recordDirectAdmission({ handOff: { conversationId: FIXTURE_CONVERSATION,
+      clientMessageId: "background-send", command: { kind: "send", policy: "queue" }, text: "continue",
+      contentDigest: null, evidenceText: "continue", evidenceImageCount: 0 } })!;
+    f.advance(500);
+    const { sendSettlementDeadline, sendSettlementDue } = await import("@/lib/runtime/sendSettlement");
+    const ports = { registry: f.registry, now: f.service.ports.now, windowMs: 100, inTurnCeilingMs: 5_000 };
+    await f.service.request();
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
+    expect(sendSettlementDue(owner.command.operationId, ports)).toBe(false);
+    delete result.toolUseResult;
+    fs.writeFileSync(f.transcript, [...rows.open, ...rows.close].map(row => JSON.stringify(row)).join("\n") + "\n");
+    await f.service.request();
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("settlement-window");
+    expect(sendSettlementDue(owner.command.operationId, ports)).toBe(true);
+  } finally { setSystemTime(); memory.mockRestore(); setAgentRegistryForTests(null); }
 });
 
 test("the production scheduler retains background recovery progress past cache capacity", async () => {

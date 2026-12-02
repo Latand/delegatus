@@ -229,12 +229,12 @@ for (const [scenario, reason] of [["gone-curator-failure", "fixture writer deadl
     const directory = root();
     const result = await sweep(directory, scenario!);
     expect(result.curation).toMatchObject({ state: "succeeded", failure: null });
-    expect(result.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
+    expect(result.signals).toMatchObject([{ id: expect.stringMatching(/^host-retirement:/), actionable: true }]);
     expect(result.signals[0].label).toContain(`host already exited; cleanup failed: ${reason}`);
     expect(result.attempted).toEqual([]);
     const repeated = await sweep(directory, scenario!);
     expect(repeated.curation).toEqual(result.curation);
-    expect(repeated.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
+    expect(repeated.signals).toMatchObject([{ id: expect.stringMatching(/^host-retirement:/), actionable: true }]);
     expect(repeated.signals[0].label).toContain(`host already exited; cleanup failed: ${reason}`);
   });
 }
@@ -356,7 +356,7 @@ for (const [scenario, reason] of [
   expect(result.report.failed).toMatchObject([{ error: scenario === "live" ? reason : `host already exited; cleanup failed: ${reason}` }]);
   expect(result.report.gone).toEqual([]);
   expect(result.remaining).toEqual([`codex:${session(1)}`]);
-  expect(result.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
+  expect(result.signals).toMatchObject([{ id: expect.stringMatching(/^host-retirement:/), actionable: true }]);
   expect(result.curation).toMatchObject({ state: "succeeded", failure: null });
 });
 
@@ -380,7 +380,7 @@ for (const [field, reason] of [
   expect(result.report.failed).toMatchObject([{ error: `host already exited; cleanup failed: ${reason}` }]);
   expect(result.report.gone).toEqual([]);
   expect(result.remaining).toEqual([`codex:${session(1)}`]);
-  expect(result.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
+  expect(result.signals).toMatchObject([{ id: expect.stringMatching(/^host-retirement:/), actionable: true }]);
 });
 
 
@@ -392,5 +392,5 @@ test("scope retirement keeps a surviving descendant and never reconciles a parti
   expect(result.scopeReads).toEqual([]);
   expect(result.report.gone).toEqual([]);
   expect(result.remaining).toEqual([`codex:${session(1)}`]);
-  expect(result.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
+  expect(result.signals).toMatchObject([{ id: expect.stringMatching(/^host-retirement:/), actionable: true }]);
 });

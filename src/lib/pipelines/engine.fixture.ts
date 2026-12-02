@@ -1919,11 +1919,11 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
   await create(h.ports, [{ id: "build", kind: "run", engine: "claude", model: "fable", prompt: "Build", next: null }] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  return attachIdleStageHost(loadPipelines()[0]!);
+  return attachIdleStageHost(loadPipelines()[0]!, h.ports.now);
 }
 
 /** Bind the running stage to a launch receipt and a live process owned by the test. */
-export async function attachIdleStageHost(lane: Pipeline) {
+export async function attachIdleStageHost(lane: Pipeline, now: PipelinePorts["now"]) {
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { captureProcessIdentity } = await import("@/lib/processIdentity");
   const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
@@ -1931,13 +1931,15 @@ export async function attachIdleStageHost(lane: Pipeline) {
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
   const sessionId = crypto.randomUUID();
   const transcriptPath = path.join(directory, `${sessionId}.jsonl`);
-  fs.writeFileSync(transcriptPath, "{}\n");
+  const { currentClaudeRecords } = await import("@/lib/agentState/testFixture");
+  const native = currentClaudeRecords();
+  fs.writeFileSync(transcriptPath, [...native.open, ...native.close].map(row => JSON.stringify(row)).join("\n") + "\n");
   // The host process: a child this test started and ends by the pid recorded here.
   const child = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
   child.unref();
   const identity = captureProcessIdentity(child.pid!);
   const key = { engine: "claude" as const, sessionId };
-  const claimOwner = "structured-host:fixture";
+  const claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
   const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: directory, transport: "structured", accountId: "account-a" });
   if (begun.kind !== "created") throw new Error("spawn receipt was unavailable");
   const settled = registry.settleSpawn(begun.receipt.launchId, {
@@ -1995,14 +1997,30 @@ export async function attachIdleStageHost(lane: Pipeline) {
   };
   const target = { stageId: lane.runs[0]!.stageId, attempt: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId,
     agentPath: transcriptPath, paneId: null };
-  const snapshot = () => ({ runtime: { hostEpoch: 7 }, sessions: [
-    { conversationId: begun.receipt.conversationId, host: "hosted", turn: "idle", attentionIds: [] },
-  ] });
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { AgentStateService } = await import("@/lib/agentState/service");
+  const runtimePath = path.join(directory, "runtime.sqlite");
+  const priorJournal = process.env.LLV_RUNTIME_JOURNAL;
+  const runtime = new RuntimeJournal(runtimePath, { structuredHosts: true });
+  process.env.LLV_RUNTIME_JOURNAL = runtimePath;
+  const scope = { type: "session" as const, id: begun.receipt.conversationId! };
+  runtime.append({ scope, kind: "session-status", payload: { sessionKey: key, hostKind: "claude-broker",
+    host: "hosted", turn: "idle", activeTurnId: null, writerClaim: `${claimOwner}:1` } });
+  registry.agentStateWrite(file => {
+    file.conversations[scope.id]!.turn = { state: "idle", source: "assistant", terminalAt: null, observedAt: now() };
+  });
+  const service = new AgentStateService({ registry, now: Date.now, owns: () => true, process: () => "alive",
+    memory: () => ({ activeTurnRef: state.activeTurnRef, pendingAttention: [], eventCursor: state.eventCursor }),
+    publish: async () => false, release: "fixture" });
+  await service.reconcile(row());
+  const snapshot = () => ({ runtime: { hostEpoch: 7 }, sessions: [runtime.readSession({ conversationId: scope.id })!] });
   return {
-    registry, key, claimOwner, transcriptPath, attempt, host, child, hostPid: identity.pid, termination, signals, row, journal, target, snapshot,
+    registry, key, claimOwner, transcriptPath, attempt, host, child, hostPid: identity.pid, termination, signals, row, journal, target, snapshot, runtime,
     bind: (cursorDebounceMs: number, onCheckpoint?: (entry: import("@/lib/agent/registry").AgentRegistryEntry) => void) =>
       bindClaudeHostPersistence(registry, key, host as never, claimOwner, 1, "unhosted", { cursorDebounceMs, onCheckpoint }),
     end: async () => {
+      runtime.close();
+      if (priorJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = priorJournal;
       setAgentRegistryForTests(null);
       await stopFixtureProcess(child);
     },

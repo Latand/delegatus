@@ -1,3 +1,4 @@
+import { retirementFixtureHash } from "../../../scripts/runtime-delivery-fixture";
 import { spyOn } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -40,6 +41,7 @@ const liveLag = scenario === "live-lag" || unknown;
 const batchScenario = scenario.startsWith("batch-");
 const paging = scenario === "paging" || batchScenario;
 const refuses = (index: number) => scenario === "batch-wrap" || index <= 8 || index >= 513 && index <= 520;
+let fixtureHash: string | undefined;
 if (!fs.existsSync(filename)) {
   const entries: Record<string, unknown> = {};
   const conversations: Record<string, unknown> = {};
@@ -77,7 +79,11 @@ if (!fs.existsSync(filename)) {
       createdAt: new Date(NOW - 48 * 3_600_000).toISOString(), updatedAt: new Date(NOW).toISOString() };
   }
   // The production normalizer builds defaults and validates persisted fixtures.
-  fs.writeFileSync(filename, JSON.stringify(normalizeRegistry({ version: 2, entries, conversations, receipts: {} })));
+  const seed = normalizeRegistry({ version: 2, entries, conversations, receipts: {} });
+  if (process.argv.includes("--paired-inputs")) {
+    fixtureHash = retirementFixtureHash(seed, path.dirname(filename), fs.readFileSync(import.meta.path, "utf8"), requested);
+  }
+  fs.writeFileSync(filename, JSON.stringify(seed));
 }
 const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite", now: () => NOW });
 setAgentRegistryForTests(registry);
@@ -146,6 +152,7 @@ if (scenario === "gone-cas-cleared" || scenario === "gone-cas-replaced" || scena
 const dependencies: StructuredHostRetirementDependencies = {
   // These process/custody cases inject their facts and replay a real registry.
   // Central acquisition and its required serving projection have separate tests.
+  journalWork: () => false,
   snapshot: () => registry.readOnlySnapshot(),
   publicationState: () => publication, handoffRows: () => determined([]),
   durableEventTail: () => determined(12), realtimeBound: () => determined(false),
@@ -311,9 +318,9 @@ if (curator) {
     retirementReport: () => JSON.parse(fs.readFileSync(statePath("host-retirement-report.json"), "utf8")),
     retirementJournal: () => ({ covered: false, sweeps: [] }),
   });
-  signals = input.signals.filter(signal => signal.id === "host-retirement");
+  signals = input.signals.filter(signal => signal.id.startsWith("host-retirement:"));
 }
-console.log(JSON.stringify({ report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
+console.log(JSON.stringify({ report, fixtureHash, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
   status: status.status,
   remaining: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process).map(entry => sessionKeyId(entry.key)),
   remainingRows: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process)

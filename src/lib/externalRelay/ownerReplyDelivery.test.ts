@@ -164,6 +164,8 @@ for (const { engine, hostKind, nativeQueue } of targets) test.each([...scenarios
         journal.transitionOperation(id, status, details, options);
         if (status === "delivering" && scenario === "three minutes later") publish(4);
       },
+      idleContinuationBeforeWrite: (conversationId, _fence, idleContinuationId) =>
+        journal.readSession({ conversationId, idleContinuationId })?.idleContinuationCurrent === true,
       idleContinuationCurrent: async (_, fence) => journal.readSession({ conversationId })?.revision === fence.revision,
     }, resolveHost, undefined, undefined,
     async () => { recoveries++; publish(6); return true; });

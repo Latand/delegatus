@@ -1,9 +1,16 @@
 import type { RuntimeHostClient } from "./client";
-import type { RuntimeReceiptStatus, RuntimeSession } from "./contracts";
+import { generationNativeTurnsClear, type RuntimeReceiptStatus, type RuntimeSession } from "./contracts";
 import type { SessionKey } from "@/lib/agent/sessionKey";
 
 export const TERMINAL_SPAWN_RECEIPTS = new Set(["completed", "failed", "conflicted"]);
 export const OPEN_SPAWN_RECEIPTS = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"];
+export const RETIREMENT_ABANDONED_RECEIPT_MS = 24 * 3_600_000;
+
+export function receiptAbandoned(createdAt: string, nowMs: number): boolean {
+  const created = Date.parse(createdAt);
+  return Number.isFinite(created) && nowMs - created > RETIREMENT_ABANDONED_RECEIPT_MS;
+}
+
 export const OPEN_RETIREMENT_DELIVERIES = ["held", "assigned", "delivery-uncertain"];
 
 export type RetirementOperationRead = Pick<RuntimeHostClient, "operationStatus">["operationStatus"];
@@ -25,7 +32,7 @@ export function idleRetirementSession(session: RuntimeSession, conversationId: s
   return session.conversationId === conversationId && session.sessionKey.engine === key.engine
     && session.sessionKey.sessionId === key.sessionId && session.artifactPath === artifactPath
     && (idle || released) && session.activeTurnId === null && session.attentionIds.length === 0
-    && session.retirementBlocked === false && session.nativeTurnClaims?.length === 0 && !session.pendingReconfigure;
+    && session.retirementBlocked === false && generationNativeTurnsClear(session) && !session.pendingReconfigure;
 }
 
 export async function retirementJournalEvidence(

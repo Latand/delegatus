@@ -12,6 +12,7 @@ import { fixtureReport, stopFixtureIdentity, stopFixtureProcess } from "@/lib/te
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeOperationCommand } from "./contracts";
+import { readIdleJournalSession } from "./deploymentLedger";
 import { readHostExit } from "./hostExit";
 import { spawnNativeWaitOwner } from "./nativeWaitOwner";
 import { treeHasOnlyMcpChildren } from "./structuredHostRetirement";
@@ -35,10 +36,10 @@ for (const engine of ["claude", "codex"] as const) {
     "other-runtime-work", "replacement-owner", "resumed-turn", "release-changed", "writer-admission",
     "send-wins-runtime-admission", "pending-direct-delivery-origin", "pending-direct-delivery-runtime",
     "owner-census-32", "owner-census-512", "missing-launch-proof", "drain-fails-kill-before-signal",
-    "ignores-sigterm", "survives-sigkill",
+    "ignores-sigterm", "survives-sigkill", "late-before-term", "late-before-escalation",
   ] as const)(`${engine} unregistered process reconciliation: %s`, async condition => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-orphan-"));
-    const ignoresSigterm = condition === "ignores-sigterm" || condition === "survives-sigkill";
+    const ignoresSigterm = condition === "ignores-sigterm" || condition === "survives-sigkill" || condition === "late-before-escalation";
     const binary = path.join(root, engine);
     // Use a versioned native image behind the CLI symlink in the absent-row
     // case. Linux reports the executable's target name through /proc.
@@ -168,11 +169,15 @@ for (const engine of ["claude", "codex"] as const) {
       let writerAdmissions = 0;
       const pendingDelivery = condition === "pending-direct-delivery-origin" || condition === "pending-direct-delivery-runtime";
       let directOperation: string | null = null;
-      if (condition === "writer-admission" || pendingDelivery || censusSize) {
+      if (condition === "writer-admission" || pendingDelivery || censusSize || condition.startsWith("late-before-")) {
         const admit = activeRegistry.deliveryWriteOrBusy.bind(activeRegistry);
         activeRegistry.deliveryWriteOrBusy = (correlation, write) => {
           if (correlation.label === "registry.unregistered-agent-stop") {
             writerAdmissions++;
+            if (condition === "late-before-term" || condition === "late-before-escalation" && writerAdmissions === 2) {
+              journal!.append({ scope: { type: "session", id: FIXTURE_CONVERSATION }, kind: "delta",
+                payload: { turnId: "closed-turn", text: "delayed output" } });
+            }
             if (condition === "writer-admission") {
               activeRegistry.upsert({ ...entry, status: "live", claimOwner: `structured-host:${JSON.stringify(waiter)}` });
             } else if (pendingDelivery && directOperation === null) {
@@ -207,6 +212,7 @@ for (const engine of ["claude", "codex"] as const) {
       let failedDrainOnce = false;
       let observedSurvivor = false;
       const ports = {
+        readSignalSession: (id: string) => readIdleJournalSession(id, undefined, { ...process.env, LLV_RUNTIME_JOURNAL: path.join(root, "runtime.sqlite") }),
         registry, idleMs, now: () => now, ready: () => ready, noLocalWork: () => true, treeIdle: treeHasOnlyMcpChildren,
         observeExit: condition === "survives-sigkill" ? (target: typeof identity) => {
           const alive = observeAgentProcess(target);
@@ -278,7 +284,12 @@ for (const engine of ["claude", "codex"] as const) {
       }
       expect(observeAgentProcess(peerIdentity)).toBe("alive");
       expect(readHostExit(peerIdentity)?.stop).toBeNull();
-      if (ignoresSigterm) {
+      if (condition === "late-before-term" || condition === "late-before-escalation") {
+        const escalated = condition === "late-before-escalation";
+        expect(observeAgentProcess(identity)).toBe("alive");
+        expect(readHostExit(identity)?.stop?.signal ?? null).toBe(escalated ? "SIGTERM" : null);
+        expect(outcomes.map(row => row.outcome)).toEqual(escalated ? ["unresolved"] : []);
+      } else if (ignoresSigterm) {
         const survived = condition === "survives-sigkill";
         expect(observedSurvivor).toBe(survived);
         expect(outcomes).toEqual([{ launchId, key: keyId, process: identity, outcome: survived ? "unresolved" : "stopped" }]);

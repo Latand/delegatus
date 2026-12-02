@@ -18,7 +18,9 @@ import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, type RuntimeSnapshot } from "./contracts
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, RuntimeImageStore, runtimeImageCapability } from "./runtimeImageStore";
 import { structuredContentDigest, type StructuredImageRef } from "./structuredContent";
 
-import { sendReceiptFor } from "./sendSettlement";
+import { resolveSendReceipt, sendReceiptFor, settleEchoedSend } from "./sendSettlement";
+import { encodeCodexStructuredUserText } from "./codexStructuredUserText.server";
+import { deliveryDedupToken } from "./deliveryDedup";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -32,17 +34,17 @@ const SECOND_PNG_BASE64 = Buffer.concat([Buffer.from(PNG_BASE64, "base64"), Buff
 
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-function registryWithConversation(accountId = "default", engine: "codex" | "claude" = "codex", sqliteMode?: "off" | "sqlite") {
+function registryWithConversation(accountId = "default", engine: "codex" | "claude" = "codex", sqliteMode?: "off" | "sqlite", transcriptPath = artifactPath) {
   const registry = new AgentRegistry(path.join(sandbox, `registry-${registryNumber += 1}.json`), undefined, undefined, { sqliteMode });
   registry.reconcileConversations([{
     engine,
-    path: artifactPath,
+    path: transcriptPath,
     accountId,
     launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);
-  const conversation = registry.conversationForPath(artifactPath)!;
+  const conversation = registry.conversationForPath(transcriptPath)!;
   return { registry, conversation };
 }
 
@@ -83,6 +85,7 @@ function snapshot(ownedConversationId = conversationId, engine: "codex" | "claud
     filesRevision: 0,
     sessions: [{
       conversationId: ownedConversationId,
+      nativeTurnClaims: [],
       sessionKey: { engine, sessionId: "11111111-1111-\x34111-8111-111111111111" },
       hostKind: engine === "codex" ? "codex-app-server" : "claude-broker",
       host: "hosted",
@@ -4589,12 +4592,13 @@ test.each(["unchanged", "active", "reply-during-read", "reply-before-command"] a
 });
 
 
-function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}) {
-  const { registry, conversation } = registryWithConversation();
+function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; confirmationTimeout?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}, transcriptPath = artifactPath) {
+  const { registry, conversation } = registryWithConversation("default", "codex", undefined, transcriptPath);
   recordStructuredOwner(registry, conversation);
   const journal = new RuntimeJournal(path.join(sandbox, `continuation-${registryNumber}.sqlite`), { structuredHosts: true });
   const session = snapshot(conversation.id).sessions[0]!;
   session.sessionKey.sessionId = conversation.generations.at(-1)!.id;
+  session.artifactPath = transcriptPath;
   session.writerClaim = "fixture:1";
   const publish = () => journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: { ...session } });
   publish();
@@ -4610,7 +4614,9 @@ function idleContinuationFixture(options: { republication?: boolean; republicati
         result = journal.transitionOperation(result.operationId, "delivering");
         if (result.receipt.status === "delivering") {
           state.deliveries += 1;
-          if (options.failAtExecution) {
+          if (options.confirmationTimeout) {
+            result = journal.transitionOperation(result.operationId, "queued", { reason: "delivery-auto-retry", deliveryUnverified: true });
+          } else if (options.failAtExecution) {
             publish();
             result = journal.transitionOperation(result.operationId, options.terminalRejection ? "rejected" : "failed",
               { reason: options.terminalRejection ?? "idle-continuation-cancelled" });
@@ -4621,7 +4627,7 @@ function idleContinuationFixture(options: { republication?: boolean; republicati
       return result;
     },
   } as unknown as RuntimeHostClient;
-  const send = () => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+  const send = () => enqueueStructuredMessage({ path: transcriptPath, conversationId: conversation.id,
     clientMessageId: "provider-stable-cut", text: "Continue this stage", origin: { kind: "agent", role: "pipeline" } }, {
     enabled: () => true, client: () => client,
     registry: () => new AgentRegistry(registry.filename), // Exercise durable retry after a caller restart.
@@ -4766,6 +4772,69 @@ test("the held drain preserves a replacement continuation's journal key after a 
   } finally { journal.close(); }
 });
 
+test.each(["competing-claim", "stale-queue-read"] as const)("a timed-out native write retains its operation through refusal and late acknowledgement (%s)", async cause => {
+  const { journal, conversation, send, state, registry, client } = idleContinuationFixture({ confirmationTimeout: true });
+  try {
+    const first = await send();
+    const id = first!.operationId!;
+    const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
+      idempotencyKey: "competing", text: "reply", policy: "queue" });
+    const refusal = cause === "competing-claim" ? journal.transitionOperation(id, "delivering")
+      : journal.transitionOperation(id, "failed", { reason: "idle-continuation-cancelled" });
+    expect(refusal.receipt.status).toBe("uncertain");
+    journal.transitionOperation(competing.operationId, "failed");
+    await send();
+    expect(state.deliveries).toBe(1);
+    expect(journal.transitionOperation(id, "delivered", {}, { confirmedDelivery: true }).receipt.status).toBe("delivered");
+    expect(await resolveSendReceipt(id, { registry, client })).toMatchObject({ operationId: id, state: "delivered" });
+    expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(0);
+  } finally { journal.close(); }
+});
+
+test.each(["retry-first", "settlement-first"] as const)("a failed legacy claim keeps its original admission after competing work ends (%s)", async order => {
+  const directory = path.join(sandbox, order);
+  fs.mkdirSync(directory);
+  const transcriptPath = path.join(directory, path.basename(artifactPath));
+  const { registry, conversation, journal, send, state, client } = idleContinuationFixture({ confirmationTimeout: true }, transcriptPath);
+  try {
+    const original = (await send())!.operationId!;
+    const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
+      idempotencyKey: "competing", text: "reply", policy: "queue" });
+    const reason = "idle-continuation-pre-execution-refused";
+    journal.transitionOperation(original, "failed", { reason });
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(path.join(sandbox, `continuation-${registryNumber}.sqlite`));
+    try {
+      expect(db.query("UPDATE operations SET receipt_json = json_remove(receipt_json, '$.deliveryUnverified') WHERE operation_id = ?")
+        .run(original).changes).toBe(1);
+    } finally { db.close(); }
+    registry.recordDeliveryOutcomeForOperation(conversation.id, original, "failed", reason, "lost");
+    journal.transitionOperation(competing.operationId, "failed");
+    expect(await idleContinuationDeliveryRetryEvidence(conversation.id, "provider-stable-cut", { registry: () => registry, client: () => client })).toBe(false);
+    const settle = async () => {
+      expect(await resolveSendReceipt(original, { registry, client })).toMatchObject({ operationId: original, resend: "verify-first" });
+      const owner = registry.deliverySnapshotForOperation(original).deliveryOperationOwners[original];
+      expect(owner?.terminalDisposition).toBe("unverified");
+      expect(owner?.primaryFailure).toBeUndefined();
+    };
+    if (order === "settlement-first") await settle();
+    const retry = await send();
+    expect(retry).toMatchObject({ ok: false, operationId: original });
+    expect(retry).not.toHaveProperty("admission");
+    if (order === "retry-first") await settle();
+    const wire = await encodeCodexStructuredUserText("Continue this stage", undefined, null, { kind: "agent", role: "pipeline" }, deliveryDedupToken(original));
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
+    const echo = await settleEchoedSend(original, { registry, client: { ...client,
+      transitionOperation: async (...args) => journal.transitionOperation(...args),
+    }, delaysMs: [0] });
+    expect(echo).toMatchObject({ operationId: original, state: "delivered", resend: "not-needed" });
+    expect(journal.operationResult(original)?.receipt.status).toBe("delivered");
+    expect(state.commands).toBe(1);
+    expect(state.deliveries).toBe(1);
+    expect(journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { journal.close(); }
+});
+
 test("a proved pre-execution continuation refusal retries after idle republication", async () => {
   const options = { queued: true };
   const { registry, conversation, journal, send, state, publish } = idleContinuationFixture(options);
@@ -4824,7 +4893,7 @@ test.each(["runtime", "session", "session-error", "journal", "journal-error", "s
       readSession: async () => {
         if (outage === "session-error") throw new Error("session unavailable");
         const current = journal.readSession({ conversationId: conversation.id })!;
-        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision }
+        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision ?? current.revision }
           : outage === "unhosted" ? { ...current, host: "unhosted" as const, writerClaim: null } : current;
       },
       operationStatus: async () => { if (outage === "journal-error") throw new Error("journal unavailable"); return null; },

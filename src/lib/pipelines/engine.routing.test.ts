@@ -1914,6 +1914,38 @@ test("an automatic stop withdrawn after it captured the tree leaves the registry
   }
 });
 
+test.each(["writer", "journal-turn"])("a writer taking the same process or work opening after TERM retains the interrupted stage host (%s)", async change => {
+  const f = await idleStageHostFixture(harness());
+  const signals: string[] = [];
+  try {
+    await withRuntimeSnapshot(f.snapshot, async () => {
+      const production = defaultPipelinePorts({ termination: { ...f.termination, graceMs: 0,
+        signal: (_pid, signal) => {
+          signals.push(signal);
+          if (change === "journal-turn") {
+            f.runtime.append({ scope: { type: "session", id: f.target.conversationId! }, kind: "turn-started", payload: { turnId: "new-work" } });
+            return;
+          }
+          f.registry.agentStateWrite(file => {
+            const row = file.entries[`claude:${f.key.sessionId}`]!;
+            row.claimOwner = "replacement-writer";
+            row.claimEpoch += 1;
+            row.structuredHost!.writerClaimEpoch = row.claimEpoch;
+          });
+        },
+      } });
+      expect(await production.conversationTurnInterrupted!(f.target.conversationId!)).toBe("idle");
+      await production.stopInterruptedStageAgent!(f.target, { allowIdle: true });
+    });
+    expect(signals).toEqual(["SIGTERM"]);
+    if (change === "journal-turn") {
+      expect(f.runtime.readSession({ conversationId: f.target.conversationId! })).toMatchObject({ turn: "running", activeTurnId: "new-work" });
+    }
+    expect(f.row().claimOwner).toBe(change === "writer" ? "replacement-writer" : f.claimOwner);
+    expect(f.row().structuredHost?.process?.pid).toBe(f.hostPid);
+  } finally { await f.end(); }
+});
+
 test("a really interrupted idle turn is stopped by the product's own stop and replaced, and says who stopped it", async () => {
   const h = harness();
   const f = await idleStageHostFixture(h);

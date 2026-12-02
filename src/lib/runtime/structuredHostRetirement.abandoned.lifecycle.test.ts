@@ -307,7 +307,7 @@ for (const scenario of ["settled", "late-native-flush", "idle-before-terminal", 
       { sqliteMode: "sqlite", sqliteFilename: path.join(root, "registry.sqlite") });
     registries.push(registry); setAgentRegistryForTests(registry);
     if (scenario === "pending-delivery") registry.holdDelivery(FIXTURE_CONVERSATION, "fixture work", "fixture-held-message");
-    const deps: StructuredHostRetirementDependencies = { snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
+    const deps: StructuredHostRetirementDependencies = { journalWork: () => false, snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
       now: () => now, publicationState: () => "ready", handoffRows: () => determined([]),
       realtimeBound: () => determined(false), orchestratorSeatConversations: () => determined(new Set<string>()),
       revokedSeatConversations: () => determined(new Set<string>()), readCursor: () => null, writeCursor: () => {}, graceMs: 50,
@@ -593,7 +593,7 @@ for (const scenario of ["closed-hour", "open-62h", "open-76h", "passed-stage-ope
       if (realMcp) expect(procBackend.pidAlive(mcpPid) && !procBackend.processExited(mcpPid)).toBe(true);
       const exitHost = () => stopFixtureProcess(host);
       if (scenario === "unflushed-already-gone") await exitHost();
-      const sweepDependencies: StructuredHostRetirementDependencies = { snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
+      const sweepDependencies: StructuredHostRetirementDependencies = { journalWork: () => false, snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
         now: () => now, publicationState: () => "ready", handoffRows: () => determined(scenario === "delivery" ? [row] : []),
         durableEventTail: sessionId => durableRuntimeEventTailSeq(sessionId, path.join(root, "events")), realtimeBound: () => determined(false),
         orchestratorSeatConversations: () => determined(new Set<string>()), revokedSeatConversations: () => determined(new Set<string>()),

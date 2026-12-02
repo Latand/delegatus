@@ -1960,7 +1960,7 @@ test.each(["receipt", "pre-write refusal", "route change", "idle continuation"] 
           ...(boundary === "idle continuation" ? { onlyIfIdle: { revision: 1, writerClaim: "writer:1" } } : {}) },
       }],
       status: async () => row,
-      idleContinuationCurrent: async () => true,
+      idleContinuationBeforeWrite: () => true, idleContinuationCurrent: async () => true,
       transition: async (_id, status, details) => {
         row = { status, reason: details?.reason };
         transitions.push(status);
@@ -4496,7 +4496,7 @@ test.each(["unchanged", "active", "claim-cancelled", "unreadable", "post-claim-c
       if (scenario === "unreadable" && status === "delivering") throw new Error("journal unavailable");
       return { status, revision: 1 } as Awaited<ReturnType<NonNullable<StructuredDeliveryQueuePort["status"]>>>;
     },
-    ...(scenario === "missing-guard" ? {} : { idleContinuationCurrent: async () => {
+    ...(scenario === "missing-guard" ? {} : { idleContinuationBeforeWrite: () => true, idleContinuationCurrent: async () => {
       if (scenario === "post-claim-unreadable") throw new Error("session unavailable");
       return scenario !== "post-claim-cancelled";
     } }),
@@ -4525,7 +4525,7 @@ test.each(["current", "revoked", "no-guard", "unreadable", "read-error", "host-a
       payload: { kind: "send", operationId: "seat-reset", conversationId: "conversation-one", text: "continuation", policy: "queue", turnId: null,
         origin: { kind: "agent", role: SEAT_QUOTA_RECOVERY_ROLE, project: "fixture" }, onlyIfIdle: { revision: 1, writerClaim: "owner:1" } } }] : [],
     status: async () => ({ status, revision: 1 }) as Awaited<ReturnType<NonNullable<StructuredDeliveryQueuePort["status"]>>>,
-    hostClaim: async () => "owner:1", idleContinuationCurrent: async () => true,
+    hostClaim: async () => "owner:1", idleContinuationBeforeWrite: () => true, idleContinuationCurrent: async () => true,
     transition: async (_operation, next) => { status = next; },
     ...(scenario === "no-guard" ? {} : { seatQuotaDispatchGuard: async (id: string, conversation: string, project: string) => {
       expect([id, conversation, project, status]).toEqual(["seat-reset", "conversation-one", "fixture", "delivering"]);
@@ -4579,7 +4579,7 @@ test.each(["before-claim", "after-claim", "serialized-control", "after-claim-kil
     effects: async () => journal.effectBatch(100, ["runtime.send"]),
     status: async id => journal.operationResult(id)?.receipt ?? null,
     hostClaim: async () => "fixture:1",
-    idleContinuationCurrent: async (id, expected) => {
+    idleContinuationBeforeWrite: () => true, idleContinuationCurrent: async (id, expected) => {
       const current = journal.readSession({ conversationId: id })!;
       return runtimeIdleKillMatches({ ...current, retirementBlocked: false }, current.sessionKey, expected);
     },

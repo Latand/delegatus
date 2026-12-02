@@ -6,6 +6,7 @@ import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { journalIdleWitness, retirementBlocked, retirementInProgress, idleContinuationStopped, idleContinuationCurrent } from "@/lib/runtime/journalIdleEvidence";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
@@ -896,7 +897,7 @@ export class RuntimeJournal {
       const parentReceipt = retryParent
         ? JSON.parse(retryParent.receipt_json) as RuntimeOperationReceipt
         : null;
-      const retirement = command.kind === "kill" ? null : this.retirementInProgress(command.conversationId);
+      const retirement = command.kind === "kill" ? null : retirementInProgress(this.db, command.conversationId);
       const receipt = this.operationReceipt(command, operationId, retirement, retryOfOperationId, parentReceipt);
       if (command.kind === "send" || command.kind === "steer") receipt.deliveryUnverified = false;
       const nativeCommand = retirement ? null : this.nativeCommandAtAdmission(command, operationId);
@@ -1301,8 +1302,8 @@ export class RuntimeJournal {
       if (status === "delivering" && command.kind === "kill" && command.onlyIfIdle) {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
         if (!runtimeIdleKillMatches(session, command.sessionKey, command.onlyIfIdle)
-          || this.retirementBlocked(command.conversationId)
-          || (previous.status !== "delivering" && this.retirementInProgress(command.conversationId))) {
+          || retirementBlocked(this.db, command.conversationId)
+          || (previous.status !== "delivering" && retirementInProgress(this.db, command.conversationId))) {
           status = "failed";
           details = { ...details, reason: "idle-retirement-deferred" };
         }
@@ -1310,15 +1311,21 @@ export class RuntimeJournal {
       if (status === "delivering" && command.kind === "send" && command.onlyIfIdle && command.origin?.role !== "owner-relay") {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
         if (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
-          || this.retirementBlocked(command.conversationId, operationId)
-          || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle.revision, operationId)
-          || this.retirementInProgress(command.conversationId)) {
+          || retirementBlocked(this.db, command.conversationId, operationId)
+          || idleContinuationStopped(this.db, command.conversationId, command.onlyIfIdle, operationId)
+          || retirementInProgress(this.db, command.conversationId)) {
           status = "failed";
           // Only an unclaimed effect proves that host execution never began.
           const unclaimed = previous.status === "pending" || previous.status === "queued";
-          details = { ...details, reason: unclaimed ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
+          if (previous.deliveryUnverified || details.deliveryUnverified || previous.reason === "delivery-auto-retry") status = "uncertain";
+          details = { ...details, reason: unclaimed && status !== "uncertain" ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
       }
+      // A queue reader can lose a race to an attempt that wrote and requeued
+      // after its status read. Only the receipt in this transaction can prove
+      // that cancellation is still a pre-write failure.
+      if (command.kind === "send" && command.onlyIfIdle && status === "failed" && details.reason === "idle-continuation-cancelled"
+        && (previous.deliveryUnverified || details.deliveryUnverified || previous.reason === "delivery-auto-retry")) status = "uncertain";
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
@@ -1582,7 +1589,7 @@ export class RuntimeJournal {
       // Re-arming an existing row admits work just like a fresh send. Hold the
       // same transaction as the retirement claim and leave retry ownership
       // untouched when teardown has already acquired it.
-      if (this.retirementInProgress(command.conversationId)) {
+      if (retirementInProgress(this.db, command.conversationId)) {
         throw new Error("idle-retirement-in-progress");
       }
       const claimed = recorded ?? this.acquireDeliveryActionInTransaction(operationId, "retry", previous);
@@ -1705,14 +1712,23 @@ export class RuntimeJournal {
     }
     // Presentation drops an ended turn's body, so its handoff is not read.
     const session = conversationId ? this.entity<RuntimeSession>("session", conversationId, false) : null;
-    if (session) return { ...this.presentSession(session), retirementBlocked: this.retirementBlocked(session.conversationId) };
+    if (session) return this.presentKeyedSession(session, identity.idleContinuationId);
     if (!artifactPath) return null;
     const row = this.db.query<{ state_json: string }, [string]>(
       "SELECT state_json FROM entities WHERE kind = 'session' AND json_extract(state_json, '$.artifactPath') = ? ORDER BY id LIMIT 1",
     ).get(artifactPath);
     if (!row) return null;
     const matched = JSON.parse(row.state_json) as RuntimeSession;
-    return { ...this.presentSession(matched), retirementBlocked: this.retirementBlocked(matched.conversationId) };
+    return this.presentKeyedSession(matched);
+  }
+
+  private presentKeyedSession(session: RuntimeSession, operationId?: string): RuntimeSession {
+    const presented = this.presentSession(session);
+    Object.assign(presented, journalIdleWitness(session));
+    if (operationId !== undefined) {
+      presented.idleContinuationCurrent = idleContinuationCurrent(this.db, session, operationId);
+    }
+    return { ...presented, retirementBlocked: retirementBlocked(this.db, session.conversationId) };
   }
 
   /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
@@ -2797,6 +2813,14 @@ export class RuntimeJournal {
     const projection = stableJson({ revision, lastKind: input.kind, payload: input.payload });
     this.db.query("INSERT INTO projections(scope, revision, state_json, checkpoint_seq) VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision, state_json=excluded.state_json, checkpoint_seq=excluded.checkpoint_seq").run(scope, revision, projection, seq);
     this.project(event, input.payload);
+    if (input.scope.type === "session" && input.kind !== "session-status") {
+      // Even a late event that the entity fold ignores consumes the idle
+      // observation. A normal session projection already wrote this revision.
+      this.db.query(`UPDATE entities SET revision = ?, checkpoint_seq = ?, updated_at = ?,
+        state_json = json_set(state_json, '$.revision', ?)
+        WHERE kind = 'session' AND id = ? AND revision <> ?
+          AND json_type(state_json, '$.idleSubject') = 'text'`).run(revision, seq, event.created_at, revision, input.scope.id, revision);
+    }
     if (input.effect) this.insertEffect(input.effect, seq);
     this.metaSet("seq", String(seq));
     this.metaSet("published_seq", String(seq));
@@ -2918,8 +2942,8 @@ export class RuntimeJournal {
       reason = "idle-retirement-in-progress";
     } else if (command.kind === "send" && command.onlyIfIdle && !relayReply
       && (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
-        || this.retirementBlocked(command.conversationId)
-        || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle.revision, operationId))) {
+        || retirementBlocked(this.db, command.conversationId)
+        || idleContinuationStopped(this.db, command.conversationId, command.onlyIfIdle, operationId))) {
       status = "rejected";
       reason = "idle-continuation-cancelled";
     } else if (command.kind === "native-queue") {
@@ -3082,7 +3106,7 @@ export class RuntimeJournal {
       }
     } else if (command.kind === "kill") {
       status = command.onlyIfIdle && (!runtimeIdleKillMatches(session, command.sessionKey, command.onlyIfIdle)
-        || this.retirementBlocked(command.conversationId)) ? "rejected" : "queued";
+        || retirementBlocked(this.db, command.conversationId)) ? "rejected" : "queued";
       if (status === "rejected") reason = "idle-retirement-deferred";
       turnId = null;
     } else {
@@ -3133,55 +3157,6 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", conversationId);
     if (!session?.writerClaim) return null;
     return { threadId: session.sessionKey.sessionId, accountId: session.accountId, writerClaim: session.writerClaim };
-  }
-
-  private retirementInProgress(conversationId: string): string | null {
-    return this.db.query<{ operation_id: string }, [string]>(`
-      SELECT operation_id FROM operations WHERE conversation_id = ?
-        AND json_extract(request_json, '$.kind') = 'kill'
-        AND json_type(request_json, '$.onlyIfIdle') = 'object'
-        AND json_extract(receipt_json, '$.status') = 'delivering' LIMIT 1
-    `).get(conversationId)?.operation_id ?? null;
-  }
-
-  /** A stop admitted after the observed idle session fences automatic work
-      even when teardown fails without changing that session's revision. */
-  private idleContinuationStopped(conversationId: string, revision: number, operationId: string): boolean {
-    const ids = ["stop", "interrupt", "kill"].flatMap(kind => ["operator", "unknown"].map(origin =>
-      `${kind}-boundary:${conversationId}:${origin}`));
-    ids.push(`kill-boundary:${conversationId}`);
-    const admission = this.db.query<{ event_seq: number }, [string]>("SELECT event_seq FROM outbox WHERE id = ?")
-      .get(`effect:${operationId}`)?.event_seq ?? Number(this.meta("seq"));
-    return !!this.db.query<{ present: number }, (string | number)[]>(`
-      SELECT 1 AS present FROM outbox AS boundary
-      WHERE (boundary.id IN (?, ?, ?, ?, ?, ?, ?)
-          OR boundary.kind = 'runtime.stop-boundary'
-            AND json_extract(boundary.payload_json, '$.conversationId') = ?
-            AND json_extract(boundary.payload_json, '$.origin') = 'unknown')
-        AND boundary.state = 'retained'
-        AND COALESCE(json_extract(boundary.payload_json, '$.origin'), 'unknown') != 'system'
-        AND (json_extract(boundary.payload_json, '$.sessionRevision') = ?
-          OR json_extract(boundary.payload_json, '$.sessionRevision') IS NULL
-            AND COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) > ?)
-      LIMIT 1
-    `).get(...ids, conversationId, revision, admission);
-  }
-
-  /** Keyed, durable work evidence; the eight displayed receipts cannot prove
-      an empty queue. Unknown outcomes also retain their work obligation. */
-  private retirementBlocked(conversationId: string, excludeOperationId: string | null = null): boolean {
-    const operation = this.db.query<{ present: number }, [string, string | null, string | null]>(`
-      SELECT 1 AS present FROM operations WHERE conversation_id = ?
-        AND (? IS NULL OR operation_id <> ?)
-        AND json_extract(request_json, '$.kind') <> 'kill'
-        AND json_extract(receipt_json, '$.status') IN ('pending', 'queued', 'delivering', 'applying', 'uncertain')
-      LIMIT 1
-    `).get(conversationId, excludeOperationId, excludeOperationId);
-    if (operation) return true;
-    return !!this.db.query<{ present: number }, [string]>(`
-      SELECT 1 AS present FROM native_queue_entries WHERE conversation_id = ?
-        AND json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused') LIMIT 1
-    `).get(conversationId);
   }
 
   private queuedSendCount(conversationId: string): number {
@@ -3450,13 +3425,30 @@ export class RuntimeJournal {
       const merged = baseSession(scope.id, { ...(previous ?? {}), ...payload }, event.revision);
       merged.attentionIds = strings(payload.attentionIds ?? previous?.attentionIds);
       merged.recentReceipts = receipts(previous?.recentReceipts);
+      // An unbound publication falls back to exact-revision fencing. The
+      // journal alone assigns the witness, including across process restart.
+      if (typeof payload.idleSubject === "string" && /^[a-f0-9]{48}$/.test(payload.idleSubject)) {
+        merged.idleSubject = payload.idleSubject;
+        if (typeof payload.idleBoundary === "string" && /^[a-f0-9]{64}$/.test(payload.idleBoundary)) merged.idleBoundary = payload.idleBoundary;
+        const unchanged = previous && previous.idleSubject === merged.idleSubject && previous.idleBoundary === merged.idleBoundary
+          && previous.conversationId === merged.conversationId
+          && previous.sessionKey.engine === merged.sessionKey.engine && previous.sessionKey.sessionId === merged.sessionKey.sessionId
+          && previous.writerClaim === merged.writerClaim && previous.host === merged.host && previous.turn === merged.turn
+          && previous.activeTurnId === merged.activeTurnId && previous.artifactPath === merged.artifactPath
+          && stableJson([...previous.attentionIds].sort()) === stableJson([...merged.attentionIds].sort());
+        merged.idleWitness = unchanged && previous.revision === event.revision - 1
+          ? (previous.idleWitnessHead === previous.revision ? previous.idleWitness : previous.revision) : event.revision;
+        merged.idleWitnessHead = event.revision;
+      }
       // Publishers cannot replace durable native custody. Preserve an absent
       // legacy checkpoint too: an idle sample cannot reconstruct lost starts.
-      merged.nativeTurnClaims = previous ? previous.nativeTurnClaims : [];
+      merged.nativeTurnClaims = previous ? previous.nativeTurnClaims ?? null : [];
       /* The status mark: what a named writer published. Any other write,
          including a payload that carries a mark of its own, keeps the record. */
       const mark = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
-        ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId }
+        ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId,
+          ...(typeof payload.writerEventCursor === "number" && Number.isSafeInteger(payload.writerEventCursor) && payload.writerEventCursor >= 0
+            ? { eventCursor: payload.writerEventCursor } : {}) }
         : previous?.writerStatus;
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
@@ -3470,16 +3462,29 @@ export class RuntimeJournal {
     if (event.kind === "turn-started" || event.kind === "turn-ended") {
       const previous = this.entity<RuntimeSession>("session", scope.id) ?? baseSession(scope.id, {}, 0);
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
+      const producerKey = event.producer_key ?? "";
+      const native = isStructuredHostKind(event.producer_kind) && producerKey.startsWith("engine-host:");
+      const publishedKey = previous.sessionKey;
+      const sameGeneration = !native || previous.hostKind === "unhosted" && publishedKey.sessionId === scope.id
+        || producerKey.slice(0, producerKey.lastIndexOf(":")) === `engine-host:${publishedKey.engine}:${publishedKey.sessionId}`;
+      const open = previous.turn === "running" || previous.turn === "interrupt_requested";
+      const matchesTurn = previous.activeTurnId === null ? !native || !open : previous.activeTurnId === turnId;
+      const mark = previous.writerStatus;
+      const prefix = mark && `engine-host:${mark.sessionKey.engine}:${mark.sessionKey.sessionId}:`;
+      const sequence = native && prefix && producerKey.startsWith(prefix) ? Number(producerKey.slice(prefix.length)) : NaN;
+      const alreadyPublished = mark?.eventCursor !== undefined && mark.writerClaim === previous.writerClaim
+        && Number.isSafeInteger(sequence) && sequence <= mark.eventCursor;
+      const projectsTurn = sameGeneration && !alreadyPublished && (event.kind === "turn-started" || matchesTurn);
       const next: RuntimeSession = {
         ...previous,
-        nativeTurnSeen: true,
+        ...(sameGeneration ? { nativeTurnSeen: true as const } : {}),
         revision: event.revision,
-        turn: event.kind === "turn-started" ? "running" : "idle",
-        activeTurnId: event.kind === "turn-started" && turnId ? turnId : null,
+        turn: projectsTurn ? (event.kind === "turn-started" ? "running" : "idle") : previous.turn,
+        activeTurnId: projectsTurn ? (event.kind === "turn-started" ? turnId : null) : previous.activeTurnId,
         liveTurn: previous.liveTurn,
         ...(previous.voiceDeliveries
           ? {
-            voiceDeliveries: event.kind === "turn-ended" && turnId
+            voiceDeliveries: sameGeneration && event.kind === "turn-ended" && turnId
               ? completeVoiceTurn(
                 previous.voiceDeliveries,
                 turnId,
@@ -3490,7 +3495,6 @@ export class RuntimeJournal {
           }
           : {}),
       };
-      const producerKey = event.producer_key ?? "";
       if (event.kind === "turn-started" && producerKey.startsWith("operation:") && producerKey.endsWith(":native-turn-started")
         && Array.isArray(previous.nativeTurnClaims)) {
         // A delayed native receipt can name a predecessor's known turn after
@@ -3512,12 +3516,19 @@ export class RuntimeJournal {
         }];
       } else if (event.kind === "turn-ended" && turnId && previous.nativeTurnClaims) {
         const mark = previous.writerStatus;
+        const separator = producerKey.lastIndexOf(":");
+        const prefix = producerKey.slice(0, separator);
+        const sequence = producerKey.slice(separator + 1);
         next.nativeTurnClaims = previous.nativeTurnClaims.filter((claim) => {
-          const prefix = `engine-host:${claim.sessionKey.engine}:${claim.sessionKey.sessionId}:`;
+          const engine = claim.sessionKey.engine;
+          // Older Antigravity projections use the Claude producer namespace.
+          const fromEngine = event.producer_kind === runtimeHostKindForEngine(engine)
+            || engine === "antigravity" && event.producer_kind === "claude-broker";
           return !(claim.turnId === turnId && event.revision > claim.revision
             && claim.writerClaim !== null && mark?.writerClaim === claim.writerClaim
             && mark.sessionKey.engine === claim.sessionKey.engine && mark.sessionKey.sessionId === claim.sessionKey.sessionId
-            && engineProducerCursor(event.producer_kind, producerKey)?.prefix === prefix);
+            && fromEngine && prefix === `engine-host:${engine}:${claim.sessionKey.sessionId}`
+            && /^\d+$/.test(sequence) && Number.isSafeInteger(Number(sequence)));
         });
       }
       this.upsertEntity("session", scope.id, event.revision, next, event.seq);

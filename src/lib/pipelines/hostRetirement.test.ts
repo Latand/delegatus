@@ -5,6 +5,7 @@ import { pipelineHostHasLiveWork } from "./hostRetirement";
 import * as retirement from "./hostRetirement";
 import { buildPipeline, isStoredPipeline, pipelineIdentity, savePipelines } from "./store";
 import { pipelineRetirementReader } from "./retirementEvidence";
+import { checkpointHostHasWork } from "@/lib/agentState/work";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
@@ -70,7 +71,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
   const authority = { operationId: "fixture-retire", claim };
   const idle = { revision: 1, writerClaim: "fixture:1" };
   const session = { conversationId, sessionKey: key, host: "hosted", turn: "idle", activeTurnId: null,
-    attentionIds: [], writerClaim: "fixture:1", revision: 1, retirementBlocked: false };
+    attentionIds: [], nativeTurnClaims: [], writerClaim: "fixture:1", revision: 1, retirementBlocked: false };
   const signals: number[] = [];
   const alive = new Set([processRef.pid, processRef.pid + 1]);
   let beforeSignal: (() => void) | undefined;
@@ -79,7 +80,9 @@ function fixture(engine: "codex" | "claude" = "codex") {
   let pipelineReads = 0;
   const deps = {
     ...retirement, runtimeIdleKillMatches, sameRecordedProcessIdentity, blockingHostActivityFlags, registryRowsMatching,
-    recordedAgentScope, recordedScopeProcess, sameAgentScope,
+    recordedAgentScope, recordedScopeProcess, sameAgentScope, checkpointHostHasWork,
+    readIdleJournalSession: () => session, prepareIdleWork: async () => true,
+    idleWorkCurrent: () => Object.keys(snapshot.heldDeliveries).length === 0,
     stopped: false, state, queue, CONTROLLER_STOP_SOURCE: "controller-stop",
     client: { readSession: async () => session, operationStatus: async () => ({ receipt: { status: "delivering", retirementClaim: claim } }) },
     registry: { readOnlySnapshot: () => snapshot, conversation: () => conversation, hostEntry: () => entry,

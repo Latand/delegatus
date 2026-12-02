@@ -73,7 +73,7 @@ for (const engine of ["claude", "codex"] as const) {
       agentState = new AgentStateService({ registry, now: () => now, owns: () => true,
         process: observeAgentProcess, memory: () => null, release: "fixture", publish: async () => true });
       await agentState.request();
-      const report = await runStructuredHostRetirementSweep({
+      const report = await runStructuredHostRetirementSweep({ journalWork: () => false,
         snapshot: () => activeRegistry.readOnlySnapshot(), requireAgentState: true,
         publicationState: () => "ready", now: () => now,
         readCursor: () => null, writeCursor: () => {}, record: () => {},
