@@ -10,8 +10,8 @@ import { foreignAccountHolder } from "@/lib/accounts/accountMutation.fixture";
 import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
-import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
+import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { resolveSpawnRole } from "@/lib/roles/registry";
 import { saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
@@ -104,30 +104,6 @@ test("Legatus uses a local service key and replays the designation without launc
   expect(projectAliasKeys(project)).toEqual([project]);
   expect(mutateBoard(project, 0, []).ok).toBe(false);
   expect(boardFor(project).revision).toBe(0);
-});
-
-test("Legatus start and rotation deliver the seat mandate without worker completion", async () => {
-  const { deps, recorded } = dependencies({ resolveProject: undefined });
-  const start = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-start-prompt" }, () => true, deps);
-  expect(start.status, JSON.stringify(start.body)).toBe(200);
-  const rotation = await executeOrchestratorRotation({
-    project: start.body.project, cwd: sandbox, clientRequestId: "legatus-rotate-prompt",
-  }, { ...deps, spawn: async (body) => {
-    recorded.spawns.push(body);
-    return { status: 200, body: { ok: true, conversationId: OLD_ID } };
-  } });
-  expect(rotation.status, JSON.stringify(rotation.body)).toBe(200);
-  expect(recorded.spawns).toHaveLength(2);
-  expect(recorded.spawns[1]!.prompt).toContain(HANDOFF_HEADING);
-  for (const body of recorded.spawns) {
-    const role = resolveSpawnRole(body);
-    if (!role.ok || role.value?.role !== "legatus") throw new Error("Legatus spawn did not resolve");
-    if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
-    const prompt = roleSpawnPrompt(role.value, body.prompt);
-    expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
-    expect(prompt).not.toContain("Verdict:");
-    expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
-  }
 });
 
 test("Legatus start checks the owner inside intent admission and accepts a live session", async () => {

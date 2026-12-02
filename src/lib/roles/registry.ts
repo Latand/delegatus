@@ -153,8 +153,8 @@ export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamVa
 
 /** How a spawned role agent ends (docs/design/agent-prompt-contract.md §2.2):
     it has no stage to report to, so it ends in a line the seat reads, in the
-    same three words a stage uses. The orchestrator and Legatus seats report
-    outcomes without a completion line. */
+    same three words a stage uses. The orchestrator reports outcomes and never
+    gets it. */
 export const SPAWN_COMPLETION = `When you finish, end your final message with one line: Verdict: pass, Verdict: fail or Verdict: needs_decision. pass: the brief's contract is complete, with any notes above that line. fail: the findings, listed above it. needs_decision: only the operator can unblock it; the question, what you tried, the options and your recommendation above it, and no findings. That line replaces any other ending the brief asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS). ${EARLIER_ANSWERS_MECHANICS}`;
 
 /** Whether a brief carries the seat mandate: every delivered mandate carries
@@ -164,16 +164,15 @@ function carriesSeatMandate(text: string): boolean {
 }
 
 /** The first message of a role spawn: the scaffold, the caller's brief and the
-    worker completion line. A spawn without a role is the brief alone. Only an
-    orchestrator launched without its mandate needs the fallback rules. */
+    completion line; a spawn without a role is the brief alone. An orchestrator
+    reports outcomes and gets no completion line; one launched without the
+    mandate gets the worker rule and the earlier-answers tools its mandate
+    would carry. */
 export function roleSpawnPrompt(role: { role: RoleId; scaffold: string } | null, userPrompt: string): string {
   if (!role) return userPrompt;
-  let ending = "";
-  if (role.role === "orchestrator") {
-    if (!carriesSeatMandate(userPrompt)) ending = `${ORCHESTRATOR_WITHOUT_MANDATE_RULES} ${EARLIER_ANSWERS_MECHANICS}`;
-  } else if (role.role !== "legatus") {
-    ending = SPAWN_COMPLETION;
-  }
+  const ending = role.role !== "orchestrator"
+    ? SPAWN_COMPLETION
+    : carriesSeatMandate(userPrompt) ? "" : `${ORCHESTRATOR_WITHOUT_MANDATE_RULES} ${EARLIER_ANSWERS_MECHANICS}`;
   return [role.scaffold, userPrompt, ending].filter(Boolean).join("\n\n");
 }
 
