@@ -1,4 +1,4 @@
-import type { PrototypeQuestion, PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import type { PrototypeAnswer, PrototypeQuestion, PrototypeReviewRound } from "@/lib/prototypeReview/types";
 
 /*
  * The operator's approval of one Delegatus bug report (#2518), asked in a
@@ -31,6 +31,12 @@ export const ISSUE_REPORT_QUESTION_ID = "publish-report";
 /** The option that approves this exact preview, one per interface language. */
 export function issueReportApprovalReplies(digest: string): Record<IssueReportLanguage, string> {
   return { en: `Yes, publish report ${digest}`, uk: `Так, публікуй звіт ${digest}` };
+}
+
+export function issueReportOptionDigest(label: unknown): string | undefined {
+  if (typeof label !== "string") return;
+  const digest = label.match(/ ([a-f0-9]{64})$/)?.[1];
+  return digest && Object.values(issueReportApprovalReplies(digest)).includes(label) ? digest : undefined;
 }
 
 /** The decision form that asks the operator to approve one preview, in their language. */
@@ -70,7 +76,11 @@ export function issueReportFormLanguage(round: Pick<PrototypeReviewRound, "title
 export function issueReportDecisionApproves(decision: PrototypeReviewRound["decision"], questionId = ISSUE_REPORT_QUESTION_ID): boolean {
   if (!decision || decision.skipped || decision.rejected || decision.recommendedWithReservation) return false;
   if (decision.decidedBy?.kind !== "operator" && decision.decidedBy?.kind !== "member") return false;
-  const answer = decision.answers?.find((entry) => entry.questionId === questionId);
+  return explicitIssueReportApproval(decision.answers, questionId);
+}
+
+export function explicitIssueReportApproval(answers: PrototypeAnswer[] | undefined, questionId = ISSUE_REPORT_QUESTION_ID): boolean {
+  const answer = answers?.find((entry) => entry.questionId === questionId);
   return Boolean(answer && !answer.skipped && !answer.other && !answer.customText
     && answer.options.length === 1 && answer.options[0] === 0);
 }

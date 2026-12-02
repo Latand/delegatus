@@ -1,4 +1,5 @@
 import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { PrototypeError } from "@/lib/prototypeReview/input";
 import { redactMonitorText } from "./redact";
@@ -22,6 +23,7 @@ export interface SeatAgendaEntry {
   source_project: string;
   ref: string;
   task_id: string | null;
+  reportDigest?: string;
   text: string;
   sender: string | null;
   urgent: 0 | 1;
@@ -106,8 +108,20 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
   if (!legatus || !seat?.conversationId) return entries;
+  for (const entry of entries) {
+    if (entry.kind !== "legatus-question" || entry.task_id !== null) continue;
+    // The wake needs the issue_report show reference. Read only the option
+    // of this admitted project's round, never arbitrary form text into a wake.
+    const option = db.query<{ label: string }, [string, string, string]>(`
+      SELECT json_extract(value_json, '$.questions[0].options[0].label') AS label
+      FROM state_rows WHERE collection='seat-decisions' AND row_key=?
+        AND json_extract(value_json, '$.project')=? AND json_extract(value_json, '$.questions[0].id')=?
+    `).get(entry.ref, entry.source_project, ISSUE_REPORT_QUESTION_ID);
+    const digest = issueReportOptionDigest(option?.label);
+    if (digest) entry.reportDigest = digest;
+  }
   const recipient = seat.conversationId;
-  return entries.map(entry => entry.kind === "legatus-question" ? { ...entry, text: formPreview(entry, recipient) } : entry);
+  return entries.map(entry => entry.kind === "legatus-question" && !entry.reportDigest ? { ...entry, text: formPreview(entry, recipient) } : entry);
 }
 
 const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1
