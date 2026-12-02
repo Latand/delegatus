@@ -4906,7 +4906,9 @@ test.each([
   const generation = conversation.generations.at(-1)!;
   const key = { engine: conversation.engine, sessionId: generation.id };
   const entry = registry.readOnlySnapshot().entries[`codex:${generation.id}`]!;
-  registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(process.pid) } });
+  const liveProcess = captureProcessIdentity(process.pid);
+  const claimOwner = `structured-host:${JSON.stringify(liveProcess)}`;
+  registry.upsert({ ...entry, claimOwner, structuredHost: { ...entry.structuredHost!, process: liveProcess } });
   let missing = true;
   let republications = 0;
   let recoveries = 0;
@@ -4916,6 +4918,7 @@ test.each([
     recoveries++;
     return recoverDeadStructuredConversation(request, {
       ...dependencies, transportAvailable: () => true, park: () => null,
+      orphanStop: { signal: () => { throw new Error("republication tried to stop a live host"); } },
       spawn: async () => { spawns++; throw new Error("a live owner must not spawn a successor"); },
     });
   };
@@ -4949,6 +4952,7 @@ test.each([
     expect(republications).toBe(1);
     expect(recoveries).toBe(scenario === "unavailable" ? 1 : 0);
     expect(spawns).toBe(0);
+    expect(registry.hostEntry(key)).toMatchObject({ claimOwner, claimEpoch: entry.claimEpoch, structuredHost: { process: liveProcess } });
     if (reason) {
       expect(result).toMatchObject({ ok: false, status: 409, admission: "refused", error: expect.stringContaining(reason) });
       expect(Object.values(registry.readOnlySnapshot().heldDeliveries)).toHaveLength(0);
