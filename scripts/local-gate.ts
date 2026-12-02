@@ -19,6 +19,7 @@ import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteT
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
+import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
@@ -564,6 +565,7 @@ export function stepPasses(root: string, base: string, steps: readonly Step[], s
 
 interface RunOptions {
   root: string; deadline: PushDeadline | null; logDir: string; say?: (line: string) => void; ref?: string;
+  runnerCap?: number;
   /** The other half of publication refused; stop owned work before returning. */
   cancel?: AbortSignal;
   passes?: StepPasses;
@@ -578,6 +580,8 @@ interface RunOptions {
 export async function runSteps(mode: Mode, steps: readonly Step[], options: RunOptions): Promise<string[]> {
   const { root, deadline, logDir, prepare } = options;
   const say = options.say ?? ((line: string) => console.error(line));
+  const runnerCap = options.runnerCap ?? testRunnerCap(mode === "pre-push" ? process.env[TEST_RUNNER_CAP_ENV] : undefined);
+  const testSlots = new TestRunnerSlots(runnerCap);
   const deferred: string[] = [];
   const budget = cpuWaitBudget(process.env);
   const withBudget = (env: NodeJS.ProcessEnv) => ({ ...env, LLV_CPU_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS });
@@ -674,8 +678,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
-      // Grouped steps take their machine admission together and wait for none
-      // of each other; each writes its own log, shown when it failed.
+      // Grouped steps share machine admission and keep separate logs.
       const members = group.map(member => ({ member, log: path.join(logDir, `${member.name.replace(/[^\w.-]+/g, "-")}.log`) }));
       // A member that cannot be prepared or started stops the rest of its group,
       // and the group is reported once every member has settled: nothing a
@@ -690,9 +693,17 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         const run = (async () => {
           await predecessor;
           if (cancel.signal.aborted) return { code: null, stopped: true, ranMs: null, cancelled: true };
-          const started = Date.now();
+          let releaseTestSlots: (() => void) | undefined;
           try {
             if (options.passes?.reused(member, until + cpuInheritedWaitMs(budget.env))) return { code: 0, stopped: false, ranMs: 0 };
+            // Comparators manage file slots inside their own process. Reserve
+            // their full cap here, including the native shared-contract comparator.
+            if (comparableStep(member)) releaseTestSlots = await testSlots.acquire(runnerCap);
+            else if (member.command[1] === "test" || member.command[1] === "scripts/verify-native-codex-runtime.ts") {
+              releaseTestSlots = await testSlots.acquire(1);
+            }
+            if (cancel.signal.aborted) return { code: null, stopped: true, ranMs: null, cancelled: true };
+            const started = Date.now();
             const ready = await prepared(prepare, member, until, cancel.signal, budget.env);
             const outcome = isOutcome(ready) ? ready : await runPrepared(member, ready, log, cancel.signal);
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
@@ -704,6 +715,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             if (!outcome.stopped) say(`${mode}: ${member.name}: passed in ${seconds(Date.now() - started)}${taskPeak ? `; ${taskPeak}` : ""}`);
             return outcome;
           } catch (error) { errors.set(at, error); cancel.abort(); return null; }
+          finally { releaseTestSlots?.(); }
         })();
         if (member.lane) lanes.set(member.lane, run);
         return run;
@@ -760,6 +772,16 @@ export async function runAdmittedChecks(command: string[], root: string, env: No
       ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(deadline.at + (deadline.cpuWaitMs ?? 0)) } : {}),
       LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000, env)),
     }, Infinity, outputLog, cancel);
+    // Publication preparation captures the admitted output for the completion
+    // receipt. Forward refusals before its sandbox and log are removed.
+    if (outputLog && !outcome.cancelled && (outcome.code !== 0 || outcome.leaked)) {
+      try {
+        const output = readFileSync(outputLog, "utf8").trimEnd();
+        if (output) console.error(output);
+      } catch {
+        // A missing log cannot change the admitted check's verdict.
+      }
+    }
     if (outcome.leaked) throw new ContainmentFailed("admitted checks", outcome.leaked, outcome.cancelled);
     if (outcome.cancelled) return;
     if (outcome.stopped) throw new NoVerdict({ name: "push checks", command }, deadline ?? { startedAt: Date.now() - (outcome.ranMs ?? 0), at: Date.now() }, outcome);
@@ -896,6 +918,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const handoff = admitted || process.env.LLV_GATE_SANDBOX_RECORD
     ? readGatePlanHandoff(process.env.LLV_GATE_PLAN_HANDOFF) : undefined;
   const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
+  const runnerCap = testRunnerCap(mode === "pre-push" ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
   const graph = gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
   const steps = graph.checks.map(check => check.step);
@@ -956,6 +979,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     return;
   }
   const sandbox = createGateSandbox();
+  if (mode === "pre-push" && !admitted && !transport) {
+    console.error(`pre-push: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
+  }
   const imagePreparation = publicationPrepare && process.platform === "linux" && process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
   const peakRss = imagePreparation ? samplePublicationRss() : undefined;
   let sandboxRetained = false;
@@ -970,6 +996,11 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     };
     const prepare = async (step: Step, until: number, cancel?: AbortSignal, waitEnv = process.env) => {
       const command = [...step.command];
+      // A Cloud setup checkout may predate the cap. Require the canonical
+      // comparator to accept the cap before it starts running any files.
+      if (workerEnv.LLV_GATE_CANONICAL_COMPARATOR && ["touched tests", "Linux tests"].includes(step.name)) {
+        command.splice(2, 0, "--runner-cap", String(runnerCap), "--runner-protocol", TEST_RUNNER_PROTOCOL);
+      }
       const env: NodeJS.ProcessEnv = { ...(step.isolated || mode === "pre-push" && !["privacy", "frozen install", "supply chain"].includes(step.name)
         ? isolated : admitted ? workerEnv : process.env), LLV_CPU_WAIT_ROOTS: waitEnv.LLV_CPU_WAIT_ROOTS };
       delete env.LLV_GATE_TYPES_CHECKED;
@@ -1078,7 +1109,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
     const passes = mode === "pre-push" && !transport ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
-    const options = { root, deadline, logDir: sandbox, prepare, passes, ...(branch ? { ref: branch } : {}) };
+    const options = { root, deadline, logDir: sandbox, prepare, passes, runnerCap, ...(branch ? { ref: branch } : {}) };
     const checksStarted = performance.now();
     if (selected) {
       // The normal runner owns cleanup and records exactly this step's pass.
@@ -1133,6 +1164,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         let cloudRefusal: string | undefined;
         const cloudDeadline = deadline?.at ?? Date.now() + 15 * 60_000;
         const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
+          cappedComparator: workerSteps.some(name => name === "touched tests" || name === "Linux tests"),
           timeoutMs: Math.max(1, cloudDeadline - Date.now()) },
           new AppServerCloudTransport(config, undefined, () => {}), async () => {
             console.error("pre-push: Cloud unavailable after confirmation; running the same checks locally once");

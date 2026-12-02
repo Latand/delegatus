@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { canRunProcessFixtures, processTest } from "./local-gate-tests.fixture";
 import { Database } from "bun:sqlite";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import path from "node:path";
 import { gateTemporaryRoot, isolatedEnvironment } from "./local-gate";
 import { comparatorEnding, touchedTests } from "./local-gate-tests";
 import { fixtureCheckAdmissionEnv } from "./local-gate.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 import { CpuAdmissionQueue } from "../src/lib/runtime/cpuAdmission";
 
 const directories: string[] = [];
@@ -46,7 +48,7 @@ function fixture() {
   return { dir, env, base: git("rev-parse", "HEAD") };
 }
 
-test("nested queue waits exceed the old per-file wall cap and leave the next file its execution budget", async () => {
+processTest("nested queue waits exceed the old per-file wall cap and leave the next file its execution budget", async () => {
   const f = fixture(), repo = path.resolve(import.meta.dir, "..");
   const source = `import { expect, test } from "bun:test";
 import { CpuAdmissionQueue, cpuAdmissionFile, cpuCommandOwner } from ${JSON.stringify(path.join(repo, "src/lib/runtime/cpuAdmission.ts"))};
@@ -59,21 +61,20 @@ test("queued heavy command", async () => {
     expect(await child.exited).toBe(0);
   } finally { clearTimeout(release); queue.cancel("command:predecessor"); queue.close(); }
 }, 30000);`;
-  // Fill the head pool so its next file starts after the long admission.
-  // Two files start together and cannot detect a lost comparator credit.
-  const queued = Array.from({ length: 8 }, (_, index) => `a-${index}.test.ts`);
+  // Fill every reserved slot so the next file starts after the long admission.
+  const queued = Array.from({ length: effectiveTestRunnerCap(f.env) }, (_, index) => `a-${index}.test.ts`);
   for (const file of queued) writeFileSync(path.join(f.dir, file), source);
   const marker = path.join(f.dir, "next-file");
   writeFileSync(path.join(f.dir, "b.test.ts"), `import { test } from "bun:test"; import { writeFileSync } from "node:fs";
 test("next file", () => writeFileSync(${JSON.stringify(marker)}, "completed"));`);
   const started = Date.now();
-  const result = await touchedTests(f.dir, f.base, [...queued, "b.test.ts"], { env: { ...f.env, LLV_GATE_TEST_WORKERS: "8" }, log: () => {}, budgets: { fileMs: 4000, runMs: 8000 } });
+  const result = await touchedTests(f.dir, f.base, [...queued, "b.test.ts"], { env: f.env, log: () => {}, budgets: { fileMs: 4000, runMs: 8000 } });
   expect(Date.now() - started).toBeGreaterThan(12000);
   expect(result.introduced).toHaveLength(0);
   expect(readFileSync(marker, "utf8")).toBe("completed");
 }, 45000);
 
-test("a touched test cannot leave a synthetic stage head in its outer gate queue", async () => {
+processTest("a touched test cannot leave a synthetic stage head in its outer gate queue", async () => {
   const f = fixture(), repo = path.resolve(import.meta.dir, "..");
   const file = path.join(f.env.LLV_GATE_LOCK_DIR!, "admission.sqlite"), outer = new CpuAdmissionQueue(file);
   try {
@@ -91,7 +92,7 @@ test("synthetic workflow ticket", () => {
   } finally { outer.close(); }
 }, 30000);
 
-test("a touched test still expires when execution spends its budget without a CPU wait", async () => {
+processTest("a touched test still expires when execution spends its budget without a CPU wait", async () => {
   const f = fixture();
   writeFileSync(path.join(f.dir, "example.test.ts"), 'import { test } from "bun:test"; test("execution over budget", async () => { await Bun.sleep(5000); }, 10000);');
   const logs: string[] = [];
@@ -101,14 +102,14 @@ test("a touched test still expires when execution spends its budget without a CP
   expect(comparatorEnding(error)).toMatchObject({ code: 75, line: expect.stringContaining("budget cannot fit the longer retry") });
 }, 15000);
 
-test("the outer execution guard closes a stalled supervisor", async () => {
+processTest("the outer execution guard closes a stalled supervisor", async () => {
   const f = fixture();
   const result = spawnSync(process.execPath, [path.join(import.meta.dir, "owned-runner.ts"), "--budget", "700", process.execPath, "-e", 'process.on("SIGTERM", () => {}); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)'], { env: f.env, encoding: "utf8" });
   expect(result.status).toBe(124);
   expect(result.stderr).toContain("execution guard expired");
 }, 10000);
 
-test.skipIf(process.platform !== "linux").each(["missing", "stale"] as const)("a publication file starts once in its private home with a %s inherited binding", async binding => {
+test.skipIf(!canRunProcessFixtures || process.platform !== "linux").each(["missing", "stale"] as const)("a publication file starts once in its private home with a %s inherited binding", async binding => {
   const f = fixture(), repo = path.resolve(import.meta.dir, "..");
   f.env.LLV_TEST_STARTUP_HOME = binding === "missing" ? undefined : path.join(f.dir, "previous-home");
   const observed = path.join(f.dir, "startup.jsonl");
@@ -135,7 +136,7 @@ fs.appendFileSync(${JSON.stringify(observed)}, JSON.stringify({
   expect(starts[0]!.admitted).toBe(true);
 }, 30000);
 
-test.skipIf(process.platform !== "linux")("real admission lock timing cannot distinguish identical terminal evidence", async () => {
+test.skipIf(!canRunProcessFixtures || process.platform !== "linux")("real admission lock timing cannot distinguish identical terminal evidence", async () => {
   const f = fixture(), repo = path.resolve(import.meta.dir, "..");
   const aborting = 'throw new TypeError("startup stopped");';
   writeFileSync(path.join(f.dir, "example.test.ts"), aborting);
