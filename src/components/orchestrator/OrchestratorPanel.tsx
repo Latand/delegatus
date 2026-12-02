@@ -14,6 +14,7 @@ import {
   type LaunchDraftStorage,
 } from "@/components/draft/AgentLaunchControls";
 import { refreshRuntime } from "@/hooks/useRuntime";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import {
@@ -239,7 +240,7 @@ export function OrchestratorPanel({
       project's forms in place of the project's own. */
   legatus?: LegatusSeatSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const ownRead = useOrchestratorSeat(seatRead ? null : project, projectCwd);
   const { status, failed, refresh } = seatRead ?? ownRead;
   const liveDeputy = liveSeatDeputy(status?.deputies);
@@ -580,9 +581,13 @@ export function OrchestratorPanel({
           title={t("orchPanel.seatExpand")}
           onClick={onClose}
         >
-          <span className={`av ${seatEngine === "codex" ? "codex" : "claude"}`} aria-hidden>
-            <Bot />
-          </span>
+          {role === "legatus" ? (
+            <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={26} /></span>
+          ) : (
+            <span className={`av ${seatEngine === "codex" ? "codex" : "claude"}`} aria-hidden>
+              <Bot />
+            </span>
+          )}
           <i className={`rail-dot ${signal.tone}`} title={signal.label} data-seat-rail-state={signal.tone} />
           {unreadReply ? <i className="rail-dot unread" title={t("orchPanel.seatUnreadReply")} data-seat-unread="" /> : null}
           <span className="grow" />
@@ -601,16 +606,16 @@ export function OrchestratorPanel({
             {role === "legatus"
               ? <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={26} /></span>
               : <RoleAvatar role="orchestrator" size={26} />}
-            {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
+            {liveDeputy ? <DeputyTwin project={project} engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
           </span>
           <span className="seat-title">
             <strong>{t(seatTitleKey(project))}</strong>
             {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
             <StateBadge state={state} file={file} word />
-            {liveDeputy && !collapsed ? <SeatDeputyChip deputy={liveDeputy} /> : null}
+            {liveDeputy && !collapsed ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
           </span>
           {state.kind === "loading" || failed ? null : (
-            <PreviousSeatsControl status={status} tasks={seatTasks} compact={collapsed || placement === "side"} currentEngine={seatEngine} />
+            <PreviousSeatsControl project={project} status={status} tasks={seatTasks} compact={collapsed || placement === "side"} currentEngine={seatEngine} />
           )}
           {/* Who holds the seat and its host control: the header's second
               row, under the title, in both placements. On one row they drew
@@ -699,13 +704,13 @@ export function OrchestratorPanel({
         <RoleFrameMark role={role} />
         <span className="relative inline-flex shrink-0">
           <RoleAvatar role={role} size={28} />
-          {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={28} /> : null}
+          {liveDeputy ? <DeputyTwin project={project} engine={seatEngine ?? "claude"} avatarPx={28} /> : null}
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-body font-semibold text-primary">{t(seatTitleKey(project))}</span>
           <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
         </span>
-        {liveDeputy ? <SeatDeputyChip deputy={liveDeputy} /> : null}
+        {liveDeputy ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
         <StateBadge state={state} file={file} />
         {reportsToggle}
         <button
@@ -797,8 +802,8 @@ export function OrchestratorPanel({
               a retry and once without, so the draft's own block is the one. */}
           {/* Decisions wait and the column is out of sight: one line says so and opens it. */}
           {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} /> : null}
-          {state.transition && !rotating ? <TransitionBanner transition={state.transition} /> : null}
-          {state.rotation ? <RotationBanner rotation={state.rotation} /> : null}
+          {state.transition && !rotating ? <TransitionBanner project={project} transition={state.transition} /> : null}
+          {state.rotation ? <RotationBanner project={project} rotation={state.rotation} /> : null}
           {telegramLine ? (
             <p className="shrink-0 border-b border-border bg-warning-soft px-3 py-1.5 text-ui text-warning" role="status" data-orchestrator-telegram={incumbent?.telegram ?? undefined}>
               {telegramLine}
@@ -891,6 +896,7 @@ export function OrchestratorPanel({
         </div>
       ) : (
         <OrchestratorDraft
+          owner={project}
           mode="create"
           project={project}
           state={state}
@@ -947,7 +953,7 @@ function RotateDraft({
   status: OrchestratorSeatStatus | null;
   onCancel: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [formError, setFormError] = useState<string | null>(null);
   /* The text starts from the CURRENT default when the incumbent's mandate is
      based on an older version (#1452) — a seat created under v3 used to rotate
@@ -1010,6 +1016,7 @@ function RotateDraft({
 
   return (
     <OrchestratorDraft
+      owner={project}
       mode="rotate"
       state={state}
       mandate={mandate}
@@ -1037,6 +1044,7 @@ function RotateDraft({
  * screen — and a rotation that fails behaves exactly like a create that fails.
  */
 function OrchestratorDraft({
+  owner,
   mode,
   project,
   state,
@@ -1054,6 +1062,8 @@ function OrchestratorDraft({
   onConfirm,
   onCancel,
 }: {
+  /** The project whose seat this draft is for: the words naming its holder follow it. */
+  owner: string;
   mode: "create" | "rotate";
   /** Set on the create draft: the setup guide's hand-off reveals its launch choices. */
   project?: string;
@@ -1076,7 +1086,7 @@ function OrchestratorDraft({
   onConfirm: () => void;
   onCancel?: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(owner);
   const errored = state.kind === "intent-error";
   const rotate = mode === "rotate";
   /* A cause with a plain sentence replaces the recorded text and the hint. */
@@ -1448,8 +1458,8 @@ function StateBadge({ state, file, word = false }: { state: OrchestratorPanelSta
   );
 }
 
-function TransitionBanner({ transition }: { transition: SeatTransition }) {
-  const { t } = useLocale();
+function TransitionBanner({ project, transition }: { project: string; transition: SeatTransition }) {
+  const { t } = useSeatLocale(project);
   if (transition.kind === "creating") {
     return (
       <p className="flex shrink-0 items-center gap-1.5 border-b border-border bg-accent-soft px-3 py-1.5 text-ui text-accent" role="status">
@@ -1480,8 +1490,8 @@ function TransitionBanner({ transition }: { transition: SeatTransition }) {
  * the Rotate button acts when the operator presses it. Automatic rotation
  * belongs to the opted-in seat tick controller.
  */
-function RotationBanner({ rotation }: { rotation: RotationHint }) {
-  const { t, locale } = useLocale();
+function RotationBanner({ project, rotation }: { project: string; rotation: RotationHint }) {
+  const { t, locale } = useSeatLocale(project);
   const lines = rotationBannerLines(t, locale, rotation);
   return (
     <div className="shrink-0 border-b border-warning/45 bg-warning-soft px-3 py-1.5" role="status" data-orchestrator-rotation={rotation.level}>

@@ -1,11 +1,11 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { useModalLayer } from "@/components/modalLayer";
-import { useLocale } from "@/lib/i18n";
 
 import { SeatTickActions, SeatTickBody, useSeatTickDraft } from "./SeatTickBody";
 import { onSeatTickPanelRequest, takePendingSeatTickPanel } from "./openSeatTick";
@@ -35,7 +35,7 @@ import { Z } from "@/components/layers";
 const POPOVER_WIDTH = 320;
 
 export function SeatTickChip({ project, projectName, className = "" }: { project: string; projectName: string; className?: string }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   /* WHICH project's popover is open, rather than whether one is: a project
      switch under an open popover would otherwise leave it describing the
      previous project's tick for a round-trip, and this closes it in render. */
@@ -107,7 +107,7 @@ function SeatTickPopover({ anchorRef, project, projectName, read, onClose }: {
   read: SeatTickSettingsRead;
   onClose: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const rootRef = useRef<HTMLDivElement>(null);
   const state = useSeatTickDraft(read);
   /* `onScreen` is consumed, not dropped (`SpeakAlert`'s reason, #1030): this

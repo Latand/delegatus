@@ -1,5 +1,5 @@
 import { translate } from "@/lib/i18n/core";
-import { reasonLine } from "./decision";
+import { decisionLine, reasonLine } from "./decision";
 import { needsYouRowText } from "./needsYouPanel";
 import { conversationOperatorAsk } from "./operatorAsk";
 import { expect, test } from "bun:test";
@@ -125,6 +125,23 @@ test("a question from Legatus's own seat wears Legatus, and a project seat's kee
   expect(needsYouEntryRole(update("legatus:install-a"), PIPELINES)).toBe("legatus");
   expect(needsYouEntryRole(update("alpha"), PIPELINES)).toBe("orchestrator");
 });
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the words of Legatus's wait name Legatus on the row and the toast, a project seat's name its orchestrator (${locale})`, () => {
+    const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(locale, key, params);
+    const asks = { bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }], bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" } };
+    const seated = { durableLineage: { kind: "spawn", role: "orchestrator", parentConversationId: null, reviewsConversationId: null, memberships: [] } };
+    const legatus = file("/legatus-seat", "legatus:install-a", { ...asks, ...seated } as unknown as Partial<FileEntry>);
+    const queue = buildNeedsYouQueue([...FILES, legatus], PIPELINES, NOW, []);
+    const row = (id: string) => needsYouRowText(t, queue.find((entry) => entry.id === id)!);
+    expect(row("ask-legatus").line).toBe(translate(locale, "legatus.form.needs.ask.decision"));
+    expect(row("ask-1").line).toBe(translate(locale, "needs.ask.decision"));
+    const toast = decisionLine(t, legatus, NOW)!;
+    expect(toast).toBe(`${translate(locale, "legatus.form.status.awaitingDecision")} · ${translate(locale, "legatus.title")}`);
+    const project = decisionLine(t, file("/atlas-seat", "atlas", { ...asks, ...seated } as unknown as Partial<FileEntry>), NOW)!;
+    expect(project).toBe(`${translate(locale, "status.awaitingDecision")} · ${translate(locale, "roleCopy.orchestrator.name")}`);
+  });
+}
 
 test("«Dismiss» names exactly what the row drew: a report by seq, a conversation by its reason, a lane by its movement", () => {
   const byId = new Map(QUEUE.map((entry) => [entry.id, entry] as const));

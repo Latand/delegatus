@@ -8,6 +8,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { buildBranchGroups } from "@/components/projectModel";
+import { setLocale, translate } from "@/lib/i18n";
 
 /*
  * The phone's CONVERSATION SCREEN (docs/design/mobile-v2/README.md §3.2, §3.3,
@@ -174,7 +175,7 @@ const pipeline = {
 /** Hand-off drafts the screen asked the board for, by conversation path. */
 const handoffs: string[] = [];
 
-function mount(nav: MobileNav, files: FileEntry[], focus: string | null, pipelines: Pipeline[] = [], boardTasks: BoardTask[] = [], onOpenTask?: (task: BoardTask) => void, grouped = false): void {
+function mount(nav: MobileNav, files: FileEntry[], focus: string | null, pipelines: Pipeline[] = [], boardTasks: BoardTask[] = [], onOpenTask?: (task: BoardTask) => void, grouped = false, project = "demo"): void {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
@@ -182,8 +183,8 @@ function mount(nav: MobileNav, files: FileEntry[], focus: string | null, pipelin
   flushSync(() => root.render(
     <MobileNavContext.Provider value={nav}>
       <MobileFocusView
-        project="demo"
-        projectName="atlas"
+        project={project}
+        projectName={project === "demo" ? "atlas" : "Legatus"}
         groups={grouped ? buildBranchGroups(files, "demo") : []}
         manual={files}
         files={files}
@@ -742,28 +743,91 @@ test("the seat's conversation names the role without the account tag, asks what 
   }
 });
 
-test("Legatus's own seat conversation is named and drawn as Legatus on the phone, never as the orchestrator", async () => {
-  const seatFile = entry({ path: "/legatus.jsonl", title: "Watch every seat", conversationId: "conv-legatus", activity: "idle", project: "legatus:install-1", mtime: Math.floor(Date.now() / 1000) - 30 });
+/** Everything a person reads or hears from the page: text, accessible names, tooltips and placeholders. */
+const spoken = () => {
+  const body = dom.document.body as unknown as HTMLElement;
+  const named = [...body.querySelectorAll("[aria-label],[title],[placeholder]")]
+    .flatMap((node) => ["aria-label", "title", "placeholder"].map((name) => node.getAttribute(name) ?? ""));
+  return [body.textContent ?? "", ...named].join("\n");
+};
+
+/** Opens the conversation of the seat of `project`, then its ⋯ menu. */
+async function openSeatMenu(project: string): Promise<HTMLButtonElement> {
+  const seatFile = entry({ path: "/holder.jsonl", title: "Watch every seat", conversationId: "conv-holder", activity: "idle", project, mtime: Math.floor(Date.now() / 1000) - 30 });
   seatBody = {
     seat: {
-      project: "legatus:install-1", seatEpoch: 1, conversationId: "conv-legatus", path: seatFile.path,
-      mandate: "Coordinate the seats.", promptVersion: 3, predecessorConversationId: null, state: "active",
-      intent: { clientRequestId: "legatus-req-1", mode: "spawn", launchId: null, error: null },
+      project, seatEpoch: 2, conversationId: "conv-holder", path: seatFile.path,
+      mandate: "Coordinate the seats.", promptVersion: 3, predecessorConversationId: "conv-before", state: "active",
+      intent: { clientRequestId: "holder-req-1", mode: "spawn", launchId: null, error: null },
       designatedAt: "2026-09-01T10:00:00.000Z", activatedAt: "2026-09-01T10:00:02.000Z",
     },
     pending: null,
     exists: true,
+    previous: [{ conversationId: "conv-before", path: null, title: null, engine: "claude", heldFrom: "2026-08-30T10:00:00.000Z", heldTo: "2026-09-01T10:00:00.000Z", taskId: null, hasNotes: false }],
   };
   const { host } = browser();
   const nav = createMobileNav(host);
   detach = nav.attach();
-  mount(nav, [seatFile, sibling], seatFile.path);
+  /* The dashboard that draws a conversation is its own project's. */
+  mount(nav, [seatFile, { ...sibling, project }], seatFile.path, [], [], undefined, false, project);
   await settle();
   await settle();
+  flushSync(() => (dom.document.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLButtonElement).click());
+  await settle();
+  return dom.document.querySelector('[data-testid="mobile-menu-seat"]') as unknown as HTMLButtonElement;
+}
+
+test("Legatus's own seat conversation is named and drawn as Legatus on the phone, never as the orchestrator", async () => {
+  await openSeatMenu("legatus:install-1");
   expect(barTitle()).toBe("Legatus");
   expect(bar().querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
   expect(dom.document.querySelector('[data-role-host="phone"]')!.getAttribute("data-role")).toBe("legatus");
 });
+
+for (const locale of ["en", "uk"] as const) {
+  test(`Legatus's ⋯ menu, seat sheet and previous seats name Legatus (${locale})`, async () => {
+    setLocale(locale);
+    try {
+      const row = await openSeatMenu("legatus:install-1");
+      expect(dom.document.querySelector('[data-mobile2-sheet="menu"] h2')!.textContent).toBe(translate(locale, "legatus.title"));
+      expect(row.textContent).toBe(locale === "uk" ? "Місце Легата" : "Legatus seat");
+      expect(row.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+      expect(spoken()).not.toMatch(/orchestrator|оркестр/i);
+      flushSync(() => row.click());
+      await settle();
+      await settle();
+      const sheet = dom.document.querySelector('[data-mobile2-sheet="seat"]') as unknown as HTMLElement;
+      expect(sheet.textContent).toContain(translate(locale, "legatus.title"));
+      expect(sheet.textContent).toContain(locale === "uk" ? "Попередні легати" : "Previous Legatus seats");
+      expect(spoken()).not.toMatch(/orchestrator|оркестр/i);
+      flushSync(() => (sheet.querySelector("[data-mobile-previous-seats]") as HTMLButtonElement).click());
+      await settle();
+      expect(dom.document.querySelector("[data-mobile-previous-list]")).not.toBeNull();
+      expect(spoken()).not.toMatch(/orchestrator|оркестр/i);
+    } finally {
+      setLocale("en");
+    }
+  });
+
+  test(`a project seat's menu row and sheet keep the orchestrator's words (${locale})`, async () => {
+    setLocale(locale);
+    try {
+      const row = await openSeatMenu("demo");
+      /* A project seat's menu keeps the conversation's own title. */
+      expect(dom.document.querySelector('[data-mobile2-sheet="menu"] h2')!.textContent).toBe("Watch every seat");
+      expect(row.textContent).toBe(translate(locale, "mobile2.chat.menuSeat"));
+      expect(row.querySelector("img[data-role-avatar]")).toBeNull();
+      flushSync(() => row.click());
+      await settle();
+      await settle();
+      const sheet = dom.document.querySelector('[data-mobile2-sheet="seat"]') as unknown as HTMLElement;
+      expect(sheet.textContent).toContain(translate(locale, "mobile2.seat.sheetTitle", { project: "atlas" }));
+      expect(sheet.textContent).toContain(translate(locale, "orchPanel.previousSeats"));
+    } finally {
+      setLocale("en");
+    }
+  });
+}
 
 test("a conversation that is not the seat keeps its own title and account tag", async () => {
   const { browserHost } = { browserHost: browser() };

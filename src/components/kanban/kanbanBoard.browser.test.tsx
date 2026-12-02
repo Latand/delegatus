@@ -40911,6 +40911,144 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 600_000);
+
+  /*
+   * The surfaces that name a seat's holder, on Legatus's seat and beside a
+   * project's own, at 1440 and 900 px, uk and en, light and dark, over
+   * `needsYouPanel.fixture.tsx?legatus=normal&legatusRotated=1`: the rotated,
+   * finished seat's header and its previous-seats popover, the tick's panel, the report log, the
+   * conversation opened from a report's author with the board and reader it
+   * opens on, the dock (`legatusSurface=dock`) and two received messages
+   * (`legatusSurface=feed`). Each is read before it is shot: a Legatus surface
+   * says no «orchestrator», a project's keeps its words and its headset.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/surfaces/` with `readings-surfaces.json`.
+   */
+  browserTest("every surface that names the seat's holder, Legatus's and a project's, two widths, both languages and themes", async () => {
+    const out = path.join(OUT, "surfaces");
+    const work = path.resolve(".artifacts/legatus-surfaces-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    /* What a person reads or hears under `scope`: text, accessible names and tooltips. */
+    const said = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(scope)].flatMap((root) => [
+      (root as HTMLElement).innerText,
+      ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""]),
+    ]).filter(Boolean).join(" | "), scope);
+    const avatars = (page: Page, scope: string) => page.evaluate((scope) => [...new Set([...document.querySelectorAll(scope)].flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))], scope);
+    const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+    try {
+      for (const width of [1440, 900] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `${width}-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string, ready: string) => {
+          const opened = await openFixture(browser, `${server.base}?lang=${lang}&${query}`, { width, height: 900 }, theme, lang, "reduce");
+          await opened.page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await opened.page.addStyleTag({ content: roleAvatarDarkCss() });
+          await opened.page.waitForSelector(ready, { timeout: 20_000 });
+          await opened.page.waitForTimeout(700);
+          return opened;
+        };
+        /* A Legatus surface: read it, refuse the orchestrator's word, and shoot it. */
+        const legatus = async (page: Page, frame: string, scope: string, shoot: () => Promise<unknown>, helmet = true) => {
+          const text = await said(page, scope);
+          const drawn = await avatars(page, scope);
+          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          readings[`${base}-${frame}`] = { text: text.slice(0, 1200), avatars: drawn, sideways };
+          if (!text) fail(frame, `nothing drawn under ${scope}`);
+          const found = text.match(new RegExp(`.{0,60}(${ORCHESTRATOR_WORD.source}).{0,60}`, "i"));
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (helmet && (!drawn.includes("legatus") || drawn.includes("orchestrator"))) fail(frame, `draws ${JSON.stringify(drawn)}`);
+          if (sideways > 0) fail(frame, `scrolls ${sideways}px sideways`);
+          await shoot();
+        };
+        const shot = (page: Page, frame: string) => () => page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2", "[data-attention-count]");
+        try {
+          const page = screen.page;
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-previous-seats]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "seat", "[data-legatus-seat] .seat-head, [data-legatus-seat] [data-orchestrator-panel] [role='status']", shot(page, "seat"));
+          const head = await page.evaluate(() => {
+            const header = document.querySelector("[data-legatus-seat] .seat-head") as HTMLElement;
+            const control = header.querySelector("[data-previous-seats]") as HTMLElement;
+            const range = document.createRange();
+            const word = control.querySelector(".word");
+            if (word) range.selectNodeContents(word);
+            return { height: Math.round(header.getBoundingClientRect().height), previous: word?.textContent ?? control.getAttribute("aria-label"),
+              cut: word ? Math.round((range.getBoundingClientRect().width - word.getBoundingClientRect().width) * 10) / 10 : 0 };
+          });
+          readings[`${base}-seat-head`] = head;
+          if (head.cut > 0.5) fail("seat", `«${head.previous}» is cut by ${head.cut} px`);
+          await page.click("[data-legatus-seat] [data-previous-seats]");
+          await page.waitForSelector("[data-previous-seats-popover]", { timeout: 10_000 });
+          await legatus(page, "previous-seats", "[data-previous-seats-popover]", shot(page, "previous-seats"), false);
+          await page.keyboard.press("Escape");
+          await page.click("[data-legatus-seat] .seat-head [data-seat-tick-chip]");
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          await page.keyboard.press("Escape");
+          await page.waitForSelector("[data-seat-tick-popover]", { state: "detached", timeout: 10_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="reports"]');
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "reports", "[data-legatus-column] [data-report-log]", shot(page, "reports"), false);
+          const authors = await page.evaluate(() => [...document.querySelectorAll("[data-legatus-column] [data-report-author]")].map((node) => node.textContent));
+          if (!authors.length || authors.some((author) => author !== name)) fail("reports", `signed ${JSON.stringify(authors)}`);
+          /* A report's author opens Legatus's own conversation: the board and reader it opens on. */
+          await page.locator('[data-legatus-column] [data-report-link="author"]').first().click();
+          await page.waitForSelector("[data-legatus-screen]", { state: "detached", timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(1_800);
+          const opened = await page.evaluate(() => ({
+            hash: location.hash,
+            hosts: [...document.querySelectorAll<HTMLElement>("[data-role-host]")].map((host) => `${host.getAttribute("data-role-host")}:${host.getAttribute("data-role")}`),
+          }));
+          readings[`${base}-opened-hosts`] = opened;
+          if (!opened.hosts.length || opened.hosts.some((host) => host.endsWith(":orchestrator"))) fail("opened", `framed ${JSON.stringify(opened)}`);
+          /* Its chrome: the open-agents list, the reader's head and the bar's seat toggle. The feed's own words are the transcript's. */
+          await legatus(page, "opened", "[data-agent-window] .aw-list, [data-agent-window] .conv-head, [data-bar-group='panels']", shot(page, "opened"));
+          if (screen.pageErrors.length) fail("screen", `page errors ${screen.pageErrors.join("; ")}`);
+        } finally { await screen.context.close(); }
+
+        const dock = await open("legatus=normal&legatusRotated=1&legatusSurface=dock", "[data-legatus-surface] [data-orchestrator-conversation]");
+        try {
+          await legatus(dock.page, "dock", "[data-seat-head='dock'], [data-legatus-surface] [data-orchestrator-incumbent], [data-legatus-surface] [role='status']", shot(dock.page, "dock"));
+          if (dock.pageErrors.length) fail("dock", `page errors ${dock.pageErrors.join("; ")}`);
+        } finally { await dock.context.close(); }
+
+        const projectDock = await open("legatus=normal&legatusSurface=dock-project", "[data-legatus-surface] [data-seat-head='dock'] img[data-role-avatar]");
+        try {
+          const text = await said(projectDock.page, "[data-seat-head='dock']");
+          const drawn = await avatars(projectDock.page, "[data-seat-head='dock']");
+          readings[`${base}-dock-project`] = { text, avatars: drawn };
+          if (!text.includes(translate(lang, "orchPanel.title")) || drawn.join() !== "orchestrator") fail("dock-project", `reads ${text} and draws ${drawn}`);
+          await shot(projectDock.page, "dock-project")();
+        } finally { await projectDock.context.close(); }
+
+        const feed = await open("legatus=normal&legatusSurface=feed", "[data-legatus-surface='feed'] [data-agent-author]");
+        try {
+          await legatus(feed.page, "message", "[data-from='legatus']", shot(feed.page, "message"));
+          const authors = await feed.page.evaluate(() => [...document.querySelectorAll("[data-agent-author]")].map((node) => node.textContent?.trim()));
+          const drawn = await avatars(feed.page, "[data-from='orchestrator']");
+          if (authors.join("|") !== `${name}|${translate(lang, "render.senderRoleOrchestrator")}` || drawn.join() !== "orchestrator") fail("message", `authors ${authors.join("|")}, the project's draws ${drawn}`);
+        } finally { await feed.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
 });
 
 describe("Celestia clone creation in the relay card", () => {

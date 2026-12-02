@@ -1,5 +1,6 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -143,7 +144,7 @@ function LegatusWorkers({ workers, desktop = false }: { workers: { running: numb
 
 /** The phone card's one facts row: the tick's schedule, the engine, the machine's workers. */
 function LegatusFacts({ project, now, engine, workers }: { project: string; now: number; engine: string | null; workers: { running: number; limit: number } | null }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const tick = useSeatTickSettings(project, true, "summary");
   const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
   return (

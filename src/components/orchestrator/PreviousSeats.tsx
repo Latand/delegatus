@@ -7,8 +7,8 @@ import { createPortal } from "react-dom";
 import { EngineMark } from "@/components/EngineMark";
 import { KanbanPopover } from "@/components/kanban/kanbanMenus";
 import { MobileSheetRow } from "@/components/mobile/MobileSheet";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
-import { seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import type { OrchestratorSeatStatus } from "./seatState";
@@ -157,7 +157,9 @@ export function rowHasNotes(row: SeatListRow, tasks: readonly Pick<BoardTask, "i
  * The seat head's control and its popover. `compact` is the collapsed strip's
  * form: the icon and the count only.
  */
-export function PreviousSeatsControl({ status, tasks, compact = false, currentEngine = null, onOpenConversation }: {
+export function PreviousSeatsControl({ project, status, tasks, compact = false, currentEngine = null, onOpenConversation }: {
+  /** The project whose seat this is: the words naming its holders follow it. */
+  project: string;
   status: OrchestratorSeatStatus | null;
   /** The live seat's engine, as its conversation reports it. */
   currentEngine?: string | null;
@@ -167,7 +169,7 @@ export function PreviousSeatsControl({ status, tasks, compact = false, currentEn
   /** Opens a conversation; the `#c=` link by default. */
   onOpenConversation?: (conversationId: string) => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const rows = seatListRows(status, tasks, currentEngine);
   const previous = rows.filter((row) => !row.current).length;
@@ -197,6 +199,7 @@ export function PreviousSeatsControl({ status, tasks, compact = false, currentEn
       </button>
       {anchor ? (
         <PreviousSeatsPopover
+          project={project}
           anchor={anchor}
           rows={rows}
           tasks={tasks}
@@ -212,7 +215,8 @@ export function PreviousSeatsControl({ status, tasks, compact = false, currentEn
   );
 }
 
-export function PreviousSeatsPopover({ anchor, rows, tasks, title, onClose, onOpenConversation }: {
+export function PreviousSeatsPopover({ project, anchor, rows, tasks, title, onClose, onOpenConversation }: {
+  project: string;
   anchor: HTMLElement;
   rows: readonly SeatListRow[];
   tasks?: readonly Pick<BoardTask, "id" | "details">[];
@@ -220,7 +224,7 @@ export function PreviousSeatsPopover({ anchor, rows, tasks, title, onClose, onOp
   onClose: (refocus: boolean) => void;
   onOpenConversation?: (conversationId: string) => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [openNotes, setOpenNotes] = useState<string | null>(null);
   /* Portalled to the board root: the page region is a size container, which
      would make a fixed popover inside it position against the region instead
@@ -231,6 +235,7 @@ export function PreviousSeatsPopover({ anchor, rows, tasks, title, onClose, onOp
   const previous = rows.filter((row) => !row.current);
   const renderRow = (row: SeatListRow) => (
     <SeatRow
+      project={project}
       key={row.conversationId}
       row={row}
       tasks={tasks}
@@ -264,7 +269,8 @@ export function PreviousSeatsPopover({ anchor, rows, tasks, title, onClose, onOp
   );
 }
 
-function SeatRow({ row, tasks, notesOpen, onToggleNotes, onOpen, openByLink }: {
+function SeatRow({ project, row, tasks, notesOpen, onToggleNotes, onOpen, openByLink }: {
+  project: string;
   row: SeatListRow;
   tasks?: readonly Pick<BoardTask, "id" | "details">[];
   notesOpen: boolean;
@@ -272,7 +278,7 @@ function SeatRow({ row, tasks, notesOpen, onToggleNotes, onOpen, openByLink }: {
   onOpen: () => void;
   openByLink: boolean;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(project);
   const notes = useSeatNotes(row.taskId, tasks, notesOpen);
   /* An on-demand read can land empty after the answer said the task had notes
      (it was edited in between). The control then stays for as long as its row
@@ -327,8 +333,8 @@ function SeatRow({ row, tasks, notesOpen, onToggleNotes, onOpen, openByLink }: {
 /** The seat sheet's row, under the tick row and drawn the same way:
     «Previous seats 2 ›», or «Seat notes ›» while the live seat is the only one
     and keeps a task for its notes. Absent when there is neither. */
-export function MobilePreviousSeatsRow({ status, onOpen }: { status: OrchestratorSeatStatus | null; onOpen: () => void }) {
-  const { t } = useLocale();
+export function MobilePreviousSeatsRow({ project, status, onOpen }: { project: string; status: OrchestratorSeatStatus | null; onOpen: () => void }) {
+  const { t } = useSeatLocale(project);
   const rows = seatListRows(status);
   const count = rows.filter((row) => !row.current).length;
   const notesOnly = count === 0 && rows.some((row) => row.current && rowHasNotes(row, undefined));
@@ -356,13 +362,14 @@ export function MobilePreviousSeatsRow({ status, onOpen }: { status: Orchestrato
  * «Current», then the previous ones, as the same two-line rows at 56 px, and
  * a row's notes as a sub-screen. `onBack` returns to the seat.
  */
-export function MobilePreviousSeatsScreen({ status, currentEngine = null, onBack }: {
+export function MobilePreviousSeatsScreen({ project, status, currentEngine = null, onBack }: {
+  project: string;
   status: OrchestratorSeatStatus | null;
   /** The live seat's engine, as its conversation reports it. */
   currentEngine?: string | null;
   onBack: () => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(project);
   const [notesFor, setNotesFor] = useState<SeatListRow | null>(null);
   const rows = seatListRows(status, [], currentEngine);
   const current = rows.filter((row) => row.current);
@@ -415,7 +422,7 @@ export function MobilePreviousSeatsScreen({ status, currentEngine = null, onBack
     <div className="flex flex-col" data-mobile-previous-list="">
       {/* Back to the seat sheet, named for it: «Current» here would read as
           a link to the live seat, which the list itself carries. */}
-      {back(t(seatTitleKey(status?.seat?.project ?? status?.pending?.project)), onBack)}
+      {back(t("orchPanel.title"), onBack)}
       {current.length ? (
         <>
           <p className="pb-1 pt-2 text-label font-semibold text-muted">{t("orchPanel.seatCurrent")}</p>

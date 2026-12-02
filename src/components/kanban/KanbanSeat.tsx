@@ -6,7 +6,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, 
 import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
 import { seatGrowth } from "@/lib/composerScroll";
 import { observeSeatGrowthInputs } from "./seatGrowthInputs";
-import { useLocale } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -64,7 +64,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   /** The Legatus screen's seat: its title, the lines under its header and its cross-project column. */
   legatus?: LegatusSeatSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const seat = useKanbanSeat(project);
   /* The board's agent window, where the head's expand button opens the seat's conversation. */
   const openInWindow = useContext(AgentWindowOpener);

@@ -8484,6 +8484,150 @@ describe("Legatus identity on the phone (slice 14a)", () => {
       if (failures.length) throw new Error(failures.join("\n"));
     } finally { await browser.close(); server.stop(); }
   }, 600_000);
+
+  /*
+   * The phone's surfaces that name a seat's holder, on Legatus's rotated,
+   * finished seat (`legatus=normal&legatusRotated=1`) and on a project's own, at
+   * 390 px, uk and en, light and dark: the seat card, the seat sheet, its tick
+   * sheet and its previous seats, the conversation's ⋯ menu and the sheet it opens, the
+   * report log. A Legatus surface says no «orchestrator»; the
+   * project's keeps its words and the bot glyph. The desktop's widths are the
+   * kanban driver's.
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/phone/` with `readings-phone-surfaces.json`.
+   */
+  browserTest("the phone's seat card, seat sheet, previous seats, ⋯ menu and reports name the seat's holder", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity", "phone");
+    const bundle = path.resolve(".artifacts/legatus-surfaces-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `390-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string) => {
+          const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-US" });
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${server.base}?lang=${lang}&${query}`);
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          return { context, page, pageErrors };
+        };
+        /* What a person reads or hears under `scope`, the drawings in it, and what leaves the screen sideways. */
+        const read = async (page: Page, frame: string, scope: string) => {
+          const reading = await page.evaluate((scope) => {
+            const roots = [...document.querySelectorAll<HTMLElement>(scope)];
+            return {
+              text: roots.flatMap((root) => [root.innerText, ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""])]).filter(Boolean).join(" | "),
+              avatars: [...new Set(roots.flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))],
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          }, scope);
+          readings[`${base}-${frame}`] = { ...reading, text: reading.text.slice(0, 1200) };
+          if (!reading.text) fail(frame, `nothing drawn under ${scope}`);
+          if (reading.sideways > 0) fail(frame, `scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+          return reading;
+        };
+        const legatus = async (page: Page, frame: string, scope: string) => {
+          const reading = await read(page, frame, scope);
+          const found = reading.text.match(/.{0,60}(orchestrator|оркестр).{0,60}/i);
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (reading.avatars.includes("orchestrator")) fail(frame, `draws ${JSON.stringify(reading.avatars)}`);
+          return reading;
+        };
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2");
+        try {
+          const page = screen.page;
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-controls]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "rotated-card", "[data-legatus-screen] [data-mobile2-seat-card]");
+          await page.locator('[data-legatus-column] [data-decision-tab="reports"]').click();
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.locator("[data-legatus-column]").evaluate((column) => column.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await legatus(page, "rotated-reports", "[data-legatus-column] [data-report-log]");
+          await page.locator("[data-mobile2-seat-controls]").evaluate((control) => control.scrollIntoView({ block: "center" }));
+          await page.click("[data-mobile2-seat-controls]");
+          await page.waitForSelector('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]', { timeout: 10_000 });
+          await page.waitForTimeout(500);
+          const sheet = await legatus(page, "rotated-seat-sheet", '[data-mobile2-sheet="seat"]');
+          if (!sheet.text.includes(name)) fail("rotated-seat-sheet", `no «${name}»`);
+          await page.click('[data-mobile2-sheet="seat"] [data-mobile2-open="tick"]');
+          await page.waitForSelector('[data-mobile2-sheet="tick"] [data-seat-tick-status]', { timeout: 10_000 });
+          await page.waitForTimeout(500);
+          await legatus(page, "rotated-tick-sheet", '[data-mobile2-sheet="tick"]');
+          await page.click('[data-mobile2-sheet="tick"] [data-mobile2-close]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]', { timeout: 10_000 });
+          await page.click('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]');
+          await page.waitForSelector("[data-mobile-previous-list]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "rotated-previous-seats", '[data-mobile2-sheet="seat"]');
+          if (screen.pageErrors.length) fail("screen", screen.pageErrors.join("; "));
+        } finally { await screen.context.close(); }
+
+        const chat = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2");
+        try {
+          const page = chat.page;
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction((title) => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === title, name, { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="menu"]');
+          await page.waitForSelector('[data-testid="mobile-menu-seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          const heading = await page.locator('[data-mobile2-sheet="menu"] h2').textContent();
+          if (heading !== name) fail("menu", `the menu is headed «${heading}»`);
+          const row = await legatus(page, "menu", '[data-testid="mobile-menu-seat"]');
+          if (row.avatars.join() !== "legatus") fail("menu", `the row draws ${JSON.stringify(row.avatars)}`);
+          const box = await page.locator('[data-testid="mobile-menu-seat"]').boundingBox();
+          if (!box || box.height < 44) fail("menu", `the row is ${box?.height} px tall`);
+          await page.click('[data-testid="mobile-menu-seat"]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(600);
+          await legatus(page, "menu-seat-sheet", '[data-mobile2-sheet="seat"], [data-mobile2-bar]');
+          if (chat.pageErrors.length) fail("chat", chat.pageErrors.join("; "));
+        } finally { await chat.context.close(); }
+
+        const project = await open("scenario=forms&forms=2");
+        try {
+          const page = project.page;
+          await page.waitForSelector("[data-mobile2-seat-card] [data-mobile2-seat-open]", { timeout: 20_000 });
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction((title) => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === title, translate(lang, "orchPanel.title"), { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          await page.click('[data-mobile2-open="menu"]');
+          await page.waitForSelector('[data-testid="mobile-menu-seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          const row = await read(page, "project-menu", '[data-testid="mobile-menu-seat"]');
+          if (!row.text.includes(translate(lang, "mobile2.chat.menuSeat")) || row.avatars.length) fail("project-menu", `the row ${JSON.stringify(row)}`);
+          await page.click('[data-testid="mobile-menu-seat"]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(600);
+          const sheet = await read(page, "project-seat-sheet", '[data-mobile2-sheet="seat"]');
+          if (!sheet.text.includes(translate(lang, "mobile2.seat.sheetTitle", { project: "delegatus" }))) fail("project-seat-sheet", `the sheet ${sheet.text.slice(0, 200)}`);
+          if (project.pageErrors.length) fail("project", project.pageErrors.join("; "));
+        } finally { await project.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
 });
 
 describe("Legatus screen on the phone", () => {

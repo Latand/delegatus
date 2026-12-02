@@ -5,6 +5,7 @@ import { drawnLaneMovement, laneStoppedSinceMs } from "@/lib/pipelines/laneMovem
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { conversationFrameRole, seatRole, type FrameRole } from "@/lib/roleFrames";
+import { seatTranslator } from "@/lib/seatWords";
 
 import { attentionEntryProject, type MobileAttentionEntry } from "./attentionQueue";
 import { cleanTitle } from "../utils";
@@ -162,7 +163,7 @@ export function needsYouEntryAsk(t: TFunction, entry: MobileAttentionEntry): Ope
   if (entry.kind === "secret-request") return { question: null, options: [], recommended: null, sentence: t("secretRequest.attention") };
   if (entry.kind === "update") return { question: null, options: [], recommended: null, sentence: t("selfUpdate.auto.decision.body") };
   return entry.kind === "conversation"
-    ? conversationOperatorAsk(t, entry.item.reason, entry.item.file)
+    ? conversationOperatorAsk(seatTranslator(t, entry.item.project), entry.item.reason, entry.item.file)
     : laneOperatorAsk(t, entry.row.pipeline);
 }
 
@@ -182,6 +183,6 @@ export function needsYouRowText(t: TFunction, entry: MobileAttentionEntry): Need
   if (entry.kind === "secret-request") return { title: entry.notice.target, line: sentence, label: t("secretRequest.kind"), ...ask };
   if (entry.kind === "update") return { title: t("selfUpdate.auto.decision.title"), line: sentence, label: t("selfUpdate.auto.decision.title"), ...ask };
   return entry.kind === "conversation"
-    ? { title: entry.item.reason.report?.body || cleanTitle(entry.item.file.title, 90), line: sentence, label: reasonLine(t, entry.item.reason), ...ask }
+    ? { title: entry.item.reason.report?.body || cleanTitle(entry.item.file.title, 90), line: sentence, label: reasonLine(seatTranslator(t, entry.item.project), entry.item.reason), ...ask }
     : { title: entry.row.task, line: sentence, label: needsYouLaneLine(t, entry.row.pipeline), ...ask };
 }
