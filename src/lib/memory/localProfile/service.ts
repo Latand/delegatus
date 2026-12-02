@@ -11,9 +11,20 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
+import { validateMergeBinding, validateReviewRow, validateSyncRecord } from "./syncRecords";
 import { blobId, ProfileRepository } from "./repository";
 
-export interface Binding {
+interface MergeState {
+  lastMerge: string;
+  converged: boolean;
+  deferredCount: number;
+  conflictCount: number;
+  keptBoth: Record<string, string>;
+  sharedRuleCount: number;
+  pendingPush: boolean;
+}
+export type MergedBinding = Binding & MergeState;
+export interface Binding extends Partial<MergeState> {
   kind: "binding";
   profileId: string;
   name: string;
@@ -31,14 +42,6 @@ export interface Binding {
   excluded: string[];
   heldBack: string[];
   autoApply: boolean;
-  lastMerge?: string;
-  converged?: boolean;
-  deferredImports?: string[];
-  deferredMovesTracked?: true;
-  conflictCount?: number;
-  keptBoth?: Record<string, string>;
-  sharedRuleCount?: number;
-  pendingPush?: boolean;
   folderMap: Record<string, string>;
   lastSync: SyncOutcome | null;
   projection: Projection;
@@ -67,6 +70,11 @@ function key(row: ProfileRow) {
     default: return row.kind;
   }
 }
+function validateSyncRow(row: ProfileRow) {
+  if (row.kind === "binding") validateMergeBinding(row);
+  if (row.kind === "conflict" || row.kind === "deferred") validateReviewRow(row);
+  if (row.kind === "sync") validateSyncRecord(row);
+}
 const seed = { collection, schemaVersion: 1, migrationId: "local-memory-profile-v2", key, loadRecords: () => [] };
 let handle: { file: string; store: SqliteStateCollection<ProfileRow> } | undefined;
 export async function bindings(create = false) {
@@ -80,9 +88,11 @@ export async function bindings(create = false) {
   handle?.store.close();
   const store = new SqliteStateCollection<ProfileRow>(file, {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
+    validate: validateSyncRow,
     decode: raw => {
       const row = raw as ProfileRow;
-      if (row?.kind === "sync" || row?.kind === "conflict" || row?.kind === "deferred") return typeof row.id === "string" ? row : null;
+      if (row) validateSyncRow(row);
+      if (row?.kind === "sync" || row?.kind === "conflict" || row?.kind === "deferred") return row;
       if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
       if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
       if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;

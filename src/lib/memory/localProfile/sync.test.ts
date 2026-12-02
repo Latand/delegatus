@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { sqliteRuntimeVersion } from "@/lib/state/schemaCompatibility";
@@ -8,6 +9,7 @@ import { applyCuration } from "../curation/apply";
 import { claimPass } from "../curation/store";
 import { learnedRulesForLaunchProfile } from "../roleLaunch";
 import { deleteRule, leaveSeatLessons, lessonKnownValuesFile, refreshLessonKnownValues, revertRule, roleMemoryCollection } from "../roleStore";
+import { storedProfileReviewTexts } from "../roleViewSource";
 import type { ProfileRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
 import { bindings, createProfile, getBinding } from "./service";
@@ -37,6 +39,18 @@ async function reviewed(base: ReturnType<typeof snapshot>, remote: ReturnType<ty
   const input = { base, remote };
   return applyProfileMerge(input, (await previewProfileMerge(input)).review);
 }
+
+test("opening and previewing a local-only profile preserves its binding", () => inProfileInstall(async () => {
+  const base = await start();
+  const store = (await bindings())!;
+  const revision = store.revision();
+  const binding = await getBinding();
+  expect(binding.lastMerge).toBeUndefined();
+  expect(await profileConflicts()).toEqual([]);
+  expect((await previewProfileMerge({ base, remote: base })).tree).toEqual(base.rules);
+  expect(await getBinding()).toEqual(binding);
+  expect(store.revision()).toBe(revision);
+}));
 
 test.each(["local", "remote", "both", "keep", "delete"] as const)("waiting for the owner to choose %s", choice => inProfileInstall(async () => {
   const base = await start();
@@ -375,33 +389,8 @@ test.each([false, true])("a deferred move compares with the last imported rule, 
   const idle = await applyProfileMerge({ base: remote, remote });
   expect(idle.tree).toEqual(remote.rules);
   expect(idle.record.conflicts).toEqual([]);
-  expect(await getBinding()).toMatchObject({ pendingPush: false, deferredImports: [] });
+  expect(await getBinding()).toMatchObject({ pendingPush: false, deferredCount: 0 });
   expect(roleMemoryCollection()!.revision()).toBe(revision);
-}));
-
-test.each([false, true])("a legacy deferred move stays reviewable when mapped before upgrade %p", mapped => inProfileInstall(async () => {
-  const base = await start();
-  const moved = { ...original, scope: "project:" + waitingFolder, rule: remoteText };
-  const remote = snapshot(ref(2), moved);
-  // The older writer advanced Base and omitted this existing ID from deferredImports.
-  const binding = await getBinding();
-  (await bindings())!.boundedPatch(1, tx => tx.put({ ...binding, base: remote.ref, parent: base.ref,
-    lastMerge: "tile-merge", deferredImports: [], folderMap: mapped ? { [waitingFolder]: mappedProject } : {} }));
-  const upgraded = await reviewed(remote, remote);
-  expect(upgraded.tree).toEqual(remote.rules);
-  expect(upgraded.record.conflicts).toEqual([original.id]);
-  expect(stored()).toEqual(original);
-  if (!mapped) await mapWaitingFolder();
-  const pending = await applyProfileMerge({ base: remote, remote });
-  expect(pending.tree).toEqual(remote.rules);
-  const [open] = await profileConflicts();
-  expect(open).toMatchObject({ id: original.id, local: { rule: original.rule }, remote: { rule: remoteText, scope: moved.scope } });
-  await resolveProfileConflict(open.id, "remote", open.review);
-  const idle = await applyProfileMerge({ base: remote, remote });
-  expect(idle.tree).toEqual(remote.rules);
-  expect(idle.record.conflicts).toEqual([]);
-  expect(stored()).toMatchObject({ rule: remoteText, scope: "project:" + mappedProject });
-  expect(await getBinding()).toMatchObject({ pendingPush: false, deferredImports: [] });
 }));
 
 test.each(["machine", "role:*:builder"])("a remote addition matches a local rewrite at %s", level => inProfileInstall(async () => {
@@ -466,6 +455,33 @@ test.each(["remote", "both"] as const)("a second fetched ID survives a refreshed
   expect((await applyProfileMerge({ base: agreed, remote: agreed })).tree).toEqual(expected);
   expect(roleMemoryCollection()!.revision()).toBe(revision);
   expect(await profileConflicts()).toEqual([]);
+}));
+
+test.each(["conflict", "deferred"] as const)("a corrupt %s side leaves the reviewed state intact", kind => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const incoming = example(2, "project:" + waitingFolder);
+  const remote = snapshot(ref(2), { ...original, rule: remoteText }, incoming);
+  const { record } = await reviewed(base, remote);
+  const [open] = await profileConflicts();
+  const store = (await bindings())!;
+  const db = new Database(store.filename);
+  try {
+    const key = kind === "conflict" ? "conflict:" + open.id : "deferred:" + incoming.id;
+    const result = db.query("UPDATE state_rows SET value_json = json_remove(value_json, '$.remote.why') WHERE collection = ? AND row_key = ?")
+      .run("memory_profile_sync", key);
+    expect(result.changes).toBe(1);
+    const revisions = [store.revision(), roleMemoryCollection()!.revision()];
+    const catalog = fs.readFileSync(lessonKnownValuesFile());
+    const error = kind === "conflict" ? "corrupt_profile_conflict" : "corrupt_profile_deferred_import";
+    expect(storedProfileReviewTexts).toThrow(error);
+    await expect(profileConflicts()).rejects.toThrow(error);
+    await expect(resolveProfileConflict(open.id, "remote", open.review)).rejects.toThrow(error);
+    await expect(applyProfileMerge({ base: remote, remote })).rejects.toThrow(error);
+    await expect(confirmProfilePush(record.id, ref(3))).rejects.toThrow(error);
+    expect([store.revision(), roleMemoryCollection()!.revision()]).toEqual(revisions);
+    expect(fs.readFileSync(lessonKnownValuesFile())).toEqual(catalog);
+  } finally { db.close(); }
 }));
 
 test("a wording choice waits for folder mapping before it can change the export", () => inProfileInstall(async () => {

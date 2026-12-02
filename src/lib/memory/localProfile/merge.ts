@@ -1,6 +1,7 @@
 import { canonicalRuleText, sameRule } from "../roleConsolidate";
 import { scopeProject } from "../roleScopes";
 import type { ProfileRule } from "./format";
+import { validateReviewRow } from "./syncRecords";
 
 export type RuleTree = ReadonlyMap<string, ProfileRule>;
 export interface Conflict {
@@ -9,7 +10,7 @@ export interface Conflict {
   localId: string;
   local: ProfileRule | null;
   remote: ProfileRule | null;
-  remoteAtLocalId?: ProfileRule;
+  remoteAtLocalId: ProfileRule | null;
   reason: "wording" | "level" | "removal";
 }
 export interface DeferredImport {
@@ -29,9 +30,7 @@ export interface MergeOptions {
   keptBoth?: Readonly<Record<string, string>>;
   curatorWording?: ReadonlySet<string>;
   afterFirstMerge?: boolean;
-  deferredImports?: readonly string[]; // Legacy incoming additions have an absent base.
-  deferredBases?: ReadonlyMap<string, ProfileRule | null>;
-  recoverDeferredMoves?: boolean;
+  deferred?: ReadonlyMap<string, DeferredImport>;
   folderMap?: Readonly<Record<string, string>>;
   localFolders?: ReadonlySet<string>;
   canonicalProject?: (key: string) => string;
@@ -53,7 +52,7 @@ export function projectMapping(options: MergeOptions) {
   }
   const resolve = (key: string) => canonical(folders[key] ?? key);
   return {
-    waiting(row?: ProfileRule) {
+    waiting(row?: ProfileRule | null) {
       const key = row && scopeProject(row.scope);
       return !!key && key.startsWith("dir-") && !folders[key] && canonical(key) === key && !options.localFolders?.has(key);
     },
@@ -81,10 +80,13 @@ function identical(a?: ProfileRule, b?: ProfileRule) {
 /** Inputs and output use S1 rule files keyed by id. Only Here uses store-side
  * project keys. Transport owns commit construction and ref comparison. */
 export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTree, options: MergeOptions = {}) {
+  for (const [id, row] of options.deferred ?? []) validateReviewRow(row, "deferred:" + id);
   const mapping = projectMapping(options);
   // Base can advance several times while a fetched folder waits for a mapping.
-  const deferredBases = options.deferredBases ?? new Map<string, ProfileRule | null>(options.deferredImports?.map(id => [id, null]));
-  const comparisonBase = (id: string) => deferredBases.has(id) ? deferredBases.get(id) ?? undefined : base.get(id);
+  const comparisonBase = (id: string) => {
+    const deferred = options.deferred?.get(id);
+    return deferred ? deferred.before ?? undefined : base.get(id);
+  };
   const here = new Map([...local].map(([id, row]) => [id, { ...row, scope: mapping.treeScope(row.scope, comparisonBase(id)) }]));
   const tree = new Map(remote);
   const changes: Change[] = [];
@@ -94,14 +96,17 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   const conflict = (id: string, localId: string) => {
     const left = here.get(localId);
     const right = remote.get(id);
-    const remoteAtLocalId = id !== localId ? remote.get(localId) : undefined;
+    const remoteAtLocalId = id !== localId ? remote.get(localId) ?? null : null;
     conflicts.push({ kind: "conflict", id, localId, local: left ?? null, remote: right ?? null,
-      ...(remoteAtLocalId && { remoteAtLocalId }),
+      remoteAtLocalId,
       reason: !left || !right ? "removal" : left.scope !== right.scope ? "level" : "wording" });
     pinned.add(id);
     pinned.add(localId);
   };
-  for (const open of options.conflicts ?? []) conflict(open.id, open.localId);
+  for (const open of options.conflicts ?? []) {
+    validateReviewRow(open, "conflict:" + open.id);
+    conflict(open.id, open.localId);
+  }
   const conflictIds = new Set(pinned);
   for (const id of options.excluded ?? []) pinned.add(id);
   for (const id of options.heldBack ?? []) pinned.add(id);
@@ -111,20 +116,12 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   for (const id of [...new Set([...base.keys(), ...here.keys(), ...remote.keys()])].sort()) {
     const left = here.get(id), right = remote.get(id);
     const before = comparisonBase(id);
-    // Older bindings advanced Base even for an existing rule whose folder
-    // move was never imported. Its former scope and wording are unknown.
-    if (options.recoverDeferredMoves && !deferredBases.has(id) && !pinned.has(id)
-      && before && left && scopeProject(before.scope)?.startsWith("dir-")
-      && before.scope !== left.scope && !identical(left, right)) {
-      conflict(id, id);
-      continue;
-    }
     const waiting = mapping.waiting(right) || mapping.waiting(before);
     // An exclusion or privacy hold may outlast the missing mapping. An
     // open conflict already keeps both sides and owns their resolution.
     if (waiting) pinned.add(id);
     if (pinned.has(id)) {
-      if (right && !conflictIds.has(id) && (waiting || deferredBases.has(id))) {
+      if (right && !conflictIds.has(id) && (waiting || options.deferred?.has(id))) {
         deferredRows.push({ kind: "deferred", id, before: before ?? null, remote: right });
       }
       continue;

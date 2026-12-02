@@ -30,7 +30,7 @@ test.each(cases)("%s", (_name, base, here, remote, result, action) => {
 });
 
 test.each(["excluded", "heldBack", "conflicts"] as const)("%s pins a remote edit and a later deletion", kind => {
-  const open: Conflict = { kind: "conflict", id, localId: id, reason: "wording", local: row(y), remote: row(x) };
+  const open: Conflict = { kind: "conflict", id, localId: id, remoteAtLocalId: null, reason: "wording", local: row(y), remote: row(x) };
   const options: MergeOptions = kind === "conflicts" ? { conflicts: [open] } : { [kind]: [id] };
   for (const remote of [z, null]) {
     const plan = planProfileMerge(tree(x), tree(y), tree(remote), options);
@@ -63,7 +63,7 @@ test("same wording under different ids merges at one level and waits across leve
       expect(plan.changes).toContainEqual({ kind: "put", row: remote });
     } else {
       expect(plan.changes).toEqual([]);
-      expect(plan.conflicts).toEqual([{ kind: "conflict", id: other, localId: id, reason: "level", local: row(x), remote }]);
+      expect(plan.conflicts).toEqual([{ kind: "conflict", id: other, localId: id, remoteAtLocalId: null, reason: "level", local: row(x), remote }]);
     }
   }
 });
