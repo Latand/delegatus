@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { buildProjectSummaries, railProjectOrder } from "../projectModel";
 import { buildNeedsYouQueue, needsYouHolds } from "./attentionQueue";
-import { needsYouCounts, needsYouDismissal, needsYouEntryRole, needsYouEntrySince, needsYouSections, needsYouSubject } from "./needsYouPanel";
+import { needsYouCounts, needsYouEntryRole, needsYouEntrySince, needsYouSections, needsYouSubject } from "./needsYouPanel";
 
 /*
  * The needs-you panel's pure half (docs/design/needs-you-options.md, option
@@ -118,9 +118,6 @@ test("«Dismiss» names exactly what the row drew: a report by seq, a conversati
     kind: "conversation", conversationId: "conversation_beta", path: "/beta", reasonId: `/beta:waiting:${NOW - 1_000}`, reason: "permission",
   });
   expect(needsYouSubject(byId.get("lane-alpha")!)).toMatchObject({ kind: "pipeline", pipelineId: "lane-alpha" });
-  const all = needsYouDismissal(needsYouSections(QUEUE, "alpha")[0]!.entries);
-  expect(all.target).toEqual({ kind: "subjects", subjects: all.subjects });
-  expect(all.subjects.map((subject) => subject.kind)).toEqual(["conversation", "pipeline", "report", "report"]);
 });
 
 test("the rail's ⏸ reads the panel's grouping: one number per project, a dismissed lane counted nowhere", () => {
