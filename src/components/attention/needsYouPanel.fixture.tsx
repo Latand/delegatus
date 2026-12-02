@@ -1,14 +1,13 @@
 /*
- * The page the needs-you panel is rendered on (docs/design/needs-you-options.md,
- * option B): the real Viewer over an invented three-project board with every
- * needs-you reason and several roles, answered by an in-page fetch double. The
- * dismissal route is answered the way the server records it, so a row
- * dismissed on the panel, a question ticked in the report log, and Undo, all
- * survive the next poll here as they do in production. All data is invented.
+ * The page «Needs you» is rendered on: the real Viewer over an invented
+ * three-project board with every needs-you reason and several roles, answered
+ * by an in-page fetch double. Since docs/design/legatus/build-plan.md, slice 4,
+ * «Needs you» opens the Legatus column (`&legatus=` below answers its reads).
+ * The dismissal route is answered the way the server records it, so a
+ * question ticked in the report log and Undo survive the next poll here as
+ * they do in production. All data is invented.
  *
  *   ?lang=uk|en           the interface language (uk by default)
- *   &open=1               the panel open (it docks when the board has room)
- *   &placement=overlay    the panel floating over the board
  *   &seat=beside          the orchestrator seat open beside the board
  *   &overview=1           the Overview instead of the delegatus board
  *   &done=1               «Готово» pinned above the decisions and the report log (docs/design/done-section.md):
@@ -470,6 +469,120 @@ if (FORMS !== null) {
       decision: { chosen: [{ number: 1, name: say("Коротка", "Short") }], comment: "", at: stuckAt, delivery: "failed", phase: "attention" } } });
 }
 
+/* ── ?legatus=not-started|empty|normal|busy|incident|member (docs/design/legatus/build-plan.md, slice 4) ──
+   The Legatus screen over the same board: its seat (none before it is
+   started, nor in `member`, a workspace member's read), its own forms beside the projects' (`scenario=forms&forms=N` adds
+   theirs), every orchestrator on this machine and on two linked ones, and the
+   machine's load (above the 75–85 % band in `incident`, whose incident line
+   itself comes with slice 12a). Every route below answers only in this mode, so the other
+   frames of this fixture stay as they were. */
+const LEGATUS_STATE = params.get("legatus");
+const LEGATUS_KEY = "legatus:fixture-install";
+NAMES[LEGATUS_KEY] = "legatus";
+/* A running Legatus is in a turn in every state that has a seat, with its context read, so the
+   seat says what the operator asks of it («is it working?») on both surfaces. */
+const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_STATE !== "member"
+  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...working(LEGATUS_STATE === "empty" ? 40 : 95),
+    ctx: { usedTokens: 310_000, windowTokens: 1_000_000, pct: 31, confidence: "exact" } })
+  : null;
+if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
+if (legatusSeat && LEGATUS_STATE !== "empty") {
+  const own = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
+    ? [{ ago: 3 * MIN, uk: "Відкотити реліз на 1.41.3?", en: "Roll the release back to 1.41.3?" }, { ago: 48 * MIN, uk: "Перевести shop-web на запасний акаунт до ночі?", en: "Move shop-web to the backup account until tonight?" }]
+    : [{ ago: 8 * MIN, uk: "Дозволити оркестратору delegatus злити два лейни підряд?", en: "Let the delegatus orchestrator merge two lanes in a row?" }];
+  own.forEach((form, index) => {
+    const reviewId = `pr_legatus_${index + 1}`;
+    seatDecisions.push({ id: `prototype:${reviewId}`, project: LEGATUS_KEY, taskId: null, reviewId, title: say(form.uk, form.en), createdAt: iso(form.ago),
+      asks: "questions", source: { conversationId: idOf(legatusSeat) }, target: { kind: "seat-decision", project: LEGATUS_KEY, reviewId } });
+  });
+}
+const REMOTE_MACHINES = { work: { label: say("робочий сервер", "work server"), install: "install-work", url: "https://work.example.test/" }, staging: { label: "staging", install: "install-staging", url: null } } as const;
+const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, state: "working" | "waiting" | "done", engine = "codex", ago = 20 * MIN) => ({
+  project, conversationId: null, path: null, engine, model: engine === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5", remote: true,
+  machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url, at: (now - ago) * 1_000,
+});
+/* ?legatus=order: eight seats on this machine and one on a linked one, to show the grid's order. Minutes
+   between wakes (null: the tick is off) and when each last worked, in minutes ago. Two seats share
+   five minutes, three have the tick off, and the remote seat publishes only its activity. */
+const ORDER_STATE = LEGATUS_STATE === "order";
+const ORDER_SEATS: Array<{ project: string; every: number | null; ago: number }> = [
+  { project: "ledger", every: 60, ago: 180 }, { project: "forge-api", every: 5, ago: 40 }, { project: "billing", every: null, ago: 10 },
+  { project: "atlas-docs", every: 30, ago: 700 }, { project: "search-index", every: null, ago: 300 }, { project: "notes-sync", every: null, ago: 2_880 },
+];
+/* The two seats the board already has: delegatus works now on five minutes; shop-web on fifteen. */
+const ORDER_EVERY: Record<string, number | null> = { [KEYS.delegatus]: 5, [KEYS.shop]: 15, ...Object.fromEntries(ORDER_SEATS.map((seat) => [seat.project, seat.every])) };
+if (ORDER_STATE) {
+  for (const seat of ORDER_SEATS) {
+    NAMES[seat.project] = seat.project;
+    seats[seat.project] = conversation(seat.project, seat.project, {
+      ...role("orchestrator"), projectName: seat.project, activity: "idle", proc: "running", mtime: now - seat.ago * MIN, lastAgentWorkAt: (now - seat.ago * MIN) * 1_000,
+    });
+  }
+}
+function legatusRead() {
+  const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
+    project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null,
+    /* Only the owner's read carries a seat's tick. */
+    ...(LEGATUS_STATE === "member" ? {} : { tick: { view: "summary", ...tickAnswer(project) } }) }));
+  const remote = ORDER_STATE ? [remoteCard("repo-mobile", "work", "working", "codex", 75 * MIN)]
+    : LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
+    ? [remoteCard(D, "work", "working"), remoteCard(S, "work", "waiting"), remoteCard(B, "work", "working", "claude"), remoteCard(D, "staging", "done"),
+      remoteCard(S, "staging", "working"), remoteCard(B, "staging", "waiting", "claude"), remoteCard("repo-notes", "work", "working")]
+    : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
+  const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
+  /* A workspace member reads no seat and no machine count (`owner: false`). */
+  return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+}
+/* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
+function legatusDecisions(project: string | null) {
+  const question = (title: string) => [{ id: "choice", text: title, options: [{ label: say("Так", "Yes"), recommended: true }, { label: say("Ні", "No") }] }];
+  const fromSeats = seatDecisions.filter((notice) => !notice.undelivered).map((notice) => ({
+    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title) }));
+  const fromTasks = tasks.flatMap((row) => {
+    const review = row.prototypeReview as { waitingReviewId?: string | null; title?: string; createdAt?: string } | undefined;
+    return review?.waitingReviewId ? [{ id: review.waitingReviewId, title: review.title ?? String(row.text), project: String(row.project), taskId: String(row.id), taskTitle: String(row.text),
+      createdAt: review.createdAt ?? iso(3_600), source: { conversationId: null }, variants: [], questions: question(review.title ?? String(row.text)) }] : [];
+  });
+  return [...fromTasks, ...fromSeats].filter((row) => project === null || row.project === project).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+/* The seats' wake schedules, as the summary view answers them: Legatus every
+   20 minutes, woken 7 minutes ago; every other seat on the hourly default. */
+function tickAnswer(project: string) {
+  const legatus = project === LEGATUS_KEY;
+  const ordered = project in ORDER_EVERY;
+  const every = ordered ? ORDER_EVERY[project]! : null;
+  const minutes = legatus ? 20 : every ?? 60;
+  const on = !ordered || every !== null;
+  const settings = { project, enabled: on, wakeIntervalMinutes: legatus ? 20 : ordered && every !== 60 ? every : null, reason: null, monitorPrompt: null, until: null, updatedAt: legatus ? iso(3 * 3_600) : null, setBy: null };
+  return {
+    project, changed: false, at: iso(0), actor: { kind: "gateway", conversationId: null, project: null, seatEpoch: null },
+    settings, effective: { enabled: on, wakeIntervalMinutes: minutes, reason: null, monitorPrompt: null, until: null, isDefault: !legatus && !ordered, configured: legatus || ordered, lapsed: false, updatedAt: settings.updatedAt },
+    defaults: { project, enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null },
+    defaultWakeIntervalMinutes: 60, monitorPromptLength: 0, cardText: null,
+    policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 },
+    state: { lastCheckAt: iso(2 * MIN), lastWakeAt: iso(7 * MIN), lastWakeReasons: ["interval"], outstandingWake: null, retryGuard: [], sourceGap: null, accountingGap: null },
+    stateError: null, lastRun: { at: iso(2 * MIN), verdict: "quiet", reasons: [], delivery: null, detail: "nothing owed" },
+    lastDelivery: { at: iso(7 * MIN), outcome: "landed" }, journalError: null,
+  };
+}
+/* What Legatus said in its chat: the operator's ask, then its answers, in the transcript's own lines. */
+function legatusTranscript(): string {
+  const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
+  const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+  const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  return `${[
+    asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
+    said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
+      "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
+    said(3 * MIN, LEGATUS_STATE === "incident"
+      ? say("Пам’ять вище цілі: 88 %. Відкладаю два нові лейни, поки не звільниться, і питаю вас про відкат релізу.", "Memory is above the target at 88 %. I am holding two new lanes until it frees up, and asking you about the release rollback.")
+      : say("Розподілив чергу між машинами; форми, яких я не вирішую сам, чекають у колонці.", "I spread the queue across the machines; the forms I do not decide alone wait in the column.")),
+  ].join("\n")}\n`;
+}
+const legatusSystem = { ramTotal: 64e9, ramAvailable: LEGATUS_STATE === "incident" ? 7.7e9 : LEGATUS_STATE === "busy" ? 11e9 : 22e9, swapTotal: 8e9, swapUsed: 0,
+  loadAverage: LEGATUS_STATE === "incident" ? 15 : LEGATUS_STATE === "busy" ? 13.6 : LEGATUS_STATE === "empty" ? 2.1 : 9.4, cpuCores: 16, capturedAt: new Date(now * 1000).toISOString() };
+
 // A lane parked before any attempt: the same record the engine and MCP read.
 if (params.get("scenario") === "hidden-lane") {
   setKanbanCardsOpenByDefault(true);
@@ -642,12 +755,30 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       pending: null, exists: true,
     });
   }
+  if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
+  if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
+    const all = url.searchParams.get("scope") === "all";
+    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")) });
+  }
+  if (LEGATUS_STATE && url.pathname === "/api/resources") return json({ system: legatusSystem, sessions: [] });
   if (url.pathname === "/api/conversations") return json({ items: [], total: 0, nextCursor: null });
   if (url.pathname === "/api/runtime/snapshot") return json({ code: RUNTIME_PLANE_ABSENT }, 503);
   if (url.pathname === "/api/attention") return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records: null, notices: [] });
   if (url.pathname === "/api/logs" && method === "POST") {
-    const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string }> };
-    return json({ chunks: Object.fromEntries((asked.reqs ?? []).map((_, index) => [String(index), { offset: 0, start: 0, size: 0, data: "" }])) });
+    const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string; path?: string; offset?: number }> };
+    return json({ chunks: Object.fromEntries((asked.reqs ?? []).map((req, index) => {
+      if (legatusSeat && req.path === legatusSeat) {
+        const data = legatusTranscript();
+        const size = new TextEncoder().encode(data).length;
+        return [req.id ?? String(index), { offset: size, start: 0, size, data: (req.offset ?? 0) >= size ? "" : data }];
+      }
+      return [String(index), { offset: 0, start: 0, size: 0, data: "" }];
+    })) });
+  }
+  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") {
+    /* The settings route is the owner's: a member's card asks and is refused. */
+    if (LEGATUS_STATE === "member") return json({ error: "workspace access denied (route-target)", code: "workspace_forbidden", check: "route-target" }, 403);
+    return json(tickAnswer(url.searchParams.get("project") ?? D));
   }
   if (url.pathname === "/api/accounts") return json({ claude: { active: "main", accounts: [{ id: "main", label: "main", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }], migration: null, autoBalance: null }, codex: { active: "", accounts: [], migration: null, autoBalance: null } });
   if (url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
@@ -658,8 +789,6 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 try {
   localStorage.setItem("llv_lang", LANG);
-  if (params.has("open")) localStorage.setItem("llvNeedsYouPanel", "open");
-  if (params.get("placement") === "overlay") localStorage.setItem("llvNeedsYouPlacement", "overlay");
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
   /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
   localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));

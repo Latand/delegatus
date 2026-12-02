@@ -6,7 +6,7 @@ import { useImageAttachments } from "@/components/imageAttachments";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { cardComposerCeiling, keyboardInset, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { cardComposerCeiling, keyboardInset, MOBILE_STAGED_STRIP_PX, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 /* Live VISIBLE viewport height, tracked the same way as `useIsMobile`
@@ -111,6 +111,11 @@ export interface UseComposerOptions {
       accessory region — the phone's undelivered chip and own-message
       navigator (2026-10-11) — whose height comes off the field's ceiling. */
   innerRows?: number;
+  /** Whether the caller's phone box grows by the staged pictures' row
+      (`MOBILE_STAGED_STRIP_PX`) while any are staged. Then the transcript
+      gives that row up and the field keeps the height it had without them;
+      `stripRoom` is how much the box grows right now. */
+  stripGrowsBox?: boolean;
 }
 
 /**
@@ -121,7 +126,7 @@ export interface UseComposerOptions {
  * own delivery (`submit`) and its own surrounding chrome; everything below the
  * text lives in `ComposerBar`.
  */
-export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0 }: UseComposerOptions) {
+export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0, stripGrowsBox = false }: UseComposerOptions) {
   /* A remount mid-typing (column reshuffles, draft handovers) restores the
      draft from storage; the ref always holds the latest text so async
      dictation callbacks append to what the user typed meanwhile instead of
@@ -239,8 +244,19 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   const isMobile = useIsMobile(viewActive);
   const viewportH = useViewportHeight(viewActive);
   const layoutH = useLayoutViewportHeight(viewActive);
+  const attachments = useImageAttachments({
+    onError: (message) => setStatus({ kind: "err", text: message }),
+    onAdded: () => setStatus(null),
+    imageCapability,
+    acceptFiles,
+    uploadProject,
+  });
+
+  /* A caller whose phone box grows by the staged strip (`stripGrowsBox`) has
+     that row from the transcript, so it costs the field nothing in the box. */
+  const stripRoom = isMobile && stripGrowsBox && attachments.attachments.length > 0 ? MOBILE_STAGED_STRIP_PX : 0;
   const ceiling = isMobile
-    ? mobileComposerCeiling(viewportH, layoutH, accessorySurfaces, boxBudget, innerRows)
+    ? mobileComposerCeiling(viewportH, layoutH, accessorySurfaces, boxBudget, innerRows, stripRoom)
     : cardComposerCeiling(boxHeight, accessorySurfaces, boxBudget === null ? null : boxBudget - innerRows);
   /* On the phone the field stops at a whole line, so the top line of a long
      draft is never cut by the field's edge. */
@@ -253,14 +269,6 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       : 0;
     return wholeLineCeiling(ceiling, parseFloat(style.lineHeight), chrome);
   }, [isMobile, field, ceiling]);
-
-  const attachments = useImageAttachments({
-    onError: (message) => setStatus({ kind: "err", text: message }),
-    onAdded: () => setStatus(null),
-    imageCapability,
-    acceptFiles,
-    uploadProject,
-  });
 
   const insertSpoken = (spoken: string) => {
     setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
@@ -368,6 +376,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     voiceSending,
     dictation,
     attachments,
+    stripRoom,
     insertSpoken,
     stopAndSend,
     submit: submitDraft,

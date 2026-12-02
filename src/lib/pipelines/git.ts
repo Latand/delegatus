@@ -22,8 +22,9 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationCheckpoints } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { procBackend } from "@/lib/proc";
 import { tryLockFenceExclusive } from "@/runtime-host/fenceLock";
@@ -1831,7 +1832,7 @@ export function publicationFailureCause(failure: PipelinePublicationFailure): st
   const lines = failure.outputTail.split("\n").map((line) => line.trim());
   const transport = publicationTransportLine(failure.outputTail);
   if (transport) return `git push was refused (${status}): ${transport.slice(0, 160)}`;
-  if (failure.admissionDeadline && failure.retryableDeadline) return "the pre-push hook's CPU admission lock-wait budget expired before checks started";
+  if (failure.admissionDeadline && failure.retryableDeadline) return "waiting for CPU admission for publication checks";
   const phase = publicationFailurePhase(failure);
   const failed = [...new Set(lines.filter((line) => line.startsWith("(fail) ") || (line.startsWith("NEW ") && !line.includes("<runner error>")))
     .map((line) => line.slice(line.startsWith("NEW ") ? 4 : 7).replace(/ \[[\d.]+m?s\]$/, "")))];
@@ -2381,7 +2382,12 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           failureEvidence = expiredFailure(deadline);
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
-        if (command === "git" && args[0] === "push") writeStarted = true;
+        if (command === "git" && args[0] === "push") {
+          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
+            return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
+          }
+          writeStarted = true;
+        }
         // The machine's CPU queue tells a preparer's cleanup runner from a
         // legacy holder by this record, whatever the checkout's gate bytes.
         // Only the process spawned here carries the launch's secret in its
@@ -2735,13 +2741,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
+  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
   // fenced executor retains setup failures and cancels them on supersession.
   // Verify even an existing installation: an interrupted install may have
   // left node_modules incomplete, or a merged lockfile may have moved on.
-  if (fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
+  if (!ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
     && ["bun.lock", "bun.lockb"].some((file) => fs.existsSync(path.join(pipeline.worktreeDir, file)))) {
     try {
       // The shared graph installer calls Bun through the same fenced executor.
@@ -2789,8 +2796,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   // import.meta.dir here, and the image copies the gate into that root.
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
-  const checkpoints = hasCandidateGate && supportsPublicationCheckpoints(pipeline.worktreeDir);
-  const canonicalTools = hasCandidateGate && !checkpoints && fs.existsSync(canonicalGate);
+  const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
+  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
+  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
+    return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
+  }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");
   const gateRuntime = canonicalTools ? canonicalRuntime : runtime;
   const forgeEnv = engineForgeWriteEnv();
@@ -2798,6 +2811,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ...installedGateAdmissionEnv({ ...process.env, ...forgeEnv }, gateRuntime === "bun" ? undefined : gateRuntime),
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
+    LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
+    // On a cold checkout Bun can resolve the privacy scanner's imports
+    // from the publisher's installed tools without installing the project.
+    ...(ciDecides ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",

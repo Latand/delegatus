@@ -763,6 +763,10 @@ curate_rules {
 }
 ```
 
+A scope page lists the latest 16 direct merge sources for each rule. When
+earlier sources exist, `mergedFromCount` gives the full count. The stored
+rule and its undo history retain every source.
+
 A pass covers the project's role scopes, its project scope, the scope of
 every role on every project and the machine scope. A read of one scope
 answers its revision, size and bound; its active rules in render order, each

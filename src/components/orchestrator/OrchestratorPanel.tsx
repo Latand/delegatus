@@ -1,7 +1,7 @@
 "use client";
 
-import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Landmark, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   AgentLaunchControls,
@@ -49,6 +49,7 @@ import {
   rotateMandateLine,
   rotateMandateView,
   SEAT_BIND_TIMEOUT_MS,
+  SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
   seatFailureCopy,
@@ -69,7 +70,7 @@ import { useSeatConfirm, type SeatConfirmFlow } from "./useSeatConfirm";
 import { useSeatFile } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
-import { useDecisionSurface } from "@/components/decisions/decisionSurface";
+import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { speedBody } from "@/components/ReasoningControls";
 
 /* The report log beside the chat (#2146). It first opened at a 720 px seat
@@ -177,6 +178,18 @@ const flowStorage = (flow: string, project: string): LaunchDraftStorage => ({
  * NOTHING here rotates on its own. The recommendation is words; the button is
  * the only rotation in the product.
  */
+/** What the Legatus screen hands its seat (docs/design/legatus/build-plan.md, slice 4). */
+export interface LegatusSeatSlots {
+  /** Under the header: the state and next wake, the load gauge, the autonomy disclosure. */
+  belowHeader: ReactNode;
+  /** The column beside the chat: every project's forms, the reports, «Answered for you». */
+  column: (tab: DecisionTab, onTab: (tab: DecisionTab) => void, focus: { reviewId?: string; nonce: number } | null) => ReactNode;
+  /** The forms waiting across projects: the header button's own number. */
+  count: number;
+  /** The machine's workers, in the header's facts row beside the engine and the tick. */
+  workersFact?: ReactNode;
+}
+
 export function OrchestratorPanel({
   project,
   projectName,
@@ -191,6 +204,7 @@ export function OrchestratorPanel({
   onSeatSignal,
   seatTasks,
   seatRead,
+  legatus,
 }: {
   project: string;
   projectName: string;
@@ -219,6 +233,10 @@ export function OrchestratorPanel({
   /** A read of this project's seat its host already keeps (the kanban board,
       for the same project and cwd): the panel uses it and polls nothing. */
   seatRead?: OrchestratorSeatRead;
+  /** The Legatus seat (docs/design/legatus/build-plan.md, slice 4): its own
+      title and mark, the lines under its header, and a column over every
+      project's forms in place of the project's own. */
+  legatus?: LegatusSeatSlots;
 }) {
   const { t } = useLocale();
   const ownRead = useOrchestratorSeat(seatRead ? null : project, projectCwd);
@@ -310,7 +328,8 @@ export function OrchestratorPanel({
   /* The same column holds the project's open decisions (variant 3 of
      docs/design/operator-decision-forms.md): «Рішення» while any wait,
      «Звіти» otherwise, until the operator picks a tab. */
-  const openDecisionCount = useOpenDecisionCount(project);
+  const projectDecisionCount = useOpenDecisionCount(project);
+  const openDecisionCount = legatus ? legatus.count : projectDecisionCount;
   const [tabChoice, setTabChoice] = useState<{ project: string; tab: DecisionTab } | null>(null);
   const columnTab = tabChoice?.project === project ? tabChoice.tab : defaultDecisionTab(openDecisionCount);
   const chooseTab = (tab: DecisionTab) => setTabChoice({ project, tab });
@@ -405,8 +424,10 @@ export function OrchestratorPanel({
     unboundForMs,
     transcriptMissing,
     transcriptPending,
-    /* The seat «needs you» while a form of its project waits, as «Needs you» counts. */
-    formsWaiting: openDecisionCount > 0,
+    /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
+       Legatus's seat says only what its own turn does: its card's «Needs you N»
+       already counts every form, and the phone card reads the same word. */
+    formsWaiting: !legatus && openDecisionCount > 0,
   });
   /**
    * A rotation whose outcome is not yet settled KEEPS the panel, even after the
@@ -500,6 +521,17 @@ export function OrchestratorPanel({
     }
   };
 
+  /* A press on «Needs you» anywhere opens the Legatus column on its first tab. */
+  const needsNonce = useLegatusNeedsRequest();
+  const isLegatus = Boolean(legatus);
+  useEffect(() => {
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a press on «Needs you» elsewhere opens this column once */
+    if (isLegatus && takeLegatusNeedsRequest()) openDecisions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens the column once
+  }, [isLegatus, needsNonce]);
+  const decisionColumn = legatus
+    ? legatus.column(columnTab, chooseTab, decisionFocus)
+    : <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} />;
   const reportsAvailable = state.kind === "live" && !rotating && Boolean(file) && !collapsed;
   /* While this panel can draw the column, a request for the project's
      decisions («Чекають на вас», a pointer in a feed) opens it here. */
@@ -555,19 +587,21 @@ export function OrchestratorPanel({
         </button>
       ) : variant === "seat" ? (
         <header className="seat-head" data-seat-head={collapsed ? "strip" : "full"}>
-          <RoleFrameMark role="orchestrator" />
+          <RoleFrameMark role={legatus ? "legatus" : "orchestrator"} />
           {/* docs/design/ghost-seat.md §6.5: while the seat's parallel self
               runs, the avatar gains its outline twin and a chip beside the
               state points at the block in the feed. The avatar is Delegatus
               in the orchestrator's headset (docs/design/role-avatars.md); the
               engine and model keep their chips in the incumbent row. */}
           <span className="relative inline-flex shrink-0">
-            <RoleAvatar role="orchestrator" size={26} />
+            {legatus
+              ? <span data-legatus-mark="" className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full bg-accent-soft text-accent"><Landmark className="h-4 w-4" aria-hidden /></span>
+              : <RoleAvatar role="orchestrator" size={26} />}
             {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
           </span>
           <span className="seat-title">
-            <strong>{t("orchPanel.title")}</strong>
-            {collapsed ? null : <span className="proj" title={projectName}>{projectName}</span>}
+            <strong>{legatus ? t("legatus.title") : t("orchPanel.title")}</strong>
+            {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
             <StateBadge state={state} file={file} word />
             {liveDeputy && !collapsed ? <SeatDeputyChip deputy={liveDeputy} /> : null}
           </span>
@@ -595,6 +629,7 @@ export function OrchestratorPanel({
                 opening={rotateOpening}
                 onRotate={() => void openRotate(state.conversationId)}
                 hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
+                {...(legatus?.workersFact ? { workersFact: legatus.workersFact } : {})}
               />
             </span>
           ) : null}
@@ -680,6 +715,7 @@ export function OrchestratorPanel({
         </button>
       </header>
       )}
+      {legatus && !collapsed ? legatus.belowHeader : null}
 
       {state.kind === "loading" ? (
         /* The conversation it will show, in its shape (#2071). */
@@ -819,15 +855,20 @@ export function OrchestratorPanel({
                 className="flex min-h-0 shrink-0 flex-col border-l border-border"
                 style={{ width: `clamp(${REPORT_LOG_MIN_WIDTH}px, 34%, ${REPORT_LOG_MAX_WIDTH}px)` }}
               >
-                <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} />
+                {decisionColumn}
               </div>
             </div>
+          ) : file && legatus && reportsOpen && reportsAvailable ? (
+            /* The Legatus column in the chat's place, where the seat is too
+               narrow to hold it beside: it takes the whole height, and the
+               composer stays with the chat the toggle brings back. */
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-legatus-column-alone="">{decisionColumn}</div>
           ) : file ? (
             <OrchestratorConversation
               file={file}
               projectName={projectName}
               hostControls={variant !== "seat"}
-              transcriptSlot={reportsOpen && reportsAvailable ? <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} /> : undefined}
+              transcriptSlot={reportsOpen && reportsAvailable ? decisionColumn : undefined}
             />
           ) : (
             <Centered>
@@ -1300,16 +1341,16 @@ const WARNING_BADGE = "border-warning/45 bg-warning-soft text-warning";
     is claimed ONLY by a conversation that is actually hosted, and the warning
     tone the rest of the app spends on a wait is what «needs you» wears. */
 const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
-  "needs-you": { tone: WARNING_BADGE, key: "orchPanel.badgeNeedsYou" },
-  working: { tone: "border-success/45 bg-success-soft text-success", key: "orchPanel.badgeWorking" },
+  "needs-you": { tone: WARNING_BADGE, key: SEAT_BADGE_WORD["needs-you"] },
+  working: { tone: "border-success/45 bg-success-soft text-success", key: SEAT_BADGE_WORD.working },
   /* Hosted and idle. Not green: green is the word for a turn that is running,
      and an agent awaiting input is a state the operator may want to act on. */
-  waiting: { tone: QUIET_BADGE, key: "orchPanel.badgeWaiting" },
-  stalled: { tone: WARNING_BADGE, key: "orchPanel.badgeStalled" },
-  resumable: { tone: QUIET_BADGE, key: "orchPanel.badgeResumable" },
-  dead: { tone: DANGER_BADGE, key: "orchPanel.badgeDead" },
-  resolving: { tone: QUIET_BADGE, key: "orchPanel.badgeResolving" },
-  missing: { tone: DANGER_BADGE, key: "orchPanel.badgeTranscriptMissing" },
+  waiting: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.waiting },
+  stalled: { tone: WARNING_BADGE, key: SEAT_BADGE_WORD.stalled },
+  resumable: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resumable },
+  dead: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.dead },
+  resolving: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resolving },
+  missing: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.missing },
 };
 
 /**

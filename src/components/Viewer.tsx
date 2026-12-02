@@ -1,7 +1,7 @@
 "use client";
 
-import { ChevronRight, Crown, Folders, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { ChevronRight, Folders, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -19,7 +19,6 @@ import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
 import { useFiles } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
-import { useBoardState } from "@/hooks/useBoardState";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useViewPresence } from "@/hooks/useViewPresence";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
@@ -41,14 +40,21 @@ import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
-import { AttentionPanel, type AttentionPanelPlacement } from "./attention/AttentionPanel";
 import { needsYouCounts } from "./attention/needsYouPanel";
 import { AttentionToast } from "./attention/AttentionToast";
 import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
 import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
-import { MobileAttentionSheet, type MobileNoticeRow } from "./attention/MobileAttentionSheet";
+import { LegatusNeedsSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
+import { LegatusScreen } from "./legatus/LegatusScreen";
+import { orchestratorCardState } from "./legatus/OrchestratorGrid";
+import { requestNewAgent } from "./legatus/newAgentRequest";
+import type { RailSystemRows } from "./legatus/railSystem";
+import { LEGATUS_IDLE_POLL_MS, LEGATUS_POLL_MS, useLegatusScreen } from "./legatus/useLegatusScreen";
+import { requestLegatusNeeds } from "./decisions/decisionSurface";
+import { seatTickReading } from "./orchestrator/seatTickView";
+import { useSeatTickSettings } from "./orchestrator/useSeatTickSettings";
 import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
@@ -72,7 +78,6 @@ import { focusHandoffBus } from "./attention/focusHandoffBus";
 import { expandKanbanSeat } from "./kanban/kanbanSeatStore";
 import { textField } from "./kanban/taskText";
 import { ConnectionPill } from "./ConnectionPill";
-import { resolveFavoriteRows, type FavoriteRow } from "./favorites/favoriteRows";
 import { KeepAwakeProvider } from "./KeepAwakeControl";
 import { useClosingPipelines } from "./mobile/MobilePipelineScreen";
 import { getMobileNav, readMobileNavEntry, screenFromFragment, screenKey, standsOnOwnUrl, topScreen, useMobileNavStore, type MobileNavConfig, type MobileScreen } from "./mobile/mobileNav";
@@ -99,7 +104,7 @@ import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspac
 import { StateWritesAlert } from "./StateWritesAlert";
 import { DeploymentStatusPill } from "./runtime/DeploymentStatusPill";
 import { StagingBadge } from "./StagingBadge";
-import { activityDot, cleanTitle } from "./utils";
+import { cleanTitle } from "./utils";
 import { relayChatsCatalog, RelayChatsView, useRelayChats } from "./externalRelay/RelayChats";
 import { relayIdOfChatsProject } from "@/lib/externalRelay/relayChats";
 import { PRODUCT_NAME } from "@/lib/brand";
@@ -227,35 +232,6 @@ function readStored(key: string): string | null {
   }
 }
 
-/* «Waiting for you»: its width when docked, and the board width it leaves
-   the columns (docs/design/needs-you-options.md, option B: short of room it
-   floats over the board, as the popover did). */
-const PANEL_WIDTH = 320;
-const PANEL_MIN_BOARD = 760;
-const PANEL_OPEN_KEY = "llvNeedsYouPanel";
-const PANEL_PLACEMENT_KEY = "llvNeedsYouPlacement";
-
-/** Whether the board keeps its minimum beside a docked panel, from the width
-    the board and a docked panel share. */
-function panelRoom(sharedWidth: number | null): boolean {
-  return sharedWidth === null || sharedWidth - PANEL_WIDTH >= PANEL_MIN_BOARD;
-}
-
-function readPanelPref(key: string): string | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writePanelPref(key: string, value: string): void {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    /* private mode: the choice lasts for the session */
-  }
-}
 
 export function Viewer() {
   return useMounted() ? <ViewerApp /> : <BootShell />;
@@ -280,6 +256,11 @@ function ViewerApp() {
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
   const [project, setProject] = useState<string>(() => initialProjectFromState(location.hash, readStored(PROJECT_KEY)));
+  /* The Legatus screen (docs/design/legatus/build-plan.md, slice 4) stands
+     where the Overview is drawn: opening it puts the page on the Overview's
+     key, so a phone conversation opened from it stacks over it as one opened
+     from the Overview does, and ‹ comes back to it. */
+  const [legatusOpen, setLegatusOpen] = useState(false);
   const [pendingHash, setPendingHash] = useState<ConversationHash | null>(() => {
     const initial = readHash();
     return initial.filePath || initial.conversationId ? initial : null;
@@ -714,6 +695,7 @@ function ViewerApp() {
      project) and routes that record a plain project navigation. */
   const applyProject = useCallback((nextProject: string) => {
     setProject(nextProject);
+    setLegatusOpen(false);
     setPendingTaskLink(null);
     /* Explicit project navigation replaces the hash without a hashchange
        event, so any unresolved conversation intent is cancelled here — and a
@@ -734,6 +716,18 @@ function ViewerApp() {
     applyProject(nextProject);
     recordProjectNavigation(projectUrl(nextProject));
   }, [applyProject]);
+  const openLegatus = useCallback(() => {
+    applyProject(OVERVIEW);
+    recordProjectNavigation(projectUrl(OVERVIEW));
+    setLegatusOpen(true);
+  }, [applyProject]);
+  /* «Needs you» from any screen: the Legatus screen, its column on «Needs you». */
+  const openNeedsYou = useCallback(() => {
+    requestLegatusNeeds();
+    openLegatus();
+  }, [openLegatus]);
+  /* The board hands its pane in for a panel that no longer docks beside it. */
+  const ignorePane = useCallback(() => {}, []);
   useEffect(() => {
     if (isMobile || !pendingTaskLink) return;
     const task = tasks.find(row => row.id === pendingTaskLink);
@@ -1168,6 +1162,35 @@ function ViewerApp() {
     () => railProjectOrder(buildProjectSummaries(files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject, workingAgentCounts(files, clock)), crownedProjects, archivedProjects),
     [files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject, crownedProjects, archivedProjects],
   );
+  /* The sidebar's system group (docs/design/legatus/build-plan.md, slice 4):
+     Legatus, with the forms waiting across projects, the orchestrators working
+     on every machine and its own tick's dot, and New agent. One read of the
+     seats serves the row and the Legatus screen. */
+  const legatus = useLegatusScreen(true, undefined, legatusOpen ? LEGATUS_POLL_MS : LEGATUS_IDLE_POLL_MS);
+  const legatusProject = legatus.read?.seat ? legatus.read.project : null;
+  const legatusTick = useSeatTickSettings(legatusProject ?? "", legatusProject !== null, "summary");
+  const legatusTone = legatusProject ? seatTickReading({ answer: legatusTick.answer, failed: legatusTick.failed }, clock * 1000, t).tone : null;
+  const legatusWorking = useMemo(() => {
+    const byPath = new Map(allFiles.map((file) => [file.path, file]));
+    return (legatus.read?.orchestrators ?? []).filter((card) => orchestratorCardState(card, card.path ? byPath.get(card.path) ?? null : null) === "working").length;
+  }, [legatus.read, allFiles]);
+  /* New agent: today's board launch, on the project on screen or else the
+     first of the rail's projects, until its own launch window lands. */
+  const newAgent = useCallback(() => {
+    const target = project !== OVERVIEW ? project : railOrder[0];
+    if (!target) return;
+    requestNewAgent();
+    selectProject(target);
+  }, [project, railOrder, selectProject]);
+  const legatusShown = legatusOpen && project === OVERVIEW;
+  const railSystem = useMemo<RailSystemRows>(() => ({
+    legatusSelected: legatusShown,
+    needs: waitingCount,
+    working: legatusWorking,
+    tickTone: legatusTone,
+    onOpenLegatus: openLegatus,
+    onNewAgent: newAgent,
+  }), [legatusShown, waitingCount, legatusWorking, legatusTone, openLegatus, newAgent]);
   useEffect(() => {
     const expiries = attentionExpiries(files).filter((at) => at > clock);
     if (!expiries.length) return;
@@ -1175,83 +1198,11 @@ function ViewerApp() {
     const timer = window.setTimeout(() => setClock(Date.now() / 1000), delay);
     return () => window.clearTimeout(timer);
   }, [files, clock]);
-  /* «Waiting for you» (docs/design/needs-you-options.md, option B): open or
-     closed, and docked beside the board or floating over it, both remembered
-     on this device. It docks only while the board keeps room for its columns
-     beside it (`panelRoom`); short of that it floats under the header control. */
-  const [panelOpen, setPanelOpenState] = useState(() => readPanelPref(PANEL_OPEN_KEY) === "open");
-  const [panelPlacement, setPanelPlacementState] = useState<AttentionPanelPlacement>(() => (readPanelPref(PANEL_PLACEMENT_KEY) === "overlay" ? "overlay" : "docked"));
-  const setPanelOpen = useCallback((next: boolean | ((value: boolean) => boolean)) => {
-    setPanelOpenState((value) => {
-      const resolved = typeof next === "function" ? next(value) : next;
-      writePanelPref(PANEL_OPEN_KEY, resolved ? "open" : "closed");
-      return resolved;
-    });
-  }, []);
-  const setPanelPlacement = useCallback((next: AttentionPanelPlacement) => {
-    writePanelPref(PANEL_PLACEMENT_KEY, next);
-    setPanelPlacementState(next);
-  }, []);
-  const queueRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
-  /* The width the board and a docked panel share: the board's own, plus the
-     panel's while it is docked beside it. */
-  const [sharedWidth, setSharedWidth] = useState<number | null>(null);
-  const dockedRef = useRef(false);
-
-  /* Crown favorites pinned atop the «Чекають» popover (issue #224): the same
-     durable board prefs the dashboard reads, scoped to the current project so
-     the section mirrors the pinned scheme row. The overview has no board, so it
-     lists nothing. */
-  const favoritesBoard = useBoardState(project === OVERVIEW ? null : project);
-  const favoriteRows = useMemo(
-    () => (project === OVERVIEW ? [] : resolveFavoriteRows(files, favoritesBoard.prefs.favorites).filter((row) => row.project === project)),
-    [files, favoritesBoard.prefs.favorites, project],
-  );
 
   useEffect(() => {
     document.title = waitingCount ? `(${waitingCount}) ${PRODUCT_NAME}` : PRODUCT_NAME;
   }, [waitingCount]);
-
-  /* The width the board's columns have, for whether the panel can dock
-     beside them: the kanban's own pane, which it hands in when it mounts (a
-     seat open beside the board takes its width out of it),
-     else the whole main column. Both are observed, so a window resize and a
-     seat moving to the side each re-measure. */
-  const [boardPane, setBoardPane] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    const element = boardPane ?? mainRef.current;
-    if (!element || typeof ResizeObserver !== "function") return;
-    const apply = () => setSharedWidth(element.getBoundingClientRect().width + (dockedRef.current ? PANEL_WIDTH : 0));
-    apply();
-    const observer = new ResizeObserver(apply);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [isMobile, boardPane]);
-  const panelDocked = !isMobile && panelOpen && panelPlacement === "docked" && panelRoom(sharedWidth);
-  const panelFloating = !isMobile && panelOpen && !panelDocked;
-  useLayoutEffect(() => {
-    dockedRef.current = panelDocked;
-  }, [panelDocked]);
-  /* The one that floats is a popover: a click outside or Escape closes it.
-     The docked one stays while the operator works through it. */
-  useEffect(() => {
-    if (!panelFloating) return;
-    const onDown = (event: PointerEvent) => {
-      /* A picture opened from the panel is a modal over it, not outside it. */
-      if ((event.target as Element | null)?.closest?.('[aria-modal="true"]')) return;
-      if (!queueRef.current?.contains(event.target as Node)) setPanelOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPanelOpen(false);
-    };
-    window.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("pointerdown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [panelFloating, setPanelOpen]);
 
   /* «Show only needs me» filter: React-only state that turns itself off once
      nothing on the board waits (below, beside the queue it keeps lit) — a
@@ -1467,26 +1418,9 @@ function ViewerApp() {
     [boardWaits, project],
   );
 
-  /* The phone's ONE queue (mobile v2 §4.1, §4.6): the bar's badge counts it,
-     the sheet the badge opens lists it in rows, each opened by a tap and
-     cleared by its «Dismiss» or the header's «Dismiss all».
-     It is SCOPED to the project behind the badge — the board under the bar
-     shows one project, so counting every project's rows made the badge promise
-     items that screen could not reach. The all-projects screen has no project
-     behind the badge, so there the list stays the whole queue, and on the
-     phone's Overview the columns pin every project's parked lanes (#2098), so
-     the badge is the sum of the tabs' ⚠ marks.
-
-     Pipelines waiting on a decision are queue items like any other (§4.6), and
-     they come from the same pure answer the board's Needs-you section renders
-     (`needsDecisionPipelineRows`), so the count, the sheet and the rows under
-     it cannot disagree. It is a slice of the desktop island's list, so the
-     phone and the desktop cannot disagree either (#2129). */
-  const shellEntries = useMemo(
-    () => (project === OVERVIEW ? needsYou : needsYou.filter((entry) => attentionEntryProject(entry) === project)),
-    [needsYou, project],
-  );
-  const shellQueueCount = shellEntries.length;
+  /* The phone's ⚠ counts the same list as the header's «Needs you», every
+     project's waiting forms, and opens the Legatus column as a sheet
+     (docs/design/legatus/build-plan.md, slice 4). */
   /* The filter is offered while anything on the board on screen waits, a
      parked lane (#2129) included: that card is what stays lit. Scoped to the
      board, so it never offers to dim a board where nothing would stay lit.
@@ -1608,14 +1542,13 @@ function ViewerApp() {
      floating panel steps aside for what it opened; a docked one stays. */
   const jumpToItem = useCallback(
     (item: AttentionItem) => {
-      if (panelFloating) setPanelOpen(false);
       /* One gesture, one history entry: the focus record below names the
          project, so the switch itself writes nothing. */
       if (item.project !== project) applyProject(item.project);
       cycleRef.current = item.id;
       requestFocus(item.file.path);
     },
-    [project, applyProject, requestFocus, panelFloating, setPanelOpen],
+    [project, applyProject, requestFocus],
   );
 
   /* A panel row that names a lane: the same deliberate act as a
@@ -1627,24 +1560,28 @@ function ViewerApp() {
         jumpToItem(entry.item);
         return;
       }
-      if (panelFloating) setPanelOpen(false);
       cycleRef.current = entry.id;
       openAttentionEntry(entry);
     },
-    [jumpToItem, openAttentionEntry, panelFloating, setPanelOpen],
+    [jumpToItem, openAttentionEntry],
   );
 
-  /* A crowned row pinned in the panel focuses its conversation, switching
-     project first if the favorite lives elsewhere — same hand-off as an
-     attention jump. */
-  const openFavorite = useCallback(
-    (row: FavoriteRow) => {
-      if (panelFloating) setPanelOpen(false);
-      if (row.project !== project) applyProject(row.project);
-      requestFocus(row.file.path);
+  /* A wait in the Legatus column that is not a form opens its card: on the
+     desktop as a panel row did, on the phone as a screen over the one the
+     operator is on, as the ⚠ sheet's rows did. */
+  const legatusWaits = useMemo(() => ({
+    entries: needsYou,
+    onOpen: (entry: MobileAttentionEntry) => {
+      if (!isMobile) { jumpToEntry(entry); return; }
+      if (entry.kind === "update") openSelfUpdate();
+      else if (entry.kind === "pipeline") mobileNav.push({ kind: "pipeline", id: entry.row.id });
+      else if (entry.kind === "conversation") {
+        if (project === OVERVIEW) { cycleRef.current = entry.id; openOverOverview(entry.item.file); }
+        else jumpToItem(entry.item);
+      }
     },
-    [project, applyProject, requestFocus, panelFloating, setPanelOpen],
-  );
+  }), [needsYou, isMobile, jumpToEntry, mobileNav, project, openOverOverview, jumpToItem]);
+
 
   useEffect(() => {
     /* Toast fires on hard-blocked signals only — a stalled id must never enter
@@ -1682,83 +1619,23 @@ function ViewerApp() {
     [allFiles],
   );
 
-  /* Crowned conversations pinned atop the panel, mirroring the scheme's
-     favorites row (issue #224). */
-  const favoritesPinned = favoriteRows.length ? (
-    <div className="mb-1 border-b border-border pb-1" data-needs-you-favorites="">
-      <div className="flex items-center gap-1 px-2.5 pb-0.5 pt-1.5 text-label font-semibold text-secondary">
-        <Crown className="h-3 w-3 fill-crown text-crown" aria-hidden />
-        {t("favorites.sectionTitle")}
-      </div>
-      {favoriteRows.map((row) => (
-        <div key={row.id} className="flex items-center gap-1 rounded-[8px] hover:bg-canvas">
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[8px] px-2.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-            title={t("favorites.focusTitle", { title: cleanTitle(row.file.title, 60) })}
-            onClick={() => openFavorite(row)}
-          >
-            <span className={`h-2 w-2 shrink-0 rounded-full ${activityDot(row.file.activity)}`} aria-hidden />
-            <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-primary">
-              {cleanTitle(row.file.title, 90)}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-crown hover:bg-crown-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-            aria-label={t("branch.unfavorite")}
-            title={t("branch.unfavorite")}
-            onClick={() => favoritesBoard.setFavorite(row.id, false)}
-          >
-            <Crown className="h-3.5 w-3.5 fill-crown" aria-hidden />
-          </button>
-        </div>
-      ))}
-    </div>
-  ) : null;
-
-  /* The row the operator is looking at: the last conversation or lane card a
-     deliberate focus landed on. */
-  const panelFocus = useMemo(() => {
-    const path = focusRequest?.path ?? null;
-    const laneId = path ? laneFocusId(path) : null;
-    return { path: laneId ? null : path, laneId };
-  }, [focusRequest]);
-
-  const panel = (placement: AttentionPanelPlacement) => (
-    <AttentionPanel
-      queue={needsYou}
-      current={project === OVERVIEW ? null : project}
-      order={railOrder}
-      projectNames={projectDisplayNames}
-      pipelines={pipelines}
-      placement={placement}
-      canDock={panelRoom(sharedWidth)}
-      onPlacement={setPanelPlacement}
-      onClose={() => setPanelOpen(false)}
-      onOpen={jumpToEntry}
-      focus={panelFocus}
-      pinned={favoritesPinned}
-    />
-  );
-
   /* On a project the island is the last item of the board's one header row;
      on the Overview it keeps the fixed top-right anchor over that bar's right
-     reserve, moved left by the panel's width while the panel is docked. The
+     reserve. A press opens the Legatus screen with its column on «Needs you»
+     (docs/design/legatus/build-plan.md, slice 4, variant 2). The
      island renders in the zero state too — muted and inert — so the corner
      always answers "what needs me?" (issue #963). In the row the funnel is
      the first row of the bar's one filter menu (`barNeedsFilter`), so the
      island there is the chip alone. */
   const attentionBadge = (inRow: boolean) => (
-    <div ref={queueRef} className="pointer-events-auto relative">
+    <div className="pointer-events-auto relative">
       <AttentionIsland
         count={waitingCount}
-        panelOpen={panelOpen}
+        panelOpen={legatusShown}
         filterActive={needsOnly && needsOnlyAvailable}
-        onTogglePanel={() => setPanelOpen((value) => !value)}
+        onTogglePanel={openNeedsYou}
         onToggleFilter={!inRow && needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
       />
-      {panelFloating ? panel("overlay") : null}
     </div>
   );
   const needsOnlyActive = needsOnly && needsOnlyAvailable;
@@ -1810,44 +1687,19 @@ function ViewerApp() {
           actions={projectRowActions}
           onToggleCrown={toggleCrown}
           projectCwds={projectCwds}
+          system={railSystem}
         />
       );
     }
     if (name === "attention") {
-      /* The Needs-you sheet (lane 8): the one list above, its rows opening
-         through the same hand-off a panel click performs. A pipeline row
-         opens the pipeline screen (lane 7) on the same stack the board is
-         on, so ‹ leaves the way the operator came in. */
+      /* The ⚠ opens the Legatus column as a sheet (docs/design/legatus/build-plan.md,
+         slice 4): every project's forms in one list, with the agents' notices on top. */
       return (
-        <MobileAttentionSheet
-          entries={shellEntries}
+        <LegatusNeedsSheet
+          legatusProject={legatus.read?.project ?? null}
+          count={waitingCount}
+          projectDisplayNames={projectDisplayNames}
           now={clock}
-          pipelines={pipelines}
-          projectNames={projectDisplayNames}
-          current={project === OVERVIEW ? null : project}
-          order={railOrder}
-          /* Over the Overview a row opens as a screen on its stack, as its
-             cards do (#2098); a project's own board focuses in place. */
-          onOpenConversation={project === OVERVIEW ? (item) => {
-            close();
-            cycleRef.current = item.id;
-            openOverOverview(item.file);
-          } : (item) => {
-            /* The conversation's screen takes the sheet's entry. */
-            close();
-            jumpToItem(item);
-          }}
-          onOpenPipeline={(row) => {
-            close();
-            /* Over the Overview a lane of any project goes on top of the
-               screen the operator is on and its own project's dashboard
-               draws it; ‹ comes back to that screen. */
-            mobileNav.push({ kind: "pipeline", id: row.id });
-          }}
-          onOpenPrototype={(notice) => {
-            close();
-            openPrototypeEntry(notice);
-          }}
           onClose={close}
           notices={noticeRows}
           onOpenNotice={openNotice}
@@ -1855,11 +1707,12 @@ function ViewerApp() {
           onNoticesSeen={markNoticesSeen}
           filterActive={needsOnly}
           onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
+          waits={{ entries: legatusWaits.entries, onOpen: (entry) => { close(); legatusWaits.onOpen(entry); } }}
         />
       );
     }
     return null;
-  }, [isMobile, shellEntries, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, jumpToItem, openPrototypeEntry, noticeRows, railOrder, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen]);
+  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount, legatusWaits]);
 
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
@@ -1870,9 +1723,9 @@ function ViewerApp() {
   ) : null, [isMobile, toastFile, project, openOverOverview, openFile]);
   const filterActive = needsOnly && needsOnlyAvailable;
   const mobileShell = useMemo<MobileShellHost | null>(() => isMobile ? {
-    attentionCount: shellQueueCount, noticeDot: phoneNotices.unseen, filterActive, arrival: mobileArrival, workspaceEyebrow,
+    attentionCount: waitingCount, noticeDot: phoneNotices.unseen, filterActive, arrival: mobileArrival, workspaceEyebrow,
     renderSheet: renderViewerSheet,
-  } : null, [isMobile, shellQueueCount, phoneNotices.unseen, filterActive, mobileArrival, workspaceEyebrow]);
+  } : null, [isMobile, waitingCount, phoneNotices.unseen, filterActive, mobileArrival, workspaceEyebrow]);
 
   const shell = (
     <div className="flex h-full">
@@ -1881,7 +1734,7 @@ function ViewerApp() {
         <button type="button" className="rounded-[8px] bg-brand px-3 py-1.5 font-semibold text-on-brand pointer-coarse:min-h-11" onClick={() => window.location.reload()}>{t("selfUpdate.reconnect.reload")}</button>
       </div> : null}
       {isMobile || railHidden ? null : (
-        <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} />
+        <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} system={railSystem} />
       )}
       {/* Hidden rail (issue #1819): one small control at the top-left edge of
           the main area brings it back, and nothing else of the rail is left on
@@ -1929,12 +1782,10 @@ function ViewerApp() {
             toast appears, so a new toast visually docks into it (D7). On the
             phone the badge lives in the board header and the toast docks in flow
             below (see the mobile banner), so this fixed anchor is desktop-only. */}
-        <BoardPaneProvider onPane={setBoardPane}>
+        <BoardPaneProvider onPane={ignorePane}>
         <BarNeedsFilterProvider value={isMobile ? null : barNeedsFilter}>
         <BarIslandProvider island={isMobile ? null : (inRow) => {
-          /* A floating panel hangs where the toast would, and already lists
-             what the toast announces. */
-          const toast = toastFile && !panelFloating ? (
+          const toast = toastFile ? (
             <AttentionToast
               file={toastFile}
               mobile={false}
@@ -1947,22 +1798,18 @@ function ViewerApp() {
           ) : null;
           /* In a project's bar the island is the row's last item, after ⋯,
              in the flow: nothing is drawn over the row, and Tab reaches it
-             where it is drawn. With the needs-you panel docked the chip
-             leaves the row, since the panel beside the board already says
-             what it would. The toast hangs 8 px under the 48 px row, at the
-             window's right edge or the docked panel's. The text size and
+             where it is drawn. The toast hangs 8 px under the 48 px row, at the
+             window's right edge. The text size and
              leading are the page's, which the board's own font would
              otherwise replace there. */
           if (inRow) {
             return (
               <>
-                {panelDocked ? null : (
-                  <div className="pointer-events-none relative flex shrink-0 items-center text-[15px] leading-normal" data-bar-island-flow="">
-                    {attentionBadge(true)}
-                  </div>
-                )}
+                <div className="pointer-events-none relative flex shrink-0 items-center text-[15px] leading-normal" data-bar-island-flow="">
+                  {attentionBadge(true)}
+                </div>
                 {toast ? (
-                  <div className="pointer-events-none fixed top-14 z-50 flex flex-col items-end text-[15px] leading-normal" style={{ right: panelDocked ? PANEL_WIDTH + 16 : 16 }}>
+                  <div className="pointer-events-none fixed top-14 z-50 flex flex-col items-end text-[15px] leading-normal" style={{ right: 16 }}>
                     {toast}
                   </div>
                 ) : null}
@@ -1976,7 +1823,7 @@ function ViewerApp() {
           return (
             <div
               className={`pointer-events-none fixed ${project === OVERVIEW ? "top-12 gap-2" : "top-2 gap-4"} z-50 flex flex-col items-end text-[15px] leading-normal`}
-              style={{ right: panelDocked ? PANEL_WIDTH + 16 : 16 }}
+              style={{ right: 16 }}
             >
               {attentionBadge(false)}
               {toast}
@@ -1985,6 +1832,20 @@ function ViewerApp() {
         }}>
         {relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
+        ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
+          <LegatusScreen
+            screen={legatus}
+            files={allFiles}
+            projectDisplayNames={projectDisplayNames}
+            needsByProject={needsYouByProject}
+            waitingCount={waitingCount}
+            now={clock * 1000}
+            phone={isMobile}
+            mobileShell={mobileShell}
+            onOpenProject={(target) => { selectProject(target); expandKanbanSeat(target); }}
+            onOpenConversation={openOverOverview}
+            waits={legatusWaits}
+          />
         ) : project === OVERVIEW && !liftedProject ? (
           <OverviewBoard
             files={files}
@@ -2065,7 +1926,6 @@ function ViewerApp() {
           </div>
         ) : null}
       </main>
-      {panelDocked ? panel("docked") : null}
       {/* Runtime connection pill — mounts the tab-wide bus and shows live /
           reconnecting / degraded / offline. Renders nothing while slice-one is
           disabled, so on the landing page it is inert. Docked bottom-left, clear
@@ -2082,9 +1942,9 @@ function ViewerApp() {
           nothing mounts on the phone. */}
       <SoundCaptions
         mobile={isMobile}
-        right={panelDocked ? PANEL_WIDTH + 16 : 16}
-        hidden={panelFloating}
-        suppressPath={toastFile && !panelFloating ? toastFile.path : null}
+        right={16}
+        hidden={false}
+        suppressPath={toastFile ? toastFile.path : null}
         titleOf={captionConversationTitle}
         onOpen={openCaptionTarget}
       />

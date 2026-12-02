@@ -41,5 +41,6 @@ export async function sendBridgeReportTelegram(reportId: unknown, callerId: stri
     topicId: copy.topicId,
     format: "html",
     silent: true,
+    publicationKind: "report",
   });
 }

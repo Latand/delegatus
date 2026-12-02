@@ -9,6 +9,21 @@ const read = (version: string, name: string) => JSON.parse(fs.readFileSync(path.
 describe("reviewed pins", () => {
   const validator = (schema: { definitions: object }, ref: string) => new Ajv({ strict: false }).compile({ $ref: ref, definitions: schema.definitions });
 
+  test("0.173.0 requires an assessment in experimental Guardian reviews", () => {
+    const review = "#/definitions/v2/ThreadGuardianReviewResponse";
+    const previous = validator(read("0.172.0", "experimental"), review);
+    const current = validator(read("0.173.0", "experimental"), review);
+    for (const skipped of [{ callId: "review" }, { callId: "review", assessment: null }]) {
+      expect(previous(skipped)).toBeTrue();
+      expect(current(skipped)).toBeFalse();
+    }
+    const assessed = { callId: "review", assessment: {
+      outcome: "allow", rationale: "Read requested", riskLevel: "low", userAuthorization: "high",
+    } };
+    expect(previous(assessed)).toBeTrue();
+    expect(current(assessed)).toBeTrue();
+  });
+
   test.each(["stable", "experimental"])("0.171.0 scopes MCP elicitations and drops the project position (%s)", name => {
     const previous = read("0.170.0", name), current = read("0.171.0", name);
     expect(codexSchemaBreaks(previous, current)).toEqual(name === "stable" ? [

@@ -1179,7 +1179,7 @@ async function main() {
     if (process.platform !== "linux" || !process.env.INVOCATION_ID && !managedFixture) return;
     try {
       const { refreshLauncherCpuPlacement } = await import("./install-cpu-placement.mjs");
-      await refreshLauncherCpuPlacement();
+      await refreshLauncherCpuPlacement(packageRoot);
     } catch (error) {
       const fixtureReason = managedFixture && error instanceof Error ? ` ${error.message}` : "";
       console.warn(`[delegatus] Could not verify CPU and disk priority. Check the System panel.${fixtureReason}`);

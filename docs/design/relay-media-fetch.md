@@ -355,6 +355,8 @@ label is added to the union at `src/lib/viewerLoopMonitor.ts:34`):
   `Content-Encoding` or `Content-Range`, and a known `Delegatus-Media-Kind`.
   Per-filesystem reservations count all admitted jobs until completion or cleanup;
   a suspended free-space probe also accounts for writes completed since it began.
+  Relay request media above 20 MiB (`relay_media_large`) reserves in the same
+  budget (`src/lib/externalRelay/diskBudget.ts`).
 
 No step waits synchronously; every file operation is the promise form; memory
 per job is one stream buffer. No performance gain is claimed.

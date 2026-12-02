@@ -64,13 +64,13 @@ export function ServicePriorityLines({ priority }: { priority: NonNullable<Resou
   const { t } = useLocale();
   const weights = (values: typeof priority.viewer) => t("resources.priorityWeights", {
     cpu: values.cpu ?? t("resources.priorityMissing"),
-    io: values.io ?? t("resources.priorityMissing"),
+    io: values.ioUnit === "bfq" ? `BFQ ${values.io}` : values.io ?? t("resources.priorityMissing"),
   });
   return (
     <div className="space-y-0.5 text-[11px] leading-[14px] tabular-nums" data-service-priority>
-      <div>{t("resources.priorityViewer")} · {weights(priority.viewer)}</div>
-      <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>
-      {priority.warning ? <div role="status" className="text-warning">{t("resources.priorityWarning")}</div> : null}
+      <div>{t(priority.agents ? "resources.priorityViewer" : "resources.priorityContainer")} · {weights(priority.viewer)}</div>
+      {priority.agents && <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>}
+      {priority.warning ? <div role="status" className="text-warning">{t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning")}</div> : null}
     </div>
   );
 }

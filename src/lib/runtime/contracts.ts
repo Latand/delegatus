@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateTimingChange } from "@/runtime-host/candidatePerformanceMetrics";
 import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
@@ -1017,13 +1018,13 @@ export interface ViewerHealthEvidence {
   performance?: CandidatePerformanceEvidence;
   artifactPerformance?: { expected: false } | {
     expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
-    scenarioVersion: number; producerRunId: number;
+    scenarioVersion: number; producerRunId: number; notes?: CandidateTimingChange[];
   };
   localChecks?: {
     readiness?: CandidateLocalCheck;
     storage?: CandidateLocalCheck;
     board?: CandidateLocalCheck | null;
-    timing?: CandidateLocalCheck | null;
+    timing?: CandidateRehearsalOutcome["timing"];
     rollback?: CandidateLocalCheck;
     handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
     rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };

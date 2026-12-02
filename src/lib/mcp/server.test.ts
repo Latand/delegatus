@@ -2001,6 +2001,7 @@ describe("MCP tool service", () => {
         "request_secret",
         "read_secret_request",
         "dismiss_attention",
+        "set_form_deadline",
         "bridge_report",
         "bridge_directive",
         "get_orchestrator",

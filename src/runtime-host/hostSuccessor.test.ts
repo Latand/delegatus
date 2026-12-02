@@ -440,7 +440,7 @@ test("issue 518: staging creates a dockerd-owned successor from the candidate im
   expect(run).toBeDefined();
   expect(run).toContain(candidate.image);
   expect(run?.join(" ")).toContain("--restart unless-stopped");
-  expect(run?.join(" ")).toContain("--cpu-shares 51200 --blkio-weight 1000");
+  expect(run?.join(" ")).toContain("--cgroup-parent user.slice --cgroupns private --cpu-shares 51200 --blkio-weight 1000");
   expect(run?.join(" ")).toContain("--health-cmd bun-container run scripts/runtime-host-healthcheck.ts");
   expect(run?.join(" ")).toContain("--health-interval 10s --health-timeout 3s --health-retries 3");
   expect(run?.join(" ")).toContain(`-e ${RUNTIME_HOST_FENCE_WAIT_ENV}=`);

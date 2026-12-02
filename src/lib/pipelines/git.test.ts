@@ -2472,7 +2472,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1 }));
     fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
     fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
     const head = await box.commit("change.txt", "accepted work\n");
@@ -2758,13 +2758,17 @@ for (const scenario of [
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 }, 60_000);
 
-test.each([false, true])("a historical candidate gate uses the current checkpoint comparator and preserves refusal=%s", async refused => {
+test.each([
+  { refused: false, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: true, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueResume: 1 } },
+])("a historical candidate uses canonical preparation ($capabilities, refusal=$refused)", async ({ refused, capabilities }) => {
   const box = await publishSandbox();
   try {
     const scripts = path.join(box.subject.worktreeDir, "scripts"); fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// historical publication gate\n");
     fs.writeFileSync(path.join(scripts, "local-gate-tests.ts"), "// historical deferred-write comparator\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), '{"publicationPrepare":0,"publicationCheckpoints":0}\n');
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify(capabilities));
     const head = await box.commit("change.txt", "accepted work\n");
     let prepared = 0, pushed = 0, observed: Partial<NodeJS.ProcessEnv> | undefined;
     const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);

@@ -67,6 +67,15 @@ export interface AgentFacts {
   obligations: Fact<string[]>;
   activity: Fact<{ tools: number; flags: string[]; providerRetry: boolean }>;
 }
+export function agentTurnNativeCursor(turn: AgentFacts["turn"]): number | undefined {
+  return memoryEvidenceCursor(turn.evidence);
+}
+export function memoryEvidenceCursor(evidence: Evidence): number | undefined {
+  const match = evidence.source === "host-memory" && /^seq:(\d+)$/.exec(evidence.ref);
+  const cursor = match ? Number(match[1]) : undefined;
+  return Number.isSafeInteger(cursor) ? cursor : undefined;
+}
+
 export interface AgentVerdict {
   state: AgentState | null;
   quality: "verified" | "unverified";
@@ -130,6 +139,18 @@ export interface AgentProjection {
   verdict: AgentVerdict;
   revision: number;
   pendingPublication: boolean;
+  /** Highest native sequence observed for this physical subject across reconciliations. */
+  observedEventCursor?: number;
+  /** A prior held observation lost its native position before the upgrade. */
+  handoffCoverageUnknown?: true;
+  /** Superseded memory observations still owed a later native end. Null means overflow. */
+  handoffTurns?: { id: string; cursor: number }[] | null;
+  /** The journal accepted this revision's open turn and its position. */
+  turnPublished?: true;
+  /** Native boundaries seen open while memory reported idle, awaiting their terminals. */
+  nativeConflicts?: string[] | null;
+  /** Known names retained while the current obligation fact is unreadable. */
+  retainedBackground?: string[] | null;
   /** Cleared with the publication acknowledgement. Older pending rows owe a refresh. */
   pendingFilesRevision?: boolean;
   publishable?: boolean;
@@ -138,6 +159,17 @@ export interface AgentProjection {
   rssBytes: number | null;
   rssCapturedAt?: number;
   terminalAt?: number;
+}
+export function validHandoffObservation(row: AgentProjection): boolean {
+  const names = (value: unknown) => value == null || (Array.isArray(value)
+    && value.every(name => typeof name === "string" && name.length > 0 && name.length <= 256));
+  return (row.observedEventCursor === undefined || (Number.isSafeInteger(row.observedEventCursor) && row.observedEventCursor >= 0))
+    && (row.handoffCoverageUnknown === undefined || row.handoffCoverageUnknown === true)
+    && (row.turnPublished === undefined || row.turnPublished === true)
+    && names(row.retainedBackground) && names(row.nativeConflicts)
+    && (row.handoffTurns == null || (Array.isArray(row.handoffTurns) && row.handoffTurns.every(turn => turn
+      && typeof turn.id === "string" && turn.id.length > 0 && turn.id.length <= 256
+      && Number.isSafeInteger(turn.cursor) && turn.cursor >= 0)));
 }
 export interface AgentStateJournal {
   version: 1;
