@@ -8295,6 +8295,122 @@ describe("dictation recovery status", () => {
   });
 });
 
+describe("finished agent", () => {
+  /*
+   * A finished agent reads as an outcome, not a fault (operator, 2026-12-01).
+   * The recovery banner and its buttons are gone; on the desktop the header's
+   * age carries the state, «done · 16 min ago», or «stopped · …» for a host
+   * lost over an open turn, in the age's own quiet tone. The phone has no
+   * pane header: its bar's state line says it once, in the same quiet tone,
+   * and the composer under it is the ordinary one, with the ordinary send and
+   * placeholder and no restart. Both surfaces — the conversation pane and the
+   * seat's conversation — every language, theme and width, with one width
+   * between the named pair.
+   */
+  const NOW = new Date("2026-12-01T10:00:00.000Z");
+  browserTest("the pane says done quietly, keeps the composer, and shows no recovery banner", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "finished-agent");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const surface of ["pane", "orchestrator"] as const) for (const turn of ["settled", "open"] as const) for (const lang of ["en", "uk"] as const)
+        for (const theme of ["light", "dark"] as const) for (const width of [390, 900, 1440]) {
+          const tag = `${surface}-${turn}-${lang}-${theme}-${width}`;
+          const phone = width === 390;
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=finished-agent&lang=${lang}&turn=${turn}&surface=${surface}`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+          try {
+            const textarea = page.locator("textarea").first();
+            await textarea.waitFor();
+            expect(await textarea.isEditable()).toBe(true);
+            expect(await page.locator("[data-dead-host-banner]").count()).toBe(0);
+            /* Nothing on the screen wears the danger tone or raises an alert. */
+            const alarming = await page.evaluate(() => [...document.querySelectorAll(".text-danger, .bg-danger, .bg-danger-soft, .border-danger, [role=alert]")]
+              .filter((node) => (node as HTMLElement).offsetParent !== null).map((node) => (node as HTMLElement).outerHTML.slice(0, 120)));
+            expect(alarming).toEqual([]);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+            const ended = page.locator("[data-host-ended]");
+            const age = translate(lang, "time.agoMin", { n: 16 });
+            const statePhrase = turn === "settled" ? translate(lang, "mobile2.chat.stateDone", { age }) : translate(lang, "mobile2.chat.stateKilledAge", { age });
+            /* No restart anywhere, in either language: a message brings the agent back. */
+            const visible = await page.evaluate(() => document.body.innerText);
+            const labels = await page.evaluate(() => [...document.querySelectorAll("[aria-label], [title], [placeholder]")]
+              .map((node) => [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("placeholder")].filter(Boolean).join(" ")).join("\n"));
+            for (const text of [visible, labels]) expect(text).not.toMatch(/respawn|restart|перезапуст|відновити розмову|хост зупинено|host stopped/i);
+            if (phone) {
+              expect(await ended.count()).toBe(0);
+              /* The bar says the state once, in the quiet tone the done state wears. */
+              const bar = page.locator("[data-mobile2-chat-state]");
+              expect(await bar.count()).toBe(1);
+              expect(await bar.innerText()).toBe(statePhrase);
+              expect(await bar.evaluate((node) => node.className.includes("text-secondary"))).toBe(true);
+              expect(visible.split(statePhrase).length - 1).toBe(1);
+              /* The composer is the ordinary one: Send in the slot, its own placeholder. */
+              expect(await page.locator("[data-mobile2-send]").getAttribute("data-mobile2-send")).toBe("send");
+              expect(await textarea.getAttribute("placeholder")).toBe(surface === "orchestrator"
+                ? translate(lang, "composer.placeholderOrchestrator", { project: "delegatus" })
+                : translate(lang, "composer.placeholderSend"));
+            } else {
+              if (surface === "orchestrator") {
+                /* The seat's dock has no pane header and no state line: transcript and composer. */
+                expect(await ended.count()).toBe(0);
+                expect(await textarea.getAttribute("placeholder")).toBe(translate(lang, "composer.placeholderOrchestrator", { project: "delegatus" }));
+                await page.screenshot({ path: path.join(out, `${tag}.png`) });
+                expect(pageErrors).toEqual([]);
+                continue;
+              }
+              expect(await ended.getAttribute("data-host-ended")).toBe(turn === "settled" ? "done" : "killed");
+              expect(await ended.innerText()).toBe(statePhrase);
+              expect(await ended.locator("button").count()).toBe(0);
+              /* Measured from the text range: whole, inside the window and its header, and readable. */
+              const reading = await ended.evaluate((node) => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const text = range.getBoundingClientRect();
+                const header = node.closest("header")!.getBoundingClientRect();
+                const parse = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+                const luminance = ([r, g, b]: number[]) => {
+                  const channel = (c: number) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+                  return 0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!);
+                };
+                let surface: Element | null = node;
+                let background = "rgba(0, 0, 0, 0)";
+                while (surface) {
+                  const fill = getComputedStyle(surface).backgroundColor;
+                  if (parse(fill)[3] !== 0 && fill !== "rgba(0, 0, 0, 0)" && fill !== "transparent") { background = fill; break; }
+                  surface = surface.parentElement;
+                }
+                const fg = luminance(parse(getComputedStyle(node).color));
+                const bg = luminance(parse(background));
+                return {
+                  text: { left: text.left, right: text.right, top: text.top, bottom: text.bottom },
+                  header: { left: header.left, right: header.right, top: header.top, bottom: header.bottom },
+                  clipped: (node as HTMLElement).scrollWidth > (node as HTMLElement).clientWidth + 0.5,
+                  color: getComputedStyle(node).color, background,
+                  contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+                  fontSize: getComputedStyle(node).fontSize,
+                  viewport: window.innerWidth,
+                };
+              });
+              readings[tag] = reading;
+              expect(reading.clipped).toBe(false);
+              expect(reading.text.left).toBeGreaterThanOrEqual(reading.header.left);
+              expect(reading.text.right).toBeLessThanOrEqual(Math.min(reading.header.right, reading.viewport));
+              expect(reading.text.top).toBeGreaterThanOrEqual(reading.header.top);
+              expect(reading.text.bottom).toBeLessThanOrEqual(reading.header.bottom);
+              expect(reading.contrast).toBeGreaterThanOrEqual(4.5);
+            }
+            await page.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  });
+});
+
 /*
  * Pictures attached on the phone (operator report, 2026-12-01: three
  * screenshots attached, and the composer showed only the draft, the model

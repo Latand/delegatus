@@ -169,7 +169,7 @@ test("with the structured-hosts gate OFF a structured host falls back to the leg
   await act(async () => root.unmount());
 });
 
-test("a dead host omits the Kill control entirely (the banner owns recovery)", async () => {
+test("a dead host omits the Kill control entirely (a message brings the agent back)", async () => {
   currentRv = rv("claude-broker", "dead");
   const { host, root } = await mount(file({ proc: null, activity: "idle" }));
   expect(killBtns(host).length).toBe(0);

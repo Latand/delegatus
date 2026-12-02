@@ -29,12 +29,12 @@ const SUPERSEDED = {
   reason: "recovery-spawn",
 };
 
-test("a superseded card mounts the successor banner instead of the composer and dead-host recovery", () => {
+test("a superseded card mounts the successor banner instead of the composer and the ended-host phrase", () => {
   const html = renderToStaticMarkup(
     <BranchPane file={file({ supersededBy: SUPERSEDED, activityReason: "superseded" })} tasks={[]} isRoot />,
   );
   expect(html).toContain("data-superseded-banner");
-  expect(html).not.toContain("data-dead-host-banner");
+  expect(html).not.toContain("data-host-ended");
   expect(html).not.toContain("<textarea");
   expect(html.match(/data-strip-surface="([a-z-]+)"/)?.[1]).toBe("superseded");
 });

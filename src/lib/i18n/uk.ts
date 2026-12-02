@@ -1727,7 +1727,6 @@ export const uk: Record<keyof typeof en, Message> = {
   // Agent control strip (issue #241)
   "strip.live": "наживо",
   "strip.resume": "відновити",
-  "strip.deadMode": "мертвий хост",
   "strip.moreActions": "Більше дій",
   "strip.stopSubagent": "перериває кореневого агента",
   "strip.compactSubagent": "недоступно для субагентів",
@@ -1737,16 +1736,11 @@ export const uk: Record<keyof typeof en, Message> = {
   "strip.compactBusyTurn": "недоступно, поки триває хід",
   "strip.resolving": "визначаємо середовище агента…",
 
-  // Dead-host banner (issue #247)
-  "deadHost.title": "Агент неактивний · {since} — надсилання поверне його",
-  "deadHost.body": "Пишіть і надсилайте як завжди. Повідомлення спершу зберігається цілком — і текст, і зображення, — потім агент запускається знову й повідомлення доставляється. Очікувані підтвердження застаріли. Елементи керування нижче — необовʼязкові.",
-  "deadHost.respawn": "Відновити розмову",
-  "deadHost.attach": "Відкрити в терміналі",
+  // Finished agent host (issue #247)
   "deadHost.recheck": "Перевірити знову",
   "deadHost.recheckFailed": "Не вдалося зʼєднатися зі середовищем — спробуйте ще раз.",
   "strip.recheckHint": "Перевірити хост середовища ще раз",
-  "deadHost.respawnFailed": "Не вдалося перезапустити — спробуйте ще раз.",
-  "deadHost.sendBlocked": "хост мертвий — відновіть, щоб продовжити",
+  "deadHost.sendBlocked": "агент завершив — перевірте ще раз і надішліть",
   "deadHost.notResumable": "Ця розмова не має власної сесії, яку можна відновити. Продовжте в кореневій розмові або відкрийте її в терміналі.",
   "deadHost.rootRemoved": "Кореневої розмови, якій належить ця, більше немає, тож відновлювати нічого. Почніть нову розмову — текст і вкладення збережено.",
   "deadHost.expiredCard": "застаріло — хост помер, перш ніж на це відповіли",
@@ -5305,9 +5299,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "mobile2.composer.stop": "Зупинити агента",
   "mobile2.composer.queue": "У чергу",
   "mobile2.composer.queueAria": "У чергу — доставимо, щойно рантайм відновить зв'язок",
-  "mobile2.composer.respawn": "Перезапустити",
-  "mobile2.composer.respawnAria": "Перезапустити агента",
-  "mobile2.composer.placeholderKilled": "зупинено · текст чекає в черзі до перезапуску",
   "mobile2.composer.placeholderHeld": "утримано · надіслане стає в чергу",
   "mobile2.composer.placeholderOffline": "офлайн · надіслане доставимо після відновлення зв'язку",
   /* Екран акаунтів і лімітів mobile v2 (#1439, лінія 9): для кожного рушія
@@ -5394,7 +5385,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "mobile2.board.started": "запущено {age} тому",
   "mobile2.chat.stateKilledAge": "зупинено · {age}",
   "mobile2.chat.stateHeldQueued": { one: "утримано · {count} повідомлення в черзі", few: "утримано · {count} повідомлення в черзі", many: "утримано · {count} повідомлень у черзі", other: "утримано · {count} повідомлень у черзі" },
-  "mobile2.composer.placeholderStopped": "хост зупинено · текст чекає в черзі до перезапуску",
   /* Mobile v2, лейн 10: екран пайплайна перебирає те, до чого вів прибраний док. */
   "mobile2.pipeline.configure": "Налаштувати етап {stage}",
   "mobile2.pipeline.configureTitle": "Налаштування · {stage}",
