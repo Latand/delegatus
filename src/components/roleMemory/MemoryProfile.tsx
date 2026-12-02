@@ -35,7 +35,7 @@ function Placeholder({ lines, className = "mt-3" }: { lines: number; className?:
 }
 
 /** Today's summaries read "today 14:02", older ones the short date and the time. */
-function stamp(createdAt: string, locale: string, today: string): string {
+export function stamp(createdAt: string, locale: string, today: string): string {
   const at = new Date(createdAt), tag = locale === "uk" ? "uk-UA" : "en-US", now = new Date();
   const time = at.toLocaleTimeString(tag, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return at.toDateString() === now.toDateString() ? `${today} ${time}` : `${at.toLocaleDateString(tag, { day: "numeric", month: "short" })}, ${time}`;

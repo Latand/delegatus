@@ -14,7 +14,9 @@ import type { RoleMemoryProjectView, RuleView, ScopeKind, ScopeView, StageLesson
 import { useModalLayer } from "@/components/modalLayer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { levelLabel, MemoryProfile, profileLevels, SCROLL_FADE, SliceTopics, type Selection } from "./MemoryProfile";
+import { ProfileEntry, ProfilePages, StopSyncingQuestion, type ProfilePage } from "./ProfilePages";
 import { RoleMark } from "./RoleMark";
+import { useLocalProfile } from "./useLocalProfile";
 import { useMemoryProfile } from "./useMemoryProfile";
 
 /* Role memory on the operator's surfaces (docs/design/role-memory.md §3.1).
@@ -107,7 +109,7 @@ export function openRulesWindow(project: string, focusRule?: string): void {
 }
 
 /** Mounted once beside the Viewer's other hosts. */
-export function LearnedRulesWindowHost() {
+export function LearnedRulesWindowHost({ projectNames }: { projectNames?: Readonly<Record<string, string>> }) {
   const [request, setRequest] = useState<{ project: string; focusRule?: string } | null>(null);
   useEffect(() => {
     const open = (event: Event) => setRequest((event as CustomEvent<{ project: string; focusRule?: string }>).detail);
@@ -115,7 +117,7 @@ export function LearnedRulesWindowHost() {
     return () => window.removeEventListener(OPEN_EVENT, open);
   }, []);
   const close = useCallback(() => setRequest(null), []);
-  return request ? <RulesWindow key={`${request.project}/${request.focusRule ?? ""}`} project={request.project} focusRule={request.focusRule} onClose={close} /> : null;
+  return request ? <RulesWindow key={`${request.project}/${request.focusRule ?? ""}`} project={request.project} focusRule={request.focusRule} projectNames={projectNames} onClose={close} /> : null;
 }
 
 /** Only a whole answer is drawn; anything else reads as a failed read. */
@@ -229,12 +231,16 @@ const KIND_TONE: Record<ScopeKind, { dot: string; soft: string }> = {
 /* A curator rewrite carries no source role; the curator is the role that wrote it. */
 const revisionRole = (revision: { by: string; roleId?: string | null }) => revision.by === "curator" ? "curator" : revision.roleId;
 
-function RuleRow({ rule, kind, focused, scopeRole, onDelete, onRevert }: { rule: RuleView; kind: ScopeKind; focused: boolean; scopeRole: string | null; onDelete: (rule: RuleView) => void; onRevert?: (id: string) => void }) {
+/** What the memory profile does with the rules, once there is one: the rules it leaves out, and the two presses that change that. */
+export interface RuleSync { excluded: ReadonlySet<string>; busy: boolean; onStop: (id: string) => void; onAgain: (id: string) => void }
+
+function RuleRow({ rule, kind, focused, scopeRole, sync, onDelete, onRevert }: { rule: RuleView; kind: ScopeKind; focused: boolean; scopeRole: string | null; sync?: RuleSync; onDelete: (rule: RuleView) => void; onRevert?: (id: string) => void }) {
   const { t } = useLocale();
   const [expansion, setExpansion] = useState({ focused, open: focused });
   const open = expansion.focused === focused ? expansion.open : focused || expansion.open;
   const row = useRef<HTMLLIElement>(null);
   useEffect(() => { if (focused) row.current?.scrollIntoView({ block: "nearest" }); }, [focused]);
+  const unsynced = !!sync?.excluded.has(rule.id);
   /* Who left it is news only where it differs from the scope's own role. */
   const author = rule.roleId && rule.roleId !== scopeRole ? roleNameById(t, rule.roleId) : null;
   const revision = rule.revisedBy;
@@ -261,6 +267,11 @@ function RuleRow({ rule, kind, focused, scopeRole, onDelete, onRevert }: { rule:
           </span>
         ) : null}
       </button>
+      {sync && (open || unsynced) ? <div data-rule-sync={unsynced ? "off" : "on"} className="flex flex-wrap items-center gap-x-2 text-label leading-4 text-muted">
+        {unsynced ? <span>{t("profilePage.excluded.mark")}</span> : null}
+        {open ? <button type="button" data-rule-sync-toggle={rule.id} disabled={sync.busy} onClick={() => (unsynced ? sync.onAgain : sync.onStop)(rule.id)}
+          className="-ml-1 min-h-6 px-1 font-semibold text-secondary underline underline-offset-2 hover:text-primary disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11">{t(unsynced ? "profilePage.excluded.again" : "profilePage.stop")}</button> : null}
+      </div> : null}
       {open ? <EarlierTexts rule={rule} onRevert={onRevert} /> : null}
       </div>
       {kind !== "swarm" && <button type="button" data-learned-rule-delete={rule.id} aria-label={t("roleMemory.delete")} title={t("roleMemory.delete")} onClick={() => onDelete(rule)}
@@ -324,7 +335,8 @@ function UndoRow({ onUndo }: { onUndo: () => void }) {
 const NEAR_BOUND = 0.8;
 
 /** One level's rules, drawn flat: its heading in the text colour with its count when it has rules, its subtitle and `below`, its rows, what left it behind one toggle, and its size once it nears its bound. It never scrolls itself; the pane that holds it does. An empty level says so once, in its body. */
-export function RuleSection({ kind, title, subtitle, below, scope, focusRule, removed, onDelete, onRestore, onRevert, allRules, onFocus, emptyShown = true }: {
+export function RuleSection({ kind, title, subtitle, below, scope, focusRule, removed, sync, onDelete, onRestore, onRevert, allRules, onFocus, emptyShown = true }: {
+  sync?: RuleSync;
   allRules?: RuleView[]; onFocus?: (id: string) => void;
   /** False where the window already says in view that no level holds a rule, so the level does not say it again. */
   emptyShown?: boolean;
@@ -342,7 +354,7 @@ export function RuleSection({ kind, title, subtitle, below, scope, focusRule, re
   const count = scope?.active.length ?? 0;
   const left = scope?.left.length ?? 0;
   const undo = removed && scope && removed.scope === scope.scope ? removed : null;
-  const rows: ReactNode[] = shown.map((rule) => <RuleRow key={rule.id} rule={rule} kind={kind} focused={rule.id === focusRule} scopeRole={scope!.roleId} onDelete={onDelete} onRevert={onRevert} />);
+  const rows: ReactNode[] = shown.map((rule) => <RuleRow key={rule.id} rule={rule} kind={kind} focused={rule.id === focusRule} scopeRole={scope!.roleId} sync={kind === "swarm" ? undefined : sync} onDelete={onDelete} onRevert={onRevert} />);
   if (undo) rows.splice(Math.min(undo.at, rows.length), 0, <UndoRow key="undo" onUndo={() => onRestore(undo.rule)} />);
   return (
     <section data-rules-section={kind} data-rules-scope-page={scope?.scope ?? ""} className="flex min-w-0 flex-col">
@@ -380,9 +392,10 @@ type Opener = { attr: "data-profile-level" | "data-profile-topic"; value: string
 /**
  * The memory profile window: the profile and its levels on the left, the
  * chosen level's rules on the right, one scroller each. A phone shows one of
- * them at a time: the list first, a level behind «← Profile».
+ * them at a time: the list first, a level behind «← Profile». The profile that
+ * keeps the rules has one row here, and its pages take the window's whole body.
  */
-export function RulesWindow({ project, focusRule, onClose }: { project: string; focusRule?: string; onClose: () => void }) {
+export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: { project: string; focusRule?: string; projectNames?: Readonly<Record<string, string>>; onClose: () => void }) {
   const { t, locale } = useLocale();
   const failures: Record<string, string> = {
     "no-account": t("roleMemory.failure.noAccount"), "no-repository": t("roleMemory.failure.noRepository"),
@@ -413,6 +426,20 @@ export function RulesWindow({ project, focusRule, onClose }: { project: string; 
   /* Only a change to the rules themselves asks for a new profile; a re-read of the same rules does not. */
   const revision = useMemo(() => view?.scopes.map(scope => `${scope.scope}:${scope.active.map(rule => `${rule.id}@${rule.changedAt}`).join(",")}`).join("|") ?? "", [view]);
   const profile = useMemoryProfile(project, locale, revision);
+  const local = useLocalProfile(revision);
+  const [trail, setTrail] = useState<readonly ProfilePage[]>([]);
+  const paged = trail.length > 0;
+  const [stopping, setStopping] = useState<string | null>(null);
+  const kept = local.reading.panel?.state === "local" ? local.reading.panel.profile : null;
+  const excluded = kept?.excluded;
+  const sync: RuleSync | undefined = excluded && { excluded: new Set(excluded), busy: local.sending !== null, onStop: setStopping, onAgain: (id) => void local.send({ action: "exclude", id, excluded: false }) };
+  const entryFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (paged || !entryFocus.current) return;
+    entryFocus.current = false;
+    frame.current?.querySelector<HTMLElement>('[data-profile-go="panel"]')?.focus();
+  }, [paged]);
+  const leavePage = () => { entryFocus.current = trail.length === 1; setTrail(trail.slice(0, -1)); };
   const levels = profileLevels(view, profile.view);
   const listed = (scope: string | undefined) => !!scope && levels.some(level => level.scope === scope);
   const focusScope = localFocus ? scopes.find(scope => scope.active.some(rule => rule.id === localFocus) || scope.left.some(rule => rule.id === localFocus))?.scope : undefined;
@@ -457,7 +484,7 @@ export function RulesWindow({ project, focusRule, onClose }: { project: string; 
     if (!await act("restore", rule.id)) setUndo(held);
   };
   if (typeof document === "undefined") return null;
-  const shared = { focusRule: localFocus, allRules: scopes.flatMap(s => s.active), onFocus: focusRuleAt, removed: undo, onDelete: remove, onRestore: restore, onRevert: (id: string) => void act("revert", id) };
+  const shared = { focusRule: localFocus, allRules: scopes.flatMap(s => s.active), onFocus: focusRuleAt, removed: undo, sync, onDelete: remove, onRestore: restore, onRevert: (id: string) => void act("revert", id) };
   const pane = (() => {
     if (!view || !current) return null;
     let body: ReactNode = null;
@@ -487,20 +514,26 @@ export function RulesWindow({ project, focusRule, onClose }: { project: string; 
   })();
   const list = <MemoryProfile rules={view} profile={profile} levels={levels} selected={mobile ? null : current} mobile={mobile} onSelect={select} />;
   /* On the desktop the window keeps one height and one top, so choosing another level never moves its edges. */
-  return createPortal(
+  const entry = <ProfileEntry profile={local} mobile={mobile} onOpen={() => { local.forget(); setTrail(["panel"]); }} />;
+  return createPortal(<>
     <div className={`fixed inset-0 ${Z.overlay} flex items-stretch justify-center bg-black/40 md:items-start md:px-6 md:pb-6 md:pt-[max(1.5rem,calc((100dvh_-_min(820px,90dvh))/2))]`} onClick={onClose}>
-      <section ref={frame} tabIndex={-1} data-rules-window="" role="dialog" aria-modal="true" aria-labelledby="rules-window-title"
+      <section ref={frame} tabIndex={-1} data-rules-window="" data-status-surface="" inert={stopping !== null} role="dialog" aria-modal="true" aria-labelledby="rules-window-title"
         className="flex h-full w-full flex-col overflow-hidden bg-canvas text-primary shadow-xl focus:outline-none md:h-[min(820px,90dvh)] md:max-w-[1120px] md:rounded-xl md:border md:border-border"
         onClick={(event) => event.stopPropagation()}>
-        <header className="flex min-h-12 shrink-0 items-center gap-2 border-b border-border px-4 py-2">
+        <header className={`flex min-h-12 shrink-0 items-center gap-2 border-b border-border px-4 ${paged ? "py-0.5" : "py-2"}`}>
           <SparkGlyph />
           <div className="flex min-w-0 flex-1 flex-col">
             <h2 id="rules-window-title" className="m-0 truncate text-[15px] font-semibold">{t("memoryProfile.title", { project: view?.project ?? project })}</h2>
-            <p data-rules-starts="" className="m-0 text-[11.5px] leading-4 text-muted [overflow-wrap:anywhere]">{t(scopes.some(scope => scope.kind === "swarm") ? "roleMemory.startsWithSwarm" : "roleMemory.startsWith")}</p>
+            {paged ? null : <p data-rules-starts="" className="m-0 text-[11.5px] leading-4 text-muted [overflow-wrap:anywhere]">{t(scopes.some(scope => scope.kind === "swarm") ? "roleMemory.startsWithSwarm" : "roleMemory.startsWith")}</p>}
           </div>
+          {paged || mobile ? null : entry}
           <button type="button" data-rules-window-close="" autoFocus aria-label={t("roleMemory.window.close")} onClick={onClose}
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] text-[20px] text-muted hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">×</button>
         </header>
+        {/* The rules keep their place and what was open in them while a page of the profile stands over them. */}
+        <div className={paged ? "hidden" : "contents"}>
+        {mobile && !open ? entry : null}
+        {local.refusal?.action === "exclude" && stopping === null ? <p role="alert" data-rules-sync-refused="" className="m-0 border-b border-border px-4 py-1.5 text-[12px] text-danger">{t("profilePage.refused")}</p> : null}
         {!view && failed !== "read" ? <p role="status" data-rules-window-loading="" className="m-4 text-[13px] text-muted">{t("roleMemory.reading")}</p> : null}
         {failed === "read" && !view ? <p role="alert" className="m-4 text-[13px] text-danger">{t("roleMemory.loadFailed")}</p> : null}
         {failed === "save" ? <p role="alert" className="m-0 border-b border-border px-4 py-1.5 text-[12px] text-danger">{t("roleMemory.saveFailed")}</p> : null}
@@ -519,8 +552,13 @@ export function RulesWindow({ project, focusRule, onClose }: { project: string; 
         <div className="flex min-h-0 flex-1">
           {mobile ? (open ? pane : list) : <>{list}{pane ?? <div className="min-w-0 flex-1" />}</>}
         </div>
+        </div>
+        {paged ? <ProfilePages profile={local} project={view?.project ?? project} projectNames={projectNames} trail={trail} mobile={mobile} closeWindow={onClose}
+          go={(page) => { local.forget(); setTrail([...trail, page]); }} back={leavePage} home={() => setTrail(["panel"])} /> : null}
       </section>
-    </div>,
+    </div>
+    {stopping !== null ? <StopSyncingQuestion id={stopping} profile={local} mobile={mobile} onClose={() => setStopping(null)} /> : null}
+  </>,
     document.body,
   );
 }

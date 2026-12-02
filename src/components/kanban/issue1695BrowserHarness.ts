@@ -867,6 +867,8 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
+      /* The memory window asks for the profile kept on this machine; a case about something else has none. */
+      if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });

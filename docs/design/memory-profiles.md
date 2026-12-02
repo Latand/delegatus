@@ -1084,6 +1084,25 @@ remote, save to file.
 - Commits carry the controller identity and nothing from the operator's git
   configuration.
 
+The interface of S1 is `src/components/roleMemory/ProfilePages.tsx`, opened
+from one row of the memory window and drawn as the prototype in
+`prototypes/memory-profiles/`. Four things follow from having no remote yet:
+
+- What a later slice brings stays in its place as a quiet row or a disabled
+  button marked «Coming later»: a git repository, joining, importing, restoring
+  to a commit, the public copy and the cleaner.
+- «Stop syncing this rule» says what S1 does: the rule leaves the profile with
+  the next recording, and earlier commits keep its text.
+- «Add to the profile» on the held-back page records at once, so one press
+  carries the ticked rules in.
+- The panel offers «Record changes» only while there is something to record,
+  and otherwise says when the last recording was.
+
+The `memory profile kept on this machine` block of `kanbanBoard.browser.test.tsx`
+renders every state at 390, 820 and 1440 in both languages and themes with the
+readings of the prototype's VISUAL.md §5, then walks the pages over the real
+routes and a real repository in an isolated state directory.
+
 **S2. A remote.** Binding a remote, fetch and push in a child process under
 a deadline, compare-and-swap ref updates, the two-part visibility check, sync
 triggers, failure states.

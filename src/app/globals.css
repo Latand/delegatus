@@ -515,6 +515,28 @@ body {
   }
 }
 
+/* Work whose length nobody knows: a segment travels along the track. Under
+   reduced motion it stands still and the words beside it carry the state. */
+@keyframes profile-progress {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.profile-progress {
+  animation: profile-progress 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profile-progress {
+    animation: none;
+  }
+}
+
 /* The phone's chat screen opens at once, while a first read may still be
    loading (board task d5e2680a). Its feed skeleton stays out of sight for
    the first moment, so a quick read never flashes it, and what the read

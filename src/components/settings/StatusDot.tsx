@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { Z } from "@/components/layers";
+import { Z, type Layer } from "@/components/layers";
 
 export type DotTone = "ok" | "warn" | "off";
 
@@ -55,7 +55,7 @@ function wordsEnd(label: HTMLElement): number {
  * (WCAG 1.4.13). Escape closes it alone; the next Escape reaches the window.
  * `hit` is the classes of the button's target area.
  */
-export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", dotClass = "", anchor }: {
+export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", dotClass = "", anchor, layer = "popover" }: {
   tone: DotTone;
   note: string;
   /** What the status belongs to, for a screen reader. */
@@ -64,6 +64,8 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
   dotClass?: string;
   /** The row the popover opens under; the button itself when absent. */
   anchor?: () => HTMLElement | null;
+  /** The popover's layer, for a window that stands above the menus' own. */
+  layer?: Layer;
 }) {
   const [open, setOpen] = useState(false);
   const pinned = useRef(false);
@@ -109,7 +111,7 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
       const top = below + size.height > window.innerHeight - EDGE ? Math.max(EDGE, row.top - size.height - 4) : below;
       return { left: Math.max(EDGE, Math.min(glyph.left, window.innerWidth - EDGE - size.width)), top, width: POPOVER_WIDTH } as Candidate;
     };
-    const surface = button.closest<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
+    const surface = button.closest<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body], [data-status-surface]");
     let chosen: Candidate = fallback();
     if (surface && rowElement !== button) {
       const foreign = textBoxes(surface, (node) => !rowElement.contains(node));
@@ -217,7 +219,7 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
           onPointerEnter={(event) => { if (event.pointerType === "mouse") enter(); }}
           onPointerLeave={(event) => { if (event.pointerType === "mouse") leave(); }}
           style={{ left: 0, top: 0, maxWidth: POPOVER_WIDTH, visibility: "hidden" }}
-          className={`fixed ${Z.popover} w-max rounded-control border border-border bg-raised px-2.5 py-1.5 text-ui font-normal leading-snug text-primary shadow-2`}
+          className={`fixed ${Z[layer]} w-max rounded-control border border-border bg-raised px-2.5 py-1.5 text-ui font-normal leading-snug text-primary shadow-2`}
         >
           {note}
         </div>,

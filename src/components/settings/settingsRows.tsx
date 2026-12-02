@@ -3,6 +3,7 @@
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import { createContext, Fragment, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type InputHTMLAttributes, type ReactNode, type RefObject } from "react";
 
+import type { Layer } from "@/components/layers";
 import { MobileSheetSection } from "@/components/mobile/MobileSheet";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
 import { Select } from "@/components/ui/Select";
@@ -157,7 +158,7 @@ export function ChoiceRow({ label, ariaLabel = label, hint, value, options, disa
   );
 }
 
-export interface RowDot { tone: DotTone; note: string }
+export interface RowDot { tone: DotTone; note: string; layer?: Layer }
 
 /**
  * A row with a label, a short muted word and a chevron when it opens something.
@@ -201,7 +202,7 @@ export function LinkRow({ label, hint, value, dot, onOpen, attrs, buttonAttrs, s
       {onOpen
         ? <button type="button" data-settings-row="link" data-settings-sub={sub} onClick={onOpen} {...buttonAttrs} className={`${shape} hover:bg-sunken active:bg-sunken ${FOCUS}`}>{body}</button>
         : <div data-settings-row="link" {...buttonAttrs} className={shape}>{body}</div>}
-      {dot ? <StatusDot tone={dot.tone} note={dot.note} label={typeof label === "string" ? label : ""} anchor={() => unit.current} hit={`absolute left-0 justify-start ${dotTop}`} /> : null}
+      {dot ? <StatusDot tone={dot.tone} note={dot.note} layer={dot.layer} label={typeof label === "string" ? label : ""} anchor={() => unit.current} hit={`absolute left-0 justify-start ${dotTop}`} /> : null}
       {children}
     </div>
   );
