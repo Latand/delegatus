@@ -1,3 +1,5 @@
+import { registryEntryScopes, registryHandoffClock } from "@/lib/agent/registryHandoffClock";
+import { handoffVersion, readHandoffClock } from "@/lib/runtime/handoffWriteClock";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,6 +19,7 @@ import type { HostState, RuntimeEvent as HostEvent } from "@/lib/runtime/engineH
 import { engineItemVoiceResponse } from "@/lib/runtime/engineHostEvents";
 import { appendVoiceResponse, type RuntimeVoiceDelivery, type RuntimeVoiceResponse } from "@/lib/runtime/voiceDelivery";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "@/lib/runtime/eventStore";
+import { handoffSessionKeySql, SqliteHandoffQueueStore } from "@/lib/runtime/handoffQueueStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
@@ -24,21 +27,25 @@ import { nativeReceiptKinds, type HandoffWriterWork } from "./handoffWriterWork"
 import { journalHasPendingWork } from "./journalPendingWork";
 import { fencedWork, openHandoffDatabase, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
 
-function queuedHandoffs(directory: string): HandoffRow[] {
+function queuedHandoffs(directory: string, scopes: string[]) {
   const filename = path.join(directory, "handoff-queue.sqlite");
-  try { fs.statSync(filename); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
   const db = openHandoffDatabase(filename);
   try {
-    return db.query<{ value_json: string }, []>("SELECT value_json FROM handoff_rows").all()
-      .map(row => JSON.parse(row.value_json) as HandoffRow)
-      .filter(row => {
-        const replayed = new Set(row.replayedDeliveryIds);
-        return row.pendingDeliveries.some(delivery => !replayed.has(delivery.deliveryId));
-      });
+    return db.transaction(() => {
+      const clock = readHandoffClock(db, scopes);
+      const ids = scopes.filter(scope => scope.startsWith("conversation:")).map(scope => scope.slice("conversation:".length));
+      const keys = scopes.filter(scope => scope.startsWith("session:")).map(scope => scope.slice("session:".length));
+      const rows = db.query<{ value_json: string }, [string, string]>(`
+        SELECT value_json FROM handoff_rows WHERE conversation_id IN (SELECT value FROM json_each(?))
+          OR (${handoffSessionKeySql}) IN (SELECT value FROM json_each(?))
+      `).all(JSON.stringify(ids), JSON.stringify(keys))
+        .map(row => JSON.parse(row.value_json) as HandoffRow)
+        .filter(row => {
+          const replayed = new Set(row.replayedDeliveryIds);
+          return row.pendingDeliveries.some(delivery => !replayed.has(delivery.deliveryId));
+        });
+      return { clock, rows };
+    })();
   } finally { db.close(); }
 }
 
@@ -126,7 +133,7 @@ function nativeReceiptOwners(db: Database, ids: string[]) {
 /** A released writer may have stopped before its last turn or delivery reached
  * the registry. Read the host's journal directly while it awaits this probe. */
 function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>) {
-  const clear = new Map<string, { sessions: Map<string, JournalSessionWork>; admissionSeq: number }>();
+  const clear = new Map<string, { sessions: Map<string, JournalSessionWork>; admissionSeq: number; version: ReturnType<typeof handoffVersion> }>();
   if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
   const db = openHandoffDatabase(filename);
   try {
@@ -227,7 +234,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           }
           return row.quiet === 1;
         });
-        if (quiet && matched) clear.set(key, { sessions, admissionSeq });
+        if (quiet && matched) {
+          const scopes = workScopes(candidate.ids, sessions.keys());
+          clear.set(key, { sessions, admissionSeq, version: handoffVersion(readHandoffClock(db, scopes), scopes) });
+        }
       }
     })();
     return clear;
@@ -433,8 +443,15 @@ function generationEvidence(events: string, file: RegistryFile, entry: AgentRegi
   if (identityBefore === "unreadable") return null;
   if (checkLedger && (!ledgerSettled(events, session, work)
     || hostTurnRecordIdentity(session.sessionId, events) !== identityBefore)) return null;
-  return JSON.stringify([session.hostKey, transcript.value.artifact, transcript.value.signature, identityBefore,
+  // If the ledger was absent, creating and then retiring it must still
+  // invalidate the release. Both name changes update the directory inode.
+  const ledgerVersion = identityBefore === "absent" ? fileSignature(fs.statSync(events, { bigint: true })) : identityBefore;
+  return JSON.stringify([session.hostKey, transcript.value.artifact, transcript.value.signature, ledgerVersion,
     entry.claimEpoch, identity.pid, identity.startIdentity, identity.bootEpoch, work, session.cursor, [...session.writerTurns].sort()]);
+}
+
+function workScopes(ids: string[], sessions: Iterable<string>) {
+  return ["*", ...ids.map(id => "conversation:" + id), ...Array.from(sessions, key => "session:" + key)];
 }
 
 function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>,
@@ -442,15 +459,17 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
   const filename = path.join(directory, "agent-registry.json");
   const candidates = clearRegistryWork(file, rows);
   if (candidates.size === 0) return new Map<string, string>();
-  const queued = queuedHandoffs(directory);
+  const journalClear = journalClearedKeys(journalFile, candidates);
+  if (!journalClear.size) return new Map<string, string>();
+  const queueScopes = [...journalClear].flatMap(([key, journal]) => workScopes(candidates.get(key)!.ids, journal.sessions.keys()));
+  const { rows: queued, clock: queueClock } = queuedHandoffs(directory, queueScopes);
   const owedKeys = new Set(queued.map(row => `${row.engine}:${row.engineSessionId}`));
   const owedIds = new Set(queued.map(row => row.conversationId));
   const cutDirectory = interruptionObligationDirectory(filename);
-  visitUnresolvedRecipientInterruptions(cutDirectory, [...candidates.values()].flatMap(row => row.ids), record => {
+  const cutVersion = visitUnresolvedRecipientInterruptions(cutDirectory, [...candidates.values()].flatMap(row => row.ids), record => {
     owedKeys.add(record.hostKey);
     owedIds.add(record.conversationId);
   });
-  const journalClear = journalClearedKeys(journalFile, candidates);
   const events = path.join(directory, "structured-host-events");
   const clear = new Map<string, string>();
   for (const [key, candidate] of candidates) {
@@ -475,8 +494,19 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
       return true;
     });
     if (!settled) continue;
+    const scopes = workScopes(candidate.ids, journal.sessions.keys());
+    const registryScopes = [...scopes];
+    for (const hostKey of journal.sessions.keys()) {
+      registryScopes.push(...registryEntryScopes(hostKey, file.entries[hostKey]!));
+    }
+    // The release commits one entry update. All other writes advance past
+    // this predicted version, including a later write of the same payload.
+    const writer = file.entries[key]!;
+    const advancing = new Set(writer.claimOwner ? registryEntryScopes(key, writer) : []);
+    const registryVersion = handoffVersion(registryHandoffClock(file, registryScopes), registryScopes, advancing);
     const signature = createHash("sha256").update(JSON.stringify([
       candidate.ids.slice().sort(), candidate.deliveryAdmissionSeq, journal.admissionSeq, versions.sort(),
+      registryVersion, journal.version, cutVersion, handoffVersion(queueClock, scopes),
     ])).digest("hex");
     clear.set(key, signature);
   }
@@ -506,6 +536,11 @@ export function prepareReleaseAttestation(registry: AgentRegistry, key: SessionK
       || !observation.facts.owner.determined || observation.facts.owner.value !== "held") return null;
     const work = fencedWork(hostWorkCheckpoint(host));
     if (!work.quiet) return null;
+    if (checkLedger) {
+      fs.mkdirSync(path.join(directory, "structured-host-events"), { recursive: true, mode: 0o700 });
+      const queue = path.join(directory, "handoff-queue.sqlite");
+      if (!fs.statSync(queue, { throwIfNoEntry: false })) new SqliteHandoffQueueStore(queue).close();
+    }
     return checkedWork(directory, file, new Map([[id, { ...entry, work }]]), journalFile, checkLedger).get(id) ?? null;
   };
   let prepared: string | null;

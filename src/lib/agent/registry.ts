@@ -1,3 +1,5 @@
+import { advanceJsonRegistryClock } from "./registryHandoffClock";
+import type { HandoffClock } from "@/lib/runtime/handoffWriteClock";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
@@ -1098,6 +1100,7 @@ export interface DeliveryEvidenceCompaction {
 }
 
 export interface RegistryFile {
+  _handoffClock?: HandoffClock;
   version: 2;
   /** JSON store lineage survives atomic commits; a replacement starts a new discovery owner. */
   _jsonStoreId?: string | null;
@@ -5539,6 +5542,7 @@ export function normalizeRegistry(
       pendingSupersedence: normalizePendingSupersedence(parsed.pendingSupersedence),
   });
   const result = deferStoredGrantDecision ? normalized : reboundStoredMcpGrants(normalized, policy);
+  if (parsed._handoffClock) Object.defineProperty(result, "_handoffClock", { value: parsed._handoffClock });
   const rawAgStates = (parsed as { antigravityAgentStates?: unknown }).antigravityAgentStates;
   const entryMirroredRaw: Record<string, unknown> = {};
   for (const rawEntry of Object.values(parsed.entries)) {
@@ -5724,7 +5728,7 @@ function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string
       }];
     })),
   };
-  return JSON.stringify(storage) + "\n";
+  return JSON.stringify(sqliteRevision === undefined && value._handoffClock ? { ...storage, _handoffClock: value._handoffClock } : storage) + "\n";
 }
 
 interface AtomicWriteHooks {
@@ -5732,7 +5736,8 @@ interface AtomicWriteHooks {
   afterRename?: () => void;
 }
 
-function writeAtomicPayload(filename: string, payload: string, hooks?: AtomicWriteHooks): void {
+function writeAtomicPayload(filename: string, payload: string, hooks?: AtomicWriteHooks, previousJson?: string | null): void {
+  if (previousJson !== undefined) payload = advanceJsonRegistryClock(previousJson, payload);
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   const temp = `${filename}.${process.pid}.${crypto.randomUUID()}.tmp`;
   let fd: number | null = null;
@@ -6464,7 +6469,10 @@ export class AgentRegistry {
     if (this.sqliteMode === "off" && sourceRevision === null) file._jsonStoreId ??= crypto.randomUUID();
     compactDeliveryReservations(file, undefined, this.now());
     const revision = sqliteRevision ?? sourceRevision ?? undefined;
-    if (serializeRegistry(file, revision) !== original) writeAtomic(this.filename, file, revision);
+    const payload = serializeRegistry(file, revision);
+    if (payload !== original || (revision === undefined && !file._handoffClock)) {
+      writeAtomicPayload(this.filename, payload, undefined, revision === undefined ? original : undefined);
+    }
   }
 
   private synchronizeDualWriteStartup(beforeReplace: (() => void) | undefined): void {
@@ -6912,7 +6920,7 @@ export class AgentRegistry {
       const changed = original.payload !== currentPayload;
       if (changed) {
         const payload = sqlite ? serializeRegistry(file, sqlite.revision + 1) : currentPayload;
-        writeAtomicPayload(this.filename, payload);
+        writeAtomicPayload(this.filename, payload, undefined, sqlite ? undefined : original.payload);
         this.invalidateAccountCreditGuard();
       }
       if (sqlite && !changed) this.assertSqliteParity();

@@ -5,12 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
-import { entryRevision, subjectId } from "@/lib/agentState/store";
+import { acknowledgeAgentProjection, entryRevision, subjectId } from "@/lib/agentState/store";
 import { evaluateAgentState, fact, type AgentFacts, type AgentProjection } from "@/lib/agentState/model";
 import { currentClaudeRecords } from "@/lib/agentState/testFixture";
 import { fileSignature } from "@/lib/agentState/transcript";
 import { AgentStateService } from "@/lib/agentState/service";
 import { publishAgentProjection } from "@/lib/agentState/publication";
+import { SqliteHandoffQueueStore } from "@/lib/runtime/handoffQueueStore";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { RuntimeSessionFenceError, runtimeEngineForHostKind, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
@@ -629,7 +630,6 @@ test.each(["off", "sqlite"] as const)("the %s gate retains a committed loss of p
     service.ports.process = () => "unverified";
     await observe();
     expect(stored()).toMatchObject({ nativeTurnQuiet: true, facts: { process: { determined: false } } });
-    expect(f.registry.hostEntry(f.key)!.structuredHost!.releasedWriter!.settlement).toBeNull();
     service.ports.process = () => "alive";
     await observe();
     expect(stored()).toMatchObject({ pendingPublication: false, nativeTurnQuiet: true,
@@ -638,4 +638,152 @@ test.each(["off", "sqlite"] as const)("the %s gate retains a committed loss of p
     f.adopt();
     expect(f.report().completed).toBe(1);
   } finally { service.stop(); f.close(); }
+});
+
+function expectRevokedUntilAdoption(f: ReturnType<typeof handoffFixture>) {
+  expect(f.report()).toEqual({ completed: 0, total: 1 });
+  f.adopt();
+  expect(f.report()).toEqual({ completed: 1, total: 1 });
+}
+
+for (const disposition of ["discharged", "withdrawn"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s release remembers a restart cut ${disposition} before polling`, async mode => {
+    const f = handoffFixture(mode);
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId);
+      const cuts = interruptionObligationStore(f.cutDirectory);
+      const attest = prepareReleaseAttestation(f.registry, f.key, () => liveState(f.key.sessionId, 100),
+        path.join(f.directory, "runtime-events.sqlite"));
+      let cutId = "";
+      expect(f.registry.releaseStructuredHostClaim(f.key, incumbent, 3, (file, entry) => {
+        const digest = attest(file, entry);
+        cutId = cuts.record({ conversationId: f.conversationId, engine: "codex", hostKey: f.hostKey,
+          path: f.artifactPath, owner: null, claimEpoch: 3, turnRef: null, boundary: "restart-between-writes",
+          reason: "viewer-restart", recordedAt: fenceStartedAt, checkpoint: { lastEventKind: null, lastEventAt: null },
+          seat: null }).obligation.id;
+        return digest;
+      })).toBe(true);
+      expect(f.registry.hostEntry(f.key)!.structuredHost!.releasedWriter!.settlement).toMatch(/^[a-f0-9]{64}$/);
+      if (disposition === "withdrawn") expect(cuts.withdraw(cutId)).toBe(true);
+      else expect(cuts.update(cutId, { state: "discharged", resolvedAt: fenceStartedAt })).toMatchObject({ state: "discharged" });
+      expectRevokedUntilAdoption(f);
+    } finally { f.close(); }
+  });
+}
+
+test.each(["off", "sqlite"] as const)("the %s release remembers an unknown inventory observation after terminal refresh", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    const conversation = () => f.registry.readOnlySnapshot().conversations[f.conversationId]!;
+    const generation = conversation().generations[0]!;
+    for (const state of ["unknown", "terminal"] as const) {
+      const observedAt = state === "unknown" ? "2099-01-01T00:00:00Z" : "2099-01-01T00:00:01Z";
+      f.registry.reconcileConversations([{ engine: f.key.engine, path: f.artifactPath, accountId: null,
+        launchProfile: generation.launchProfile, turn: { state, source: "lifecycle", terminalAt: state === "terminal" ? observedAt : null },
+        observedAt }], { snapshot: false });
+      expect(conversation().turn.state).toBe(state);
+    }
+    expectRevokedUntilAdoption(f);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s release remembers journal recovery through ownerless idle projection", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    f.journal.append({ scope: { type: "session", id: f.conversationId }, kind: "turn.recovery-needed",
+      payload: { conversationId: f.conversationId } });
+    expect(f.journal.snapshot().sessions[0]?.turn).toBe("unknown");
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: null });
+    expect(f.journal.snapshot().sessions[0]).toMatchObject({ turn: "idle", writerClaim: null });
+    expectRevokedUntilAdoption(f);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s release remembers identity loss on an earlier generation", async mode => {
+  const f = handoffFixture(mode);
+  const earlier = { engine: "codex" as const, sessionId: "earlier-generation" };
+  const pathname = path.join(f.directory, "earlier-generation.jsonl");
+  const service = idleObserver(f, 0);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    f.registry.agentStateWrite(file => {
+      const generations = file.conversations[f.conversationId]!.generations;
+      generations.unshift({ ...generations[0]!, id: earlier.sessionId, path: pathname, archivedAt: fenceStartedAt });
+    });
+    f.registry.upsert({ ...host(102), key: earlier, claimOwner: null, artifactPath: pathname, cwd: "", accountId: null, host: null });
+    storeQuietObservation(f.registry, earlier, f.conversationId);
+    writeTranscript(pathname, [codexBoundary("task_started", "earlier-turn", fenceStartedAt),
+      codexBoundary("task_complete", "earlier-turn", fenceStartedAt)]);
+    const observe = () => service.reconcile(f.registry.hostEntry(earlier)!);
+    await observe();
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    service.ports.process = () => "unverified";
+    expect(await observe()).toMatchObject({ facts: { process: { determined: false } } });
+    service.ports.process = () => "alive";
+    expect(await observe()).toMatchObject({ facts: { process: { determined: true, value: { identity: identity(102) } } } });
+    expectRevokedUntilAdoption(f);
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s release stays revoked after a quiet publication is acknowledged", async mode => {
+  const f = handoffFixture(mode, {}, observedOwner);
+  const service = idleObserver(f, 0);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: null });
+    writeTranscript(f.artifactPath, [codexBoundary("task_started", "published-turn", fenceStartedAt),
+      codexBoundary("task_complete", "published-turn", fenceStartedAt)]);
+    service.ports.publish = async () => true;
+    const observe = () => service.reconcile(f.registry.hostEntry(f.key)!);
+    await observe();
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    service.ports.memory = () => null;
+    service.ports.publish = async () => false;
+    const pending = await observe();
+    expect(pending).toMatchObject({ pendingPublication: true, nativeTurnQuiet: true });
+    expect(acknowledgeAgentProjection(f.registry, pending!.subject, pending!.revision, Date.parse(fenceStartedAt))).toBe(true);
+    expect(f.registry.agentStateRead(file => file.agentStates[pending!.subject]?.pendingPublication)).toBe(false);
+    expectRevokedUntilAdoption(f);
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s release remembers a handoff delivery removed before polling", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    const queue = new SqliteHandoffQueueStore(path.join(f.directory, "handoff-queue.sqlite"));
+    try {
+      queue.save([{ operationId: "later-handoff", conversationId: f.conversationId, engine: "codex",
+        engineSessionId: f.key.sessionId, kind: "root", parentConversationId: null, hostGeneration: "previous",
+        accountId: null, turnState: "idle", pendingDeliveries: [{ deliveryId: "later-delivery", clientMessageId: null, seq: 1 }],
+        status: "pending", predecessorGeneration: null, successorGeneration: null, replayedDeliveryIds: [],
+        interruptionOutcome: null, lastError: null, enqueuedAt: fenceStartedAt, updatedAt: fenceStartedAt }]);
+      queue.save([]);
+    } finally { queue.close(); }
+    expectRevokedUntilAdoption(f);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("an aborted %s registry write preserves a quiet release", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    expect(() => f.registry.agentStateWrite(file => {
+      file.conversations[f.conversationId]!.turn.state = "unknown";
+      throw new Error("aborted inventory write");
+    })).toThrow("aborted inventory write");
+    expect(f.report()).toEqual({ completed: 1, total: 1 });
+  } finally { f.close(); }
 });

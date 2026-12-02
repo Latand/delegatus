@@ -1,3 +1,4 @@
+import { installHandoffWriteClock, readHandoffClock, handoffVersion } from "@/lib/runtime/handoffWriteClock";
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
@@ -931,7 +932,8 @@ function openRawDatabase(filename: string): Database {
           && db.query("SELECT 1 FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') AND schema_version = 6 LIMIT 1").get()) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
-        if ([...stateSchemaNames,
+        if ([...stateSchemaNames, "handoff_write_clock", "handoff_write_state_rows_insert",
+          "handoff_write_state_rows_update", "handoff_write_state_rows_delete",
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
@@ -964,6 +966,8 @@ function openRawDatabase(filename: string): Database {
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
+        installHandoffWriteClock(db, { state_rows: r => [r + ".collection"] },
+          r => `${r}.collection GLOB 'interruption_obligations:*'`);
         installTaskTimes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
         const collectionColumns = db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all();
@@ -2967,6 +2971,11 @@ export class SqliteStateCollection<T> {
       const decoded = this.decodeRow(row.value_json);
       return { key: row.row_key, value: decoded === null ? null : this.options.clone(decoded) };
     });
+  }
+
+  interruptionWriteVersion() {
+    const scopes = [this.options.collection];
+    return handoffVersion(readHandoffClock(this.readDb, scopes), scopes);
   }
 
   /** A complete bounded cut view, including records with no immediate work.

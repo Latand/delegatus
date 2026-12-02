@@ -1,3 +1,4 @@
+import { installJournalHandoffClock } from "./journalHandoffClock";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -644,6 +645,7 @@ export class RuntimeJournal {
       this.migrateLegacyEvents();
       this.migrateEntityUpdatedAt();
       installEntityWriteSchema(this.db, dirname(filename));
+      installJournalHandoffClock(this.db);
       markOwnSessionEvents(this.db);
       this.retainLegacyStopAdmissions();
       journalEventIndexes.install(this.db, dirname(filename));

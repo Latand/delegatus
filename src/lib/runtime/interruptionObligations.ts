@@ -335,14 +335,19 @@ function readRecipientInterruptionEvidence(directory: string, conversationIds: I
   };
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
   let records: InterruptionObligation[];
+  let writeRevision: ReturnType<SqliteStateCollection<InterruptionObligation>["interruptionWriteVersion"]> | undefined;
   try {
-    records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT, visitUnresolved));
+    records = withCutRows(directory, rows => {
+      if (visitUnresolved) writeRevision = rows.interruptionWriteVersion();
+      return rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT, visitUnresolved);
+    });
   } catch (cause) { throw new RecipientInterruptionEvidenceError("recipient index invalid or unavailable", { cause }); }
   if (JSON.stringify(recipientCutSource(directory)) !== JSON.stringify(source)) {
     throw new RecipientInterruptionEvidenceError("source marker missing or mismatched");
   }
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
-  return { records, revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
+  return { records, writeVersion: [source.epoch, source.databaseIdentity, source.pendingStamp, writeRevision],
+    revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
 }
 
 function withRecipientEvidence(directory: string, conversationIds: Iterable<string>, visitUnresolved?: (row: InterruptionObligation) => void) {
@@ -363,8 +368,8 @@ export function recipientInterruptionEvidence(directory: string, conversationIds
   return withRecipientEvidence(directory, conversationIds);
 }
 
-export function visitUnresolvedRecipientInterruptions(directory: string, conversationIds: Iterable<string>, visit: (row: InterruptionObligation) => void): void {
-  withRecipientEvidence(directory, conversationIds, visit);
+export function visitUnresolvedRecipientInterruptions(directory: string, conversationIds: Iterable<string>, visit: (row: InterruptionObligation) => void) {
+  return withRecipientEvidence(directory, conversationIds, visit).writeVersion;
 }
 
 /** The same writers and journal fence, with deduplication restricted to the
