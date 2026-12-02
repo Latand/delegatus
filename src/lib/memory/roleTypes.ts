@@ -128,8 +128,14 @@ export interface RuleDeparture {
 }
 
 export interface RoleMemoryRule {
+  /** Original operator decisions incorporated through one or more merges. */
+  acceptedDecisionIds?: string[];
+  /** Number of mergedFrom entries whose inherited decision IDs were recovered. */
+  decisionAncestrySize?: number;
   /** This rule includes a lesson prompted by an operator correction. */
   operatorCorrection?: true;
+  /** Latest correction requiring review. Older rows used changedAt. */
+  correctionAt?: string;
   kind: "rule";
   id: string;
   scope: string;
@@ -261,6 +267,7 @@ export interface LessonInput {
 
 /** What the window and the card read: no conversation ids leave the server. */
 export interface RuleView {
+  operatorAccepted?: true;
   operatorCorrection?: true;
   id: string;
   rule: string;

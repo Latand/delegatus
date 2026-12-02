@@ -7,7 +7,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { scopeChars } from "./roleConsolidate";
+import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
 
@@ -91,6 +91,41 @@ const SCOPE_CHANGED = "memory scope changed while being read";
  * across a write and reads again. */
 const historyRange = (rows: HistoryRows): [string, string] => [historyEntryKey(rows.token, 0), historyEntryKey(rows.token, rows.next)];
 const HISTORY_ROWS_SQL = "FROM state_rows WHERE collection='role_memory_history' AND row_key >= ? AND row_key < ? ORDER BY row_key";
+
+/** Find the receipt for one displaced wording, including drained history. */
+export function hasCuratorRewrite(scope: RoleMemoryScopeRow, id: string, version: string, at: string): boolean {
+  if (scope.history.some(entry => entry.by === "curator" && entry.at === at
+    && entry.rewritten?.some(edit => edit.id === id && edit.version === version))) return true;
+  if (!scope.historyRows) return false;
+  return !!reader("__llvCurationVersionReader").query<{ found: number }, [string, string, string, string, string]>(`
+    SELECT 1 AS found FROM state_rows h CROSS JOIN json_each(h.value_json, '$.entry.rewritten') edit
+    WHERE h.collection='role_memory_history' AND h.row_key >= ? AND h.row_key < ?
+      AND json_extract(h.value_json, '$.entry.by')='curator' AND json_extract(h.value_json, '$.entry.at')=?
+      AND json_extract(edit.value, '$.id')=? AND json_extract(edit.value, '$.version')=? LIMIT 1
+  `).get(...historyRange(scope.historyRows), at, id, version);
+}
+
+/** Each forward edit saved its receipt in the source scope, even when it moved
+ * the rule. Index one scope's reverted edits for the version-chain walk. */
+export function revertedCuratorRewrites(scope: RoleMemoryScopeRow, id: string, at: string): Map<string, string> {
+  const passes = new Map<string, string>();
+  for (const entry of scope.history) {
+    if (entry.by !== "curator" || !entry.pass || entry.revertedAt !== at || entry.undoSkipped?.includes(id)) continue;
+    for (const edit of entry.rewritten ?? []) if (edit.id === id) passes.set(edit.version, entry.pass);
+  }
+  if (scope.historyRows) {
+    const rows = reader("__llvCurationVersionReader").query<{ pass: string; version: string }, [string, string, string, string, string]>(`
+      SELECT json_extract(h.value_json, '$.entry.pass') AS pass, json_extract(edit.value, '$.version') AS version
+      FROM state_rows h CROSS JOIN json_each(h.value_json, '$.entry.rewritten') edit
+      WHERE h.collection='role_memory_history' AND h.row_key >= ? AND h.row_key < ?
+        AND json_extract(h.value_json, '$.entry.by')='curator' AND json_extract(h.value_json, '$.entry.pass') IS NOT NULL
+        AND json_extract(h.value_json, '$.entry.revertedAt')=? AND json_extract(edit.value, '$.id')=?
+        AND NOT EXISTS (SELECT 1 FROM json_each(h.value_json, '$.entry.undoSkipped') WHERE value=?)
+    `).all(...historyRange(scope.historyRows), at, id, id);
+    for (const { pass, version } of rows) passes.set(version, pass);
+  }
+  return passes;
+}
 
 /** A stored scope row with the entries of its history rows ahead of the ones
  * it holds. Undo payloads are read only on request: they are nearly all of a
@@ -260,7 +295,7 @@ export function projectViewUnaffectedByChanges(project: string, from: number | u
     `).all(from, through);
     if (changed.length > 256 || through > from && !changed.length) return false;
     const sweepComplete = db.query<{ completed: string | null }, []>(`
-      SELECT json_extract(value_json, '$.budgetSweepCompletedAt') AS completed
+      SELECT json_extract(value_json, '$.decisionArchiveSweepCompletedAt') AS completed
       FROM state_rows WHERE collection='role_memory_curation' AND row_key='machine'
     `).get()?.completed;
     for (const row of changed) {
@@ -352,19 +387,101 @@ function revisionToken(rowKeys: readonly string[], slot: "__llvRoleViewReader" |
   throw new Error("memory database changed while reading summary revisions");
 }
 
+// Only a matching forward link makes a historical reverse edge live.
+function decisionAncestrySql(root: "?" | "archived.row_key") {
+  return `WITH RECURSIVE ancestry(key) AS (
+  SELECT ${root}
+  UNION
+  SELECT child.row_key FROM ancestry
+    CROSS JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
+    CROSS JOIN json_each(parent.value_json, '$.mergedFrom') edge
+    CROSS JOIN state_rows child ON child.collection='role_memory' AND child.row_key='r:' || edge.value
+  WHERE json_extract(child.value_json, '$.state')='merged'
+    AND json_extract(child.value_json, '$.versionOf') IS NULL
+    AND 'r:' || json_extract(child.value_json, '$.mergedInto')=parent.row_key
+)`;
+}
+
+const acceptedSourceSql = `((json_extract(src.value_json, '$.source.origin')='decision'
+  AND json_extract(src.value_json, '$.source.reviewId') IS NOT NULL)
+  OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?)))`;
+
+/** Called under the writer lease. Project only decision IDs from the committed
+ * merge graph. Current writes carry their own inherited IDs on the survivor. */
+export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
+  const edges = rule.mergedFrom?.length;
+  if (!edges || rule.decisionAncestrySize === edges) return rule;
+  const decisions = reader("__llvCurationVersionReader").query<{ id: string }, [string, string, string]>(`
+    ${decisionAncestrySql("?")}
+    , sources AS (
+      SELECT src.value_json FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+      WHERE src.row_key <> ?
+    )
+    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${acceptedSourceSql}
+    UNION SELECT value AS id FROM sources src, json_each(src.value_json, '$.acceptedDecisionIds')
+    ORDER BY id
+  `).all(`r:${rule.id}`, `r:${rule.id}`, JSON.stringify(legacyAcceptedRules));
+  const ids = new Set(rule.acceptedDecisionIds);
+  for (const { id } of decisions) ids.add(id);
+  return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
+}
+
+/** Drive each keyed lookup from the recursive row. SQLite may otherwise put
+ * the entire collection on the outside of both joins. UNION terminates cycles.
+ * Only the terminal identity crosses into the editorial transaction. */
+export function persistedMergeEndpoint(id: string): string | undefined {
+  if (!roleMemoryCollection()) return;
+  return reader("__llvCurationVersionReader").query<{ id: string }, [string]>(`
+    WITH RECURSIVE chain(key) AS (
+      SELECT ?
+      UNION
+      SELECT 'r:' || json_extract(r.value_json, '$.mergedInto')
+      FROM chain CROSS JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+      WHERE json_extract(r.value_json, '$.state')='merged' AND json_extract(r.value_json, '$.versionOf') IS NULL
+    )
+    SELECT json_extract(r.value_json, '$.id') AS id
+    FROM chain CROSS JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+    WHERE json_extract(r.value_json, '$.state') IN ('active','archived') AND json_extract(r.value_json, '$.versionOf') IS NULL
+    LIMIT 1
+  `).get(`r:${id}`)?.id;
+}
+
+/** The operator writer already holds the lease. Read the committed source
+ * identities in one keyed projection and verify their current forward paths. */
+export function holdsMergedProjectForm(target: RoleMemoryRule, projects: string[]): boolean {
+  if (!target.acceptedDecisionIds?.length) return false;
+  const forms = reader("__llvCurationVersionReader").query<{ id: string }, [string, string]>(`
+    SELECT ids.value AS id FROM json_each(?) ids CROSS JOIN state_rows src
+    ON src.collection='role_memory' AND src.row_key='r:' || ids.value
+    WHERE json_extract(src.value_json,'$.kind')='rule' AND json_extract(src.value_json,'$.state')='merged'
+      AND json_extract(src.value_json,'$.versionOf') IS NULL
+      AND json_extract(src.value_json,'$.source.origin')='decision'
+      AND json_extract(src.value_json,'$.source.reviewId') IS NOT NULL
+      AND json_extract(src.value_json,'$.source.project') IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(target.acceptedDecisionIds), JSON.stringify(projects));
+  return forms.some(({ id }) => persistedMergeEndpoint(id) === target.id);
+}
+
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
-export function budgetArchiveCandidates(limit?: number): { id: string; scope: string }[] {
+export function budgetArchiveCandidates(limit?: number, decisionsOnly = false, scopes?: string[]): { id: string; scope: string }[] {
   if (!roleMemoryCollection()) return [];
-  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, [number]>(`
+  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, SQLQueryBindings[]>(`
     SELECT json_extract(value_json, '$.id') AS id, json_extract(value_json, '$.scope') AS scope
-    FROM state_rows WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
+    FROM state_rows AS archived WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
+      ${scopes ? "AND json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))" : ""}
       AND json_extract(value_json, '$.state') = 'archived'
       AND json_extract(value_json, '$.versionOf') IS NULL
-      AND (json_extract(value_json, '$.reason') = 'budget'
-        OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = '')
+      AND ((? = 0 AND (json_extract(value_json, '$.reason') = 'budget'
+            OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = ''))
+        OR (json_extract(value_json, '$.reason') IN ('budget', 'task-specific')
+          AND (json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL OR EXISTS (
+              ${decisionAncestrySql("archived.row_key")}
+              SELECT 1 FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+              WHERE ${acceptedSourceSql} OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
+          ))))
     ORDER BY row_key LIMIT ?
-  `).all(limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
+  `).all(...(scopes ? [JSON.stringify(scopes)] : []), Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
 }
 
 /** A foreign recovery scope needs an accurate inventory without loading its project. */
@@ -405,7 +522,7 @@ export function ruleUsageCounts(ids: readonly string[]): Record<string, { applie
 export type CurationClaim = { lastClaimAt?: string | null; claimRevisions?: Record<string, number> };
 type PassCounts = NonNullable<ScopeHistoryEntry["counts"]>;
 type ScopeCalls = Map<string, Map<string, PassCounts>>;
-export type CurationScopeInput = Pick<RoleMemoryScopeRow, "scope" | "revision" | "revisionScope" | "active"> & { newLessons: number; calls?: Map<string, PassCounts> };
+export type CurationScopeInput = Pick<RoleMemoryScopeRow, "scope" | "revision" | "revisionScope" | "active"> & { reviewedRevision: number; newLessons: number; calls?: Map<string, PassCounts> };
 function* passCalls(calls: ScopeCalls, pass?: string): Generator<null, Map<string, PassCounts> | undefined> {
   if (!pass) return undefined;
   const result = new Map<string, PassCounts>();
@@ -434,7 +551,7 @@ export function* curationScopeInputSteps(row: RoleMemoryScopeRow, claim: Curatio
     yield null;
   }
   const since = [row.curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
-  return { scope: row.scope, revision: row.revision, revisionScope: row.revisionScope, active: [...row.active], newLessons: yield* countLessons(facts, curated, since, claim) };
+  return { scope: row.scope, revision: row.revision, revisionScope: row.revisionScope, active: [...row.active], reviewedRevision: curated.get(row.revisionScope ?? row.scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
 }
 
 /** At most one cursor connection per active caller. It is closed before that
@@ -536,7 +653,7 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
       if (changed) continue;
       const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
       const row: CurationScopeInput = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
-        newLessons: yield* countLessons(facts, curated, since, claim) };
+        reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
       if (revision() !== version || databaseFileIdentity(file) !== identity) continue;
       result.push({ ...row, active: [...active], calls: yield* passCalls(calls, pass) }); settled = true;
       const bytes = Buffer.byteLength(rowKey + stamp + JSON.stringify(row)) + callBytes;
