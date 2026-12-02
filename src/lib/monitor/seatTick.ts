@@ -1172,15 +1172,7 @@ export function seatTickDecision(input: SeatTickCheckInput): SeatTickDecision {
 }
 
 function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract<SeatTickVerdict, { kind: "wake" }> {
-  // Defer complete items when previews fill the page. Only rendered items
-  // earn delivery credit and the next wake resumes with the deferred form.
-  let previewUnits = 0;
-  const page = [];
-  for (const entry of entries.slice(0, limit)) {
-    if (entry.kind === "legatus-question") previewUnits += entry.text.length;
-    if (previewUnits > 1600) break;
-    page.push(entry);
-  }
+  const page = entries.slice(0, Math.max(0, limit));
   const items = page.map((entry): SeatTickItem => ({
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,

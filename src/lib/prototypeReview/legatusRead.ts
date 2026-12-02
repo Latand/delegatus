@@ -1,6 +1,7 @@
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { runsElsewhere } from "@/lib/links/linked";
-import { currentLegatusSeat, legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusConversationPrincipal, legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
+import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { loadPrototypeTask } from "@/lib/tasks/store";
@@ -23,7 +24,9 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const round = seatRound ?? task?.prototypeReviews?.find(entry => entry.id === reviewId);
   if (!round || round.taskId !== taskId) throw new PrototypeError("form not found", 404);
   const project = canonicalProject(task?.project ?? round.project);
+  const principal = legatusConversationPrincipal(seat);
   if (canonicalProject(round.project) !== project || legatusSeatForProject(conversationId, project)?.seatEpoch !== seat.seatEpoch
+    || (principal && !workspacePrincipalAllows(principal, project))
     || isLegatusProject(project) || round.nativeAssociation || !round.questions?.length || operatorOnlySeatQuestions(round)
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
   if (!round.decision) {
@@ -34,4 +37,9 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
     }
   }
   return { round, project, taskId, seatEpoch: seat.seatEpoch };
+}
+
+/** The by-id HTTP read must resolve the same seat and form as its MCP admission. */
+export function legatusFormReceiptScope(conversationId: string, target: ReturnType<typeof legatusFormTarget>): string {
+  return JSON.stringify(["legatus-form", conversationId, target.seatEpoch, target.project, target.taskId, target.round.id]);
 }

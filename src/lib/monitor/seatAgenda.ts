@@ -126,8 +126,8 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
   if (isLegatusProject(project)) {
     const seat = currentLegatusSeat(recipient);
     if (!seat || seat.project !== project) return false;
-    const canReach = legatusSeatProjectAccess(seat);
-    return rows.every(row => canReach(row.source_project));
+    const reachable = legatusReachableProjects(seat);
+    return reachable === null || rows.every(row => reachable.includes(row.source_project));
   }
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;

@@ -1,4 +1,5 @@
-import { legatusFormTarget } from "./legatusRead";
+import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
+import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -164,8 +165,12 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
     const body = await request.json();
     if (body?.reviewId !== undefined) {
       const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
-      const { round } = legatusFormTarget(world.caller(request).conversationId, body.reviewId, body.taskId);
-      return NextResponse.json(readFormRound(round), { headers: { "cache-control": "private, no-store" } });
+      if (!acceptNativeRelayHandoff(request, body, "form-read")) throw new PrototypeError("form caller is unavailable", 403);
+      const caller = nativeRelayConversation(request) ?? world.caller(request).conversationId;
+      const target = legatusFormTarget(caller, body.reviewId, body.taskId);
+      const expected = request.headers.get(PROTOTYPE_RECEIPT_SCOPE_HEADER);
+      if (expected !== null && (!caller || expected !== encodeURIComponent(legatusFormReceiptScope(caller, target)))) throw new PrototypeReceiptScopeError();
+      return NextResponse.json(readFormRound(target.round), { headers: { "cache-control": "private, no-store" } });
     }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {

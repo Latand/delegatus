@@ -1,14 +1,16 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
-import { childFixture, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
+import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { POST as messagePOST } from "@/app/api/orchestrator/message/route";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/monitor/seat-tick/settings/route";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
-import { productionDomainDependencies, viewerMcpBindings } from "@/lib/mcp/bindings";
+import { productionDomainDependencies, viewerMcpBindings, type ViewerControlDependencies } from "@/lib/mcp/bindings";
+import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
+import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { createMcpToolService, MemoryMcpReceiptStore } from "@/lib/mcp/server";
 import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
@@ -19,7 +21,7 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -82,6 +84,20 @@ function request(pathname: string, method: "POST" | "PUT", body: object) {
   });
 }
 
+function formRouteControl(statuses: number[] = []): ViewerControlDependencies {
+  return { async post(target, body, headers) {
+    expect(target).toBe("/api/prototype-reviews/read");
+    const result = await formReadPOST(new NextRequest(new URL(target, "http://localhost"), {
+      method: "POST", body: JSON.stringify(body),
+      headers: { host: "localhost", "content-type": "application/json", ...internalServiceHeaders("mcp"), ...headers },
+    }));
+    statuses.push(result.status);
+    const payload = await result.json();
+    if (!result.ok) throw new Error(payload.error);
+    return payload;
+  } };
+}
+
 function withAgenda(rig: ReturnType<typeof harness>) {
   rig.deps.sources!.seatAgenda = pendingSeatAgenda;
   rig.deps.sources!.acknowledgeAgenda = acknowledgeSeatAgenda;
@@ -109,7 +125,7 @@ function memberSeat(project: string) {
   const grant = () => store.putWorkspaceMember(workspace, member.id, "member", owner.id, AT);
   const revoke = () => store.removeWorkspaceMember(workspace, member.id);
   grant();
-  return { seat: designate(project, LEGATUS, memberWorkspacePrincipal(store, member.id, project)!), grant, revoke };
+  return { seat: designate(project, LEGATUS, memberWorkspacePrincipal(store, member.id, project)!), grant, revoke, workspace, member, owner, store };
 }
 
 test("HTTP settings use the Legatus member's live reach through the response", () => isolated(async project => {
@@ -362,6 +378,77 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   expect(receipts.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
 }));
 
+test("an installation designation preserves the adopted conversation's form reach through delivery", () => isolated(async project => {
+  const { workspace, member, revoke } = memberSeat(project);
+  const fixture = childFixture("adopted-legatus");
+  setAgentRegistryForTests(fixture.registry);
+  try {
+    fixture.registry.reconcileConversations([{ engine: "claude", path: fixture.seat.path!, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: fixture.cwd, workspace: { memberId: member.id, workspaceId: workspace } }),
+      turn: { state: "idle", source: "empty", terminalAt: null }, observedAt: AT }]);
+    LEGATUS = fixture.seat.conversationId;
+    const seat = designate(project, LEGATUS);
+    const publish = (target: string) => publishPrototype({ title: "Choose a layout", clientRequestId: target, questions },
+      null, { conversationId: destinationWorker }, target);
+    const outside = await publish("agenda-outside");
+    const allowed = await publish(DESTINATION);
+    const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
+    const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies),
+      new MemoryMcpReceiptStore()), dependencies);
+    expect(await service.callTool("read_prototype_review", { reviewId: outside.id })).toMatchObject({ ok: false });
+    expect(pendingSeatAgenda(project, 1)).toMatchObject([{ ref: allowed.id, text: expect.stringContaining(questions[0]!.text) }]);
+    const rig = withAgenda(harness({ seat, stateFile: fixture.stateFile, turn: "idle", now: NOW + MINUTE, settings: defaultSeatTickSettings(project) }));
+    let admissions = 0;
+    rig.deps.ownsTraffic = async () => { admissions++; revoke(); return true; };
+    await runSeatTickCheck(project, rig.deps);
+    expect(admissions).toBe(1);
+    expect(rig.sent).toHaveLength(0);
+    expect(pendingSeatAgenda(project, 10)).toEqual([]);
+  } finally {
+    setAgentRegistryForTests(null);
+    fixture.registry.close();
+  }
+}));
+
+test("a crowded Legatus wake credits and rechecks every form line it sends", () => isolated(async project => {
+  const { seat, workspace, member, owner, store } = memberSeat(project);
+  const outsideWorkspace = `w_${"2".repeat(32)}`;
+  store.putWorkspaceMember(outsideWorkspace, member.id, "member", owner.id, AT);
+  try {
+    const tasks = Array.from({ length: 5 }, (_, i) => ({
+      id: `task-${i}-${"form-".repeat(80)}`, project: i % 2 ? "agenda-outside" : DESTINATION,
+      status: "inbox" as const, placement: "unplaced" as const, text: "Choose the next steps", assignments: [], createdAt: AT, updatedAt: AT,
+    }));
+    saveTasks(tasks);
+    for (const [i, task] of tasks.entries()) {
+      await publishPrototype({ clientRequestId: `form-${i}`, title: "Choose next steps", questions },
+        task.id, { conversationId: destinationWorker });
+    }
+    const entries = pendingSeatAgenda(project, 10);
+    expect(entries).toHaveLength(tasks.length);
+    const stateFile = path.join(process.env.LLV_STATE_DIR!, "crowded-forms.json");
+    const rig = withAgenda(harness({ seat, stateFile, now: NOW + MINUTE,
+      settings: { ...defaultSeatTickSettings(project), reason: "instruction ".repeat(40), monitorPrompt: "standing ".repeat(110) },
+      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "crowded-forms" } }));
+    await runSeatTickCheck(project, rig.deps);
+    const text = rig.sent[0]!.text;
+    const shown = readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown!;
+    expect(shown.length).toBeGreaterThanOrEqual(2);
+    expect(shown.length).toBeLessThan(entries.length);
+    for (const entry of entries) {
+      if (shown.includes(agendaVersionFor(entry))) expect(text.split("\n")).toContain(
+        `- [agenda] ${entry.ref} — Form in ${entry.source_project}, task ${entry.task_id} — ${entry.text}`);
+      else expect(text).not.toContain(entry.ref);
+    }
+    for (const id of [workspace, outsideWorkspace]) {
+      store.removeWorkspaceMember(id, member.id);
+      expect(seatAgendaAuthorized(project, LEGATUS, shown)).toBe(false);
+      store.putWorkspaceMember(id, member.id, "member", owner.id, AT);
+      expect(seatAgendaAuthorized(project, LEGATUS, shown)).toBe(true);
+    }
+  } finally { store.removeWorkspaceMember(outsideWorkspace, member.id); }
+}));
+
 for (const direction of ["incoming", "ordinary", "recovered urgent"] as const) {
   test(`a queued ${direction} agenda payload is fenced when membership changes after selection`, () => isolated(async project => {
     const { seat, grant, revoke } = memberSeat(project);
@@ -464,10 +551,12 @@ test("a retired urgent operation settles its original receipt across a project a
 test("Legatus reads a reachable form by id, including media, and loses both the read and its receipt on revocation", () => isolated(async project => {
   const { grant, revoke } = memberSeat(project);
   let caller = LEGATUS;
-  setCallerConversationResolverForTests(() => caller);
+  let routeCaller = caller;
+  setCallerConversationResolverForTests(() => routeCaller);
   const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
   const receipts = new MemoryMcpReceiptStore();
-  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), receipts), dependencies);
+  const statuses: number[] = [];
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(statuses), dependencies), receipts), dependencies);
   const source = { conversationId: destinationWorker };
   const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const frame = path.join(process.env.TMPDIR!, "legatus-form.png");
@@ -476,19 +565,24 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
     variants: [{ number: 1, name: "Layout", description: "Preview", frames: [{ path: frame, caption: "Preview" }] }] };
   const form = await publishPrototype(input, null, source, DESTINATION);
   const outside = await publishPrototype({ ...input, clientRequestId: "outside-layout" }, null, source, "agenda-outside");
-  const read = (reviewId: string) => service.callTool("read_prototype_review", { reviewId, clientRequestId: "read-form" });
-  const headers = { host: "localhost", "content-type": "application/json", "x-llv-spawn-capability": ensureOperatorSpawnCapability() };
-  const http = () => formReadPOST(new NextRequest("http://localhost/api/prototype-reviews/read", {
-    method: "POST", headers, body: JSON.stringify({ reviewId: form.id }),
+  const capability = ensureOperatorSpawnCapability();
+  const read = (reviewId: string) => runAsMcpHttpCaller({ capability }, () =>
+    service.callTool("read_prototype_review", { reviewId, clientRequestId: "read-form" }));
+  const result = await read(form.id);
+  expect(result).toMatchObject({ ok: true, rounds: [{ id: form.id, questions }] });
+  expect(statuses).toEqual([200]);
+  if (!result.ok) throw new Error(result.error);
+  const rounds = result.rounds as PrototypeRoundRead[];
+  const url = rounds[0]!.variants[0]!.frames[0]!.image.url!;
+  const image = () => imageGET(new NextRequest(new URL(url, "http://localhost"), {
+    headers: { host: "localhost", "x-llv-spawn-capability": capability },
   }));
-  const result = await http();
-  expect(result.status).toBe(200);
-  const { rounds } = await result.json();
-  expect(rounds).toMatchObject([{ id: form.id, questions }]);
-  const image = () => imageGET(new NextRequest(new URL(rounds[0].variants[0].frames[0].image.url, "http://localhost"), { headers }));
   expect(Buffer.from(await (await image()).arrayBuffer())).toEqual(png);
-  expect(await read(form.id)).toMatchObject({ ok: true, rounds: [{ id: form.id, questions }] });
   expect(await read(form.id)).toMatchObject({ ok: true, replayed: true });
+  routeCaller = destinationWorker;
+  expect(await read(form.id)).toMatchObject({ ok: false });
+  expect(statuses.at(-1)).toBe(403);
+  routeCaller = caller;
   expect(await read(outside.id)).toMatchObject({ ok: false });
   const claim = receipts.claim.bind(receipts);
   const duringReplay = spyOn(receipts, "claim").mockImplementationOnce((...args) => {
@@ -501,7 +595,6 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
     expect(duringReplay).toHaveBeenCalledTimes(1);
   } finally { duringReplay.mockRestore(); }
   expect(await read(form.id)).toMatchObject({ ok: false });
-  expect((await http()).status).toBe(403);
   expect((await image()).status).toBe(403);
   grant();
   caller = destinationWorker;
@@ -619,7 +712,7 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
   setAgentRegistryForTests(recipient.registry);
   let caller = LEGATUS;
   const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
-  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
   const run = (reviewId: string, key: string, choice: { skip: true } | { answers: { questionId: string; options: number[] }[] } = { skip: true }) =>
     service.callTool("legatus_decide", { reviewId, clientRequestId: key, ...choice });
   const team = teamStore();
@@ -632,8 +725,11 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
       ...(body ? { body: JSON.stringify(body) } : {}) });
   const switchTo = (enabled: boolean) => operatorSettingsPUT(browser("/api/operator/settings", "PUT", { legatusEnabled: enabled }));
   const log = async (query = "") => (await decisionLogGET(browser(`/api/legatus/decisions${query}`))).json();
-  const form = (clientRequestId: string, taskId: string | null = null) =>
-    publishPrototype({ clientRequestId, title: clientRequestId, questions }, taskId, { conversationId: destinationSeat }, destination);
+  const formQuestions = questions.map((question, index) => index ? question : {
+    ...question, id: "ab".repeat(20), options: [{ label: "cd".repeat(20), recommended: true }, { label: "Later" }],
+  });
+  const form = (clientRequestId: string, taskId: string | null = null, submitted = questions) =>
+    publishPrototype({ clientRequestId, title: clientRequestId, questions: submitted }, taskId, { conversationId: destinationSeat }, destination);
   const send = spyOn(prototypeDelivery, "send").mockResolvedValue({ state: "sent" });
   const task = { id: "local-form", project: destination, text: "Choose next steps", status: "inbox" as const,
     placement: "unplaced" as const, assignments: [], createdAt: AT, updatedAt: AT };
@@ -641,7 +737,7 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     setSystemTime(new Date(AT));
     saveTasks([task, { ...task, id: "foreign-form", machine: "remote-install" }, { ...task, id: "closed-form" }]);
     const round = await form("Seat form");
-    const taskRound = await form("Task form", task.id);
+    const taskRound = await form("Task form", task.id, formQuestions);
     const native = await form("Native association");
     mutatePrototypeRound(null, native.id, held => { held.nativeAssociation = {} as NonNullable<typeof held.nativeAssociation>; });
     const foreign = await form("Foreign form", "foreign-form");
@@ -705,12 +801,20 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true, replayed: true });
     expect(await run(round.id, "legatus-already-decided")).toMatchObject({ ok: false, error: expect.stringContaining("already decided") });
     setSystemTime(new Date(Date.parse(AT) + 1_000));
-    expect(await run(taskRound.id, "legatus-task-form", { answers: answer.answers })).toMatchObject({ ok: true });
+    const readWaiting = () => runAsMcpHttpCaller({}, () => service.callTool("read_prototype_review",
+      { reviewId: taskRound.id, clientRequestId: "read-before-choice" }));
+    expect(await readWaiting()).toMatchObject({ ok: true, rounds: [{ questions: formQuestions }] });
+    const replay = await readWaiting();
+    expect(replay).toMatchObject({ ok: true, replayed: true, rounds: [{ questions: formQuestions }] });
+    if (!replay.ok) throw new Error(replay.error);
+    const displayed = (replay.rounds as PrototypeRoundRead[])[0]!.questions!;
+    const answers = displayed.map(q => ({ questionId: q.id, options: [0] }));
+    expect(await run(taskRound.id, "legatus-task-form", { answers })).toMatchObject({ ok: true });
     await settlePrototypeDeliveriesForTests();
     const author = { kind: "legatus", conversationId: LEGATUS };
     expect(findPrototypeRound(null, round.id)?.decision).toMatchObject({ decidedBy: author, skipped: true,
       delivery: { conversationId: destinationSeat, state: "sent", text: expect.stringContaining("Legatus decision") } });
-    expect(findPrototypeRound(task.id, taskRound.id)?.decision).toMatchObject({ decidedBy: author, answers: answer.answers,
+    expect(findPrototypeRound(task.id, taskRound.id)?.decision).toMatchObject({ decidedBy: author, answers,
       delivery: { conversationId: destinationSeat, state: "sent", text: expect.stringContaining("Legatus decision") } });
     expect(send.mock.calls.filter(([decision]) => decision.decidedBy?.kind === "legatus")).toHaveLength(2);
     for (const headers of [{ "x-llv-spawn-capability": "unknown" }, { "x-llv-spawn-capability": "a".repeat(43) }]) {
@@ -719,7 +823,7 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     await form("Next task form", task.id);
     const historical = await service.callTool("read_prototype_review", { reviewId: taskRound.id });
     expect(historical).toMatchObject({ ok: true, taskId: task.id, waitingReviewId: null,
-      rounds: [{ id: taskRound.id, questions, decision: { answers: answer.answers, comment: "" } }] });
+      rounds: [{ id: taskRound.id, questions: formQuestions, decision: { answers, comment: "" } }] });
     for (const id of [native.id, foreign.id, closed.id, `sr_${"1".repeat(32)}`]) {
       expect(await service.callTool("read_prototype_review", { reviewId: id })).toMatchObject({ ok: false });
     }

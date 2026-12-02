@@ -542,6 +542,14 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     return { text: pageText, items: items.slice(0, low) };
   }
   const text = seatTickWakeMessage(input);
+  if (isLegatusProject(input.project) && input.reasons.some(reason => reason.kind === "legatus-question")) {
+    const lines = new Set(text.split("\n"));
+    const count = input.items.findIndex(item => !lines.has(redactMonitorText(seatTickBullet(item))));
+    if (count >= 0) {
+      const items = input.items.slice(0, count);
+      return { items, text: seatTickWakeMessage({ ...input, items, deferred: input.deferred + input.items.length - count }) };
+    }
+  }
   const first = input.items[0];
   if (!first || first.kind === "agenda" || (input.monitorPrompt && !input.monitorPromptUnchanged && !input.seatOwnedLanes?.length)
     || `\n${text}\n`.includes(`\n${redactMonitorText(seatTickBullet(first))}\n`)) return { text, items: input.items };
