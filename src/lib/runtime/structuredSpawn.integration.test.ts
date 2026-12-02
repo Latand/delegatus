@@ -254,6 +254,22 @@ test("initial-message confirmation survives a transient runtime status read", as
   expect(now).toBe(250);
 });
 
+test.each(["uncertain", "legacy-uncertain", "lost"] as const)("first-message recovery preserves an actuated send: %s (#4068)", async (outcome) => {
+  const { DELIVERY_UNVERIFIED_AFTER_ACTUATION } = await import("./unverifiedDeliveryReasons");
+  const operationId = "spawn_message_fixture";
+  const client: Pick<RuntimeHostClient, "operationStatus"> = {
+    operationStatus: async () => ({ operationId, replayed: true, receipt: {
+      operationId, idempotencyKey: operationId, conversationId: "conversation_fixture", kind: "send",
+      status: outcome === "uncertain" ? "uncertain" : "failed", at: new Date(0).toISOString(), revision: 1,
+      reason: outcome === "lost" ? "send delivery lost" : `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: confirmation timed out`,
+    } }),
+  };
+  const error = await waitForStructuredInitialMessage(client as RuntimeHostClient, operationId, { now: () => 0 })
+    .then(() => null, (error: unknown) => error);
+  expect(error).toBeInstanceOf(Error);
+  expect(error instanceof StructuredInitialMessageTimeoutError).toBe(outcome !== "lost");
+});
+
 test("attempt 93c42855 recovers a failed registry receipt from transcript evidence", async () => {
   const id = crypto.randomUUID();
   const cwd = path.join(sandbox, `transcript-replay-${id}`);

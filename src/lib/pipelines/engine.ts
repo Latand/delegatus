@@ -2277,7 +2277,10 @@ export function defaultPipelinePorts(
           || operation.receipt.conversationId !== conversationId);
       if (conflict(launch, launchId) || conflict(message, `spawn_message_${launchId}`)) return "conflict";
       if (!launch || !message || launch.receipt.kind !== "spawn" || message.receipt.kind !== "send") return "unknown";
-      if (message.receipt.status === "rejected" || message.receipt.status === "failed") return "rejected";
+      // Older journals used failed when they could not record uncertain.
+      // Native work from the same launch can still prove that send arrived.
+      if (message.receipt.status === "rejected" || message.receipt.status === "failed"
+        && !isUnverifiedDeliverySpawnFailure(message.receipt.reason ?? "")) return "rejected";
       return eligible() ? "matched" : "unknown";
     }),
     failStageLaunch: (launchId, conversationId, reason) => {
@@ -3836,7 +3839,8 @@ async function settleOnRecordedReport(
   const active = attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
     : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null;
   const recovery = stagedLaunchRecovery(receipt);
-  const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
+  const stopped = recovery && !isUnverifiedDeliverySpawnFailure(recovery.reason)
+    && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
@@ -11688,13 +11692,22 @@ async function tickRunStage(
     && structuredActive !== true && paneActive !== true;
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
-  const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
-  if (durable && durableTerminal) {
-    const fenced = parsePipelineStageVerdict(durable.message!.text);
-    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse)
+  const terminalMessage = durable?.turn === "terminal" ? durable.message : null;
+  let terminalAt = terminalMessage?.ts ?? null;
+  if (durable?.turn === "terminal" && !terminalMessage && !durable.terminalProviderMessage && durable.lastRecordAt) {
+    const switched = attempt.runtimeSwitches?.at(-1);
+    // A turn that ended while the tier change was armed can carry only a
+    // terminal event. Its timestamp authorizes the existing verdict request.
+    if (switched?.inPlace && switched.phase === "committed" && switched.tierCut === "turn-ended"
+      && durable.lastRecordAt >= unixMs(switched.requestedAt)) terminalAt = durable.lastRecordAt;
+  }
+  if (durable && terminalAt !== null && terminalAt > unixMs(attemptEvidenceFloor(attempt))) {
+    const text = terminalMessage?.text ?? "";
+    const fenced = terminalMessage ? parsePipelineStageVerdict(text) : null;
+    const parsed = reportedStageVerdict(attempt, fenced, text, durable.backgroundReportedAt, durable.reportProse)
       ?? fenced;
     if (parsed && (!hostUnavailablePastGrace || "verdict" in parsed)) {
-      markVerdictRecoverySucceeded(attempt, ports.now(), durable.message!.ts);
+      markVerdictRecoverySucceeded(attempt, ports.now(), terminalAt);
       (await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist));
       return;
     }
@@ -11703,14 +11716,14 @@ async function tickRunStage(
       /* The turn ended and its verdict cannot be read. Before the recovery
          checks start spending, ask the agent that is still holding the context
          for the one thing only it can produce (#1756). */
-      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, durable.message!.ts, structuredActive, persist) === "asked") return;
+      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, terminalAt, structuredActive, persist) === "asked") return;
       if (!canSpendRecoveryCheck()) return;
       await recordVerdictRecoveryMiss(
         pipeline,
         attempt,
         ports,
-        stageVerdictMissReason(attempt, durable.message!.text),
-        durable.message!.ts,
+        stageVerdictMissReason(attempt, text),
+        terminalAt,
       );
       return;
     }
@@ -12351,16 +12364,17 @@ function stagedRecoveryMatches(pipeline: Pipeline, expected: StagedRecoveryObser
 function deliveryUnverifiedAttempt(pipeline: Pipeline, attempt: PipelineStageAttempt): boolean {
   const error = attempt.error ?? "";
   return pipeline.state === "needs_decision" && attempt.state === "needs_decision"
-    && !attempt.historical && !attempt.completedAt && !attempt.verdict && !attempt.activation
-    && !pipelineSurvivorRefusal(pipeline)
+    && !attempt.historical && !attempt.completedAt && !attempt.verdict && !attempt.report && !attempt.activation
+    && !pipeline.closedAt && !pipeline.hiddenAt && pipeline.remoteAction?.state !== "pending" && !pipelineSurvivorRefusal(pipeline)
     && currentStage(pipeline)?.kind === "run"
     && currentAttempt(pipeline, pipeline.cursor!.stageId) === attempt
     && (isUnverifiedDeliverySpawnFailure(error) || error.startsWith(SPAWN_RECOVERY_PARK_PREFIX) || unresolvedSpawnPark(attempt));
 }
 
-async function deliveredAttemptPath(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<string | null> {
+async function deliveredAttemptEvidence(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts) {
   if (!deliveryUnverifiedAttempt(pipeline, attempt)) return null;
-  return (await attemptTurnTranscript(pipeline, currentStage(pipeline)!.id, attempt, ports))?.pathname ?? null;
+  const turn = await attemptTurnTranscript(pipeline, pipeline.cursor!.stageId, attempt, ports);
+  return turn?.pathname && turn.receipt ? { path: turn.pathname, receipt: turn.receipt } : null;
 }
 
 /** The attempt's own transcript, once it holds a native turn this attempt
@@ -12368,14 +12382,17 @@ async function deliveredAttemptPath(pipeline: Pipeline, attempt: PipelineStageAt
 async function attemptTurnTranscript(
   pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt, ports: PipelinePorts, claimedRetryClaimId?: string,
   checkNonExecution = !!attempt.roleMemoryDispatchWait,
-): Promise<{ pathname: string | null; nonExecution?: boolean; operationConflict?: boolean; operationRejected?: boolean } | null> {
+): Promise<{ pathname: string | null; receipt?: PipelineSpawnReceipt | null; nonExecution?: boolean; operationConflict?: boolean; operationRejected?: boolean } | null> {
   if (!attempt.conversationId) return null;
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const recovery = stagedLaunchRecovery(receipt);
   const claimedGenerationMatches = (candidate: PipelineSpawnReceipt | null) => !!candidate && !!claimedRetryClaimId
     && candidate.staged === true && candidate.generationMatches === true && candidate.retryClaimId === claimedRetryClaimId;
-  if (receipt && (receipt.conversationId !== attempt.conversationId || receipt.currentGeneration === false && !claimedGenerationMatches(receipt)
-    || recovery?.stopped && !recovery.reason.startsWith(STAGED_RECOVERY_EXHAUSTED))) return null;
+  // Stopping the delivery probe on a timeout doesn't retire the generation.
+  if (receipt && (receipt.launchId !== attempt.launchId || receipt.conversationId !== attempt.conversationId
+    || receipt.state === "conflicted" || receipt.currentGeneration === false && !claimedGenerationMatches(receipt)
+    || recovery?.stopped && !recovery.reason.startsWith(STAGED_RECOVERY_EXHAUSTED)
+      && !isUnverifiedDeliverySpawnFailure(recovery.reason))) return null;
   const pathname = attempt.agentPath ?? ports.pathForConversation(attempt.conversationId)
     ?? receipt?.transcript ?? receipt?.stagedTranscript;
   if (!pathname) return null;
@@ -12405,12 +12422,12 @@ async function attemptTurnTranscript(
     || nativeWorkAt < unixMs(attemptEvidenceFloor(attempt))) return null;
   const stillCurrent = () => {
     const latest = findPipelineRecord(pipeline.id);
-    const currentAttempt = latest?.runs.find(run => run.stageId === stageId)?.attempts.find(item => item.n === attempt.n);
+    const current = latest && currentAttempt(latest, stageId);
     return !!latest && ["running", "needs_decision"].includes(latest.state)
-      && latest.cursor?.stageId === stageId && currentAttempt?.launchId === attempt.launchId
-      && currentAttempt?.conversationId === attempt.conversationId && !currentAttempt?.completedAt
-      && !currentAttempt?.verdict && !currentAttempt?.report
-      && (!attempt.activation || currentAttempt?.activation?.id === attempt.activation.id);
+      && latest.cursor?.stageId === stageId && current?.n === attempt.n && current.launchId === attempt.launchId
+      && current.conversationId === attempt.conversationId && !current.completedAt
+      && !current.verdict && !current.report
+      && (!attempt.activation || current.activation?.id === attempt.activation.id);
   };
   if (!stillCurrent()) return null;
   const operations = await ports.originalLaunchOperations?.(attempt.launchId!, attempt.conversationId, stillCurrent) ?? "unknown";
@@ -12418,10 +12435,8 @@ async function attemptTurnTranscript(
   if (operations === "rejected") return { pathname: null, operationRejected: true };
   if (operations !== "matched" || !stillCurrent()) return null;
   const current = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  if (receipt && (!current || current.conversationId !== receipt.conversationId
-    || current.currentGeneration === false && !claimedGenerationMatches(current)
-    || current.stagedTranscript !== receipt.stagedTranscript || current.state !== receipt.state || current.error !== receipt.error)) return null;
-  return { pathname, operationConflict: false };
+  if (!sameSpawnReceiptFence(current, receipt)) return null;
+  return { pathname, receipt: current, operationConflict: false };
 }
 
 function reopenDeliveredAttempt(pipeline: Pipeline, attempt: PipelineStageAttempt, pathname: string): void {
@@ -12437,9 +12452,9 @@ async function reconcileParkedDelivery(pipeline: Pipeline, ports: PipelinePorts)
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   if (!attempt) return false;
-  const pathname = await deliveredAttemptPath(pipeline, attempt, ports);
-  if (!pathname) return false;
-  reopenDeliveredAttempt(pipeline, attempt, pathname);
+  const evidence = await deliveredAttemptEvidence(pipeline, attempt, ports);
+  if (!evidence) return false;
+  reopenDeliveredAttempt(pipeline, attempt, evidence.path);
   return true;
 }
 
@@ -18444,6 +18459,13 @@ async function applyPipelinePatch(
       }
       const survivorRefusal = pipelineSurvivorRefusal(pipeline);
       if (survivorRefusal) return survivorRefusal;
+      const delivered = attempt && await deliveredAttemptEvidence(pipeline, attempt, ports);
+      if (attempt && delivered) {
+        assertAuthority?.();
+        reopenDeliveredAttempt(pipeline, attempt, delivered.path);
+        await persist(); requestPipelineTick();
+        return { pipeline };
+      }
       if (stage?.kind === "run" && attempt?.launchId && !attempt.verdict && !attempt.completedAt
         && ["running", "needs_decision"].includes(pipeline.state)
         && (attempt.roleMemoryDispatchWait || roleMemoryDispatchFailed(ports.spawnReceipt(attempt.launchId)))) {
@@ -19808,7 +19830,7 @@ async function resolveStageCompletionTarget(
   requestedStageId: string | null,
   ports: PipelinePorts,
   recoveryEvidence?: StageCompletionRecoveryEvidence | null,
-): Promise<{ target: StageCompletionTarget; recoveryPath?: string; parkRecovery?: ReportablePark } | { refusal: StageCompletionResult }> {
+): Promise<{ target: StageCompletionTarget; deliveryRecovery?: StageDeliveryRecovery; parkRecovery?: ReportablePark } | { refusal: StageCompletionResult }> {
   const held = pipelines.flatMap((pipeline) => pipeline.runs.flatMap((run) => run.attempts
     .filter((attempt) => !attempt.historical && attempt.conversationId === conversationId)
     .map((attempt) => ({ pipeline, stageId: run.stageId, attempt }))));
@@ -19854,7 +19876,11 @@ async function resolveStageCompletionTarget(
     const pending = openRuntimeSwitch(attempt);
     const successor = pending?.mode === "handoff" && pending.cutAt && pending.launch?.conversationId === conversationId
       && pending.launch.launchId === attempt.launchId && conversationId !== pending.from.conversationId;
-    return pending && pending.phase !== "requested" && !successor;
+    const sameTurnTierChange = pending?.inPlace && !pending.cutAt && !pending.continuationDispatch
+      && (pending.phase === "cutting" || pending.phase === "switching")
+      && pending.from.conversationId === conversationId && pending.from.launchId === attempt.launchId
+      && pending.from.sessionId === attempt.sessionId && pending.from.agentPath === attempt.agentPath;
+    return pending && pending.phase !== "requested" && !successor && !sameTurnTierChange;
   }) && forkSuccessors.size === 0) {
     return { refusal: { error: "runtime switch is in progress; report from the continuation turn", status: 409, code: "STAGE_REPORT_RUNTIME_SWITCH" } };
   }
@@ -19882,21 +19908,22 @@ async function resolveStageCompletionTarget(
       slots: slots(named),
     } };
   }
-  const recoverable = new Map<StageCompletionTarget, string>();
+  const recoverable = new Map<StageCompletionTarget, StageDeliveryRecovery>();
   if (recoveryEvidence !== undefined) {
     if (recoveryEvidence) {
       const target = runStages.find(({ pipeline, stageId, attempt }) => pipeline.id === recoveryEvidence.pipelineId
         && stageId === recoveryEvidence.stageId && attempt.n === recoveryEvidence.attempt
         && stageCompletionRuntimeFence(attempt) === recoveryEvidence.runtimeFence);
-      if (target?.attempt.launchId === recoveryEvidence.launchId
+      if (target && target.attempt.launchId === recoveryEvidence.receipt.launchId
+        && deliveryUnverifiedAttempt(target.pipeline, target.attempt)
         && sameSpawnReceiptFence(ports.spawnReceipt(target.attempt.launchId), recoveryEvidence.receipt)) {
-        recoverable.set(target, recoveryEvidence.path);
+        recoverable.set(target, recoveryEvidence);
       }
     }
   } else {
     for (const target of runStages) {
-      const pathname = await deliveredAttemptPath(target.pipeline, target.attempt, ports);
-      if (pathname) recoverable.set(target, pathname);
+      const evidence = await deliveredAttemptEvidence(target.pipeline, target.attempt, ports);
+      if (evidence) recoverable.set(target, evidence);
     }
   }
   const parks = new Map<StageCompletionTarget, ReportablePark>();
@@ -19929,17 +19956,16 @@ async function resolveStageCompletionTarget(
       slots: slots(live),
     } };
   }
-  return { target: live[0]!, recoveryPath: recoverable.get(live[0]!), parkRecovery: parks.get(live[0]!) };
+  return { target: live[0]!, deliveryRecovery: recoverable.get(live[0]!), parkRecovery: parks.get(live[0]!) };
 }
 
-type StageCompletionRecoveryEvidence = {
+type StageDeliveryRecovery = { path: string; receipt: PipelineSpawnReceipt };
+
+type StageCompletionRecoveryEvidence = StageDeliveryRecovery & {
   pipelineId: string;
   stageId: string;
   attempt: number;
-  launchId: string;
   runtimeFence: string;
-  path: string;
-  receipt: ReturnType<PipelinePorts["spawnReceipt"]>;
 };
 
 function sameSpawnReceiptFence(
@@ -19948,7 +19974,7 @@ function sameSpawnReceiptFence(
 ): boolean {
   const fingerprint = (receipt: typeof current) => receipt && JSON.stringify([
     receipt.launchId, receipt.conversationId, receipt.state, receipt.sessionId, receipt.transcript,
-    receipt.stagedTranscript, receipt.staged, receipt.error, receipt.currentGeneration,
+    receipt.stagedTranscript, receipt.staged, receipt.error, receipt.currentGeneration, receipt.generationMatches, receipt.retryClaimId,
   ]);
   return fingerprint(current) === fingerprint(expected);
 }
@@ -19987,7 +20013,10 @@ function stageCompletionRuntimeFence(attempt: PipelineStageAttempt): string {
   const latest = attempt.runtimeSwitches?.at(-1);
   if (latest?.mode === "handoff" && latest.cutAt && latest.launch?.conversationId === attempt.conversationId
     && attempt.conversationId !== latest.from.conversationId) return JSON.stringify([latest.id, attempt.conversationId, latest.cutAt, attempt.launchId, attempt.state, attempt.error]);
-  return JSON.stringify([latest?.id ?? null, attemptEvidenceFloor(attempt), currentRuntimeSeat(attempt), attempt.sessionId,
+  const runtime = currentRuntimeSeat(attempt);
+  // A tier applied without a cut still belongs to the same native turn.
+  if (latest?.inPlace && !latest.cutAt && !latest.continuationDispatch) runtime.serviceTier = latest.from.serviceTier;
+  return JSON.stringify([latest?.id ?? null, latest?.inPlace ? latest.cutAt ?? null : null, attemptEvidenceFloor(attempt), runtime, attempt.sessionId,
     attempt.agentPath, attempt.launchId, attempt.conversationId, attempt.state, attempt.error]);
 }
 
@@ -20039,15 +20068,12 @@ export async function reportStageCompletion(
     status: 409, code: "STAGE_REPORT_BACKGROUND_WORK",
   };
   const previewRuntimeFence = stageCompletionRuntimeFence(preview.attempt);
-  const recoveryReceipt = previewed.recoveryPath && preview.attempt.launchId
-    ? ports.spawnReceipt(preview.attempt.launchId) : null;
-  const recoveryEvidence: StageCompletionRecoveryEvidence | null = previewed.recoveryPath && preview.attempt.launchId && recoveryReceipt
-    ? { pipelineId: preview.pipeline.id, stageId: preview.stageId, attempt: preview.attempt.n,
-      launchId: preview.attempt.launchId, runtimeFence: previewRuntimeFence,
-      path: previewed.recoveryPath, receipt: recoveryReceipt }
+  const recoveryEvidence: StageCompletionRecoveryEvidence | null = previewed.deliveryRecovery
+    ? { ...previewed.deliveryRecovery, pipelineId: preview.pipeline.id, stageId: preview.stageId,
+      attempt: preview.attempt.n, runtimeFence: previewRuntimeFence }
     : null;
-  const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
-    ? { ...preview, attempt: { ...preview.attempt, agentPath: previewed.recoveryPath } }
+  const heldWork = await backgroundWorkRefusal(recoveryEvidence
+    ? { ...preview, attempt: { ...preview.attempt, agentPath: recoveryEvidence.path } }
     : preview, ports);
   if (heldWork) return heldWork;
   return withPipelineMutation(async (pipelines, persist) => {
@@ -20060,8 +20086,17 @@ export async function reportStageCompletion(
       && reportReceipts.some(row => !row.exclusion && (row.pending || !row.complete))) return {
       error: "recorded check custody changed while reporting; checkpoint needs_decision", status: 409, code: "STAGE_REPORT_BACKGROUND_WORK",
     };
+    // The tick can adopt the exact delivery this report proved during preflight.
+    // Compare the original park fields when that is the only change.
+    const adoptedDelivery = recoveryEvidence && pipeline.state === "running" && attempt.state === "running"
+      && pipeline.cursor?.stageId === stageId && currentAttempt(pipeline, stageId) === attempt
+      && attempt.agentPath === recoveryEvidence.path && attempt.launchId === recoveryEvidence.receipt.launchId
+      && sameSpawnReceiptFence(ports.spawnReceipt(attempt.launchId), recoveryEvidence.receipt);
+    const runtimeFence = stageCompletionRuntimeFence(adoptedDelivery
+      ? { ...attempt, agentPath: preview.attempt.agentPath, state: preview.attempt.state, error: preview.attempt.error }
+      : attempt);
     if (pipeline.id !== preview.pipeline.id || stageId !== preview.stageId || attempt.n !== preview.attempt.n
-      || stageCompletionRuntimeFence(attempt) !== previewRuntimeFence
+      || runtimeFence !== previewRuntimeFence
       || resolved.parkRecovery !== previewed.parkRecovery
       || resolved.parkRecovery && reportablePark(resolved.target, ports) !== resolved.parkRecovery) {
       return {
@@ -20071,7 +20106,7 @@ export async function reportStageCompletion(
         slots: [{ pipelineId: pipeline.id, stageId, attempt: attempt.n, state: attempt.state }],
       };
     }
-    if (resolved.recoveryPath) reopenDeliveredAttempt(pipeline, attempt, resolved.recoveryPath);
+    if (resolved.deliveryRecovery) reopenDeliveredAttempt(pipeline, attempt, resolved.deliveryRecovery.path);
     if (resolved.parkRecovery) {
       reopenDeliveredAttempt(pipeline, attempt, attempt.agentPath!);
       if (resolved.parkRecovery === "background") delete attempt.backgroundWait;
