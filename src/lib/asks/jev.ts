@@ -4,7 +4,7 @@
  * Tier-0 makes, with the three `noul` statements the evaluation scored as
  * "Jev V2". The score is the highest of the three; the research chose 0.85.
  *
- * One request per message, a two-second timeout and no retry. Whatever goes
+ * One OpenRouter request per attempt, bounded by the message deadline. Whatever goes
  * wrong is an error for the caller, which leaves the message unclassified.
  * The error says what the call may have cost, because only an error status
  * is known to bill nothing: a request that reached the provider can be billed
@@ -104,15 +104,15 @@ function probability(value: unknown): number | null {
 
 export async function classifyWithJev(
   text: string,
-  options: { apiKey: string; fetch?: typeof fetch; timeoutMs?: number },
+  options: { apiKey: string; fetch?: typeof fetch; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<JevVerdict> {
   const request = options.fetch ?? fetch;
-  const signal = AbortSignal.timeout(options.timeoutMs ?? JEV_TIMEOUT_MS);
+  const signal = options.signal ?? AbortSignal.timeout(options.timeoutMs ?? JEV_TIMEOUT_MS);
   const timedOut = (error: unknown) => signal.aborted || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
   let response: Response;
   try {
     response = await request(JEV_ENDPOINT, {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: { Authorization: `Bearer ${options.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: JEV_MODEL, state: { agent_message: classifierText(text) }, questions: ASK_QUESTIONS }),
       signal,
@@ -129,7 +129,7 @@ export async function classifyWithJev(
     /* The timeout covers the body too: one that stops arriving is a timeout,
        and a body cut off by a dropped connection is a call that was sent. */
     if (timedOut(error)) throw new JevError("timeout", "the classifier did not finish its answer in time", response.status);
-    throw new JevError("shape", "the classifier's answer is not JSON", response.status);
+    throw new JevError(error instanceof SyntaxError ? "shape" : "network", "the classifier's answer is unreadable", response.status);
   }
   const record = body && typeof body === "object" ? body as Record<string, unknown> : {};
   const answers = record.answers && typeof record.answers === "object" ? record.answers as Record<string, unknown> : {};

@@ -1,21 +1,21 @@
 import { askDecisionsCeilingUsd } from "@/lib/openaiServices/decisions";
+import { ClassifierUnavailable, dispatchClassifier, type ResolveClassifier } from "@/lib/openaiServices/dispatch";
 import type { ClassifierProvider } from "@/lib/openaiServices/policy";
 import crypto from "node:crypto";
 
 import type { FinalAssistantMessage } from "@/lib/scanner/lastAssistantMessage";
 
 import { askGist, askSkipReason } from "./gist";
-import { ASK_THRESHOLD, jevCostCeilingUsd, jevFailureCostUsd, type JevVerdict } from "./jev";
-import { currentSpend, spendMonth, type OperatorAskRecord, type OperatorAsksFileV1 } from "./store";
+import { ASK_THRESHOLD, jevCostCeilingUsd, JEV_TIMEOUT_MS, type JevVerdict } from "./jev";
+import { spendMonth, type OperatorAskRecord, type OperatorAsksFileV1 } from "./store";
 
 /*
  * One pass of the "Asks you" classifier (docs/research/attention-classifier.md
  * §7.1). For each conversation whose turn has ended, the last text the agent
- * wrote is sent once, unless a filter or the monthly cap says not to, or the
+ * wrote is classified unless a filter or the monthly cap prevents it, or the
  * same words were already scored; an answer at or over the threshold records
- * an ask. A timeout, an error or a missing key records no ask and is not
- * retried: the message simply stays unclassified, and nothing else waits on
- * it. What a failed call may have cost still counts against the cap.
+ * an ask. An explicit provider failure permits one alternate within the same
+ * deadline. An uncertain send remains seen and conservatively charged.
  *
  * The send is written ahead of the call: the message marked seen and its
  * largest possible cost counted, then settled to what the call cost once it
@@ -53,10 +53,10 @@ export interface AskSweepPorts {
   /** When the switch turned on: nothing older is sent. */
   enabledSince: number | null;
   apiKey?: string | null;
-  resolve?(): { provider: ClassifierProvider; apiKey: string } | null;
+  resolve?: ResolveClassifier;
   candidates: readonly AskCandidate[];
   finalMessage(candidate: AskCandidate): FinalAssistantMessage | null;
-  classify(text: string, apiKey: string, provider?: ClassifierProvider): Promise<JevVerdict>;
+  classify(text: string, apiKey: string, provider?: ClassifierProvider, signal?: AbortSignal, authorize?: () => boolean): Promise<JevVerdict>;
   read(): OperatorAsksFileV1;
   write(mutation: (file: OperatorAsksFileV1) => void): void;
   /** Called once a new ask is recorded, so the board reads it without waiting. */
@@ -90,7 +90,10 @@ export function askId(subject: string, messageId: string): string {
 export async function runAskSweep(ports: AskSweepPorts, sent: Map<string, number> = new Map()): Promise<AskSweepResult> {
   const result: AskSweepResult = { classified: 0, asks: [], skipped: 0, capped: 0, failed: 0, unreadable: false };
   if (!ports.settings().enabled) return result;
-  const resolve = () => ports.resolve ? ports.resolve() : ports.apiKey ? { provider: "openrouter" as const, "apiKey": ports.apiKey } : null;
+  const resolve: ResolveClassifier = ports.resolve ?? (() => {
+    const { apiKey } = ports;
+    return apiKey ? { provider: "openrouter", apiKey } : null;
+  });
   if (!resolve()) return result;
   const horizon = ports.now().getTime() - ASK_MAX_AGE_MS;
   for (const [key, messageAt] of sent) if (messageAt < horizon) sent.delete(key);
@@ -125,7 +128,8 @@ export async function runAskSweep(ports: AskSweepPorts, sent: Map<string, number
     if (!settings.enabled) break;
     const resolved = resolve();
     if (!resolved) break;
-    const textKey = (resolved.provider === "openai" ? "openai:" : "") + bodyKey(message.text);
+    const digest = bodyKey(message.text);
+    const scoreKey = (provider: ClassifierProvider) => provider === "openrouter" ? digest : provider + ":" + digest;
     const askFor = (score: number): OperatorAskRecord | null => score >= ASK_THRESHOLD ? {
       id: askId(candidate.subject, message.id),
       subject: candidate.subject,
@@ -148,7 +152,7 @@ export async function runAskSweep(ports: AskSweepPorts, sent: Map<string, number
     /* Words already judged, by this agent before or by another, are judged
        the same again without a call: a question repeated after the operator
        answered is a new ask. */
-    const known = ports.read().scores[textKey];
+    const known = ports.read().scores[scoreKey(resolved.provider)];
     if (known !== undefined) {
       const ask = askFor(known);
       ports.write((file) => {
@@ -160,48 +164,53 @@ export async function runAskSweep(ports: AskSweepPorts, sent: Map<string, number
       record(ask);
       continue;
     }
-    const ceiling = resolved.provider === "openai" ? askDecisionsCeilingUsd(message.text) : jevCostCeilingUsd(message.text);
-    const spend = currentSpend(ports.read(), now);
-    if (spend.usd + ceiling > settings.capUsd) {
-      ports.write((file) => { file.seen.push(seenKey); file.spend.capped += 1; });
-      seen.add(seenKey);
-      result.capped += 1;
+    const deadline = performance.now() + JEV_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(JEV_TIMEOUT_MS);
+    let month = spendMonth(now);
+    let verdict: JevVerdict;
+    let textKey: string;
+    try {
+      const classified = await dispatchClassifier({
+        resolve, deadline, signal, enabled: () => ports.settings().enabled,
+        ceiling: provider => provider === "openai" ? askDecisionsCeilingUsd(message.text) : jevCostCeilingUsd(message.text),
+        reserve: ceiling => {
+          let admitted = false;
+          ports.write(file => {
+            if (file.seen.includes(seenKey) && !seen.has(seenKey)) throw new ClassifierUnavailable("cancelled");
+            if (ceiling > 0 && file.spend.usd + ceiling > ports.settings().capUsd) return;
+            if (!seen.has(seenKey)) file.seen.push(seenKey);
+            month = file.spend.month;
+            file.spend.calls++;
+            file.spend.usd += ceiling;
+            admitted = true;
+          });
+          if (admitted) { seen.add(seenKey); sent.set(seenKey, message.ts); }
+          return admitted;
+        },
+        send: (target, authorize) => ports.classify(message.text, target.apiKey, target.provider, signal, authorize),
+        cost: value => value.costUsd,
+        settle: (cost, ceiling, dispatched) => ports.write(file => {
+          if (file.spend.month !== month) return;
+          file.spend.usd = Math.max(0, file.spend.usd - ceiling + cost);
+          if (!dispatched) file.spend.calls--;
+        }),
+      });
+      verdict = classified.value;
+      textKey = scoreKey(classified.provider);
+    } catch (error) {
+      if (error instanceof ClassifierUnavailable && error.reason === "capped") {
+        ports.write(file => { if (!file.seen.includes(seenKey)) file.seen.push(seenKey); file.spend.capped++; });
+        seen.add(seenKey);
+        result.capped++;
+      } else result.failed++;
       continue;
     }
-    const month = spendMonth(now);
+    const ask = askFor(verdict.score);
     ports.write((file) => {
-      file.seen.push(seenKey);
-      file.spend.calls += 1;
-      file.spend.usd += ceiling;
-    });
-    seen.add(seenKey);
-    sent.set(seenKey, message.ts);
-    let verdict: JevVerdict | null = null;
-    let failureCost = 0;
-    try {
-      verdict = await ports.classify(message.text, resolved.apiKey, resolved.provider);
-    } catch (error) {
-      verdict = null;
-      failureCost = jevFailureCostUsd(error, ceiling);
-    }
-    const ask = verdict ? askFor(verdict.score) : null;
-    ports.write((file) => {
-      /* The reservation settles to what the call may have cost: what the
-         provider reported, or else the ceiling, so the cap errs on the side
-         of spending less. Only an error status is known to bill nothing. A
-         month that turned during the call keeps the reservation where it was
-         made. */
-      if (file.spend.month === month) file.spend.usd = Math.max(0, file.spend.usd - ceiling + (verdict ? verdict.costUsd : failureCost));
-      if (verdict) {
-        delete file.scores[textKey];
-        file.scores[textKey] = verdict.score;
-      }
+      delete file.scores[textKey];
+      file.scores[textKey] = verdict.score;
       if (ask && !file.asks.some((held) => held.id === ask.id)) file.asks.push(ask);
     });
-    if (!verdict) {
-      result.failed += 1;
-      continue;
-    }
     result.classified += 1;
     record(ask);
   }

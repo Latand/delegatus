@@ -19,7 +19,7 @@ export const unusableRefresh = new Set([
 ]);
 
 export class PlanError extends Error {
-  constructor(readonly reason: PlanReason) { super(reason); }
+  constructor(readonly reason: PlanReason, readonly rejected = false) { super(reason); }
 }
 
 const diagnostic = (value: unknown, accessToken: string): string | undefined =>
@@ -36,7 +36,7 @@ export function responseError(status: number, body: unknown, requestId: string |
   // Log the envelope class and fixed code, never upstream message or input.
   console.info("[chatgpt-plan] responses", status, typeof envelope?.detail === "string" ? "admission" : "response",
     code, reason === "request_invalid" ? diagnostic(error?.param, accessToken) : undefined, diagnostic(requestId, accessToken));
-  return new PlanError(reason);
+  return new PlanError(reason, true);
 }
 
 export function fallbackReason(error: unknown): PlanFallback {

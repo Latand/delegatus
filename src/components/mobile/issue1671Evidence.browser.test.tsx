@@ -304,7 +304,7 @@ describe("shared memory settings", () => {
     const server = await serveEvidenceFixture(out, "src/components/memory/memoryEvidence.fixture.tsx", {
       "/api/memory/settings": async (request: Request) => {
         if (request.method === "PUT") enabled = (await request.json()).enabled;
-        return Response.json({ enabled, reasons: enabled ? [] : ["projectOff"], keySource: "file", capUsd: 1, spentUsd: .002, month: "2026-10",
+        return Response.json({ enabled, reasons: enabled ? [] : ["projectOff"], provider: "openrouter", keySource: "file", capUsd: 1, spentUsd: .002, month: "2026-10",
           counts: { decisions: 2, delivered: 1, prepared: 1, noCandidates: 0, noMatches: 1, skipped: 3, failed: 0 } });
       },
       "/api/asks-you/key": { present: true, source: "file" },
@@ -332,7 +332,7 @@ describe("shared memory settings", () => {
           const setting = page.locator("[data-memory-fixture-page]"); await setting.waitFor();
           const control = setting.locator("[data-memory-switch]");
           await page.waitForFunction(() => document.querySelector("[data-memory-switch]")?.getAttribute("aria-checked") === "true");
-          expect(await setting.textContent()).toContain(translate(locale, "memoryPage.explains"));
+          expect(await setting.textContent()).toContain(translate(locale, "memoryPage.explains", { provider: "OpenRouter" }));
           await control.click(); await page.waitForFunction(() => document.querySelector("[data-memory-switch]")?.getAttribute("aria-checked") === "false");
           const geometry = await setting.evaluate(el => ({ width: el.getBoundingClientRect().width, scroll: el.scrollWidth, client: el.clientWidth, text: el.textContent }));
           expect(geometry.scroll).toBeLessThanOrEqual(geometry.client + 1);
@@ -439,7 +439,7 @@ describe("shared memory settings", () => {
           expect(await offer.locator("..").textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
-          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
+          for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
             memoryIndex().recordLastTurn(project, receipt.conversationId, "fixture-operator", Date.now(), reason);
             await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
             const last = page.locator("[data-memory-last-turn]");
@@ -569,9 +569,10 @@ describe("shared memory settings", () => {
           /* Without a key and on a release that does not serve traffic, the key comes first: it is the one a person can lift. */
           await reasonIs("memoryPage.reason.noKey");
           await measure("missing-key");
-          /* «Open Keys» turns the menu to «Keys» with the OpenRouter key's field open: the one place keys are entered. */
+          /* «Open Keys» turns the menu to «Keys», on no particular key: the one place keys are entered. */
           expect((await page.locator("[data-memory-enter-key]").textContent())?.trim()).toBe(translate(lang, "keys.open"));
           await page.locator("[data-memory-enter-key]").click();
+          await page.locator(`${container} [data-keys-add="openrouter"]`).click();
           const field = page.locator(`${container} [data-keys-field="openrouter"] input`);
           await field.waitFor();
           const save = page.locator(`${container} [data-keys-field="openrouter"] [data-keys-save]`);
@@ -6874,7 +6875,7 @@ browserTest("Asks you: the card, the report-log line and the ⋯ switch on the p
             inside: box.right <= innerWidth,
           };
         });
-        if (row.state !== "on" || !row.hint.includes("Jev") || row.switchSize[0]! < 44 || row.switchSize[1]! < 44 || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
+        if (row.state !== "on" || !row.hint.includes("OpenRouter") || row.switchSize[0]! < 44 || row.switchSize[1]! < 44 || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
         await page.locator('[data-mobile2-sheet="menu"] [data-mobile2-close]').click();
         await page.waitForFunction(() => !document.querySelector('[data-mobile2-sheet="menu"]'), undefined, { timeout: 10_000 });
 
@@ -14253,7 +14254,9 @@ describe("openai key services", () => {
     type Defining = { selector: string; words: string }[];
     type Seeded = { name: string; scene: Parameters<typeof seed>[0]; page: Feature | null; defining: (lang: "en" | "uk") => Defining; check?: (page: Page) => Promise<string | null> };
     const say = (lang: "en" | "uk", key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(lang, key, params).replace(/\s+/g, " ");
-    const PREVIOUS: Record<Feature, string> = { asks: "OpenRouter", memory: "OpenRouter", rules: "OpenAI", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
+    const PREVIOUS: Record<Feature, string> = { asks: "OpenRouter", memory: "OpenRouter", rules: "OpenRouter", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
+    /* The three classifiers run on OpenRouter whenever OpenAI is absent, and their pages ask for no key meanwhile. */
+    const CLASSIFIER = (feature: Feature) => feature === "asks" || feature === "memory" || feature === "rules";
     /* The selected choice says what serves a feature: Voice calls its API choice by what it does. */
     const servedBy = (lang: "en" | "uk", feature: Feature, name: string) => feature === "voice" && name === "OpenAI" ? say(lang, "voiceCompanion.settings.backend.api") : name;
     const nowRow = (feature: Feature, words: string) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words });
@@ -14264,10 +14267,12 @@ describe("openai key services", () => {
       { name: "keys-switched", scene: { key: true, chosen: ["asks", "dictation", "voice"] }, page: null, defining: () => (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI")) },
       { name: "keys-all", scene: { key: true, chosen: FEATURES }, page: null, defining: () => FEATURES.map((feature) => nowRow(feature, "OpenAI")) },
       ...FEATURES.flatMap((feature): Seeded[] => [
-        { name: `${feature}-none`, scene: { key: false }, page: feature, defining: (lang) => [{ selector: `[data-openai-option="${OPENAI_ID(feature)}"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-add-key]`, words: say(lang, "openaiServices.addKey") }] },
+        { name: `${feature}-none`, scene: { key: false }, page: feature, defining: (lang) => CLASSIFIER(feature)
+          ? [{ selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.notSetUp") }]
+          : [{ selector: `[data-openai-option="${OPENAI_ID(feature)}"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-add-key]`, words: say(lang, "openaiServices.addKey") }] },
         { name: `${feature}-chosen`, scene: { key: true, chosen: [feature] }, page: feature, defining: (lang) => [{ selector: "[data-openai-feature-now]", words: servedBy(lang, feature, "OpenAI") }],
           check: async (page) => await page.locator(`[data-openai-option="${OPENAI_ID(feature)}"] input`).first().isChecked() ? null : "OpenAI is not checked" },
-        { name: `${feature}-removed`, scene: { key: false, chosen: [feature] }, page: feature, defining: (lang) => [{ selector: "[data-openai-feature-now]", words: servedBy(lang, feature, PREVIOUS[feature]) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-option-reason="held"]`, words: say(lang, "openaiServices.held") }] },
+        { name: `${feature}-removed`, scene: { key: false, chosen: [feature] }, page: feature, defining: (lang) => [{ selector: "[data-openai-feature-now]", words: servedBy(lang, feature, PREVIOUS[feature]) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-option-reason="held"]`, words: say(lang, CLASSIFIER(feature) ? "openaiServices.savedAway" : "openaiServices.held") }] },
       ]),
       { name: "read-legacy", scene: { key: false, legacyRead: true }, page: "read", defining: (lang) => [{ selector: "[data-openai-feature-now]", words: "OpenAI" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
         check: async (page) => { const radio = page.locator('[data-openai-option="openai"] input').first(); return await radio.isChecked() && await radio.isDisabled() ? null : "legacy OpenAI is not checked and disabled"; } },
@@ -14502,7 +14507,7 @@ describe("openai key services", () => {
             await tap(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]");
             await tap(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]");
             await tap(phone ? '[data-mobile2-menu-row="memory"]' : "[data-rail-menu-memory]");
-            const memoryHint = say(lang, "memoryPage.openai.explains");
+            const memoryHint = say(lang, "memoryPage.explains", { provider: "OpenAI" });
             await page.locator(`${surface} [data-memory-setting]`).filter({ hasText: memoryHint }).first().waitFor();
             await frame("memory-openai", [{ selector: "[data-memory-setting]", words: memoryHint }],
               (await page.locator(`${surface} [data-memory-page]`).innerText()).match(/OpenRouter|Jev/) ? "the memory page names OpenRouter" : null);
@@ -14510,7 +14515,7 @@ describe("openai key services", () => {
             await page.goto(base);
             const asksMenu = phone ? "[data-mobile2-sheet='menu']" : "[data-bar-more-menu]";
             const toastDismiss = page.locator("[data-attention-toast] [data-attention-toast-dismiss]:visible");
-            const asksHint = say(lang, "asksYou.openai.off");
+            const asksHint = say(lang, "asksYou.off", { provider: "OpenAI" });
             if (phone) {
               await tap('[data-mobile2-open="menu"]');
               await tap('[data-mobile2-menu-row="rules"]');
@@ -14575,14 +14580,14 @@ describe("openai key services", () => {
             await page.locator(`${surface} [data-openai-service="dictation"][data-held]`).waitFor();
             expect(fs.existsSync(configFilePath("openai-api-key"))).toBe(false);
             expect(resolveService("dictation")).toMatchObject({ requested: "openai", effective: "soniox", held: true });
-            await frame("keys-removed", (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] }))));
+            await frame("keys-removed", [nowRow("asks", PREVIOUS.asks), ...(["dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] })))]);
             /* The held page's checked provider, pressed: the decision to stay on it, which a saved key no longer undoes. */
             await openFeature("asks");
             await tap(`${surface} [data-openai-option="openrouter"] label`);
             await page.locator(`${surface} [data-openai-option-reason="held"]`).waitFor({ state: "detached" });
             await page.waitForFunction(() => !document.querySelector("[data-openai-feature-error]"));
             await until(() => resolveService("asks").requested, "openrouter", "the policy after letting «Asks you» go");
-            await frame("asks-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
+            await frame("asks-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.notSetUp") }],
               await page.locator(`${surface} [data-openai-option="openrouter"] input`).first().isChecked() ? null : "OpenRouter is not checked");
             await tap(`${surface} [data-settings-back]`);
             await page.locator(`${surface} [data-openai-service="asks"]:not([data-held])`).waitFor();

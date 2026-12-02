@@ -6,7 +6,7 @@ import { cachedFileScan, lastScannedFiles } from "@/lib/scanner/scanCache";
 import type { FileEntry } from "@/lib/types";
 
 import { classify } from "@/lib/openaiServices/decisions";
-import { resolveService } from "@/lib/openaiServices/policy";
+import { classifierTarget } from "@/lib/openaiServices/dispatch";
 import { readAsksYouSettings } from "./settings";
 import { loadOperatorAsks, mutateOperatorAsks } from "./store";
 import { ASK_MAX_AGE_MS, runAskSweep, type AskCandidate } from "./sweep";
@@ -92,7 +92,7 @@ const sent = new Map<string, number>();
 export async function runAsksSweepOnce(): Promise<void> {
   const settings = readAsksYouSettings();
   if (!settings.enabled) return;
-  if (!resolveService("asks").available) return;
+  if (!classifierTarget("asks")) return;
   if (!(await releaseOwnsTraffic())) return;
   if (Date.now() - lastNudge >= SCAN_NUDGE_MS) {
     lastNudge = Date.now();
@@ -111,13 +111,13 @@ export async function runAsksSweepOnce(): Promise<void> {
     now: () => new Date(),
     settings: () => readAsksYouSettings(),
     enabledSince,
-    resolve: () => { const r = resolveService("asks"); return r.apiKey ? { provider: r.effective, apiKey: r.apiKey } : null; },
+    resolve: excluded => classifierTarget("asks", excluded),
     candidates,
     finalMessage: (candidate) => {
       const file = byPath.get(candidate.path);
       return file ? finalAssistantMessage(file) : null;
     },
-    classify: (text, credential, provider = "openrouter") => classify(text, { apiKey: credential, provider }),
+    classify: (text, credential, provider = "openrouter", signal, authorize) => classify(text, { apiKey: credential, provider, signal, authorize }),
     read: () => loadOperatorAsks(),
     write: (mutation) => { mutateOperatorAsks(mutation); },
     onAsk: () => {

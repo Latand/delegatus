@@ -1,4 +1,4 @@
-import { resolveService } from "@/lib/openaiServices/policy";
+import { classifierTarget } from "@/lib/openaiServices/dispatch";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { structuredContent } from "@/lib/runtime/structuredContent";
@@ -30,6 +30,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
   const startedAt = performance.timeOrigin + performance.now();
   let lastTurn: { project: string; conversation: string; request: string } | undefined;
   let reason: MemoryTurnReason = "invalidTurn";
+  let timeoutPhase: "preparation" | "candidates" | "decision" = "preparation";
   let candidateReason: MemoryTurnReason | undefined;
   let counted = input.delegatus_confirm === true;
   let possibleOperator = false;
@@ -96,6 +97,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     }
     if (requestId && origin !== "operator") { possibleOperator = origin === "unknown"; return ""; }
     const transcript = generation?.path ?? receipt?.artifactPath ?? undefined;
+    let nativeContext: ReturnType<typeof memoryTurnContext> | undefined;
     if (!requestId) {
       if (receipt?.transport !== "tmux") return "";
       if (engine === "claude" && input.source !== undefined && input.source !== "user") { possibleOperator = false; return ""; }
@@ -143,8 +145,8 @@ export async function offerForHook(request: Request, input: Record<string, unkno
       origin = terminalOrigin ?? "operator";
       const initialOperator = receipt.delegationDepth === 0 && receipt.launchDisplay?.echo === prompt;
       if (origin !== "operator" || (transcript ? !transcript.includes(input.session_id) : !initialOperator)) return "";
-      const priorTurns = transcript ? memoryTurnContext(transcript, engine, prompt, conversationId) : [];
-      if (!priorTurns.length && !initialOperator) return "";
+      nativeContext = transcript ? memoryTurnContext(transcript, engine, prompt, conversationId) : [];
+      if (!nativeContext.length && !initialOperator) return "";
       const cursor = transcript ? nativeHookCursor(transcript, engine, nativeId) : { offset: 0, digest: undefined };
       if (cursor.digest && cursor.digest !== messageTextDigest(prompt)) return "";
       // The receipt authenticates an initial launch before scanner settlement.
@@ -153,43 +155,42 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     }
     if (origin !== "operator") { possibleOperator = false; return ""; }
     lastTurn.request = requestId;
-    if (!Number.isFinite(remaining) || remaining <= 0) { reason = "timeout"; return ""; }
+    if (!Number.isFinite(remaining) || performance.now() >= deadline) { reason = "timeout"; return ""; }
     if (request.signal.aborted) { reason = "cancelled"; return ""; }
     if (!viewerReleaseOwnsTraffic()) { reason = "notOwner"; return ""; }
     if (engineMemoryOff()) { reason = "memorySource"; return ""; }
     if (!sharedMemoryEnabled(project)) { reason = "projectOff"; return ""; }
-    const resolution = resolveService("memory");
-    const key = resolution.apiKey;
-    if (!key) { reason = "noKey"; return ""; }
+    if (!classifierTarget("memory")) { reason = "noKey"; return ""; }
     if (performance.now() >= deadline) { reason = "timeout"; return ""; }
     if (!index.claimHook(conversationId, requestId)) { possibleOperator = false; return ""; }
-    const context = transcript ? memoryTurnContext(transcript, engine as "claude" | "codex", prompt, conversationId) : [];
+    const context = nativeContext ?? (transcript ? memoryTurnContext(transcript, engine, prompt, conversationId) : []);
     // Recall terms follow the research order within the bounded transcript view.
     const recallQuery = [prompt, ...context.slice().reverse().map(turn => turn.text)].join("\n");
     const latestReply = context.findLast(turn => turn.role === "assistant");
     if (latestReply) index.recordCitations(conversationId, latestReply.citationText ?? latestReply.text);
-    let reserved = 0;
-    const month = spendMonth(new Date());
+    let month = spendMonth(new Date());
     counted = true;
     return await injectMemory({ prompt, origin, engine: engine, project, conversation: conversationId, requestId, context }, {
-      deadline, signal: request.signal, provider: resolution.effective,
+      deadline, signal: request.signal, resolve: excluded => classifierTarget("memory", excluded),
       activity: event => { try { index.recordInjectionActivity(event); if (event === "noMatches") index.recordUnmatchedTurn(conversationId, requestId); } catch { /* optional ledger */ } },
       enabled: () => !engineMemoryOff() && sharedMemoryEnabled(project), ownsTraffic: () => viewerReleaseOwnsTraffic(),
-      reason: value => { reason = value === "projectOff" && engineMemoryOff() ? "memorySource" : value === "noCandidates" && candidateReason ? candidateReason : value; },
+      reason: (value, phase) => { timeoutPhase = phase; reason = value === "projectOff" && engineMemoryOff() ? "memorySource" : value === "noCandidates" && candidateReason ? candidateReason : value; },
       candidates: deadline => index.injectionCandidates(recallQuery, project, engine, conversationId, deadline, { cwd, reason: value => { candidateReason = value; } }),
       reserve: ceiling => {
+        let admitted = false;
         mutateOperatorAsks(file => {
-          if (file.spend.usd + ceiling > readAsksYouSettings().capUsd) { file.spend.capped++; return; }
-          reserved = ceiling; file.spend.usd += ceiling; file.spend.calls++;
+          if (ceiling > 0 && file.spend.usd + ceiling > readAsksYouSettings().capUsd) return;
+          admitted = true; month = file.spend.month;
+          file.spend.usd += ceiling; file.spend.calls++;
         });
-        return reserved > 0;
+        return admitted;
       },
-      decide: (body, signal) => {
-        const current = resolveService("memory");
-        if (current.effective !== resolution.effective || !current.apiKey) throw Error("memory authority changed");
-        return decideMemories(body, current.apiKey, signal, current.effective);
-      },
-      settle: cost => { mutateOperatorAsks(file => { if (file.spend.month === month) file.spend.usd += cost - reserved; }); },
+      decide: (body, signal, target, authorize) => decideMemories(body, target.apiKey, signal, target.provider, fetch, authorize),
+      settle: (cost, ceiling, dispatched) => { mutateOperatorAsks(file => {
+        if (file.spend.month !== month) return;
+        file.spend.usd = Math.max(0, file.spend.usd + cost - ceiling);
+        if (!dispatched) file.spend.calls--;
+      }); },
       record: entries => {
         if (Date.now() >= expires || request.signal.aborted) throw Error("memory delivery evidence unavailable");
         index.recordPreparedInjection(entries, requestId, conversationId, hookId, expires);
@@ -197,6 +198,13 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     });
   } catch { outcome = "failed"; reason = "failed"; return ""; }
   finally {
+    const recordedReason = reason as MemoryTurnReason;
+    if (possibleOperator && (recordedReason === "timeout" || recordedReason === "candidateTimeout")) {
+      try { memoryIndex().recordInjectionActivity(recordedReason === "candidateTimeout" ? "candidateBudget" : `timeout-${timeoutPhase}`); } catch { /* optional status */ }
+    }
+    if (possibleOperator && recordedReason === "capped") {
+      try { mutateOperatorAsks(file => { file.spend.capped++; }); } catch { /* optional accounting */ }
+    }
     if (possibleOperator && lastTurn) { try { memoryIndex().recordLastTurn(lastTurn.project, lastTurn.conversation, lastTurn.request, startedAt, reason, expires); } catch { /* optional status */ } }
     if (possibleOperator && !counted) { try { memoryIndex().recordInjectionActivity(outcome); } catch { /* optional ledger */ } }
   }

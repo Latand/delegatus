@@ -1,10 +1,11 @@
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { cooperativeSlice, type CooperativeSliceOptions } from "@/lib/cooperative";
+import { classifierPolicy, type ClassifierProvider } from "@/lib/openaiServices/policy";
 import { roleMemoryEnabled } from "./settings";
 import { ruleLine } from "./roleConsolidate";
 import { learnedRulesByteCounter } from "./roleRender";
 import type { RoleMemoryRule } from "./roleTypes";
-import { reserveSelectionSpend, settleSelectionSpend } from "./roleSelectionSpend";
+import { countSelectionCall, reserveSelectionSpend, settleSelectionSpend } from "./roleSelectionSpend";
 import { emptySelectionEvidence, configuredRoleSelectionProvider, RoleSelectionProviderError, type RoleSelectionProvider, type SelectionEvidence } from "./roleSelectionProvider";
 
 export const MEMORY_SELECTION_DEADLINE_MS = 3_000;
@@ -88,7 +89,7 @@ export async function selectRoleMemory(scopes: Scopes, brief: string, options: O
     const start = performance.now();
     const budgetMs = Math.max(0, options.timeoutMs ?? MEMORY_SELECTION_DEADLINE_MS);
     const deadline = start + budgetMs;
-    const provider = options.provider ?? configuredRoleSelectionProvider(options);
+    let provider = options.provider ?? configuredRoleSelectionProvider(options);
     let phaseStart = start;
     const evidence: SelectionEvidence = { ...emptySelectionEvidence("bm25"), provider: provider.id, model: provider.model };
     const phase = (next: string) => {
@@ -141,65 +142,103 @@ export async function selectRoleMemory(scopes: Scopes, brief: string, options: O
           : failure(`${reason},bm25-error`);
         if (points(candidates.map(ruleLine).join("\n")) > 120_000) return result("jev-pool");
         if (!candidates.length) return result("jev-empty");
-        let reservation: Awaited<ReturnType<typeof reserveSelectionSpend>> = null;
-        try {
-          phase("key");
-          const key = await bounded(() => provider.readKey(signal));
-          if (!key) return result("jev-no-key");
-          phase("prepare");
-          const plan = provider.prepare({ role: scopes.find(scope => scope.scope.startsWith("role:"))?.scope.split(":").at(-1) ?? "agent", brief, rules: candidates });
-          if (!Number.isFinite(plan.ceilingUsd) || plan.ceilingUsd <= 0) throw new RoleSelectionProviderError("shape");
-          evidence.ceilingUsd = plan.ceilingUsd;
-          phase("admission");
-          const admission = await bounded(() => plan.admit(key, signal), value => { evidence.admission = value; });
-          if (admission.status !== "admitted") return result("jev-provider-limit");
-          phase("reserve");
-          reservation = await bounded(() => reserveSelectionSpend(plan.ceilingUsd, signal, options.now?.()), held => {
-            if (held) evidence.reservedUsd = evidence.costUsd = held.ceiling;
-          });
-          if (!reservation) return result("jev-cap");
-          phase("authority");
-          const authorize = async () => {
-            if (await bounded(() => provider.readKey(signal)) !== key || !roleMemoryEnabled()) throw new RoleSelectionProviderError("authority-changed");
-            checkDeadline();
-          };
-          try { await authorize(); }
-          catch (error) {
-            await bounded(() => settleSelectionSpend(reservation!, 0, signal), () => { evidence.costUsd = 0; });
-            throw error;
-          }
-          phase("decisions");
-          let accounted = 0, billed = 0, unknown = false;
-          evidence.billedUsd = null;
-          let probabilities: number[];
+        let mayRetry = false;
+        const excluded: ClassifierProvider[] = [];
+        let attemptedProviders = 0;
+        const attempt = async (): Promise<ShadowSelection> => {
+          let reservation: Awaited<ReturnType<typeof reserveSelectionSpend>> = null;
           try {
-            probabilities = await bounded(() => plan.decide(key, signal, authorize, (cost, ceiling) => {
-              signal.throwIfAborted();
-              accounted += ceiling;
-              billed += cost ?? ceiling;
-              unknown ||= cost === null;
-              if (!unknown && Math.abs(accounted - reservation!.ceiling) < 1e-12) evidence.billedUsd = billed;
-            }));
-          } finally {
-            // Replies that were never observed keep their reserved ceiling.
-            // Late callbacks cannot refund a timed-out or cancelled request.
-            if (!signal.aborted) {
-              phase("settle");
-              const charge = Math.max(0, reservation.ceiling - accounted) + billed;
-              await bounded(() => settleSelectionSpend(reservation!, charge, signal), () => { evidence.costUsd = charge; });
-              if (!unknown && Math.abs(accounted - reservation.ceiling) < 1e-12) evidence.billedUsd = billed;
+            phase("key");
+            const key = await bounded(() => provider.readKey(signal));
+            if (!key) { mayRetry = true; return result("jev-no-key"); }
+            phase("prepare");
+            const plan = provider.prepare({ role: scopes.find(scope => scope.scope.startsWith("role:"))?.scope.split(":").at(-1) ?? "agent", brief, rules: candidates });
+            if (!Number.isFinite(plan.ceilingUsd) || (plan.ceilingUsd < 0 || (plan.ceilingUsd === 0 && provider.id !== "chatgpt-plan"))) throw new RoleSelectionProviderError("shape");
+            evidence.ceilingUsd = plan.ceilingUsd;
+            phase("admission");
+            mayRetry = true; // Admission sends no rule text.
+            const admission = await bounded(() => plan.admit(key, signal), value => { evidence.admission = value; });
+            if (admission.status !== "admitted") { mayRetry = true; return result("jev-provider-limit"); }
+            mayRetry = false;
+            phase("reserve");
+            reservation = await bounded(() => reserveSelectionSpend(plan.ceilingUsd, signal, options.now?.()), held => {
+              if (held) evidence.reservedUsd = evidence.costUsd = held.ceiling;
+            });
+            if (!reservation) { mayRetry = true; return result("jev-cap"); }
+            phase("authority");
+            const authorize = async () => {
+              if (await bounded(() => provider.readKey(signal)) !== key || !roleMemoryEnabled()) throw new RoleSelectionProviderError("authority-changed");
+              checkDeadline();
+            };
+            try { await authorize(); }
+            catch (error) {
+              mayRetry = !signal.aborted;
+              await bounded(() => settleSelectionSpend(reservation!, 0, signal), () => { evidence.costUsd = 0; });
+              throw error;
             }
+            phase("decisions");
+            let accounted = 0, billed = 0, unknown = false;
+            evidence.billedUsd = null;
+            let probabilities: number[];
+            let dispatched = 0;
+            const beforeBatch = async () => {
+              await bounded(() => countSelectionCall(reservation!.month, signal));
+              await authorize();
+              if (dispatched++ === 0) attemptedProviders++;
+            };
+            try {
+              probabilities = await bounded(() => plan.decide(key, signal, beforeBatch, (cost, ceiling) => {
+                signal.throwIfAborted();
+                accounted += ceiling;
+                billed += cost ?? ceiling;
+                unknown ||= cost === null;
+                if (!unknown && Math.abs(accounted - reservation!.ceiling) < 1e-12) evidence.billedUsd = billed;
+              }, () => {
+                const policy = classifierPolicy("rules", excluded);
+                return policy.available && policy.effective === provider.id && roleMemoryEnabled() && !signal.aborted && performance.now() < deadline;
+              }));
+            } catch (error) {
+              mayRetry = error instanceof RoleSelectionProviderError && (["http", "shape"].includes(error.message) || (dispatched === 0 && error.message === "authority-changed"));
+              throw error;
+            } finally {
+              // Replies that were never observed keep their reserved ceiling.
+              // Late callbacks cannot refund a timed-out or cancelled request.
+              if (!signal.aborted) {
+                phase("settle");
+                const charge = Math.max(0, reservation.ceiling - accounted) + billed;
+                await bounded(() => settleSelectionSpend(reservation!, charge, signal), () => { evidence.costUsd = charge; });
+                if (!unknown && Math.abs(accounted - reservation.ceiling) < 1e-12) evidence.billedUsd = billed;
+              }
+            }
+            if (probabilities.length !== candidates.length || probabilities.some(value => !Number.isFinite(value) || value < 0 || value > 1)) throw new RoleSelectionProviderError("shape");
+            await authorize();
+            evidence.allScores = candidates.map((rule, i) => [rule.id, probabilities[i]]);
+            evidence.scoreSource = "jev";
+            const jevScores = new Map(evidence.allScores);
+            phase("pack-jev");
+            return { selector: "jev", selectorVersion: `${provider.model}-v2`, reason: "jev", ...await packRoleSelection(scopes, rules, rules.map(rule => jevScores.get(rule.id) ?? 0), ROLE_SELECTION_THRESHOLD, signal, localCheckpoint()) };
+          } catch (error) {
+            return result(signal.aborted ? "jev-timeout" : error instanceof RoleSelectionProviderError ? `jev-${error.message}` : error instanceof SyntaxError ? "jev-shape" : "jev-network");
           }
-          if (probabilities.length !== candidates.length || probabilities.some(value => !Number.isFinite(value) || value < 0 || value > 1)) throw new RoleSelectionProviderError("shape");
-          await authorize();
-          evidence.allScores = candidates.map((rule, i) => [rule.id, probabilities[i]]);
-          evidence.scoreSource = "jev";
-          const jevScores = new Map(evidence.allScores);
-          phase("pack-jev");
-          return { selector: "jev", selectorVersion: `${provider.model}-v2`, reason: "jev", ...await packRoleSelection(scopes, rules, rules.map(rule => jevScores.get(rule.id) ?? 0), ROLE_SELECTION_THRESHOLD, signal, localCheckpoint()) };
-        } catch (error) {
-          return result(signal.aborted ? "jev-timeout" : error instanceof RoleSelectionProviderError ? `jev-${error.message}` : error instanceof SyntaxError ? "jev-shape" : "jev-network");
+        };
+        let selection = await attempt();
+        while (mayRetry && attemptedProviders < 2 && !options.provider && options.apiKey === undefined
+          && !signal.aborted && performance.now() < deadline && roleMemoryEnabled()) {
+          excluded.push(provider.id as ClassifierProvider);
+          const next = classifierPolicy("rules", excluded);
+          if (!next.available) break;
+          const previous = { cost: evidence.costUsd, ceiling: evidence.ceilingUsd, reserved: evidence.reservedUsd, billed: evidence.billedUsd };
+          provider = configuredRoleSelectionProvider(options, excluded);
+          if (provider.id !== next.effective || excluded.includes(provider.id as ClassifierProvider)) break;
+          Object.assign(evidence, { provider: provider.id, model: provider.model, admission: null, costUsd: 0, reservedUsd: 0, ceilingUsd: 0, billedUsd: 0 });
+          mayRetry = false;
+          selection = await attempt();
+          evidence.costUsd += previous.cost;
+          evidence.reservedUsd += previous.reserved;
+          evidence.ceilingUsd += previous.ceiling;
+          evidence.billedUsd = previous.billed === null || evidence.billedUsd === null ? null : previous.billed + evidence.billedUsd;
         }
+        return selection;
       } catch { return failure(signal.aborted ? "selector-timeout" : "selector-error"); }
     };
     try {

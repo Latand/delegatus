@@ -413,12 +413,12 @@ describe("a state file that cannot be written", () => {
     expect(spend.usd).toBeCloseTo(jevCostCeilingUsd(ASKING), 12);
   });
 
-  test("a file that loses every write still sends each message once in this process", async () => {
+  test("a store that drops the reservation never authorizes a send", async () => {
     const sent = new Map<string, number>();
     const lost = readOperatorAsks(undefined, new Date(NOW));
     const sweep = ports({ read: () => structuredClone(lost), write: () => {} });
     for (let round = 0; round < 5; round += 1) await runAskSweep(sweep, sent);
-    expect(sweep.calls).toHaveLength(1);
+    expect(sweep.calls).toHaveLength(0);
   });
 
   test("a restart during the call reads a spend that already holds the call's ceiling", async () => {

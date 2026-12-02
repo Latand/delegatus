@@ -8,7 +8,8 @@ import { OPEN_KEYS_EVENT, type OpenKeysRequest } from "@/components/keys/openKey
 import { MemoryPanel, MemoryReadingProvider, MemoryStateWord } from "./MemoryPage";
 
 /* Shared memory's page of the header menu, over a stub of the product's own
-   endpoint. A missing key opens «Keys» on the OpenRouter key. */
+   endpoint. With no key and no sign-in at all, one quiet line names what would
+   serve it and opens «Keys». */
 
 const dom = new Window();
 Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.navigator,
@@ -64,6 +65,8 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: each state reads as a w
     expect(switchOf(host).getAttribute("aria-checked")).toBe(String(state !== "off"));
     const reason = host.querySelector("[data-memory-reason]");
     expect(reason?.getAttribute("data-memory-reason") ?? null).toBe(state === "noKey" || state === "capped" ? state : null);
+    /* Nothing set up is a quiet line; only the cap keeps the amber box. */
+    if (reason) expect(reason.className.includes("bg-warning-soft")).toBe(state === "capped");
     if (state === "capped") expect(reason!.textContent).toBe(translate(lang, "memoryPage.reason.capped", { cap: "$5", date }));
     /* A blocked switch that is on turns amber, so it does not read as working. */
     expect(switchOf(host).querySelector("span")!.className.includes("bg-warning")).toBe(state === "noKey" || state === "capped");
@@ -94,7 +97,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: the numbers, the month 
   ]);
 });
 
-for (const lang of ["en", "uk"] as const) test(`${lang}: without a key, «Open Keys» asks for «Keys» on the OpenRouter key, and a key saved there lifts the block`, async () => {
+for (const lang of ["en", "uk"] as const) test(`${lang}: with nothing set up, one line names all three ways, «Open Keys» asks for «Keys» on no particular key, and a key saved there lifts it`, async () => {
   setLocale(lang);
   let saved = false;
   serve(() => view(saved ? "working" : "noKey"));
@@ -104,13 +107,15 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: without a key, «Open K
   try {
     const host = await render();
     const reason = host.querySelector("[data-memory-reason]")!;
-    expect(reason.textContent).toContain(translate(lang, "memoryPage.reason.noKey"));
+    expect(reason.textContent).toBe(translate(lang, "memoryPage.reason.noKey") + translate(lang, "keys.open"));
+    expect(reason.textContent).toMatch(/OpenAI.*ChatGPT.*OpenRouter/);
+    expect(host.querySelectorAll("[data-memory-reason]")).toHaveLength(1);
     /* The field that was here moved to «Keys»: one place keys are entered. */
     expect(reason.querySelector("input")).toBeNull();
     const button = reason.querySelector<HTMLButtonElement>("[data-memory-enter-key]")!;
     expect(button.textContent).toBe(translate(lang, "keys.open"));
     await act(async () => { button.click(); });
-    expect(asked).toEqual([{ key: "openrouter" }]);
+    expect(asked).toEqual([{ key: null }]);
     expect(host.querySelector("input")).toBeNull();
     saved = true;
     await act(async () => { window.dispatchEvent(new Event("delegatus:provider-key-changed")); await new Promise(resolve => setTimeout(resolve, 0)); });
@@ -221,12 +226,56 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a refresh that fails af
   expect(host.querySelector("[data-memory-numbers]")).not.toBeNull();
 });
 
-for (const lang of ["en", "uk"] as const) for (const reason of ["noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "delivered"] as const) test(`${lang}: the existing status row explains the last turn (${reason})`, async () => {
+const TOLD = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
+for (const lang of ["en", "uk"] as const) test(`${lang}: the status row says what happened to the last message, in words of its own for each outcome`, async () => {
   setLocale(lang);
-  serve(() => ({ enabled: true, reasons: [], lastTurn: reason }));
-  const host = await render();
-  expect(host.querySelector("[data-memory-status] [data-memory-last-turn]")?.textContent?.trim()).toBe(translate(lang, `memory.last.${reason}`));
-  expect(host.querySelectorAll("[data-memory-status]")).toHaveLength(1);
+  const said: string[] = [];
+  for (const reason of TOLD) {
+    serve(() => ({ enabled: true, reasons: [], lastTurn: reason }));
+    const host = await render();
+    const line = host.querySelector("[data-memory-status] [data-memory-last-turn]")!.textContent!.trim();
+    expect(line).toBe(translate(lang, `memory.last.${reason}`));
+    expect(line).not.toMatch(/memory\.last|OpenRouter|OpenAI/);
+    expect(host.querySelectorAll("[data-memory-status]")).toHaveLength(1);
+    said.push(line);
+    act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+  }
+  expect(new Set(said).size).toBe(TOLD.length);
+});
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: the last message's line is absent when the page already says why, or the news is old`, async () => {
+  setLocale(lang);
+  const silent: object[] = [
+    /* Old news: memory works now, whatever stopped it then. */
+    ...["noKey", "capped", "notOwner", "projectOff"].map((lastTurn) => ({ enabled: true, reasons: [], lastTurn })),
+    /* The page's own state says it: off, nothing set up, the cap, another release. */
+    { enabled: false, reasons: ["projectOff"], lastTurn: "timeout" },
+    ...["noKey", "capped", "notOwner"].map((reason) => ({ enabled: true, reasons: [reason], lastTurn: "timeout" })),
+    { enabled: true, status: "unavailable", lastTurn: "timeout" },
+  ];
+  for (const answer of silent) {
+    serve(() => answer);
+    const host = await render();
+    expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
+    act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+  }
+});
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: the switch's line names who the next message goes to, and no one before that is known`, async () => {
+  setLocale(lang);
+  for (const [provider, line] of [
+    ["openai", translate(lang, "memoryPage.explains", { provider: "OpenAI" })],
+    ["openrouter", translate(lang, "memoryPage.explains", { provider: "OpenRouter" })],
+    ["chatgpt-plan", translate(lang, "memoryPage.plan.explains")],
+    [undefined, translate(lang, "openaiServices.what.memory")],
+  ] as const) {
+    serve(() => view("working", { provider }));
+    const host = await render();
+    expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(line);
+    expect(host.querySelector("[data-memory-reason]")).toBeNull();
+    expect(host.querySelector("[data-memory-enter-key]")).toBeNull();
+    act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+  }
 });
 
 /* Audit B19: the switch flips at once; a refusal flips it back and the row says so. */

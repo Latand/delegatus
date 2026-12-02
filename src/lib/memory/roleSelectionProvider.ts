@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { JEV_ENDPOINT, JEV_MODEL, JEV_INPUT_PRICE_USD, JevError, redactForClassifier } from "@/lib/asks/jev";
 import { openRouterKeyPath } from "@/lib/asks/settings";
-import { resolveService } from "@/lib/openaiServices/policy";
-import { decisionsRequest, decideWithOpenAi, decisionsCostCeilingUsd, DECISIONS_MODEL } from "@/lib/openaiServices/decisions";
+import { classifierPolicy, resolveService, type ClassifierProvider } from "@/lib/openaiServices/policy";
+import { decisionsRequest, decideWithOpenAi, decideWithPlan, decisionsCostCeilingUsd, DECISIONS_MODEL } from "@/lib/openaiServices/decisions";
 import { ROLE_SELECTION_PROMPT_VERSION, roleSelectionRubric, type SelectionPromptVersion } from "./roleSelectionPrompt";
 
 export interface ProviderAdmission {
@@ -56,7 +56,7 @@ export interface PreparedRoleSelection {
   ceilingUsd: number;
   requestDigest: string;
   admit(key: string, signal: AbortSignal): Promise<ProviderAdmission>;
-  decide(key: string, signal: AbortSignal, authorize: () => Promise<void>, observe: (cost: number | null, ceiling: number) => void): Promise<number[]>;
+  decide(key: string, signal: AbortSignal, authorize: () => Promise<void>, observe: (cost: number | null, ceiling: number) => void, owns?: () => boolean): Promise<number[]>;
 }
 /** Protocol, pricing and credentials belong to the adapter. The selector owns
  * the deadline, local cap, authority checks, packing and durable evidence. */
@@ -82,20 +82,22 @@ function selectionBatches(input: SelectionInput, version: SelectionPromptVersion
 
 /** Explicit credentials retain the OpenRouter test/embedding default. Saved
  * credentials follow the operator's per-feature choice on every authority read. */
-export function configuredRoleSelectionProvider(options: { apiKey?: string | null; fetch?: typeof fetch } = {}): RoleSelectionProvider {
+export function configuredRoleSelectionProvider(options: { apiKey?: string | null; fetch?: typeof fetch } = {}, excluded: readonly ClassifierProvider[] = []): RoleSelectionProvider {
   if (options.apiKey !== undefined) return openRouterRoleSelectionProvider(options);
-  const selected = resolveService("rules").effective;
-  const provider = selected === "openai" ? openAiRoleSelectionProvider(options) : openRouterRoleSelectionProvider(options);
+  const { effective: selected, planModel } = classifierPolicy("rules", excluded);
+  const provider = selected === "openrouter" ? openRouterRoleSelectionProvider(options) : openAiRoleSelectionProvider(options, selected, planModel ?? DECISIONS_MODEL);
   return { ...provider, async readKey(signal) {
     signal.throwIfAborted();
-    const current = resolveService("rules");
-    return current.effective === selected ? current.apiKey : null;
+    const current = classifierPolicy("rules", excluded);
+    if (!current.available || current.effective !== selected) return null;
+    if (selected === "chatgpt-plan") return current.planModel === planModel ? planModel : null;
+    return current.apiKey;
   } };
 }
 
-export function openAiRoleSelectionProvider(options: { apiKey?: string | null; fetch?: typeof fetch; promptVersion?: SelectionPromptVersion } = {}): RoleSelectionProvider {
+export function openAiRoleSelectionProvider(options: { apiKey?: string | null; fetch?: typeof fetch; promptVersion?: SelectionPromptVersion } = {}, provider: "openai" | "chatgpt-plan" = "openai", model = DECISIONS_MODEL): RoleSelectionProvider {
   return {
-    id: "openai", model: `openai/${DECISIONS_MODEL}`,
+    id: provider, model: `${provider}/${model}`,
     async readKey(signal) {
       signal.throwIfAborted();
       if (options.apiKey !== undefined) return options.apiKey;
@@ -105,7 +107,7 @@ export function openAiRoleSelectionProvider(options: { apiKey?: string | null; f
     prepare(input) {
       const batches = selectionBatches(input, options.promptVersion ?? ROLE_SELECTION_PROMPT_VERSION).map(batch => {
         const body = decisionsRequest(batch);
-        return { body, ceiling: decisionsCostCeilingUsd(body) };
+        return { body, ceiling: provider === "chatgpt-plan" ? 0 : decisionsCostCeilingUsd(body) };
       });
       const ceilingUsd = batches.reduce((sum, batch) => sum + batch.ceiling, 0);
       return {
@@ -117,13 +119,15 @@ export function openAiRoleSelectionProvider(options: { apiKey?: string | null; f
           // still reserves the complete ceiling; HTTP refusals settle at zero.
           return { status: "admitted", httpStatus: 200, limit: null, remaining: null, ceilingUsd };
         },
-        async decide(key, signal, authorize, observe) {
+        async decide(key, signal, authorize, observe, owns) {
           const probabilities: number[] = [];
           for (const batch of batches) {
             await authorize();
             signal.throwIfAborted();
             try {
-              const reply = await decideWithOpenAi(batch.body, { apiKey: key, signal, fetch: options.fetch });
+              const reply = provider === "chatgpt-plan"
+                ? await decideWithPlan(batch.body, signal, owns ?? (() => !signal.aborted), model)
+                : await decideWithOpenAi(batch.body, { apiKey: key, signal, fetch: options.fetch });
               signal.throwIfAborted();
               observe(reply.cost, batch.ceiling);
               probabilities.push(...batch.body.questions.map(question => reply.scores[question.name]));
@@ -176,7 +180,7 @@ export function openRouterRoleSelectionProvider(options: { apiKey?: string | nul
           return details;
         },
         async decide(key, signal, authorize, observe) {
-          const replies = await Promise.all(batches.map(async batch => {
+          const settled = await Promise.allSettled(batches.map(async batch => {
             await authorize();
             signal.throwIfAborted();
             const response = await request(JEV_ENDPOINT, { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify(batch.body), signal, redirect: "error" });
@@ -191,6 +195,16 @@ export function openRouterRoleSelectionProvider(options: { apiKey?: string | nul
             return !nonnegative(cost) || values.some(score => !nonnegative(score) || score > 1)
               ? { reason: "shape", scores: null } : { reason: "jev", scores: values as number[] };
           }));
+          // A sibling may still have its POST in flight when another rejects.
+          // Wait for every batch under the caller deadline before changing provider.
+          const rejected = settled.filter(row => row.status === "rejected");
+          if (rejected.length) {
+            const uncertain = rejected.find(row => !(row.reason instanceof SyntaxError || row.reason instanceof RoleSelectionProviderError));
+            if (uncertain) throw uncertain.reason;
+            const error = rejected[0].reason;
+            throw error instanceof SyntaxError ? new RoleSelectionProviderError("shape") : error;
+          }
+          const replies = settled.flatMap(row => row.status === "fulfilled" ? [row.value] : []);
           const failed = replies.find(reply => !reply.scores);
           if (failed) throw new RoleSelectionProviderError(failed.reason);
           return replies.flatMap(reply => reply.scores!);

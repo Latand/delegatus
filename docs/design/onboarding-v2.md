@@ -70,10 +70,10 @@ the answer. The verbatim comment stays private; a neutral paraphrase:
 > features, or nearly all of them, should be able to run on this
 > subscription.
 
-Section 6 answers the comment feature by feature. In one sentence: the
-sign-in gives no key, a Pro or Business plan pays for all six features once
-its API credits are claimed and one key is pasted, and a Plus plan pays for
-two.
+Section 6 answers the comment feature by feature. In one sentence, as of
+2026-12-02: the sign-in gives no key and serves five features without one
+together with the Codex sign-in; read aloud takes a key, which a Pro or
+Business plan pays for out of its API credits.
 
 ## 1. Short answer
 
@@ -96,11 +96,12 @@ two.
   by which it could. Pro and Business plans do include monthly API credits, and
   those reach an app through a key the subscriber creates. Section 6.
 - **Which features the subscription pays for.** Voice Delegatus and recorded
-  dictation run on the Codex account's ChatGPT sign-in today, on any paid
-  tier, with no key. Read aloud, Asks you, Memory in chats and Learned rules
-  need an OpenAI API key. On Pro and Business the plan's API credits pay for
-  that key's usage, so the subscription covers all six after one paste. On
-  Plus those four are billed to an API balance. Section 6.2.
+  dictation run on the Codex account's ChatGPT sign-in, on any paid tier,
+  with no key, and since 2026-12-02 Asks you, Memory in chats and Learned
+  rules run on Sign in with ChatGPT. Read aloud needs an OpenAI API key. On
+  Pro and Business the plan's API credits pay for that key's usage, so the
+  subscription covers all six after one paste. On Plus read aloud is billed to
+  an API balance. Section 6.2.
 - **Chosen variants (2026-11-25):** Welcome 2, Accounts 1, Roles 1, ChatGPT
   plan 2 (section 8).
 - **Build order.** Six slices; five of them wait for nothing in PR #4416, and
@@ -554,8 +555,10 @@ statement about OpenAI are in
 **The sign-in hands over no key.** OpenAI's help page for the plan sign-in
 says it "does not share an OpenAI API key", and the credential it issues is
 for "eligible Responses API requests". Decisions, transcription, Realtime and
-speech are outside that route, so the three classifiers and the audio
-features cannot ride on the sign-in. The credits are the other half of the
+speech are outside that route, so the audio features cannot ride on the
+sign-in. The three classifiers ride on it since 2026-12-02, each as an
+ordinary Responses request with structured scores
+(`src/lib/openaiServices/decisions.ts`). The credits are the other half of the
 operator's reading and it holds: OpenAI's credits guide lists Decisions and
 Realtime among the usage they cover, through "one of its project API keys".
 The key is created by the subscriber. No documented route lets an app claim
@@ -573,9 +576,9 @@ found here is found there under the same words.
 | **Voice Delegatus** | ChatGPT through Codex, the whole call (`codex` backend) | yes, on every paid tier, with no key | — |
 | **Dictation** | ChatGPT through Codex, recorded clips (`chatgpt` backend) | yes for a recording; live text needs a key | live dictation mints a Realtime credential (`src/app/api/transcribe/token/route.ts:120–134`), which only a key can do |
 | **Read aloud** | OpenAI API key | Pro and Business: yes, through the plan's API credits. Plus: no | the plan route carries no audio output |
-| **Asks you** | OpenAI API key | the same | the classifier calls `/v1/decisions`; the plan credential cannot |
-| **Memory in chats** | OpenAI API key | the same | the same call, inside a 1.5 s budget per message |
-| **Learned rules** | OpenAI API key | the same | the same call; local selection stays as the fallback |
+| **Asks you** | Sign in with ChatGPT, an OpenAI key or an OpenRouter key | yes, with the sign-in and no key | — |
+| **Memory in chats** | the same | the same | the call stays inside a 1.5 s budget per message |
+| **Learned rules** | the same | the same | local selection stays as the fallback |
 
 The two plan rows rest on two different checks, and a row is available only
 when its own check passes. Voice needs a managed Codex account with ChatGPT
@@ -587,29 +590,27 @@ integration. It is the backend Delegatus already offers as an opt-in, the
 step describes it as that, and its row is the first to change if OpenAI
 closes the endpoint.
 
-Counted against the operator's "all or nearly all":
+Counted against the operator's "all or nearly all", as of 2026-12-02:
 
-- **Pro and Business: six of six.** Two run on the Codex sign-in with nothing
-  to paste. Four run on one key from the project the credits are linked to.
-  The one manual act is claiming the credits and pasting that key, once.
-- **Plus: two of six.** Plus carries no API credits. The other four need a
-  key billed to an API balance, or the providers Delegatus already supports
-  beside OpenAI (OpenRouter for the three classifiers, the other speech
-  providers for read aloud). PR #4416 adds no third feature on Plus: it
-  moves part of a voice call that is already counted.
+- **Pro and Business: six of six.** Five run with no key: two on the Codex
+  sign-in and the three classifiers on Sign in with ChatGPT. Read aloud, live
+  dictation and the audio of the API voice backend take one key from the
+  project the credits are linked to. The one manual act for those is claiming
+  the credits and pasting that key, once.
+- **Plus: five of six.** Plus carries no API credits. Read aloud needs a key
+  billed to an API balance, or another speech provider.
 
-What PR #4416 adds to this step is narrow and the step says so: a call on
-the API voice backend runs its delegation turns on the plan while its audio
-stays on the key. A person whose voice runs through Codex gains nothing from
-that sign-in today.
-
-Moving the three classifiers onto the plan route would need them rebuilt as
-ordinary Responses requests. The study finds it permitted with express
-consent for the signed-in person's own activity, and unmeasured for quality,
-for the 1.5 s budget and for the allowance it would spend. It stays out of
-onboarding (section 10).
+The classifiers on the plan route take the first usable of an OpenAI key, the
+sign-in and an OpenRouter key, with a saved choice first
+(`src/lib/openaiServices/policy.ts`). Their quality on that route and the
+allowance they spend are not yet measured.
 
 ### 6.3 What the step shows
+
+The wording and the two groups below were drawn on 2026-11-25, before the
+classifiers could use the sign-in, and so was the state table of section 6.5.
+A build of this step puts Asks you, Memory in chats and Learned rules with the
+features the sign-in serves, and counts them as section 6.2 does now.
 
 In this order, at both widths:
 
@@ -949,16 +950,10 @@ Answered: **rows.**
 - **Claiming the plan's API credits from inside Delegatus,** and showing
   their balance. No documented route for either, and a key does not reveal
   the balance behind it. Revisit when OpenAI documents one.
-- **The three classifiers rebuilt as Responses requests on the plan route.**
-  This is the only way Asks you, Memory in chats and Learned rules could run
-  on the sign-in with no key, which would bring a Plus plan from two features
-  to five. The study finds it permitted for the signed-in person's own
-  activity with express consent, and unmeasured: answer quality without
-  predicate probabilities, completion inside memory's 1.5 s, and the plan
-  allowance each call spends. It needs the plan client of PR #4416, a
-  consent record per feature, and a measurement run on a ChatGPT plan that
-  the operator authorizes. If it is ever tried, it starts with Asks you on a
-  solo install, which runs outside the prompt and launch paths
+- **Measuring the three classifiers on the plan route.** They were rebuilt as
+  Responses requests on 2026-12-02. Answer quality without predicate
+  probabilities and the plan allowance each call spends remain unmeasured; a
+  measurement run on a ChatGPT plan needs the operator's authorization
   (`onboarding-v2-subscription.md`, "What a classifier move would change").
 - **Read aloud and live audio on the plan route.** OpenAI's plan route
   carries no audio. Revisit when it does.
@@ -1005,7 +1000,7 @@ And against the comment that came with the decision (section 0.1):
 | The sign-in on the subscription gives an API key | It gives none; OpenAI's help page says so in those words (section 6.1) |
 | That key could serve Decisions too | A key linked to the plan's credits does serve Decisions: OpenAI's credits guide lists Decisions among the covered usage. The step now says which group the credits pay for (section 6.3) |
 | The step does not account for it | The decided step names every feature with its route and who pays, by tier (sections 6.2 and 6.3) |
-| All or nearly all features on the subscription | Pro and Business: six of six, after one pasted key. Plus: two of six, and the four others cannot move without a key or another provider (section 6.2) |
+| All or nearly all features on the subscription | Pro and Business: six of six, read aloud after one pasted key. Plus: five of six, and read aloud needs a key or another provider (section 6.2) |
 
 Not requested and left out: everything in section 10.
 

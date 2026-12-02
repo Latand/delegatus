@@ -31,10 +31,11 @@ export interface ReportLogAsk {
 
 /** What the setting row draws: the switch, the key, and this month's spend. */
 export interface AsksYouSettingView {
-  provider?: "openrouter" | "openai";
+  planAvailable?: boolean;
+  provider?: "openrouter" | "openai" | "chatgpt-plan" | null;
   enabled: boolean;
-  /** Where the OpenRouter key comes from, never the key itself. */
-  keySource: "env" | "file" | null;
+  /** Source of the active credential. A plan sign-in has no key file. */
+  keySource: "env" | "file" | "plan" | null;
   /** The file a key may be put in. */
   keyPath: string;
   month: string;

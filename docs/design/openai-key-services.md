@@ -3,8 +3,16 @@
 The learned-rules default was updated on 2026-11-03: an unsaved choice follows
 the connected OpenAI key, then OpenRouter. An explicit saved choice wins.
 See [role-memory selection](role-memory-selector-observations.md) for delivery,
-fallbacks and the retired shadow switch. Other feature defaults below retain
-their existing policy.
+fallbacks and the retired shadow switch.
+
+Updated on 2026-12-02: «Asks you», memory in chats and learned rules use a
+usable saved choice, and otherwise the first usable of an OpenAI key, the
+ChatGPT plan sign-in (through `/v1/responses`) and an OpenRouter key
+(`src/lib/openaiServices/policy.ts`). A saved choice is kept while it is away.
+The interface asks for a key only when none of the three is usable, in one
+muted line with the way to Keys. For these three features this replaces the
+defaults, the held-choice wording and the explanation keys described below.
+Dictation, read aloud and voice retain their existing policy.
 
 ## Requirement and settled decisions
 
@@ -813,12 +821,13 @@ names; a one-letter word never ends a line.
 - `src/components/MicButton.tsx`, `src/components/onboarding/VoiceStep.tsx`
   (OpenAI option).
 - `src/components/feed/SpeakButton.dom.test.tsx` (Realtime PCM contract fixtures).
-- `src/components/memory/MemoryPage.tsx` («enter key» opens the effective
-  provider's key; its explanation names OpenAI while OpenAI serves memory,
-  `memoryPage.openai.explains`).
-- `src/components/AsksYouRow.tsx` (its hint names OpenAI while OpenAI serves
-  «Asks you», `asksYou.openai.off` / `asksYou.openai.on`, and OpenRouter's Jev
-  otherwise), covered with the memory page in `OpenAiServices.dom.test.tsx`.
+- `src/components/memory/MemoryPage.tsx` (as built then: «enter key» opened
+  the effective provider's key and the explanation named OpenAI while it
+  served memory).
+- `src/components/AsksYouRow.tsx` (as built then: its hint named OpenAI while
+  OpenAI served «Asks you», and OpenRouter's Jev otherwise), covered with the
+  memory page in `OpenAiServices.dom.test.tsx`. The keys of both were replaced
+  on 2026-12-02.
 - `src/hooks/useDictation.ts` (the OpenAI live transport over the backend's
   `openaiLive.ts`).
 - `src/lib/i18n/en.ts`, `src/lib/i18n/uk.ts`.

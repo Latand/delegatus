@@ -11,7 +11,7 @@ import type { Database as BunDatabase } from "bun:sqlite";
 
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { statePath } from "@/lib/configDir";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
 import { cachedProjectInfoFromCwd, claudeMemoryScopeProof, claudeMemoryDirectoryProofCurrent, type ClaudeMemoryDirectoryProof } from "@/lib/scanner/describe";
 import { projectResolutionStateKey } from "@/lib/scanner/projectState";
@@ -61,6 +61,7 @@ function displayPath(filename: string): string {
 
 const memoryIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS memory_entries_source ON memory_entries(engine, sourceKind, sourcePath)`,
+  `CREATE INDEX IF NOT EXISTS memory_offers_conversation_channel ON memory_offers(conversation_id, channel, memory_id)`,
   `CREATE INDEX IF NOT EXISTS memory_entries_kind ON memory_entries(engine, kind)`,
   `CREATE INDEX IF NOT EXISTS memory_terminal_pending ON memory_terminal_deliveries(conversation, request, digest)`,
   `CREATE INDEX IF NOT EXISTS memory_project_scopes_project ON memory_project_scopes(project)`,
@@ -74,8 +75,10 @@ export class MemoryIndex {
   private pendingActivity = new Map<string, { month: string; event: string; count: number }>();
 
   private scopeKeys(project: string, includeSlugProofs = true): Set<string> {
-    const canonical = canonicalProject(project), keys = new Set([canonical]);
-    for (const key of Object.keys(projectAliasSnapshot().aliases)) if (canonicalProject(key) === canonical) keys.add(key);
+    const snapshot = projectAliasSnapshot();
+    const resolve = projectAliasResolver(snapshot);
+    const canonical = resolve(project), keys = new Set([canonical]);
+    for (const key of Object.keys(snapshot.aliases)) if (resolve(key) === canonical) keys.add(key);
     // Writes hold each project to six rows, so the alias family read stays bounded.
     const family = JSON.stringify([...keys]);
     const proofs = this.database().query<{ key: string; proof: string | null }, [string]>(
@@ -87,7 +90,7 @@ export class MemoryIndex {
         try { if (!claudeMemoryDirectoryProofCurrent(parseSqliteJson(entry.proof, this.database()))) continue; }
         catch { continue; }
       }
-      const aliased = canonicalProject(entry.key);
+      const aliased = resolve(entry.key);
       if (aliased === entry.key || aliased === canonical) keys.add(entry.key);
     }
     return keys;
@@ -723,7 +726,7 @@ export class MemoryIndex {
   }
 
   /** Numeric installation-wide activity only; no prompt, key or memory text. */
-  recordInjectionActivity(event: "decisions" | "skipped" | "failed" | "noCandidates" | "noMatches" | "prepared", now = new Date()) {
+  recordInjectionActivity(event: "candidateBudget" | `timeout-${"preparation" | "candidates" | "decision"}` | "decisions" | "skipped" | "failed" | "noCandidates" | "noMatches" | "prepared", now = new Date()) {
     const month = now.toISOString().slice(0, 7), key = `${month}:${event}`;
     const pending = this.pendingActivity.get(key);
     this.pendingActivity.set(key, { month, event, count: (pending?.count ?? 0) + 1 });

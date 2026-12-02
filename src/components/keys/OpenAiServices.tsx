@@ -1,7 +1,7 @@
 "use client";
 
 import { AudioLines, Brain, ChevronRight, ListChecks, Lock, MessageCircleQuestion, Mic, Volume2, type LucideIcon } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { SettingSwitch } from "@/components/ProjectSettingRow";
 import { KEYS_CHANGED_EVENT, openKeys, serviceSettled } from "@/components/keys/openKeys";
@@ -55,6 +55,8 @@ const LOCKED: Partial<Record<ServiceFeature, MessageKey>> = { dictation: "onboar
 
 export const featureName = (t: T, feature: ServiceFeature) => t(NAME[feature]);
 const openaiId = (feature: ServiceFeature) => feature === "voice" ? "api" : "openai";
+/** «Asks you», memory and learned rules take any usable key or sign-in: their saved choice steps aside while it is away. */
+const isClassifier = (feature: ServiceFeature) => feature === "asks" || feature === "memory" || feature === "rules";
 const keyProvider = (id: string): id is Exclude<KeyId, "telegram"> => Object.hasOwn(KEY_PROVIDER_NAME, id);
 
 /** A provider's own name, as a row names the one serving a feature now. */
@@ -63,6 +65,7 @@ export function providerName(t: T, id: string): string {
   if (id === "codex") return "Codex V3";
   if (id === "local") return t("stt.local.name");
   if (id === "chatgpt") return t("stt.chatgpt.name");
+  if (id === "chatgpt-plan") return t("chatgptPlan.title");
   return keyProvider(id) ? KEY_PROVIDER_NAME[id] : id;
 }
 
@@ -186,6 +189,15 @@ export function useOpenAiServices() {
 export function OpenAiServicesList({ size = "menu", onOpen, planActive }: { size?: Size; onOpen: (feature: ServiceFeature) => void; planActive?: boolean }) {
   const { t } = useLocale();
   const { view } = useOpenAiServices();
+  /* The plan row above signed in or out while the page is open: the classifiers may run elsewhere now, so their readers read again. */
+  const plan = useRef(planActive);
+  useEffect(() => {
+    if (plan.current === planActive) return;
+    plan.current = planActive;
+    void loadServices();
+    serviceSettled("memory");
+    serviceSettled("asks");
+  }, [planActive]);
   if (!view) return null;
   const sheet = size === "sheet";
   const small = sheet ? "text-label leading-4" : "text-ui leading-4";
@@ -199,14 +211,17 @@ export function OpenAiServicesList({ size = "menu", onOpen, planActive }: { size
       <p className={`font-semibold text-secondary ${sheet ? "px-4 pt-1 text-label" : "px-2 pt-0.5 text-ui leading-4"}`}>{t("openaiServices.group")}</p>
       {view.features.map((state) => {
         const Icon = ICON[state.feature];
-        const now = providerName(t, state.effective);
+        const classifier = isClassifier(state.feature);
+        /* A classifier with a provider serving it reads as working, whatever was chosen; with none it names none. */
+        const waiting = !classifier && state.held;
+        const now = classifier && !state.available ? t("openaiServices.notSetUp") : providerName(t, state.effective);
         return (
           <button key={state.feature} type="button" data-settings-unit="" data-openai-service={state.feature} data-held={state.held ? "" : undefined} className={row} onClick={() => onOpen(state.feature)}>
             <Icon className={sheet ? "h-[18px] w-[18px] shrink-0 text-secondary" : "h-4 w-4 shrink-0 text-secondary"} aria-hidden />
             <span className="flex min-w-0 flex-1 flex-col gap-px">
               <span className="truncate leading-4">{featureName(t, state.feature)}</span>
-              <span data-openai-service-now="" className={`font-medium ${state.held ? "text-warning" : "truncate text-muted"} ${small}`}>
-                {state.held ? t("openaiServices.noKey", { name: now }) : planActive && state.feature === "voice" && state.effective === "api" ? t("chatgptPlan.voiceService") : now}
+              <span data-openai-service-now="" className={`font-medium ${waiting ? "text-warning" : "truncate text-muted"} ${small}`}>
+                {waiting ? t("openaiServices.noKey", { name: now }) : planActive && state.feature === "voice" && state.effective === "api" ? t("chatgptPlan.voiceService") : now}
               </span>
             </span>
             <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
@@ -237,12 +252,13 @@ function optionWords(t: T, feature: ServiceFeature, id: string): OptionWords {
       : { name: t("voiceCompanion.settings.backend.api"), note: t("openaiServices.note.voiceApi") };
   }
   const name = providerName(t, id);
-  return { name, note: t("openaiServices.keyNote", { name }) };
+  return { name, note: id === "chatgpt-plan" ? t("openaiServices.note.plan") : t("openaiServices.keyNote", { name }) };
 }
 
 /** Why an option cannot be taken now, or null when it can. */
 function unavailableReason(t: T, feature: ServiceFeature, option: ServiceOption): string | null {
   if (option.available) return null;
+  if (isClassifier(feature)) return t("openaiServices.notSetUp");
   if (option.id === "local") return t("onboarding.voice.localMissing");
   if (option.id === "chatgpt" || option.id === "codex") return t("openaiServices.noCodex");
   return t("openaiServices.noKeyYet", { name: providerName(t, option.id === "api" ? "openai" : option.id) });
@@ -254,13 +270,15 @@ function OptionRow({ feature, state, option, size, locked, onChoose }: {
   const { t } = useLocale();
   const sheet = size === "sheet";
   const words = optionWords(t, feature, option.id);
-  const selected = state.effective === option.id;
+  const classifier = isClassifier(feature);
+  /* A classifier with nothing to run on has no choice in force. */
+  const selected = state.effective === option.id && (!classifier || state.available);
   const openai = option.id === openaiId(feature);
-  /* The key this choice waits for: every option that lacks one lands on it in «Keys». */
-  const missingKey = option.available ? null : openai ? "openai" : keyProvider(option.id) ? option.id : null;
-  /* The one OpenAI choice the operator made before the key went: it waits, amber, for a key. */
-  const held = openai && state.held;
-  const reason = held ? t("openaiServices.held") : unavailableReason(t, feature, option);
+  /* The key this choice waits for: every option that lacks one lands on it in «Keys». A classifier that already runs asks for none. */
+  const missingKey = option.available || (classifier && state.available) ? null : openai ? "openai" : keyProvider(option.id) ? option.id : null;
+  /* The choice the operator made before it went away. For voice, dictation and read aloud it waits, amber, for the OpenAI key; a classifier runs elsewhere meanwhile and says so quietly. */
+  const held = state.held && (classifier ? option.id === state.requested : openai);
+  const reason = held ? t(classifier ? "openaiServices.savedAway" : "openaiServices.held") : unavailableReason(t, feature, option);
   const disabled = locked || !option.available;
   const small = sheet ? "text-label leading-4" : "text-ui leading-4";
   /* «Add the key» sits beside the radio's label on the phone, under it in the window, never inside the label. */
@@ -282,7 +300,7 @@ function OptionRow({ feature, state, option, size, locked, onChoose }: {
         <span className="flex min-w-0 flex-1 flex-col">
           <span data-openai-feature-now={selected ? "" : undefined} className={`font-semibold text-body ${disabled ? "text-muted" : "text-primary"} ${sheet ? "leading-5" : "leading-[18px]"}`}>{words.name}</span>
           <span className={`text-secondary ${small}`}>{words.note}</span>
-          {reason ? <span data-openai-option-reason={held ? "held" : "unavailable"} className={`font-medium ${held ? "text-warning" : "text-muted"} ${small}`}>{reason}</span> : null}
+          {reason ? <span data-openai-option-reason={held ? "held" : "unavailable"} className={`font-medium ${held && !classifier ? "text-warning" : "text-muted"} ${small}`}>{reason}</span> : null}
         </span>
       </label>
       {addKey}

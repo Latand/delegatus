@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, type ButtonHTMLAttributes, type HTMLAttributes } from "react";
+import { useId, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from "react";
 
 /*
  * One per-project switch row with one muted line under it (#2187 §6): the
@@ -8,7 +8,7 @@ import { useId, type ButtonHTMLAttributes, type HTMLAttributes } from "react";
  * the phone's is 44 px tall. `rowProps` and `switchProps` carry each setting's
  * own data attributes.
  */
-export function ProjectSettingRow({ label, hint, enabled, disabled, failed, variant, blocked = false, rowProps, switchProps }: {
+export function ProjectSettingRow({ label, hint, enabled, disabled, failed, variant, blocked = false, rowProps, switchProps, action }: {
   label: string;
   hint: string;
   enabled: boolean;
@@ -19,6 +19,8 @@ export function ProjectSettingRow({ label, hint, enabled, disabled, failed, vari
   blocked?: boolean;
   rowProps?: HTMLAttributes<HTMLDivElement> & Record<`data-${string}`, string | undefined>;
   switchProps: { onClick: () => void } & Record<`data-${string}`, string | undefined>;
+  /** One way on from what the line says, under it. */
+  action?: ReactNode;
 }) {
   const hintId = useId();
   const sheet = variant === "sheet";
@@ -29,6 +31,7 @@ export function ProjectSettingRow({ label, hint, enabled, disabled, failed, vari
         <SettingSwitch enabled={enabled} blocked={blocked} size={sheet ? "sheet" : "row"} aria-label={label} aria-describedby={hintId} disabled={disabled} {...switchProps} />
       </div>
       <span id={hintId} role="status" className={`text-[11px] leading-snug ${failed ? "text-danger" : "text-muted"}`}>{hint}</span>
+      {action}
     </div>
   );
 }
