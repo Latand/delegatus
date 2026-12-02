@@ -95,8 +95,22 @@ test.each(["symlink", "hardlink"])("a %s at the repository exclude path preserve
     fs.writeFileSync(target, "keep these bytes");
     if (kind === "symlink") fs.symlinkSync(target, exclude);
     else fs.linkSync(target, exclude);
-    await expect(prepareWorktreeDependencies(f.pipeline)).rejects.toThrow();
+    await expect(prepareWorktreeDependencies(f.pipeline)).rejects.toThrow("invalid repository exclude file");
     expect(fs.readFileSync(target, "utf8")).toBe("keep these bytes");
+    expect(scratchNames(checkout)).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("a linked repository info directory refuses scratch creation before writing an exclude file", async () => {
+  const f = fixture();
+  try {
+    const checkout = f.pipeline.worktreeDir;
+    expect((await realExec("git", ["init", "--template="], checkout)).code).toBe(0);
+    const target = path.join(f.root, "external-info");
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, path.join(checkout, ".git", "info"), "dir");
+    await expect(prepareWorktreeDependencies(f.pipeline)).rejects.toThrow("invalid repository info directory");
+    expect(fs.readdirSync(target)).toEqual([]);
     expect(scratchNames(checkout)).toEqual([]);
   } finally { f.close(); }
 });

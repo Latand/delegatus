@@ -16,11 +16,13 @@ const identity = (entry: fs.BigIntStats) => `${entry.dev}:${entry.ino}:${entry.b
 
 async function excludeScratch(checkout: string) {
   if (!stat(path.join(checkout, ".git"))) return;
-  const { stdout } = await git("git", ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], {
+  // --git-path can resolve a symlink at info/exclude before lstat sees it.
+  const { stdout } = await git("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     cwd: checkout, timeout: 5_000, env: { ...process.env, GIT_DIR: path.resolve(checkout, ".git"), GIT_COMMON_DIR: undefined },
   });
-  const file = stdout.trimEnd(), info = path.dirname(file);
-  if (!path.isAbsolute(file)) throw new Error("invalid repository exclude path");
+  const common = stdout.replace(/\r?\n$/, "");
+  if (!path.isAbsolute(common)) throw new Error("invalid repository exclude path");
+  const info = path.join(common, "info"), file = path.join(info, "exclude");
   fs.mkdirSync(info, { recursive: true });
   if (!stat(info)?.isDirectory()) throw new Error("invalid repository info directory");
   const existing = stat(file);
