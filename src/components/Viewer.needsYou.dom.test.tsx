@@ -352,6 +352,11 @@ const tabCount = (root: Pick<ParentNode, "querySelector">) => Number(root.queryS
 /** The rail's Legatus row count. */
 const railLegatus = (host: HTMLElement) => Number(host.querySelector("[data-rail-legatus] [data-rail-needs]")?.textContent ?? "0");
 const waitRow = (root: ParentNode, kind: string) => root.querySelector(`[data-legatus-wait="${kind}"]`) as HTMLElement | null;
+/** A stopped lane is a short card: its «Details» names the lane, and that name opens it. */
+async function openStoppedLane(root: ParentNode): Promise<void> {
+  await click(waitRow(root, "pipeline")!.querySelector("[data-wait-details]"));
+  await click(waitRow(root, "pipeline")!.querySelector("[data-wait-open]"));
+}
 const card = (host: HTMLElement, id: string) => host.querySelector(`.card[data-id="${id}"]`) as HTMLElement | null;
 /** Whether keyboard focus sits on the card: where «Next ›» and N land. */
 const focused = (host: HTMLElement, id: string) => {
@@ -372,25 +377,37 @@ test("desktop: a lane parked on a decision counts 1 on the island, in the tab ti
   expect(railNeeds(host, LEDGER)).toBe(1);
 
   /* The press opens the Legatus column; the lane is not a form, so it is a
-     row after the forms, in the card's own words under its project, and the
-     row opens its card. The tab and the rail's Legatus row say 1 too. */
+     short card after the forms: the reason over its project, with the lane's
+     name under «Details», which opens its card. The tab and the rail's Legatus row say 1 too. */
   await openNeedsYou(host);
   expect(tabCount(host)).toBe(1);
   expect(railLegatus(host)).toBe(1);
   expect(host.querySelector("[data-rail-legatus]")!.getAttribute("aria-current")).toBe("page");
   const row = waitRow(host, "pipeline");
   expect(row).not.toBeNull();
-  expect(row!.textContent).toContain("Reconcile the ledger export");
+  expect(row!.querySelector("[data-wait-reason]")!.textContent!.length).toBeGreaterThan(0);
+  expect(row!.textContent).not.toContain("Reconcile the ledger export");
   expect(row!.textContent).toContain("acme-ledger");
-  /* The lane recorded no question, so the line says where to read it and what
-     answering does (docs/design/attention-auto-resolve.md). */
-  expect(row!.querySelector("[data-attention-decision]")?.textContent).toMatch(/asked for a decision without stating it here; open the lane/);
   expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("1");
-  await click(row);
+  await openStoppedLane(host);
   await until(() => focused(host, LEDGER_CARD));
   expect(card(host, LEDGER_CARD)!.classList.contains("flash")).toBe(true);
   /* The card's board replaced the Legatus screen. */
   expect(host.querySelector("[data-legatus-screen]")).toBeNull();
+});
+
+test("desktop: the column's own action takes a stopped lane off the list, the header, the tab and the rail at once, and Undo brings all of them back", async () => {
+  const host = await mountOn(LEDGER);
+  await openNeedsYou(host);
+  const counts = () => [islandCount(host), tabCount(host), railLegatus(host), railNeeds(host, LEDGER), Number(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list"))];
+  expect(counts()).toEqual([1, 1, 1, 1, 1]);
+  await click(waitRow(host, "pipeline")!.querySelector("[data-wait-dismiss]"));
+  expect(waitRow(host, "pipeline")).toBeNull();
+  expect(counts()).toEqual([0, 0, 0, 0, 0]);
+  expect(posted.at(-1)).toMatchObject({ target: { kind: "pipeline" }, undo: false, surface: "desktop" });
+  await click(host.querySelector("[data-wait-undo]"));
+  await until(() => waitRow(host, "pipeline") !== null);
+  expect(counts()).toEqual([1, 1, 1, 1, 1]);
 });
 
 test("desktop: the header offers no Next; from another project's board «Needs you» opens the Legatus column with the lane under its own project, and its row switches", async () => {
@@ -402,7 +419,7 @@ test("desktop: the header offers no Next; from another project's board «Needs y
   await openNeedsYou(host);
   expect(tabCount(host)).toBe(1);
   expect(waitRow(host, "pipeline")!.textContent).toContain("acme-ledger");
-  await click(waitRow(host, "pipeline"));
+  await openStoppedLane(host);
   await until(() => focused(host, LEDGER_CARD));
   expect(dom.localStorage.getItem("llvProject")).toBe(LEDGER);
 });
@@ -442,7 +459,7 @@ test("desktop: the N key walks the same list and reaches the lane", async () => 
 test("desktop: after a jump to the lane the board still seeds a conversation the next scan brings", async () => {
   const host = await mountOn(LEDGER);
   await openNeedsYou(host);
-  await click(waitRow(host, "pipeline"));
+  await openStoppedLane(host);
   await until(() => focused(host, LEDGER_CARD));
 
   /* The lane's focus request stays behind once its card is revealed; it must

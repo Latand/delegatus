@@ -488,12 +488,13 @@ test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet open
   expect(badge()).toBe(marks());
 
   const laneRow = () => dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement | null;
+  const openLane = async () => { await tap(laneRow()!.querySelector("[data-wait-details]")); await tap(laneRow()!.querySelector("[data-wait-open]")); };
   const pipelineScreen = () => host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`);
 
   /* From the Overview's board. */
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
   expect(laneRow()).not.toBeNull();
-  await tap(laneRow());
+  await openLane();
   await until(() => Boolean(pipelineScreen()));
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "pipeline", id: LANE }]);
   await back(host);
@@ -505,7 +506,7 @@ test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet open
   await tap(cardTitled(host, "Unblock the mesh migration"));
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(laneRow());
+  await openLane();
   await until(() => Boolean(pipelineScreen()));
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "pipeline", id: LANE }]);
   expect(host.querySelector("[data-mobile2-task]")).toBeNull();
@@ -541,7 +542,7 @@ test("a conversation opened from a task screen over the Overview keeps the Overv
   expect(inlineConversation(host)).toBeFalsy();
 
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement);
+  for (const part of ["details", "open"]) await tap(dom.document.querySelector(`[data-legatus-wait-id="${LANE}"] [data-wait-${part}]`) as unknown as HTMLElement);
   await until(() => Boolean(host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`)));
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }, { kind: "pipeline", id: LANE }]);
 

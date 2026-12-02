@@ -126,7 +126,7 @@ function stageRole(stage: PipelineStage | null): { kind?: string; role?: { roleI
 export function needsYouSubject(entry: MobileAttentionEntry): DismissalSubjectRequest {
   if (entry.kind === "update") throw new Error("An update decision must be answered with its own choices");
   if (entry.kind === "prototype") throw new Error("A prototype review is cleared by its choice");
-  if (entry.kind === "secret-request") throw new Error("A secret request must be answered in Decisions");
+  if (entry.kind === "secret-request") return { kind: "secret-request", requestId: entry.notice.id };
   if (entry.kind === "pipeline") {
     return { kind: "pipeline", pipelineId: entry.row.pipeline.id, laneMovedAt: drawnLaneMovement(entry.row.pipeline) };
   }

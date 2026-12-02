@@ -4,6 +4,7 @@ import type { AttentionDismissalMark, DismissalOutcome, DismissalSubject, Dismis
 import { requestFilesRefresh } from "@/lib/filesEvents";
 import { laneMovedAt, laneMovedSince } from "@/lib/pipelines/laneMovement";
 import type { Pipeline } from "@/lib/pipelines/types";
+import type { SecretRequestNotice } from "@/lib/secretRequests/view";
 import type { FileEntry } from "@/lib/types";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -57,6 +58,8 @@ const pipelines = new Map<string, PipelineEntry>();
    report log's tick read this one layer, so both change on the same click. */
 const reports = new Map<number, ReportEntry>();
 const prototypes = new Map<string, { taskId: string; mark: AttentionDismissalMark | null; until: number }>();
+/* A secret request's card, by the request's id: hidden, or brought back by an undo. */
+const secrets = new Map<string, { hidden: boolean; until: number }>();
 /* A tool permission request answered on this device, by its request id: its
    needs-you row and the count leave at once, until the host's projection no
    longer carries the request or the bound passes. */
@@ -85,6 +88,7 @@ function drop(now: number): void {
   for (const [key, entry] of pipelines) if (entry.until <= now) pipelines.delete(key);
   for (const [key, entry] of reports) if (entry.until <= now) reports.delete(key);
   for (const [key, entry] of prototypes) if (entry.until <= now) prototypes.delete(key);
+  for (const [key, entry] of secrets) if (entry.until <= now) secrets.delete(key);
   for (const [key, until] of permissions) if (until <= now) permissions.delete(key);
 }
 
@@ -109,6 +113,10 @@ export function layerDismissal(subjects: readonly DismissalSubjectRequest[], mar
       reports.set(subject.seq, { resolved: mark !== null, until });
       continue;
     }
+    if (subject.kind === "secret-request") {
+      secrets.set(subject.requestId, { hidden: mark !== null, until });
+      continue;
+    }
     if (subject.kind === "pipeline") {
       pipelines.set(subject.pipelineId, { dismissedAt: mark?.at ?? null, dismissedBy: mark?.by ?? null, drawn: subject.laneMovedAt, local, until });
       continue;
@@ -130,6 +138,7 @@ export function unlayerDismissal(subjects: readonly DismissalSubjectRequest[]): 
   for (const subject of subjects) {
     if (subject.kind === "report") reports.delete(subject.seq);
     else if (subject.kind === "pipeline") pipelines.delete(subject.pipelineId);
+    else if (subject.kind === "secret-request") secrets.delete(subject.requestId);
     else {
       const key = conversationKey(subject);
       if (key) conversations.delete(key);
@@ -203,6 +212,27 @@ export function layeredReportResolution(seq: number, nowMs = Date.now()): boolea
 /** Re-render on every layer change; the value is only a version. */
 export function useDismissalLayerVersion(): number {
   return useSyncExternalStore(subscribe, () => version, () => 0);
+}
+
+/** Whether a secret request's card is off the list: what was pressed on this
+    device, else what the server recorded. */
+export function secretRequestHidden(request: { id: string; dismissed?: true }, nowMs = Date.now()): boolean {
+  const layer = secrets.get(request.id);
+  return layer && layer.until > nowMs ? layer.hidden : request.dismissed === true;
+}
+
+/** The polled secret notices the surfaces count: without the dismissed ones. */
+export function useSecretNoticeOverlay(notices: SecretRequestNotice[] | undefined): SecretRequestNotice[] | undefined {
+  const layered = useDismissalLayerVersion();
+  return useMemo(() => {
+    void layered;
+    if (!notices?.some((notice) => notice.dismissed || secrets.has(notice.id))) return notices;
+    return notices.flatMap((notice) => {
+      if (secretRequestHidden(notice)) return [];
+      const { dismissed: _dismissed, ...shown } = notice;
+      return [shown];
+    });
+  }, [notices, layered]);
 }
 
 /** A review's hide/undo reaches the card, waiting notices and count together. */
@@ -291,11 +321,13 @@ export async function sendDismissal(
 
 function subjectKey(subject: DismissalSubject): string {
   if (subject.kind === "prototype") return `prototype:${subject.reviewId}`;
+  if (subject.kind === "secret-request") return `secret-request:${subject.requestId}`;
   if (subject.kind === "report") return `report:${subject.seq}`;
   return subject.kind === "pipeline" ? `pipeline:${subject.pipelineId}` : `conversation:${subject.conversationId}`;
 }
 
 function requestKey(subject: DismissalSubjectRequest): string {
+  if (subject.kind === "secret-request") return `secret-request:${subject.requestId}`;
   if (subject.kind === "report") return `report:${subject.seq}`;
   return subject.kind === "pipeline" ? `pipeline:${subject.pipelineId}` : `conversation:${subject.conversationId ?? subject.path ?? ""}`;
 }
@@ -306,6 +338,7 @@ export function resetDismissalOverlayForTests(): void {
   pipelines.clear();
   reports.clear();
   prototypes.clear();
+  secrets.clear();
   permissions.clear();
   notify();
 }

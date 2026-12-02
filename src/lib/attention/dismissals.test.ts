@@ -572,3 +572,51 @@ test("an archived finished ask is durably cleared and stays restored after Undo 
   const { attentionReason } = await import("@/components/attention");
   expect(attentionReason(visible[0]!, now.getTime() / 1000)?.kind).toBe("permission");
 });
+
+test("a secret request's card leaves every read and the request stays open; a new request asks, and Undo brings the card back", async () => {
+  const roots = process.env.LLV_SECRET_ROOTS;
+  process.env.LLV_SECRET_ROOTS = sandbox;
+  try {
+    const { createSecretRequest, findSecretRequestRecord } = await import("@/lib/secretRequests/store");
+    const { operatorSecretRequests, operatorSecretRequestsAcross, secretRequestNotices } = await import("@/lib/secretRequests/operatorRead");
+    const project = "secret-fixture";
+    const ask = (name: string) => createSecretRequest({ project, requester: { conversationId: `fixture-${name}`, role: "agent", title: "Fixture", engine: "codex", model: null, seat: { conversationId: "fixture-seat", title: null } } },
+      { clientRequestId: name, purpose: `Provision ${name}`, destination: { kind: "file", path: path.join(sandbox, name) } });
+    const first = await ask("one");
+    const target = parseDismissalTarget({ kind: "secret-request", requestId: first.id }, { allowSubjects: true });
+    const marks = async () => Object.fromEntries((await secretRequestNotices()).map((row) => [row.id, row.dismissed === true]));
+    expect(await marks()).toEqual({ [first.id]: false });
+
+    const outcome = await dismissAttention(target, OPERATOR);
+    expect(outcome.dismissed).toEqual([{ kind: "secret-request", requestId: first.id }]);
+    expect((await dismissAttention(target, OPERATOR)).alreadyClear).toEqual([{ kind: "secret-request", requestId: first.id }]);
+    /* Another process reads the same store: a reload, the phone. */
+    resetLegacyDocumentStoresForTests();
+    expect(await marks()).toEqual({ [first.id]: true });
+    expect((await operatorSecretRequests(project)).map((row) => row.dismissed)).toEqual([true]);
+    expect((await operatorSecretRequestsAcross(() => true)).map((row) => [row.id, row.state, row.dismissed])).toEqual([[first.id, "pending", true]]);
+    expect(findSecretRequestRecord(first.id)).toMatchObject({ state: "pending", transitions: first.transitions, refusals: [] });
+
+    const second = await ask("two");
+    expect(await marks()).toEqual({ [first.id]: true, [second.id]: false });
+    /* A conversation's dismissal written later keeps the request's. */
+    const h = harness();
+    await dismissAttention({ kind: "conversation", conversationId: "conversation_a" }, OPERATOR, { ports: h.ports });
+    expect((await marks())[first.id]).toBe(true);
+
+    await dismissAttention(target, OPERATOR, { undo: true });
+    expect(await marks()).toEqual({ [first.id]: false, [second.id]: false });
+  } finally {
+    if (roots === undefined) delete process.env.LLV_SECRET_ROOTS;
+    else process.env.LLV_SECRET_ROOTS = roots;
+  }
+});
+
+test("a secret request is dismissed only by its full id, only while it is open, and never through an agent's target", async () => {
+  const requestId = `sr_${"a".repeat(32)}`;
+  expect(() => parseDismissalTarget({ kind: "secret-request", requestId }, { allowSubjects: false })).toThrow(DismissalError);
+  expect(() => parseDismissalTarget({ kind: "secret-request", requestId: "sr_a" }, { allowSubjects: true })).toThrow(DismissalError);
+  const h = harness();
+  await expect(dismissAttention({ kind: "secret-request", requestId }, OPERATOR, { ports: { ...h.ports, secretRequestOpen: () => false } })).rejects.toMatchObject({ code: "SECRET_REQUEST_NOT_FOUND", status: 404 });
+  expect(readAttentionDismissals().records).toEqual([]);
+});

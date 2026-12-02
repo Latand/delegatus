@@ -169,6 +169,7 @@ import {
 } from "./limits";
 import * as legacyReview from "./legacyReviewDefinition";
 import { laneMovedSince } from "./laneMovement";
+import { laneStopCause } from "./laneStopCause";
 import { pipelineRepoPreflightError, pipelineRepoPreflightStatus } from "./preflight";
 import { creationIssueLinks } from "@/lib/forge/issueDelivery";
 import { preparePipelineRepository, readRepositoryInitialization } from "./initializeRepository";
@@ -3601,7 +3602,7 @@ async function park(pipeline: Pipeline, detail: string, attempt?: PipelineStageA
 }
 
 /** The stop itself is durable even when delivering its task note fails. */
-function parkPipelineState(pipeline: Pipeline, detail: string, attempt?: PipelineStageAttempt | null, reason?: ParkedTaskReason): void {
+export function parkPipelineState(pipeline: Pipeline, detail: string, attempt?: PipelineStageAttempt | null, reason?: ParkedTaskReason): void {
   // A successful push cannot discharge a later refusal of the committing
   // pass (PR verification, head verification or exhausted text repair).
   // Preserve that decision across ticks; publish/retry explicitly resumes it.
@@ -3615,18 +3616,22 @@ function parkPipelineState(pipeline: Pipeline, detail: string, attempt?: Pipelin
     delete attempt.providerWait.stageRetry;
     attempt.providerWait.retryCancelled = true;
   }
+  // Read before this park writes its own words: the reason the Hide covered.
+  const hiddenCause = pipeline.state === "needs_decision" && pipeline.dismissedAt ? laneStopCause(pipeline)?.kind : null;
   if (attempt) attempt.error = detail;
+  const reparked = pipeline.state === "needs_decision";
+  pipeline.state = "needs_decision";
+  pipeline.pausedState = null;
+  pipeline.stateDetail = detail;
   // A new park can precede every round (base/worktree provisioning). Its
   // decision must resurface even when no attempt timestamp changed. Repeated
-  // ticks of the same parked decision retain the operator's Hide.
-  if (pipeline.state !== "needs_decision") {
+  // ticks of the same parked decision retain the operator's Hide; a lane that
+  // parks again for another reason asks again.
+  if (!reparked || (hiddenCause && laneStopCause(pipeline)?.kind !== hiddenCause)) {
     pipeline.dismissedAt = null;
     delete pipeline.dismissedBy;
     delete pipeline.dismissedNote;
   }
-  pipeline.state = "needs_decision";
-  pipeline.pausedState = null;
-  pipeline.stateDetail = detail;
 }
 
 /** Every exhausted preflight retains its own quota evidence across later target failures. */

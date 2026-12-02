@@ -994,9 +994,11 @@ test("phone: the bar's badge counts every project's waits, the one list the Lega
   expect(sheet.querySelector("[data-legatus-sheet]")).not.toBeNull();
   expect(sheet.textContent).toContain("Alpha needs a decision");
   expect(sheet.textContent).toContain("Beta needs a decision");
-  expect(sheet.textContent).toContain("Rebuild the board status projection");
   expect(sheet.querySelectorAll('[data-legatus-wait="conversation"]')).toHaveLength(2);
   expect(sheet.querySelectorAll('[data-legatus-wait="pipeline"]')).toHaveLength(1);
+  /* A stopped lane is a short card; its name stands under «Details». */
+  await click(sheet.querySelector('[data-legatus-wait="pipeline"] [data-wait-details]')!);
+  expect(sheet.querySelector('[data-legatus-wait="pipeline"] [data-wait-open]')!.textContent).toContain("Rebuild the board status projection");
   /* Each waiting conversation says how long it has waited, as the panel these rows replace did. */
   expect(sheet.querySelectorAll('[data-legatus-wait="conversation"] [data-attention-age]')).toHaveLength(2);
   expect(sheet.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");

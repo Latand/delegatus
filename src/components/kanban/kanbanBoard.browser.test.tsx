@@ -23118,6 +23118,169 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
 
+  /* The short cards (docs/design/needs-attention.md §5.1; operator, 2026-12-02): `?legatus=empty&scenario=stops` lists
+     six stopped lanes, two secret requests and one form. A lane and a request take two lines and leave on one press;
+     the list, the island, the tab and the rail say one number; an Undo stands by; a reload keeps what left. */
+  const STOPS_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "needs-you-cards");
+  browserTest("needs-you short cards: two lines, one press off the list, Undo, and a reload keeps it", async () => {
+    const work = path.resolve(".artifacts/needs-you-cards-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(STOPS_OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const width of [1440, 1000, 390] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const name = `${width}-${lang}-${theme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=empty&scenario=stops`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const fail = (what: string) => failures.push(`${name}: ${what}`);
+        const scope = phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]";
+        const shot = (part: string) => page.screenshot({ path: path.join(STOPS_OUT, `${name}-${part}.png`) });
+        const openList = async () => {
+          await page.waitForSelector(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
+          await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
+          await page.waitForSelector(`${scope} [data-decision-list] [data-decision-card]`, { timeout: 20_000 });
+          await page.waitForTimeout(400);
+        };
+        const read = () => page.evaluate(({ scope, phone }) => {
+          const root = document.querySelector<HTMLElement>(scope)!;
+          const number = (selector: string) => Number((document.querySelector(selector)?.textContent ?? "0").replace(/\D+/g, "") || "0");
+          const lines = (node: Element | null) => {
+            if (!node) return 0;
+            const tops = new Set<number>();
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNodeContents(text);
+              for (const line of range.getClientRects()) tops.add(Math.round(line.top));
+            }
+            return tops.size;
+          };
+          return {
+            island: phone ? Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? "0") : number("[data-attention-count]"),
+            tab: Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.getAttribute("data-decision-tab-count") ?? "0"),
+            rail: phone ? null : number("[data-rail-legatus] [data-rail-needs]"),
+            listed: Number(root.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")),
+            questions: root.querySelectorAll("[data-prototype-questions]").length,
+            cards: [...root.querySelectorAll<HTMLElement>("[data-wait-card]")].map((card) => {
+              const box = card.getBoundingClientRect();
+              const reason = card.querySelector<HTMLElement>("[data-wait-reason]")!;
+              const project = card.querySelector<HTMLElement>("[data-wait-project]");
+              const dismiss = card.querySelector<HTMLElement>("[data-wait-dismiss]")!.getBoundingClientRect();
+              const details = card.querySelector<HTMLElement>("[data-wait-details]")!.getBoundingClientRect();
+              return {
+                id: card.dataset.legatusWaitId ?? card.querySelector<HTMLElement>("[data-decision-row]")?.dataset.decisionRow ?? "",
+                text: card.innerText.replace(/\s+/g, " ").trim(), reason: reason.textContent, height: Math.round(box.height), top: Math.round(box.top),
+                reasonLines: lines(reason), reasonCut: reason.scrollWidth > reason.clientWidth + 0.5,
+                projectCut: Boolean(project && project.scrollWidth > project.clientWidth + 0.5),
+                age: (() => { const age = card.querySelector<HTMLElement>("[data-attention-age]"); if (!age) return null; const at = age.getBoundingClientRect(); const line = age.parentElement!.getBoundingClientRect(); return at.top < line.bottom - 1 ? at.right <= line.right + 0.5 ? "whole" : "cut" : "hidden"; })(),
+                inside: box.left >= -0.5 && box.right <= innerWidth + 0.5 && dismiss.right <= box.right + 0.5 && details.right <= dismiss.left + 0.5,
+                targets: [dismiss, details].map((target) => [Math.round(target.width), Math.round(target.height)]),
+              };
+            }),
+          };
+        }, { scope, phone });
+        const agree = (reading: Awaited<ReturnType<typeof read>>, expected: number, when: string) => {
+          if ([reading.island, reading.tab, reading.listed, ...(reading.rail === null ? [] : [reading.rail])].some((count) => count !== expected)) fail(`${when}: the counters read ${JSON.stringify([reading.island, reading.tab, reading.rail, reading.listed])}, wanted ${expected}`);
+        };
+        try {
+          await openList();
+          const first = await read();
+          readings[`${name}-list`] = first;
+          agree(first, 9, "at first");
+          if (first.cards.length !== 8) fail(`${first.cards.length} short cards, wanted 8`);
+          if (first.questions !== 1) fail("the form lost its question");
+          for (const card of first.cards) {
+            if (card.height > (phone ? 64 : 60)) fail(`${card.id} is ${card.height} px tall`);
+            if (card.reasonLines !== 1) fail(`${card.id}: the reason takes ${card.reasonLines} lines`);
+            if (card.reasonCut && !card.id.startsWith("sr_")) fail(`${card.id}: the reason is cut`);
+            if (card.projectCut || card.age === "cut") fail(`${card.id}: its second line is cut ${JSON.stringify(card)}`);
+            if (!card.inside) fail(`${card.id}: a control leaves the card or the screen`);
+            if (phone && card.targets.some(([w, h]) => w! < 44 || h! < 44)) fail(`${card.id}: a target is under 44 px ${JSON.stringify(card.targets)}`);
+            if (/resetsAt|epoch|capacity|exhausted|verdict|spawn|receipts|_SECRET|_TOKEN|\.env/.test(card.text)) fail(`${card.id} shows raw words: ${card.text}`);
+          }
+          if (new Set(first.cards.slice(0).filter((card) => !card.id.startsWith("sr_")).map((card) => card.reason)).size !== 6) fail("two of the six stops read alike");
+          await shot("1-list");
+          const last = page.locator(`${scope} [data-wait-card]`).last();
+          await last.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(200);
+          await shot("2-list-end");
+
+          /* «Details»: the raw words whole, the lane's title, nothing cut. */
+          const limit = page.locator(`${scope} [data-legatus-wait-id="a41c07d2"]`);
+          await limit.locator("[data-wait-details]").click();
+          await limit.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(200);
+          const detail = await limit.evaluate((card) => ({ text: (card as HTMLElement).innerText, wide: card.scrollWidth > card.clientWidth + 0.5, open: (card.querySelector("[data-wait-open]") as HTMLElement).getBoundingClientRect().height }));
+          readings[`${name}-details`] = detail;
+          if (!/resetsAt=.*epoch 1/s.test(detail.text) || detail.wide || (phone && detail.open < 44)) fail(`«Details» reads ${JSON.stringify(detail)}`);
+          await shot("3-details");
+          await limit.locator("[data-wait-details]").click();
+
+          /* One press: the card goes, what stood under it moves up, Undo stands whole on the screen. */
+          const secretId = `sr_${"1".repeat(32)}`;
+          for (const [part, selector, left] of [["4-lane-dismissed", '[data-legatus-wait-id="a41c07d2"]', 8], ["5-secret-dismissed", `[data-wait-card]:has([data-decision-row="${secretId}"])`, 7]] as const) {
+            await page.locator(`${scope} ${selector} [data-wait-dismiss]`).click();
+            await page.waitForTimeout(150);
+            const after = await read();
+            readings[`${name}-${part}`] = after;
+            agree(after, left, part);
+            const undo = page.locator(phone ? "[data-mobile2-receipt-undo]" : "[data-wait-undo]");
+            const box = await undo.boundingBox();
+            if (!box || box.y + box.height > (phone ? 844 : 900) || box.x + box.width > width || (phone && (box.height < 44 || box.width < 44))) fail(`${part}: Undo stands at ${JSON.stringify(box)}`);
+            await shot(part);
+          }
+          await page.locator(phone ? "[data-mobile2-receipt-undo]" : "[data-wait-undo]").click();
+          await page.waitForTimeout(150);
+          agree(await read(), 8, "after Undo");
+          await page.locator(`${scope} [data-wait-card]:has([data-decision-row="${secretId}"]) [data-wait-dismiss]`).click();
+          await page.waitForTimeout(400);
+          await page.reload();
+          await openList();
+          const again = await read();
+          readings[`${name}-reloaded`] = again;
+          agree(again, 7, "after a reload");
+          if (again.cards.some((card) => card.id === "a41c07d2" || card.id === secretId)) fail("a dismissed card came back after a reload");
+
+          /* The other request opens into its entry, with the same one action under it. */
+          await page.locator(`${scope} [data-decision-row^="sr_"]`).first().click();
+          const entry = page.locator(`${scope} [data-secret-request]`);
+          await entry.waitFor();
+          await entry.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(200);
+          if (!(await page.locator(`${scope} [data-secret-request] + div [data-wait-dismiss]`).isVisible())) fail("the open request lost its action");
+          await shot("6-secret-open");
+          if (phone) {
+            /* The Legatus screen itself draws the same column in its own scroll. */
+            await page.locator("[data-mobile2-close]").first().click();
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+            const flow = page.locator("[data-legatus-column-flow] [data-wait-card]").first();
+            await flow.waitFor();
+            await flow.scrollIntoViewIfNeeded();
+            await page.waitForTimeout(300);
+            await shot("7-legatus-screen");
+            await flow.locator("[data-wait-dismiss]").click();
+            const undo = await page.locator("[data-mobile2-receipt-undo]").boundingBox();
+            if (!undo || undo.y + undo.height > 844) fail(`the Legatus screen's Undo stands at ${JSON.stringify(undo)}`);
+            await page.waitForTimeout(150);
+            await shot("8-legatus-screen-dismissed");
+          }
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          await shot("failed").catch(() => {});
+          fail(error instanceof Error ? error.message : String(error));
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(STOPS_OUT, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_200_000);
+
   /* The orchestrators' order (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on a linked
      machine. Ticking seats come first, the shortest interval first and, at one interval, the most recently active;
      the seats with no active tick follow by recent activity. Every ticking seat shows without «All N». */
@@ -23276,6 +23439,8 @@ describe("attention auto resolve", () => {
     const waitsReading = async (page: Page) => {
       await page.locator("[data-attention-count]").click();
       await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+      /* A stopped lane keeps its stage's question under «Details». */
+      for (const details of await page.locator('[data-legatus-column] [data-legatus-wait="pipeline"] [data-wait-details]').all()) await details.click();
       await page.waitForTimeout(500);
       return page.evaluate(() => {
         const column = document.querySelector("[data-legatus-column]")!;

@@ -1,17 +1,20 @@
 "use client";
 
-import { KeyRound, MessageCircleQuestionMark } from "lucide-react";
+import { MessageCircleQuestionMark } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ChevronRight } from "@/components/icons";
+import { secretRequestHidden, useDismissalLayerVersion } from "@/components/attention/dismissalOverlay";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import { usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
 import { useLocale } from "@/lib/i18n";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
-import { DecisionCard, DecisionRecord, DecisionRow, FoldedDecisionRow } from "./DecisionCard";
+import { DecisionCard, DecisionRecord, DecisionRow } from "./DecisionCard";
+import { useDecisionOrigin } from "./decisionOrigin";
 import { SecretRequestCard, secretRequestTitle } from "./SecretRequestCard";
 import { useOperatorDecisions } from "./useOperatorDecisions";
+import { DismissButton, useWaitDismissal, WaitCard, type DismissWait } from "./WaitCard";
 
 /*
  * Variant 3 of docs/design/operator-decision-forms.md: the column beside the
@@ -21,7 +24,9 @@ import { useOperatorDecisions } from "./useOperatorDecisions";
  * their titles and open on a press, and a press on the open form's header folds
  * it too, until the operator opens one again or a request names one. A saved
  * answer returns as a record while delivery needs attention; confirmed
- * delivery leaves the column, and the seat's feed keeps its record.
+ * delivery leaves the column, and the seat's feed keeps its record. A secret
+ * request stands as its short card until the operator opens it, and leaves the
+ * list on one touch while the request stays open (`WaitCard`).
  */
 
 /** «Answered for you» exists only in the Legatus column (docs/design/legatus/build-plan.md, slice 4). */
@@ -52,7 +57,7 @@ export function useOpenDecisionCount(project: string): number {
 export function DecisionList({ project, active = true, focus, touch = false, initial, tail }: {
   project: string;
   /** Rows after the forms, in the same scroll (the Legatus column's other waits). */
-  tail?: { count: number; node: ReactNode };
+  tail?: { count: number; node: (dismiss: DismissWait) => ReactNode };
   active?: boolean;
   /** The decision a request asked to open; its nonce opens it again. */
   focus?: { reviewId?: string; nonce: number } | null;
@@ -75,6 +80,11 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The control a press on a row or a header hands the keyboard focus to. */
   const follow = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const origin = useDecisionOrigin();
+  const waits = useWaitDismissal(listRef, touch);
+  useDismissalLayerVersion();
+  /* The request a link named: shown even when its card was taken off the list. */
+  const [linked, setLinked] = useState<string | null>(focus?.reviewId ?? null);
   /* The status line stands above the list, so a list left scrolled down hides it. */
   useEffect(() => {
     if (feedback) listRef.current?.scrollTo?.({ top: 0 });
@@ -93,6 +103,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
     setSeenFocus(focus.nonce);
     if (focus.reviewId) {
       setPicked(focus.reviewId);
+      setLinked(focus.reviewId);
       setCollapsed(false);
     }
   }
@@ -102,9 +113,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   const decisions = newestDecisionsFirst(read.decisions ?? []);
   const rows = [
     ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, decision })),
-    ...(read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
+    ...(read.secretRequests ?? []).filter(secret => secret.id === linked || !secretRequestHidden(secret)).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
   ].sort((a, b) => b.at - a.at);
-  const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows[0] ?? null;
+  const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows.find(row => "decision" in row) ?? null;
   if (expanded && expanded.id !== held) setHeld(expanded.id);
   /* A request that named a form brings it into the column's view; a first
      paint scrolls nothing, so the board around the column stays put. */
@@ -154,10 +165,20 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
     body = rows.map(row => {
       if ("secret" in row) {
         const { secret } = row;
+        const reason = t("secretRequest.titleFor", { target: secret.purpose.split(/\r?\n/, 1)[0] ?? "" });
+        const dismiss = () => {
+          setLinked(null);
+          if (picked === row.id) setPicked(null);
+          waits.dismiss({ kind: "secret-request", requestId: row.id }, secretRequestTitle(t, secret));
+        };
         return row.id === expanded?.id
-          ? <SecretRequestCard key={row.id} request={secret} onCollapse={() => collapse(row.id)}
-            onUpdate={(answer, status) => { read.updateSecrets(secret, answer); if (status) setFeedback(status); }} />
-          : <FoldedDecisionRow key={row.id} id={row.id} title={secretRequestTitle(t, secret)} mark={KeyRound} wrap onOpen={() => open(row.id)} />;
+          ? <div key={row.id} className="flex shrink-0 flex-col gap-1">
+            <SecretRequestCard request={secret} onCollapse={() => collapse(row.id)}
+              onUpdate={(answer, status) => { read.updateSecrets(secret, answer); if (status) setFeedback(status); }} />
+            <div className="flex"><DismissButton name={reason} onDismiss={dismiss} touch={touch} /></div>
+          </div>
+          : <WaitCard key={row.id} toggleId={row.id} reason={reason} clip where={origin ? origin.projectName(secret.project) : null}
+            open={false} onToggle={() => open(row.id)} onDismiss={dismiss} touch={touch} />;
       }
       const { decision } = row;
       return decision.id === expanded?.id
@@ -180,6 +201,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
     });
   }
   return (
+    <>
     <div
       ref={listRef}
       role="region"
@@ -191,8 +213,10 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
       {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
-      {tail?.count ? tail.node : null}
+      {tail?.count ? tail.node(waits.dismiss) : null}
     </div>
+    {waits.line}
+    </>
   );
 }
 

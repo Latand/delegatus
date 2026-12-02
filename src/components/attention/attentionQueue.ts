@@ -75,7 +75,7 @@ export function buildNeedsYouQueue(
   const finished = finishedWorkIndex(tasks, pipelines);
   const queue = buildMobileAttentionQueue(buildAttentionQueue(files.map(file => withFinishedAttention(file, now, finished)), now), overviewPipelineRows(pipelines, now, closing));
   for (const notice of prototypeReviewNotices(tasks, seatDecisions)) queue.push({ kind: "prototype", id: notice.id, notice });
-  for (const notice of secretRequests) queue.push({ kind: "secret-request", id: notice.id, notice });
+  for (const notice of secretRequests) if (!notice.dismissed) queue.push({ kind: "secret-request", id: notice.id, notice });
   if (decision) queue.push({ kind: "update", id: `auto-update:${decision.id}`, decision });
   return queue;
 }

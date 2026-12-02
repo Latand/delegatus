@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
 import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
+import type { DismissWait } from "@/components/decisions/WaitCard";
 import { takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
 import { KanbanSeat } from "@/components/kanban/KanbanSeat";
@@ -79,7 +80,7 @@ export function LegatusColumn({ project, tab, onTab, focus, count, touch = false
   touch?: boolean;
 }) {
   const others = waits ? nonFormWaits(waits.entries) : [];
-  const tail = waits && others.length ? { count: others.length, node: <NeedsYouWaitRows entries={others} onOpen={waits.onOpen} touch={touch} /> } : undefined;
+  const tail = waits && others.length ? { count: others.length, node: (dismiss: DismissWait) => <NeedsYouWaitRows entries={others} onOpen={waits.onOpen} onDismiss={dismiss} touch={touch} /> } : undefined;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-card" data-decision-column={tab} data-legatus-column="">
       <DecisionTabs tab={tab} onTab={onTab} count={count} touch={touch} answered />

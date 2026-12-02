@@ -13,6 +13,8 @@ export interface SecretRequestNotice {
   project: string;
   createdAt: number;
   expiresAt: number;
+  /** The operator took its card off «Needs you»; the request itself stays open. */
+  dismissed?: true;
   /** What the request writes to, as the operator reads it: the file name, and for a dotenv file the variable. */
   target: string;
 }
