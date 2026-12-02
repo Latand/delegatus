@@ -1,12 +1,14 @@
 # Onboarding explainers: the orchestrator and Legatus in the film's language
 
-Status: design, 2026-12-02. Design and prototype lane; product code does not
-change here. Code read at `main` `016bc20c` (2026-12-02, after #4711); every
-`file:line` below is from that commit. This document replaces the
+Status: built, 2026-12-02, in `src/components/onboarding/explainers/` (section
+13), on the answers of section 12: both shows embedded, one look with the film,
+a stage that follows the page's theme, the product's own Legatus, and an eighth
+slide about the deploy. Sections 5, 8.1, 12 and 13 state what was built; the
+rest is the design as accepted. Code read at `main` `016bc20c` (2026-12-02,
+after #4711); every `file:line` below is from that commit, before the build. This document replaces the
 2026-12-01 design of #4699, which offered three presentation variants. It
 describes the one show per role that the operator chose, variant 1, rebuilt in
-the visual language of the Delegatus film. `prototype/` draws it (section 11);
-`prototype/README.md` lists where the prototype differs.
+the visual language of the Delegatus film. `prototype/` is the record of the reviewed round (section 11).
 
 ## 0. Originating requirement
 
@@ -24,6 +26,11 @@ to this lane's task. The words stay private; this is a paraphrase.
 > plays once by itself (Legatus when opened) and is then paged by hand. The
 > shared diagrams live once in the repository, under `public/brand/schemes/`,
 > and onboarding refers to them.
+
+The operator's answers to this design's own round, 2026-12-02: build both
+shows into onboarding; they and the film read as one thing; in the light theme
+the stage is light; Legatus wears the product's face; the orchestrator's show
+gets an eighth slide, "It deploys only when you ask", before the closing map.
 
 The requirement this rebuilds, 2026-12-01 (#4699 §0): the onboarding's
 orchestrator diagram and Legatus were hard to understand; make both an
@@ -44,7 +51,7 @@ through the kanban driver at 1440 and 390, light and dark, uk and en.
 ## 1. Short answer
 
 - **One show per role, variant 1.** Show A, the orchestrator, assembles the
-  film's map one part per slide over seven slides and ends on the whole map;
+  film's map one part per slide over eight slides and ends on the whole map;
   every part of it appeared on an earlier slide (section 5). Show B, Legatus,
   assembles the film's Legatus diagram over five slides (section 6). Where they
   sit, how they play and how they are paged stay as the operator accepted them
@@ -65,17 +72,15 @@ through the kanban driver at 1440 and 390, light and dark, uk and en.
   `public/brand/schemes/<lang>/02-tasks.svg`, 236–281 KB raw and 63–70 KB
   compressed on the wire, cropped to the lamp and chair pictures of the review
   slide (section 7). The repository commits no raster image for the shows.
-- **A dark screen in both themes.** The stage is the film's dark screen in the
-  light and the dark theme, through the product's own `[data-theme="dark"]`
-  scope; the caption and controls around it follow the page (section 8.1,
-  question 1).
+- **The stage follows the page's theme.** In the dark theme it is the film's
+  dark screen; in the light theme it is a light one, in the product's light
+  tokens (section 8.1).
 - **The phone gets its own map.** Scaled to 334 px, the 1440×660 map would
   draw its names at about 7 px; the phone stage draws the same parts top to
   bottom at full size (section 8.2).
-- **Three questions for the operator's round** (section 12): the stage in the
-  light theme (recommended: the dark screen), Legatus's face (recommended: the
-  product's own Legatus, the crested helmet once #4726 lands), and the deploy,
-  which the film's map does not have (recommended: leave it out of the show).
+- **Three questions went to the operator's round** and are answered (section
+  12): the light stage in the light theme, the product's own Legatus, and the
+  deploy slide.
 
 ## 2. Earlier answers
 
@@ -358,7 +363,7 @@ orchestrator; the builder and the reviewer appear; the curves draw. About
 
 ## 5. Show A: how the orchestrator works
 
-Seven slides, about 38 s when it plays by itself. The story is the film's:
+Eight slides, about 44 s when it plays by itself. The story is the film's:
 one request, two tasks, one question, one defect. The token is the task
 «Пошук у каталозі» / "Search in the catalog": a row that unfolds into the
 question, rides the arcs to the builder and the reviewer, unfolds into the log
@@ -386,7 +391,7 @@ and becomes the report.
 | `report` | orchestrator → You, mint | Report / Звіт | A6 |
 
 Sixteen parts: seven nodes and nine lines, the parts of 06-orchestrator-map.
-A7 adds none.
+A7 and A8 add none.
 
 ### 5.2 Geometry
 
@@ -431,7 +436,9 @@ stage, at x 222–398, and left of the board on the narrow one, 4 px apart; a
 reviewed row's ✓ follows its column word, clear of a long title), the
 **Needs you** chip under You
 (A2–A6), the **Reports** chip under it (A6), the branch chip (A3), the watch
-(A5) and the papers. A7 removes them all.
+(A5) and the papers; on A7 the merged change, the message, the server and the
+line to it. A8 has none of them: A7's leave as A8 starts, so the closing map is
+the sum of the parts A1–A6 added.
 
 ### 5.3 Slides
 
@@ -609,11 +616,41 @@ their words at full tone (4.9).
   when to merge it; with Merge when the review passes switched on, Delegatus
   merges it after green checks."
 
-#### A7. From request to report
+#### A7. It deploys only when you ask
+
+- **Adds:** nothing to the map. What it draws is tokens: the server, the line to
+  it, the merged change and your message.
+- **Moves:** 0 the report folds into the «Звіти» chip (400 ms) and both chips
+  fade; its pull request lifts out of it as the chip «✓ #12 змерджено» /
+  "✓ #12 merged" and lies down beside the orchestrator (500 ms). 500 the server
+  rises (200 ms): a square like the board's, with a server icon, named «Сервер»
+  / "Server", and no line leads to it: the change waits. 750 a composer bubble
+  opens over the Request arrow and «Задеплой пошук» / "Deploy the search" types
+  into it (35 ms a character). 1350 a pulse runs the Request arrow (350 ms).
+  1650 the bezel's arc sweeps once round (500 ms): the orchestrator has taken
+  the request. 2000 only then the lavender line draws from the orchestrator to
+  the server with its dot (400 ms), and from 2100 the change rides it into the
+  server. 2500 the server's own line shows «✓ #12 працює» / "✓ #12 is live" in
+  success (160 ms). About 2.7 s.
+- **Where.** On the wide stage the server stands at (384, 30), over the board,
+  where the rows docked, with its name and line to its right; on the narrow
+  stage at (56, 198), left of the board, with both below it. The «Поле пошуку»
+  row steps aside.
+- **Stays:** the whole map, quiet except You, the Request arrow and the
+  orchestrator.
+- **Final picture:** the bubble, the Request arrow, the orchestrator, the line
+  to the server, and the server with the change live.
+- **Caption:** uk «Деплоїть лише на ваше прохання.» · en "It deploys only when
+  you ask."
+- **Screen reader:** uk «Зміни змерджено, і вони чекають. Ви пишете: «Задеплой
+  пошук». Лише тоді оркестратор передає їх на сервер.» · en "The change is
+  merged and waits. You write: Deploy the search. Only then does the
+  orchestrator hand the change to the server."
+
+#### A8. From request to report
 
 - **Adds:** nothing. Every one of the sixteen parts is already on stage.
-- **Moves:** 0 the report folds into the «Звіти» chip (400 ms); the chips fade
-  and the row folds into the board's square (300 ms). 500 every part returns to
+- **Moves:** 0 the bubble, the server and its line fade (300 ms). 500 every part returns to
   full tone in the flow's order, 70 ms apart: You, Request, the orchestrator,
   the arrow to the board, the board, the curve to the builder, the builder, the
   line to the reviewer, the reviewer, the curve back, Legatus and its link, the
@@ -640,13 +677,15 @@ their words at full tone (4.9).
 | A1 | 2.6 s | 3.0 s | 5.6 s |
 | A2 | 3.0 s | 3.0 s | 11.6 s |
 | A3 | 2.0 s | 3.0 s | 16.6 s |
-| A4 | 4.1 s | 3.0 s | 23.7 s |
-| A5 | 3.0 s | 3.0 s | 29.7 s |
-| A6 | 2.4 s | 3.0 s | 35.1 s |
-| A7 | 2.5 s | stays | 37.6 s |
+| A4 | 4.6 s | 3.0 s | 24.2 s |
+| A5 | 3.0 s | 3.0 s | 30.2 s |
+| A6 | 2.4 s | 3.0 s | 35.6 s |
+| A7 | 2.7 s | 3.0 s | 41.3 s |
+| A8 | 2.5 s | stays | 43.8 s |
 
 The hold starts when a slide's last movement settles, as the player does
-today. A4 is the longest because it carries the film's longest chapter.
+today. A4 is the longest because it carries the film's longest chapter; its
+4.6 s include the 0.6 s in which the catalog unfolds before «Лампа» types.
 
 ## 6. Show B: how Legatus works
 
@@ -808,7 +847,7 @@ timer ring adds 1.0 s to B3 once it lands.
 | Every word: captions, names, sub-labels, chips, paper text, the typed request and «Лампа» | It carries product words in two languages and a screen reader reads it; the SVG files draw their words as outlines |
 | Every line, its dot and its pulse | It draws, pulses and goes quiet |
 | Node discs, the bezel, the board's square, the tick's disc | They rise, sweep, glow and go quiet |
-| Characters | `RoleAvatar`, the product's vector drawing; the stage's dark scope gives it the dark drawing (`roleAvatarDarkCss.ts:23`), and it follows #4726 when that lands. No bytes added: the drawings are data URIs already in the bundle |
+| Characters | `RoleAvatar`, the product's vector drawing; the page's theme gives it its drawing (`roleAvatarDarkCss.ts:23`), and it follows #4726 when that lands. No bytes added: the drawings are data URIs already in the bundle |
 | Papers: question, catalog field, log, report, answered record | They unfold, fold and change their text |
 | The watch | Its hand sweeps; it carries no word, so the tick's own name stays the one «Тікер» / "Tick" on the stage. The film's watch is an 870×870 raster with its label burned in (en "Ticker", where the product says Tick), 436 KB inside each language's 05-ticker.svg |
 | The switch's knob | The product's switch (`MergeOnReviewRow.tsx`) draws its on knob in the card surface; the dark theme repaints `.bg-brand` with the accent, so a cream knob would vanish into the track |
@@ -876,44 +915,27 @@ renders copy the reference SVGs into the scratch export's
 
 ## 8. The light theme and the phone
 
-### 8.1 The light theme: the film's dark screen in both themes
+### 8.1 The stage follows the page's theme
 
-The stage element carries `data-theme="dark"`. The product scopes its dark
-palette to any such subtree: the surface and text tokens (`tokens.css:377`),
-the role frame colours (`roleFrames.css:60`) and the keyline-free role
-drawings (`roleAvatarDarkCss.ts:23`). One gap, found by the prototype: the
-surface and border aliases (`--color-sunken: var(--surface-sunken)` and its
-siblings, `tokens.css:64-70`, `:87-88`) resolve once on `:root`, so inside a
-dark subtree of a light page `bg-sunken`, `bg-raised` and `border-strong`
-keep their light values. The stage re-declares those nine aliases on itself
-(`prototype/prototype.css`). Inside the stage everything is then the film's
-dark screen in both page themes, with one set of colours and one set of
-contrast readings. Around it the band's frame, the caption and the controls
-follow the page. In the light theme the step shows a dark picture with an
-8 px radius, framed by the band's light `accent-soft` border, between the
-lead and the facts.
+The stage is drawn in the product's tokens and takes the page's theme, as
+everything around it does. It carries no theme of its own, and it needs no
+surface alias re-declared.
 
-**Why.** The operator asked that onboarding and the film look like one thing,
-and the film, its diagrams and the landing that uses them exist only on dark.
-The film's grammar rests on paper against a dark room; on the light card
-(`#fffdfa`) the cream papers lose their edge, and the diagrams' cream labels
-and pale lines nearly vanish on white (the renders on white in
-`reference-renders/`). The dark scope is a native primitive of the product and
-adds no palette.
+| What | Dark theme: the film's screen | Light theme |
+|---|---|---|
+| Ground | `--color-sunken` (#14151b), rings at 2.5 % | `--color-sunken` (#f8f5f0), rings at 4 % |
+| Names | `--color-brand`, cream | `--color-brand`, slate |
+| Paper, what the person reads | `--color-brand` cream, ink in `--color-on-brand`, a darker cream second sheet, the film's shadow | a white sheet (`--color-card`), ink in `--color-primary`, a cream second sheet (`--color-on-brand`), both with a `--color-strong` edge, and a soft shadow |
+| Rows, chips, discs | `--color-raised` with a `--color-strong` edge | the same tokens in their light values; the rims of discs, the bezel and the watch take the muted tone, because the border tone does not hold a circle on the light ground |
+| Lines | `--color-accent`, `--color-success`, `--color-warning`, `--color-muted` | the same tokens in their light values (#5a51e0, #177a37, #8a5f00, #6c6c79) |
+| Characters | the drawings without keylines | the drawings with their light keylines |
+| Quiet parts (4.9) | strokes and fills at 0.8, words at full tone | the same, and every quiet line still at 3:1 or more |
 
-**The cost.** In the light theme the stage is the heaviest thing on the step.
-It keeps to the height the map and its papers need (232 px wide, 472 px
-narrow) and adds no frame of its own.
-
-**The alternative, for the question.** The stage follows the page: ground
-`--color-sunken` (#f8f5f0), names `--color-primary`, lines `--color-accent`
-(#5a51e0) and `--color-success` (#177a37), discs on `--color-card` with a
-`--color-border` ring, papers as white cards (`--color-card`) with a
-`--color-strong` border and `--shadow-1`, avatars with their light keylines.
-It reads as part of the dialog; the papers turn into cards on a near-white
-ground and the film's look stays in the dark theme only. It doubles the
-palettes the critic measures. The prototype renders A7 and B5 this way at
-1440 light uk and 390 light en for question 1.
+In the light theme the film's grammar holds through depth: what the person
+reads is a sheet with a second one under it, and everything else lies flat on
+the ground. The stage adds no palette; `explainers.css` names the few roles
+that differ per theme. The driver reads every slide's contrast in both themes
+(11.4).
 
 ### 8.2 The 390 px phone
 
@@ -1037,7 +1059,16 @@ The player stands in every state of the step (no project, no engine, an
 existing orchestrator, signed out), because it explains the roles and claims
 nothing about this machine.
 
+In every state where the step lacks something (no project, no signed-in
+engine) the facts stand before the show at every width: what is missing, and
+the way to it, is whole on the first screen. Below 860 px the facts and the
+Legatus frame always come first, then the show, then the notes.
+
 ## 11. Prototype: what changes and what stays
+
+This section records the prototype of the reviewed round, with the stage dark
+in both themes and seven slides. The driver's block now renders the product
+(section 13).
 
 ### 11.1 Engine (`prototype/engine.tsx`)
 
@@ -1147,78 +1178,69 @@ ffmpeg; a short private TMPDIR for Chrome when the export's path is long. The
 reference SVG files are copied into the export's
 `public/brand/schemes/{uk,en}/` before the run and never committed.
 
-## 12. Questions for the operator's round
+## 12. The round's questions and their answers
 
-Each question comes with its frames (11.4), the recommended answer first.
+Asked with their frames on 2026-12-02 and answered the same day.
 
 1. **The stage in the light theme.** The film exists only on dark; onboarding
-   has a light theme.
-   - **The film's dark screen in both themes** (recommended): onboarding looks
-     like the film in either theme; one palette; a dark picture inside the
-     light dialog (8.1).
-   - The stage follows the theme: light ground, white cards in place of cream
-     paper, the product's light accent; it blends with the light dialog and
-     looks like the film in the dark theme only.
+   has a light theme. **Answer: the stage follows the theme**, a light ground
+   in the light theme and the film's dark screen in the dark one (8.1). The
+   design had recommended the dark screen in both.
 2. **Legatus's face.** The film draws Legatus in sunglasses and a bow tie, the
-   product's neutral costume, which it wears on `main`. #4726 gives the
-   product's Legatus a crested Roman helmet, which the operator also asked for.
-   - **The product's own Legatus** (recommended): the shows draw
-     `RoleAvatar role="legatus"`, today the neutral costume and the helmet
-     once #4726 lands, so onboarding shows the face the person meets in the
-     sidebar and the chat, and Legatus stops sharing its face with every agent
-     that has no role. The film and the landing then differ until they are
-     re-rendered with the helmet from the film's sources.
-   - The film's sunglasses and bow tie in onboarding, kept apart from the
-     product's Legatus after #4726.
-3. **The deploy.** The 2026-12-01 storyboard had a deploy slide; the film's
-   map has no deploy, and the decision makes that map the last slide.
-   - **Leave it out of the show** (recommended): the show ends on the map with
-     every part shown before; the mandate and the guide already say the
-     orchestrator deploys only when asked.
-   - Add an eighth slide before the map, "It deploys only when you ask", whose
-     deployer and server would not be on the final map.
+   product's neutral costume, which it wears on `main`; #4726 gives the
+   product's Legatus a crested Roman helmet. **Answer: the product's own
+   Legatus.** The shows draw `RoleAvatar role="legatus"`, so the helmet arrives
+   with #4726 and needs no change here. The film and the landing then differ
+   until they are re-rendered with the helmet from the film's sources.
+3. **The deploy.** The film's map has no deploy. **Answer: an eighth slide
+   before the map**, "It deploys only when you ask" (5.3, A7), on parts that
+   leave before the closing map. The design had recommended leaving it out.
 
-## 13. Build notes for the later lane
+## 13. What was built
 
-- `src/components/onboarding/explainers/`: `ExplainerPlayer.tsx`,
-  `orchestratorShow.ts` and `legatusShow.ts` (per slide: the parts, their
-  positions per layout, the beats and the caption keys), and the stage's item
-  components. Movement is CSS transitions and the Web Animations API over
-  transforms, opacity, clip-path and `stroke-dashoffset`; no animation library.
-- `OrchestratorStep.tsx`: the band's `SeatSchematic` and `line1`–`line3` give
-  way to Show A (`OrchestratorStep.tsx:235-246`); the narrow order swaps the
-  band and the notes; the disclosure and Show B go after `<LegatusRow>` in the
-  Legatus frame (`:302-305`). `SeatSchematic` then has no user and goes with
-  its export from `TourSchematics.tsx`. The keys `onboarding.orchestrator.line1`
-  to `line3` go from both locales; nothing else in `src/`, `scripts/` or
-  `docs/` reads them (searched 2026-12-02).
-- The stage's dark scope needs the nine `--color-*` surface and border
-  aliases re-declared on the stage (8.1); the build lane either keeps those
-  lines beside the stage or moves the aliases into the `[data-theme="dark"]`
-  block of `tokens.css`, which would serve any future dark subtree.
-- `costNote` (`en.ts:6904`) repeats what A5 shows ("it wakes … when an agent
-  finishes"). It keeps the machine's numbers, which the show never states; the
-  build lane trims its wake clause to the interval so each fact stands once on
-  the step.
-- The orchestrator panel's empty state (`orchPanel.example`, `en.ts:4409`,
-  asserted by `OrchestratorPanel.dom.test.tsx:637`) and the getting-started
-  guide keep the `todo.py` example; the shows use the film's store. Aligning
-  them is a copy decision for the seat.
-- The shows read `02-tasks.svg` from `public/brand/schemes/<lang>/`; no copy
-  under `src/` or `public/` beside the shared set.
-- New i18n keys in uk and en: 12 captions, 12 screen-reader lines, the
-  sub-labels, the paper texts and example content, the controls and the two
-  region names. Existing keys serve every word of table 3.4.
-- Tests: DOM tests of paging by button, key and swipe, the autoplay rules,
-  reduced motion (a `matchMedia` stub) and the disclosure's focus; a test that
-  A7's part set equals the union of A1–A6's. Rendered evidence through the
-  kanban driver's onboarding block.
+- `src/components/onboarding/explainers/`: `ExplainerPlayer.tsx`, the player;
+  `orchestratorShow.ts` and `legatusShow.ts`, the storyboards; `scene.ts`,
+  their vocabulary; `Stage.tsx`, `stageItems.tsx` and `stageMotion.ts`, the
+  stage, its drawings and its movement; `paths.ts`; `words.ts`;
+  `LegatusExplainer.tsx`, the disclosure; `explainers.css`. Movement is the Web
+  Animations API over transforms, opacity, clip-path and `stroke-dashoffset`,
+  and CSS transitions; no animation library.
+- `OrchestratorStep.tsx`: Show A stands in the band, outside the part of the
+  step that mounts again when the runtime settles, so a mount does not cut a
+  playing show. The disclosure and Show B follow `<LegatusRow>` in the Legatus
+  frame. `SeatSchematic` and the keys `onboarding.orchestrator.line1` to
+  `line3` are gone with their last user.
+- The guide remembers for one opening that Show A has played by itself.
+- Every page plays its slide's movement from where the slide before it ended,
+  whichever slide the person came from. On a wide step the caption and the
+  controls share one 32 px line. A stage under 334 px wide (a 360 px phone) is
+  the narrow one drawn a little smaller.
+- Play pressed by the person plays, with the pointer or the focus still on the
+  button; hover and focus hold the show again once they have left and returned.
+  An arrow key or a swipe past the last slide stays there; only Play again
+  starts over.
+- `costNote` keeps the machine's interval and lost its wake clause, which A5
+  shows.
+- Legatus's slides take the first column of table 6.3: the answer timer and the
+  «Відповіли за вас» rows were not on the branch's base.
+- The orchestrator panel's empty state (`orchPanel.example`) and the
+  getting-started guide keep the `todo.py` example; the shows use the film's
+  store. Aligning them is a copy decision for the seat.
+- The shows read `02-tasks.svg` from `public/brand/schemes/<lang>/`, which the
+  landing's lane adds; no copy stands under `src/` or `public/` beside it. While
+  the file is missing the two tiles keep their tone fills.
+- The shows' own words are the `onboarding.show.*` keys in uk and en; the
+  product's keys serve every word of table 3.4 and "merged" on A7.
+- Tests: `shows.test.ts` (the closing map equals the sum of the parts before
+  it; A7's order), `ExplainerPlayer.dom.test.tsx` (paging, the one start by
+  itself, what holds it, reduced motion, the disclosure). Rendered evidence:
+  the block "onboarding explainers" of the kanban driver.
 
 ## 14. Alternatives considered
 
 | Option | What it gives | Why not |
 |---|---|---|
-| Embed 06-orchestrator-map.svg as A7 and 03-legat.svg as Show B's picture | The film's exact pixels | Outlined words (no screen reader, no product strings), 7.6 px labels at 646 px and 7 px names at 334 px, labels lost on a light ground, and a jump from the live slides into a file on the last one |
+| Embed 06-orchestrator-map.svg as A8 and 03-legat.svg as Show B's picture | The film's exact pixels | Outlined words (no screen reader, no product strings), 7.6 px labels at 646 px and 7 px names at 334 px, labels lost on a light ground, and a jump from the live slides into a file on the last one |
 | Scale the live map to fit the phone | One geometry | The same 0.52 factor shrinks the 13 px names to 6.7 px |
 | Each slide a full film chapter, with iris cuts | The film's own rhythm | The whole logic would never stand on screen together, which variant 1 is for; it is variant 2, which the operator did not choose |
 | The film's MP4 in the step | Zero redrawing | 15 MB per language, no product words, no paging by slide, no reduced-motion picture; the film stays out of the repository |
@@ -1238,7 +1260,6 @@ Each question comes with its frames (11.4), the recommended answer first.
   voice-over, and clickable parts of the stage.
 - **Video, GIF or Lottie assets,** the film's MP4 included: a file per
   language, a media manifest for the privacy gate and a new dependency.
-- **The deploy slide,** unless question 3 brings it back.
 - **The film's display face.** The product loads no webfont; one would add a
   font file and its loading path for a few headlines. The headlines use the
   product's sans at 600.
@@ -1256,10 +1277,10 @@ Each question comes with its frames (11.4), the recommended answer first.
 
 | Requirement | Where it is met |
 |---|---|
-| Variant 1 as the base: a diagram that assembles itself, the last slide the whole diagram | Show A assembles 06's sixteen parts over A1–A6 and A7 is the whole map (5.1, 5.3); Show B assembles 03 (6.2) |
+| Variant 1 as the base: a diagram that assembles itself, the last slide the whole diagram | Show A assembles 06's sixteen parts over A1–A6 and A8 is the whole map (5.1, 5.3); Show B assembles 03 (6.2) |
 | Rebuilt on the film: the same characters, diagrams and motion | Characters through `RoleAvatar`, the same drawings (4.4); the map and Legatus compositions (5.2, 6.1); the arc, the unfolding card, the log becoming the report, the riding dot, the map assembling (4.5–4.8) |
-| 06 is the orchestrator's final slide; 03 the basis of Legatus | A7; Show B |
-| Seven slides, about 38 s; five, about 27 s | 5.4 (37.6 s); 6.4 (about 25 s) |
+| 06 is the orchestrator's final slide; 03 the basis of Legatus | A8; Show B |
+| Seven slides, about 38 s; five, about 27 s; then an eighth slide about the deploy at the same pace | 5.4 (43.8 s); 6.4 (about 25 s) |
 | Plays once by itself (Legatus when opened), then by hand | 9.3 |
 | Shared diagrams once in `public/brand/schemes/`, onboarding refers to them | 7.2, 7.3: one file referred to, none copied |
 | How the film draws and moves things, for a builder who has not seen it | Section 4 |
@@ -1267,7 +1288,9 @@ Each question comes with its frames (11.4), the recommended answer first.
 | What is live and what is embedded, with weights | Section 7 |
 | Light theme and a 390 px phone | Section 8 |
 | Engine and player: what changes and what stays | 11.1, 11.2 |
-| Choices where the references and other decisions disagree, as questions | Section 12, questions 1–3 |
+| Choices where the references and other decisions disagree, as questions | Section 12, with the operator's answers |
+| In the light theme the stage is light; in the dark theme the film's screen | 8.1 |
+| "It deploys only when you ask" before the closing map, on parts that leave before it | 5.3, A7 and A8 |
 | Product words win; everything true on `main` | Table 3.4; tables 3.3 and 6.3 |
 | Films and frames out of the repository; rendering through the kanban driver at 1440 and 390, light and dark, uk and en | 11.4, 11.5 |
-| Product code unchanged in this lane | This document and the prototype under `docs/` only |
+| Both shows as product code in the guide's Orchestrator step | Section 13 |

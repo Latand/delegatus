@@ -1,5 +1,10 @@
 # Onboarding explainers, prototype
 
+The record of the round reviewed on 2026-12-02. The shows are product code now
+(`src/components/onboarding/explainers/`, design §13), with the stage following
+the page's theme and an eighth slide, so nothing renders this folder any more;
+what follows describes it at commit `2846409b`.
+
 The prototype of `../README.md`: the orchestrator's show (A, seven slides)
 and the Legatus show (B, five slides) in the visual language of the
 Delegatus film, drawn on the setup guide's real Orchestrator step. This is

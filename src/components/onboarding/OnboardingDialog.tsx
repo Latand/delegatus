@@ -227,6 +227,9 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   /* The orchestrator step's create action, which the footer carries; null while the step has its own action in the body. */
   const [createAction, setCreateAction] = useState<{ disabled: boolean; run: () => void } | null>(null);
   const [projectDraft, setProjectDraft] = useState<CreateDraft>("none");
+  /* The orchestrator's show plays by itself once per opening of the guide, however often the step is left and opened. */
+  const [showPlayed, setShowPlayed] = useState(false);
+  const markShowPlayed = useCallback(() => setShowPlayed(true), []);
   /* The notice rides on the first guide step and on the step the guide opened
      on, so a later step opens on its own heading. A guide that opens on its
      welcome shows it there: that is the first thing a person with inherited
@@ -527,6 +530,8 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       onOpenSeat={openSeat}
       onCreateAction={setCreateAction}
       newcomer={unfinishedFirstRun(marker, markerStatus)}
+      showPlayed={showPlayed}
+      onShowPlayed={markShowPlayed}
     />
   ) : (
     <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} onRecheck={recheckAll} />

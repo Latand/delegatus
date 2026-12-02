@@ -1,0 +1,105 @@
+/* The explainers' stage (docs/design/onboarding-explainers §4, §8.1): the
+   orchestrator's and the Legatus show in the setup guide. Everything is drawn
+   in the product's tokens, so the stage follows the page's theme. In the dark
+   theme it is the film's screen: cream paper with ink on a violet near-black.
+   In the light theme the ground is the sunken surface and what the person
+   reads is a white sheet over a cream one, with the strong border and the
+   page's own shadow. */
+
+.xp-stage {
+  --xp-paper: var(--color-card);
+  --xp-ink: var(--color-primary);
+  --xp-paper-under: var(--color-on-brand);
+  --xp-paper-under-edge: inset 0 0 0 1px var(--color-strong);
+  --xp-paper-shadow: inset 0 0 0 1px var(--color-strong), 0 6px 16px rgb(20 20 30 / 0.1), var(--shadow-1);
+  /* The rim of a disc, a bezel and the watch: on the light ground the border tone is too pale to hold a circle. */
+  --xp-rim: color-mix(in srgb, var(--color-muted) 70%, var(--color-sunken));
+  --xp-rings: 4%;
+  color: var(--color-primary);
+  background-color: var(--color-sunken);
+  /* Faint concentric rings about the stage's centre, fading toward the corners. */
+  background-image:
+    radial-gradient(circle at 50% 50%, transparent 0, transparent 40%, var(--color-sunken) 78%),
+    repeating-radial-gradient(circle at 50% 50%, transparent 0 22px, color-mix(in srgb, var(--color-primary) var(--xp-rings), transparent) 22px 24px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .xp-stage {
+    --xp-paper: var(--color-brand);
+    --xp-ink: var(--color-on-brand);
+    --xp-paper-under: color-mix(in srgb, var(--color-brand) 72%, var(--color-on-brand));
+    --xp-paper-under-edge: none;
+    --xp-paper-shadow: 0 10px 24px rgb(0 0 0 / 0.35), 0 1px 2px rgb(0 0 0 / 0.3);
+    --xp-rim: var(--color-strong);
+    --xp-rings: 2.5%;
+  }
+}
+[data-theme="dark"] .xp-stage {
+  --xp-paper: var(--color-brand);
+  --xp-ink: var(--color-on-brand);
+  --xp-paper-under: color-mix(in srgb, var(--color-brand) 72%, var(--color-on-brand));
+  --xp-paper-under-edge: none;
+  --xp-paper-shadow: 0 10px 24px rgb(0 0 0 / 0.35), 0 1px 2px rgb(0 0 0 / 0.3);
+  --xp-rim: var(--color-strong);
+  --xp-rings: 2.5%;
+}
+
+/* ── Paper (design §4.2): what the person reads. ── */
+.xp-paper { background: var(--xp-paper); color: var(--xp-ink); box-shadow: var(--xp-paper-shadow); }
+.xp-paper-under { background: var(--xp-paper-under); box-shadow: var(--xp-paper-under-edge); }
+.xp-paper-soft { color: color-mix(in srgb, var(--xp-ink) 72%, var(--xp-paper)); }
+.xp-paper-rule { background: color-mix(in srgb, var(--xp-ink) 18%, var(--xp-paper)); }
+.xp-paper-ring { border-color: color-mix(in srgb, var(--xp-ink) 55%, var(--xp-paper)); background: color-mix(in srgb, var(--xp-ink) 8%, var(--xp-paper)); }
+.xp-paper-option { background: color-mix(in srgb, var(--xp-ink) 6%, var(--xp-paper)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--xp-ink) 14%, var(--xp-paper)); }
+.xp-paper-picked { background: color-mix(in srgb, var(--color-accent) 26%, var(--xp-paper)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 60%, var(--xp-ink)); }
+.xp-paper-radio { border-color: color-mix(in srgb, var(--xp-ink) 60%, var(--xp-paper)); }
+.xp-paper-radio-on { border-color: var(--xp-ink); background: radial-gradient(circle, var(--xp-ink) 0 2.5px, transparent 3px); }
+.xp-paper-pill { background: color-mix(in srgb, var(--color-accent) 28%, var(--xp-paper)); color: var(--xp-ink); }
+.xp-paper-field { background: color-mix(in srgb, white 55%, var(--xp-paper)); border-color: color-mix(in srgb, var(--xp-ink) 30%, var(--xp-paper)); }
+/* Status words on paper: the stage's tones mixed toward the ink, 4.5:1 on either paper. */
+.xp-paper-warning { color: color-mix(in srgb, var(--color-warning) 42%, var(--xp-ink)); }
+.xp-paper-success { color: color-mix(in srgb, var(--color-success) 40%, var(--xp-ink)); }
+.xp-paper-link { color: color-mix(in srgb, var(--color-accent) 55%, var(--xp-ink)); }
+.xp-paper-off { border-color: color-mix(in srgb, var(--xp-ink) 45%, var(--xp-paper)); background: color-mix(in srgb, var(--xp-ink) 10%, var(--xp-paper)); }
+.xp-paper-knob { background: color-mix(in srgb, var(--xp-ink) 60%, var(--xp-paper)); }
+/* The unfolding card's skin: the row's lavender, or a blank sheet (the log turning into the report). */
+.xp-paper-skin[data-xp-skin="accent"] { background: var(--color-accent); color: var(--color-sunken); }
+.xp-paper-skin[data-xp-skin="paper"] { background: var(--xp-paper); }
+/* The two crops of 02-tasks.svg; their tone fills stand in if the file does not load (design §7.2). */
+.xp-tile { background-repeat: no-repeat; }
+.xp-tile-lamp { background-color: #cdbfc4; }
+.xp-tile-chair { background-color: #c6cdbd; }
+
+/* ── Nodes ── */
+.xp-disc-ring { border-color: var(--xp-rim); }
+.xp-square { background: var(--color-accent-soft); border-color: color-mix(in srgb, var(--color-accent) 45%, transparent); }
+.xp-halo { box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 30%, transparent), 0 0 18px 4px color-mix(in srgb, var(--color-accent) 35%, transparent); }
+/* Away (the person) and off (Legatus): the disc as an outline in the muted tone, which keeps 3:1. */
+.xp-away, .xp-off { background: transparent !important; box-shadow: inset 0 0 0 1.5px var(--color-muted); border-color: transparent !important; }
+.xp-away svg { color: var(--color-muted) !important; }
+.xp-off .xp-face { filter: grayscale(1); opacity: 0.75; }
+
+/* The riding dot: 6 px, glowing, in the line's tone (design §4.5). */
+.xp-dot {
+  position: absolute; left: 0; top: 0; width: 6px; height: 6px; border-radius: 9999px;
+  background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 30%, transparent), 0 0 10px 2px currentColor;
+  offset-anchor: center; opacity: 0;
+}
+.xp-ring-pulse { box-shadow: 0 0 0 2px var(--color-accent); }
+
+/* Quiet parts of the map: strokes and fills recede to 0.8, words keep their tone (design §4.9). On the
+   closing map every part returns in the flow's order (--xp-delay). */
+.xp-item .xp-ink, .xp-arrow { transition: opacity var(--motion-slow) var(--ease-standard); transition-delay: var(--xp-delay, 0ms); }
+.xp-item[data-xp-quiet] .xp-ink { opacity: 0.8; }
+.xp-arrow[data-xp-quiet] { opacity: 0.8; }
+
+/* The position line's current segment fills while the show plays by itself. */
+.xp-fill { animation-name: xp-fill; animation-timing-function: linear; animation-fill-mode: both; }
+@keyframes xp-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+/* A still stage draws each slide's final picture: what leaves during the movement is not drawn. */
+[data-xp-still] [data-xp-until] { display: none; }
+
+/* Under reduced motion nothing in the players moves, transitions included (design §9.4). */
+@media (prefers-reduced-motion: reduce) {
+  [data-xp-player], [data-xp-player] * { transition: none !important; animation: none !important; }
+}
