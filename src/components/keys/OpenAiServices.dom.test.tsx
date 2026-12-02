@@ -274,7 +274,7 @@ for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] a
   const host = await mount(<KeysMenuPage size={size} onImport={() => {}} onOpenService={(feature) => opened.push(feature)} />);
   const plan = host.querySelector("[data-keys-row='openai']")!.nextElementSibling!;
   expect(plan.getAttribute("data-keys-row")).toBe("chatgpt-plan");
-  expect(plan.getAttribute("data-chatgpt-plan-state")).toBe("off_unconfigured");
+  expect(plan.getAttribute("data-chatgpt-plan-state")).toBe("not_connected");
   expect(plan.nextElementSibling?.hasAttribute("data-openai-services")).toBe(true);
   expect(words(host.querySelector("[data-openai-services] p"))).toBe(say(lang, "openaiServices.group"));
   expect(listed(host)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
@@ -283,6 +283,14 @@ for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] a
   expect(host.querySelector("[data-keys-row='openai']")!.getAttribute("data-keys-source")).toBe("file");
   expect(listed(host)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenAI", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
   expect(words(host.querySelector("[data-openai-services-codex]"))).toBe(say(lang, "openaiServices.codex"));
+  /* The plan row's intro names only what the plan serves at this head (Voice Delegatus), and the Codex accounts are said once on the panel. */
+  const intro = words(plan.querySelector("[data-chatgpt-plan-intro]")).toLocaleLowerCase(lang);
+  expect(intro).toBe(say(lang, "chatgptPlan.intro").toLocaleLowerCase(lang));
+  for (const key of ["asksYou.label", "openaiServices.feature.memory", "roleMemory.row", "onboarding.voiceTitle", "openaiServices.feature.read"] as const) {
+    expect(intro).not.toContain(say(lang, key).toLocaleLowerCase(lang));
+  }
+  expect(intro).not.toContain("codex");
+  expect(words(host).split(say(lang, "openaiServices.codex")).length - 1).toBe(1);
   /* Rules uses key routing until chosen explicitly (#3611); no opt-in was saved. */
   expect(JSON.parse(fs.readFileSync(configFilePath("openai-services.json"), "utf8")).openai).toEqual({});
   await click(host.querySelector("[data-openai-service='dictation']"));

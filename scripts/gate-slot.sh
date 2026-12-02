@@ -118,6 +118,8 @@ run() {
     printf 'running\n' > "$LLV_GATE_WAIT_STARTED"
     unset LLV_GATE_WAIT_STARTED
   fi
+  # A nested worker has already passed this publication admission.
+  unset LLV_GATE_PUBLICATION_ADMIT_BY
   if [[ -n ${LLV_SIGNAL_SANDBOX:-} ]] && ! user_manager; then
     echo "gate-slot: no reachable systemd user manager, so no gate service with MemoryMax=${LLV_GATE_MEM:-14G}; running in a bounded leaf of this agent's own scope instead, under the agent's memory cap" >&2
     exec "$gate_bun" "$(dirname "${BASH_SOURCE[0]}")/owned-runner.ts" --namespace "$@"

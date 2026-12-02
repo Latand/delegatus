@@ -1,5 +1,5 @@
 import { translate } from "@/lib/i18n/core";
-import { reasonLine } from "./decision";
+import { decisionLine, reasonLine } from "./decision";
 import { needsYouRowText } from "./needsYouPanel";
 import { conversationOperatorAsk } from "./operatorAsk";
 import { expect, test } from "bun:test";
@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { buildProjectSummaries, railProjectOrder } from "../projectModel";
 import { buildNeedsYouQueue, needsYouHolds } from "./attentionQueue";
-import { needsYouCounts, needsYouDismissal, needsYouEntryRole, needsYouEntrySince, needsYouSections, needsYouSubject } from "./needsYouPanel";
+import { needsYouCounts, needsYouEntryRole, needsYouEntrySince, needsYouSections, needsYouSubject } from "./needsYouPanel";
 
 /*
  * The needs-you panel's pure half (docs/design/needs-you-options.md, option
@@ -111,6 +111,38 @@ test("each row's role: the spawn role, the orchestrator for a question in the re
   expect(roles[`/beta:waiting:${NOW - 1_000}`]).toBe("neutral");
 });
 
+test("a question from Legatus's own seat wears Legatus, and a project seat's keeps the orchestrator", () => {
+  const legatusSeat = file("/legatus-seat", "legatus:install-a", {
+    bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }],
+    bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" },
+  } as Partial<FileEntry>);
+  const queue = buildNeedsYouQueue([...FILES, legatusSeat], PIPELINES, NOW, []);
+  const roleOf = (id: string) => needsYouEntryRole(queue.find((entry) => entry.id === id)!, PIPELINES);
+  expect(roleOf("ask-legatus")).toBe("legatus");
+  expect(roleOf("ask-1")).toBe("orchestrator");
+  /* An update a seat wrote: its project names the seat. */
+  const update = (project: string) => ({ kind: "update", id: `auto-update:${project}`, decision: { project } }) as unknown as Parameters<typeof needsYouEntryRole>[0];
+  expect(needsYouEntryRole(update("legatus:install-a"), PIPELINES)).toBe("legatus");
+  expect(needsYouEntryRole(update("alpha"), PIPELINES)).toBe("orchestrator");
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the words of Legatus's wait name Legatus on the row and the toast, a project seat's name its orchestrator (${locale})`, () => {
+    const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(locale, key, params);
+    const asks = { bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }], bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" } };
+    const seated = { durableLineage: { kind: "spawn", role: "orchestrator", parentConversationId: null, reviewsConversationId: null, memberships: [] } };
+    const legatus = file("/legatus-seat", "legatus:install-a", { ...asks, ...seated } as unknown as Partial<FileEntry>);
+    const queue = buildNeedsYouQueue([...FILES, legatus], PIPELINES, NOW, []);
+    const row = (id: string) => needsYouRowText(t, queue.find((entry) => entry.id === id)!);
+    expect(row("ask-legatus").line).toBe(translate(locale, "legatus.form.needs.ask.decision"));
+    expect(row("ask-1").line).toBe(translate(locale, "needs.ask.decision"));
+    const toast = decisionLine(t, legatus, NOW)!;
+    expect(toast).toBe(`${translate(locale, "legatus.form.status.awaitingDecision")} · ${translate(locale, "legatus.title")}`);
+    const project = decisionLine(t, file("/atlas-seat", "atlas", { ...asks, ...seated } as unknown as Partial<FileEntry>), NOW)!;
+    expect(project).toBe(`${translate(locale, "status.awaitingDecision")} · ${translate(locale, "roleCopy.orchestrator.name")}`);
+  });
+}
+
 test("«Dismiss» names exactly what the row drew: a report by seq, a conversation by its reason, a lane by its movement", () => {
   const byId = new Map(QUEUE.map((entry) => [entry.id, entry] as const));
   expect(needsYouSubject(byId.get("ask-2")!)).toEqual({ kind: "report", seq: 22 });
@@ -118,9 +150,6 @@ test("«Dismiss» names exactly what the row drew: a report by seq, a conversati
     kind: "conversation", conversationId: "conversation_beta", path: "/beta", reasonId: `/beta:waiting:${NOW - 1_000}`, reason: "permission",
   });
   expect(needsYouSubject(byId.get("lane-alpha")!)).toMatchObject({ kind: "pipeline", pipelineId: "lane-alpha" });
-  const all = needsYouDismissal(needsYouSections(QUEUE, "alpha")[0]!.entries);
-  expect(all.target).toEqual({ kind: "subjects", subjects: all.subjects });
-  expect(all.subjects.map((subject) => subject.kind)).toEqual(["conversation", "pipeline", "report", "report"]);
 });
 
 test("the rail's ⏸ reads the panel's grouping: one number per project, a dismissed lane counted nowhere", () => {

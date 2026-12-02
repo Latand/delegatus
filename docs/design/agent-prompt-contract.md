@@ -573,7 +573,7 @@ finding's text; neither is a verdict.
 | any pipeline stage (builder, reviewer, fix, architect, verifier, prod-auditor, cleaner, role-less) | `create_pipeline` | `stage_report` |
 | the same, when `stage_report` errors or is absent | — | one fenced JSON block, `status` in the same three words |
 | a spawned role agent (deployer; a review of a fork's PR or of uncommitted work in another checkout) | `spawn_agent` | a final line `Verdict: pass`, `Verdict: fail` or `Verdict: needs_decision`, with findings or the question above it |
-| orchestrator seat | seat lifecycle | chat replies and bridge reports; it reports outcomes, never verdicts |
+| orchestrator and Legatus seats | seat lifecycle | chat replies and bridge reports with outcomes, without a verdict line |
 | rotation compactor | Delegatus | the digest text |
 
 The mandate routes every piece of agent work through pipelines, a single stage

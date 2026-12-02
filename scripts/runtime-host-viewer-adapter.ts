@@ -49,7 +49,7 @@ import {
   viewerRegistryBackendMode,
 } from "../src/runtime-host/candidateContainer";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
-import { isExactRevision } from "../src/lib/runtime/canonicalRevision";
+import { DeploymentRevisionRefused, isExactRevision, isRevisionPrefix } from "../src/lib/runtime/canonicalRevision";
 import { connectionFailure, retryTransientNetwork } from "../src/lib/git/transientFailure";
 import { allocateBuiltCandidatePort, candidatePortsFromEnvironmentLists, isCandidatePortAvailable } from "../src/runtime-host/candidatePort";
 import { withBootstrapMcpHealthProbeAdmission } from "../src/runtime-host/bootstrapMcpHealthProbeAdmission";
@@ -247,10 +247,11 @@ async function command(argv: string[], options: { cwd?: string; timeoutMs?: numb
   return stdout;
 }
 
-async function ensureMirror(): Promise<void> {
+async function ensureMirror(requireCompleteHistory = false): Promise<void> {
   await ensureCanonicalMirror(
     { deploymentDir, mirrorDir, remote: canonicalRemote },
     { run: command, onRetry: reportNetworkRetry },
+    requireCompleteHistory,
   );
 }
 
@@ -286,8 +287,9 @@ function retryBuildNetwork(argv: string[], options: { cwd?: string } = {}): Prom
   });
 }
 
-async function resolveRevision(requested: string): Promise<string> {
-  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote }, { run: command, ensureMirror });
+async function resolveRevision(requested: string, trackedBranch = false): Promise<string> {
+  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote,
+    trackedRef: trackedBranch || isRevisionPrefix(requested) ? `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` : undefined }, { run: command, ensureMirror });
 }
 
 async function mirrorEntry(revision: string, filename: string): Promise<boolean> {
@@ -869,9 +871,9 @@ function rehearsalRegistryMode(release: ViewerReleaseIdentity) {
   return viewerRegistryBackendMode(viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(release.container), "utf8")));
 }
 
-function handoffRows(release: ViewerReleaseIdentity) {
+function handoffRows(release: ViewerReleaseIdentity, selection: Parameters<typeof readCandidateHandoffRows>[2]) {
   const mode = rehearsalRegistryMode(release);
-  return readCandidateHandoffRows(stateDir, mode === "read" || mode === "sqlite");
+  return readCandidateHandoffRows(stateDir, mode === "read" || mode === "sqlite", selection);
 }
 
 interface LiveHandoffRecord {
@@ -898,7 +900,8 @@ async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise
     const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
     const authority = readHotStateAuthority(stateDir);
     const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
-    const report = candidateHandoffAdopted(record.census, handoffRows(candidate), (claimOwner, process) => {
+    const rows = handoffRows(candidate, { purpose: "adoption" });
+    const report = candidateHandoffAdopted(record.census, rows, (claimOwner, process) => {
       const claimant = structuredClaimIdentity(claimOwner);
       return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
         && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
@@ -1140,6 +1143,7 @@ async function verifyArtifactCandidate(
     artifactPerformance = {
       expected: true, revision: candidate.revision, tree, candidateImage: image.id,
       measuredImage: envelope.artifact.image.id, scenarioVersion: envelope.scenario.version, producerRunId: envelope.producer.runId,
+      notes: verdict.notes,
     };
   } catch (error) {
     const cause = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "the saved envelope is missing" : error instanceof Error ? error.message : "the saved envelope is invalid";
@@ -1820,7 +1824,7 @@ async function promoteTarget(
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
   if (candidate.artifactEvidence === true && !handoff) {
     if (current && releasesEqual(current, candidate)) throw new Error("live-work handoff census is missing after publication");
-    const census = current ? candidateHandoffCensus(handoffRows(current), process => processIdentityStatus(process) === "alive") : {};
+    const census = current ? candidateHandoffCensus(handoffRows(current, { purpose: "census" }), processIdentityStatus) : {};
     handoff = { revision: candidate.revision, census, fenced: false };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
@@ -1829,7 +1833,9 @@ async function promoteTarget(
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
   if (handoff && !handoff.fenced) {
-    const census = current ? candidateHandoffAtFence(handoff.census, handoffRows(current)) : handoff.census;
+    const census = current ? candidateHandoffAtFence(
+      handoff.census, handoffRows(current, { purpose: "census", includeCold: Object.keys(handoff.census) }), processIdentityStatus,
+    ) : handoff.census;
     writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
   }
   const { publication } = switchTarget(candidate, "activate", undefined, fence, phase);
@@ -1992,13 +1998,21 @@ async function main(): Promise<unknown> {
   adapterAction = String(action ?? "unknown");
   adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
-  reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
-  recoverInterruptedReleaseSwitch();
+  if (action !== "resolve-revision") {
+    reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
+    recoverInterruptedReleaseSwitch();
+  }
   if (action === "bootstrap-release") return runBootstrapRelease(input);
   const healthProbeCapability = typeof input.healthProbeCapability === "string"
     ? input.healthProbeCapability
     : undefined;
-  if (action === "resolve-revision") return { revision: await resolveRevision(String(input.revision ?? "")) };
+  if (action === "resolve-revision") {
+    try { return { revision: await resolveRevision(String(input.trackedRevision ?? input.revision ?? ""), input.trackedRevision !== undefined) }; }
+    catch (error) {
+      if (error instanceof DeploymentRevisionRefused) return { revisionRefused: error.message };
+      throw error;
+    }
+  }
   if (action === "build-candidate") {
     try { return await buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? "")); }
     catch (error) {

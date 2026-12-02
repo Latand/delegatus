@@ -58,7 +58,17 @@ if (process.argv.includes("--complete-pass")) fs.appendFileSync(path.join(direct
 const cache = new WorktreeSweepCache(path.join(directory, "cache.json"));
 const tree = path.join(directory, "tree");
 for await (const line of createInterface({ input: process.stdin })) {
-  const { mode, kind, env, deadline } = JSON.parse(line);
+  const { mode, kind, env, deadlineAt } = JSON.parse(line);
+  fs.appendFileSync(path.join(directory, "served-pids"), `${process.pid}\n`);
+  if (process.argv.includes("--kernel-kill") && kind === "attempt-temp") process.kill(process.pid, "SIGKILL");
+  // Touches far more than any test limit at once, between two memory samples.
+  if (process.argv.includes("--burst") && kind === "attempt-temp") Buffer.alloc(700 * 1024 ** 2, 1);
+  if (process.argv.includes("--grow") && kind === "attempt-temp") {
+    // Resident, touched memory above any small test cap; then wait to be ended.
+    fs.writeFileSync(path.join(directory, "grown"), String(process.pid));
+    const held = Array.from({ length: 24 }, () => Buffer.alloc(16 * 1024 ** 2, 7));
+    await new Promise(() => setInterval(() => held.length, 1000));
+  }
   if (mode === "on" && process.argv.includes("--hold-worktree")) {
     fs.writeFileSync(path.join(directory, "busy-pid"), String(process.pid));
     while (!fs.existsSync(path.join(directory, "release-worktree"))) await new Promise(resolve => setTimeout(resolve, 5));
@@ -82,7 +92,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (kind === "maintenance") {
     fs.appendFileSync(path.join(directory, "requests"), kind + "\n");
-    fs.writeFileSync(path.join(directory, "maintenance-deadline"), String(deadline));
+    fs.writeFileSync(path.join(directory, "maintenance-deadline"), String(deadlineAt));
     process.stdout.write(JSON.stringify({ report: { checked: 0, removed: 0 } }) + "\n"); continue;
   }
   if (kind === "attempt-temp") {

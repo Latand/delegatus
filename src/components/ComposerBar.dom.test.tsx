@@ -565,7 +565,7 @@ test("the open receipts list keeps the height its first row asked for; closed or
   flushSync(() => root.unmount());
 });
 
-test("on the phone the open list's room is paid for by the queue panel and the staged strip down to a floor, and the floors go with the room", () => {
+test("on the phone the open list's room is paid for by the queue panel down to a floor that goes with the room; the staged strip never yields below its tiles", () => {
   mobileViewport = true;
   const host = document.createElement("div");
   document.body.append(host);
@@ -574,7 +574,7 @@ test("on the phone the open list's room is paid for by the queue panel and the s
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} />));
   /* The queue panel keeps its header line, the strip its row of tiles. */
   expect(region()).toContain("[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]");
-  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-14");
+  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   /* The list's own floor keeps the first row's controls whole and 4 px of the
      card's closing under them (the desktop keeps the full 11), so the three
      floors in a 390 x 844 region leave its closing frame inside it. */
@@ -582,6 +582,9 @@ test("on the phone the open list's room is paid for by the queue panel and the s
   expect(wrapper().style.minHeight).toBe(`${142 - RECEIPTS_FIRST_ROW_CLOSING + RECEIPTS_FIRST_ROW_CLOSING_PHONE}px`);
   flushSync(() => root.render(<ReceiptsHarness minHeight={null} />));
   expect(region()).not.toContain("native-queue-panel");
+  /* A strip squeezed below its row of tiles shows a sliver of each picture
+     and no remove control, so its floor does not depend on the list. */
+  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   expect(wrapper().style.minHeight).toBe("");
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} hidden />));
   expect(region()).not.toContain("native-queue-panel");
@@ -602,7 +605,7 @@ test("on the desktop pane a line below the field gives the queue panel a floor o
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} refuse />));
   expect(region()).toContain("[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]");
   expect(region()).toContain("[&>[data-testid=native-queue-panel]]:max-h-[1.625rem]");
-  expect(region()).not.toContain("min-h-14");
+  expect(region()).not.toContain("[&>[data-testid=native-queue-panel]]:min-h-14");
   /* The list closed: the floor goes with the room. */
   flushSync(() => root.render(<ReceiptsHarness minHeight={null} refuse />));
   expect(region()).not.toContain("native-queue-panel");

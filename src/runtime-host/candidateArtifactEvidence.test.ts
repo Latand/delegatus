@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { binding, clean, passingArtifact, passingReport } from "./fixtures/candidateArtifactEvidence";
+import { binding, clean, passingArtifact, passingReport, publishedBoardRegression } from "./fixtures/candidateArtifactEvidence";
 import {
-  CANDIDATE_ARTIFACT_CHECK, CANDIDATE_ARTIFACT_LIMIT, CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactExternalId,
+  CANDIDATE_ARTIFACT_CHECK, CANDIDATE_ARTIFACT_LIMIT, CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactExternalId, candidateArtifactGitHub,
   candidateArtifactVerdict, expectedCandidateArtifactRepository, parseCandidateArtifactEvidence, readCandidateArtifactEvidence,
   type CandidateArtifactEvidence,
 } from "./candidateArtifactEvidence";
@@ -29,22 +29,32 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   evidence.final!.report.measurements!.eventLoop.maxMs = 420;
   evidence.attempts[0]!.timings![metric] = 420;
   evidence.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: 1, timings: { [metric]: 180 } };
-  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack a clean paired confirmation") });
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three clean paired measurements") });
   evidence.confirmation = { base: { timings: { [metric]: 200 }, load: clean }, candidate: { timings: { [metric]: 410 }, load: clean } };
+  const pair = [
+    { ...evidence.attempts[0]!, phase: "confirmation-base" as const, timings: { [metric]: 200 } },
+    { ...evidence.attempts[0]!, phase: "confirmation-candidate" as const, timings: { [metric]: 410 } },
+  ];
+  evidence.attempts.push(...pair);
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts.push(...structuredClone(pair), ...structuredClone(pair));
+  evidence.attempts[4]!.load = { ...clean, stealPercent: 20 };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts[4]!.load = clean;
+  evidence.attempts[3]!.timings = { "another metric": 100 };
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three") });
+  evidence.attempts[3]!.timings = { [metric]: 200 };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("artifact timing regression") });
-  evidence.confirmation.candidate.timings[metric] = 250;
-  expect(candidateArtifactVerdict(evidence, binding).state).toBe("pass");
   const noisy = { ...clean, stealPercent: 20 };
   evidence.final = { report: passingReport(noisy), load: noisy };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("CPU steal") });
 });
 
-function api(evidence: CandidateArtifactEvidence, workflow: object) {
-  return (async (url: string, options: RequestInit) => {
-    expect(options.redirect).toBe("error");
+function api(evidence: CandidateArtifactEvidence, workflow: object, checkConclusion = "success") {
+  return (async (url: string) => {
     expect(new URL(url).host).toBe("api.github.com");
     if (url.includes("/check-runs?")) return Response.json({ check_runs: [{
-      id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: "success",
+      id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: checkConclusion,
       app: { id: 15368 }, head_sha: binding.revision, output: { text: JSON.stringify(evidence) },
       external_id: candidateArtifactExternalId(evidence.producer),
     }] });
@@ -53,10 +63,121 @@ function api(evidence: CandidateArtifactEvidence, workflow: object) {
   }) as typeof fetch;
 }
 
+const successfulRun = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
+  path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
+
+const failedRun = { ...successfulRun, conclusion: "failure" };
+
+test("a published timing-only refusal with a 9% overrun passes with a note on fetch and replay", async () => {
+  const evidence = publishedBoardRegression();
+  const fetched = await readCandidateArtifactEvidence("example/repo", binding, api(evidence, failedRun, "failure"));
+  expect(fetched).toMatchObject({ state: "pass", evidence, notes: expect.arrayContaining(evidence.comparison.regressions) });
+  if (fetched.state === "pass") {
+    const saved = parseCandidateArtifactEvidence(JSON.stringify(fetched.evidence));
+    expect(candidateArtifactVerdict(saved, binding)).toEqual(fetched);
+  }
+});
+
+test("a published perceptible doubling requires three clean pairs and refuses when reproduced", async () => {
+  for (const [pairs, cause] of [[1, "lack three clean paired measurements"], [3, "artifact timing regression"]] as const) {
+    const evidence = publishedBoardRegression(33_772, 34_890, pairs);
+    expect(await readCandidateArtifactEvidence("example/repo", binding, api(evidence, failedRun, "failure")))
+      .toMatchObject({ state: "refused", detail: expect.stringContaining(cause) });
+  }
+});
+
+test("reconsidering a published timing refusal requires its producer and supporting readings", async () => {
+  const evidence = publishedBoardRegression();
+  const read = (workflow = failedRun, conclusion = "failure") =>
+    readCandidateArtifactEvidence("example/repo", binding, api(evidence, workflow, conclusion));
+  expect(await read({ ...failedRun, run_attempt: 1 })).toMatchObject({ state: "refused", detail: expect.stringContaining("unexpected producer") });
+  expect(await read({ ...failedRun, conclusion: "cancelled" })).toMatchObject({ state: "refused" });
+  expect(await read(failedRun, "success")).toMatchObject({ state: "refused" });
+  const timingDetail = evidence.detail;
+  evidence.detail = "a separate scenario check failed";
+  expect(await read()).toMatchObject({ state: "refused", detail: expect.stringContaining(evidence.detail) });
+  evidence.detail = timingDetail;
+  evidence.comparison.regressions[0]!.base = 16_000;
+  expect(await read()).toMatchObject({ state: "refused" });
+  evidence.comparison.regressions[0]!.base = 16_886;
+  evidence.attempts[2]!.breaches = [{ kind: "state", text: "a scope request failed" }];
+  expect(await read()).toMatchObject({ state: "refused", detail: expect.stringContaining("a scope request failed") });
+});
+
+test("a renamed repository yields the same artifact evidence verdict", async () => {
+  const reply = api(passingArtifact(), successfulRun);
+  const fetcher = (async (url: string, options: RequestInit) => {
+    const { pathname, search } = new URL(url);
+    if (pathname.startsWith("/repos/example/old-repo/")) {
+      if (options.redirect === "error") throw new TypeError("redirect disallowed by fetch");
+      return new Response(null, { status: 301, headers: {
+        location: pathname.replace("/repos/example/old-repo/", "/repositories/123/") + search,
+      } });
+    }
+    expect(pathname).toMatch(/^\/(repos\/example\/new-repo|repositories\/123)\//);
+    return reply(url, options);
+  }) as typeof fetch;
+  const current = await readCandidateArtifactEvidence("example/new-repo", binding, fetcher);
+  expect(current.state).toBe("pass");
+  expect(await readCandidateArtifactEvidence("example/old-repo", binding, fetcher)).toEqual(current);
+});
+
+test.each([
+  [301, "https://example.invalid/repositories/123"],
+  [301, "http://api.github.com/repositories/123"],
+  [301, "https://api.github.com:444/repositories/123"],
+  [301, "https://example:@api.github.com/repositories/123"],
+  [301, ""],
+  [301, "https://["],
+  [302, "/repositories/123"],
+  [303, "/repositories/123"],
+] as const)("refuses artifact redirect %i to %s without another request", async (status, location) => {
+  const calls: string[] = [];
+  const fetcher = (async (url: string) => {
+    calls.push(url);
+    return new Response(null, { status, headers: location ? { location } : undefined });
+  }) as typeof fetch;
+  expect(await readCandidateArtifactEvidence("example/old-repo", binding, fetcher)).toEqual({
+    state: "unavailable", detail: "artifact evidence unavailable (GitHub read failed); retry the deployment",
+  });
+  expect(calls).toHaveLength(1);
+});
+
+test.each([404, 301])("shares headers and one deadline across at most three redirects (fourth response: %i)", async finalStatus => {
+  const statuses = [301, 307, 308, finalStatus];
+  const requests: RequestInit[] = [];
+  const fetcher = (async (_url: string, options: RequestInit) => {
+    const status = statuses[requests.length] ?? 200;
+    requests.push(options);
+    return new Response("{}", { status, headers: { location: `/repositories/${requests.length}` } });
+  }) as typeof fetch;
+  await expect(candidateArtifactGitHub(fetcher, "example/old-repo", "/check-runs", "fixture"))
+    .rejects.toThrow(finalStatus === 301 ? "GitHub artifact redirect refused" : "GitHub HTTP 404");
+  expect(requests).toHaveLength(4);
+  expect(requests[0]?.signal).toBeInstanceOf(AbortSignal);
+  for (const request of requests) {
+    expect(request.redirect).toBe("manual");
+    expect(request.signal).toBe(requests[0]?.signal);
+    expect(new Headers(request.headers).get("authorization")).toBe("Bearer fixture");
+  }
+});
+
+test("publishing an artifact check still refuses redirects", async () => {
+  const requests: RequestInit[] = [];
+  const fetcher = (async (_url: string, options: RequestInit) => {
+    requests.push(options);
+    if (options.redirect === "error") throw new TypeError("redirect disallowed by fetch");
+    return new Response(null, { status: 307, headers: { location: "/repositories/123/check-runs" } });
+  }) as typeof fetch;
+  await expect(candidateArtifactGitHub(fetcher, "example/old-repo", "/check-runs", "fixture", {}))
+    .rejects.toThrow("redirect disallowed by fetch");
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.method).toBe("POST");
+});
+
 test("the check is correlated with the exact successful trusted workflow attempt", async () => {
   const evidence = passingArtifact();
-  const run = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
-    path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
+  const run = successfulRun;
   const read = (input: object) => readCandidateArtifactEvidence("example/repo", binding, api(evidence, input));
   expect((await read(run)).state).toBe("pass");
   expect((await read({ ...run, status: "in_progress" })).state).toBe("pending");

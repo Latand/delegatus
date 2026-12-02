@@ -1,3 +1,6 @@
+import { legatusMessageReceipt, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
+import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
 import { existingTeamStore } from "@/lib/team/store";
@@ -17,7 +20,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
-import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { previewAgentMemoryCap, PIPELINE_MEMORY_DEFAULT_ROLE } from "@/lib/runtime/agentMemorySettings";
 import { readSelf } from "@/lib/links/self";
 import { readFileConfirmationLink } from "@/lib/telegram/bot/fileConfirmationContract";
@@ -36,6 +39,12 @@ import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/histo
 import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
+import { PrototypeError } from "@/lib/prototypeReview/input";
+import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
+import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
+import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
+import type { DecidePrototypeInput, PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import { setFormDeadlineBinding } from "./formDeadlineTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -50,6 +59,8 @@ import { namedProjectDirectory, resolveNamedProject, ProjectNameRefusal, type Na
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
+import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -121,7 +132,7 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, readExistingPrototypeDismissals, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -160,11 +171,12 @@ import { BRIDGE_REPORT_COMPLETE_MAX_BYTES, isBridgeReportClass, isBridgeReportOu
 import { bridgeReportComplete, findBridgeReport, recordBridgeReportTelegram, scopedReportId } from "@/lib/bridge/store";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { EMPTY_DENY_LIST, type PublicDenyList } from "@/lib/bridge/publicSafe";
-import { ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalForm, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
-import { delegatusIssueRepository, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
+import { delegatedIssueRepository, legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
+import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
+import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
-import { ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
-import { claimIssueReportPublication, markIssueReportShown, readIssueReportPreview, recordIssueReportPreview, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
+import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
+import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportWasShown, readIssueReportPreview, readIssueReportText, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
 import { ForgeAppWriteRefused } from "@/lib/forge/appWrite";
 import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
@@ -178,7 +190,7 @@ import { agentRecordAuthors, agentRecordPartAuthors, type AgentRecordAuthor } fr
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
-import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
 import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
@@ -191,6 +203,8 @@ import {
   writeSeatTickSettings,
   type SeatTickNoteLineEdits,
   type SeatTickSettings,
+  legatusSettingsActor,
+  seatTickDefaultInterval,
   type SeatTickSettingsActor,
   type SeatTickSettingsChange,
 } from "@/lib/monitor/seatTickSettings";
@@ -205,6 +219,8 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
 import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
 import { statePath } from "@/lib/configDir";
+import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
@@ -216,8 +232,8 @@ import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import { leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat, leaveLessonForConversation, lessonRequestForReport } from "@/lib/memory/roleStage";
 import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
-import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
-import { renderReportAsync, scrubIssueReportAsync } from "@/lib/memory/privacy";
+import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
+import { RoleMemoryChanged, renderReportAsync, scrubIssueReportAsync } from "@/lib/memory/privacy";
 import { continueReviewActorRefusal, createPipelineFromRequest, legacyReviewActorRefusal, decisionAnswerActorRefusal, getPipeline as getPipelineRecord, getPipelines, patchPipeline, reportStageCompletion, stageGuardShapeError, type PipelineMutationResult, type StageCompletionRequest } from "@/lib/pipelines/engine";
 import { latestOperationalPipelineAttempt, latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -655,6 +671,11 @@ async function postViewerControl(
   if (deployment && ["deploy_not_green", "deploy_attempt_superseded"].includes(String(result.code)) && result.outcome === "not-executed" && response.status === 409) {
     throw new McpUnadmittedRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
+    });
+  }
+  if (deployment && response.status === 422 && result.code === "deploy_revision_refused" && result.outcome === "not-executed") {
+    throw new McpToolRefusal(controlFailureMessage(response.status, result.error), {
+      code: result.code, outcome: "not-executed", evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false,
     });
   }
   if (deployment && uncertainPriorPost && !response.ok) {
@@ -2045,7 +2066,7 @@ async function sendMessage(
       ...(orchestratorRelayProject && context?.binding?.sendPayload?.requesterRequestId
         ? { requesterRequestId: context.binding.sendPayload.requesterRequestId } : {}),
     };
-    outcome = await withNativeRelayHandoff(body, orchestratorRelayProject ? nativeOrchestratorRelayCaller() : null,
+    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject),
       headers => dispatchControl(control)(orchestratorRelayProject ? "/api/orchestrator/message" : "/api/conversation-host", body,
         { ...callerCapabilityHeaders(), ...headers }));
   } catch (error) {
@@ -2126,7 +2147,8 @@ function sendAcceptance(outcome: Record<string, unknown>) {
  */
 async function messageReceipt(args: McpToolArgs): Promise<McpToolPayload> {
   const operationId = required(args, "operationId");
-  const receipt = operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
+  const receipt = operationId.startsWith("agenda_") ? legatusMessageReceipt(operationId)
+    : operationId.startsWith("seatmsg_") ? seatMessageReceipt(operationId) : await resolveSendReceipt(operationId);
   if (!receipt) {
     throw new McpToolRefusal(
       "No accepted send is recorded under that operationId. Copy operationId from the send acknowledgement; launchId, pipelineId and clientRequestId belong to other receipt families. For uncertain sends recover with the original send tool, key and arguments; a missing receipt does not prove that the send had no effect.",
@@ -2236,23 +2258,48 @@ async function issueReportDenyList(control: ViewerControlDependencies | null, de
   }
 }
 
+/** Capture before reading names and compare inside decision or claim admission.
+ * Accounts, project names and seats can also be served by pre-import JSON. */
+function issueReportSourceRevision(dependencies: ViewerMcpDomainDependencies): string | null {
+  const lessons = storedLessonRevision();
+  if (dependencies.publicDenyList) {
+    const own = (dependencies.viewerProjects?.() ?? viewerOwnProjects())[0] ?? null;
+    try { return JSON.stringify([lessons, dependencies.publicDenyList(own)]); }
+    catch { return null; }
+  }
+  const database = statePath("state.sqlite");
+  const collections = readStateCollectionRevisions(database, ["accounts", "project_aliases", "project_remotes", "worktree_recovery", "orchestrator_seats"]);
+  const files = ["claude-accounts.json", "codex-accounts.json", "copilot-accounts.json", "project-aliases.json",
+    "project-remotes.json", "orchestrator-seats.json", "telegram/bot.sqlite", "telegram/bot.sqlite-wal"];
+  const versions = files.map(file => {
+    const stat = fs.statSync(statePath(file), { bigint: true, throwIfNoEntry: false });
+    return stat ? [stat.dev, stat.ino, stat.ctimeNs, stat.size].join("/") : null;
+  });
+  return JSON.stringify([lessons, databaseFileIdentity(database), [...collections], versions, os.hostname(), os.homedir(), os.userInfo().username]);
+}
+
+function issueReportTarget(dependencies: ViewerMcpDomainDependencies) {
+  return dependencies.issueReportRepository ? dependencies.issueReportRepository() : delegatusIssueRepository(viewerPackageManifest.repository.url);
+}
+
+async function collectIssueReportHints(report: { title: string; body: string }, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies) {
+  let deny = EMPTY_DENY_LIST;
+  const hintWarnings: string[] = [];
+  try { deny = await issueReportDenyList(control, dependencies); }
+  catch { hintWarnings.push("Known-name hints are unavailable; review names and identities yourself."); }
+  for (const part of ["title", "body"] as const) {
+    for (const hint of publicationLanguageHints(part, report[part])) hintWarnings.push(`Publication language hint: ${part} line ${hint.line} uses another script; write public GitHub prose in English.`);
+  }
+  return { hints: await scrubIssueReportAsync(report, deny), hintWarnings };
+}
+
 /** Advisory hints and an agent judgment accompany the exact report text.
     Approval remains bound to that text's digest and the operator's conversation. */
-async function issueReportTool(args: McpToolArgs, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
+async function issueReportTool(args: McpToolArgs, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const action = text(args.action);
   const caller = attributionOf(dependencies);
   const directory = dependencies.issueReportsDir?.();
   const refuse = (message: string, code: string, extra: McpToolPayload = {}) => new McpToolRefusal(message, { code, status: 400, retryable: false, ...extra });
-  const collectHints = async (report: { title: string; body: string }) => {
-    let deny = EMPTY_DENY_LIST;
-    const hintWarnings: string[] = [];
-    try { deny = await issueReportDenyList(control, dependencies); }
-    catch { hintWarnings.push("Known-name hints are unavailable; review names and identities yourself."); }
-    for (const part of ["title", "body"] as const) {
-      for (const hint of publicationLanguageHints(part, report[part])) hintWarnings.push(`Publication language hint: ${part} line ${hint.line} uses another script; write public GitHub prose in English.`);
-    }
-    return { hints: await scrubIssueReportAsync(report, deny), hintWarnings };
-  };
   /* The preview's own lines follow the operator's interface language, English while none is known. */
   const previewLanguage = (dependencies.operatorLocale ? dependencies.operatorLocale() : operatorLocale()) ?? "en";
   const view = (preview: IssueReportPreview): McpToolPayload => ({
@@ -2272,26 +2319,31 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     if (!title || !body) throw refuse("a report needs a title and a body", "issue_report_invalid");
     if (/[\r\n]/.test(title) || title.length > ISSUE_REPORT_MAX_TITLE_CHARS) throw refuse(`the title is one line of at most ${ISSUE_REPORT_MAX_TITLE_CHARS} characters`, "issue_report_invalid", { field: "title" });
     if (body.length > ISSUE_REPORT_MAX_BODY_CHARS) throw refuse(`the body is at most ${ISSUE_REPORT_MAX_BODY_CHARS} characters`, "issue_report_invalid", { field: "body" });
-    const review = await collectHints({ title, body });
-    if (action === "hints") return {
-      ...review,
-      next: "Re-read the whole title and body yourself. A hint may be a false alarm; a clean result proves nothing. Rewrite private content and provide your own privacyJudgment with the preview.",
-    };
+    const review = await collectIssueReportHints({ title, body }, control, dependencies);
+    if (action === "hints") {
+      await waitForStateLock("issue-report.hints", () => retainIssueReportHints(issueReportDigest({ title, body }), review, directory));
+      return {
+        hintLocations: review.hints.map(reportHintLocation), hintWarnings: review.hintWarnings,
+        next: "Re-read the whole title and body yourself. A hint may be a false alarm; a clean result proves nothing. Rewrite private content and provide your own privacyJudgment with the preview.",
+      };
+    }
     const judgment = args.privacyJudgment as IssueReportPreview["privacyJudgment"];
     if (!judgment || !["assessment", "removed", "harmlessHints", "uncertainties"].every((field) => {
       const value = (judgment as unknown as Record<string, unknown>)[field];
       return typeof value === "string" && value.trim().length > 0 && value.length <= 3000;
     })) throw refuse("preview needs your privacyJudgment: assessment, removed, harmlessHints with reasons, and uncertainties", "issue_report_invalid", { field: "privacyJudgment" });
     const privacyJudgment = {
-      assessment: judgment.assessment, removed: judgment.removed,
+      disposition: judgment.disposition, assessment: judgment.assessment, removed: judgment.removed,
       harmlessHints: judgment.harmlessHints, uncertainties: judgment.uncertainties,
     };
-    const preview = recordIssueReportPreview({ title, body, privacyJudgment, ...review }, caller.conversationId, { directory });
+    const preview = await waitForStateLock("issue-report.preview", () => recordIssueReportPreview({ title, body, privacyJudgment, ...review }, caller.conversationId, { directory }));
     return {
       ...view(preview),
-      next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator decides last and may approve text with hints. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator reviews hinted reports. Under the installation’s issue-report policy, Legatus can explicitly approve a clean report for the Delegatus repository. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
+  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
+  const initialLegatus = action === "publish" && seat ? currentLegatusSeat(seat) : null;
   const givenDigest = text(args.digest);
   const resolvedDigest = await resolveIssueReportDigest(givenDigest ?? "", directory);
   if (resolvedDigest.kind === "ambiguous") throw refuse("digest is ambiguous; pass more characters", "short_id_ambiguous", { field: "digest", retryable: false, candidates: resolvedDigest.candidates });
@@ -2304,30 +2356,44 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       "issue_report_digest_mismatch", { status: 409 },
     );
   }
-  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
   if (action === "show") {
-    if (!stored.hints) Object.assign(stored, await collectHints(stored));
-    if (!seat) return view(stored);
+    if (!stored.hints) {
+      const review = await collectIssueReportHints(stored, control, dependencies);
+      await waitForStateLock("issue-report.hints", () => retainIssueReportHints(digest, review, directory));
+      Object.assign(stored, review);
+    }
+    const shown = seat ? markIssueReportShown(digest, seat, { directory }) : readIssueReportPreview(digest, directory);
+    const presented = { ...stored, ...shown };
+    if (!seat) return view(presented);
     return {
-      ...view({ ...(markIssueReportShown(digest, seat, { directory }) ?? stored), hints: stored.hints, hintWarnings: stored.hintWarnings }),
+      ...view(presented),
       approvalForm: { issueReport: resolvedDigest.reference ?? shortId(stored.digest) },
-      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person. A form taken on its recommendations, a set-aside question, «Other», a custom note or an agent's decision does not approve it. ${ISSUE_REPORT_RESPONSE_RULE}`,
+      next: `Put previewText in chat exactly as it is: it marks where the published text starts and ends, and carries privacyJudgment, the remaining hints and hintWarnings after it. The operator may approve text with hints. Ask once before publication with publish_prototype_review, omitting taskId, passing approvalForm.issueReport. An approval already given to a predecessor seat in this project's lineage carries over; publish it without asking again. Publication reads the newest such form asked by any lineage seat after the lineage first read this preview and needs its first option, the one naming this report, chosen by a person or by the designated Legatus under the issue-report policy. A privacy hint requires a person to decide. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
   if (action !== "publish") throw refuse("action is hints, preview, show or publish", "issue_report_invalid", { field: "action" });
   if (!seat) {
     throw refuse("only a designated orchestrator seat publishes a report, after the operator approved its preview in the project's seat lineage", "issue_report_publish_refused", { status: 403 });
   }
-  if (stored.state === "published" && stored.publication?.issueUrl) return { ...view(stored), published: true, replay: true };
-  const repository = dependencies.issueReportRepository ? dependencies.issueReportRepository() : delegatusIssueRepository(viewerPackageManifest.repository.url);
+  if (stored.state === "published" && stored.publication?.issueUrl) {
+    const { approvalPolicy, repository, issueUrl } = stored.publication;
+    if (approvalPolicy === "legatus-issue-report" && (!repository || !reportIssueUrl(issueUrl, repository))) {
+      throw refuse("The recorded issue URL differs from the approved destination. Verify the publication outcome.", "issue_report_outcome_unknown", { status: 409 });
+    }
+    return { ...view(stored), published: true, replay: true };
+  }
+  const repository = issueReportTarget(dependencies);
   if (!repository) throw refuse("this Delegatus install names no GitHub repository to file a report in", "issue_report_repository_unknown");
   const report = { title: stored.title, body: stored.body };
   /* An unsettled claim is settled only by finding the issue it may have
      filed. Not finding it proves nothing, so nothing is filed again. */
   const reconciled = async (claim: IssueReportPublication): Promise<McpToolPayload | null> => {
+    const delegated = claim.approvalPolicy === "legatus-issue-report";
+    const destination = claim.repository ?? (delegated ? null : repository);
+    if (!destination) return null;
     let issueUrl: string | null = null;
-    try { issueUrl = await (dependencies.issueReportFinder ?? issueReportFinder())(report, repository); } catch { /* Still unknown. */ }
-    if (!issueUrl) return null;
+    try { issueUrl = await (dependencies.issueReportFinder ?? issueReportFinder())(report, destination, delegated); } catch { /* Still unknown. */ }
+    if (!issueUrl || !reportIssueUrl(issueUrl, destination)) return null;
     settleIssueReportPublication(digest, { ...claim, publishedAt: new Date().toISOString(), issueUrl }, directory);
     return { ...view(readIssueReportPreview(digest, directory) ?? stored), issueUrl, published: true, reconciled: true };
   };
@@ -2350,14 +2416,17 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   if (!shownAt) {
     throw refuse("read this preview back with action show and show the operator that exact text before you publish it", "issue_report_not_shown", { status: 409 });
   }
-  /* The operator's answer is the newest approval form of this preview any
-     lineage seat asked after its first reading. Hints never govern publication,
-     and nothing asynchronous runs between this check and the claim. */
-  const form = loadSeatRounds(project)
+  /* A later form or amendment takes precedence throughout the seat lineage. */
+  const latestForm = () => loadSeatRounds(project)
     .filter((round) => round.taskId === null && lineage.has(round.source.conversationId ?? "")
       && Date.parse(round.createdAt) >= Date.parse(shownAt) && issueReportFormLanguage(round, stored) !== null)
     .at(-1);
-  const approved = form?.decision && issueReportDecisionApproves(form.decision) ? form.decision : null;
+  const form = latestForm();
+  const decision = form?.decision;
+  const author = decision?.decidedBy;
+  const delegated = author?.kind === "legatus" && decision?.issueReportApproval;
+  const approved = decision && (issueReportDecisionApproves(decision) || (delegated && !decision.skipped && !decision.rejected
+    && !decision.recommendedWithReservation && explicitIssueReportApproval(decision.answers))) ? decision : null;
   if (!form || !approved) {
     const reason = !form ? "no_form" : !form.decision ? "not_answered" : "not_an_approval";
     const label = issueReportApprovalReplies(digest)[previewLanguage];
@@ -2371,18 +2440,102 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
         uk: `Нічого не опубліковано: оператор ще не відповів на форму рішення ${form?.id}.`,
       },
       not_an_approval: {
-        en: `Nothing was published: the answer to decision form ${form?.id} does not approve this report. Only the option «${shortenHashesInText(label)}», chosen by a person, approves it; a form taken on its recommendations, «Other», a custom note or an agent's decision does not.`,
-        uk: `Нічого не опубліковано: відповідь на форму рішення ${form?.id} не схвалює цей звіт. Схвалює лише варіант «${shortenHashesInText(label)}», обраний людиною; рекомендації за замовчуванням, «Інше», власна примітка чи рішення агента не схвалюють.`,
+        en: `Nothing was published: the answer to decision form ${form?.id} does not approve this report. Explicitly choose «${shortenHashesInText(label)}» to approve this text. A declined or hinted report requires the operator.`,
+        uk: `Нічого не опубліковано: відповідь на форму рішення ${form?.id} не схвалює цей звіт. Для схвалення цього тексту явно оберіть «${shortenHashesInText(label)}». Звіт із зауваженнями або попередньою відмовою потребує рішення оператора.`,
       },
     }[reason];
     throw refuse(explanation[previewLanguage], "issue_report_approval_required", { status: 403, reason, ...(form ? { reviewId: form.id } : {}) });
   }
   const claim: IssueReportPublication = {
+    approvedBy: author?.kind === "agent" ? undefined : author, textHash: digest, repository,
+    approvalPolicy: delegated ? "legatus-issue-report" : "operator-form",
+    ...(delegated ? { policyRevision: delegated.policyRevision } : {}),
     by: seat, approval: form.questions![0]!.options[0]!.label, reviewId: form.id, approvedAt: approved.at, startedAt: new Date().toISOString(),
   };
   /* The claim is the one moment a preview turns into a publication. Of any
      number of seats and processes publishing one digest, one creates it. */
-  if (!claimIssueReportPublication(digest, claim, directory)) {
+  const operatorRequired = () => refuse("This report requires operator approval. Show the current preview and have the operator decide the form.",
+    "issue_report_approval_required", { status: 403, reviewId: form.id });
+  const permitsPublication = await waitForStateLock("issue-report.consent", () => issueReportConsent(digest, directory));
+  const takeClaim = (validate?: (round: PrototypeReviewRound) => "publish" | "operator-review",
+    assertSources?: () => void) => mutateSeatRound(form.id, current => {
+    context?.assertCaller?.();
+    context?.signal?.throwIfAborted();
+    if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
+      || !permitsPublication(!!delegated)) throw operatorRequired();
+    const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
+    const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
+    if (delegated || legatusPublisher || current.priorDelegatedReport) {
+      if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
+      const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
+      const active = project && orchestratorSeatFor(project).active;
+      if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
+        || publisher.kind !== "manager" || publisher.via || publisher.conversationId !== seat || publisher.role !== caller.role) throw operatorRequired();
+      if (legatusPublisher) {
+        const currentSeat = authorizedReportLegatus(dependencies, seat);
+        if (!initialLegatus || !currentSeat || currentSeat.project !== initialLegatus.project
+          || currentSeat.seatEpoch !== initialLegatus.seatEpoch) throw operatorRequired();
+      }
+      if (!delegated && !current.decision.reportOperatorProof) throw operatorRequired();
+    }
+    if (validate?.(current) === "operator-review") {
+      // Reuse the answered round. A concurrent retry sees it waiting, and a
+      // later human answer has a distinct delivery revision and message key.
+      if (readIssueReportPreview(digest, directory)?.state !== "preview") return false;
+      current.priorDelegatedReport = { at: current.decision.at, revision: current.decision.revision ?? 1 };
+      delete current.decision;
+      return "operator-review" as const;
+    }
+    assertSources?.();
+    if (!claimIssueReportPublication(digest, claim, directory)) return false;
+    try {
+      // File-backed names and Telegram can commit while the claim is created.
+      assertSources?.();
+    } catch (error) {
+      releaseIssueReportPublication(digest, directory);
+      throw error;
+    }
+    return true;
+  });
+
+  let claimed: boolean | "operator-review";
+  if (delegated && author?.kind === "legatus") {
+    const validate = (current: PrototypeReviewRound): "publish" | "operator-review" => {
+      if (current.decision?.decidedBy?.kind !== "legatus" || current.decision.decidedBy.conversationId !== author.conversationId
+        || delegated.digest !== digest || delegated.repository !== repository.toLowerCase()) throw operatorRequired();
+      const preview = readIssueReportText(digest, directory);
+      if (!preview) throw operatorRequired();
+      if (preview.hints?.length || preview.hintWarnings?.length) return "operator-review";
+      const legatus = authorizedReportLegatus(dependencies, author.conversationId);
+      if (!legatus || !legatusSeatProjectAccess(legatus)(current.project)
+        || !issueReportWasShown(digest, author.conversationId, directory)
+        || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))) throw operatorRequired();
+      return "publish";
+    };
+    // Amendments and stored lessons share the seat round's SQLite writer.
+    // Scan outside it, then retry from fresh sources if admission outlived the scan.
+    const attemptClaim = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const revision = issueReportSourceRevision(dependencies);
+        const hints = await collectIssueReportHints(report, control, dependencies);
+        if (hints.hints.length || hints.hintWarnings.length) {
+          await waitForStateLock("issue-report.hints", () => retainIssueReportHints(digest, hints, directory));
+        }
+        try {
+          return await waitForStateLock("issue-report.publish", () => withLegatusDecisionSetting(() =>
+            withIssueReportReview(digest, directory, () => takeClaim(validate, () => {
+              if (!revision || issueReportSourceRevision(dependencies) !== revision) throw new RoleMemoryChanged();
+            }))), { signal: context?.signal });
+        } catch (error) {
+          if (!(error instanceof RoleMemoryChanged)) throw error;
+        }
+      }
+      throw operatorRequired();
+    };
+    claimed = await attemptClaim();
+  } else claimed = await waitForStateLock("issue-report.publish", () => takeClaim(), { signal: context?.signal });
+  if (claimed === "operator-review") throw operatorRequired();
+  if (!claimed) {
     const current = readIssueReportPreview(digest, directory);
     if (current?.state === "published" && current.publication?.issueUrl) return { ...view(current), published: true, replay: true };
     throw refuse(outcomeUnknown, "issue_report_outcome_unknown", { status: 409 });
@@ -2390,6 +2543,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   let issueUrl: string;
   try {
     issueUrl = await (dependencies.issueReportPublisher ?? issueReportPublisher())(report, repository);
+    if (!reportIssueUrl(issueUrl, repository)) throw new Error("The returned issue URL differs from the approved destination");
   } catch (error) {
     const failure = error as { code?: unknown; message?: unknown };
     /* Two failures prove no issue exists: the App credential refused before
@@ -4167,11 +4321,12 @@ async function deployExactSha(
   const requestedRevision = required(args, "revision");
   if (!/^[0-9a-f]{7,40}$/i.test(requestedRevision)) throw new Error("revision must be a commit SHA or prefix of at least 7 characters");
   const actor = deployAuthority(dependencies, requestedRevision);
-  // Send the approved full SHA even when the caller supplied an accepted prefix.
-  const revision = actor.launchId ? actor.approvedRevision : requestedRevision;
+  const revision = requestedRevision.toLowerCase();
+  const target = { trackedRevision: revision, ...(actor.launchId ? { approvedRevision: actor.approvedRevision } : {}) };
   const assertActor = () => {
     const current = deployAuthority(dependencies, requestedRevision);
-    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId) {
+    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId
+      || (current.launchId && actor.launchId && current.approvedRevision !== actor.approvedRevision)) {
       if (actor.launchId) refuseDeployerGrant("retired");
       throw new McpToolRefusal("the designated deploy seat changed", { code: "deploy_caller_not_designated", retryable: false });
     }
@@ -4180,9 +4335,11 @@ async function deployExactSha(
   const idempotencyKey = requestId(args);
   const pending = { conversationId: actor.conversationId, project: actor.project,
     ...(actor.launchId ? { launchId: actor.launchId, grantedBy: actor.grantedBy } : {}),
-    revision: revision.toLowerCase(), requestedAt: new Date().toISOString(), idempotencyKey };
+    revision: actor.launchId ? actor.approvedRevision : revision, requestedAt: new Date().toISOString(), idempotencyKey };
+  const matchesRequest = (resolved: string) => resolved.toLowerCase().startsWith(revision)
+    && (!actor.launchId || resolved.toLowerCase() === actor.approvedRevision);
   const knownAccepted = callContext.priorAcceptedDeployment
-    && callContext.priorAcceptedDeployment.revision.toLowerCase().startsWith(revision.toLowerCase())
+    && matchesRequest(callContext.priorAcceptedDeployment.revision)
     ? { state: "accepted", ...callContext.priorAcceptedDeployment, replayed: true } : null;
   try {
     await (dependencies.beginSeatDeployment ?? beginSeatDeployment)(pending, assertActor);
@@ -4231,8 +4388,9 @@ async function deployExactSha(
         const found = await Promise.race([lookup, timeout]);
         if (Date.now() < lookupDeadlineAt && found && found.idempotencyKey === idempotencyKey
           && typeof found.deploymentId === "string" && found.deploymentId
-          && typeof found.revision === "string" && found.revision.toLowerCase().startsWith(revision.toLowerCase())
-          && typeof found.requestedRevision === "string" && found.requestedRevision.toLowerCase() === revision.toLowerCase()) {
+          && typeof found.revision === "string" && matchesRequest(found.revision)
+          && typeof found.requestedRevision === "string" && (found.requestedRevision.toLowerCase() === revision
+            || (actor.launchId && found.requestedRevision === actor.approvedRevision))) {
           recoveredReceipt = { state: "accepted", deploymentId: found.deploymentId,
             revision: found.revision, replayed: true };
         }
@@ -4266,7 +4424,7 @@ async function deployExactSha(
     if (!priorAdmission) return null;
     assertSettlementActor();
     if (priorAdmission.conversationId !== actor.conversationId || priorAdmission.project !== actor.project || priorAdmission.launchId !== actor.launchId
-      || !priorAdmission.revision.toLowerCase().startsWith(revision.toLowerCase())) {
+      || !matchesRequest(priorAdmission.revision)) {
       throw new McpToolRefusal("the deployment request key is attributed to a different caller or revision", {
         code: "deploy_request_key_conflict", retryable: false,
       });
@@ -4308,7 +4466,7 @@ async function deployExactSha(
       }
       dispatchStarted = true;
     } } : undefined;
-    receipt = await control.post("/api/runtime/deployments", { revision, idempotencyKey }, undefined, dispatchContext);
+    receipt = await control.post("/api/runtime/deployments", { ...target, idempotencyKey }, undefined, dispatchContext);
   } catch (error) {
     if (error instanceof McpToolRefusal || error instanceof ProactiveExecutionFenced) {
       await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
@@ -4330,8 +4488,11 @@ async function deployExactSha(
       }
     }
   }
+  if (actor.launchId && receipt.state === "accepted" && (typeof receipt.revision !== "string" || !matchesRequest(receipt.revision))) {
+    refuseDeployerGrant("revision");
+  }
   const matchingBusy = receipt.state === "busy" && typeof receipt.revision === "string"
-    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase().startsWith(revision.toLowerCase());
+    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase() === revision.toLowerCase();
   if (matchingBusy) receipt = { ...receipt, state: "accepted" };
   if (receipt.state === "busy" || receipt.state === "refused") {
     await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
@@ -5104,8 +5265,16 @@ function orchestratorDispatchRefusal(error: unknown): McpDispatchNotExecutedErro
 /** Resolve names through the directory shared with voice and transcript search. */
 function resolveOrchestratorToolProject(named: string, dependencies: ViewerMcpDomainDependencies, requireActiveSeat = true): string {
   try {
+    if (isLegatusProject(named)) {
+      if (named === localLegatusProject() && (!requireActiveSeat || orchestratorSeatFor(named).active)) return named;
+      throw new ProjectNameRefusal("unknown service project or seat", { code: "project_not_found" });
+    }
     recordSeatProjectSuccessions(seatLaunchCwd, true);
-    return resolveNamedProject(named, namedProjectDirectory(dependencies), requireActiveSeat);
+    const project = resolveNamedProject(named, namedProjectDirectory(dependencies), requireActiveSeat);
+    const legatus = currentLegatusSeat(attributionOf(dependencies).conversationId);
+    if (legatus?.workspace && !workspacePrincipalAllows(legatus.workspace, project))
+      throw new McpToolRefusal("Legatus cannot reach a project outside its member's workspaces", { code: "project_scope_refused", status: 403, retryable: false });
+    return project;
   }
   catch (error) {
     if (error instanceof ProjectNameRefusal) throw new McpToolRefusal(error.message, error.details);
@@ -5439,8 +5608,10 @@ function seatTickCaller(dependencies: ViewerMcpDomainDependencies) {
     ? (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), attribution.conversationId))
       .find(candidate => candidate.conversationId === attribution.conversationId)
     : undefined;
-  const callerProject = callerSeat?.project ?? (dependencies.callerProject ? dependencies.callerProject() : productionCallerProject());
-  return { attribution, callerSeat, callerProject };
+  const legatus = attribution.via ? null : legatusSettingsActor(attribution.conversationId);
+  const callerProject = legatus?.project ?? callerSeat?.project
+    ?? (dependencies.callerProject ? dependencies.callerProject() : productionCallerProject());
+  return { attribution, callerSeat, callerProject, legatus };
 }
 
 /**
@@ -5484,8 +5655,9 @@ function seatTickCaller(dependencies: ViewerMcpDomainDependencies) {
  */
 async function seatTickSettingsTool(args: McpToolArgs, project: string, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
   throwIfCallEnded(context);
-  const { attribution, callerSeat, callerProject } = seatTickCaller(dependencies);
+  const { attribution, callerSeat, callerProject, legatus } = seatTickCaller(dependencies);
   if (args.pipelineStageRuntime !== undefined) {
+    if (legatus && legatus.project !== project && args.pipelineStageRuntime !== null) throw new Error("Legatus can change another seat’s wake interval and on/off setting");
     const runtimeActor = projectRuntimeAuthority({ ...args, project }, dependencies);
     const extra = Object.keys(args).filter(key => !["project", "pipelineStageRuntime", "clientRequestId", "verbose", "full", "nativeCallerProof"].includes(key));
     if (extra.length) throw new Error("change pipelineStageRuntime separately from seat tick settings");
@@ -5550,7 +5722,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   let replacedInherited: import("@/lib/monitor/seatTickInstructions").SeatTickInstructionLine[] | undefined;
   if (Object.keys(change).length > 0) {
     const activeSeat = own === project ? designatedSeat : null;
-    const actor: SeatTickSettingsActor = {
+    const actor: SeatTickSettingsActor = legatus ?? {
       kind: attribution.kind,
       conversationId: attribution.conversationId,
       project: own,
@@ -5567,7 +5739,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     // A temporarily unavailable manager grant cannot make a recorded seat's
     // words operator-authored. The designation still proves its authorship.
     let instructionActor = actor;
-    if (attribution.kind === "gateway" || attribution.kind === "manager") {
+    if (!legatus && (attribution.kind === "gateway" || attribution.kind === "manager")) {
       const designatedWriter = writerSeat;
       if (designatedWriter) {
         instructionActor = { ...actor, kind: "manager", project: canonicalOrchestratorProject(designatedWriter.project), seatEpoch: designatedWriter.seatEpoch };
@@ -5621,6 +5793,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   const curationRead = changed && !verbose ? null : await readSeatCuration(project, settings, readSettings, context);
   if (curationRead) settings = curationRead.settings;
   const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, ...settingsWithoutPrompt } = settings;
+  if (!verbose) delete settingsWithoutPrompt.legatusScheduleHistory;
   delete settingsWithoutPrompt.maintenance;
   delete settingsWithoutPrompt.curation;
   delete settingsWithoutPrompt.autoRotate;
@@ -5702,7 +5875,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     ...(verbose || curation.partial || settings.curation || curation.lastRun || curation.live || curation.runsError ? { curation } : {}),
     maintenance: boardMaintenanceAnswer(project, effective, { verbose }),
     ...(typeof args.problemId === "string" ? { problem: readMemoryProblem(project, args.problemId) } : {}),
-    defaultWakeIntervalMinutes: Math.round(SEAT_TICK_WAKE_INTERVAL_MS / 60_000),
+    defaultWakeIntervalMinutes: Math.round(seatTickDefaultInterval(project, SEAT_TICK_WAKE_INTERVAL_MS) / 60_000),
     /* Why the tick is mute, when it is (#1746). A seat that is enabled, on a
        twenty-minute interval and receiving nothing was reading a settings
        answer that said everything was fine: the fence lived in the accounting
@@ -6424,6 +6597,20 @@ async function sendMessageToOrchestrator(
   requiredMessageText(args);
   const key = requestId(args);
   const bound = context?.binding;
+  const relayCaller = attributionOf(dependencies);
+  const legatus = relayCaller.via ? null : currentLegatusSeat(relayCaller.conversationId);
+  if (legatus || bound?.sendPayload?.origin?.role === "legatus") {
+    const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
+    const body = { project, conversationId: bound?.target.identity, clientMessageId,
+      text: bound?.sendPayload?.text ?? requiredMessageText(args), urgent: args.urgent === true };
+    return withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(), headers =>
+      dispatchControl(control)("/api/orchestrator/message", body, { ...callerCapabilityHeaders(), ...headers })).catch(error => {
+      if (error instanceof McpDispatchVerdictError && error.details.admission === "refused") {
+        throw new McpDispatchNotExecutedError(error.message, error.details);
+      }
+      throw error;
+    });
+  }
   const machine = bound?.target.identity?.startsWith("machine:") ? bound.target.identity.slice(8) : text(args.machine);
   if (machine) {
     const link = resolveRemoteSeatMachine(machine, project, dependencies, !!bound?.target.identity?.startsWith("machine:"));
@@ -6465,6 +6652,9 @@ async function sendMessageToOrchestrator(
   let seat = orchestratorSeatFor(project).active;
   let recipient = bound ? bound.target.identity : seat?.conversationId;
   let created = false;
+  if (!recipient && isLegatusProject(project)) {
+    throw new McpDispatchNotExecutedError("Legatus has no designated seat");
+  }
   if (!recipient) {
     try {
       const outcome = await dispatchControl(control)("/api/orchestrator/seat", {
@@ -6800,6 +6990,13 @@ function boardAttribution(dependencies: ViewerMcpDomainDependencies): CallerAttr
 /** The authenticated designation remains the policy after name resolution. */
 function boardReadProject(requested: string, dependencies: ViewerMcpDomainDependencies): string {
   const caller = boardAttribution(dependencies);
+  const legatus = currentLegatusSeat(caller.conversationId);
+  if (legatus) {
+    if (legatus.workspace && !workspacePrincipalAllows(legatus.workspace, requested)) {
+      throw new McpToolRefusal("Legatus cannot read a project outside its member's reach", { code: "project_scope_refused", status: 403, retryable: false });
+    }
+    return requested || canonicalProject(legatus.project);
+  }
   if (caller.kind !== "manager" && caller.kind !== "gateway") return requested;
   const seat = caller.conversationId && (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), caller.conversationId))
     .find(candidate => candidate.conversationId === caller.conversationId);
@@ -8851,7 +9048,7 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request.", {
+  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
     code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
 }
@@ -8867,9 +9064,31 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
         project: typeof args.project === "string" ? args.project : liveOwnerRelayProject(attribution.conversationId),
         code: typeof details?.code === "string" ? details.code : null,
       }).catch(() => false);
+      // Refused before any write: the owner's next message can name the project.
+      // A project the target itself names wrongly is a settings fault, not a question.
+      const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
+        ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code).catch(() => null) : null;
+      // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
+      if (remembered?.replaced && error instanceof McpToolRefusal)
+        error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
     }
     throw error;
   }
+}
+
+/** An owner relay may name a project as the owner said it, in any spelling.
+ * Only one designated project fitting that name resolves; several stay a question. */
+function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown): string {
+  if (!(refusal instanceof McpToolRefusal) || refusal.details.code !== "unknown_project") throw refusal;
+  const directory = namedProjectDirectory(dependencies);
+  const matches = spokenProjectMatches(named, directory, new Set([...directory.active].filter(project => !isLegatusProject(project))));
+  if (matches.length === 1) return matches[0]!;
+  if (!matches.length) throw refusal;
+  const candidateNames = matches.map(project => ({ project, name: directory.labels.get(project) ?? project }));
+  throw new McpToolRefusal(`ambiguous project: ${candidateNames.map(row => row.name).join(", ")}; ask which project`, {
+    code: "ambiguous_project", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+    candidates: matches, candidateNames,
+  });
 }
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
@@ -8877,6 +9096,17 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const message = requiredMessageText(args);
   const caller = recoveryCaller(dependencies);
   const attribution = attributionOf(dependencies);
+  const legatus = attribution.via ? null : currentLegatusSeat(attribution.conversationId);
+  if (legatus) {
+    if (text(args.machine)) throw new McpToolRefusal("Legatus agenda messages address a local project seat", { code: "orchestrator_relay_refused" });
+    const named = required(args, "project");
+    const project = forRecovery ? null : resolveOrchestratorToolProject(named, dependencies);
+    const recipient = project ? orchestratorSeatFor(project).active?.conversationId ?? null : null;
+    if (project && (!recipient || isLegatusProject(project))) throw new McpToolRefusal("choose an active project seat", { code: "orchestrator_relay_refused" });
+    return { caller, target: { project, identity: recipient }, downstreamKey: orchestratorSendDownstreamKey(requestId(args)),
+      sendPayload: { text: message, origin: { kind: "agent", role: "legatus", project: legatus.project, conversationId: attribution.conversationId! } } };
+  }
+  if (args.urgent === true) throw new McpToolRefusal("urgent agenda delivery requires the designated Legatus seat", { code: "orchestrator_relay_refused" });
   const handoff = attribution.conversationId && !attribution.via ? ownerRelayHandoff(message, attribution.conversationId) : null;
   const relayPayload = handoff?.payload;
   const owner = attribution.kind === "agent" || relayPayload?.requesterRequestId ? relayPayload : null;
@@ -8892,7 +9122,15 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const ownerConversationId = !seat && owner && !owner.requesterRequestId ? attribution.conversationId : null;
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
-  const project = forRecovery ? null : await resolveOrchestratorToolProject(orchestratorSendProject(args, ownerConversationId), dependencies);
+  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId);
+  let project: string | null = null;
+  if (named !== null) {
+    try { project = resolveOrchestratorToolProject(named, dependencies); }
+    catch (error) {
+      if (!ownerConversationId || args.project === undefined) throw error;
+      project = ownerSpokenProject(named, dependencies, error);
+    }
+  }
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
@@ -8944,7 +9182,7 @@ function requireOrchestratorRelayCaller(dependencies: ViewerMcpDomainDependencie
   if (caller.kind === "gateway" || ownerRelayCaller(dependencies)) return;
   if (caller.conversationId && !caller.via) {
     const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
-    if (seats.some((seat) => seat.conversationId === caller.conversationId)) return;
+    if (currentLegatusSeat(caller.conversationId) || seats.some((seat) => seat.conversationId === caller.conversationId)) return;
   }
   throw new McpToolRefusal("only a designated orchestrator seat, the voice gateway or a verified owner relay may relay to an orchestrator; continue the requested work with your tools, or explain the failure and the owner's next action", {
     code: "orchestrator_relay_refused", retryable: false,
@@ -8954,14 +9192,16 @@ function requireOrchestratorRelayCaller(dependencies: ViewerMcpDomainDependencie
 /** Pin the real peer's identity before the first project-resolution await.
  * Never derive this handoff from tool arguments or injected attribution. Each
  * use resolves authority afresh, outside the tool's memoized attribution. */
-function nativeOrchestratorRelayCaller(): (() => string) | null {
+function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | null {
   if (!currentMcpHttpCaller()?.nativePeer || callerCapability() !== undefined) return null;
-  return resolveMcpCallerValue(productionDomainDependencies, "native-orchestrator-relay", () => {
+  return resolveMcpCallerValue(productionDomainDependencies, onlyLegatus ? "native-legatus-send" : "native-orchestrator-relay", () => {
     const authority = () => attentionCallerAuthority(attentionCallerSources());
     const original = authority();
     const refused = () => { throw new McpDispatchNotExecutedError("the native relay caller changed or could not be verified", { code: "orchestrator_relay_refused" }); };
-    if (original.kind === "unidentified" || !original.conversationId) return refused();
+    if (original.kind === "unidentified" || !original.conversationId) return onlyLegatus ? null : refused();
     const id = original.conversationId;
+    const legatus = currentLegatusSeat(id);
+    if (onlyLegatus && !legatus) return null;
     const generation = () => {
       const conversation = agentRegistry().conversation(id as `conversation_${string}`);
       const current = conversation?.generations.at(-1);
@@ -8969,20 +9209,145 @@ function nativeOrchestratorRelayCaller(): (() => string) | null {
         ? JSON.stringify([current.id, current.path, conversation.projectOwnership]) : null;
     };
     const pinned = generation();
-    const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(candidate => candidate.conversationId === id);
+    const seat = onlyLegatus ? undefined : authorizedManagerSeats(productionManagerAuthoritySources())
+      .find(candidate => candidate.conversationId === id);
     // This handoff repairs designated-seat relays only. Other relay producers
     // retain their existing authenticated capability and operator paths.
-    if (!pinned || !seat?.project) return refused();
-    const project = seat.project;
+    if (!pinned || (!seat?.project && !legatus)) return refused();
+    const project = seat?.project ?? legatus!.project;
     const epoch = orchestratorSeatFor(project).active?.seatEpoch;
     return () => {
       const current = authority();
       if (current.kind === "unidentified" || current.conversationId !== id
         || current.nativeProof !== original.nativeProof || generation() !== pinned
         || orchestratorSeatFor(project).active?.seatEpoch !== epoch
-        || !authorizedManagerSeats(productionManagerAuthoritySources()).some(candidate => candidate.conversationId === id && candidate.project === project)) return refused();
+        || ((onlyLegatus || !authorizedManagerSeats(productionManagerAuthoritySources()).some(candidate => candidate.conversationId === id && candidate.project === project))
+          && currentLegatusSeat(id)?.project !== project)) return refused();
       return id;
     };
+  });
+}
+
+function authorizedReportLegatus(dependencies: ViewerMcpDomainDependencies, conversationId: string) {
+  const seat = currentLegatusSeat(conversationId);
+  if (!seat) return null;
+  const authorized = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), conversationId);
+  return authorized.some(row => row.conversationId === conversationId && row.project === seat.project) ? seat : null;
+}
+
+function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, reviewId: string, context?: McpToolCallContext) {
+  const caller = dependencies.attentionAuthority();
+  const conversationId = caller.kind === "unidentified" ? null : caller.conversationId;
+  const seat = currentLegatusSeat(conversationId);
+  const refused = () => new McpToolRefusal("only the current local Legatus seat can access forms by review id", { code: "legatus_seat_required", status: 403, retryable: false });
+  if (!conversationId || !seat || caller.kind === "unidentified") throw refused();
+  const report = findSeatRound(reviewId)?.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID);
+  const assert = (project?: string) => {
+    context?.assertCaller?.();
+    context?.signal?.throwIfAborted();
+    assertWorkspaceMcpCall(project);
+    const current = dependencies.attentionAuthority();
+    if (current.kind !== caller.kind || current.conversationId !== conversationId
+      || current.evidence !== caller.evidence || current.nativeProof !== caller.nativeProof
+      || (report ? authorizedReportLegatus(dependencies, conversationId) : currentLegatusSeat(conversationId))?.seatEpoch !== seat.seatEpoch) throw refused();
+  };
+  assert();
+  return { conversationId, assert };
+}
+
+function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const reviewId = text(args.reviewId);
+  const { conversationId, assert } = legatusDecisionCaller(dependencies, reviewId, context);
+  try {
+    const target = legatusFormTarget(conversationId, reviewId, args.taskId as string | undefined);
+    assert(target.project);
+    const scope = legatusFormReceiptScope(conversationId, target);
+    if (context?.prototypeReceiptScope && context.prototypeReceiptScope !== scope)
+      throw new McpToolRefusal("form receipt identity changed", { code: "workspace_forbidden", retryable: false });
+    if (context) context.prototypeReceiptScope = scope;
+    retainResponseAuthority(context ?? {}, () => {
+      runWithMcpCallerResolution(() => assert(target.project));
+      const current = legatusFormTarget(conversationId, reviewId, target.taskId);
+      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+        throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
+    });
+    return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
+  } catch (error) {
+    if (error instanceof PrototypeError) throw new McpToolRefusal(error.message, { code: "workspace_forbidden", status: error.status, retryable: false });
+    throw error;
+  }
+}
+
+async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext) {
+  const { scope, caller } = legatusReadTarget(args, dependencies, context);
+  const capability = callerCapability();
+  const body = withoutKeys(args, ["clientRequestId"]);
+  // Receipt admission and dispatch share one authenticated route read within this tool call.
+  const payload = await resolveMcpCallerValue(control, scope, () => withNativeRelayHandoff(body, capability ? null : caller, headers =>
+    viewerControlForCall(control, context).post("/api/prototype-reviews/read", body, {
+      ...headers, ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}),
+      [PROTOTYPE_RECEIPT_SCOPE_HEADER]: encodeURIComponent(scope),
+    }), "form-read"));
+  return { scope, payload };
+}
+
+function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies): McpToolBinding {
+  return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
+    const reviewId = text(args.reviewId);
+    const { conversationId, assert } = legatusDecisionCaller(dependencies, reviewId, context);
+    const input: DecidePrototypeInput = { reviewId, chosen: [], comment: "",
+      ...(args.skip === true ? { skip: true } : { answers: args.answers as DecidePrototypeInput["answers"] }) };
+    try {
+      const round = findSeatRound(reviewId);
+      const directory = dependencies.issueReportsDir?.();
+      const checkReport = (form: PrototypeReviewRound) => {
+        const approval = legatusReportApproval(form, issueReportTarget(dependencies), directory);
+        return approval && issueReportWasShown(approval.digest, conversationId, directory) ? approval : null;
+      };
+      const reportForm = round?.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID) ? round : undefined;
+      if (reportForm) {
+        assert(reportForm.project);
+        const seat = currentLegatusSeat(conversationId);
+        if (!seat || !legatusSeatProjectAccess(seat)(reportForm.project)) throw new PrototypeError("Report form is outside this seat's project access", 403);
+      }
+      const checked = reportForm ? checkReport(reportForm) : null;
+      const permitsDecision = checked && await waitForStateLock("issue-report.consent", () => issueReportConsent(checked.digest, directory));
+      const revision = checked && issueReportSourceRevision(dependencies);
+      if (checked) {
+        const preview = readIssueReportText(checked.digest, directory);
+        if (!preview) throw new PrototypeError("Report text changed; ask the operator", 409);
+        const hints = await collectIssueReportHints({ title: preview.title, body: preview.body }, viewerControlForCall(control, context), dependencies);
+        if (hints.hints.length || hints.hintWarnings.length) {
+          await waitForStateLock("issue-report.hints", () => retainIssueReportHints(checked.digest, hints, directory));
+          throw new PrototypeError("This report requires operator privacy review", 403);
+        }
+      }
+      const approveIssueReport = (current: PrototypeReviewRound) =>
+        checked && revision && permitsDecision?.(true)
+          && sameReportApproval(checked, checkReport(current)) && issueReportSourceRevision(dependencies) === revision ? checked : undefined;
+      const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
+        assert();
+        if (!legatusDecisionsEnabled()) throw new PrototypeError("Legatus decisions are off for this installation", 403);
+        const seatRound = findSeatRound(reviewId);
+        const taskId = seatRound ? null : legatusReviewTask(reviewId);
+        if (!seatRound && !taskId) throw new PrototypeError("no local waiting form with this review id", 404);
+        const decide = () => decidePrototype({ kind: "legatus", conversationId, ruleId: args.ruleId as string | undefined, authorize: assert, approveIssueReport }, taskId, input);
+        if (checked) withIssueReportReview(checked.digest, directory, decide);
+        else decide();
+        return taskId;
+      }), { signal: context?.signal });
+      void deliverPrototypeDecision(taskId, reviewId).catch(() => {
+        console.error("[prototype decision] Legatus delivery deferred to the background worker");
+      });
+      return { reviewId, state: "decided" };
+    } catch (error) {
+      if (error instanceof PrototypeError) {
+        throw new McpToolRefusal(error.message, { code: "legatus_decision_refused", status: error.status, retryable: false });
+      }
+      throw error;
+    }
+  }, {
+    authorizeReceipt: (args: McpToolArgs, context?: McpToolCallContext) => legatusDecisionCaller(dependencies, text(args.reviewId), context).assert,
   });
 }
 
@@ -9081,6 +9446,16 @@ async function recoverSend(
       ids: {}, facts: { ...found, nextAction: "retry-same-key" }, seatMessageFenced: true,
     };
     return found && "operationId" in found ? { outcome: "accepted", evidence: "delivery-record", reason: null, ids: { operationId: found.operationId }, facts: found }
+      : { outcome: "unknown", evidence: "none", reason: RECOVERY_ABSENT_REASON, ids: {} };
+  }
+  const legatusRelay = binding.toolName === "send_message_to_orchestrator" && binding.sendPayload?.origin?.role === "legatus";
+  const agendaReceipt = (legatusRelay || binding.toolName === "send_message") && binding.caller.conversationId
+    ? recoverLegatusMessage(binding.caller.conversationId, binding.downstreamKey) : null;
+  if (legatusRelay || agendaReceipt) {
+    const found = agendaReceipt;
+    return found && (!legatusRelay || canonicalProject(found.project) === canonicalProject(binding.target.project ?? ""))
+      ? { outcome: found.state === "delivered" ? "settled" : "accepted", evidence: "delivery-record", reason: null,
+        ids: { operationId: found.operationId }, facts: found }
       : { outcome: "unknown", evidence: "none", reason: RECOVERY_ABSENT_REASON, ids: {} };
   }
   if (!binding.target.identity) {
@@ -9738,13 +10113,16 @@ export function viewerMcpBindings(
       if (!capability) throw new Error("prototype resend requires an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/telegram",args,{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("resend",args,controlDependencies,context) }),
-    read_prototype_review: Object.assign((args: McpToolArgs,context?: McpToolCallContext) => {
+    read_prototype_review: Object.assign(async (args: McpToolArgs,context?: McpToolCallContext) => {
+      if (args.reviewId !== undefined) return (await readLegatusForm(args, domainDependencies, controlDependencies, context)).payload;
       const capability = callerCapability();
       if (!capability) throw new Error("prototype reads require an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
-    },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
-      replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
+        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+      replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
+    legatus_decide: legatusDecideBinding(domainDependencies, controlDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */
     request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {
@@ -9760,6 +10138,7 @@ export function viewerMcpBindings(
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
       authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
     }),
+    set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
@@ -9801,11 +10180,13 @@ export function viewerMcpBindings(
         const result = await sendMessageToOrchestrator(args, viewerControlForCall(controlDependencies, context), domainDependencies, context);
         if (ownerConversationId) {
           const value = objectRecord(result) ? result : {};
+          const status = value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain";
           await recordOwnerRelayHandoffOutcome(ownerConversationId, {
-            status: value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain",
+            status,
             project: typeof value.project === "string" ? value.project : typeof args.project === "string" ? args.project : liveOwnerRelayProject(ownerConversationId),
             code: typeof value.code === "string" ? value.code : null,
           }).catch(() => false);
+          if (status === "accepted") await forgetProjectQuestionFor(ownerConversationId).catch(() => undefined);
         }
         return result;
       } catch (error) {
@@ -9889,7 +10270,7 @@ export function viewerMcpBindings(
       const caller = attributionOf(domainDependencies);
       if (!caller.conversationId || caller.via || !["manager", "gateway"].includes(caller.kind)) throw new McpToolRefusal("Only a project's designated seat or the operator's own session asks to connect a repository.", { code: "not_permitted", status: 403, retryable: false });
     }, receiptScope: async () => `forge-connect:${attributionOf(domainDependencies).conversationId}` }),
-    issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
+    issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),

@@ -8,6 +8,7 @@ import { viewerDeploymentPage, viewerDeploymentSummary } from "@/lib/runtime/con
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { NextRequest } from "next/server";
@@ -25,6 +26,9 @@ import * as deploymentAdmission from "./deploymentAdmission";
 import { initialAuto, writeAuto } from "./auto";
 import { GreenReader, type GreenVerdict } from "./green";
 import { buildEnv } from "./env";
+import * as deploymentGit from "./git";
+import { resolveTrackedCommitPrefix } from "@/lib/runtime/canonicalRevision";
+import { writeCollidingCommits } from "@/lib/testing/collidingCommits.fixture";
 import { checkForUpdate, readRevision, runGit } from "./git";
 import { launcherControlFile, readLauncherRecord, requestRestart } from "./launcher";
 import { releaseDirFor } from "./release";
@@ -375,11 +379,12 @@ describe("managed install: an update is one Viewer deployment", () => {
     }));
   }
 
-  test("managed installs refuse short revisions before runtime admission", async () => {
+  test("managed installs forward short revisions for runtime resolution", async () => {
     setSelfUpdateServiceForTests(managedService());
-    const response = await deployPost(post("/runtime/deployments", { revision: tipSha.slice(0, 9), idempotencyKey: "managed-short" }));
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "pass the full SHA or a ref" });
+    const request = { revision: tipSha.slice(0, 9), idempotencyKey: "managed-short" };
+    const response = await deployPost(post("/runtime/deployments", request));
+    expect(response.status).toBe(202);
+    expect(requests).toEqual([request]);
   });
 
   test("check, deploy the exact revision, follow the phases to success", async () => {
@@ -664,7 +669,7 @@ describe("managed install: an update is one Viewer deployment", () => {
 describe("checkout install: a staged build and restarts by the launcher", () => {
   interface Harness { service: SelfUpdateService; deps: ServiceDeps; recordFile: string; spawned: string[][]; releaseBuild: (() => void) | null }
 
-  function harness(options: { holdBuild?: boolean; failBuildOnce?: boolean; relaunch?: boolean; remote?: string } = {}): Harness {
+  function harness(options: { holdBuild?: boolean; failBuildOnce?: boolean; relaunch?: boolean; remote?: string; checkout?: string } = {}): Harness {
     const dir = mkdtempSync(join(root, "checkout-"));
     const state = join(dir, "state");
     mkdirSync(state, { recursive: true });
@@ -675,7 +680,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     writeFileSync(recordFile, JSON.stringify({
       version: 1,
       launcher: { pid, startIdentity, autoAdmission: 1, ...(options.relaunch ? { relaunch: 1, state: "healthy" } : {}) },
-      checkout,
+      checkout: options.checkout ?? checkout,
       releasesDir: join(dir, "releases"),
       releasePointer: join(state, "release.json"),
       requestFile: join(state, "request.json"),
@@ -1006,6 +1011,149 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       expect(receipt).not.toHaveProperty("deploymentId");
       expect(checkoutDeployments(h.deps.dir)).toMatchObject([{ deploymentId: "checkout-finished", terminal: true }]);
     } finally { release.resolve(); await retention; }
+  });
+
+  test.each([7, 9])("depth-one checkout resolves a %i-character prefix across its shallow boundary", async length => {
+    const dir = mkdtempSync(join(root, "collision-"));
+    const source = join(dir, "source.git");
+    await git(dir, "init", "--bare", "--initial-branch=main", source);
+    const { parent, tip } = await writeCollidingCommits(join(dir, "fixture-input"), (...args) => git(source, ...args));
+    expect(tip.slice(0, 7)).toBe(parent.slice(0, 7));
+    expect(tip.slice(0, 9)).not.toBe(parent.slice(0, 9));
+    const shallow = join(dir, "install");
+    const url = pathToFileURL(source).href;
+    await git(root, "clone", "--depth=1", url, shallow);
+    expect(await git(shallow, "rev-list", "HEAD")).toBe(tip);
+
+    const h = harness({ checkout: shallow, remote: url, holdBuild: true, relaunch: true });
+    h.service.stop();
+    h.service = new SelfUpdateService({ ...h.deps, green: { read: async () => ({ state: "green" }) } as unknown as GreenReader });
+    setSelfUpdateServiceForTests(h.service);
+    try {
+      const request = { trackedRevision: parent.slice(0, length), idempotencyKey: "shallow-prefix" };
+      const response = await deployPost(post("/runtime/deployments", request));
+      if (length === 7) {
+        expect(response.status).toBe(422);
+        expect(await response.json()).toMatchObject({ code: "deploy_revision_refused", outcome: "not-executed", error: expect.stringContaining("several commits") });
+        expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+        expect(h.spawned).toEqual([]);
+      } else {
+        expect(await response.json()).toMatchObject({ state: "accepted", revision: parent });
+        expect(await git(shallow, "rev-parse", "--verify", `${parent}^{commit}`)).toBe(parent);
+        expect(checkoutDeployments(h.deps.dir)).toMatchObject([{ revision: parent }]);
+      }
+    } finally {
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+      h.service.stop();
+    }
+  });
+
+  test("a collision closes the key while another Viewer awaits green for the unique match", async () => {
+    const h = harness({ relaunch: true });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<GreenVerdict>();
+    h.service.stop();
+    const first = new SelfUpdateService({ ...h.deps, green: { read: () => {
+      entered.resolve(); return release.promise;
+    } } as unknown as GreenReader });
+    h.service = new SelfUpdateService(h.deps);
+    setSelfUpdateServiceForTests(h.service);
+    const prefix = tipSha.slice(0, 9);
+    const request = { trackedRevision: prefix, idempotencyKey: "collision-during-green" };
+    const earlier = first.deployRevision(request).then(() => null, error => error);
+    try {
+      await entered.promise;
+      const secondCommit = prefix + (tipSha.endsWith("0") ? "1" : "0").repeat(31);
+      const lookup = spyOn(deploymentGit, "resolveTrackedRevision").mockImplementationOnce(async () =>
+        resolveTrackedCommitPrefix(tipSha + "\n" + secondCommit, prefix));
+      try {
+        const refused = await deployPost(post("/runtime/deployments", request));
+        expect(refused.status).toBe(422);
+        expect(await refused.json()).toMatchObject({ code: "deploy_revision_refused", error: expect.stringContaining("several commits"),
+          outcome: "not-executed", nextAction: "new-request-permitted" });
+      } finally { lookup.mockRestore(); }
+      release.resolve({ state: "green" });
+      expect(await earlier).toMatchObject({ code: "deploy_not_admitted" });
+      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+      expect(h.spawned).toEqual([]);
+    } finally { release.resolve({ state: "green" }); await earlier; first.stop(); h.service.stop(); }
+  });
+
+  test("checkout compares a resolved prefix with the launch grant before admission", async () => {
+    const h = harness({ relaunch: true });
+    setSelfUpdateServiceForTests(h.service);
+    const prefix = tipSha.slice(0, 9);
+    const approvedRevision = prefix + (tipSha.endsWith("0") ? "1" : "0").repeat(31);
+    try {
+      const response = await deployPost(post("/runtime/deployments", { trackedRevision: prefix, approvedRevision, idempotencyKey: "different-grant" }));
+      expect(response.status).toBe(422);
+      expect(await response.json()).toMatchObject({ code: "deploy_revision_refused", error: expect.stringContaining("approved") });
+      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+    } finally { h.service.stop(); }
+  });
+
+  test("a failed lookup replays a same-key receipt admitted by another Viewer during resolution", async () => {
+    const h = harness({ relaunch: true, holdBuild: true });
+    const peer = new SelfUpdateService({ ...h.deps, green: { read: async () => ({ state: "green" }) } as unknown as GreenReader });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const prefix = tipSha.slice(0, 9);
+    const lookup = spyOn(deploymentGit, "resolveTrackedRevision").mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return resolveTrackedCommitPrefix("", prefix);
+    });
+    const request = { trackedRevision: prefix, idempotencyKey: "admitted-during-lookup" };
+    const pending = h.service.deployRevision(request);
+    try {
+      await entered.promise;
+      const admitted = await peer.deployRevision(request);
+      if (admitted.state !== "accepted") throw new Error(`expected peer admission, received ${admitted.state}`);
+      release.resolve();
+      expect(await pending).toEqual({ ...admitted, replayed: true });
+      expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);
+    } finally {
+      release.resolve(); lookup.mockRestore();
+      await pending.catch(() => {});
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+      h.service.stop(); peer.stop();
+    }
+  });
+
+  test.each([true, false])("checkout ref lookup distinguishes a failed transport from an absent ref (transport failure %s)", async failed => {
+    const h = harness({ relaunch: true, remote: failed ? join(root, "missing-remote.git") : remote });
+    setSelfUpdateServiceForTests(h.service);
+    try {
+      const response = await deployPost(post("/runtime/deployments", { ref: "refs/heads/absent", idempotencyKey: "ref-lookup" }));
+      expect(response.status).toBe(failed ? 503 : 422);
+      const result = await response.json();
+      if (failed) {
+        expect(result.error).toContain("missing-remote.git");
+        expect(result).not.toHaveProperty("code");
+      } else expect(result).toMatchObject({ code: "deploy_revision_refused", outcome: "not-executed" });
+      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+    } finally { h.service.stop(); }
+  });
+
+  test("an ancestry read failure leaves the pinned checkout request open for a same-key retry", async () => {
+    const h = harness({ relaunch: true, holdBuild: true });
+    h.service.stop();
+    h.service = new SelfUpdateService({ ...h.deps, green: { read: async () => ({ state: "green" }) } as unknown as GreenReader });
+    setSelfUpdateServiceForTests(h.service);
+    const compare = deploymentGit.targetOnCurrentBranch;
+    const lookup = spyOn(deploymentGit, "targetOnCurrentBranch").mockImplementationOnce((repo, origin, branch, target) =>
+      compare(repo, origin, branch, target, (args, cwd) => args[0] === "merge-base"
+        ? Promise.resolve({ code: 128, stdout: "", stderr: "fatal: object read failed" }) : runGit(args, cwd)));
+    const request = { revision: tipSha, idempotencyKey: "retry-ancestry-read" };
+    try {
+      const response = await deployPost(post("/runtime/deployments", request));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining("object read failed") });
+      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ state: "accepted", revision: tipSha });
+    } finally {
+      lookup.mockRestore();
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+      h.service.stop();
+    }
   });
 
   test("a not-green refusal fences a concurrent older green read and the same key retries", async () => {
@@ -2427,7 +2575,10 @@ test.each(["published", "never-published"] as const)("a package install checks a
     if (installedShape === "never-published") return new Response('"version not found: 1.8.0"', { status: 404 });
     return Response.json({ ...JSON.parse(published), version: "1.8.0" });
   }) as typeof fetch);
-  const service = new SelfUpdateService(baseDeps(dir, { mode: async () => ({ mode: "package", reason: null, record }) }));
+  const service = new SelfUpdateService(baseDeps(dir, {
+    mode: async () => ({ mode: "package", reason: null, record }),
+    prepareCheckRepo: async () => checkout,
+  }));
   try {
     await service.check();
     const result = await service.snapshot();
@@ -2439,6 +2590,8 @@ test.each(["published", "never-published"] as const)("a package install checks a
     expect(await service.startUpdate("package-registry")).toMatchObject({ ok: false, status: 409, code: "cannot-update" });
     expect(existsSync(join(dir, "apply.json"))).toBe(false);
     await expect(service.deployRevision({ revision: tipSha, idempotencyKey: "package-registry" })).rejects.toThrow("no published package");
+    await expect(service.deployRevision({ revision: tipSha.slice(0, 9), idempotencyKey: "package-prefix" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("no published package") });
   } finally { service.stop(); fetcher.mockRestore(); }
 });
 

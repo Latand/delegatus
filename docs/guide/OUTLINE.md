@@ -62,7 +62,7 @@ describe mechanisms, several of them out of date (section 7).
    items in the same places.
 3. **No model names, prices, version numbers or default models.** They change
    with each release (the 1.13.0 release lane is running in parallel). The
-   guide names the place that decides them: **Roles: engine and model** in
+   guide names the place that decides them: **Agent mapping** in
    Settings, and the draft the orchestrator is created from. The two
    exceptions are fixed minimums the code enforces: Bun 1.4 or newer and the
    default port 8898.
@@ -147,7 +147,7 @@ worktree cleanup. Rests on `src/lib/pipelines/types.ts:73-91`,
 **Accounts, limits and roles (planned, `accounts-and-roles.md`).** Adding
 Claude, Codex and Copilot accounts and compatible providers, the usage
 windows, which accounts a project may use, what happens at a limit, and the
-role table (**Roles: engine and model**, the setup guide's **Agents** step)
+role table (**Agent mapping**, the setup guide's **Roles** step)
 that decides which engine, model and effort each role runs on. Rests on
 `src/components/onboarding/AgentMappingTable.tsx`, `src/lib/roles/defaults.ts`,
 `src/lib/mcp/server.ts` (`account_project_binding`, `role_presets`) and
@@ -296,17 +296,19 @@ Headings and what each states:
    ping notice and how to turn it off.
 5. `## The setup guide` (G11, G12, G13, G14, G15): its title is **Set up
    Delegatus**, it opens on a welcome that lists the agent programs found,
-   and its numbered steps are **Accounts**, **Project**, **Telegram
-   (optional)** and **Orchestrator**. Then, per step: one row per program
+   and its numbered steps are **Accounts**, **Roles**, **Project**,
+   **Telegram (optional)** and **Orchestrator**. Then, per step: one row per program
    with its state (**Connected**, **Installed, signed out**, **Not
    installed**), **Sign in** and **Add an account** on a row, and **Check
    again** beside the heading; a compatible provider is added on the accounts
-   screen (one sentence, link to the accounts page); the
+   screen (one sentence, link to the accounts page); the roles fitted to
+   the signed-in accounts (one row per role, **More** for the rest, saved by
+   **Continue**, **Undo** in **Agent mapping**); the
    project choice (**Already on this computer**, **Open another folder**);
    the orchestrator draft (engine, model, effort and account it will run on,
    **Read its instructions first**, then **Create the orchestrator**). After
    it, the three-stop **Interface walk** (the orchestrator, the board, **Needs
-   you**). Under **Later, any time** sit **Agents**, **Phone**, **Voice**,
+   you**). Under **Later, any time** sit **Memory**, **Phone**, **Voice**,
    **Check** and **Relay service**. Reopen it from the sidebar's ⋯ menu →
    **Help and learning** → **Setup guide**.
 6. `## Check that this machine works` (G16), optional: **Check** → **Run the
@@ -560,7 +562,7 @@ orchestrator page), the merger procedure (linked), or Docker production.
 | merge setting | **Merge when the review passes** | Merging and syncing page | auto-merge |
 | worker; worker limit | a running pipeline or an agent the orchestrator started; how many it keeps running | `workers N / M`, **Workers per project** | slot, lane count |
 | account; usage limit; window | one engine login; its allowance; five-hour, weekly or monthly period | **Accounts**, **Windows + priority** | quota, plan (except Copilot's plan) |
-| role; role table | builder, reviewer and others; which engine, model and effort each runs on | **Roles: engine and model**, **Agent mapping** | preset (except in tool names) |
+| role; role table | builder, reviewer and others; which engine, model and effort each runs on | **Agent mapping** | preset (except in tool names) |
 | learned rule; level | a short rule a stage leaves; role, project or machine | **Learned rules** | lesson (tool name `leave_lesson` only) |
 | shared memory | engine memories searchable across Claude and Codex | **Shared memory** | memory (alone, ambiguous) |
 | report; Reports log | what the orchestrator files | **Reports**, **Bridge reports** switch | bridge (alone) |

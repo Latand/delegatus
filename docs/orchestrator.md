@@ -54,7 +54,7 @@ filled in:
 - **Engine, model, effort and account** open on the orchestrator role's own
   default from the role registry (`src/lib/roles/defaults.ts`). Change any of
   it before you create the seat. Which model each role uses is decided there,
-  shown under **Roles: engine and model** in **Settings** and read with the
+  shown under **Agent mapping** in **Settings** and read with the
   `role_presets` tool; the mandate carries the current table, rendered at
   delivery.
 - **Create the orchestrator** designates the seat and delivers the mandate
@@ -107,9 +107,11 @@ the seat leaves those alone and acts on a merge that stopped. A red check holds
 the merge either way. When two or more ready pull requests are authorized to
 merge, the seat sends one `merger` stage their `N@reviewedHead` pairs and
 excludes every pull request whose live `merge.state` Delegatus holds. The
-merger lands clean patches as one batch; `needs-review` sends a conflict
-resolution to an independent review before a later batch, and `culprit` returns
-to its lane as a finding. See [the merger procedure](merge-batch.md).
+merger builds clean reviewed patches onto current main and lands when the
+required GitHub checks finish green on the batch tip. Local batch checks are
+opt-in. `needs-review` sends a conflict resolution to an independent review
+before a later batch, and `culprit` returns to its lane as a finding.
+See [the merger procedure](merge-batch.md).
 
 **Merge wakes.** A recorded lane merge wakes the project's designated
 orchestrator, including when the lane's completion was already announced or
@@ -219,7 +221,7 @@ remains.
 The seat is one agent; the agents it spawns are picked per job, by role. The
 role registry decides the engine, model and effort of each role, and the
 mandate tells the seat to spawn "per the role table". The registry's table is
-the single source: read it under **Roles: engine and model**, with
+the single source: read it under **Agent mapping**, with
 `role_presets`, or in `src/lib/roles/defaults.ts`, and the table rendered into
 the mandate at delivery is the one the seat follows. A pipeline stage or a role
 reference resolves through the registry, and an explicit `engine`, `model` or

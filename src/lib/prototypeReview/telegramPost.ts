@@ -205,9 +205,15 @@ function renderBounded(copy: ReviewCopy, sample = false, includeLink = true): Te
   return renderCompact(copy, false, sample, includeLink);
 }
 
-async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Promise<TelegramRichMessage[]> {
+async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits, fitsMarked?: (message: TelegramRichMessage) => boolean): Promise<TelegramRichMessage[]> {
   const photo = limits.files.photo;
-  if (!photo || !photo.mime_types.includes("image/jpeg")) return [renderBounded(copy)];
+  const format = (["jpeg", "png", "webp"] as const).find(candidate => photo?.mime_types.includes(`image/${candidate}`));
+  if (!photo || !format || (!fitsMarked && format !== "jpeg")) return [renderBounded(copy)];
+  const encode = async (slide: PrototypeSlide, image: ReturnType<typeof sharp>, edge: number) => {
+    const bytes = await image.clone().resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
+      .toFormat(format, { quality: 85 }).toBuffer();
+    return { ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: `image/${format}` }) };
+  };
   const slides: PrototypeSlide[] = [];
   for (const slide of copy.slides) {
     const image = sharp(Buffer.from(await slide.blob.arrayBuffer()));
@@ -218,10 +224,9 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Pro
       continue;
     }
     const edge = photo.max_pixels ? Math.floor(Math.sqrt(photo.max_pixels)) : 4096;
-    const bytes = await image.resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
-    slides.push({ ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: "image/jpeg" }) });
+    slides.push(await encode(slide, image, edge));
   }
-  const batches: PrototypeSlide[][] = [[]];
+  let batches: PrototypeSlide[][] = [[]];
   let bytes = 0;
   for (const slide of slides) {
     let batch = batches.at(-1)!;
@@ -232,8 +237,41 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Pro
   }
   const main = renderBounded({ ...copy, slides: batches[0]! }, false, batches.length === 1);
   if (main.images.length !== batches[0]!.length) batches.unshift([]);
-  return batches.map((batch, index) => index === 0 ? renderBounded({ ...copy, slides: batch }, false, batches.length === 1)
-    : renderRelaySlides(copy.round, batch, index + 1, batches.length));
+  for (;;) {
+    const parts = batches.map((batch, index) => index === 0 ? renderBounded({ ...copy, slides: batch }, false, batches.length === 1)
+      : renderRelaySlides(copy.round, batch, index + 1, batches.length));
+    if (!fitsMarked) return parts;
+    const split = batches.flatMap((batch, index) => {
+      if (!batch.length || (index > 0 && batch.length === 1) || fitsMarked(parts[index]!)) return [batch];
+      // A frame that won't fit with the full form can still fit by itself on
+      // a continuation. Every split preserves the original slideshow order.
+      const at = batch.length === 1 ? 0 : Math.ceil(batch.length / 2);
+      return [batch.slice(0, at), batch.slice(at)];
+    });
+    if (split.length !== batches.length) {
+      // Part counts and the trailing link are in the measured Markdown.
+      batches = split;
+      continue;
+    }
+    // The part numbers are final. Re-encode an oversized single frame and
+    // measure the complete marked request at each size before any dispatch.
+    for (const [index, batch] of batches.entries()) {
+      if (index === 0 || batch.length !== 1 || fitsMarked(parts[index]!)) continue;
+      const slide = batch[0]!;
+      const image = sharp(Buffer.from(await slide.blob.arrayBuffer()));
+      const { width, height } = await image.metadata();
+      let fitted = false;
+      for (let edge = Math.max(width, height); edge >= 1; edge = Math.floor(edge / 2)) {
+        const part = renderRelaySlides(copy.round, [await encode(slide, image, edge)], index + 1, parts.length);
+        if (!fitsMarked(part)) continue;
+        parts[index] = part;
+        fitted = true;
+        break;
+      }
+      if (!fitted) throw new TelegramBotError("document_too_large", "A review frame exceeds the marked clone relay request limit.");
+    }
+    return parts;
+  }
 }
 
 function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[], part: number, parts: number): TelegramRichMessage {
@@ -336,9 +374,10 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       const copy = reviewCopy(current, slides, task?.text ?? "");
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
-      const result = await telegramBotService().sendOwnerReview({ clientRequestId: key,
+      const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
-        limitFallback: renderCompact(copy, true), cloneParts: limits => renderRelayReview(copy, limits) }, failure => { unavailable = failure; });
+        limitFallback: renderCompact(copy, true), cloneParts: (limits, fitsMarked) => renderRelayReview(copy, limits, fitsMarked) },
+        failure => { unavailable = failure; });
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {

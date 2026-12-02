@@ -142,6 +142,8 @@ interface CurrentReleaseControllerLoaders {
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
+  /** Optional for the same reason. */
+  loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
   loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
@@ -500,6 +502,7 @@ export async function startCurrentReleaseControllers(
     loadDoneSweep: () => import("@/lib/done/sweep"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
+    loadFormDeadlineClock: () => import("@/lib/prototypeReview/formDeadlineClock"),
     loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
@@ -722,6 +725,11 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[prototype delivery] start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* Answer timers (docs/design/legatus/build-plan.md, slice 5): the clock reads
+     the nearest armed deadline back from the store, so a deadline that passed
+     while the Viewer was down is decided now, under the same message key. */
+  try { (await loaded(loaders.loadFormDeadlineClock?.()))?.startFormDeadlineClock(); }
+  catch (error) { console.error("[form deadline] clock start failed", error instanceof Error ? error.name : "unknown"); }
   /* Secret requests (docs/design/secure-secret-input.md §6.7, §7.1): the
      first sweep finishes writes a stop interrupted, records expiry and sends
      each owed outcome message; then it runs hourly. */
@@ -1222,6 +1230,23 @@ export async function registerViewerRuntime(): Promise<void> {
   const releaseRevision = () => hotStateWriterRevision(hotStateDirectory);
   let activatedReleaseRevision: string | null = null;
   const startupAbort = new AbortController();
+  let profileTimer: ReturnType<typeof setInterval> | undefined;
+  let profileTick: Promise<void> | undefined;
+  const stopProfileTicks = async () => {
+    clearInterval(profileTimer);
+    profileTimer = undefined;
+    await profileTick;
+  };
+  const startProfileTicks = () => {
+    if (profileTimer) return;
+    profileTimer = setInterval(() => {
+      if (profileTick || !isCurrent()) return;
+      profileTick = import("@/lib/memory/localProfile/service").then(service => service.profileSyncTick())
+        .catch(() => console.error("[memory profile] sync tick unavailable"))
+        .finally(() => { profileTick = undefined; });
+    }, 60_000);
+    profileTimer.unref();
+  };
   const worktreeRecovery = createViewerWorktreeRecovery(async (signal, assertAuthority) => {
     const { recoverWorktreesInWorker } = await import("@/lib/state/durability");
     assertAuthority();
@@ -1248,7 +1273,13 @@ export async function registerViewerRuntime(): Promise<void> {
     const { stopRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
     stopRecordedCheckObserver();
     const { releaseStructuredHostsForViewerDemotion } = await import("@/lib/runtime/startup");
-    await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary() });
+    const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+    const handoff = deploymentHandoff(statePath("self-update"));
+    let released = false;
+    try {
+      await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary(), onCut: handoff?.onCut, onCompletedTurn: handoff?.onCompletedTurn });
+      released = true;
+    } finally { handoff?.close(released); }
   };
   /* Until the cutover boundary is established this release holds no state: the
      adapter checkpoints a fence on its own, and a booting release that answered
@@ -1346,8 +1377,10 @@ export async function registerViewerRuntime(): Promise<void> {
         ? () => {
             const startup = startupBarrier.run(async () => {
               const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+              const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+              const handoff = deploymentHandoff(statePath("self-update"), "successor");
               await runStructuredHostStartup(
-                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal }),
+                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
             });
@@ -1376,6 +1409,7 @@ export async function registerViewerRuntime(): Promise<void> {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
+        startProfileTicks();
       },
       publishHotStateActivation: () => {
         if (authority) activatedAuthority = markHotStateActivationReady(hotStateDirectory, authority);
@@ -1416,6 +1450,7 @@ export async function registerViewerRuntime(): Promise<void> {
     },
     onFenceRequested: async (request) => {
       await quiesceStartup();
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
@@ -1438,9 +1473,11 @@ export async function registerViewerRuntime(): Promise<void> {
         return isCurrent() && current?.mode === "sqlite" && current.releaseRevision === revision && current.epoch === authority.epoch;
       };
       (await import("@/lib/pipelines/provisioningJob")).resumeProvisioningJobsAfterFenceWithdrawal(currentAuthority);
+      if (currentAuthority()) startProfileTicks();
     },
     resumeWorktreeRecovery: worktreeRecovery.start,
     onDemoted: async ({ fenced }) => {
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {

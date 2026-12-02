@@ -1018,6 +1018,10 @@ test("pipeline account admission retains reserved custody without parking or con
 test.each(["early", "drain-switch-off"] as const)("managed %s admission holds actual pipeline launches across recovery until terminal status", async (admission) => {
   const h = harness();
   savePipelines([]);
+  // Bun can stop a fixture's worker when the preceding test times out.
+  // Retire that transport before this case prepares its launch input.
+  const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+  await shutdownTaskPageWorker();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "managed-pipeline-custody-"));
   const target = "a".repeat(40);
   const old = "b".repeat(40);

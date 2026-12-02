@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
 import { reasoningTierLabel } from "@/components/RuntimePill";
 import { modelDisplayName } from "@/lib/agent/models";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { FileEntry } from "@/lib/types";
@@ -57,6 +58,7 @@ export function IncumbentHeader({
   onRotate,
   hostControls = null,
   inline = false,
+  workersFact,
 }: {
   /** The canonical project this seat holds. The tick is per project, and the
       chip must never silently target another one. */
@@ -87,8 +89,11 @@ export function IncumbentHeader({
       #1695): no band of its own, and the predecessor link rides the row as its
       glyph rather than as a line under it. */
   inline?: boolean;
+  /** The workers fact in the place of the project's own limit chip: the
+      Legatus seat counts the machine's workers, as its phone card does. */
+  workersFact?: ReactNode;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const designated = incumbent?.designated ? incumbent : null;
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
   const model = designated?.model ?? file?.model ?? null;
@@ -146,7 +151,7 @@ export function IncumbentHeader({
           </Badge>
         ) : null}
         <ContextMeter context={context} />
-        <WorkerLimitChip project={project} workers={incumbent?.workers} />
+        {workersFact ?? <WorkerLimitChip project={project} workers={incumbent?.workers} />}
         {orchestratorMandateStale(promptVersion) ? (
           <span
             data-orchestrator-mandate-version={String(promptVersion)}

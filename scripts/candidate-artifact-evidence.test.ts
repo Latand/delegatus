@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { binding, clean, passingArtifact, passingReport } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
-import { measureCandidateArtifact, nearestCandidateArtifactBase, type Measurement } from "./candidate-artifact-evidence";
-import type { CandidateArtifactEvidence } from "../src/runtime-host/candidateArtifactEvidence";
+import { binding, clean, passingArtifact, passingReport, publishedBoardRegression } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
+import { canReuseCandidateArtifact, measureCandidateArtifact, nearestCandidateArtifactBase, publishCandidateArtifact, type Measurement } from "./candidate-artifact-evidence";
+import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactVerdict, parseCandidateArtifactEvidence, type CandidateArtifactEvidence } from "../src/runtime-host/candidateArtifactEvidence";
 
 const image = passingArtifact().artifact.image;
 const baseImage = { ...image, revisionLabel: "c".repeat(40) };
@@ -12,6 +12,45 @@ const base = {
   revision: baseImage.revisionLabel, scenarioVersion: 1, runId: 3,
   timings: { "Viewer event-loop delay max": 180 },
 };
+
+test("an explicit dispatch remeasures a published 9% regression that the reader accepts", () => {
+  const published = publishedBoardRegression();
+  const existing = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(published)), binding);
+  expect(existing).toMatchObject({ state: "pass", evidence: { verdict: "regression" } });
+  expect(canReuseCandidateArtifact("workflow_dispatch", existing)).toBe(false);
+  expect(canReuseCandidateArtifact("push", existing)).toBe(true);
+});
+
+test("a fresh passing dispatch measurement publishes a successful check for the requested revision", async () => {
+  const measured = await measureCandidateArtifact(image, {
+    run: async () => reading(), base: async () => null, buildBase: async () => { throw new Error("unexpected confirmation"); },
+  });
+  const evidence = { ...passingArtifact(), ...measured };
+  evidence.producer = { ...evidence.producer, event: "workflow_dispatch", runId: 32, runAttempt: 1 };
+  const requests: Request[] = [];
+  const fetcher = (async (url: string, init: RequestInit) => {
+    requests.push(new Request(url, init));
+    return Response.json({});
+  }) as typeof fetch;
+  await publishCandidateArtifact("example/repo", "fixture", evidence, JSON.stringify(evidence), fetcher);
+  expect(requests).toHaveLength(1);
+  const request = requests[0]!;
+  expect(request.method).toBe("POST");
+  expect(new URL(request.url).pathname).toBe("/repos/example/repo/check-runs");
+  const check = await request.json() as { output: { text: string } };
+  expect(check).toMatchObject({
+    name: CANDIDATE_ARTIFACT_CHECK, head_sha: binding.revision, external_id: "candidate-performance:32:1",
+    status: "completed", conclusion: "success",
+  });
+  const published = parseCandidateArtifactEvidence(check.output.text);
+  expect(published).toEqual(evidence);
+  expect(candidateArtifactVerdict(published, binding).state).toBe("pass");
+});
+
+test("an explicit dispatch reuses a validated producer pass", () => {
+  const existing = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(passingArtifact())), binding);
+  expect(canReuseCandidateArtifact("workflow_dispatch", existing)).toBe(true);
+});
 
 test("a spoiled deadline is repeated and every attempt retains its CPU", async () => {
   const noisy = passingReport({ ...clean, stealPercent: 14, containerCpuSeconds: 99 });
@@ -41,16 +80,47 @@ test("three spoiled runs stay inconclusive, and state loss refuses immediately u
   expect(decisive).toMatchObject({ verdict: "failed", attempts: [{ spoiled: false, breaches: [{ kind: "state" }] }] });
 });
 
-test("a confirmation compares the same metric on a fresh base and candidate", async () => {
-  for (const [repeat, expected] of [[410, "regression"], [270, "pass"]] as const) {
-    const measurements = [420, 200, repeat];
+const loopMetric = "Viewer event-loop delay max";
+function loopReading(value: number): Measurement {
+  const report = passingReport();
+  report.measurements!.eventLoop.maxMs = value;
+  return reading(report);
+}
+
+function deployEvidence(result: Awaited<ReturnType<typeof measureCandidateArtifact>>) {
+  const evidence = {
+    ...passingArtifact(), ...result,
+    cpu: { runnerSeconds: 200, containerSeconds: result.attempts.map(attempt => attempt.cpu) },
+  };
+  return candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(evidence)), binding);
+}
+
+test("the board's 9% line miss and an imperceptible doubling pass with notes in CI and at deployment", async () => {
+  const report = passingReport();
+  report.measurements!.browser!.readyMaxMs = 18_412;
+  report.measurements!.eventLoop.maxMs = 80;
+  const result = await measureCandidateArtifact(image, {
+    run: async () => reading(report),
+    base: async () => ({ ...base, timings: { "browser board drawn": 16_886, [loopMetric]: 40 } }),
+    buildBase: async () => { throw new Error("unexpected confirmation"); },
+  });
+  const notes = expect.arrayContaining([
+    expect.objectContaining({ metric: "browser board drawn", base: 16_886, candidate: 18_412 }),
+    expect.objectContaining({ metric: loopMetric, ratio: 2, increase: 40 }),
+  ]);
+  expect(result).toMatchObject({ verdict: "pass", comparison: { notes, regressions: [] } });
+  expect(deployEvidence(result)).toMatchObject({ state: "pass", notes });
+});
+
+test("three fresh paired ratios distinguish a perceptible doubling from one noisy doubling", async () => {
+  for (const [last, expected] of [[400, "regression"], [399, "pass"]] as const) {
+    // Vary the base so the median of ratios cannot be replaced with a ratio of medians.
+    const measurements = [360, 100, 200, 400, 350, 200, last];
     const seen: string[] = [];
     const result = await measureCandidateArtifact(image, {
       run: async (member, confirm) => {
-        seen.push(`${member.revisionLabel}:${confirm}`);
-        const report = passingReport();
-        report.measurements!.eventLoop.maxMs = measurements.shift()!;
-        return reading(report);
+        seen.push(confirm ? member.revisionLabel : "initial");
+        return loopReading(measurements.shift()!);
       },
       base: async () => base,
       buildBase: async revision => {
@@ -58,15 +128,22 @@ test("a confirmation compares the same metric on a fresh base and candidate", as
         return baseImage;
       },
     });
-    expect(seen).toEqual([`${image.revisionLabel}:false`, `${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`]);
+    const order = [baseImage.revisionLabel, image.revisionLabel];
+    expect(seen).toEqual(["initial", ...order, ...order, ...order]);
     expect(result.verdict).toBe(expected);
-    expect(result.attempts).toHaveLength(3);
-    expect(result.confirmation?.candidate.timings["Viewer event-loop delay max"]).toBe(repeat);
+    // The incumbent independently judges the raw attempts even if a producer claims a pass.
+    const deploy = deployEvidence({ ...result, verdict: "pass" });
+    if (expected === "regression") {
+      expect(deploy).toMatchObject({ state: "refused", detail: expect.stringContaining("artifact timing regression") });
+    } else {
+      expect(result.comparison.notes).toContainEqual(expect.objectContaining({ metric: loopMetric, ratio: 2 }));
+      expect(deploy.state).toBe("pass");
+    }
   }
 });
 
 test("a spoiled confirmation retries the whole matched pair and records both readings", async () => {
-  const values = [420, 200, 200, 200, 250];
+  const values = [420, 200, 200, 200, 250, 100, 201, 300, 350];
   const seen: string[] = [];
   const result = await measureCandidateArtifact(image, {
     run: async (member, confirm) => {
@@ -81,11 +158,31 @@ test("a spoiled confirmation retries the whole matched pair and records both rea
     base: async () => base,
     buildBase: async () => baseImage,
   });
-  expect(seen).toEqual([`${image.revisionLabel}:false`, `${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`, `${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`]);
+  const order = [`${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`];
+  expect(seen).toEqual([`${image.revisionLabel}:false`, ...order, ...order, ...order, ...order]);
   expect(result.verdict).toBe("pass");
-  expect(result.attempts).toHaveLength(5);
   expect(result.attempts[2]).toMatchObject({ spoiled: true, signals: expect.arrayContaining([expect.stringContaining("CPU steal")]) });
-  expect(result.confirmation?.candidate.timings["Viewer event-loop delay max"]).toBe(250);
+  expect(deployEvidence(result).state).toBe("pass");
+});
+
+test("a spoiled retry, a confirmation breach and an exhausted workflow budget keep their causes", async () => {
+  const spoiled = reading(passingReport({ ...clean, stealPercent: 14 }));
+  const broken = passingReport();
+  broken.measurements!.workers.lostProgress = 1;
+  for (const [repeats, fits, verdict, reason] of [
+    [[spoiled, spoiled], true, "spoiled", "inconclusive after retry"],
+    [[reading(broken)], true, "failed", "confirmation failed"],
+    [[], false, "spoiled", "workflow time budget"],
+  ] as const) {
+    const runs = [loopReading(420), ...repeats];
+    const result = await measureCandidateArtifact(image, {
+      run: async () => runs.shift()!, base: async () => base, buildBase: async () => baseImage,
+      confirmationFits: () => fits,
+    });
+    expect(result).toMatchObject({ verdict, detail: expect.stringContaining(reason) });
+    expect(runs).toHaveLength(0);
+    expect(deployEvidence(result).state).toBe("refused");
+  }
 });
 
 test("a failed, older-scenario or different-runner ancestor is skipped in order", async () => {
@@ -97,7 +194,7 @@ test("a failed, older-scenario or different-runner ancestor is skipped in order"
     const evidence: CandidateArtifactEvidence = passingArtifact();
     if (item.revision === ancestors[1]?.revision) evidence.scenario.version++;
     if (item.revision === ancestors[2]?.revision) evidence.conditions.memoryGiB--;
-    return { state: "pass" as const, evidence };
+    return { state: "pass" as const, evidence, notes: [] };
   };
   const conditions = passingArtifact().conditions;
   expect(await nearestCandidateArtifactBase(ancestors, conditions, 1, read)).toMatchObject({ revision: ancestors[3]?.revision });

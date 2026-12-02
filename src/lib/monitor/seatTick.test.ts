@@ -1575,6 +1575,43 @@ test("board movement clears the retry guard, so a reason that starts working aga
   expect(decision.cards).toEqual([]);
 });
 
+test("an interval wake carries every fitting Legatus message and credits only those shown", () => {
+  const messages = ["one", "two"].map((id, seq) => ({ seq: seq + 1, id: `message-${id}`,
+    kind: "legatus-message" as const, target: PROJECT, source_project: "legatus:fixture", ref: id,
+    task_id: null, text: `Review ${id}`, sender: CONVERSATION, urgent: 0 as const, pending: 1 as const }));
+  const decision = seatTickDecision(input({ pipelines: [lane()], seatAgenda: messages,
+    state: stateWith({ lastWakeAt: new Date(NOW - 61 * MINUTE).toISOString() }) }));
+  expect(decision.verdict.kind).toBe("wake");
+  if (decision.verdict.kind !== "wake") return;
+  expect(decision.verdict.items.filter(item => item.kind === "agenda").map(item => item.id)).toEqual(["message-one", "message-two"]);
+  expect(decision.verdict.items.length).toBeLessThanOrEqual(DEFAULT_SEAT_TICK_POLICY.itemsPerWake);
+  const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: "fp-1", eventsThrough: 0 })!;
+  expect(commit.itemsShown).toEqual(expect.arrayContaining(messages.map(message => `seat-agenda:${message.id}`)));
+});
+
+test("a full Legatus agenda keeps the disk alert inside the item and text budgets", () => {
+  const messages = Array.from({ length: DEFAULT_SEAT_TICK_POLICY.itemsPerWake }, (_, seq) => ({
+    seq: seq + 1, id: `message-${seq}`, kind: "legatus-message" as const, target: PROJECT,
+    source_project: "legatus:fixture", ref: `message-${seq}`, task_id: null,
+    text: `Review ${seq}: ${"a".repeat(1_150)}`, sender: CONVERSATION, urgent: 0 as const, pending: 1 as const,
+  }));
+  const disk = { id: "disk-space", label: "Disk space low: the state volume has 1 GiB free", episode: "pressure-fixture" };
+  const check = input({ signals: [disk], seatAgenda: messages });
+  const { verdict } = seatTickDecision(check);
+  if (verdict.kind !== "wake") throw new Error(`expected disk-pressure wake, got ${verdict.kind}`);
+  expect(verdict.items[0]?.id).toBe(disk.id);
+  expect(verdict.items).toHaveLength(check.policy.itemsPerWake);
+  expect(verdict.deferred).toBe(1);
+
+  const payload = seatTickWakePayload({ ...verdict, project: PROJECT, signals: [disk] });
+  expect(payload.text).toContain(disk.label);
+  const commit = seatTickWakeCommitPlan(verdict, { fingerprint: "disk-fixture", eventsThrough: 0, frozenText: payload.text })!;
+  expect(commit.diskPressure?.episode).toBe(disk.episode);
+  expect(commit.itemsShown).toContain("seat-agenda:message-0");
+  expect(commit.itemsShown).not.toContain("seat-agenda:message-3");
+  expect(commit.itemsShown).not.toContain("seat-agenda:message-4");
+});
+
 test("the wake commit records the wake, and only the commit advances lastWakeAt", () => {
   const decision = seatTickDecision(input({
     pipelines: [lane()],

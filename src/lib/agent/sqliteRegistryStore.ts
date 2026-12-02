@@ -495,6 +495,8 @@ const carrierColumns = {
 };
 const carrierSelect = Object.entries(carrierColumns).map(([name, expr]) => `${expr} AS ${name}`).join(",");
 const receiptState = "json_extract(value_json,'$.state')";
+const pendingOperatorLaunch = "collection='receipts' AND json_extract(value_json,'$.operatorLaunchWake.state')='pending'";
+const operatorLaunchWakeOrder = "json_extract(value_json,'$.createdAt'), row_key";
 const launchSetupRows = `collection='receipts' AND (
   (COALESCE(${receiptState},'') NOT IN ('completed','failed','conflicted')
     AND json_extract(value_json,'$.admissionOwner') IS NOT NULL)
@@ -2001,6 +2003,9 @@ export class SqliteAgentRegistryStore {
         // The current connection may reopen a database restored from a
         // predecessor that had no launch-setup index.
         if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));
+        if (options.allowArchiveMigration !== false) db.exec(
+          `CREATE INDEX IF NOT EXISTS registry_operator_launch_wakes ON registry_rows(${operatorLaunchWakeOrder}) WHERE ${pendingOperatorLaunch}`,
+        );
         // A restored pre-upgrade database can arrive under a held connection.
         // Install the journal on each connection, including one opened after a
         // file replacement, before any mutation can use it.
@@ -5396,6 +5401,14 @@ export class SqliteAgentRegistryStore {
       FROM registry_rows${index} WHERE ${launchSetupRows}
       AND row_key>? ORDER BY row_key LIMIT ?`)
       .all(selection.after, selection.limit).map(row => row.row_key);
+  }
+
+  pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
+    return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
+      SELECT row_key AS launchId, json_extract(value_json,'$.conversationId') AS conversationId,
+        json_extract(value_json,'$.operatorLaunchWake.project') AS project
+      FROM registry_rows WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
+    `).all(limit);
   }
 
   /** Diagnostic attribution needs one client id, including a conserving
