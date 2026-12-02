@@ -73,11 +73,15 @@ const scope = z.string().regex(/^(?:machine|project:[^:\s*]+|role:(?:\*|[^:\s*]+
 const syncFields = { kind: z.literal("sync"), id: z.string().min(1), at: date, base: ref.nullable(), fetched: ref,
   scopes: z.array(scope), conflicts: ids, automatic: ids };
 const sync = z.discriminatedUnion("operation", [
-  z.strictObject({ ...syncFields, operation: z.literal("apply"), pushed: ref.optional() }),
+  z.strictObject({ ...syncFields, operation: z.literal("apply"), pushed: ref.optional() })
+    .refine(row => {
+      const waiting = new Set(row.conflicts);
+      return row.automatic.every(id => !waiting.has(id));
+    }),
   z.strictObject({ ...syncFields, operation: z.literal("resolve"),
-    resolution: z.strictObject({ id, choice: z.enum(["local", "remote", "both", "keep", "delete"]) }) }),
-]).refine(row => row.operation === "apply" || (row.base === row.fetched && !row.automatic.length
-  && !row.conflicts.includes(row.resolution.id)));
+    resolution: z.strictObject({ id, choice: z.enum(["local", "remote", "both", "keep", "delete"]) }) })
+    .refine(row => row.base === row.fetched && !row.automatic.length && !row.conflicts.includes(row.resolution.id)),
+]);
 
 function decode<T>(schema: z.ZodType<T>, raw: unknown, error: string): T {
   const result = schema.safeParse(raw);

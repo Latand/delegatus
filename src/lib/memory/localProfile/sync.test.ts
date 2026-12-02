@@ -164,6 +164,19 @@ test("an empty affected scope prevents push confirmation", () => inProfileInstal
   });
 }));
 
+test.each([false, true])("a waiting rule recorded as automatic blocks push confirmation, already pushed %p", confirmed => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const remote = snapshot(ref(2), { ...original, rule: remoteText });
+  const { record } = await reviewed(base, remote);
+  expect(record.conflicts).toEqual([original.id]);
+  expect(record.automatic).toEqual([]);
+  if (confirmed) await confirmProfilePush(record.id, remote.ref);
+  await withDamagedRow("sync:" + record.id, "$.automatic", [original.id], async () => {
+    await expect(confirmProfilePush(record.id, remote.ref)).rejects.toThrow("corrupt_profile_sync");
+  });
+}));
+
 test("a malformed sync detail refuses the panel read and the next apply", () => inProfileInstall(async () => {
   const base = await start();
   await reviewed(base, base);
