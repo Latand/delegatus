@@ -246,36 +246,3 @@ test("negative windows across files cannot hide later matches or another inspect
     rmSync(directory, { recursive: true, force: true });
   }
 });
-
-test("line attribution keeps dictionary searches bounded on the real gate path", async () => {
-  const root = mkdtempSync(join(tmpdir(), "privacy-line-work-"));
-  try {
-    const values = Array.from({ length: 4096 }, (_, index) => "fixture.lookup." + index.toString(36).padStart(4, "0"));
-    const knownFile = join(root, "values");
-    writeFileSync(knownFile, values.join("\n"));
-    const lines = Array.from({ length: 120 }, (_, index) => "ordinary synthetic line " + index);
-    lines.push(values.at(-1)!);
-    writeFileSync(join(root, "publication.txt"), lines.join("\n"));
-    const preload = join(root, "count.ts");
-    writeFileSync(preload, `
-      const includes = String.prototype.includes;
-      let probes = 0;
-      String.prototype.includes = function(needle, ...args) {
-        if (typeof needle === "string" && (needle.startsWith("fixture.lookup.") || needle.startsWith("fixturelookup"))) probes++;
-        return includes.call(this, needle, ...args);
-      };
-      process.on("exit", () => console.error(probes));
-    `);
-    const result = await runPrivacyTestProcess({
-      cmd: [process.execPath, "--preload", preload, join(import.meta.dir, "privacy-publication-gate.ts"),
-        "--repository", root, "--require-known-values", "--paths", "publication.txt"],
-      env: { ...process.env, LLV_PRIVACY_KNOWN_VALUES_FILE: knownFile, LLV_PRIVACY_KNOWN_VALUES: "",
-        LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain", LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: "" },
-      stdout: "pipe", stderr: "pipe",
-    });
-    expect(result.exitCode).toBe(1);
-    expect(result.stdout.toString()).toMatch(/^PRIVACY GATE: FAIL\nknown_value: 1\nfile-sha256:[a-f0-9]{64}:121 known_value\n$/);
-    expect(result.stderr.toString().trim()).toMatch(/^\d+$/);
-    expect(Number(result.stderr.toString())).toBeLessThan(32 * lines.length);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});

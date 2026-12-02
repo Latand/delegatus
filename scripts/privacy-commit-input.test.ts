@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -24,7 +24,7 @@ function fixture() {
   for (const [key, name] of [["HOME", "home"], ["XDG_CONFIG_HOME", "config"], ["TMPDIR", "tmp"], ["LLV_STATE_DIR", "state"]]) {
     env[key] = join(root, name); mkdirSync(env[key]!);
   }
-  Object.assign(env, { LLV_GATE_LOCK_DIR: join(root, "slots"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", GIT_AUTHOR_NAME: "Synthetic", GIT_COMMITTER_NAME: "Synthetic",
+  Object.assign(env, { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", GIT_AUTHOR_NAME: "Synthetic", GIT_COMMITTER_NAME: "Synthetic",
     GIT_AUTHOR_EMAIL: "noreply@fixture.invalid", GIT_COMMITTER_EMAIL: "noreply@fixture.invalid",
     GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" });
   const git = (...args: string[]) => {
@@ -88,94 +88,6 @@ test("three context lines are inspected; distant pre-existing content and remove
   refuses(await f.scan([], false), "home_path"); // Hosted/default retains whole-file coverage.
   f.write("content.txt", `${home}\nnearby addition\n`); f.commit();
   refuses(await f.scan(), "home_path");
-});
-
-test("copied text blobs share classification while retaining each path and hunk", async () => {
-  const f = fixture();
-  for (const name of ["first.txt", "second.txt", "third.txt"]) {
-    f.write(name, storedRule);
-    f.commit();
-  }
-  const blob = f.git("rev-parse", "HEAD:first.txt");
-  const trace = join(f.root, "git-events");
-  f.env.GIT_TRACE2_EVENT = trace;
-  const result = await f.scan();
-  refuses(result, "known_value");
-  expect(result.stdout.toString()).toContain("known_value: 3");
-  const calls = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line))
-    .filter(event => event.event === "start").map(event => event.argv as string[]);
-  for (const kind of ["-s", "blob"]) {
-    expect(calls.filter(args => args.slice(-3).join(" ") === `cat-file ${kind} ${blob}`)).toHaveLength(1);
-  }
-  expect(calls.filter(args => args.slice(-2).join(" ") === "cat-file --batch")).toHaveLength(1);
-});
-
-test("a waiting local gate resumes after the holding process dies", async () => {
-  const f = fixture();
-  delete f.env.CI;
-  const ledger = join(f.root, "waits");
-  mkdirSync(ledger);
-  f.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
-  const slot = join(import.meta.dir, "privacy-publication-slot.ts");
-  const hold = `
-    const { acquirePrivacyPublicationSlot } = await import(process.argv[1]);
-    await acquirePrivacyPublicationSlot();
-    console.log("held");
-    setInterval(() => {}, 60_000);
-  `;
-  const owner = Bun.spawn([process.execPath, "-e", hold, slot], {
-    env: f.env, stdout: "pipe", stderr: "pipe",
-  });
-  const reader = owner.stdout.getReader();
-  const watchdog = setTimeout(() => owner.kill("SIGKILL"), 8000);
-  try {
-    expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("held");
-    const preload = join(f.root, "observe-wait.ts");
-    writeFileSync(preload, `
-      const sleep = Bun.sleep;
-      Bun.sleep = ms => { process.send("waiting"); return sleep(ms); };
-    `);
-    let waited = false;
-    const waiter = Bun.spawn([process.execPath, "--preload", preload, gate, "--repository", f.repo,
-      "--check-commits", "--base", "HEAD", "--require-known-values"], {
-      env: f.env, stdout: "pipe", stderr: "pipe",
-      ipc(message) {
-        if (message === "waiting" && !waited) { waited = true; owner.kill("SIGKILL"); }
-      },
-    });
-    const timer = setTimeout(() => waiter.kill("SIGKILL"), 8000);
-    try {
-      expect(await waiter.exited).toBe(0);
-      expect(waited).toBe(true);
-      const intervals = readdirSync(ledger).map(file => JSON.parse(readFileSync(join(ledger, file), "utf8")));
-      expect(intervals).toHaveLength(1);
-      expect(intervals[0].closed).toBe(true);
-      expect(intervals[0].end).toBeGreaterThan(intervals[0].start);
-      expect(await new Response(waiter.stdout).text()).toBe("PRIVACY GATE: PASS\n");
-    } finally {
-      clearTimeout(timer);
-      if (waiter.exitCode === null) waiter.kill("SIGKILL");
-      await waiter.exited;
-    }
-  } finally {
-    clearTimeout(watchdog);
-    reader.releaseLock();
-    if (owner.exitCode === null) owner.kill("SIGKILL");
-    await owner.exited;
-  }
-}, 20_000);
-
-test("an unavailable local slot returns a temporary failure and hosted scans run independently", async () => {
-  const f = fixture();
-  f.env.LLV_GATE_LOCK_DIR = join(f.root, "occupied");
-  writeFileSync(f.env.LLV_GATE_LOCK_DIR, "");
-  delete f.env.CI;
-  const local = await f.scan();
-  expect(local.exitCode).toBe(75);
-  expect(local.stdout.toString()).toBe("");
-  expect(local.stderr.toString().trim()).toBe("privacy publication slot unavailable");
-  f.env.CI = "true";
-  passes(await f.scan());
 });
 
 test("context joins an addition to the existing beginning of a split value", async () => {

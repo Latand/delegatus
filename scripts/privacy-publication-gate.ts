@@ -8,7 +8,6 @@ import { domainToASCII } from "node:url";
 import { inflateSync } from "node:zlib";
 import { readSafeRegularFile } from "./privacy-safe-path";
 
-import { compilePrivacyLiterals } from "./privacy-literal-matcher";
 import { preparedPrivacyText } from "./privacy-text-preparation";
 import { privacyMarkupSpans, stripPrivacyHtml } from "./privacy-markup";
 import { fingerprintNegativeCache } from "./privacy-fingerprint-cache";
@@ -22,7 +21,7 @@ export { canonicalSensitiveText };
 import {
   compactSensitiveText,
   fingerprintKey,
-  fingerprintOfNormalizedValue,
+  knownValueFingerprint,
   parseKnownValues,
   type KnownValue,
   type KnownValueFingerprint,
@@ -1026,8 +1025,7 @@ function safePath(path: string): SafePathResult {
   return { metadata, status: "safe" };
 }
 
-type PreparedKnownValue = Readonly<{
-  exactOnly?: boolean;
+type PreparedKnownValue = Readonly<KnownValue & {
   primary: string;
   fingerprintNeedle: string;
   fingerprint?: KnownValueFingerprint;
@@ -1049,13 +1047,13 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   const fingerprints = new Map<string, KnownValueFingerprint>();
   const preparedValues: PreparedKnownValue[] = [];
   for (const value of values) {
+    const fingerprint = knownValueFingerprint(value);
+    if (fingerprint) fingerprints.set(fingerprintKey(fingerprint), fingerprint);
     // Ordinary primary lookup historically lowercases without NFKC. Exact
     // lookup and fingerprint lookup have their own normalization policies.
     const primary = (value.exactOnly ? value.value.normalize("NFKC") : value.value).toLocaleLowerCase("en-US");
-    const fingerprintNeedle = value.exactOnly ? primary : compactSensitiveText(value.value);
-    const fingerprint = fingerprintOfNormalizedValue(fingerprintNeedle, value.exactOnly);
-    if (fingerprint) fingerprints.set(fingerprintKey(fingerprint), fingerprint);
-    preparedValues.push({ exactOnly: value.exactOnly, primary, fingerprint, fingerprintNeedle });
+    preparedValues.push({ ...value, primary, fingerprint,
+      fingerprintNeedle: value.exactOnly ? primary : compactSensitiveText(value.value) });
   }
   // Only the command supplies a default. Importers keep their existing
   // environment-driven policy, and an explicit empty value disables it.
@@ -1098,19 +1096,7 @@ function loadKnownValues(): { error: boolean; fingerprints: KnownValueFingerprin
   };
 }
 
-function compileKnownValues() {
-  const known = loadKnownValues();
-  return {
-    error: known.error,
-    hasFingerprints: known.fingerprints.length > 0,
-    compactFingerprints: compileFingerprintPlan(known, false),
-    exactFingerprints: compileFingerprintPlan(known, true),
-    primary: compilePrivacyLiterals(known.values.filter(entry => !entry.exactOnly).map(entry => entry.primary)),
-    exact: compilePrivacyLiterals(known.values.filter(entry => entry.exactOnly).map(entry => entry.primary)),
-  };
-}
-
-let knownValues: ReturnType<typeof compileKnownValues>;
+const knownValues = loadKnownValues();
 // A file finding is checked once during inspection and again while producing
 // per-line notices. The prepared text is shared across those views; cache the
 // config-specific match so fingerprint windows are not hashed twice.
@@ -1145,9 +1131,9 @@ function signatureMediaKind(bytes: Buffer): MediaKind | undefined {
   return undefined;
 }
 
-function mediaKind(path: string, readContents: () => Buffer): MediaKind | undefined {
+function mediaKind(path: string): MediaKind | undefined {
   try {
-    const signature = signatureMediaKind(readContents());
+    const signature = signatureMediaKind(readFileSync(path));
     if (signature === "audio" && !audioExtensions.has(extname(path).toLowerCase())) return undefined;
     return signature ?? extensionMediaKind(path);
   } catch {
@@ -1345,9 +1331,7 @@ export function* commitInputs(repository: string, base: string): Generator<Commi
   if (!commits) return;
   const help = spawnCommitInputGit(repository, ["check-attr", "-h"]);
   const supportsSource = /(?:^|\s)--source[ =]/m.test(help.stdout.toString() + help.stderr.toString());
-  // Only successful size checks enter this map. Retain the classification,
-  // never the blob bytes. Path attributes can still promote text to binary.
-  const blobs = new Map<string, { binary?: boolean }>();
+  const binaryBlobs = new Set<string>();
   for (const row of commits.split("\n")) {
     const [commit, ...parents] = row.split(" ");
     if (![commit, ...parents].every(hash => COMMIT_HASH.test(hash))) throw new Error("invalid commit input");
@@ -1390,25 +1374,20 @@ export function* commitInputs(repository: string, base: string): Generator<Commi
       const oldWasRegular = oldMode === "100644" || oldMode === "100755";
       const changedFromNonRegular = oldMode !== "000000" && !oldWasRegular;
       if (oldBlob === blob && oldWasRegular) continue;
-      let checked = blobs.get(blob);
-      if (!checked) {
-        const size = Number(commitInputGit(repository, ["cat-file", "-s", blob]).toString().trim());
-        if (!Number.isSafeInteger(size) || size < 0 || size > maxPublicationBytes) throw new Error("commit blob too large");
-        checked = {};
-        blobs.set(blob, checked);
-      }
+      const size = Number(commitInputGit(repository, ["cat-file", "-s", blob]).toString().trim());
+      if (!Number.isSafeInteger(size) || size < 0 || size > maxPublicationBytes) throw new Error("commit blob too large");
       // A symlink blob stores its target as bytes. Materializing those same
       // bytes as a regular file publishes content the old-side diff omits.
       if (changedFromNonRegular) { yield { ...input, kind: "blob" }; continue; }
-      if (diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined) checked.binary = true;
-      if (checked.binary === undefined) {
+      let binary = binaryBlobs.has(blob) || diffAttributes.get(path) === "unset" || extensionMediaKind(path) !== undefined;
+      if (!binary) {
         const bytes = commitInputGit(repository, ["cat-file", "blob", blob]);
-        checked.binary = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
-        if (!checked.binary) {
-          try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { checked.binary = true; }
+        binary = signatureMediaKind(bytes) !== undefined || bytes.some(byte => byte < 32 && ![9, 10, 13].includes(byte));
+        if (!binary) {
+          try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { binary = true; }
         }
       }
-      if (checked.binary) { yield { ...input, kind: "blob" }; continue; }
+      if (binary) { binaryBlobs.add(blob); yield { ...input, kind: "blob" }; continue; }
       const patch = commitInputGit(repository, ["diff-tree", "--root", "--no-commit-id", "--no-renames", "-r",
         "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--unified=3", "-p", ...endpoints, "--", path]);
       yield { ...input, kind: "text", hunks: addedHunks(new TextDecoder("utf-8", { fatal: true }).decode(patch)) };
@@ -1537,10 +1516,8 @@ export function fingerprintWindowDigest(window: string): string {
 
 /** Read every UTF-16 window, reusing only proven negative windows/blocks. */
 export function matchesFingerprintWindows(text: string, length: number, hashes: ReadonlySet<string>): boolean {
-  return scanFingerprintWindows(text, length, compileFingerprintHashes(hashes));
-}
-
-function compileFingerprintHashes(hashes: ReadonlySet<string>) {
+  const lastStart = text.length - length;
+  if (lastStart < 0) return false;
   const byFirstByte = new Map<number, Buffer[]>();
   for (const hash of hashes) {
     // The original lookup compared lowercase hex strings exactly. Keep that
@@ -1551,12 +1528,6 @@ function compileFingerprintHashes(hashes: ReadonlySet<string>) {
     group.push(bytes);
     byFirstByte.set(bytes[0], group);
   }
-  return byFirstByte;
-}
-
-function scanFingerprintWindows(text: string, length: number, byFirstByte: Map<number, Buffer[]>): boolean {
-  const lastStart = text.length - length;
-  if (lastStart < 0) return false;
   const digest = Buffer.alloc(32);
   const rejected = new Set<string>();
   const blocks = new Set<string>();
@@ -1594,51 +1565,48 @@ function scanFingerprintWindows(text: string, length: number, byFirstByte: Map<n
   return false;
 }
 
-const negativeFingerprintCache = fingerprintNegativeCache(import.meta.path, compileFingerprintHashes.toString() + scanFingerprintWindows.toString());
+const negativeFingerprintCache = fingerprintNegativeCache(import.meta.path, matchesFingerprintWindows.toString());
+const fingerprintPlans = new Map<boolean, { raw: string[]; hashed: Map<number, Set<string>>; policy: string }>();
 
-function compileFingerprintPlan(known: ReturnType<typeof loadKnownValues>, exactOnly: boolean) {
-  const fingerprintsByLength = new Map<number, Set<string>>();
-  const plaintext = new Map<string, string>();
-  const rawValues: string[] = [];
-  for (const entry of known.values) {
-    if ((entry.exactOnly === true) !== exactOnly) continue;
-    const value = entry.fingerprintNeedle;
-    // UTF-8 is injective for well-formed UTF-16 without replacement bytes.
-    // A lone surrogate can hash like U+FFFD, so those values retain hashing.
-    if (!value.isWellFormed() || value.includes("\ufffd")) continue;
-    const fingerprint = entry.fingerprint;
-    if (fingerprint) plaintext.set(fingerprintKey(fingerprint), value);
-  }
-  for (const fingerprint of known.fingerprints) {
-    if ((fingerprint.exactOnly === true) !== exactOnly) continue;
-    // When verified plaintext behind a fingerprint is already supplied,
-    // substring search covers precisely its windows without hashing each one.
-    const raw = plaintext.get(fingerprintKey(fingerprint));
-    if (raw !== undefined) {
-      // The exact primary matcher already searches this identical literal.
-      if (!exactOnly) rawValues.push(raw);
-      continue;
+function matchesKnownFingerprint(text: string, exactOnly = false): boolean {
+  let plan = fingerprintPlans.get(exactOnly);
+  if (!plan) {
+    const fingerprintsByLength = new Map<number, Set<string>>();
+    const plaintext = new Map<string, string>();
+    const rawValues: string[] = [];
+    for (const entry of knownValues.values) {
+      if ((entry.exactOnly === true) !== exactOnly) continue;
+      const value = entry.fingerprintNeedle;
+      // UTF-8 is injective for well-formed UTF-16 without replacement bytes.
+      // A lone surrogate can hash like U+FFFD, so those values retain hashing.
+      if (!value.isWellFormed() || value.includes("\ufffd")) continue;
+      const fingerprint = entry.fingerprint;
+      if (fingerprint) plaintext.set(fingerprintKey(fingerprint), value);
     }
-    const hashes = fingerprintsByLength.get(fingerprint.length) ?? new Set<string>();
-    hashes.add(fingerprint.sha256);
-    fingerprintsByLength.set(fingerprint.length, hashes);
+    for (const fingerprint of knownValues.fingerprints) {
+      if ((fingerprint.exactOnly === true) !== exactOnly) continue;
+      // When verified plaintext behind a fingerprint is already supplied,
+      // substring search covers precisely its windows without hashing each one.
+      const raw = plaintext.get(fingerprintKey(fingerprint));
+      if (raw !== undefined) {
+        rawValues.push(raw);
+        continue;
+      }
+      const hashes = fingerprintsByLength.get(fingerprint.length) ?? new Set<string>();
+      hashes.add(fingerprint.sha256);
+      fingerprintsByLength.set(fingerprint.length, hashes);
+    }
+    const policy = JSON.stringify([exactOnly, [...fingerprintsByLength]
+      .sort(([left], [right]) => left - right).map(([length, hashes]) => [length, [...hashes].sort()])]);
+    plan = { raw: rawValues, hashed: fingerprintsByLength, policy };
+    fingerprintPlans.set(exactOnly, plan);
   }
-  const policy = JSON.stringify([exactOnly, [...fingerprintsByLength]
-    .sort(([left], [right]) => left - right).map(([length, hashes]) => [length, [...hashes].sort()])]);
-  return {
-    raw: compilePrivacyLiterals(rawValues),
-    hashed: new Map([...fingerprintsByLength].map(([length, hashes]) => [length, compileFingerprintHashes(hashes)])),
-    policy,
-  };
-}
-
-function matchesKnownFingerprint(text: string, plan: ReturnType<typeof compileFingerprintPlan>): boolean {
-  if (plan.raw(text)) return true;
+  if (plan.raw.some((raw) => text.includes(raw))) return true;
   if (plan.hashed.size === 0) return false;
   const cacheKey = negativeFingerprintCache?.key(text, plan.policy);
   if (cacheKey && negativeFingerprintCache?.has(cacheKey)) return false;
   for (const [length, hashes] of plan.hashed) {
-    if (scanFingerprintWindows(text, length, hashes)) return true;
+    if (matchesFingerprintWindows(text, length, hashes)) return true;
   }
   if (cacheKey) negativeFingerprintCache?.add(cacheKey);
   return false;
@@ -1787,10 +1755,10 @@ function pngMetadata(bytes: Buffer): { animated?: boolean; error: boolean; liveS
   return { animated, error: false, liveSource, text: values.join("\n") };
 }
 
-function inspectMediaMetadata(readContents: () => Buffer, kind: MediaKind | undefined): Set<FindingClass> {
+function inspectMediaMetadata(path: string, kind: MediaKind | undefined): Set<FindingClass> {
   if (kind !== "png" && kind !== "raster" && kind !== "animated") return new Set();
   try {
-    const bytes = readContents();
+    const bytes = readFileSync(path);
     if (kind === "png") {
       const metadata = pngMetadata(bytes);
       if (metadata.error) return new Set(["inspection_error"]);
@@ -2019,10 +1987,6 @@ function matchesContextualIdentity(text: string, sourceViews: string): boolean {
 }
 
 export function sensitiveClasses(text: string): Set<FindingClass> {
-  return inspectSensitiveText(text, true);
-}
-
-function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<FindingClass> {
   const prepared = preparedPrivacyText(text, () => {
     const normalized = normalizedSensitiveText(text);
     const masked = maskApprovedPublicValues(text);
@@ -2039,13 +2003,13 @@ function inspectSensitiveText(text: string, checkKnownValue: boolean): Set<Findi
     for (const finding of staticSensitiveClasses(searchableText)) findings.add(finding);
     prepared.staticFindings = [...findings];
   }
-  if (!checkKnownValue) return findings;
   let matchesKnownValue = knownValueMatches.get(prepared);
   if (matchesKnownValue === undefined) {
     const normalizedText = known.searchable.toLocaleLowerCase("en-US");
-    matchesKnownValue = knownValues.primary(normalizedText) || knownValues.exact(known.exactSearchable)
-      || matchesKnownFingerprint(known.compact, knownValues.compactFingerprints)
-      || matchesKnownFingerprint(known.exactSearchable, knownValues.exactFingerprints)
+    matchesKnownValue = knownValues.values.some((entry) => entry.exactOnly
+      ? known.exactSearchable.includes(entry.primary)
+      : normalizedText.includes(entry.primary))
+      || matchesKnownFingerprint(known.compact) || matchesKnownFingerprint(known.exactSearchable, true)
       || matchesContextualIdentity(known.searchable, known.exactSearchable);
     knownValueMatches.set(prepared, matchesKnownValue);
   }
@@ -2059,10 +2023,10 @@ function isTextLikePath(path: string): boolean {
   return textExtensions.has(extname(path).toLowerCase()) || textBasenames.has(basename(path));
 }
 
-function inspectText(path: string, kind: MediaKind | undefined, readContents: () => Buffer): Set<FindingClass> {
+function inspectText(path: string, kind: MediaKind | undefined): Set<FindingClass> {
   if (kind) return new Set();
   try {
-    const contents = readContents();
+    const contents = readFileSync(path);
     const utf8 = contents.toString("utf8");
     const views = [utf8];
     const startsUtf32LittleEndian = contents.subarray(0, 4).equals(Buffer.from([0xff, 0xfe, 0x00, 0x00]));
@@ -2287,7 +2251,7 @@ function currentRepositoryRoot(): string | undefined {
 
 const repositoryRoot = currentRepositoryRoot();
 
-function provenanceFor(path: string, readContents: () => Buffer, inspectionRoot = repositoryRoot, trustedBase?: string): ProvenanceResult {
+function provenanceFor(path: string, inspectionRoot = repositoryRoot, trustedBase?: string): ProvenanceResult {
   const manifestPath = join(dirname(path), "privacy-manifest.json");
   const invalid: ProvenanceResult = { expectedFindingClasses: new Set(), status: "invalid" };
   const manifestPathResult = safePath(manifestPath);
@@ -2328,7 +2292,7 @@ function provenanceFor(path: string, readContents: () => Buffer, inspectionRoot 
     const expectedSource = asset.classification === "redacted-placeholder" ? "redacted-live-capture" : "deterministic-generator";
     if (asset.source !== expectedSource) return invalid;
     if (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(asset.sha256)) return invalid;
-    const actualHash = createHash("sha256").update(readContents()).digest("hex");
+    const actualHash = createHash("sha256").update(readFileSync(path)).digest("hex");
     if (actualHash !== asset.sha256) return invalid;
     if (!Array.isArray(asset.sourceDigests) || asset.sourceDigests.length === 0 || asset.sourceDigests.length > 16) return invalid;
     const sourceDigests = new Set<string>();
@@ -2437,9 +2401,9 @@ function trustedVendorExemptions(path: string, inspectionRoot: string | undefine
     : new Set();
 }
 
-function inspectFileContents(path: string, kind: MediaKind | undefined, readContents: () => Buffer): Set<FindingClass> {
+function inspectFileContents(path: string, kind: MediaKind | undefined): Set<FindingClass> {
   return new Set([
-    ...inspectMediaMetadata(readContents, kind), ...inspectText(path, kind, readContents),
+    ...inspectMediaMetadata(path, kind), ...inspectText(path, kind),
   ]);
 }
 
@@ -2449,11 +2413,11 @@ export function inspectPaths(
   requireKnownValues = false,
   inspectionRoot = repositoryRoot,
   trustedBase?: string,
-  attributionNotices?: string[],
+  attributionNotices: string[] = [],
   inspectContents = inspectFileContents,
 ): Map<FindingClass, number> {
   const findings = new Map<FindingClass, number>();
-  if (knownValues.error || configurationError || (requireKnownValues && !knownValues.hasFingerprints)) {
+  if (knownValues.error || configurationError || (requireKnownValues && knownValues.fingerprints.length === 0)) {
     addFinding(findings, "configuration_error");
   }
   for (const path of paths) {
@@ -2470,12 +2434,10 @@ export function inspectPaths(
       addFinding(findings, "inspection_error");
       continue;
     }
-    let contents: Buffer | undefined;
-    const readContents = () => contents ??= readFileSync(path);
-    const kind = mediaKind(path, readContents);
-    const pathFindings = new Set(inspectContents(path, kind, readContents));
+    const kind = mediaKind(path);
+    const pathFindings = new Set(inspectContents(path, kind));
     if (kind && kind !== "audio") {
-      const provenance = provenanceFor(path, readContents, inspectionRoot, trustedBase);
+      const provenance = provenanceFor(path, inspectionRoot, trustedBase);
       if (provenance.status === "missing") pathFindings.add("provenance_missing");
       if (provenance.status === "invalid") pathFindings.add("provenance_invalid");
       if (provenance.status === "valid" && provenance.expectedFindingClasses.size > 0) {
@@ -2491,27 +2453,18 @@ export function inspectPaths(
     }
     const vendorExemptions = trustedVendorExemptions(path, inspectionRoot);
     for (const finding of vendorExemptions) pathFindings.delete(finding);
-    for (const finding of pathFindings) addFinding(findings, finding);
-    if (!attributionNotices || !pathFindings.size) continue;
-    const repositoryPath = relative(inspectionRoot ?? resolve("."), path).split(sep).join("/");
-    if (!repositoryPath || repositoryPath.startsWith("../") || isAbsolute(repositoryPath)) continue;
-    const linesByClass = new Map<FindingClass, number[]>();
-    if (!kind) {
-      try {
-        const lines = readContents().toString("utf8").split(/\r?\n/);
-        for (const [index, line] of lines.entries()) {
-          for (const finding of inspectSensitiveText(line, pathFindings.has("known_value"))) {
-            if (!pathFindings.has(finding)) continue;
-            const locations = linesByClass.get(finding);
-            if (locations) locations.push(index + 1);
-            else linesByClass.set(finding, [index + 1]);
-          }
-        }
-      } catch { linesByClass.clear(); /* Retain path-only notices. */ }
-    }
-    const pathDigest = createHash("sha256").update(repositoryPath).digest("hex");
     for (const finding of pathFindings) {
-      const lines = linesByClass.get(finding) ?? [];
+      addFinding(findings, finding);
+      const repositoryPath = relative(inspectionRoot ?? resolve("."), path).split(sep).join("/");
+      if (!repositoryPath || repositoryPath.startsWith("../") || isAbsolute(repositoryPath)) continue;
+      let lines: number[] = [];
+      if (!kind) {
+        try {
+          lines = readFileSync(path, "utf8").split(/\r?\n/)
+            .flatMap((line, index) => sensitiveClasses(line).has(finding) ? [index + 1] : []);
+        } catch { /* The aggregate finding still carries a path-only notice. */ }
+      }
+      const pathDigest = createHash("sha256").update(repositoryPath).digest("hex");
       if (lines.length) {
         attributionNotices.push(...lines.map((line) => `file-sha256:${pathDigest}:${line} ${finding}`));
       } else {
@@ -2570,12 +2523,12 @@ function inspectCommitAdditions(repository: string, base: string, requireKnownVa
         continue;
       }
       const root = snapshotAt(input.commit);
-      const detected = inspectPaths([join(root, input.path)], false, false, root, base, undefined, (path, kind, readContents) => {
+      const detected = inspectPaths([join(root, input.path)], false, false, root, base, [], (path, kind) => {
         // inspectText's refusal depends on whether this particular filename
         // is classified as text, even when the blob bytes and media kind match.
         const key = `${input.blob}:${kind ?? "text"}:${isTextLikePath(path) ? "text-like" : "other"}`;
         let result = content.get(key);
-        if (!result) { result = inspectFileContents(path, kind, readContents); content.set(key, result); }
+        if (!result) { result = inspectFileContents(path, kind); content.set(key, result); }
         return result;
       });
       for (const [finding, count] of detected) {
@@ -3121,7 +3074,7 @@ export function reportPrivacyFindings(findings: Map<FindingClass, number>, notic
 }
 
 export function runPublicationGate(arguments_: string[], landed?: LandedPushEvidence): void {
-  if (arguments_.includes("--require-known-values") && !knownValues.hasFingerprints
+  if (arguments_.includes("--require-known-values") && knownValues.fingerprints.length === 0
     && (!knownValues.error || process.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE === undefined)) {
     console.error("Known-value catalog unavailable. Set LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE to the committed scripts/privacy-known-value-fingerprints.json, or pass LLV_PRIVACY_KNOWN_VALUES_FILE or LLV_PRIVACY_KNOWN_VALUES.");
   }
@@ -3172,25 +3125,4 @@ export function runPublicationGate(arguments_: string[], landed?: LandedPushEvid
   reportPrivacyFindings(pathFindings, notices);
 }
 
-async function runCli() {
-  const args = process.argv.slice(2);
-  const localCommitGate = process.env.CI === undefined && args.includes("--check-commits");
-  let release: (() => void) | undefined;
-  if (localCommitGate) {
-    try {
-      const slot = await (await import("./privacy-publication-slot")).acquirePrivacyPublicationSlot();
-      release = slot.release;
-    } catch {
-      console.error("privacy publication slot unavailable");
-      process.exitCode = 75;
-      return;
-    }
-  }
-  try {
-    knownValues = compileKnownValues();
-    runPublicationGate(args);
-  } finally { release?.(); }
-}
-
-if (import.meta.main) void runCli();
-else knownValues = compileKnownValues();
+if (import.meta.main) runPublicationGate(process.argv.slice(2));

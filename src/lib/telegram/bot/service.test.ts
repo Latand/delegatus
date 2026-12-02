@@ -1451,3 +1451,112 @@ test("a hidden undecodable photo keeps its hard refusal and offers no confirmati
   expect(error.extra.confirmation).toBeUndefined();
   expect(transport.callsOf("sendPhoto")).toHaveLength(0);
 });
+
+test("plain text sends only link entities, using UTF-16 offsets after astral characters", async () => {
+  await allowedTeam();
+  const url = "https://example.org/a_(b)";
+  const input = { chat: "team-reports", conversationId: null, clientRequestId: "linked-text",
+    text: `😀𐐷 [Person](tg://user?id=123) & [site](${url}) **literal**` };
+  transport.script("sendMessage", ok({ message_id: 81, date: T0 }));
+  await service.send(input);
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: "😀𐐷 Person & site **literal**",
+    entities: [{ type: "text_mention", offset: 5, length: 6, user: { id: 123 } },
+      { type: "text_link", offset: 14, length: 4, url }] });
+  expect(await service.send(input)).toMatchObject({ messageIds: [81], alreadySent: true });
+  expect(transport.callsOf("sendMessage")).toHaveLength(1);
+});
+
+test("plain text keeps code and unsupported targets literal and shows the name for an invalid mention", async () => {
+  await allowedTeam();
+  const example = "[example](https://example.org)";
+  const literal = [
+    "array[index] [incomplete](here", `\`${example}\` \\${example}`, "~~~", example, "~~~",
+    "see [step 1](note: do this) now", String.raw`file [cfg](C:\config\cfg.ini)`, "arr[i](x:y) call",
+    "[docs](mailto:info@example.org)", '[x](https://example.org "title")', "[web](https://)", "[unsupported](file:///example)",
+  ].join("\n");
+  transport.script("sendMessage", ok({ message_id: 82, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "literal",
+    text: `${literal}\n[person](tg://user?id=x)` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: `${literal}\nperson` });
+});
+
+test("plain sends keep invalid web authorities visible and link an IPv6 destination", async () => {
+  await allowedTeam();
+  const literal = "[app](http://localhost:3000) ok [wiki](https://intranet/) [bad](https://bad{host}.example)";
+  const url = "https://[::1]:3000/app";
+  transport.script("sendMessage", ok({ message_id: 83, date: T0 }));
+  const result = await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-authority",
+    text: `${literal} [app](${url})` });
+  expect(result).toMatchObject({ messageIds: [83] });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{
+    chat_id: TEAM.id, text: `${literal} app`, entities: [{ type: "text_link", offset: literal.length + 1, length: 3, url }],
+  }]);
+});
+
+test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
+  await allowedTeam();
+  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
+  const sameHost = "https://example.org/x";
+  const url = "https://example.org";
+  const text = `${literal} ${sameHost} site 1`;
+  transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
+    text: `${literal} [${sameHost}](${url}/y) [site](${url}) [1](${url})` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text, entities: [
+    { type: "text_link", offset: literal.length + 1, length: sameHost.length, url: `${url}/y` },
+    { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
+    { type: "text_link", offset: text.length - 1, length: 1, url },
+  ] });
+});
+
+test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {
+  await allowedTeam();
+  transport.script("sendMessage", ok({ message_id: 71, date: T0 }), ok({ message_id: 72, date: T0 }));
+  const prefix = "x".repeat(4093);
+  const url = "http://example.org";
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "split-link",
+    text: `${prefix}[😀site](${url}) [P](tg://user?id=7)` });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([
+    { chat_id: TEAM.id, text: prefix },
+    { chat_id: TEAM.id, text: "😀site P", entities: [{ type: "text_link", offset: 0, length: 6, url },
+      { type: "text_mention", offset: 7, length: 1, user: { id: 7 } }] },
+  ]);
+  expect(splitMessageText("z".repeat(4095) + "😀!", "plain")).toEqual(["z".repeat(4095), "😀!"]);
+});
+
+test("a rejected mention leaves its name and the other link, and a lost reply never resends", async () => {
+  await allowedTeam();
+  const url = "https://example.org";
+  const input = { chat: "team-reports", conversationId: null, clientRequestId: "mention-refusal",
+    text: `[Person](tg://user?id=123) [site](${url})` };
+  transport.script("sendMessage", refused(400, "Bad Request: USER_ID_INVALID"), ok({ message_id: 90, date: T0 }));
+  expect(await service.send(input)).toMatchObject({ messageIds: [90] });
+  expect(transport.callsOf("sendMessage")[1]!.params).toEqual({ chat_id: TEAM.id, text: "Person site",
+    entities: [{ type: "text_link", offset: 7, length: 4, url }] });
+  transport.script("sendMessage", unreachable("timed_out"));
+  const lost = { ...input, clientRequestId: "mention-lost" };
+  for (let attempt = 0; attempt < 2; attempt++)
+    await expect(service.send(lost)).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(transport.callsOf("sendMessage")).toHaveLength(3);
+});
+
+test("documents, photos and each album item carry native caption entities", async () => {
+  await allowedTeam();
+  const common = { conversationId: null, chat: "team-reports" };
+  const path = await validImage("caption.png", "png");
+  const mention = { path, caption: "[Person](tg://user?id=7)" };
+  const link = { path, caption: "[site](https://example.org)" };
+  const personCaption = { caption: "Person", caption_entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 7 } }] };
+  const siteCaption = { caption: "site", caption_entities: [{ type: "text_link", offset: 0, length: 4, url: "https://example.org" }] };
+  transport.script("sendPhoto", ok({ message_id: 81, date: T0 }));
+  transport.script("sendDocument", ok({ message_id: 82, date: T0 }));
+  transport.script("sendMediaGroup", ok([{ message_id: 83, date: T0 }, { message_id: 84, date: T0 }]));
+  await service.sendMedia({ ...common, clientRequestId: "photo-caption", images: [mention] });
+  await service.sendDocument({ ...common, clientRequestId: "doc-caption", document: link });
+  await service.sendMedia({ ...common, clientRequestId: "album-caption", images: [link, mention] });
+  expect(transport.callsOf("sendPhoto")[0]!.params).toMatchObject(personCaption);
+  expect(transport.callsOf("sendDocument")[0]!.params).toMatchObject(siteCaption);
+  expect(JSON.parse(String(transport.callsOf("sendMediaGroup")[0]!.params.media))).toEqual([
+    { type: "photo", media: "attach://photo0", ...siteCaption }, { type: "photo", media: "attach://photo1", ...personCaption },
+  ]);
+});

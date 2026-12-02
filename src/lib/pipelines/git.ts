@@ -22,8 +22,7 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { acquirePrivacyPublicationSlot, PRIVACY_SLOT_UNAVAILABLE } from "../../../scripts/privacy-publication-slot";
-import { PUBLICATION_TRANSPORT_MS, consumePublicationCheckReceipt, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, PRIVACY_SLOT_UNAVAILABLE, consumePublicationCheckReceipt, installedPrivacyAdmission, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature, type PublicationPrivacySlot } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
 import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -2829,7 +2828,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
     ? path.join(pipelineArtifactsDir(pipeline.id), `publication-checks-${pipeline.delivery!.operation!.id}.json`) : undefined;
   let phaseTimings: NonNullable<PipelinePublishResult["phaseTimings"]> = { preparationMs: 0, checksMs: 0, transportMs: 0 };
   let push: ExecResult;
-  let privacySlot: Awaited<ReturnType<typeof acquirePrivacyPublicationSlot>> | undefined;
+  let privacySlot: PublicationPrivacySlot | undefined;
   try {
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
@@ -2864,14 +2863,15 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
           Math.ceil(2 * elapsed)) + PUBLICATION_PACK_MARGIN_MS);
       }
       // An older or failed gate cannot turn an exit code into a check receipt.
-      const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission");
+      const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission")
+        ? installedPrivacyAdmission(path.dirname(canonicalGate)) : undefined;
       const binding = publicationCheckBinding(pushEnv);
       // Claim preparation's single-use result while fresh. Only an admitted
       // operation issues a transport receipt, with its own 60-second lifetime.
       const checkReceipt = reservePrivacy ? consumePublicationCheckReceipt(receiptFile, binding) : readPublicationCheckReceipt(receiptFile, binding);
       if (reservePrivacy) {
         const queued = performance.now();
-        try { privacySlot = await acquirePrivacyPublicationSlot(process.env, signal); }
+        try { privacySlot = await reservePrivacy(process.env, signal); }
         catch {
           signal.throwIfAborted();
           return { ok: false, outcome: "not-landed", error: PRIVACY_SLOT_UNAVAILABLE,

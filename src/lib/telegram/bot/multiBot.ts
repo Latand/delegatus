@@ -3,6 +3,7 @@ import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { TelegramBotRefusal, TelegramChatBot, TelegramLastDelivery, TelegramPostingBot } from "./contracts";
 import { scrubTelegramDiagnostic } from "./diagnostics";
+import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
 import { outboundState, releaseUnsentClaim, type PublicationTarget } from "./outbound";
 import type { ChatRow, TelegramBotStore } from "./store";
@@ -311,6 +312,16 @@ export class BotSelector {
         }
       }
     };
+    const dispatch = async <T,>(bot: PostingBot, method: string, params: Record<string, unknown>, options: Parameters<BotTransport["call"]>[2]) => {
+      const result = await bot.transport.call<T>(method, params, options);
+      if (bot.clone || result.ok || result.kind !== "http" || result.status !== 400
+        || !/mention|user[_ ]id[_ ]invalid|user (?:not found|is inaccessible)|no access to the user|invalid user (?:id|identifier)|can't find (?:the )?user|can't parse entities/i.test(result.description ?? "")) return result;
+      const readable = adaptTelegramLinks(params, "omitMentions");
+      if (readable === params) return result;
+      authorize(bot, params.chat_id);
+      if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
+      return bot.transport.call<T>(method, readable, options);
+    };
     const transport: BotTransport = { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]): Promise<BotCallResult<T>> => {
       try {
       if (method === "sendRichMessage") capability = (params.rich_message as { media?: unknown[] } | undefined)?.media?.length ? "canSendPhotos" : "canPost";
@@ -319,7 +330,7 @@ export class BotSelector {
       if (pinned && selected) {
         authorize(selected, params.chat_id);
         if (!available(selected)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
-        const result = await selected.transport.call<T>(method, params, options);
+        const result = await dispatch<T>(selected, method, params, options);
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
@@ -430,7 +441,7 @@ export class BotSelector {
         if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
         retryBot = null;
         authorize(bot, params.chat_id);
-        const result = await bot.transport.call<T>(method, params, options);
+        const result = await dispatch<T>(bot, method, params, options);
         if (result.ok) {
           pinned = true;
           const messages = Array.isArray(result.result) ? result.result : [result.result];

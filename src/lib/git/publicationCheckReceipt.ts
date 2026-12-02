@@ -1,10 +1,25 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
 import path from "node:path";
 
 /** One publication owns one handoff. No credential is written here. */
 export const PUBLICATION_TRANSPORT_MS = 60_000;
 const MAX_RECEIPT_BYTES = 16_384;
+
+export const PRIVACY_SLOT_UNAVAILABLE = "privacy publication slot unavailable";
+export interface PublicationPrivacySlot { fd: number; release(): void }
+type AcquirePrivacySlot = (env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<PublicationPrivacySlot>;
+
+/** Older installations run the same scan directly. Resolve only the installed
+ * helper here, never a module supplied by the shipment or candidate checkout. */
+export function installedPrivacyAdmission(scriptsDirectory: string): AcquirePrivacySlot | undefined {
+  const file = path.join(scriptsDirectory, "privacy-publication-slot.ts");
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
+  const { acquirePrivacyPublicationSlot } = createRequire(file)(file);
+  if (typeof acquirePrivacyPublicationSlot !== "function") throw new Error(PRIVACY_SLOT_UNAVAILABLE);
+  return acquirePrivacyPublicationSlot;
+}
 
 /** Read a declaration without executing an older gate's unknown arguments. */
 export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefined {

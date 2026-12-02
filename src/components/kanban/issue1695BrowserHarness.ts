@@ -2672,6 +2672,20 @@ const planKeys = (scene: string, selector: string, interact?: (row: Locator) => 
     if (await row.evaluate(element => element.previousElementSibling?.getAttribute("data-keys-row")) !== "openai")
       throw new Error("ChatGPT plan must follow the OpenAI key");
     await interact?.(row);
+    const read = await row.evaluate(element => {
+      const left = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getClientRects()[0]!.left; };
+      const input = element.querySelector<HTMLInputElement>("[data-chatgpt-plan-paste] input");
+      let clipped = 0;
+      if (input) {
+        const style = getComputedStyle(input);
+        const pen = document.createElement("canvas").getContext("2d")!;
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        clipped = pen.measureText(input.placeholder).width - (input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+      }
+      return { offColumn: left(element.querySelector("span.font-semibold")!) - left(element.previousElementSibling!.querySelector("span.font-semibold")!), clipped };
+    });
+    if (Math.abs(read.offColumn) > 1) throw new Error(`The plan row starts ${read.offColumn.toFixed(1)} px off the key names`);
+    if (read.clipped > 0) throw new Error(`The address placeholder is cut by ${read.clipped.toFixed(1)} px`);
   },
   defining: `[data-keys-row='chatgpt-plan']${selector}`,
 });
@@ -2681,6 +2695,18 @@ const noPlanAction = async (row: Locator) => {
 const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
+  planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
+  planKeys("ended", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-paste-refusal='paste_no_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+    // The field goes with the attempt and the list moves up under the pointer: no row is framed hovered.
+    await row.locator("[data-chatgpt-plan-paste]").waitFor({ state: "detached" });
+    await row.page().mouse.move(0, 0);
+  }),
   planKeys("connected", " [data-keys-menu][role=menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     const menu = row.getByRole("menu");
@@ -2698,7 +2724,10 @@ const PLAN_FRAMES = [
     await row.locator("[role=status]").nth(1).waitFor();
     await row.locator("[data-chatgpt-plan-start]").waitFor();
   }),
-  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]"),
+  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]", async row => {
+    const actions = await row.locator("button:not([data-chatgpt-plan-menu])").count();
+    if (actions !== 1) throw new Error(`A rejected registration offered ${actions} actions`);
+  }),
   planKeys("limit", "[data-chatgpt-plan-state='plan_limit'] [data-keys-menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
@@ -2707,9 +2736,7 @@ const PLAN_FRAMES = [
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
   }),
-  planKeys("remote", "[data-chatgpt-plan-state='remote_browser']", noPlanAction),
   planKeys("staging", "[data-chatgpt-plan-state='off_staging']", noPlanAction),
-  planKeys("unconfigured", "[data-chatgpt-plan-state='off_unconfigured']", noPlanAction),
   planKeys("unsupported", "[data-chatgpt-plan-state='off_unsupported_platform']", noPlanAction),
   planKeys("declined", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("unconfirmed", " a[href='https://chatgpt.com/settings']"),
@@ -2862,11 +2889,180 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "voice", name: "details-api", scene: "voice-file", section: "voice", query: "dev=default", details: true, defining: "[data-settings-details]" },
 ];
 
+/* «Agent mapping» as a page of «Roles and workers» (2026-12-02): the accounts read while it is out, after it failed,
+   answered with every engine signed in, and answered with Codex signed out (its banner); the section before the page
+   opens and after back; the Accounts page its sign-in opens and the return from it to a lower row; Dictation as a section of its own. Each mapping frame also
+   asserts the table fits the window's width (nothing scrolls sideways) and, from 900 px, that every role name takes one
+   line. A delayed answer is measured against the loading screen: no row moves or changes height. */
+const MAPPING_ROW = "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']";
+const NOT_CONNECTED = /is not connected|не підключено/;
+async function noSidewaysScroll(page: Page) {
+  const over = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
+    const table = document.querySelector<HTMLElement>("[data-agent-mapping]");
+    if (!scroller) return -1;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => row.getBoundingClientRect().right - scroller.getBoundingClientRect().right);
+    return Math.max(scroller.scrollWidth - scroller.clientWidth, table ? table.scrollWidth - table.clientWidth : 0, ...rows);
+  });
+  if (over > 1) throw new Error(`the mapping runs ${over.toFixed(1)} px past the window's width`);
+  /* No role name ends in an ellipsis: a name wider than its cell takes a second line. */
+  const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")]
+    .filter((name) => name.scrollWidth > name.clientWidth + 1).map((name) => name.textContent ?? ""));
+  if (cut.length) throw new Error(`role names cut: ${cut.join(" | ")}`);
+  const wrapped = await page.evaluate(() => innerWidth < 900 ? [] : [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")].filter((name) => {
+    const range = document.createRange();
+    range.selectNodeContents(name);
+    return new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top))).size > 1;
+  }).map((name) => name.textContent ?? ""));
+  if (wrapped.length) throw new Error(`role names wrap: ${wrapped.join(" | ")}`);
+}
+/* Where every line above the rows and every row stands, in the scroller's own coordinates. */
+const mappingGeometry = (page: Page) => page.evaluate(() => {
+  const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+  const origin = scroller.getBoundingClientRect().top - scroller.scrollTop;
+  return Object.fromEntries([...scroller.querySelectorAll<HTMLElement>("[data-mapping-legend], [data-mapping-head], [data-mapping-group] > :first-child, [data-mapping-row]")].map((element, index) => {
+    const box = element.getBoundingClientRect();
+    return [element.getAttribute("data-mapping-row") ?? `line ${index}`, { top: box.top - origin, height: box.height }];
+  }));
+});
+const settled = (page: Page) => page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+/* The accounts answer while the table is on screen, every engine signed in: nothing above or inside the rows moves. */
+const mappingArrive = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-accounts='loading']").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  await page.evaluate(() => { document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]")!.scrollTop = 0; });
+  await settled(page);
+  const before = await mappingGeometry(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("mapping-answer")));
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]") && document.querySelector("[data-mapping-headroom]"), undefined, { timeout: 20_000 });
+  await settled(page);
+  const after = await mappingGeometry(page);
+  const moved = Object.entries(before).flatMap(([key, was]) => {
+    const now = after[key];
+    return !now || Math.abs(now.top - was.top) > 1 || Math.abs(now.height - was.height) > 1 ? [`${key} ${was.top.toFixed(1)}/${was.height.toFixed(1)} -> ${now ? `${now.top.toFixed(1)}/${now.height.toFixed(1)}` : "gone"}`] : [];
+  });
+  if (!before.builder || !before["issue-reporter"]) throw new Error("the measurement reads no rows");
+  if (moved.length) throw new Error(`the answer moved ${moved.length}: ${moved.slice(0, 4).join("; ")}`);
+  await noSidewaysScroll(page);
+};
+/* A stale reading draws nothing on the rows: no headroom, and no danger colour beyond a «very heavy» cost chip. */
+const mappingStale = async (page: Page) => {
+  await mappingAnswered(page);
+  const marks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] *")]
+    .filter((element) => element.matches("[data-mapping-headroom]") || (element.classList.contains("text-danger") && !element.matches("[data-cost-class='very-heavy']")))
+    .map((element) => element.textContent ?? ""));
+  if (marks.length) throw new Error(`a stale reading draws ${marks.length} marks: ${marks.slice(0, 3).join(" | ")}`);
+};
+const openMapping = async (page: Page) => {
+  const row = page.locator(MAPPING_ROW).first();
+  await row.scrollIntoViewIfNeeded();
+  const name = (await row.innerText()).trim();
+  await row.click();
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-agent-mapping]").waitFor();
+  /* The row and the page it opens have one name. */
+  const title = (await page.locator("[data-settings-back] [data-settings-title]").innerText()).trim();
+  if (name !== title) throw new Error(`the row «${name}» opens a page titled «${title}»`);
+};
+const mappingAnswered = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-row='builder']").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await noSidewaysScroll(page);
+};
+/* The sign-in detour from a lower row, by keyboard: the rare group opened, a Codex row's «Sign in», the Accounts page,
+   Escape. The mapping must stand at the scroll it was left at, that row's «Sign in» focused and on the screen. */
+const mappingReturn = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-banner]").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  const buttons = page.locator("[data-mapping-row] [data-mapping-connect='codex']");
+  const button = buttons.nth(await buttons.count() - 3);
+  await button.scrollIntoViewIfNeeded();
+  await button.focus();
+  const read = () => page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+    const active = document.activeElement as HTMLElement;
+    const box = active.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    /* The lines the screen's two edges cut here. */
+    const cut: string[] = [];
+    const walk = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if ((rect.top < view.top - 0.5 && rect.bottom > view.top + 0.5) || (rect.top < view.bottom - 0.5 && rect.bottom > view.bottom + 0.5)) cut.push((node.textContent ?? "").trim().slice(0, 40));
+    }
+    return { top: scroller.scrollTop, row: active.closest("[data-mapping-row]")?.getAttribute("data-mapping-row") ?? null, connect: active.getAttribute("data-mapping-connect"), inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1, cut };
+  });
+  const before = await read();
+  await page.keyboard.press("Enter");
+  await page.locator("[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-banner]").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await read();
+  if (before.top < 100) throw new Error(`the row left is not below the first screen: scroll ${before.top}`);
+  if (after.row !== before.row || after.connect !== "codex" || !after.inView) throw new Error(`back lands on ${JSON.stringify(after)}, left ${JSON.stringify(before)}`);
+  /* Back lands at the scroll that was left. Where that screen cut a line, the window lands on the whole rows just above
+     it, within one line, as it does wherever it lands mid-scroll. */
+  const kept = before.cut.length ? after.top <= before.top + 2 && before.top - after.top <= 24 && !after.cut.length : Math.abs(after.top - before.top) <= 2;
+  if (!kept) throw new Error(`back lands at scroll ${after.top} (cuts ${after.cut.join(" | ") || "nothing"}), left at ${before.top} (cut ${before.cut.join(" | ") || "nothing"})`);
+  /* The focus ring of that action stays inside its row and off the row's selects: the ring is drawn inside the box on a
+     phone, whose 44 px target is the box. */
+  const ring = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement;
+    const row = active.closest<HTMLElement>("[data-mapping-row]")!;
+    const box = active.getBoundingClientRect(), own = row.getBoundingClientRect();
+    const border = parseFloat(getComputedStyle(row).borderBottomWidth);
+    const spread = getComputedStyle(active).boxShadow.includes("inset") ? 0 : 2;
+    const over = [...row.querySelectorAll<HTMLElement>("select, [data-engine-segments]")].filter((control) => {
+      const other = control.getBoundingClientRect();
+      return other.left < box.right + spread && other.right > box.left - spread && other.top < box.bottom + spread - 0.5 && other.bottom > box.top - spread + 0.5;
+    }).length;
+    return { top: box.top - spread - own.top, bottom: own.bottom - border - box.bottom - spread, over };
+  });
+  if (ring.top < -0.5 || ring.bottom < -0.5 || ring.over) throw new Error(`the focus ring leaves its place: ${JSON.stringify(ring)}`);
+  await noSidewaysScroll(page);
+};
+const MAPPING_FRAMES: SettingsFrame[] = [
+  { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='loading']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='loading']" },
+  { surface: "window", name: "agent-mapping-failed", scene: "mapping-failed", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='failed']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='failed']" },
+  { surface: "window", name: "agent-mapping-connected", scene: "mapping-connected", section: "roles", absent: /is not connected|не підключено|Checking which|Перевіряємо|Couldn't read|Не вдалося прочитати/,
+    steps: mappingStale, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-arrive", scene: "mapping-arrive", section: "roles", absent: NOT_CONNECTED,
+    steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
+    steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
+    defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-accounts", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner-connect='codex']").click(); await page.locator("[data-header-menu-page='mapping-accounts']").waitFor(); },
+    defining: "[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']" },
+  { surface: "window", name: "agent-mapping-return", scene: "mapping-codex-absent", section: "roles", steps: mappingReturn,
+    defining: "[data-mapping-row] [data-mapping-connect='codex']:focus" },
+  { surface: "window", name: "agent-mapping-dictation", scene: "mapping-connected", section: "dictation", defining: "[data-header-menu-page='dictation'] [data-onboarding-voice]" },
+];
+
+/** The agent mapping's frames, in both languages, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
+export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
+  const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  /* The phone at 390 px; the landscape sheet keeps the guide's own desktop recipes for these hosted steps, as the plan's
+     frames do. The desktop adds a width between each named pair: 1200, and 700, where the rows are cards. */
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES,
+    phone ? ["phone"] : ["desktop", "wide", "short", "mid", "narrow"]);
+}
+
 const SETTINGS_COMBOS = [
   { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
 ] as const;
 /* A landscape phone is short: the sheet opens there too (MOBILE_LAYOUT_QUERY), with the sheet's 44 px targets. */
-const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
+const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
 
 /** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
 function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {
@@ -2917,7 +3113,8 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   /* No bordered box in the surface's flow beyond its controls, and no control inside a control. */
   for (const element of scroller.querySelectorAll<HTMLElement>("*")) {
     if (element.matches("[data-keys-menu][role=menu]")) continue;
-    if (element.closest("button, select, input, textarea, a, [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
+    /* The mapping's engine segments are one control: their frame is the control's own face. */
+    if (element.closest("button, select, input, textarea, a, [data-engine-segments], [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
     const style = getComputedStyle(element);
     if (["Top", "Right", "Bottom", "Left"].every((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0) && element.getBoundingClientRect().height > 44) failures.push(`bordered box: ${element.tagName} ${element.className}`);
   }
@@ -3139,9 +3336,9 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
 }
 
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
-  only?: (frame: string) => boolean, frames = SETTINGS_FRAMES) {
+  only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
+  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
   fs.mkdirSync(out, { recursive: true });
-  const devices = (phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) as (keyof typeof SETTINGS_DEVICES)[];
   const jobs: { frame: SettingsFrame; device: keyof typeof SETTINGS_DEVICES; lang: "en" | "uk"; theme: "light" | "dark"; key: string }[] = [];
   for (const device of devices) for (const { lang, theme } of SETTINGS_COMBOS) for (const frame of frames) {
     /* Every state in all four combinations at the named widths; the between and short heights read in two, at rest and with Details open. */

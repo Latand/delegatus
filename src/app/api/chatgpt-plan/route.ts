@@ -5,21 +5,25 @@ import { keysJson, keysOwnerGate, keysOwnerRequest, readBoundedJson } from "@/li
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isStagingMode } from "@/lib/staging";
 import { PlanError } from "@/lib/chatgptPlan/errors";
-import { configuredClientId, credentialStorageSupported, planConfigured } from "@/lib/chatgptPlan/constants";
+import { PASTE_LIMIT, PASTE_REFUSALS } from "@/lib/chatgptPlan/public";
+import { configuredClientId, credentialStorageSupported, planEnabled } from "@/lib/chatgptPlan/constants";
 import { chatgptPlan } from "@/lib/chatgptPlan/session";
 import { LIVE_BACKEND_MODEL } from "@/lib/voiceCompanion/sessionConfig";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const localBrowser = (req: NextRequest) =>
-  /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.get("host") ?? "");
-
+/*
+ * The browser may run on another computer (a phone, a laptop on the public
+ * address), and a proxy can rewrite Host to 127.0.0.1, so no write here
+ * depends on Host. Such a browser reaches the loopback redirect on its own
+ * computer; the owner then pastes that page's address with
+ * `{ action: "paste", address }`, which passes the same owner gate.
+ */
 function writeGate(req: NextRequest) {
-  return keysOwnerGate(req) ?? (isStagingMode() ? keysJson({ state: "off_staging" }, 409)
-    : !credentialStorageSupported() ? keysJson({ state: "off_unsupported_platform" }, 409)
-    : !planConfigured() ? keysJson({ state: "off_unconfigured" }, 409)
-    : !localBrowser(req) ? keysJson({ state: "remote_browser" }, 409) : null);
+  return keysOwnerGate(req) ?? (!planEnabled() ? keysJson({ state: "off" }, 409)
+    : isStagingMode() ? keysJson({ state: "off_staging" }, 409)
+    : !credentialStorageSupported() ? keysJson({ state: "off_unsupported_platform" }, 409) : null);
 }
 
 export async function GET(req: NextRequest) {
@@ -28,23 +32,28 @@ export async function GET(req: NextRequest) {
   const browser = () => !req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) && operatorBrowserRequest(req);
   if (!browser()) return keysJson({ code: "operator_only" }, 403);
   const owner = keysOwnerRequest(req);
-  const status = await chatgptPlan().status(LIVE_BACKEND_MODEL, owner, localBrowser(req));
+  const status = await chatgptPlan().status(LIVE_BACKEND_MODEL, owner);
   if (!browser()) return keysJson({ code: "operator_only" }, 403);
   return keysJson(owner && keysOwnerRequest(req) ? status : { state: status.state });
 }
 
 function failure(error: unknown) {
   const reason = error instanceof PlanError ? error.reason : "retry_later";
-  return keysJson({ reason }, reason === "busy" ? 409 : reason === "invalid_request" ? 400 : 503);
+  const refusal = PASTE_REFUSALS.find(candidate => candidate === reason);
+  if (refusal) console.info("[chatgpt-plan] address-refused", refusal);
+  return keysJson({ reason }, reason === "busy" || reason === "paste_no_attempt" ? 409
+    : reason === "invalid_request" || refusal ? 400 : 503);
 }
 
 export async function POST(req: NextRequest) {
   const refusal = writeGate(req);
   if (refusal) return refusal;
-  const body = await readBoundedJson(req, 1_024);
+  const body = await readBoundedJson(req, PASTE_LIMIT + 1_024);
   const recheck = writeGate(req);
   if (recheck) return recheck;
-  if (!body || Object.keys(body).length !== 1) return keysJson({ reason: "invalid_request" }, 400);
+  if (!body) return keysJson({ reason: "invalid_request" }, 400);
+  const fields = Object.keys(body).sort().join(",");
+  if (fields !== "action" && !(fields === "action,address" && body.action === "paste")) return keysJson({ reason: "invalid_request" }, 400);
   const session = chatgptPlan();
   const guard = () => !writeGate(req);
   try {
@@ -55,6 +64,10 @@ export async function POST(req: NextRequest) {
         if (denied) return denied;
         return keysJson({ authorizeUrl });
       }
+      case "paste":
+        // The answer never carries the address; the page reads the outcome from GET.
+        await session.paste(body.address, guard);
+        return writeGate(req) ?? keysJson({ ok: true });
       case "cancel": {
         const revocationConfirmed = await session.oauth.cancel();
         return keysJson({ ok: true, revocationConfirmed });

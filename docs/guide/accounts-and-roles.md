@@ -73,7 +73,7 @@ Every job in Delegatus runs under a role: orchestrator, builder, reviewer,
 verifier, architect, cleaner, prod-auditor, deployer, merger, visual critic
 and others. The role registry decides which engine, model, effort and access
 each one uses, and a stage may override any of them. Read and change the table
-under **Roles: engine and model** in **Settings** (sidebar's ⋯ menu). The
+under **Agent mapping** in **Settings** (sidebar's ⋯ menu). The
 orchestrator seat and your own session read the same table, and can change
 it from a session.
 

@@ -34,13 +34,9 @@ export function knownValueFingerprint(entry: KnownValue): KnownValueFingerprint 
   const value = entry.exactOnly
     ? entry.value.normalize("NFKC").toLocaleLowerCase("en-US")
     : compactSensitiveText(entry.value);
-  return fingerprintOfNormalizedValue(value, entry.exactOnly);
-}
-
-export function fingerprintOfNormalizedValue(value: string, exactOnly?: boolean): KnownValueFingerprint | undefined {
   if (value.length < 4) return undefined;
   return { length: value.length, sha256: createHash("sha256").update(value).digest("hex"),
-    ...(exactOnly ? { exactOnly: true } : {}) };
+    ...(entry.exactOnly ? { exactOnly: true } : {}) };
 }
 
 export function fingerprintKey(entry: KnownValueFingerprint): string {

@@ -21,9 +21,8 @@ import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { shortId } from "@/lib/shortIds";
 import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
-import { acquirePrivacyPublicationSlot } from "../../../scripts/privacy-publication-slot";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, writePublicationCheckReceipt } from "../git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
 import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
 import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
 
@@ -2468,7 +2467,8 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
   const execPath = process.execPath;
   const { CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS } = process.env;
   const ledger = path.join(box.root, "privacy-wait");
-  let owner: Awaited<ReturnType<typeof acquirePrivacyPublicationSlot>> | undefined;
+  const acquireSlot = capability === 3 ? installedPrivacyAdmission(path.join(process.cwd(), "scripts")) : undefined;
+  let owner: PublicationPrivacySlot | undefined;
   let watcher: fs.FSWatcher | undefined;
   let observedWait = false;
   const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
@@ -2505,8 +2505,8 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
           expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
           expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
         }
-        if (capability === 3) {
-          owner = await acquirePrivacyPublicationSlot();
+        if (acquireSlot) {
+          owner = await acquireSlot();
           process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
           watcher = fs.watch(ledger, () => {
             if (!owner || !fs.readdirSync(ledger).some(file => file.endsWith(".json"))) return;
@@ -2519,8 +2519,8 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
         return { code: 0, stdout: "", stderr: "" };
       }
       if (command === "git" && args[0] === "push") {
-        expect(observedWait).toBe(capability === 3);
-        expect(env?.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED).toBe(capability === 3 ? "1" : undefined);
+        expect(observedWait).toBe(Boolean(acquireSlot));
+        expect(env?.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED).toBe(acquireSlot ? "1" : undefined);
         pushes.push(options?.timeoutMs ?? 0);
       }
       return realExec(command, args, cwd, env, options);

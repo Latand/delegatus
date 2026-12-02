@@ -9,7 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
-import { acquirePrivacyPublicationSlot, PRIVACY_SLOT_UNAVAILABLE } from "../privacy-publication-slot";
+import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
 
@@ -386,7 +386,7 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
   const budget = scanBudgetMs(env);
   let slot;
   if (tree.kind === "git" && env.CI === undefined) {
-    try { slot = await acquirePrivacyPublicationSlot(asProcessEnv(env), signal); }
+    try { slot = await installedPrivacyAdmission(path.resolve(import.meta.dir, ".."))?.(asProcessEnv(env), signal); }
     catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
   }
   let verdict: ScanVerdict;

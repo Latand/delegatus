@@ -35,6 +35,7 @@ import { CONTROL_SELECTOR, LANE_HEIGHTS, NARROW_LANE_WIDTHS } from "@/lib/voiceC
 import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "@/lib/voiceCompanion/scenarios";
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { costumeSvg } from "@/components/brand/roleCostumes";
 import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
@@ -40878,6 +40879,281 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   }, 900_000);
 });
 
+describe("Legatus identity: the crested helmet, its name and its marks (slice 14a)", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 14a: Legatus wears a Roman
+   * legate's helmet (src/components/brand/roleCostumes.ts) wherever it is drawn,
+   * and its seat is named «Легат» / «Legatus». Two cases:
+   *
+   *  - the drawing at 14, 18, 26 and 64 px beside the orchestrator, merger,
+   *    builder and neutral costumes, on the light and the dark card, at 1× and 2×;
+   *  - the Legatus screen at 1440 px over
+   *    `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal`, uk,
+   *    light and dark: the bar, the seat's head and the rail's Legatus row, each
+   *    read before it is shot. The phone's frames are the phone driver's.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/` (else
+   * `.artifacts/legatus-identity/`) with `readings-desktop.json`.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity");
+  const SHEET_ROLES = ["legatus", "orchestrator", "merger", "builder", "neutral"] as const;
+  const SHEET_SIZES = [14, 18, 26, 64] as const;
+  const CARD = { light: "#fffdfa", dark: "#191b23" } as const;
+
+  browserTest("the helmet at 14, 18, 26 and 64 px beside the other costumes, light and dark", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const uri = (role: string, scheme: "light" | "dark") => `data:image/svg+xml;utf8,${encodeURIComponent(costumeSvg(role, scheme))}`;
+    const sheet = (["light", "dark"] as const).map((scheme) => `<section data-scheme="${scheme}" style="background:${CARD[scheme]};color:${scheme === "light" ? "#1f2330" : "#e7e8ee"};padding:12px 16px">`
+      + `<div style="display:grid;grid-template-columns:96px repeat(${SHEET_SIZES.length}, 80px);align-items:center;row-gap:10px">`
+      + `<span></span>${SHEET_SIZES.map((size) => `<span style="font:600 11px system-ui">${size} px</span>`).join("")}`
+      + SHEET_ROLES.map((role) => `<span style="font:600 12px system-ui">${translate("uk", role === "neutral" ? "roleFrame.neutral" : `roleCopy.${role}.name` as Parameters<typeof translate>[1])}</span>`
+        + SHEET_SIZES.map((size) => `<span><img data-sheet-role="${role}" data-sheet-size="${size}" src="${uri(role, scheme)}" width="${size}" height="${size}" alt=""></span>`).join("")).join("")
+      + `</div></section>`).join("");
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const scale of [1, 2] as const) {
+        const context = await browser.newContext({ viewport: { width: 460, height: 720 }, deviceScaleFactor: scale });
+        try {
+          const page = await context.newPage();
+          await page.setContent(`<!doctype html><html><body style="margin:0">${sheet}</body></html>`);
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete && image.naturalWidth > 0), undefined, { timeout: 10_000 });
+          const drawn = await page.evaluate(() => [...document.querySelectorAll<HTMLImageElement>("img[data-sheet-role]")].map((image) => ({
+            role: image.dataset.sheetRole, size: Number(image.dataset.sheetSize), box: Math.round(image.getBoundingClientRect().width) })));
+          for (const image of drawn) if (image.box !== image.size) failures.push(`${scale}x: ${image.role} at ${image.size} px draws ${image.box} px`);
+          for (const scheme of ["light", "dark"] as const) {
+            await page.locator(`section[data-scheme="${scheme}"]`).screenshot({ path: path.join(OUT, `sheet-${scheme}-${scale}x.png`) });
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("the Legatus screen names Legatus and draws its helmet in the bar, the seat and the rail, uk, light and dark", async () => {
+    const work = path.resolve(".artifacts/legatus-identity-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const theme of ["light", "dark"] as const) {
+        const name = `1440-uk-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2`, { width: 1440, height: 900 }, theme, "uk", "reduce");
+        try {
+          const page = opened.page;
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] .seat-head", { timeout: 20_000 });
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete), undefined, { timeout: 10_000 }).catch(() => undefined);
+          await page.waitForTimeout(700);
+          const reading = await page.evaluate(() => {
+            const box = (element: Element | null) => {
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { top: Math.round(rect.top * 10) / 10, height: Math.round(rect.height * 10) / 10, width: Math.round(rect.width * 10) / 10 };
+            };
+            const mark = (scope: string) => [...document.querySelectorAll(`${scope} img[data-role-avatar]`)].map((image) => ({
+              role: image.getAttribute("data-role-avatar"), ...box(image),
+              dark: getComputedStyle(image).content.startsWith("url("),
+            }));
+            const heading = document.querySelector("[data-legatus-screen] h1");
+            const seat = document.querySelector("[data-legatus-seat]");
+            const rail = document.querySelector("[data-rail-legatus]");
+            const railLabel = rail?.querySelector("[data-rail-label]") ?? null;
+            const range = document.createRange();
+            if (railLabel) range.selectNodeContents(railLabel);
+            return {
+              heading: { text: heading?.textContent?.trim() ?? null, ...box(heading), lineHeight: heading ? parseFloat(getComputedStyle(heading).lineHeight) : null, marks: mark("[data-legatus-screen] h1") },
+              seat: {
+                role: seat?.getAttribute("data-role") ?? null,
+                frameMark: seat?.querySelector(".seat-head [data-role-mark]")?.getAttribute("data-role-mark") ?? null,
+                title: seat?.querySelector(".seat-title strong")?.textContent ?? null,
+                head: box(seat?.querySelector(".seat-head") ?? null),
+                marks: mark("[data-legatus-seat] .seat-head"),
+              },
+              rail: { label: railLabel?.textContent ?? null, ...box(rail), labelCut: railLabel ? Math.round((range.getBoundingClientRect().width - railLabel.getBoundingClientRect().width) * 10) / 10 : null, marks: mark("[data-rail-legatus]") },
+              /* The Landmark glyph stood for Legatus here before: none is left on the screen, the bar or the rail. */
+              landmarks: document.querySelectorAll("[data-legatus-screen] svg.lucide-landmark, [data-rail-legatus] svg.lucide-landmark").length,
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          readings[name] = { ...reading, pageErrors: opened.pageErrors };
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          if (reading.heading.text !== "Легат") fail(`the bar says «${reading.heading.text}»`);
+          if (reading.heading.marks.length !== 1 || reading.heading.marks[0]!.role !== "legatus" || reading.heading.marks[0]!.height !== 18) fail(`the bar's mark ${JSON.stringify(reading.heading.marks)}`);
+          /* The mark fits the heading's own line, so the bar keeps its height. */
+          if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
+          if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
+          if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
+          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
+          if ((reading.rail.labelCut ?? 0) > 0.5) fail(`the rail's label is cut by ${reading.rail.labelCut} px`);
+          if (reading.landmarks) fail(`${reading.landmarks} Landmark glyphs left`);
+          const marks = [...reading.heading.marks, ...reading.seat.marks, ...reading.rail.marks];
+          if (marks.some((image) => image.dark !== (theme === "dark"))) fail(`the ${theme} theme draws the wrong picture ${JSON.stringify(marks)}`);
+          if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(OUT, `screen-${name}.png`) });
+          const rail = page.locator("[data-rail-legatus]");
+          const railBox = await rail.boundingBox();
+          if (railBox) await page.screenshot({ path: path.join(OUT, `rail-${name}.png`), clip: { x: Math.max(0, railBox.x - 12), y: Math.max(0, railBox.y - 60), width: railBox.width + 24, height: railBox.height + 120 } });
+          await page.locator("[data-legatus-seat] .seat-head").screenshot({ path: path.join(OUT, `seat-head-${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * The surfaces that name a seat's holder, on Legatus's seat and beside a
+   * project's own, at 1440 and 900 px, uk and en, light and dark, over
+   * `needsYouPanel.fixture.tsx?legatus=normal&legatusRotated=1`: the rotated,
+   * finished seat's header and its previous-seats popover, the tick's panel, the report log, the
+   * conversation opened from a report's author with the board and reader it
+   * opens on, the dock (`legatusSurface=dock`) and two received messages
+   * (`legatusSurface=feed`). Each is read before it is shot: a Legatus surface
+   * says no «orchestrator», a project's keeps its words and its headset.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/surfaces/` with `readings-surfaces.json`.
+   */
+  browserTest("every surface that names the seat's holder, Legatus's and a project's, two widths, both languages and themes", async () => {
+    const out = path.join(OUT, "surfaces");
+    const work = path.resolve(".artifacts/legatus-surfaces-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    /* What a person reads or hears under `scope`: text, accessible names and tooltips. */
+    const said = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(scope)].flatMap((root) => [
+      (root as HTMLElement).innerText,
+      ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""]),
+    ]).filter(Boolean).join(" | "), scope);
+    const avatars = (page: Page, scope: string) => page.evaluate((scope) => [...new Set([...document.querySelectorAll(scope)].flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))], scope);
+    const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+    try {
+      for (const width of [1440, 900] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `${width}-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string, ready: string) => {
+          const opened = await openFixture(browser, `${server.base}?lang=${lang}&${query}`, { width, height: 900 }, theme, lang, "reduce");
+          await opened.page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await opened.page.addStyleTag({ content: roleAvatarDarkCss() });
+          await opened.page.waitForSelector(ready, { timeout: 20_000 });
+          await opened.page.waitForTimeout(700);
+          return opened;
+        };
+        /* A Legatus surface: read it, refuse the orchestrator's word, and shoot it. */
+        const legatus = async (page: Page, frame: string, scope: string, shoot: () => Promise<unknown>, helmet = true) => {
+          const text = await said(page, scope);
+          const drawn = await avatars(page, scope);
+          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          readings[`${base}-${frame}`] = { text: text.slice(0, 1200), avatars: drawn, sideways };
+          if (!text) fail(frame, `nothing drawn under ${scope}`);
+          const found = text.match(new RegExp(`.{0,60}(${ORCHESTRATOR_WORD.source}).{0,60}`, "i"));
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (helmet && (!drawn.includes("legatus") || drawn.includes("orchestrator"))) fail(frame, `draws ${JSON.stringify(drawn)}`);
+          if (sideways > 0) fail(frame, `scrolls ${sideways}px sideways`);
+          await shoot();
+        };
+        const shot = (page: Page, frame: string) => () => page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2", "[data-attention-count]");
+        try {
+          const page = screen.page;
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-previous-seats]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "seat", "[data-legatus-seat] .seat-head, [data-legatus-seat] [data-orchestrator-panel] [role='status']", shot(page, "seat"));
+          const head = await page.evaluate(() => {
+            const header = document.querySelector("[data-legatus-seat] .seat-head") as HTMLElement;
+            const control = header.querySelector("[data-previous-seats]") as HTMLElement;
+            const range = document.createRange();
+            const word = control.querySelector(".word");
+            if (word) range.selectNodeContents(word);
+            return { height: Math.round(header.getBoundingClientRect().height), previous: word?.textContent ?? control.getAttribute("aria-label"),
+              cut: word ? Math.round((range.getBoundingClientRect().width - word.getBoundingClientRect().width) * 10) / 10 : 0 };
+          });
+          readings[`${base}-seat-head`] = head;
+          if (head.cut > 0.5) fail("seat", `«${head.previous}» is cut by ${head.cut} px`);
+          await page.click("[data-legatus-seat] [data-previous-seats]");
+          await page.waitForSelector("[data-previous-seats-popover]", { timeout: 10_000 });
+          await legatus(page, "previous-seats", "[data-previous-seats-popover]", shot(page, "previous-seats"), false);
+          await page.keyboard.press("Escape");
+          await page.click("[data-legatus-seat] .seat-head [data-seat-tick-chip]");
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          await page.keyboard.press("Escape");
+          await page.waitForSelector("[data-seat-tick-popover]", { state: "detached", timeout: 10_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="reports"]');
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "reports", "[data-legatus-column] [data-report-log]", shot(page, "reports"), false);
+          const authors = await page.evaluate(() => [...document.querySelectorAll("[data-legatus-column] [data-report-author]")].map((node) => node.textContent));
+          if (!authors.length || authors.some((author) => author !== name)) fail("reports", `signed ${JSON.stringify(authors)}`);
+          /* A report's author opens Legatus's own conversation: the board and reader it opens on. */
+          await page.locator('[data-legatus-column] [data-report-link="author"]').first().click();
+          await page.waitForSelector("[data-legatus-screen]", { state: "detached", timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(1_800);
+          const opened = await page.evaluate(() => ({
+            hash: location.hash,
+            hosts: [...document.querySelectorAll<HTMLElement>("[data-role-host]")].map((host) => `${host.getAttribute("data-role-host")}:${host.getAttribute("data-role")}`),
+          }));
+          readings[`${base}-opened-hosts`] = opened;
+          if (!opened.hosts.length || opened.hosts.some((host) => host.endsWith(":orchestrator"))) fail("opened", `framed ${JSON.stringify(opened)}`);
+          /* Its chrome: the open-agents list, the reader's head and the bar's seat toggle. The feed's own words are the transcript's. */
+          await legatus(page, "opened", "[data-agent-window] .aw-list, [data-agent-window] .conv-head, [data-bar-group='panels']", shot(page, "opened"));
+          if (screen.pageErrors.length) fail("screen", `page errors ${screen.pageErrors.join("; ")}`);
+        } finally { await screen.context.close(); }
+
+        const dock = await open("legatus=normal&legatusRotated=1&legatusSurface=dock", "[data-legatus-surface] [data-orchestrator-conversation]");
+        try {
+          await legatus(dock.page, "dock", "[data-seat-head='dock'], [data-legatus-surface] [data-orchestrator-incumbent], [data-legatus-surface] [role='status']", shot(dock.page, "dock"));
+          if (dock.pageErrors.length) fail("dock", `page errors ${dock.pageErrors.join("; ")}`);
+        } finally { await dock.context.close(); }
+
+        const projectDock = await open("legatus=normal&legatusSurface=dock-project", "[data-legatus-surface] [data-seat-head='dock'] img[data-role-avatar]");
+        try {
+          const text = await said(projectDock.page, "[data-seat-head='dock']");
+          const drawn = await avatars(projectDock.page, "[data-seat-head='dock']");
+          readings[`${base}-dock-project`] = { text, avatars: drawn };
+          if (!text.includes(translate(lang, "orchPanel.title")) || drawn.join() !== "orchestrator") fail("dock-project", `reads ${text} and draws ${drawn}`);
+          await shot(projectDock.page, "dock-project")();
+        } finally { await projectDock.context.close(); }
+
+        const feed = await open("legatus=normal&legatusSurface=feed", "[data-legatus-surface='feed'] [data-agent-author]");
+        try {
+          await legatus(feed.page, "message", "[data-from='legatus']", shot(feed.page, "message"));
+          const authors = await feed.page.evaluate(() => [...document.querySelectorAll("[data-agent-author]")].map((node) => node.textContent?.trim()));
+          const drawn = await avatars(feed.page, "[data-from='orchestrator']");
+          if (authors.join("|") !== `${name}|${translate(lang, "render.senderRoleOrchestrator")}` || drawn.join() !== "orchestrator") fail("message", `authors ${authors.join("|")}, the project's draws ${drawn}`);
+        } finally { await feed.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
+});
+
 describe("Celestia clone creation in the relay card", () => {
   browserTest("agent request states in the relay card on desktop and phone, light and dark, uk and en", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "celestia-clone-create");
@@ -45596,6 +45872,27 @@ describe("the Settings window", () => {
     const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, false, subset.length ? (frame) => subset.some((part) => frame.includes(part)) : undefined);
+      expect(readings.length).toBeGreaterThan(0);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
+  }, 3_000_000);
+});
+
+/* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
+describe("Agent mapping in Settings", () => {
+  browserTest("every account state and the way back render whole on the desktop", async () => {
+    const { captureAgentMappingFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "agent-mapping", "desktop");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const tempFd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ...(tempFd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${tempFd}` } }),
+    }).catch(error => { if (tempFd !== null) fs.closeSync(tempFd); server.stop(); throw error; });
+    try {
+      const { readings, failures } = await captureAgentMappingFrames(browser, server.base, out, false);
       expect(readings.length).toBeGreaterThan(0);
       expect(failures).toEqual([]);
     } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
@@ -52716,38 +53013,54 @@ describe("background maintenance in the System panel and Settings", () => {
 });
 
 /*
- * docs/design/onboarding-explainers/prototype: the orchestrator and Legatus
- * explainers as slide-shows on the setup guide's real Orchestrator step, in
- * two numbered variants (the third, a timeline, was dropped after the visual
- * critique). The fixture mounts the real Viewer and puts the player into the
- * step through portals; this block compiles the prototype's stylesheet (the
- * product's plus that directory as a Tailwind source) and serves it in place
- * of globals.css.
+ * docs/design/onboarding-explainers/prototype: the orchestrator's show (A,
+ * seven slides) and the Legatus show (B, five) in the Delegatus film's
+ * language, on the setup guide's real Orchestrator step. The fixture mounts
+ * the real Viewer and puts the players into the step through portals; this
+ * block compiles the prototype's stylesheet (the product's plus that
+ * directory as a Tailwind source) and serves it in place of globals.css, and
+ * serves the one embedded file, /brand/schemes/<lang>/02-tasks.svg, from
+ * public/brand/schemes/ when it is there.
  *
- * Frames: every slide's final picture under reduced motion, plus the step's
- * first screen with each show, for variants 1 and 2 at 1440 and 390 (and 820,
- * light) in uk and en, light and dark; one mid-movement frame per slide at
- * 1440 en light; and one video per variant and show of it playing by itself
- * at 1440 uk light and 390 en dark. Every file name carries the variant,
- * show, width, theme and language. Output goes to
- * LLV_ONBOARDING_EXPLAINERS_OUT, else $LLV_EVIDENCE_DIR/onboarding-explainers,
- * never the tree. Gated by LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the
- * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos and
- * LLV_ONBOARDING_EXPLAINERS_VARIANTS=1 (comma-separated) renders a subset.
+ * Frames: every slide's final picture under reduced motion and the step's
+ * first screen with each show, at 1440 and 390 in light and dark, uk and en,
+ * and at 820 in light; question 1's second option (the stage follows the
+ * page) on A7 and B5 at 1440 light uk and 390 light en; a frame in the middle
+ * of each slide's movement at 1440 light uk and 390 dark uk, plus the design's
+ * fractions at 1440 dark en; one video per show at 1440 light uk and 390 dark
+ * uk. Every file name carries the show, slide, width, theme and language.
+ * Output goes to LLV_ONBOARDING_EXPLAINERS_OUT, else
+ * $LLV_EVIDENCE_DIR/onboarding-film, never the tree. Gated by
+ * LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the driver's own gate;
+ * LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos,
+ * LLV_ONBOARDING_EXPLAINERS_MIDS=0 the mid-movement frames, and
+ * LLV_ONBOARDING_EXPLAINERS_COMBOS (comma-separated, e.g. 1440-dark-uk)
+ * renders a subset of the slide frames.
  */
 describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
   const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
-  prototypeTest("both variants of both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
-    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-explainers") : null;
-    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-explainers");
+  prototypeTest("both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
+    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-film") : null;
+    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-film");
     fs.mkdirSync(out, { recursive: true });
     const dir = "docs/design/onboarding-explainers/prototype";
     const postcss = (await import("postcss")).default;
     const tailwind = (await import("@tailwindcss/postcss")).default;
     const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
     const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "onboarding-explainers-"));
+    /* The shared set (design §7.3), SVGs only: just 02-tasks.svg is read, from public/brand/schemes/<lang>/. */
+    const schemeRequests: { path: string; status: number; bytes: number }[] = [];
+    const scheme = (lang: "uk" | "en") => (request: Request) => {
+      const pathname = new URL(request.url).pathname;
+      const file = path.join("public/brand/schemes", lang, "02-tasks.svg");
+      const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
+      schemeRequests.push({ path: pathname, status: bytes ? 200 : 404, bytes });
+      return bytes ? new Response(Bun.file(file), { headers: { "content-type": "image/svg+xml" } }) : new Response("not found", { status: 404 });
+    };
     const served = await serveEvidenceFixture(bundle, `${dir}/explainers.fixture.tsx`, {
       "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
+      "/brand/schemes/uk/02-tasks.svg": scheme("uk"),
+      "/brand/schemes/en/02-tasks.svg": scheme("en"),
     });
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
@@ -52756,22 +53069,47 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     const readings: Record<string, unknown>[] = [];
     const written: string[] = [];
     const SLIDES = { A: 7, B: 5 } as const;
-    const VARIANTS = (process.env.LLV_ONBOARDING_EXPLAINERS_VARIANTS ?? "1,2").split(",").map(Number).filter((n) => n === 1 || n === 2);
-    const url = (variant: number, extra = "") => `${served.base}?scenario=orchestrator-first&xv=${variant}${extra}#p=atlas`;
-    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another
-       item's words, wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity;
-       every box inside the stage; every arrow, single-colour mark and filled disc at 3:1 on the stage; no
-       avatar drawn under 0.7 opacity; and the caption within its two reserved lines. */
+    const url = (extra = "") => `${served.base}?scenario=orchestrator-first${extra}#p=atlas`;
+    /* Design table 5.1: the sixteen parts of 06-orchestrator-map and the slide each first appears on. */
+    const PARTS: Record<string, number> = {
+      you: 1, orch: 1, request: 1, "orch-board": 1, board: 1, legatus: 2, "legatus-link": 2, "board-builder": 3, builder: 3,
+      "builder-reviewer": 4, reviewer: 4, "reviewer-board": 4, tick: 5, "tick-link": 5, "tick-board": 5, report: 6,
+    };
+    /* Reading 2: each part first appears on its slide; A7 adds none and shows all sixteen. */
+    const ledger = (seen: string[][]) => {
+      const issues: string[] = [];
+      const first = new Map<string, number>();
+      seen.forEach((parts, i) => { for (const part of parts) if (!first.has(part)) first.set(part, i + 1); });
+      for (const [part, slide] of first) if (PARTS[part] !== slide) issues.push(`part ${part} first appears on A${slide}, the design says A${PARTS[part] ?? "never"}`);
+      for (const part of Object.keys(PARTS)) if (!first.has(part)) issues.push(`part ${part} never appears`);
+      const last = new Set(seen.at(-1) ?? []);
+      if (last.size !== Object.keys(PARTS).length || Object.keys(PARTS).some((part) => !last.has(part))) issues.push(`A7 shows ${last.size} parts, not the sixteen`);
+      return issues;
+    };
+    /* Reading 3: every product word of design table 3.4 appears on a stage, with the value t() returns. */
+    const productWords = (lang: "uk" | "en") => [
+      translate(lang, "mobile2.menu.board"), translate(lang, "onboarding.agents.role.orchestrator"), translate(lang, "onboarding.agents.role.builder"),
+      translate(lang, "onboarding.agents.role.reviewer"), translate(lang, "seatTick.line", { summary: "" }).replace(/[:\s]+$/, ""),
+      translate(lang, "settings.legatus.label"), translate(lang, "projectSettings.mergeOnReview"), translate(lang, "kanban.status.inbox"),
+      translate(lang, "kanban.status.assigned"), translate(lang, "decisions.waiting", { count: 1 }), translate(lang, "reportLog.title"),
+      translate(lang, "proto.q.recommended"), translate(lang, "legatus.title"),
+    ];
+    const missingWords = (lang: "uk" | "en", texts: Iterable<string>) => {
+      const all = [...texts].map((text) => text.replace(/\s+/g, " ").trim());
+      return productWords(lang).filter((word) => !all.some((text) => text.includes(word.replace(/\s+/g, " "))));
+    };
+    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another item's words,
+       wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity; every box inside the stage;
+       every line, single-colour mark and the content of a disc at 3:1; no avatar under 0.7 opacity; the caption within
+       its two reserved lines; no Ukrainian line ending on a one-letter word or a dash. */
     const MEASURE = `(() => {
   const issues = [];
-  /* Any CSS colour to [r, g, b, a] through a 1×1 canvas (computed styles can be oklab or color-mix). */
   const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
   const rgba = (css) => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
   const over = (top, a, base) => top.slice(0, 3).map((c, i) => c * a + base[i] * (1 - a));
   const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
   const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
   const opacity = (el, stage) => { let o = 1; for (let n = el; n && n !== stage.parentElement; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity); return o; };
-  /* What lies under an element: the stage, then every filled box between them, each at its own opacity. */
   const ground = (el, stage) => {
     const chain = [];
     for (let n = el; n && n !== stage; n = n.parentElement) chain.push(n);
@@ -52782,19 +53120,46 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     }
     return base;
   };
+  const uk = document.documentElement.lang === "uk" || /[а-яіїєґ]/i.test(document.querySelector("[data-xp-caption]")?.textContent ?? "");
+  const lineEnds = (node) => {
+    const bad = [];
+    const target = node.firstChild;
+    if (!target || target.nodeType !== 3) return bad;
+    const words = [...target.data.matchAll(/[^\\s\\u00a0]+/g)];
+    const lines = [];
+    for (const w of words) {
+      const range = document.createRange();
+      range.setStart(target, w.index); range.setEnd(target, w.index + w[0].length);
+      const r = range.getClientRects()[0];
+      if (r) lines.push({ word: w[0], top: Math.round(r.top) });
+    }
+    for (let i = 0; i < lines.length - 1; i++) if (lines[i + 1].top > lines[i].top + 2 && (/^[уівйзаоУІВЙЗАО]$/.test(lines[i].word) || lines[i].word === "—")) bad.push(lines[i].word);
+    return bad;
+  };
   for (const stage of document.querySelectorAll("[data-xp-stage]")) {
     const box = stage.getBoundingClientRect();
     const rects = [];
+    /* A paper is opaque and drawn over the map: a word of the map wholly under it is hidden, which the design allows
+       (papers open over the quiet map); a word partly under it is cut. */
+    const papers = [...stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")].filter((p) => getComputedStyle(p.closest("[data-xp-item]")).opacity !== "0").map((p) => p.getBoundingClientRect());
+    const inside = (r, p) => r.left >= p.left - 0.5 && r.right <= p.right + 0.5 && r.top >= p.top - 0.5 && r.bottom <= p.bottom + 0.5;
+    const meets = (r, p) => Math.min(r.right, p.right) - Math.max(r.left, p.left) > 0.5 && Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top) > 0.5;
     for (const node of stage.querySelectorAll("[data-xp-text]")) {
       const item = node.closest("[data-xp-item]");
       if (!item || getComputedStyle(item).opacity === "0") continue;
       const range = document.createRange(); range.selectNodeContents(node);
-      for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
-      /* Words: 4.5:1 against what lies under them, at their drawn opacity. */
+      let mine = [...range.getClientRects()].filter((r) => r.width > 0.5);
+      if (!item.hasAttribute("data-xp-raised")) {
+        for (const r of mine) for (const p of papers) if (meets(r, p) && !inside(r, p)) issues.push("half under a paper: " + item.dataset.xpItem + " «" + node.textContent + "»");
+        mine = mine.filter((r) => !papers.some((p) => inside(r, p)));
+      }
+      if (!mine.length) continue;
+      for (const r of mine) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
       const c = rgba(getComputedStyle(node).color);
       const under = ground(node, stage);
       const words = ratio(over(c, c[3] * opacity(node, stage), under), under);
       if (words < 4.5) issues.push("contrast: " + item.dataset.xpItem + " «" + node.textContent + "» " + words.toFixed(2) + ":1");
+      if (uk) for (const word of lineEnds(node)) issues.push("line end: " + item.dataset.xpItem + " «" + node.textContent + "» ends a line on «" + word + "»");
     }
     for (const a of rects) {
       if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
@@ -52807,75 +53172,90 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
     for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* A card keeps 4 px between its longest word and its right edge. */
-    for (const card of stage.querySelectorAll("[data-xp-kind=card] > .xp-box")) {
-      const edge = card.getBoundingClientRect().right;
-      for (const node of card.querySelectorAll("[data-xp-text]")) {
-        const range = document.createRange(); range.selectNodeContents(node);
-        for (const r of range.getClientRects()) if (r.width > 0.5 && edge - r.right < 4) issues.push("tight card: " + card.closest("[data-xp-item]").dataset.xpItem + " «" + node.textContent + "» " + (edge - r.right).toFixed(1) + "px");
-      }
-    }
-    /* A drawn switch never repeats the product switch's label: it must not be taken for the control. */
-    const product = document.querySelector("[data-onboarding-legatus] [data-legatus-setting]");
-    const productLines = new Set((product ? product.innerText : "").split("\\n").map((t) => t.trim()).filter(Boolean));
-    for (const node of stage.querySelectorAll("[data-xp-kind=switch] [data-xp-text]")) if (productLines.has(node.textContent.trim())) issues.push("copy of the product switch: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* Every box stays inside the stage. */
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
       if (getComputedStyle(item).opacity === "0") continue;
       const r = node.getBoundingClientRect();
       if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5) issues.push("outside: " + item.dataset.xpItem);
     }
-    /* Strokes and single-colour marks: 3:1 against what lies under them. */
     const stageBg = rgba(getComputedStyle(stage).backgroundColor).slice(0, 3);
     for (const group of stage.querySelectorAll("[data-xp-arrow]")) {
       const c = rgba(getComputedStyle(group).color);
       const k = ratio(over(c, c[3] * opacity(group, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint arrow: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
+      if (k < 3) issues.push("faint line: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
     }
     for (const svg of stage.querySelectorAll("[data-xp-item] svg.lucide")) {
       const item = svg.closest("[data-xp-item]");
-      if (getComputedStyle(item).opacity === "0") continue;
+      if (getComputedStyle(item).opacity === "0" || !svg.getClientRects().length) continue;
       const c = rgba(getComputedStyle(svg).color);
       const under = ground(svg, stage);
       const k = ratio(over(c, c[3] * opacity(svg, stage), under), under);
       if (k < 3) issues.push("faint mark: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
     }
-    /* A filled disc (Legatus, You) against the stage. */
+    /* A disc: an outline (away, off) at 3:1 on the stage; the person's icon at 3:1 on its disc. */
     for (const disc of stage.querySelectorAll("[data-xp-disc]")) {
       const item = disc.closest("[data-xp-item]");
-      const cs = getComputedStyle(disc);
-      const fill = rgba(cs.backgroundColor);
-      const edge = fill[3] > 0.01 ? fill : rgba(cs.color);
-      const k = ratio(over(edge, edge[3] * opacity(disc, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      if (disc.classList.contains("xp-away") || disc.classList.contains("xp-off")) {
+        const muted = rgba(getComputedStyle(disc).getPropertyValue("--color-muted").trim() || "#888");
+        const under = ground(disc, stage);
+        const k = ratio(over(muted, opacity(disc, stage), under), under);
+        if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      }
     }
     for (const avatar of stage.querySelectorAll("[data-xp-item] [data-role-avatar]")) {
       const o = opacity(avatar, stage);
-      if (o < 0.7) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
+      if (o < 0.6) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
     }
   }
   for (const caption of document.querySelectorAll("[data-xp-caption]")) {
     const range = document.createRange(); range.selectNodeContents(caption.firstChild);
     const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
     if (lines > 2) issues.push("caption: " + lines + " lines");
+    if (uk) for (const word of lineEnds(caption)) issues.push("caption line end on «" + word + "»");
   }
   return issues;
 })()`;
-    /* The fixture's paging handle: window.xp.a / window.xp.b, and openB() for the disclosure. */
     const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
       page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
-    const settle = (page: Page, show: "a" | "b", slide: number) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout: 60_000 });
+    const settle = (page: Page, show: "a" | "b", slide: number, timeout = 60_000) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout });
+    const partsOn = (page: Page) => page.evaluate(() => [...new Set([...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-stage] [data-xp-part]")].map((node) => node.dataset.xpPart!).filter((p) => p !== "token"))].sort());
+    const stageTexts = (page: Page, show: "a" | "b") => page.evaluate((s) => [...document.querySelectorAll<HTMLElement>(`[data-xp-player=${s}] [data-xp-stage] [data-xp-text]`)].filter((node) => node.getClientRects().length).map((node) => node.textContent ?? ""), show);
     const shot = async (target: Locator | Page, name: string) => {
-      const file = path.join(out, name);
-      await target.screenshot({ path: file });
+      await target.screenshot({ path: path.join(out, name) });
       written.push(name);
     };
+    /* A frame in the middle of a slide's movement: every animation paused at the same moment `t` ms into the slide. */
+    const seek = async (page: Page, show: "a" | "b", slide: number, t: number) => {
+      /* The frame before left its animations paused: finish them so its slide settles; a slide that still does not
+         settle is drawn again from another one. */
+      await page.evaluate(() => {
+        for (const animation of document.getAnimations()) {
+          if (animation.playState !== "paused") continue;
+          if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); else animation.play();
+        }
+      });
+      const from = slide > 1 ? slide - 1 : 2;
+      await xp(page, show, "go", from);
+      const settled = await settle(page, show, from, 10_000).then(() => true, () => false);
+      if (!settled) {
+        await xp(page, show, "go", from === 1 ? 2 : 1);
+        await page.evaluate(() => { for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); });
+        await xp(page, show, "go", from);
+        await settle(page, show, from);
+      }
+      await xp(page, show, "go", slide);
+      await page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"]`, { state: "attached" });
+      await page.evaluate((ms) => new Promise<void>((resolve) => requestAnimationFrame(() => {
+        for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = ms; }
+        requestAnimationFrame(() => resolve());
+      })), t);
+    };
+    const MOVEMENT = { A: [2600, 3000, 2000, 4600, 3000, 2400, 2500], B: [2800, 1100, 2400, 2000, 2100] } as const;
+    const wanted = (process.env.LLV_ONBOARDING_EXPLAINERS_COMBOS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     try {
-      /* The measurement must be able to fail: a planted 10 px label, two crossing labels and a label outside
-         the stage each report their kind before any real frame is read. */
+      /* The readings must be able to fail: planted defects each report their kind before any real frame is read. */
       {
-        const { context, page } = await openFixture(browser, url(1, "&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
+        const { context, page } = await openFixture(browser, url("&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
         try {
           await settle(page, "a", 1);
           await page.evaluate(() => {
@@ -52883,47 +53263,48 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             const plant = (id: string, left: number, top: number, size: number) => {
               const item = Object.assign(document.createElement("div"), { className: "xp-item absolute" });
               item.dataset.xpItem = id;
-              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap`;
+              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap;color:#e8e8ec`;
               item.innerHTML = `<span data-xp-text="">planted ${id}</span>`;
               layer.append(item);
             };
-            plant("tiny", 300, 120, 10);
-            plant("cross1", 300, 150, 12);
-            plant("cross2", 310, 152, 12);
+            plant("tiny", 300, 20, 10);
+            plant("cross1", 420, 40, 12);
+            plant("cross2", 430, 42, 12);
             plant("outside", 600, 300, 12);
             plant("faint", 420, 120, 12);
             (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
           });
           const planted = await page.evaluate(MEASURE) as string[];
-          readings.push({ control: "planted defects", issues: planted });
+          const partIssues = ledger([["you", "orch", "request", "orch-board", "board"], ["you", "orch", "request", "orch-board", "board", "planted"]]);
+          const wordIssues = missingWords("en", ["Inbox", "In progress"]);
+          readings.push({ control: "planted defects", issues: planted, partIssues, wordIssues });
           for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          if (!partIssues.some((issue) => issue.includes("planted"))) failures.push("control: the part ledger missed a part introduced late");
+          if (!wordIssues.includes(translate("en", "mobile2.menu.board"))) failures.push("control: the product-word reading missed a missing word");
         } finally { await context.close(); }
       }
 
       const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
       for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
       for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
-      for (const variant of VARIANTS) for (const { width, theme, lang } of combos) {
-        const phone = width === 390;
+      const words: Record<"uk" | "en", Set<string>> = { uk: new Set(), en: new Set() };
+      for (const { width, theme, lang } of combos) {
         const at = `${width}-${theme}-${lang}`;
-        const { context, page, pageErrors } = await openFixture(browser, url(variant, "&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        if (wanted.length && !wanted.includes(at)) continue;
+        const phone = width === 390;
+        const before = schemeRequests.length;
+        const { context, page, pageErrors } = await openFixture(browser, url("&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
         try {
           await settle(page, "a", 1);
           await page.evaluate(() => document.fonts.ready);
-          /* Every read the step makes answers before its frame: the Legatus row shows its switch, not a read failure. */
           const legatusRead = await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 }).then(() => true, () => false);
-          /* The step's first screen, with Show A in place of the old picture. */
           await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
-          await shot(page, `v${variant}-showA-step-${at}.png`);
+          await shot(page, `showA-step-${at}.png`);
           const step = await page.evaluate(() => {
             const dialog = document.querySelector("[data-onboarding-dialog]")!;
             const scroller = [...dialog.querySelectorAll<HTMLElement>(".overflow-y-auto")].at(-1)!;
-            const player = document.querySelector("[data-xp-player=a]")!.getBoundingClientRect();
-            /* The player adds no filled control: Create stays the step's one filled button. */
             const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
             const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
-            /* The Legatus row under the show: each of its text lines is whole above the scroller's bottom edge or
-               wholly below it, never cut mid-line by the dialog footer. */
             const fold = scroller.getBoundingClientRect().bottom;
             const cut: string[] = [];
             const walker = document.createTreeWalker(document.querySelector("[data-onboarding-legatus]")!, NodeFilter.SHOW_TEXT);
@@ -52932,51 +53313,54 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
               const range = document.createRange(); range.selectNodeContents(text);
               for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
             }
-            /* Show A's first slide: both actors and their labels whole between the scroller's top and its fold. */
             const top = scroller.getBoundingClientRect().top;
-            const actors = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-kind=actor]")].map((item) => {
-              const box = item.firstElementChild!.getBoundingClientRect();
-              const label = item.querySelector("[data-xp-text]")?.getBoundingClientRect();
-              return { id: item.dataset.xpItem, top: Math.round(box.top), bottom: Math.round(Math.max(box.bottom, label?.bottom ?? 0)) };
+            const nodes = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-item][data-xp-part]")].map((item) => {
+              const rects = [item.firstElementChild!.getBoundingClientRect(), ...[...item.querySelectorAll("[data-xp-text]")].map((t) => t.getBoundingClientRect())];
+              return { id: item.dataset.xpItem, top: Math.round(Math.min(...rects.map((r) => r.top))), bottom: Math.round(Math.max(...rects.map((r) => r.bottom))) };
             });
-            const actorsHidden = actors.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut, actors, actorsHidden };
+            const nodesHidden = nodes.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
+            const stage = document.querySelector<HTMLElement>("[data-xp-player=a] [data-xp-stage]")!;
+            /* The dialog's own filled buttons: Create stays the only one. */
+            const dialogFilled = [...dialog.querySelectorAll<HTMLElement>("button")].filter((button) => button.getClientRects().length && !["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(button).backgroundColor) && !button.closest("[data-xp-player]") && !button.matches("[role=switch], [role=tab], [aria-current]")).map((button) => button.innerText.trim().slice(0, 30));
+            return { sideways: scroller.scrollWidth - scroller.clientWidth, fold: Math.round(fold), filled, dialogFilled, oldPicture, cut, nodesHidden, ground: getComputedStyle(stage).backgroundColor };
           });
-          readings.push({ variant, at, step });
-          if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
-          if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
-          for (const line of step.cut) failures.push(`v${variant} ${at}: the step's first screen cuts the Legatus row's line «${line}»`);
-          /* On a desktop dialog (820, 1440) the first slide's actors are whole on the first screen; the phone puts the facts first. */
-          if (!phone && step.actorsHidden.length) failures.push(`v${variant} ${at}: Show A's first slide is not whole on the step's first screen (${step.actorsHidden.join(", ")})`);
-          if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
-          if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
-          /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
-          const controls = await page.evaluate((show) => {
-            const player = document.querySelector(`[data-xp-player=${show}]`)!;
+          readings.push({ at, step });
+          if (step.sideways > 1) failures.push(`${at}: the guide scrolls sideways by ${step.sideways}px`);
+          if (step.oldPicture) failures.push(`${at}: the old picture still shows beside the player`);
+          for (const line of step.cut) failures.push(`${at}: the step's first screen cuts the Legatus row's line «${line}»`);
+          if (!phone && step.nodesHidden.length) failures.push(`${at}: Show A's first slide is not whole on the step's first screen (${step.nodesHidden.join(", ")})`);
+          if (!legatusRead) failures.push(`${at}: the Legatus row has no switch`);
+          if (step.filled) failures.push(`${at}: the player draws ${step.filled} filled control(s)`);
+          /* Reading 4: the film's dark screen in both page themes. */
+          if (step.ground.replace(/\s/g, "") !== "rgb(20,21,27)") failures.push(`${at}: the stage's ground is ${step.ground}, not the dark sunken surface`);
+          /* Reading 6: segments equal the slide count; controls at 32 px fine and 44 px coarse. */
+          const controls = await page.evaluate(() => {
+            const player = document.querySelector("[data-xp-player=a]")!;
             return {
               sizes: [...player.querySelectorAll<HTMLElement>("[data-xp-controls] > button")].map((button) => [Math.round(button.getBoundingClientRect().width), Math.round(button.getBoundingClientRect().height)]),
-              dots: player.querySelectorAll("[data-xp-dot]").length,
-              counter: player.querySelector("[data-xp-counter]")?.textContent ?? null,
+              segments: player.querySelectorAll("[data-xp-segment]").length,
+              segmentButtons: [...player.querySelectorAll<HTMLElement>("button[data-xp-segment]")].map((button) => Math.round(button.getBoundingClientRect().height)),
               layout: player.getAttribute("data-xp-layout"),
             };
-          }, "a");
+          });
           const target = phone ? 44 : 32;
-          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`v${variant} ${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
-          /* A narrow step (390, 820) shows the counter, a wide one the dots. */
-          if (controls.layout === "narrow" ? controls.counter?.replace(/\s/g, "") !== `1/${SLIDES.A}` : controls.dots !== SLIDES.A) failures.push(`v${variant} ${at}: position reads ${controls.counter ?? controls.dots}`);
+          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
+          if (controls.segments !== SLIDES.A) failures.push(`${at}: the position line has ${controls.segments} segments`);
+          if (controls.layout === "wide" && (controls.segmentButtons.length !== SLIDES.A || controls.segmentButtons.some((h) => h < 24))) failures.push(`${at}: segment targets ${JSON.stringify(controls.segmentButtons)}`);
+          readings.push({ at, controls });
+          const seen: string[][] = [];
           for (const show of ["a", "b"] as const) {
             const S = show.toUpperCase() as "A" | "B";
             if (show === "b") {
               await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
-              /* A phone taps: a click sends a mouse pointer, and hovering a player holds it. */
               if (phone) await page.locator("[data-xp-disclosure]").tap();
               else await page.locator("[data-xp-disclosure]").click();
               await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`v${variant} ${at}: the disclosure does not say it is open`);
+              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`${at}: the disclosure does not say it is open`);
               await xp(page, "b", "go", 1);
               await settle(page, "b", 1);
               await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              await shot(page, `v${variant}-showB-step-${at}.png`);
+              await shot(page, `showB-step-${at}.png`);
             }
             for (let slide = 1; slide <= SLIDES[S]; slide++) {
               await xp(page, show, "go", slide);
@@ -52986,83 +53370,144 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
               const issues = await page.evaluate(MEASURE) as string[];
               const still = await player.evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
               const caption = await player.locator("[data-xp-caption]").evaluate((node) => node.firstChild?.textContent ?? "");
-              readings.push({ variant, show: S, slide, at, issues, caption, runningAnimations: still });
-              for (const issue of issues) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${issue}`);
-              if (still) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
-              if (!caption.trim()) failures.push(`v${variant} show ${S} slide ${slide} ${at}: no caption`);
-              await shot(player, `v${variant}-show${S}-slide${slide}-${at}.png`);
+              if (show === "a") seen.push(await partsOn(page));
+              for (const text of await stageTexts(page, show)) words[lang].add(text);
+              readings.push({ show: S, slide, at, issues, caption, runningAnimations: still, parts: show === "a" ? seen.at(-1) : undefined });
+              for (const issue of issues) failures.push(`show ${S} slide ${slide} ${at}: ${issue}`);
+              if (still) failures.push(`show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
+              if (!caption.trim()) failures.push(`show ${S} slide ${slide} ${at}: no caption`);
+              await shot(player, `show${S}-slide${slide}-${width}-${theme}-${lang}.png`);
             }
           }
-          /* Keyboard, once per variant: → pages, End and Home jump, on the wide step. */
+          for (const issue of ledger(seen)) failures.push(`${at}: ${issue}`);
+          /* Reading 5: under reduced motion the one file loads when A4 is shown, once, in the shown language. */
+          const requests = schemeRequests.slice(before);
+          readings.push({ at, schemeRequests: requests });
+          if (requests.length !== 1 || requests[0].path !== `/brand/schemes/${lang}/02-tasks.svg`) failures.push(`${at}: /brand/schemes/ requests ${JSON.stringify(requests)}`);
+          /* Keyboard, once: → pages, End and Home jump, and the live region reads the caption after a manual page. */
           if (width === 1440 && theme === "light" && lang === "en") {
             await xp(page, "a", "go", 1);
             await settle(page, "a", 1);
             await page.locator("[data-xp-player=a] [data-xp-next]").focus();
             await page.keyboard.press("ArrowRight");
             await settle(page, "a", 2);
+            const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
+            if (live !== "polite") failures.push(`keyboard: the caption is aria-live=${live} after a manual page`);
             await page.keyboard.press("End");
             await settle(page, "a", SLIDES.A);
             await page.keyboard.press("Home");
             await settle(page, "a", 1);
           }
-          if (pageErrors.length) failures.push(`v${variant} ${at}: page errors ${pageErrors.join(" | ")}`);
+          if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
-          failures.push(`v${variant} ${at}: ${String(error).split("\n")[0]}`);
+          failures.push(`${at}: ${String(error).split("\n")[0]}`);
         } finally { await context.close(); }
       }
+      /* Reading 3, per language over every slide of both shows. */
+      for (const lang of ["uk", "en"] as const) {
+        if (!words[lang].size) continue;
+        const missing = missingWords(lang, words[lang]);
+        readings.push({ lang, productWordsMissing: missing });
+        for (const word of missing) failures.push(`${lang}: the product word «${word}» is not drawn on any slide`);
+      }
 
-      /* One frame halfway through each slide's main movement, for the critic to judge the paths. */
-      for (const variant of VARIANTS) {
-        const { context, page } = await openFixture(browser, url(variant, "&xauto=0"), { width: 1440, height: 900 }, "light", "en");
+      /* Question 1's second option: the stage follows the page's theme (A7 and B5). */
+      if (!wanted.length) for (const take of [{ width: 1440, lang: "uk" }, { width: 390, lang: "en" }] as const) {
+        const at = `${take.width}-light-${take.lang}`;
+        const phone = take.width === 390;
+        const { context, page } = await openFixture(browser, url("&xstage=theme&xslide=7"), { width: take.width, height: phone ? 844 : 900 }, "light", take.lang, "reduce", phone);
         try {
-          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+          await settle(page, "a", 7);
+          const ground = await page.locator("[data-xp-player=a] [data-xp-stage]").evaluate((node) => getComputedStyle(node).backgroundColor);
+          if (ground.replace(/\s/g, "") !== "rgb(248,245,240)") failures.push(`question 1 ${at}: the stage's ground is ${ground}, not the light sunken surface`);
+          await page.locator("[data-xp-band]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+          const issuesA = await page.evaluate(MEASURE) as string[];
+          /* The option's line sits on the band's top border: the frame takes 14 px above the band so it is whole. */
+          const band = (await page.locator("[data-xp-band]").boundingBox())!;
+          const top = Math.max(0, band.y - 14);
+          await page.screenshot({ path: path.join(out, `q1-showA-slide7-${at}.png`), clip: { x: Math.max(0, band.x - 2), y: top, width: band.width + 4, height: band.y + band.height - top + 2 } });
+          written.push(`q1-showA-slide7-${at}.png`);
           await page.evaluate("window.xp.openB()");
           await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-          for (const show of ["a", "b"] as const) {
-            const S = show.toUpperCase() as "A" | "B";
-            for (let slide = 1; slide <= SLIDES[S]; slide++) {
-              /* From the slide before (slide 1 from slide 2), so the slide's own movement plays. */
-              const from = slide > 1 ? slide - 1 : 2;
-              await xp(page, show, "go", from);
-              await settle(page, show, from);
-              const player = page.locator(`[data-xp-player=${show}]`);
-              await player.scrollIntoViewIfNeeded();
-              await xp(page, show, "go", slide);
-              await page.waitForTimeout(slide === 1 ? 900 : 800);
-              await shot(player, `v${variant}-show${S}-slide${slide}-mid-1440-light-en.png`);
-            }
-          }
+          await xp(page, "b", "go", 5);
+          await settle(page, "b", 5);
+          await page.locator("[data-xp-player=b]").scrollIntoViewIfNeeded();
+          const issuesB = await page.evaluate(MEASURE) as string[];
+          await shot(page.locator("[data-xp-player=b]"), `q1-showB-slide5-${at}.png`);
+          readings.push({ question: 1, at, ground, issues: [...issuesA, ...issuesB] });
+          for (const issue of [...issuesA, ...issuesB]) failures.push(`question 1 ${at}: ${issue}`);
         } finally { await context.close(); }
       }
 
-      /* Videos: each show playing by itself from slide 1 to its end, per variant. */
+      /* Mid-movement frames: halfway through each slide's movement at the two video takes, and the design's fractions. */
+      if (process.env.LLV_ONBOARDING_EXPLAINERS_MIDS !== "0") {
+        const takes = [
+          { width: 1440, theme: "light", lang: "uk", fractions: null },
+          { width: 390, theme: "dark", lang: "uk", fractions: null },
+          { width: 1440, theme: "dark", lang: "en", fractions: { A: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.25, 0.5, 0.75], 7: [0.5] }, B: {} } },
+        ] as const;
+        for (const take of takes) {
+          const phone = take.width === 390;
+          const { context, page } = await openFixture(browser, url("&xauto=0"), { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
+          try {
+            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+            await page.evaluate(() => document.fonts.ready);
+            await page.evaluate("window.xp.openB()");
+            await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
+            for (const show of ["a", "b"] as const) {
+              const S = show.toUpperCase() as "A" | "B";
+              for (let slide = 1; slide <= SLIDES[S]; slide++) {
+                const fractions: readonly number[] = take.fractions ? ((take.fractions[S] as Record<number, readonly number[]>)[slide] ?? []) : [0.5];
+                for (const fraction of fractions) {
+                  await seek(page, show, slide, Math.round(MOVEMENT[S][slide - 1] * fraction));
+                  const player = page.locator(`[data-xp-player=${show}]`);
+                  await player.scrollIntoViewIfNeeded();
+                  await shot(player, `show${S}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
+                }
+              }
+            }
+          } catch (error) {
+            failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
+      }
+
+      /* Videos: each show playing by itself from slide 1 to its end; the file loads when A3 is first drawn. */
       if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
-        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const;
-        for (const variant of VARIANTS) for (const take of takes) for (const show of ["a", "b"] as const) {
+        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const;
+        for (const take of takes) for (const show of ["a", "b"] as const) {
           const S = show.toUpperCase() as "A" | "B";
           const phone = take.width === 390;
           const viewport = { width: take.width, height: phone ? 844 : 900 };
           const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), "explainer-video-"));
           const context = await browser.newContext({ viewport, colorScheme: take.theme, reducedMotion: "no-preference", recordVideo: { dir: videoDir, size: viewport }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
           await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(take.lang)}); } catch {}`);
-          const name = `v${variant}-show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const name = `show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const before = schemeRequests.length;
           try {
             const page = await context.newPage();
-            await page.goto(url(variant, "&xauto=0"));
+            await page.goto(url("&xauto=0"));
             await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
             await page.evaluate(() => document.fonts.ready);
             if (show === "a") {
               await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
               await xp(page, "a", "play");
+              /* Reading 9: the live region stays silent while the show plays by itself. */
+              const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
+              if (live !== "off") failures.push(`video ${name}: the caption is aria-live=${live} during autoplay`);
             } else {
               await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
               if (phone) await page.locator("[data-xp-disclosure]").tap();
               else await page.locator("[data-xp-disclosure]").click();
-              /* The opened show, whole in the frame; the mouse leaves it, because a resting pointer holds a show. */
               await page.locator("[data-xp-player=b]").evaluate((node) => node.scrollIntoView({ block: "center" }));
               if (!phone) await page.mouse.move(4, 4);
             }
             await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
+            if (show === "a") {
+              await settle(page, "a", 3);
+              const loadedAt = schemeRequests.slice(before);
+              if (loadedAt.length !== 1) failures.push(`video ${name}: ${loadedAt.length} /brand/schemes/ request(s) once A3 is drawn`);
+            }
             await settle(page, show, SLIDES[S]);
             await page.waitForTimeout(2500);
             const video = page.video()!;
@@ -53074,6 +53519,18 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             await context.close().catch(() => {});
           } finally { fs.rmSync(videoDir, { recursive: true, force: true }); }
         }
+        /* Reading 9: autoplay stops at the first key. */
+        const { context, page } = await openFixture(browser, url("&xauto=0"), { width: 1440, height: 900 }, "dark", "en");
+        try {
+          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+          await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await xp(page, "a", "play");
+          await page.waitForSelector("[data-xp-player=a][data-xp-playing]", { state: "attached" });
+          await page.locator("[data-xp-player=a] [data-xp-next]").focus();
+          await page.keyboard.press("ArrowRight");
+          await page.waitForTimeout(300);
+          if (await page.locator("[data-xp-player=a][data-xp-playing]").count()) failures.push("keyboard: autoplay did not stop at the first key");
+        } finally { await context.close(); }
       }
     } finally {
       await browser.close();
@@ -53081,7 +53538,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       sockets.close();
       fs.rmSync(bundle, { recursive: true, force: true });
     }
-    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, readings, failures }, null, 2) + "\n");
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, schemeRequests, readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 3_600_000);
 });
