@@ -1,8 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { readServicePriority } from "./servicePriority";
+
+// Run the diagnostic shell against fixture mounts as the current user.
+async function runDockerReader(args: string[], signal: AbortSignal) {
+  const { stdout } = await promisify(execFile)("/bin/sh", args, { signal, encoding: "utf8" });
+  return stdout;
+}
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -76,7 +84,7 @@ test.skipIf(process.platform === "win32")("Docker compares the serving scope and
   await mkdir(peer, { recursive: true });
   await writeFile(mountinfo, `11 10 0:11 / ${cgroupRoot} rw - cgroup2 cgroup rw\n`);
   await writeFile(memberships, `0::${group}\n`);
-  const measure = () => readServicePriority({ platform: "linux", cgroupRoot, memberships, mountinfo, uid: 501, docker: true });
+  const measure = () => readServicePriority({ platform: "linux", cgroupRoot, memberships, mountinfo, uid: 501, docker: true, runDockerReader });
   expect(await measure()).toMatchObject({ viewer: { cpu: null, io: null }, warning: true });
   await writeFile(path.join(scope, "cpu.weight"), "2451");
   await writeFile(path.join(scope, "io.weight"), "default 10000");
@@ -84,6 +92,11 @@ test.skipIf(process.platform === "win32")("Docker compares the serving scope and
   await writeFile(path.join(peer, "io.weight"), "default 100");
   expect(await measure()).toMatchObject({ viewer: { cpu: 2451, io: 10000 }, warning: false,
     gateComparison: { viewerCpuGroup: group, viewerIoGroup: group, gateBranch, gateBranchWeights: { cpu: 100, io: 100 } } });
+  // An incomplete host read cannot certify the comparison, even if all the
+  // local fixture files happen to contain the requested values.
+  expect(await readServicePriority({ platform: "linux", cgroupRoot, memberships, mountinfo,
+    uid: 501, docker: true, runDockerReader: async () => "partial" }))
+    .toMatchObject({ viewer: { cpu: 2451, io: 10000 }, warning: true });
   await writeFile(path.join(peer, "io.bfq.weight"), "100");
   await writeFile(path.join(scope, "io.bfq.weight"), "default 500");
   expect(await measure()).toMatchObject({ viewer: { cpu: 2451, io: 500, ioUnit: "bfq" }, warning: true });
@@ -111,7 +124,7 @@ test.skipIf(process.platform === "win32").each(["/", "/docker/fixture"])("reads 
   roots.push(cgroupRoot);
   const memberships = path.join(cgroupRoot, "memberships");
   const mountinfo = path.join(cgroupRoot, "mountinfo");
-  const measure = () => readServicePriority({ platform: "linux", cgroupRoot, memberships, mountinfo, docker: true });
+  const measure = () => readServicePriority({ platform: "linux", cgroupRoot, memberships, mountinfo, docker: true, runDockerReader });
   const unified = mountRoot === "/" ? "" : "0::/docker/fixture\n";
   await writeFile(memberships, unified + "2:cpu,cpuacct:/docker/fixture\n3:blkio:/docker/fixture\n");
   const cpuMount = path.join(cgroupRoot, "cpu,cpuacct");

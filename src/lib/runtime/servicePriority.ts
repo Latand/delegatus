@@ -1,7 +1,10 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { AGENT_WEIGHT, VIEWER_WEIGHT, weightsMatch, readCgroupWeights, viewerCgroup } from "../../../bin/service-priority.mjs";
 
+import { hostCommandArgs } from "../state/hostTempViews";
 import { SERVING_BLKIO_WEIGHT, SERVING_CPU_SHARES } from "../../runtime-host/containerPriority";
 
 interface ResourceWeights {
@@ -60,28 +63,63 @@ function controllerDirectory(mounts: string, controller: string, group: string, 
   return directory;
 }
 
-/** Only ENOENT permits switching disk interfaces. An unreadable or malformed
- * value on the applicable interface must remain visible as a missing weight. */
-async function kernelWeight(directory: string | null, file: string): Promise<number | null | undefined> {
-  if (!directory) return undefined;
-  try {
-    const contents = (await readFile(path.join(directory, file), "utf8")).trim();
-    const value = /^default\s+(\d+)$/m.exec(contents)?.[1] ?? contents;
-    return /^[1-9]\d*$/.test(value) ? Number(value) : null;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null;
-  }
+type FileValue = string | null | undefined;
+type FileContents = Map<string, FileValue>;
+type ReadFiles = (files: string[]) => Promise<FileContents>;
+const exec = promisify(execFile);
+
+// Missing files may select a different kernel interface. Unreadable files
+// and empty files leave the applicable weight unknown. Procfs and cgroup
+// controller files contain text, so NUL frames each result unambiguously.
+const readBatch = `
+for file do
+  if [ ! -e "$file" ] && [ -x "\${file%/*}" ]; then
+    printf 'm\\0'
+  elif value=$(/bin/cat -- "$file"); then
+    printf 'v%s\\0' "$value"
+  else
+    printf 'e\\0'
+  fi
+done`;
+
+async function runHostReader(args: string[], signal: AbortSignal) {
+  const { stdout } = await exec("/usr/bin/nsenter",
+    ["--cgroup", "--no-fork", ...hostCommandArgs(1, "/bin/sh", args)],
+    { signal, encoding: "utf8", maxBuffer: 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } });
+  return stdout;
 }
 
-async function dockerDiskWeight(directory: string | null, unified: boolean): Promise<Omit<ResourceWeights, "cpu">> {
-  const preferred = await kernelWeight(directory, unified ? "io.bfq.weight" : "blkio.weight");
-  if (preferred !== undefined) return unified ? { io: preferred, ioUnit: "bfq" } : { io: preferred };
-  const fallback = await kernelWeight(directory, unified ? "io.weight" : "blkio.bfq.weight");
-  return !unified && fallback !== undefined ? { io: fallback, ioUnit: "bfq" } : { io: fallback ?? null };
+function hostFiles(run: typeof runHostReader, signal: AbortSignal): ReadFiles {
+  return async files => {
+    if (!files.length) return new Map();
+    const output = await run(["-c", readBatch, "cgroup-reader", ...files], signal);
+    const records = output.split("\0");
+    if (records.pop() !== "" || records.length !== files.length) throw new Error("Incomplete cgroup read");
+    return new Map<string, FileValue>(files.map((file, i) => {
+      const record = records[i]!;
+      if (record.startsWith("v")) return [file, record.slice(1)] as const;
+      if (record === "m" || record === "e") return [file, record === "m" ? undefined : null] as const;
+      throw new Error("Invalid cgroup read");
+    }));
+  };
 }
 
-async function containerPriority(root: string, memberships: string, mountinfo: string, uid: number): Promise<ServicePriority> {
-  const mounts = await readFile(mountinfo, "utf8").catch(() => "");
+const localFiles: ReadFiles = async files => new Map<string, FileValue>(await Promise.all(files.map(async file => {
+  try { return [file, await readFile(file, "utf8")] as const; }
+  catch (error) { return [file, (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null] as const; }
+})));
+
+function kernelWeight(files: FileContents, name: string): number | null | undefined {
+  const raw = files.get(name);
+  if (raw == null) return raw;
+  const contents = raw.trim();
+  const value = /^default\s+(\d+)$/m.exec(contents)?.[1] ?? contents;
+  return /^[1-9]\d*$/.test(value) ? Number(value) : null;
+}
+
+async function containerPriority(root: string, membershipFile: string, mountinfo: string, uid: number, read: ReadFiles): Promise<ServicePriority> {
+  const topology = await read([membershipFile, mountinfo]);
+  const memberships = topology.get(membershipFile) ?? "", mounts = topology.get(mountinfo) ?? "";
   const gateBranch = `/user.slice/user-${uid}.slice`;
   const resource = (name: string) => {
     const groupV1 = containerGroup(memberships, name);
@@ -94,17 +132,30 @@ async function containerPriority(root: string, memberships: string, mountinfo: s
   };
   const cpu = resource("cpu"), disk = resource("blkio");
   const cpuFile = cpu.unified ? "cpu.weight" : "cpu.shares";
-  const [servingCpu, servingIo, gateCpu, gateIo] = await Promise.all([
-    kernelWeight(cpu.directory, cpuFile), dockerDiskWeight(disk.directory, disk.unified),
-    kernelWeight(cpu.sibling, cpuFile), dockerDiskWeight(disk.sibling, disk.unified),
-  ]);
-  const viewer = { cpu: servingCpu ?? null, ...servingIo };
-  const gateBranchWeights = { cpu: gateCpu ?? null, ...gateIo };
+  const diskFiles = disk.unified ? ["io.bfq.weight", "io.weight"] as const : ["blkio.weight", "blkio.bfq.weight"] as const;
+  const branches = ["directory", "sibling"] as const;
+  const files = await read(branches.flatMap(branch => {
+    const cpuDir = cpu[branch], diskDir = disk[branch];
+    return [...(cpuDir ? [path.join(cpuDir, cpuFile)] : []), ...(diskDir ? diskFiles.map(file => path.join(diskDir, file)) : [])];
+  }));
+  const weights = (branch: typeof branches[number]): ResourceWeights => {
+    const cpuDir = cpu[branch], diskDir = disk[branch];
+    const cpuWeight = cpuDir ? kernelWeight(files, path.join(cpuDir, cpuFile)) ?? null : null;
+    if (!diskDir) return { cpu: cpuWeight, io: null };
+    const preferred = kernelWeight(files, path.join(diskDir, diskFiles[0]));
+    if (preferred !== undefined) return disk.unified
+      ? { cpu: cpuWeight, io: preferred, ioUnit: "bfq" } : { cpu: cpuWeight, io: preferred };
+    const fallback = kernelWeight(files, path.join(diskDir, diskFiles[1]));
+    return !disk.unified && fallback !== undefined
+      ? { cpu: cpuWeight, io: fallback, ioUnit: "bfq" } : { cpu: cpuWeight, io: fallback ?? null };
+  };
+  const viewer = weights("directory"), gateBranchWeights = weights("sibling");
+  const servingCpu = viewer.cpu;
   // runc uses either a linear or a logarithmic conversion for CPU shares.
   const cpuMatches = cpu.unified ? servingCpu === 1953 || servingCpu === 2451 : servingCpu === SERVING_CPU_SHARES;
   const expectedIo = disk.unified && !viewer.ioUnit ? 10000 : SERVING_BLKIO_WEIGHT;
   const outranksGate = viewer.cpu !== null && gateBranchWeights.cpu !== null && viewer.cpu > gateBranchWeights.cpu
-    && viewer.io !== null && gateIo.io !== null && viewer.ioUnit === gateIo.ioUnit && viewer.io > gateIo.io;
+    && viewer.io !== null && gateBranchWeights.io !== null && viewer.ioUnit === gateBranchWeights.ioUnit && viewer.io > gateBranchWeights.io;
   return { viewer, agents: null, warning: !cpuMatches || viewer.io !== expectedIo || !outranksGate,
     gateComparison: { viewerCpuGroup: cpu.group, viewerIoGroup: disk.group, gateBranch, gateBranchWeights } };
 }
@@ -116,12 +167,22 @@ export async function readServicePriority({
   memberships = "/proc/self/cgroup",
   uid = process.getuid?.() ?? -1,
   mountinfo = "/proc/self/mountinfo",
+  runDockerReader = runHostReader,
   serviceUnit = process.env.LLV_PRIORITY_SERVICE_UNIT,
   docker = process.env.LLV_DOCKER_NSENTER_SHIMS === "1",
 } = {}): Promise<ServicePriority | undefined> {
   if (platform !== "linux") return undefined;
+  if (docker) {
+    try {
+      return await containerPriority(cgroupRoot, memberships, mountinfo, uid, hostFiles(runDockerReader, AbortSignal.timeout(2000)));
+    } catch {
+      // A private mount can still report the serving weights when the host
+      // reader is unavailable. Its view cannot prove the host comparison.
+      const local = await containerPriority(cgroupRoot, memberships, mountinfo, uid, localFiles);
+      return { ...local, warning: true };
+    }
+  }
   const membership = await readFile(memberships, "utf8").catch(() => "");
-  if (docker) return containerPriority(cgroupRoot, membership, mountinfo, uid);
   const groups = viewerCgroup(membership, serviceUnit);
   if (!groups) return undefined;
   const [viewer, agents] = await Promise.all([

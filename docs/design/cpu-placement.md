@@ -917,8 +917,10 @@ The Docker engine and cgroup driver translate those values into host controls.
 On a rootful systemd Docker host, the managed Viewer and runtime host run in
 Docker scopes directly under `user.slice`. Each scope competes there with
 `user-<uid>.slice`, which contains the user manager and its transient gate
-services. The test container uses the same parent. Managed containers use the
-host cgroup namespace so System can compare those sibling branches. The
+services. The test container uses the same parent. The containers use a private
+cgroup namespace, which an in-container portable gate inherits. System reads
+the two sibling branches through a short-lived reader in the host mount and
+cgroup namespaces, running with the serving user’s credentials. The
 resources API records each serving controller's membership and the gate
 branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
 sibling reading, different parent, or equal or higher gate weight raises the

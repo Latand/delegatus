@@ -247,9 +247,19 @@ test.skipIf(process.env.LLV_SIGNAL_SANDBOX_KERNEL_TEST !== "1" || !process.env.L
   const foreignIdentity = captureProcessIdentity(foreign.pid!);
   const source = `import {spawnSignalSandbox, signalAgentDomain, signalDomain, resolveSignalTooling} from './src/lib/runtime/agentSignalSandbox.ts';
 import fs from 'node:fs';
+import {execFileSync} from 'node:child_process';
 const { readServicePriority } = await import('./src/lib/runtime/servicePriority.ts');
 const priority = await readServicePriority();
 if (!priority?.gateComparison || priority.warning) throw Error('Serving and gate branch weights: '+JSON.stringify(priority));
+// Force the image's local fallback. The owned runner stamps its command PID.
+if (${mode === "completion"}) {
+  const privateView=execFileSync('/bin/bash',['/app/scripts/gate-slot.sh','/bin/sh','-c',
+    'test "$LLV_PORTABLE_TEST_RUNNER_PID" = "$$" && exec /bin/cat /proc/self/cgroup'],{
+    encoding:'utf8', timeout:8000, env:{...process.env, LLV_GATE_RUNNER:'off',
+      DBUS_SESSION_BUS_ADDRESS:'unix:path='+process.env.HOME+'/unavailable-bus', XDG_RUNTIME_DIR:process.env.HOME}
+  });
+  if(privateView.trim()!=='0::/') throw Error('Unexpected portable gate cgroup: '+privateView);
+}
 const tooling=resolveSignalTooling();
 if(tooling.gate.startsWith('/app/')) throw new Error('container path escaped into host tooling');
 const code=${JSON.stringify(`try {process.kill(${foreign.pid},'SIGTERM');throw Error('foreign signal succeeded')} catch(e) {if(e.code!=='ESRCH')throw e;}
