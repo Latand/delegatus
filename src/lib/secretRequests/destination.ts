@@ -41,10 +41,12 @@ export async function lstatIfPresent(filename: string): Promise<FileStats | null
   }
 }
 
+function safeName(filename: string): boolean {
+  return !UNSAFE_TEXT.test(filename) && !filename.split(path.sep).some(part => part.toLowerCase() === ".git");
+}
+
 function checkName(filename: string) {
-  if (UNSAFE_TEXT.test(filename) || filename.split(path.sep).some(part => part.toLowerCase() === ".git")) {
-    throw new SecretRequestError("secret_destination_name");
-  }
+  if (!safeName(filename)) throw new SecretRequestError("secret_destination_name");
 }
 
 function checkPrivate(filename: string) {
@@ -95,25 +97,24 @@ export class SecretDestinationOutsideRoots extends SecretRequestError {
       return "No destination roots are available for this project. Ask the operator to allow an existing folder, then retry with a new clientRequestId.";
     }
     const allowed = `Allowed destination roots: ${this.roots.map(root => JSON.stringify(root)).join(", ")}.`;
+    // A refusal can precede another request's save. Give each its own name
+    // and inspect it as a new file, even for env requests, to avoid reading values.
+    const name = `.env.${randomBytes(12).toString("hex")}.local`;
+    let ignoreAdvice: string | undefined;
     for (const root of this.roots) {
-      // Check a new file even for env requests. Never open an existing dotenv
-      // file to build an example, or suggest replacing an existing secret.
-      for (const name of [".env.local", `.env.local-${randomBytes(6).toString("hex")}`]) {
-        const example = path.join(root, name);
-        const retry = `Use destination.path ${JSON.stringify(example)} and retry with a new clientRequestId.`;
-        try {
-          await inspectDestination(this.project, { kind: "file", path: example });
-          return `${allowed} ${retry}`;
-        } catch (error) {
-          if (!(error instanceof SecretRequestError)) break;
-          if (error.code === "secret_destination_not_ignored") {
-            return `${allowed} Add ${JSON.stringify(name)} to this worktree's Git ignore rules. ${retry}`;
-          }
-          if (!["secret_destination_exists", "secret_destination_link", "secret_destination_tracked", "secret_destination_not_replaceable"].includes(error.code)) break;
+      const example = path.join(root, name);
+      const retry = `Use destination.path ${JSON.stringify(example)} and retry with a new clientRequestId.`;
+      try {
+        await fs.access(root, FS.R_OK | FS.W_OK | FS.X_OK);
+        await inspectDestination(this.project, { kind: "file", path: example });
+        return `${allowed} ${retry}`;
+      } catch (error) {
+        if (error instanceof SecretRequestError && error.code === "secret_destination_not_ignored") {
+          ignoreAdvice ??= `Add ${JSON.stringify(name)} to this worktree's Git ignore rules. ${retry}`;
         }
       }
     }
-    return `${allowed} Ask the operator to allow a writable folder for this project, then retry with a new clientRequestId.`;
+    return `${allowed} ${ignoreAdvice ?? "Ask the operator to allow a writable folder for this project, then retry with a new clientRequestId."}`;
   }
 }
 
@@ -237,7 +238,8 @@ export async function inspectDestination(project: string, target: SecretDestinat
     const roots = await allowedRoots(project);
     const lexicalRoots = roots.filter(root => filename !== root.lexical && underRoot(filename, root.lexical));
     if (!path.isAbsolute(written) || !lexicalRoots.length) {
-      throw new SecretDestinationOutsideRoots(project, [...new Set(roots.map(root => root.lexical))]);
+      const usable = roots.filter(root => safeName(root.lexical) && safeName(root.real));
+      throw new SecretDestinationOutsideRoots(project, [...new Set(usable.map(root => root.lexical))]);
     }
     if (authorizedRoot && !roots.some(root => root.real === authorizedRoot.path
       && root.identity.device === authorizedRoot.identity.device && root.identity.inode === authorizedRoot.identity.inode)) {

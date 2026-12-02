@@ -197,6 +197,12 @@ async function outsideRootsMessage(callerProject: string) {
   throw new Error("expected an outside-roots refusal");
 }
 
+function examplePath(message: string): string {
+  const match = /Use destination\.path ("(?:[^"\\]|\\.)*")/.exec(message);
+  if (!match) throw new Error("expected a quoted retry path");
+  return JSON.parse(match[1]);
+}
+
 test("the refusal scopes its example to the caller's repository and explains any required ignore rule", async () => {
   git("init");
   resetProjectDirectoryCacheForTests();
@@ -204,12 +210,39 @@ test("the refusal scopes its example to the caller's repository and explains any
   const message = await outsideRootsMessage(project);
   expect(message).toContain(JSON.stringify(folder));
   expect(message).not.toContain(other);
-  expect(message).toContain('Add ".env.local"');
-  const filename = path.join(folder, ".env.local");
-  expect(message).toContain(JSON.stringify(filename));
+  const filename = examplePath(message);
+  expect(path.dirname(filename)).toBe(folder);
+  expect(message).toContain(`Add ${JSON.stringify(path.basename(filename))}`);
   await rejects(filename, "secret_destination_not_ignored");
-  fs.writeFileSync(path.join(folder, ".gitignore"), ".env.local\n");
+  fs.writeFileSync(path.join(folder, ".gitignore"), path.basename(filename) + "\n");
   expect((await file(filename)).destination.git).toBe("ignored");
+});
+
+test("the refusal prefers a usable second root to changing the first root's Git rules", async () => {
+  git("init");
+  resetProjectDirectoryCacheForTests();
+  project = projectForCwd(folder)!;
+  process.env.LLV_SECRET_ROOTS = other;
+  const message = await outsideRootsMessage(project);
+  for (const allowed of [folder, other]) expect(message).toContain(JSON.stringify(allowed));
+  expect(message).not.toContain("Git ignore rules");
+  const filename = examplePath(message);
+  expect(path.dirname(filename)).toBe(other);
+  expect((await file(filename)).destination.git).toBe("outside-repository");
+});
+
+test("the refusal excludes roots with unsafe names before listing roots or suggesting setup", async () => {
+  const unsafe = path.join(root, "unsafe\u202ename");
+  fs.mkdirSync(unsafe);
+  process.env.LLV_SECRET_ROOTS = unsafe;
+  const mixed = await outsideRootsMessage(project);
+  expect(mixed).not.toContain("\u202e");
+  expect(mixed).toContain(JSON.stringify(folder));
+  expect((await file(examplePath(mixed))).destination.authorizedRoot.path).toBe(folder);
+
+  const onlyUnsafe = await outsideRootsMessage("unregistered-project");
+  expect(onlyUnsafe).not.toContain("\u202e");
+  expect(onlyUnsafe).toContain("Ask the operator to allow an existing folder");
 });
 
 test("a caller without a destination root gets the setup step and no other project's paths", async () => {
