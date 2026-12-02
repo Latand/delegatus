@@ -1,5 +1,6 @@
 "use client";
 
+import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
 import { usePipelineCreationCards } from "@/hooks/useFiles";
 
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
@@ -1346,6 +1347,13 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
+  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  const newAgentNonce = useNewAgentRequest();
+  useEffect(() => {
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    if (loaded && takeNewAgentRequest()) addDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
+  }, [newAgentNonce, loaded]);
 
   /* Band-local «+ Agent» (#1586): the draft carries its band so the band layout
      seats it after the band's last member, and the launch request carries the

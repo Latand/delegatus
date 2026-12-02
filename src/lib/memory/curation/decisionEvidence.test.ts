@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { POST as changeRule } from "@/app/api/role-memory/route";
 import { NextRequest } from "next/server";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { selfFile } from "@/lib/links/self";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
@@ -19,13 +24,16 @@ import { legatusDecisionRule } from "../legatusCitation";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "../deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../roleLaunch";
 import { alwaysOn } from "../roleSelect";
-import { leaveLessonForSeat } from "../roleStage";
-import { deleteRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
-import { CURATION_INTERVAL_MS, type RoleMemoryRule } from "../roleTypes";
-import { applyCuration, type CurationApply } from "./apply";
+import { scopeChars } from "../roleConsolidate";
+import { drainRoleHistory } from "../roleHistoryDrain";
+import { chooseSource } from "../fixtures/source";
+import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
+import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
+import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
+import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
-import { claimPass, patchPass } from "./store";
+import { claimPass, curationStatus, patchPass } from "./store";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 
 const START = Date.parse("2026-10-11T08:00:00.000Z");
@@ -152,51 +160,120 @@ test("curation ranks operator answers, attributes literal quotes, runs privacy h
   expect(later.decisionEvidence).toEqual([]);
 });
 
-test("Legatus rewrites keep version authorship and curator moves preserve current wording provenance", () => {
+test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can amend adopted guidance in %s", scope => {
   lesson();
+  chooseSource("active");
   const round = form(30);
   answer(round, 0, words, 1);
   const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
   const ref = pass.decisionEvidence![0]!;
-  applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${ref.id}`), adoptDecision: [
-    { evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why },
+  applyCuration(pass, { scopes: order(scope, `decision:${ref.id}`), adoptDecision: [
+    { evidence: ref.id, quote: words, to: scope, rule, why, note: why },
   ] }, at(3));
+  const revision = roleMemoryCollection()!.revision();
+  const amendment = { rewrite: { id: ref.id, rule: "Check the current review surface before applying the saved preference.", why } };
+  expect(() => leaveLessonForSeat({ project: formProject, roleId: "legatus", conversationId: conversation },
+    amendment, at(4))).toThrow("only the operator can amend");
+  expect(activeRule(ref.id)).toMatchObject({ state: "active", rule, changedAt: at(3) });
   expect(alwaysOn([activeRule(ref.id)])).toContain(ref.id);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
 
-  const replacement = "Check the dedicated review surface before following the existing rule.";
-  leaveLessonForSeat({ project: serviceProject, roleId: "legatus", conversationId: conversation }, {
-    rewrite: { id: ref.id, rule: replacement, why: "The earlier choice was overturned by the seat." },
-  }, at(4));
-  const secondReplacement = "Review the current choice before relying on a remembered preference.";
-  leaveLessonForSeat({ project: serviceProject, roleId: "legatus", conversationId: conversation }, {
-    rewrite: { id: ref.id, rule: secondReplacement, why: "A later answer changed the remembered condition." },
-  }, at(5));
+  const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
+  recordLessonRequest({ ...stage, at: at(4) });
+  const beforeStage = roleMemoryCollection()!.revision();
+  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(4) })).toThrow(scope === LEGATUS_SCOPE ? "active readable rule" : "only the operator can amend");
+  expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
 
+  expect(() => leaveLessonForOperator({ project: "unrelated-project", conversationId: "fixture-operator" }, amendment, at(5)))
+    .toThrow("active readable rule");
+  expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
+  leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, amendment, at(5));
+  const receipt = roleMemoryCollection()!.get(`s:${scope}`);
+  expect(receipt?.kind === "scope" && receipt.history.at(-1)).toMatchObject({
+    by: "operator", at: at(5), rewritten: [{ id: ref.id, version: activeRule(ref.id).versions![0] }],
+  });
+  expect(curationStatus(formProject, START + 6).newLessons).toBe(0);
   const current = activeRule(ref.id);
-  expect(current.source).toMatchObject({ origin: "decision", author: "typed" });
-  expect(current.revisedBy).toMatchObject({ by: "agent", source: { origin: "seat", roleId: "legatus" } });
-  expect(alwaysOn([current])).not.toContain(ref.id);
-  const view = projectView(serviceProject).scopes.find(scope => scope.scope === LEGATUS_SCOPE)!.active.find(item => item.id === ref.id)!;
+  expect(current).toMatchObject({ rule: amendment.rewrite.rule, source: { author: "typed" }, wordingRevision: { by: "operator" } });
+  const view = projectView(formProject).scopes.find(item => item.scope === scope)!.active.find(item => item.id === ref.id)!;
+  expect(view.versions).toEqual([expect.objectContaining({ decisionAuthor: "typed", rule })]);
+  expect(view.revisedBy?.by).toBe("operator");
+  expect(view.awaitingCuration).toBe(false);
   expect(view).not.toHaveProperty("decisionAuthor");
-  expect(view.revisedBy).toMatchObject({ by: "agent", roleId: "legatus" });
-  expect(view.versions).toEqual([
-    expect.objectContaining({ decisionAuthor: "typed", rule }),
-    expect.objectContaining({ rule: replacement, revisedBy: expect.objectContaining({ by: "agent" }) }),
-  ]);
-  expect(view.versions?.[1]).not.toHaveProperty("decisionAuthor");
-  const destination = projectScope(formProject);
-  const sourceScope = roleMemoryCollection()?.get(`s:${LEGATUS_SCOPE}`);
-  expect(pass.scopes).toContain(destination);
-  expect(pass.scopes).toContain(LEGATUS_SCOPE);
-  const moveInput = { scopes: [
-    { scope: LEGATUS_SCOPE, revision: sourceScope?.kind === "scope" ? sourceScope.revision : 0,
-      order: sourceScope?.kind === "scope" ? sourceScope.active.filter(id => id !== ref.id) : [] },
-    order(destination, ref.id)[0]!,
-  ],
-    move: [{ id: ref.id, to: destination, note: "Keep the decision at its source project." }] };
-  applyCuration(pass, moveInput, at(6));
-  expect(activeRule(ref.id).revisedBy).toMatchObject({ by: "agent" });
-  expect(alwaysOn([activeRule(ref.id)])).not.toContain(ref.id);
+});
+
+test("amending a reviewed form keeps its correction off the agenda until another correction arrives", async () => {
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  const seat = { project: formProject, conversationId: "fixture-seat" };
+  const correction = leaveLessonForSeat(seat, { correction: true, lesson: {
+    scope: "project", rule: "Compare the saved preferences before opening another review.", why,
+  } }, at()).left[0]!;
+  const round = form(315);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: formProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  applyCuration(pass, { scopes: [{ scope, revision: order(scope)[0]!.revision, order: [ref.id] }],
+    adoptDecision: [{ evidence: ref.id, quote: words, to: scope, rule, why, note: why }],
+    merge: [{ into: ref.id, from: [correction.id], rule, note: why }] }, at(3));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(4) });
+  const operator = { project: formProject, conversationId: "fixture-operator" };
+  const rewrite = { id: ref.id, rule: "Confirm the current preference before opening another review.", why };
+  leaveLessonForOperator(operator, { rewrite }, at(5));
+  expect(activeRule(ref.id)).toMatchObject({ operatorCorrection: true, rule: rewrite.rule });
+  expect(curationStatus(formProject, START + 6).newLessons).toBe(0);
+  const next = claimPass({ project: formProject, now: START + CURATION_INTERVAL_MS + 10, repoDir: null })!;
+  const agenda = async () => (await readCuration(next)).scopes.find(s => s.scope === scope)?.corrections;
+  expect(await agenda()).toBe(0);
+
+  // A fresh correction of the same wording merges into the existing decision.
+  const duplicate = leaveLessonForSeat(seat, { correction: true, lesson: { scope: "project", rule: rewrite.rule, why } }, at(CURATION_INTERVAL_MS + 20));
+  expect(duplicate.left[0]?.mergedInto).toBe(ref.id);
+  leaveLessonForOperator(operator, { rewrite: { ...rewrite, rule } }, at(CURATION_INTERVAL_MS + 30));
+  expect(await agenda()).toBe(1);
+});
+
+test("the form project can amend inherited Legatus guidance while its source remains merged", () => {
+  const ordinary = lesson();
+  chooseSource("active");
+  const round = form(314);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  const adoptDecision = [{ evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why }];
+  applyCuration(pass, {
+    scopes: [{ scope: ordinary.scope, revision: order(ordinary.scope)[0]!.revision, order: [] },
+      ...order(LEGATUS_SCOPE, ordinary.id, ref.id)],
+    move: [{ id: ordinary.id, to: LEGATUS_SCOPE, note: why }], adoptDecision,
+  }, at(3));
+  const merged = "Check the form answer before choosing a review surface.";
+  applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0]!.revision, order: [ordinary.id] }],
+    merge: [{ into: ordinary.id, from: [ref.id], rule: merged, note: why }] }, at(4));
+  const source = activeRule(ref.id);
+  if (source.source.origin !== "decision") throw Error("expected a form decision");
+  const foreignSource = { ...source.source, project: "other-form-project" };
+  const foreign = Array.from({ length: 4096 }, (_, index) => ({
+    ...source, id: `r_${index.toString(16).padStart(16, "0")}`, source: foreignSource,
+  }));
+  const survivor = activeRule(ordinary.id);
+  const ids = [...foreign.map(item => item.id), ref.id];
+  roleMemoryCollection()!.patchSync(() => ({ records: [...foreign,
+    { ...survivor, acceptedDecisionIds: ids, mergedFrom: ids, decisionAncestrySize: ids.length }] }));
+  const amendment = { rewrite: { id: ordinary.id, rule: "Confirm the saved preference before choosing a review surface.", why } };
+  const operator = { project: formProject, conversationId: "fixture-operator" };
+  const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
+  recordLessonRequest({ ...stage, at: at(5) });
+  const revision = roleMemoryCollection()!.revision();
+  expect(() => leaveLessonForOperator({ ...operator, project: serviceProject }, amendment, at(5))).toThrow("active readable rule");
+  expect(() => leaveLessonForSeat({ project: formProject, roleId: "legatus", conversationId: conversation }, amendment, at(5))).toThrow("only the operator can amend");
+  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(5) })).toThrow("active readable rule");
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  const amended = leaveLessonForOperator(operator, amendment, at(6)).left[0]!;
+  expect(activeRule(ordinary.id)).toMatchObject({ rule: amendment.rewrite.rule, acceptedDecisionIds: ids, source: { origin: "seat" } });
+  expect(activeRule(amended.version!)).toMatchObject({ versionOf: ordinary.id, rule: merged });
+  expect(activeRule(ref.id)).toMatchObject({ rule, state: "merged", mergedInto: ordinary.id });
+  restoreRule(ref.id, at(7));
+  expect(() => leaveLessonForOperator(operator, { rewrite: { ...amendment.rewrite, rule: merged } }, at(8))).toThrow("active readable rule");
 });
 
 test("a failed first curator pass retries from the original decision scan boundary", () => {
@@ -211,7 +288,7 @@ test("a failed first curator pass retries from the original decision scan bounda
   expect(retry.decisionEvidence?.map(ref => "reviewId" in ref && ref.reviewId)).toEqual([round.id]);
 });
 
-test("a changed split child credits the curator while the original keeps typed priority", () => {
+test("a curator cannot split, rewrite or archive an adopted form decision", () => {
   startSeat();
   const round = form(310);
   answer(round, 0, words, 1);
@@ -221,21 +298,55 @@ test("a changed split child credits the curator while the original keeps typed p
     { evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why },
   ] }, at(3));
   const replacement = "Check the latest form answer before retaining an earlier preference.";
-  const result = applyCuration(pass, {
-    scopes: order(LEGATUS_SCOPE, `split:${ref.id}:1`),
-    split: [{ id: ref.id, note: why, parts: [{ to: LEGATUS_SCOPE, rule }, { to: LEGATUS_SCOPE, rule: replacement }] }],
-  }, at(4));
-  const original = activeRule(ref.id);
-  const child = activeRule(result.placeholders[`split:${ref.id}:1`]!);
-  expect(original).toMatchObject({ rule, source: { author: "typed", reviewId: round.id } });
-  expect(child).toMatchObject({ rule: replacement, wordingRevision: { by: "curator" }, splitFrom: ref.id });
-  expect([...alwaysOn([child, original])]).toEqual([original.id]);
-  const view = projectView(formProject).scopes.find(scope => scope.scope === LEGATUS_SCOPE)?.active.find(row => row.id === child.id);
-  expect(view).toMatchObject({ revisedBy: { by: "curator" } });
-  expect(view).not.toHaveProperty("decisionAuthor");
+  const edits: CurationApply[] = [
+    { scopes: order(LEGATUS_SCOPE, `split:${ref.id}:1`), split: [{ id: ref.id, note: why, parts: [{ to: LEGATUS_SCOPE, rule }, { to: LEGATUS_SCOPE, rule: replacement }] }] },
+    { scopes: order(LEGATUS_SCOPE), rewrite: [{ id: ref.id, rule: replacement, note: why }] },
+    { scopes: [...order(LEGATUS_SCOPE), ...order(projectScope(formProject), ref.id)], move: [{ id: ref.id, to: projectScope(formProject), note: why }] },
+    ...(["task-specific", "budget", "stale"] as const).map(reason => ({
+      scopes: order(LEGATUS_SCOPE), archive: [{ id: ref.id, reason, note: why }],
+    })),
+    { scopes: order(LEGATUS_SCOPE), problem: [{ id: ref.id, statement: replacement, evidence: why, note: why }] },
+  ];
+  const revision = roleMemoryCollection()!.revision();
+  for (const edit of edits) {
+    expect(() => applyCuration(pass, edit, at(4))).toThrow("keep the operator decision active");
+    expect(roleMemoryCollection()!.revision()).toBe(revision);
+  }
+  expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
-test("adoption and merge in one apply save final wording, provenance and the merged source", () => {
+test("a wording version leaves later evidence available in the same pass", () => {
+  startSeat();
+  const existing = lesson();
+  const first = form(340), second = form(341);
+  answer(first, 0, words, 1);
+  answer(second, 0, words, 2);
+  const pass = claimPass({ project: serviceProject, now: START + 3, repoDir: null })!;
+  const [later, earlier] = pass.decisionEvidence!;
+  const scope = existing.scope;
+  const target = projectScope(formProject);
+  const merged = "Check the recorded preference before choosing the review surface.";
+  const versionHex = "abcd000000000042";
+  const draws = [later!.id.slice(2), versionHex];
+  const real = crypto.randomBytes.bind(crypto);
+  const spy = spyOn(crypto, "randomBytes").mockImplementation(((size: number) =>
+    size === 8 && draws.length ? Buffer.from(draws.shift()!, "hex") : real(size)) as typeof crypto.randomBytes);
+  try {
+    applyCuration(pass, { scopes: [...order(target), { scope, revision: order(scope)[0]!.revision, order: [] },
+      ...order(LEGATUS_SCOPE, earlier!.id)],
+      adoptDecision: [{ evidence: earlier!.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why }],
+      merge: [{ into: earlier!.id, from: [existing.id], rule: merged, note: why }] }, at(4));
+  } finally { spy.mockRestore(); }
+  applyCuration(pass, { scopes: order(target, later!.id),
+    adoptDecision: [{ evidence: later!.id, quote: words, to: target, rule, why, note: why }] }, at(5));
+  expect(activeRule(later!.id)).toMatchObject({ rule, state: "active", source: { reviewId: second.id } });
+  expect(activeRule(earlier!.id)).toMatchObject({ rule: merged, versions: [`r_${versionHex}`] });
+  expect(activeRule(`r_${versionHex}`)).toMatchObject({ rule, versionOf: earlier!.id });
+  expect(activeRule(existing.id)).toMatchObject({ rule, mergedInto: earlier!.id });
+});
+
+test.each(["same-call", "pass-undo", "version-restore"])("merge retains both authors through %s", async action => {
+  const previous = action !== "same-call";
   startSeat();
   const first = form(311), second = form(312);
   answer(first, 0, words, 1);
@@ -249,17 +360,358 @@ test("adoption and merge in one apply save final wording, provenance and the mer
   ] }, at(4));
   const adopted = "Read the most recent operator answer before acting on a form.";
   const merged = "Keep the existing review surface and check the latest answer before acting.";
+  const adoption = { evidence: newer!.id, quote: "most recent answer", to: LEGATUS_SCOPE, rule: adopted, why, note: why };
+  let mergePass = pass;
+  const mergeTime = previous ? CURATION_INTERVAL_MS + 8 : 5;
+  if (previous) {
+    applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${newer!.id}`), adoptDecision: [adoption] }, at(5));
+    patchPass(pass.id, { state: "succeeded", endedAt: at(6) });
+    mergePass = claimPass({ project: serviceProject, now: START + mergeTime, repoDir: null })!;
+  }
   const [{ revision }] = order(LEGATUS_SCOPE);
-  applyCuration(pass, {
-    scopes: [{ scope: LEGATUS_SCOPE, revision, order: [`decision:${newer!.id}`] }],
-    adoptDecision: [{ evidence: newer!.id, quote: "most recent answer", to: LEGATUS_SCOPE, rule: adopted, why, note: why }],
-    merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
-  }, at(5));
+  const versionHex = "abcd000000000001";
+  const draws = [newer!.id.slice(2), versionHex];
+  const real = crypto.randomBytes.bind(crypto);
+  const spy = previous ? undefined : spyOn(crypto, "randomBytes").mockImplementation(((size: number) =>
+    size === 8 && draws.length ? Buffer.from(draws.shift()!, "hex") : real(size)) as typeof crypto.randomBytes);
+  try {
+    applyCuration(mergePass, {
+      scopes: [{ scope: LEGATUS_SCOPE, revision, order: [previous ? newer!.id : `decision:${newer!.id}`] }],
+      adoptDecision: previous ? [] : [adoption],
+      merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
+    }, at(mergeTime));
+  } finally { spy?.mockRestore(); }
   const target = activeRule(newer!.id);
-  expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], wordingRevision: { by: "curator" } });
+  expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], acceptedDecisionIds: [older!.id], wordingRevision: { by: "curator" } });
   expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: newer!.id });
   expect(activeRule(target.versions![0]!)).toMatchObject({ rule: adopted, source: { author: "typed" }, versionOf: target.id });
   expect(alwaysOn([target])).not.toContain(target.id);
+  const view = projectView(serviceProject).scopes.find(item => item.scope === LEGATUS_SCOPE)!.active.find(item => item.id === target.id)!;
+  expect(view.versions).toEqual([expect.objectContaining({ rule: adopted, decisionAuthor: "typed" })]);
+  expect(view.revisedBy?.by).toBe("curator");
+  expect(view).not.toHaveProperty("decisionAuthor");
+  if (!previous) {
+    expect(target.versions).toEqual([`r_${versionHex}`]);
+    patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { revertCuratorPass } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+      import { roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+      const read = () => roleMemoryCollection().get(${JSON.stringify("r:" + target.id)});
+      const before = read();
+      const undo = revertCuratorPass(${JSON.stringify(mergePass.id)}, ${JSON.stringify(at(mergeTime + 2))});
+      const after = read();
+      const version = roleMemoryCollection().get("r:" + after.versions[0]);
+      console.log(JSON.stringify({ before, after, version, skipped: undo.skipped }));
+    `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    assertStateChildSuccess(exit, error);
+    expect(JSON.parse(output)).toMatchObject({ before: { rule: merged, state: "active" },
+      after: { rule: merged, state: "archived", reason: "undone" },
+      version: { id: `r_${versionHex}`, versionOf: target.id, rule: adopted }, skipped: [] });
+  }
+  if (previous) {
+    patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
+    if (action === "version-restore") {
+      setSystemTime(START + mergeTime + 2);
+      const response = await changeRule(new NextRequest("http://localhost/api/role-memory", {
+        method: "POST", headers: { host: "localhost", origin: "http://localhost", cookie: `llv_operator=${soloBrowserSession()}` },
+        body: JSON.stringify({ project: serviceProject, ruleId: target.versions![0], action: "revert" }),
+      }));
+      expect(response.status).toBe(200);
+      expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: target.id });
+    } else {
+      expect(revertCuratorPass(mergePass.id, at(mergeTime + 2)).skipped).toEqual([]);
+    }
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { projectView, roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+      import { alwaysOn } from ${JSON.stringify(path.join(import.meta.dir, "../roleSelect.ts"))};
+      const stored = roleMemoryCollection().get(${JSON.stringify("r:" + target.id)});
+      const scope = projectView(${JSON.stringify(serviceProject)}).scopes.find(s => s.scope === ${JSON.stringify(LEGATUS_SCOPE)});
+      console.log(JSON.stringify({ kept: [...alwaysOn([stored])], view: scope.active.find(r => r.id === stored.id), audit: stored.revisedBy }));
+    `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    assertStateChildSuccess(exit, error);
+    expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator", revertedTo: target.versions![0] },
+      view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
+  }
+});
+
+test.each([
+  ["version", "none"], ["pass", "none"], ["version", "order"], ["pass", "order"],
+  ["version", "order-and-edit"], ["pass", "order-and-edit"], ["version", "order-and-two-edits"],
+] as const)("restart restores legacy wording attribution through %s undo (prior pass %s)", async (action, priorUndo) => {
+  startSeat();
+  chooseSource("active");
+  const earlierEdits = priorUndo === "order-and-edit" ? 1 : priorUndo === "order-and-two-edits" ? 2 : 0;
+  const count = 4 + Math.max(action === "pass" ? 1 : 0, earlierEdits);
+  for (let i = 1; i <= count; i++) answer(form(350 + i), 0, words, i);
+  const pass = claimPass({ project: serviceProject, now: START + 6, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(count);
+  const [edited, unchanged, firstSource, secondSource] = ids;
+  const targets = [edited, unchanged];
+  const merged = "Compare the saved preferences before choosing a review surface.";
+  applyCuration(pass, { scopes: order(LEGATUS_SCOPE, ...ids),
+    adoptDecision: ids.map(evidence => ({ evidence, to: LEGATUS_SCOPE, rule, why, note: why, quote: words })) }, at(6));
+  applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: [...targets, ...ids.slice(4)] }],
+    merge: [{ into: edited, from: [firstSource], rule: merged, note: why },
+      { into: unchanged, from: [secondSource], rule, note: why }] }, at(7));
+  if (action === "pass" && priorUndo === "none") {
+    applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: targets }],
+      merge: [{ into: edited, from: [ids[4]], rule: merged, note: why }] }, at(8));
+  }
+  patchPass(pass.id, { state: "succeeded", endedAt: at(9) });
+  const store = roleMemoryCollection()!;
+  const original = activeRule(edited).versions![0];
+  let later = CURATION_INTERVAL_MS + 10;
+  const discarded = "Review the sample totals before choosing the next step.";
+  const lastEdit = "Compare the latest totals before selecting the next step.";
+  let discardedVersion: string | undefined;
+  if (priorUndo !== "none") {
+    const ordered = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
+    applyCuration(ordered, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    for (let edit = 0; edit < earlierEdits; edit++) {
+      applyCuration(ordered, { scopes: [{ ...order(LEGATUS_SCOPE)[0], order: [...targets, ...ids.slice(5 + edit)] }],
+        merge: [{ into: edited, from: [ids[4 + edit]], rule: edit === 0 ? discarded : lastEdit, note: why }] }, at(later + 2 + edit));
+    }
+    patchPass(ordered.id, { state: "succeeded", endedAt: at(later + 4) });
+    expect(revertCuratorPass(ordered.id, at(later + 5)).skipped).toEqual([]);
+    expect(activeRule(edited)).toMatchObject({ rule: merged, revisedBy: { by: "operator", at: at(later + 5) } });
+    expect(activeRule(edited).revisedBy?.revertedTo).toBeUndefined();
+    if (earlierEdits) {
+      const chain = activeRule(edited).versions!;
+      const expected = earlierEdits === 1 ? [rule, merged, discarded] : [rule, merged, discarded, lastEdit, discarded];
+      expect(chain.map(id => activeRule(id).rule)).toEqual(expected);
+      discardedVersion = chain[2];
+      // Legacy merges omitted the stamp. A text restore inside the old undo
+      // stamped its operator action until the earlier order call restored its fields.
+      store.boundedPatch(chain.length - 1, tx => {
+        for (const id of chain.slice(1)) {
+          const snapshot = activeRule(id);
+          tx.put({ ...snapshot, wordingRevision: snapshot.revisedBy?.revertedTo ? snapshot.revisedBy : undefined });
+        }
+      });
+    }
+    later += CURATION_INTERVAL_MS + 10;
+  }
+  // The older writer retained its version chain and receipts but omitted the wording stamp.
+  store.boundedPatch(1, tx => tx.put({ ...activeRule(edited), wordingRevision: undefined }));
+  let passId: string | undefined;
+  const versions: string[] = [];
+  if (action === "version") {
+    for (const id of targets) {
+      const amended = leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, {
+        rewrite: { id, rule: "Read the latest sample before choosing a review surface.", why },
+      }, at(later));
+      versions.push(amended.left[0].version!);
+    }
+    expect(activeRule(versions[0]).wordingRevision).toEqual({ by: "curator", at: at(7) });
+    store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
+    expect(await drainRoleHistory({ minEntries: 1, now: START + later, newestBackupAt: () => START + later })).toBeGreaterThan(0);
+  } else {
+    const next = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
+    passId = next.id;
+    if (priorUndo !== "none") {
+      applyCuration(next, { scopes: [{ ...order(LEGATUS_SCOPE)[0], order: targets }],
+        merge: [{ into: edited, from: [ids[4]], rule: "Review the sample count before choosing the next step.", note: why }] }, at(later + 1));
+    } else {
+      applyCuration(next, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    }
+    patchPass(next.id, { state: "succeeded", endedAt: at(later + 2) });
+    store.boundedPatch(2, tx => {
+      const scope = tx.get(`s:${LEGATUS_SCOPE}`);
+      if (scope?.kind !== "scope") throw Error("missing curator receipt");
+      for (const entry of scope.history.filter(entry => entry.pass === next.id)) {
+        for (const prior of entry.prior ?? []) delete prior.fields.wordingRevision;
+      }
+      tx.put(scope);
+    });
+  }
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { revertRule, roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    import { revertCuratorPass } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+    import { alwaysOn } from ${JSON.stringify(path.join(import.meta.dir, "../roleSelect.ts"))};
+    const now = ${JSON.stringify(at(later + 3))};
+    const undo = ${JSON.stringify(passId ?? null)};
+    const skipped = undo ? revertCuratorPass(undo, now).skipped : [];
+    for (const version of ${JSON.stringify(versions)}) revertRule(version, now);
+    const rows = ${JSON.stringify(targets)}.map(id => roleMemoryCollection().get("r:" + id));
+    const discardedId = ${JSON.stringify(discardedVersion ?? null)};
+    const discardedRow = discardedId && revertRule(discardedId, now);
+    const restored = revertRule(${JSON.stringify(original)}, ${JSON.stringify(at(later + 4))});
+    console.log(JSON.stringify({ skipped, rows, typed: [...alwaysOn(rows)], discarded: discardedRow?.rule, discardedTyped: discardedRow && [...alwaysOn([discardedRow])], original: restored.rule, originalTyped: [...alwaysOn([restored])] }));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  expect(JSON.parse(output)).toMatchObject({ skipped: [], typed: [unchanged], original: rule, originalTyped: [edited],
+    rows: [{ rule: merged, wordingRevision: { by: "curator", at: at(7) } }, { rule }],
+    ...(discardedVersion ? { discarded, discardedTyped: [] } : {}) });
+});
+
+test("a legacy project rewrite moved to machine and undone keeps the typed decision's reserved place", async () => {
+  startSeat();
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  for (const n of [1, 2, 3]) answer(form(370 + n), 0, words, n);
+  const pass = claimPass({ project: formProject, now: START + 4, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(3);
+  const [edited, genuine, mergeSource] = ids;
+  applyCuration(pass, { scopes: order(scope, ...ids),
+    adoptDecision: ids.map(evidence => ({ evidence, to: scope, rule, why, note: why, quote: words })) }, at(4));
+  const adopted = activeRule(edited);
+  const curated = "Record the sample count before sorting.";
+  applyCuration(pass, { scopes: [{ ...order(scope)[0], order: [edited, genuine] }],
+    merge: [{ into: edited, from: [mergeSource], rule: curated, note: why }] }, at(7));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(8) });
+  const beforeMove = { ...activeRule(edited), wordingRevision: undefined };
+  const moved = "Compare the totals before sorting.";
+  const forward = "r_fixture_forward", displaced = "r_fixture_displaced";
+  // Main stored the forward snapshot in project and the undo snapshot in machine.
+  // Undoing the preceding order call then replaced the live rule's revision pointer.
+  const snapshot = { ...beforeMove, versions: undefined, state: "archived" as const, reason: "rewritten" as const, versionOf: edited };
+  const change = { by: "curator" as const, added: [], merged: [], archived: [] };
+  const undo = { ...change, pass: "fixture-move", revertedAt: at(10), undoSkipped: [] };
+  const rewrite = { ...undo, at: at(9) };
+  const store = roleMemoryCollection()!;
+  store.boundedPatch(8, tx => {
+    const project = tx.get(`s:${scope}`);
+    if (project?.kind !== "scope") throw Error("missing fixture project");
+    const rev = project.revision;
+    tx.put({ ...snapshot, id: forward, changedAt: at(9) });
+    tx.put({ ...snapshot, id: displaced, scope: "machine", movedFrom: scope, rule: moved,
+      changedAt: at(10), revisedBy: { by: "curator", at: at(9) } });
+    tx.put({ ...beforeMove, versions: [...beforeMove.versions!, forward, displaced],
+      changedAt: at(10), revisedBy: { by: "operator", at: at(10) } });
+    tx.put({ ...project, revision: rev + 4, history: [...project.history,
+      { ...undo, revision: rev + 1, at: at(8) },
+      { ...rewrite, revision: rev + 2, moved: [{ id: edited, from: scope, to: "machine" }], rewritten: [{ id: edited, version: forward }] }] });
+    tx.put({ kind: "scope", scope: "machine", revision: 2, active: [], history: [{ ...rewrite, revision: 1, rewritten: [] }] });
+  });
+  expect(await drainRoleHistory({ minEntries: 1, now: START + 11, newestBackupAt: () => START + 11 })).toBeGreaterThan(0);
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { leaveLessonForOperator } from ${JSON.stringify(path.join(import.meta.dir, "../roleStage.ts"))};
+    import { revertRule } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const amended = leaveLessonForOperator({ project: ${JSON.stringify(formProject)}, conversationId: "fixture-operator" },
+      { rewrite: { id: ${JSON.stringify(edited)}, rule: "Record the totals after sorting.", why: ${JSON.stringify(why)} } }, ${JSON.stringify(at(12))});
+    console.log(JSON.stringify(revertRule(amended.left[0].version, ${JSON.stringify(at(13))})));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [out, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  const restored: RoleMemoryRule = JSON.parse(out);
+  expect(restored).toMatchObject({ scope, rule: curated, wordingRevision: { by: "curator", at: at(7) } });
+  const typed = activeRule(genuine);
+  const kept = Array.from({ length: 10 }, (_, i) => ({ ...typed, id: `r_${i.toString(16).padStart(16, "0")}`,
+    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  expect(scopeChars(kept)).toBe(2900);
+  const reserved = kept.map(row => row.id);
+  expect([...alwaysOn([...kept, adopted, typed])]).toEqual([...reserved, edited]);
+  expect([...alwaysOn([...kept, restored, typed])]).toEqual([...reserved, genuine]);
+});
+
+test("individual restore after restart reserves only the split child that inherited typed wording", async () => {
+  startSeat();
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  const inherited = "Count the samples before sorting them.";
+  for (let n = 1; n <= 4; n++) answer(form(380 + n), 0, words, n);
+  const pass = claimPass({ project: formProject, now: START + 5, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(4);
+  const [edited, typed, firstSource, secondSource] = ids;
+  applyCuration(pass, { scopes: order(scope, ...ids), adoptDecision: ids.map(evidence => ({
+    evidence, quote: words, rule: evidence === typed ? inherited : rule, why, to: scope, note: why,
+  })) }, at(5));
+  applyCuration(pass, { scopes: [{ ...order(scope)[0], order: [edited, typed] }], merge: [
+    { into: edited, from: [firstSource], rule: inherited, note: why },
+    { into: typed, from: [secondSource], rule: inherited, note: why },
+  ] }, at(6));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(7) });
+
+  // The legacy writer allowed a form decision to split. It saved the displaced
+  // parent text and gave the unchanged second part an empty version chain.
+  const children = ["r_abcd000000000081", "r_abcd000000000082"];
+  const store = roleMemoryCollection()!;
+  store.boundedPatch(16, tx => {
+    const held = tx.get(`s:${scope}`);
+    if (held?.kind !== "scope") throw Error("missing split scope");
+    const splitAt = at(8);
+    const parents = [edited, typed].map(id => ({ ...activeRule(id), wordingRevision: undefined }));
+    const prior = parents.map((parent, i) => {
+      const version = `r_abcd00000000009${i}`;
+      const { rule, why, hints, ...fields } = parent;
+      tx.put({ ...fields, rule, why, hints, id: version, state: "archived", reason: "rewritten",
+        versionOf: parent.id, versions: undefined, changedAt: splitAt });
+      tx.put({ ...parent, rule: "Compare the counts after sorting.", versions: [...parent.versions ?? [], version],
+        splitChildren: [children[i]], revisedBy: { by: "curator", at: splitAt }, changedAt: splitAt, curatedAt: splitAt });
+      tx.put({ ...parent, id: children[i], versions: [], splitFrom: parent.id, splitAt,
+        createdAt: splitAt, changedAt: splitAt, curatedAt: splitAt });
+      return { id: parent.id, version, fields };
+    });
+    const revision = held.revision + 1;
+    tx.put({ ...held, active: [...held.active, ...children], revision, history: [...held.history, {
+      by: "curator", pass: "fixture-split", at: splitAt, revision, before: held.active, prior,
+      created: children, added: [], merged: [], archived: [], rewritten: prior.map(({ id, version }) => ({ id, version })),
+      split: parents.map((parent, i) => ({ id: parent.id, parts: [parent.id, children[i]] })),
+    }] });
+  });
+  const versions = children.map(id => leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" },
+    { rewrite: { id, rule: "Compare the measurements before sorting.", why } }, at(9)).left[0].version!);
+  const curator = { by: "curator" as const, at: at(6) };
+  expect(versions.map(id => activeRule(id).wordingRevision)).toEqual([curator, undefined]);
+  // Also exercise restore of a first snapshot saved before recovery was available.
+  store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { revertRule } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const rows = ${JSON.stringify(versions)}.map(id => revertRule(id, ${JSON.stringify(at(10))}));
+    console.log(JSON.stringify(rows));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [out, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  const restored: RoleMemoryRule[] = JSON.parse(out);
+  expect(restored.map(row => [row.rule, row.why, row.wordingRevision])).toEqual([
+    [inherited, why, curator], [inherited, why, undefined],
+  ]);
+  const kept = Array.from({ length: 10 }, (_, i) => ({ ...restored[1], id: `r_${i.toString(16).padStart(16, "0")}`,
+    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  expect(scopeChars(kept)).toBe(2900);
+  expect([...alwaysOn([...kept, ...restored])]).toEqual([...kept.map(row => row.id), children[1]]);
+});
+
+test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {
+  const own = lesson();
+  const seed = activeRule(own.id);
+  const scope = projectScope(formProject);
+  const kept = "r_fixture_kept", archived = "r_fixture_archived", ordinary = "r_fixture_ordinary";
+  roleMemoryCollection(true)!.boundedPatch(4, tx => {
+    tx.put({ ...seed, id: kept, scope, keptByOperatorAt: at(), rule: "Count every sample. ".repeat(Math.ceil(ROLE_MEMORY_BOUND / 20)) });
+    tx.put({ ...seed, id: ordinary, scope });
+    if (recover) tx.put({ ...seed, id: archived, scope, state: "archived", reason: "budget",
+      source: { origin: "decision", author: "typed", reviewId: "fixture-earlier-review", project: formProject, roleId: null, fixRound: false } });
+    tx.put({ kind: "scope", scope, revision: 1, active: [kept, ordinary], history: [] });
+  });
+  const round = form(313);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  const adoptDecision = [{ evidence: ref.id, quote: words, to: scope, rule, why, note: why }];
+  const edits: CurationApply = { scopes: [{ scope, revision: 1, order: [kept, ref.id] }], adoptDecision,
+    archive: [{ id: ordinary, reason: "budget", note: why }],
+    ...(recover ? { restore: [archived], merge: [{ into: ref.id, from: [archived], rule, note: why }] } : {}) };
+  // An ordinary new split part still has to fit in the final order.
+  const before = roleMemoryCollection()!.revision();
+  expect(() => applyCuration(pass, { ...edits, archive: [], merge: [],
+    scopes: [{ scope, revision: 1, order: [kept, ref.id, ordinary, `split:${ordinary}:1`, ...(recover ? [archived] : [])] }],
+    split: [{ id: ordinary, parts: [{ to: scope, rule }, { to: scope, rule: "Count all samples before grouping the observations." }], note: why }],
+  }, at(3))).toThrow("character bound");
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+  applyCuration(pass, edits, at(4));
+  expect(activeRule(ref.id)).toMatchObject({ state: "active", source: { reviewId: round.id } });
+  expect(activeRule(kept).state).toBe("active");
+  if (recover) {
+    expect(activeRule(archived)).toMatchObject({ state: "merged", mergedInto: ref.id });
+    expect(activeRule(ref.id).acceptedDecisionIds).toContain(archived);
+  }
 });
 
 test("a successful 50-item curator batch leaves overflow eligible and deduplicates adopted evidence", () => {
@@ -492,7 +944,14 @@ test("Legatus lessons use their own scope and a decision cites one delivered or 
   const nextForm = form(2);
   const context = { kind: "legatus" as const, conversationId: conversation, ruleId: ref.id, authorize() {} };
   const world = { ...prototypeWorld, orchestrator: () => null };
-  expect(decidePrototype(context, null, { reviewId: nextForm.id, chosen: [], skip: true, comment: "" }, world)).toBe(true);
+  const choice = { reviewId: nextForm.id, chosen: [], skip: true as const, comment: "" };
+  startSeat();
+  expect(() => decidePrototype(context, null, choice, world)).toThrow("enabled setting and the current Legatus seat");
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: { kind: "operator" } } }, at(3))?.legatus?.enabled).toBe(true);
+  expect(() => decidePrototype({ ...context, conversationId: "conversation_other" }, null, choice, world))
+    .toThrow("enabled setting and the current Legatus seat");
+  expect(findSeatRound(nextForm.id)?.decision).toBeUndefined();
+  expect(decidePrototype(context, null, choice, world)).toBe(true);
   expect(findSeatRound(nextForm.id)?.decision?.decidedBy).toEqual({ kind: "legatus", conversationId: conversation, ruleId: ref.id });
 
   const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;

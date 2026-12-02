@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { hostControlFactsFromHealth } from "@/lib/agentState/control";
 
 afterEach(() => setSystemTime());
 
@@ -65,6 +66,367 @@ function host(send: (entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, a
     health: async () => idleState(),
     release: async () => {},
   };
+}
+
+test.each(["current", "antigravity", "turn", "writer", "engine", "session", "attention"] as const)(
+  "delivery rechecks %s at the journal-to-host boundary",
+  async replacement => {
+    const writes: string[] = [];
+    const statuses: string[] = [];
+    let status: "pending" | StructuredDeliveryTransition = "pending";
+    let turn = "turn-one";
+    let writer = "writer:1";
+    let sessionId = "session-one";
+    const initialEngine = replacement === "antigravity" ? "antigravity" : "codex";
+    let engine: "codex" | "claude" | "antigravity" = initialEngine;
+    let request = {};
+    const adapter = host(async (_entry, _dispatch, authorize) => {
+      authorize?.();
+      writes.push("send");
+      return { outcome: "turn-started", turnId: "new-turn" };
+    });
+    adapter.health = async () => { throw new Error("delivery must read live facts synchronously"); };
+    adapter.agentControlState = () => hostControlFactsFromHealth({
+      ...idleState(sessionId), activeTurnRef: turn, status: "active",
+    });
+    adapter.agentAttentionRequest = () => request;
+    adapter.answer = async () => { writes.push("answer"); };
+    adapter.interrupt = async () => { writes.push("interrupt"); };
+    const accepted = replacement === "current" || replacement === "antigravity";
+    const answer = replacement === "attention" || accepted;
+    const kind = answer ? "answer" : "interrupt";
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => [{ id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
+        payload: { operationId: "control", conversationId: "conversation-one",
+          controlBinding: { engine: initialEngine, sessionId: "session-one", writerClaim: "writer:1" },
+          ...(answer ? { attentionId: "request-one", resolution: { behavior: "allow" } } : { turnId: "turn-one" }) } }],
+      status: async () => ({ status, revision: 1 }),
+      currentHostClaim: () => writer,
+      currentHostSessionKey: () => ({ engine, sessionId }),
+      transition: async (_id, next, details) => {
+        status = next;
+        statuses.push(next);
+        if (next !== "delivering") {
+          if (next === "failed" && (replacement === "engine" || replacement === "session")) {
+            expect(details?.reason).toBe("stale-generation");
+          }
+          return;
+        }
+        expect(details?.reason).toEndWith(`@${writer}`);
+        if (replacement === "turn") turn = "turn-two";
+        if (replacement === "writer" || replacement === "engine" || replacement === "session") writer = "writer:2";
+        if (replacement === "engine") engine = "claude";
+        if (replacement === "session") sessionId = "session-two";
+        if (replacement === "attention") request = {};
+      },
+    }, () => adapter);
+
+    try {
+      await queue.drain();
+      expect(writes).toEqual(accepted ? ["answer"] : []);
+      if (replacement === "writer" || replacement === "engine" || replacement === "session") {
+        expect(statuses).toEqual(["delivering", "queued"]);
+        await queue.drain();
+        expect(statuses).toEqual(replacement === "writer"
+          ? ["delivering", "queued", "delivering", "interrupted"]
+          : ["delivering", "queued", "failed"]);
+        expect(writes).toEqual(replacement === "writer" ? ["interrupt"] : []);
+      } else {
+        expect(statuses).toEqual(["delivering", accepted ? "answered" : "failed"]);
+      }
+    } finally { queue.retire(); }
+  },
+);
+
+test.each([
+  ["interrupt", "active", "attention", "interrupted"],
+  ["interrupt", "attention", "active", "interrupted"],
+  ["answer", "active", "attention", "answered"],
+  ["answer", "attention", "active", "answered"],
+] as const)(
+  "%s reaches the host when the same turn changes from %s to %s",
+  async (kind, initialStatus, dispatchStatus, settledStatus) => {
+    let status: "active" | "attention" = initialStatus;
+    const question = { blocking: false };
+    const resolution = { answer: "yes" };
+    const calls: unknown[][] = [];
+    const transitions: string[] = [];
+    const readHostState = (): HostState => ({
+      ...idleState(), status, activeTurnRef: "turn-one",
+      pendingAttention: status === "attention" ? ["question-one", "permission-one"] : ["question-one"],
+    });
+    const adapter = Object.assign(host(async () => { throw new Error("expected a control"); }), {
+      health: async () => readHostState(),
+      agentControlState: () => ({
+        sessionKey: "session-one", status, turnId: "turn-one", idle: false, attentionPending: true, activeFlags: [],
+      }),
+      agentAttentionRequest: (id: string) => id === "question-one" ? question : undefined,
+      answer: async (id: string, value: unknown) => { calls.push(["answer", id, value, status]); },
+      interrupt: async (turnId: string) => { calls.push(["interrupt", turnId, status]); },
+    });
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => [{
+        id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
+        payload: { operationId: "control", conversationId: "conversation-one",
+          controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" },
+          ...(kind === "answer" ? { attentionId: "question-one", resolution } : { turnId: "turn-one" }) },
+      }],
+      status: async () => ({ status: "pending", revision: 1 }),
+      currentHostClaim: () => "writer:1",
+      currentHostSessionKey: () => ({ engine: "codex", sessionId: "session-one" }),
+      transition: async (_id, next, details) => {
+        transitions.push(details?.reason && next !== "delivering" ? `${next}:${details.reason}` : next);
+        if (next === "delivering") status = dispatchStatus;
+      },
+    }, () => adapter);
+
+    await queue.drain();
+    expect(transitions).toEqual(["delivering", settledStatus]);
+    expect(calls).toEqual(kind === "answer"
+      ? [["answer", "question-one", resolution, dispatchStatus]]
+      : [["interrupt", "turn-one", dispatchStatus]]);
+  },
+);
+
+test.each([
+  ["queue", "journal write"],
+  ["steer-or-queue", "journal write"],
+  ["interrupt-active", "journal write"],
+  ["operator interrupt-active", "journal write"],
+  ["steer-or-queue", "host preparation"],
+  ["queue", "attention resolved"],
+  ["queue", "new turn"],
+] as const)(
+  "a single %s send rechecks the running turn after %s",
+  async (mode, boundary) => {
+    let status: StructuredDeliveryTransition = "queued";
+    let attention = boundary === "attention resolved";
+    let turnId = "turn-one";
+    let writes = 0;
+    let interrupts = 0;
+    const operator = mode === "operator interrupt-active";
+    const policy = operator ? "interrupt-active" : mode;
+    const native = mode === "interrupt-active";
+    const verdicts = [Promise.withResolvers<{ status: string; reason?: string | null }>(),
+      Promise.withResolvers<{ status: string; reason?: string | null }>()];
+    let verdict = 0;
+    const adapter = Object.assign(host(async (_entry, _dispatch, authorize) => {
+      if (boundary === "host preparation") {
+        await Promise.resolve();
+        attention = true;
+      }
+      authorize?.();
+      writes++;
+      return { outcome: "queued-next-turn", turnId };
+    }), {
+      supportsSteer: false,
+      supportsQueuedSend: !operator,
+      coalescesQueuedInput: native,
+      usesNativeInputIdentity: native,
+      sendWaitsForRunningTurn: policy === "interrupt-active",
+      acceptsInputDuringTurn: policy === "interrupt-active",
+      interrupt: async () => { interrupts++; },
+    });
+    adapter.agentControlState = () => hostControlFactsFromHealth({
+      ...idleState(), status: attention ? "attention" : "active", activeTurnRef: turnId,
+      pendingAttention: attention ? ["permission-one"] : [],
+    });
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => [{
+        id: "effect:follow-up", kind: "runtime.send", eventSeq: 1,
+        payload: { operationId: "follow-up", conversationId: "conversation-one", text: "Follow-up", policy,
+          origin: operator ? { kind: "operator" } : { kind: "agent", role: "seat-tick" } },
+      }],
+      status: async () => ({ status }),
+      transition: async (_id, next, details) => {
+        status = next;
+        if (next === "delivering") {
+          if (verdict === 0 && boundary === "journal write") attention = true;
+          if (boundary === "attention resolved") attention = false;
+          if (verdict === 0 && boundary === "new turn") { attention = true; turnId = "turn-two"; }
+        } else verdicts[verdict++]!.resolve({ status: next, reason: details?.reason });
+      },
+    }, () => adapter);
+    await queue.drain();
+    expect(await verdicts[0]!.promise).toEqual(boundary === "new turn"
+      ? { status: "queued", reason: "stale-turn" }
+      : { status: "queued", reason: "attention changed before queued delivery" });
+    expect(writes).toBe(0);
+    attention = boundary === "host preparation";
+    await queue.drain();
+    expect((await verdicts[1]!.promise).status).toBe("delivered");
+    expect(writes).toBe(1);
+    expect(interrupts).toBe(0);
+  },
+);
+
+for (const policy of ["queue", "steer-or-queue", "interrupt-active"] as const) {
+  for (const boundary of ["journal", "host preparation"] as const) {
+    test.each([
+      ["turn end", "turn-one", null],
+      ["turn start", null, "turn-two"],
+      ["turn replacement", "turn-one", "turn-two"],
+    ] as const)(`an operator ${policy} send retries a %s during ${boundary}`, async (_change, initial, next) => {
+      let turnId: string | null = initial;
+      let changed = false;
+      let status = "queued" as StructuredDeliveryTransition;
+      const writes: Array<string | null> = [];
+      const changeTurn = () => { if (!changed) { turnId = next; changed = true; } };
+      const health = (): HostState => ({ ...idleState(), status: turnId ? "active" : "idle", activeTurnRef: turnId });
+      const adapter = Object.assign(host(async (entry, _dispatch, authorize) => {
+        if (boundary === "host preparation") {
+          await Promise.resolve();
+          changeTurn();
+        }
+        authorize?.();
+        if (entry.expectedTurnId !== turnId) return { outcome: "rejected", reason: "stale-turn" };
+        writes.push(turnId);
+        return { outcome: "queued-next-turn", turnId: turnId ?? "started-turn" };
+      }), {
+        supportsSteer: false,
+        supportsQueuedSend: true,
+        sendWaitsForRunningTurn: policy === "interrupt-active",
+        acceptsInputDuringTurn: true,
+        health: async () => health(),
+        agentControlState: () => hostControlFactsFromHealth(health()),
+      });
+      const queue = new StructuredDeliveryQueue({
+        effects: async () => [{
+          id: "effect:send", kind: "runtime.send", eventSeq: 1,
+          payload: { operationId: "send", conversationId: "conversation-one", text: "Follow-up", policy, origin: { kind: "operator" } },
+        }],
+        status: async () => ({ status }),
+        transition: async (_id, nextStatus) => {
+          status = nextStatus;
+          if (nextStatus === "delivering" && boundary === "journal") changeTurn();
+        },
+      }, () => adapter);
+      try {
+        await queue.drain();
+        expect(status).toBe("queued");
+        expect(writes).toEqual([]);
+        await queue.drain();
+        expect(status).toBe("delivered");
+        expect(writes).toEqual([next]);
+      } finally { queue.retire(); }
+    });
+  }
+}
+
+for (const kind of ["interrupt", "answer"] as const) {
+  test.each([
+    ["retirement during its delivering write", "pending"],
+    ["update handoff during its delivering write", "pending"],
+    ["update handoff before its first drain", "pending"],
+    ["update handoff before its first drain", "resolved before adoption"],
+    ["update handoff before its first drain", "resolved during successor's delivering write"],
+    ["Viewer exits after its delivering write", "pending"],
+  ] as const)(
+    `the journaled ${kind} control rechecks its target after %s (%s)`,
+    async (handoff, target) => {
+      setSystemTime(new Date("2026-11-25T00:00:00Z"));
+      const crashed = handoff === "Viewer exits after its delivering write";
+      const root = crashed ? fs.mkdtempSync(path.join(os.tmpdir(), "control-replay-")) : null;
+      const filename = root ? path.join(root, "journal.sqlite") : ":memory:";
+      let journal = new RuntimeJournal(filename, { structuredHosts: true });
+      const conversationId = "conversation-one";
+      const operationId = "control";
+      const sessionKey = { engine: "codex", sessionId: "session-one" } as const;
+      const heldAtAdmission = handoff === "update handoff before its first drain";
+      const pending = target === "pending";
+      let held = heldAtAdmission;
+      let writer = "writer:1";
+      let targetPending = true;
+      const request = {};
+      const resolution = { behavior: "allow" };
+      const writes: unknown[][] = [];
+      const adapter = Object.assign(host(async () => { throw new Error("expected a control"); }), {
+        agentControlState: () => hostControlFactsFromHealth({
+          ...idleState(), status: kind === "answer" || targetPending ? "active" : "idle",
+          activeTurnRef: kind === "answer" || targetPending ? "turn-one" : null,
+          pendingAttention: targetPending ? ["permission-one"] : [],
+        }),
+        agentAttentionRequest: (id: string) => targetPending && id === "permission-one" ? request : undefined,
+        interrupt: async (turnId: string) => { writes.push(["interrupt", turnId]); },
+        answer: async (id: string, value: unknown) => { writes.push(["answer", id, value]); },
+      });
+      const publishHost = () => journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+        conversationId, sessionKey, hostKind: "codex-app-server", host: "hosted",
+        turn: kind === "answer" || targetPending ? "running" : "idle",
+        activeTurnId: kind === "answer" || targetPending ? "turn-one" : null,
+        writerClaim: writer, provenance: "structured", capabilities: { steer: true, structuredAttention: true },
+      } });
+      const effects = () => journal.effectBatch(100, [`runtime.${kind}`]);
+      const port: StructuredDeliveryQueuePort = {
+        effects: async () => effects(),
+        status: async id => journal.operationResult(id)?.receipt ?? null,
+        hostClaim: async () => writer,
+        currentHostClaim: () => writer,
+        currentHostSessionKey: () => sessionKey,
+        handoffHeld: () => held,
+        transition: async (id, next, details, options) => {
+          journal.transitionOperation(id, next, details, options);
+          if (next !== "delivering") return;
+          if (writer === "writer:1") {
+            if (handoff === "retirement during its delivering write") queue.retire();
+            else held = true;
+          } else if (target === "resolved during successor's delivering write") targetPending = false;
+        },
+      };
+      const queue = new StructuredDeliveryQueue(port, () => adapter);
+      const successor = new StructuredDeliveryQueue(port, () => adapter);
+      try {
+        publishHost();
+        journal.append({ scope: { type: "session", id: conversationId }, kind: "attention", payload: {
+          id: "permission-one", conversationId, kind: "question", state: "open", unowned: false,
+          createdAt: new Date().toISOString(), request: { question: { prompt: "Proceed?" } }, turnId: "turn-one",
+        } });
+        const command = { conversationId, operationId, idempotencyKey: operationId };
+        const admitted = journal.executeOperation(kind === "interrupt"
+          ? { ...command, kind, turnId: "turn-one", origin: { kind: "operator" } }
+          : { ...command, kind, attentionId: "permission-one", resolution });
+        expect(admitted.receipt.status).toBe("pending");
+        expect(effects()[0]?.payload.controlBinding).toEqual({ ...sessionKey, writerClaim: "writer:1" });
+        if (crashed) {
+          journal.transitionOperation(operationId, "delivering", {
+            reason: "delivering-owner:previous-executor@writer:1",
+            ...(kind === "interrupt" ? { turnId: "turn-one" } : {}),
+          }, { fromStatuses: ["pending"] });
+        } else {
+          await queue.drain();
+          expect(journal.operationResult(operationId)?.receipt).toMatchObject(heldAtAdmission
+            ? { status: "pending" } : { status: "queued", reason: "automatic-update-handoff" });
+        }
+        expect(writes).toEqual([]);
+        queue.retire();
+        if (crashed) {
+          journal.close();
+          journal = new RuntimeJournal(filename, { structuredHosts: true });
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("delivering");
+        }
+        writer = "writer:2";
+        targetPending = target !== "resolved before adoption";
+        publishHost();
+        held = false;
+        await successor.drain();
+        if (crashed) {
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+          expect(writes).toEqual([]);
+        }
+        await successor.drain();
+        expect(journal.operationResult(operationId)?.receipt).toMatchObject(pending
+          ? { status: kind === "interrupt" ? "interrupted" : "answered" }
+          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "attention changed before dispatch" });
+        expect(writes).toEqual(!pending ? [] : kind === "interrupt"
+          ? [["interrupt", "turn-one"]] : [["answer", "permission-one", resolution]]);
+      } finally {
+        queue.retire();
+        successor.retire();
+        journal.close();
+        if (root) fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 }
 
 test("every regular drain reconciles the native queue before reading even an empty effect batch (#1674)", async () => {
@@ -206,10 +568,11 @@ test("a role-memory change after inbox binding fences the stale member", async (
 test.each(["delivered", "uncertain", "delivering", "privacy-unreadable", "ordinary-send", "delivery-auto-retry", "retry-handoff", "legacy-handoff", "retry-race", "refusal-status-unreadable", "refusal-status-missing", "read-retry", "delivery-wins", "uncertainty-wins"] as const)(
   "stale privacy fencing preserves durable %s evidence", async mode => {
     setSystemTime(new Date("2026-10-29T00:00:00Z"));
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-privacy-evidence-"));
+    const privacyFile = roleMemoryCollection(true)!.filename;
+    // The isolated state and temp roots can live on different filesystems.
+    const root = fs.mkdtempSync(path.join(path.dirname(privacyFile), "delivery-privacy-evidence-"));
     const filename = path.join(root, "runtime.sqlite");
     let journal = new RuntimeJournal(filename, { structuredHosts: true });
-    const privacyFile = roleMemoryCollection(true)!.filename;
     const unavailablePrivacy = path.join(root, "privacy.sqlite");
     const operationId = mode === "ordinary-send" ? "ordinary-delivery" : "spawn_message_privacy_evidence";
     const changePrivacy = () => {
@@ -1524,6 +1887,104 @@ test("an idle queue admission keeps its null turn fence when a turn starts befor
   ]);
 });
 
+test.each(["queue", "interrupt-active"] as const)(
+  "a journal-stamped %s send retries a stale-turn receipt",
+  async policy => {
+    const operationId = "stamped-send";
+    const effect: StructuredDeliveryEffect = {
+      id: "effect:stamped-send",
+      kind: "runtime.send",
+      eventSeq: 1,
+      payload: { operationId, conversationId: "conversation-one", text: "Continue", policy, turnId: "turn-one" },
+    };
+    let row: { status: StructuredDeliveryTransition; reason?: string | null } = { status: "queued" };
+    const calls: Array<[string, string | null | undefined]> = [];
+    const adapter = Object.assign(host(async (entry, _dispatch, authorize) => {
+      authorize?.();
+      calls.push([entry.id, entry.expectedTurnId]);
+      return calls.length === 1
+        ? { outcome: "rejected", reason: "stale-turn" }
+        : { outcome: "queued-next-turn", turnId: "turn-two" };
+    }), {
+      supportsSteer: false,
+      supportsQueuedSend: true,
+      coalescesQueuedInput: true,
+      sendWaitsForRunningTurn: true,
+      acceptsInputDuringTurn: true,
+      agentControlState: () => hostControlFactsFromHealth({
+        ...idleState(), status: "active", activeTurnRef: "turn-one",
+      }),
+      interrupt: async () => { throw new Error("the broker keeps the running turn"); },
+    });
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => row.status === "queued" ? [effect] : [],
+      status: async () => row,
+      transition: async (_id, status, details) => { row = { status, reason: details?.reason }; },
+    }, () => adapter);
+    try {
+      await queue.drain();
+      expect(row).toEqual({ status: "queued", reason: "stale-turn" });
+      await queue.drain();
+      await queue.drain();
+      expect(row.status).toBe("delivered");
+      expect(calls).toEqual([[operationId, "turn-one"], [operationId, "turn-one"]]);
+    } finally {
+      queue.retire();
+    }
+  },
+);
+
+test.each(["receipt", "pre-write refusal", "route change", "idle continuation"] as const)(
+  "an idle-fenced send requeues a stale turn at %s",
+  async boundary => {
+    let row: { status: string; reason?: string | null } = { status: "pending" };
+    let turnId: string | null = null;
+    const transitions: string[] = [];
+    const fences: Array<string | null | undefined> = [];
+    const adapter = host(async (entry, _dispatch, authorize) => {
+      authorize?.();
+      fences.push(entry.expectedTurnId);
+      if (fences.length === 1) {
+        if (boundary === "pre-write refusal") throw new StructuredSendRefusedError("stale-turn");
+        if (boundary !== "route change") return { outcome: "rejected", reason: "stale-turn" };
+      }
+      return { outcome: "turn-started", turnId: "turn-delivered" };
+    });
+    adapter.agentControlState = () => hostControlFactsFromHealth({
+      ...idleState(), status: turnId ? "active" : "idle", activeTurnRef: turnId,
+    });
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => [{
+        id: "effect:idle-fenced", kind: "runtime.send", eventSeq: 1,
+        payload: { operationId: "idle-fenced", conversationId: "conversation-one", text: "Continue", policy: "queue", turnId: null,
+          ...(boundary === "idle continuation" ? { onlyIfIdle: { revision: 1, writerClaim: "writer:1" } } : {}) },
+      }],
+      status: async () => row,
+      idleContinuationCurrent: async () => true,
+      transition: async (_id, status, details) => {
+        row = { status, reason: details?.reason };
+        transitions.push(status);
+        if (transitions.length === 1 && boundary === "route change") turnId = "turn-intervening";
+      },
+    }, () => adapter);
+    try {
+      await queue.drain();
+      expect(row).toEqual({ status: "queued", reason: "stale-turn" });
+      expect(fences).toEqual(boundary === "route change" ? [] : [null]);
+      turnId = boundary === "idle continuation" ? "turn-intervening" : null;
+      await queue.drain();
+      if (boundary === "idle continuation") {
+        expect(row).toEqual({ status: "failed", reason: "idle-continuation-cancelled" });
+        expect(transitions).toEqual(["delivering", "queued", "failed"]);
+        expect(fences).toEqual([null]);
+      } else {
+        expect(transitions).toEqual(["delivering", "queued", "delivering", "delivered"]);
+        expect(fences).toEqual(boundary === "route change" ? [null] : [null, null]);
+      }
+    } finally { queue.retire(); }
+  },
+);
+
 test("interrupt-active stops the current turn before starting the user message", async () => {
   const actions: string[] = [];
   const transitions: Array<[string, string, string | null | undefined]> = [];
@@ -1986,6 +2447,250 @@ test("interrupt actuates a deliberately held fake-host turn", async () => {
     ["interrupt", "interrupted"],
   ]);
 });
+
+test("a control deferred before dispatch retries on the replacement host", async () => {
+  let status = "pending" as StructuredDeliveryTransition | "pending";
+  const transitions: string[] = [];
+  const calls: string[] = [];
+  const controlHost = (name: string): EngineHost => {
+    const adapter = host(async () => { throw new Error("expected an interrupt"); });
+    adapter.health = async () => ({ ...idleState(), status: "active", activeTurnRef: "turn-one" });
+    adapter.interrupt = async turnId => { calls.push(`${name}:${turnId}`); };
+    return adapter;
+  };
+  let target = controlHost("first");
+  const second = controlHost("second");
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => [{
+      id: "effect:control", kind: "runtime.interrupt", eventSeq: 1,
+      payload: { operationId: "control", conversationId: "conversation-one", turnId: "turn-one",
+        controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" } },
+    }],
+    status: async () => ({ status }),
+    currentHostClaim: () => "writer:1",
+    currentHostSessionKey: () => ({ engine: "codex", sessionId: "session-one" }),
+    transition: async (_id, next, _details, options) => {
+      if (options?.fromStatuses) expect(options.fromStatuses).toContain(status);
+      transitions.push(next);
+      status = next;
+      if (next === "delivering") target = second;
+    },
+  }, () => target);
+  try {
+    await queue.drain();
+    expect(transitions).toEqual(["delivering", "queued"]);
+    expect(calls).toEqual([]);
+    await queue.drain();
+    expect(transitions).toEqual(["delivering", "queued", "delivering", "interrupted"]);
+    expect(calls).toEqual(["second:turn-one"]);
+  } finally { queue.retire(); }
+});
+
+for (const kind of ["answer", "interrupt"] as const) {
+  test.each([
+    ["legacy", "pending"],
+    ["previous writer", "pending"],
+    ["legacy", "gone"],
+    ["previous writer", "gone"],
+    ["previous writer", "gone while requeuing"],
+    ["previous writer", "gone during claim"],
+    ["previous writer", "different session"],
+    ["previous writer", "different engine"],
+    ["previous writer", "unverified engine"],
+    ["previous writer", "writer changes while requeuing"],
+    ["live writer", "pending"],
+    ["unreadable writer", "pending"],
+  ] as const)(
+    `a delivering ${kind} respects its executor fence (%s, %s)`,
+    async (owner, fence) => {
+      const admittedAt = new Date("2026-11-25T00:00:00Z");
+      setSystemTime(admittedAt);
+      let row: { status: StructuredDeliveryTransition; reason?: string | null } = {
+        status: "delivering", reason: owner === "legacy" ? null : "delivering-owner:other-executor@writer:1",
+      };
+      let writer = owner === "previous writer" ? "writer:2" : "writer:1";
+      let pending = fence !== "gone";
+      const transitions: string[] = [];
+      const actuations: string[] = [];
+      const request = {};
+      const adapter = host(async () => ({ outcome: "turn-started", turnId: "turn-next" }));
+      adapter.agentControlState = () => hostControlFactsFromHealth({
+        ...idleState(fence === "different session" ? "session-two" : "session-one"), status: "attention",
+        activeTurnRef: pending || kind === "answer" ? "turn-one" : "turn-two",
+        pendingAttention: pending ? ["permission-one"] : ["different-permission"],
+      });
+      adapter.agentAttentionRequest = id => pending && id === "permission-one" ? request : undefined;
+      adapter.answer = async id => { actuations.push(id); };
+      adapter.interrupt = async id => { actuations.push(id); };
+      const queue = new StructuredDeliveryQueue({
+        effects: async () => [{
+          id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
+          payload: { operationId: "control", conversationId: "conversation-one",
+            ...(kind === "answer" ? { attentionId: "permission-one", resolution: { behavior: "allow" } }
+              : { turnId: "turn-one" }),
+            ...(owner === "previous writer" ? {
+              controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" },
+            } : {}) },
+        }],
+        status: async () => ({ ...row, admittedAt: admittedAt.toISOString() }),
+        hostClaim: async () => {
+          if (owner === "unreadable writer") throw new Error("host claim unavailable");
+          return writer;
+        },
+        currentHostSessionKey: () => fence === "unverified engine" ? null : {
+          engine: fence === "different engine" ? "claude" : "codex", sessionId: "session-one",
+        },
+        transition: async (_id, next, details, options) => {
+          if (options?.fromStatuses) expect(options.fromStatuses).toContain(row.status);
+          transitions.push(next);
+          row = { status: next, reason: details?.reason };
+          if ((next === "queued" && fence === "gone while requeuing")
+            || (next === "delivering" && fence === "gone during claim")) pending = false;
+          if (next === "queued" && fence === "writer changes while requeuing") writer = "writer:3";
+        },
+      }, () => adapter);
+      try {
+        await queue.drain();
+        await queue.drain();
+        expect(queue.lastTargetError("conversation-one")).toBeNull();
+        const held = owner === "live writer" || owner === "unreadable writer";
+        const delivered = !held && fence === "pending";
+        const completed = kind === "answer" ? "answered" : "interrupted";
+        const expected = held ? [] : fence === "pending" ? ["queued", "delivering", completed]
+          : fence === "gone during claim" ? ["queued", "delivering", "uncertain"]
+          : fence === "gone while requeuing" || fence === "writer changes while requeuing"
+            ? ["queued", "uncertain"] : ["uncertain"];
+        expect(transitions).toEqual(expected);
+        expect(row.status).toBe(held ? "delivering" : delivered ? completed : "uncertain");
+        expect(actuations).toEqual(delivered ? [kind === "answer" ? "permission-one" : "turn-one"] : []);
+        if (owner === "unreadable writer") {
+          setSystemTime(admittedAt.getTime() + CONTROL_SETTLEMENT_WINDOW_MS);
+          await queue.drain();
+          expect(transitions).toEqual(["uncertain"]);
+          expect(actuations).toEqual([]);
+        }
+      } finally { queue.retire(); }
+    },
+  );
+}
+
+test.each(["same writer", "replacement writer"] as const)(
+  "a requeued legacy control keeps its recovery fence across journal restart (%s)",
+  async ownership => {
+    setSystemTime(new Date("2026-11-25T00:00:00Z"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "control-replay-"));
+    const filename = path.join(root, "journal.sqlite");
+    let journal = new RuntimeJournal(filename, { structuredHosts: true });
+    let writerClaim = "writer:1";
+    const calls: string[] = [];
+    const conversationId = "conversation-one";
+    const operationId = "legacy-interrupt";
+    const adapter = host(async () => { throw new Error("expected an interrupt"); });
+    adapter.agentControlState = () => hostControlFactsFromHealth({
+      ...idleState(), status: "active", activeTurnRef: "turn-one",
+    });
+    adapter.interrupt = async turnId => { calls.push(turnId); };
+    const executor = () => new StructuredDeliveryQueue({
+      effects: async () => journal.effectBatch(100, ["runtime.interrupt"]),
+      status: async id => journal.operationResult(id)?.receipt ?? null,
+      hostClaim: () => writerClaim,
+      currentHostClaim: () => writerClaim,
+      transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
+    }, () => adapter);
+    const predecessor = executor();
+    const successor = executor();
+    try {
+      journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "codex", sessionId: "session-one" },
+        hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "turn-one",
+        writerClaim: null, provenance: "structured", capabilities: { steer: true, structuredAttention: true },
+      } });
+      journal.executeOperation({ kind: "interrupt", conversationId, operationId, idempotencyKey: operationId, turnId: "turn-one" });
+      journal.transitionOperation(operationId, "delivering", { turnId: "turn-one" });
+      await predecessor.drain();
+      expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+      expect(calls).toEqual([]);
+
+      predecessor.retire();
+      journal.close();
+      journal = new RuntimeJournal(filename, { structuredHosts: true });
+      if (ownership === "replacement writer") writerClaim = "writer:2";
+      await successor.drain();
+      await successor.drain();
+      expect(journal.operationResult(operationId)?.receipt.status)
+        .toBe(ownership === "same writer" ? "interrupted" : "uncertain");
+      expect(calls).toEqual(ownership === "same writer" ? ["turn-one"] : []);
+      expect(journal.effectBatch(100, ["runtime.interrupt"])).toEqual([]);
+    } finally {
+      predecessor.retire();
+      successor.retire();
+      journal.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
+  ["legacy", null, "unknown"],
+  ["previous writer", "delivering-owner:earlier-executor@writer:1", "unknown"],
+  ["unreadable liveness", "delivering-owner:earlier-executor@writer:1", "unreadable"],
+  ["severed turn", "delivering-owner:earlier-executor@writer:1", "severed"],
+] as const)(
+  "a recovering interrupt follows host liveness evidence during adoption (%s)",
+  async (_case, reason, liveness) => {
+    setSystemTime(new Date("2026-11-25T00:00:00Z"));
+    const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+    const conversationId = "conversation-one";
+    const operationId = "recovering-interrupt";
+    const calls: string[] = [];
+    const adapter = host(async () => { throw new Error("expected an interrupt"); });
+    adapter.agentControlState = () => hostControlFactsFromHealth({
+      ...idleState(), status: "active", activeTurnRef: "turn-one",
+    });
+    adapter.interrupt = async turnId => { calls.push(turnId); };
+    let adopted = false;
+    const queue = new StructuredDeliveryQueue({
+      effects: async () => journal.effectBatch(100, ["runtime.interrupt"]),
+      status: async id => journal.operationResult(id)?.receipt ?? null,
+      hostClaim: () => "writer:2",
+      currentHostClaim: () => "writer:2",
+      transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
+    }, () => adopted ? adapter : null, undefined, undefined, undefined, undefined, async () => {
+      if (liveness === "unreadable") throw new Error("registry snapshot is unavailable");
+      return liveness === "severed" ? "the host process exited" : null;
+    });
+    try {
+      journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "codex", sessionId: "session-one" },
+        hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "turn-one",
+        writerClaim: null, provenance: "structured", capabilities: { steer: true, structuredAttention: true },
+      } });
+      journal.executeOperation({ kind: "interrupt", conversationId, operationId, idempotencyKey: operationId, turnId: "turn-one" });
+      journal.transitionOperation(operationId, "delivering", { turnId: "turn-one", reason });
+      const delivering = journal.operationResult(operationId)?.receipt;
+      expect(delivering?.status).toBe("delivering");
+
+      await queue.drain();
+      expect(calls).toEqual([]);
+      if (liveness === "severed") {
+        expect(journal.operationResult(operationId)?.receipt).toMatchObject({
+          status: "interrupted", reason: "structured host is severed: the host process exited",
+        });
+      } else {
+        expect(journal.operationResult(operationId)?.receipt).toEqual(delivering);
+      }
+      adopted = true;
+      await queue.drain();
+      await queue.drain();
+      expect(journal.operationResult(operationId)?.receipt.status).toBe("interrupted");
+      expect(journal.effectBatch(100, ["runtime.interrupt"])).toEqual([]);
+      expect(calls).toEqual(liveness === "severed" ? [] : ["turn-one"]);
+    } finally {
+      queue.retire();
+      journal.close();
+    }
+  },
+);
 
 test("an interrupt for a conversation with no host settles once the host is proven severed", async () => {
   const transitions: Array<[string, string, string | undefined]> = [];
@@ -4073,6 +4778,56 @@ function inboxHarness(count = 8, overrides: Partial<StructuredDeliveryQueuePort>
   const queue = new StructuredDeliveryQueue(port, () => engine);
   return { queue, port, engine, inputs, rows, sends, bindings, idle: () => { running = false; }, interrupts: () => interrupts };
 }
+
+test.each([
+  ["queue", "queue"],
+  ["default steer-or-queue", undefined],
+  ["waiting interrupt-active", "interrupt-active"],
+  ["operator interrupt-active", "interrupt-active"],
+] as const)("a composed %s send retains its members when the running turn asks for permission", async (mode, policy) => {
+  let attention = false;
+  let running = true;
+  let binds = 0;
+  const h = inboxHarness(2, { bindDeliveryBatch: async () => {
+    await Promise.resolve();
+    if (++binds === 1) attention = true;
+    return true;
+  } });
+  for (const input of h.inputs) {
+    if (policy) input.payload.policy = policy;
+    if (mode === "waiting interrupt-active") input.payload.origin = { kind: "agent", role: "seat-tick" };
+  }
+  Object.assign(h.engine, { supportsQueuedSend: true, usesNativeInputIdentity: true, acceptsInputDuringTurn: true });
+  h.engine.agentControlState = () => hostControlFactsFromHealth({
+    ...idleState(), ...(running ? { status: attention ? "attention" : "active", activeTurnRef: "incumbent" } : {}),
+    pendingAttention: attention ? ["permission-one"] : [],
+  });
+  const settled = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const transition = h.port.transition;
+  h.port.transition = async (id, status, details, options) => {
+    await transition(id, status, details, options);
+    if ([...h.rows.values()].every(row => row.status === status) && status !== "delivering") {
+      settled[binds - 1]?.resolve();
+    }
+  };
+
+  await h.queue.drain();
+  await settled[0]!.promise;
+  expect(h.sends).toEqual([]);
+  expect([...h.rows.values()].map(row => [row.status, row.reason])).toEqual([
+    ["queued", "attention changed before queued delivery"],
+    ["queued", "attention changed before queued delivery"],
+  ]);
+
+  attention = false;
+  running = false;
+  await h.queue.drain();
+  await settled[1]!.promise;
+  expect(h.sends).toHaveLength(1);
+  expect(h.sends[0]?.parts?.map(part => part.operationId)).toEqual(["inbox-0", "inbox-1"]);
+  expect([...h.rows.values()].map(row => row.status)).toEqual(["delivered", "delivered"]);
+  expect(h.interrupts()).toBe(0);
+});
 
 test.each([undefined, null, "named-turn", "incumbent"])("native seat composition retains caller fence %j", async turnId => {
   const h = inboxHarness(2);

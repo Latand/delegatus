@@ -39,6 +39,7 @@ const PROJECT_TOOLS = new Set([
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
   "conversation_action", "conversation_migration", "agent_fleet", "agent_activity", "lifecycle_events", "bridge_report", "bridge_directive",
   "get_orchestrator", "create_orchestrator", "send_message_to_orchestrator", "ask_orchestrator_in_parallel", "rotate_orchestrator", "seat_tick_settings",
+  "legatus_decide",
 ]);
 // A project's seat keeps the Telegram grant on its record under member reach
 // (`seatHoldsTelegramGrant`), with the chats the agent route serves any caller.

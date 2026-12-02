@@ -8,13 +8,16 @@ import type { ModeDecision } from "./mode";
 import type { InstallAction } from "./types";
 import { sameProcess } from "./pid";
 import { prepareLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
-import { SERVICE_UNIT, unitRunsLauncher as provesService } from "../../../bin/launcher-service-proof.mjs";
+import { SERVICE_UNIT, serviceUnitFromComponent, unitRunsLauncher as provesService } from "../../../bin/launcher-service-proof.mjs";
 
 const quote = (text: string) => `\u0027${text.replaceAll("\u0027", "\u0027\\\u0027\u0027")}\u0027`;
 export function userUnit(cgroup: string): string | null {
-  if (!/\/user@\d+\.service\//.test(cgroup)) return null;
-  const match = /\/([A-Za-z0-9_.@\\x-]+\.service)(?:\n|$)/.exec(cgroup);
-  return match?.[1] ?? null;
+  for (const line of cgroup.split("\n")) {
+    const unit = /\/user@\d+\.service\/(?:.*\/)?([^/]+)$/.exec(line)?.[1];
+    const service = serviceUnitFromComponent(unit);
+    if (service) return service;
+  }
+  return null;
 }
 function read(file: string): string { try { return readFileSync(file, "utf8"); } catch { return ""; } }
 /** What the proof reads. `show` answers what the service manager shows for a

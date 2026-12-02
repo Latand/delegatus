@@ -1,4 +1,4 @@
-import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -9,6 +9,7 @@ import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
+import { readOperatorSettings } from "@/lib/operator/settings";
 
 export interface SeatAgendaEntry {
   seq: number;
@@ -136,6 +137,36 @@ export async function reconcileOperatorLaunchAgenda(registry: AgentRegistry, lim
   const remaining = seatTickWorkRemainingMs();
   await registry.recordOperatorLaunchWakes(pending.map(wake => wake.launchId),
     remaining === undefined ? undefined : Date.now() + remaining);
+}
+
+function legatusFormAgendaGeneration(): string | null {
+  const setting = readOperatorSettings().legatus;
+  const project = setting?.enabled ? localLegatusProject() : null;
+  const seat = project ? orchestratorSeatFor(project).active : null;
+  return setting?.enabled && seat?.conversationId && seat.state === "active"
+    ? JSON.stringify([setting.changedAt, seat.conversationId, seat.seatEpoch]) : null;
+}
+
+/** Rebuild the waiting-form events on enable and on seat succession. An
+ * acknowledgement belongs to the generation whose wake carried the form. */
+export async function reconcileLegatusFormAgenda(): Promise<void> {
+  const generation = legatusFormAgendaGeneration();
+  const db = generation ? readableAgenda() : null;
+  if (!db || !db.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_agenda_reconciliation'").get()) return;
+  const readGeneration = "SELECT generation FROM legatus_agenda_reconciliation WHERE singleton = 1";
+  if (db.query<{ generation: string }, []>(readGeneration).get()?.generation === generation) return;
+  await seatTickMutation("reconcileLegatusFormAgenda", () => stateTransactionAsync(filename(), "seat-agenda", writer => {
+    const current = legatusFormAgendaGeneration();
+    if (!current || writer.query<{ generation: string }, []>(readGeneration).get()?.generation === current) return;
+    writer.query(requeueWaitingLegatusFormsSql).run(current);
+    writer.query(`UPDATE seat_agenda SET pending = 0
+      WHERE target = '' AND kind = 'legatus-question' AND pending = 1
+        AND id != 'legatus-question:' || ref || ':' || ?1
+        AND EXISTS (SELECT 1 FROM seat_agenda AS current WHERE current.id = 'legatus-question:' || seat_agenda.ref || ':' || ?1)`)
+      .run(current);
+    writer.query(`INSERT INTO legatus_agenda_reconciliation(singleton, generation) VALUES (1, ?)
+      ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation`).run(current);
+  }));
 }
 
 function messageId(conversationId: string, clientMessageId: string): string {

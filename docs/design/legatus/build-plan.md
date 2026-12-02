@@ -19,10 +19,9 @@ The orchestrators act as project managers. Legatus does the operator's own
 work: it decides what the seats would bring to the operator, debugs Delegatus,
 and keeps the machines loaded near 75–80 %.
 
-Three principles from the operator bind every slice: Legatus has no direct
-prohibitions, and a trust model built on shadow answers stands in for them;
-operator and Legatus decisions never mix, and every record names its author;
-text the operator typed by hand weighs most.
+Every decision record names its author. Operator decisions and Legatus
+decisions have separate provenance, and text the operator typed by hand has
+the greatest weight in role memory.
 
 Operator answers that settle the shape (paraphrased, never reopened here):
 
@@ -33,6 +32,7 @@ Operator answers that settle the shape (paraphrased, never reopened here):
 | 2026-11-26 | operator, via the operator terminal | Every form shows an answer timer with its own deadline; after it Legatus decides by itself; the timer is good-looking, noticeable and animated. |
 | 2026-11-26 | prototype round 2 (`pr_1fddb110`) | «Needs you» always opens the Legatus column: one list, no separate panel (variant 2). The ring's colour follows the minutes left only: accent, warning from 15 min, danger in the last 5, a pulse in the last minutes. «+30 min» is one tap; «Cancel» leaves «Restore the timer». At the deadline Legatus takes the recommended option; a draft counts only after «Answer». «Answered for you» carries no counter. |
 | 2026-11-26 | operator, on the prototype review | Consider OpenAI-style interactive UI in chat. The investigation recommends a one-form pilot; this plan carries it as slice 7. |
+| 2026-12-01 | operator | One installation-wide switch defaults to off and can be enabled in onboarding or settings. Once enabled, Legatus answers eligible seat forms directly. Shadow answers, agreement and trust scoring are dropped. |
 
 The design's own open choices (R1–R13) were accepted with the design; this
 plan takes each recommended option where a slice needs it and names it there.
@@ -72,26 +72,26 @@ pre-prototype cut; this plan re-cuts them.
 |---|---|---|---|---|---|---|
 | 1 | «Needs you» counts only waiting forms | new, under #4485 | Claude | M | — | 2, 3, 13, 14a |
 | 2 | Legatus seat, preset, own tick and wakes | #4488 | Codex | L | — | 1, 3, 13, 14a |
-| 3 | Legatus remembers through role memory | #4487, re-scoped | Codex | M | — (2 for live use) | 1, 2, 4, 5 |
-| 4 | Legatus screen, sidebar group, one «Needs you» list | #4486 build, #4490 UI | Claude | L | 1, 2 | 3, 5 |
-| 5 | Answer timer and Legatus decision log, backend | new, under #4485 | Codex | L | 2 | 3, 4 |
-| 6 | Answer timer on every form, UI | new, under #4485 | Claude | M | 4, 5 | 8 (rebase), 9 |
-| 7 | In-chat form pilot | new, under #4485 | Claude | M | 5, 6 | 8, 9, 10 |
-| 8 | «Answered for you» list | #4490, #4487 UI part | Claude | M | 3, 4, 5 | 6 (rebase), 7, 9 |
-| 9 | Legatus decides; its own form; the project switch | #4490 | Codex | L | 3, 5 | 6, 7, 8 |
-| 10 | Shadow answers, agreement, trust | #4489 | Codex | L | 9 | 11, 12 |
-| 11a | Deploy green main with rollback | #4491 | Codex, 3 review rounds | L | 9 | 10, 11b, 11c, 12 |
-| 11b | Read-only SSH diagnostics | #4491 | Claude Opus | M | 9 | 10, 11a, 11c, 12 |
-| 11c | Issues in this repository | #4491 | Codex | M | 9 (10 for gating) | 10, 11a, 11b, 12 |
-| 12a | Detectors | #4492 | Codex | L | 2 (9 for actions) | 10, 11, 12b, 12c |
-| 12b | Capacity governor | #4492 | Codex | M | 2, 9 | 10, 11, 12a, 12c |
-| 12c | Spend tracking and runaway CI | #4492 | Claude Opus | M | 2, 9 | 10, 11, 12a, 12b |
+| 3 | Legatus remembers through role memory | #4487, re-scoped | Codex | M | — (2 for live use) | 1, 2, 4 |
+| 4 | Legatus screen, sidebar group, one «Needs you» list | #4486 build, #4490 UI | Claude | L | 1, 2 | 3, 5, 9 |
+| 5 | Answer timer, backend | new, under #4485 | Codex | L | 2, 9 | 4 |
+| 6 | Answer timer on every form, UI | new, under #4485 | Claude | M | 4, 5 | 8 (rebase) |
+| 7 | In-chat form pilot | new, under #4485 | Claude | M | 5, 6 | 8 |
+| 8 | «Answered for you» list | #4490, #4487 UI part | Claude | M | 3, 4, 9 | 6 (rebase), 7 |
+| 9 | Legatus answers seat forms and has one installation switch | #4490 | Codex, Claude UI | M | 2, 3 | 4 |
+| 10 | Dropped | #4489 | — | — | — | — |
+| 11a | Deploy green main with rollback | #4491 | Codex, 3 review rounds | L | 9 | 11b, 11c, 12 |
+| 11b | Read-only SSH diagnostics | #4491 | Claude Opus | M | 9 | 11a, 11c, 12 |
+| 11c | Issues in this repository | #4491 | Codex | M | 9 | 11a, 11b, 12 |
+| 12a | Detectors | #4492 | Codex | L | 2 (9 for actions) | 11, 12b, 12c |
+| 12b | Capacity governor | #4492 | Codex | M | 2, 9 | 11, 12a, 12c |
+| 12c | Spend tracking and runaway CI | #4492 | Claude Opus | M | 2, 9 | 11, 12a, 12b |
 | 13 | Prerequisites: measure first | #4493 | Codex | S–M | — | everything |
 | 14a | Avatar, icons, author mark | #4494 | Claude | S | — | everything |
-| 14b | Telegram daily digest | #4494 | Codex | M | 8, 9 | 10, 11, 12 |
+| 14b | Telegram daily digest | #4494 | Codex | M | 8, 9 | 11, 12 |
 
-Waves when slots allow: {1, 2, 3, 13, 14a} → {4, 5} → {6, 8, 9} → {7, 10,
-11a–c, 12a–c} → {14b}. Slices 6 and 8 both edit `DecisionColumn.tsx`; run
+Waves when slots allow: {1, 2, 3, 13, 14a} → {4, 9} → {5, 8} → {6} →
+{7, 11a–c, 12a–c} → {14b}. Slices 6 and 8 both edit `DecisionColumn.tsx`; run
 them together only if 8 rebases on 6 before its review.
 
 ---
@@ -287,16 +287,17 @@ privacy hints still run on every new rule.
   window of its own lane, and today's board launch until that lands).
 - The Legatus screen: the board's header bar with only the needs-you island;
   `KanbanSeat` of the Legatus seat titled «Legatus»; under its header the
-  state and next wake, the CPU and RAM gauge against the 75–80 % band, and
-  the closed «How far Legatus decides alone» disclosure; the chat; the
+  state and next wake, the CPU and RAM gauge against the 75–80 % band, the
+  chat and the
   decisions column with «Needs you N», «Reports» and «Answered for you»
   (slice 8 fills the last); the orchestrator grid.
-- The incident line and the trust disclosure render only when their data
-  exists (slices 12a and 10). The driver draws them from fixture data now.
+- The incident line renders when its data exists (slice 12a). The driver
+  draws it from fixture data now.
 - Orchestrator grid: one collapsed `.kb .card` per seat on any machine (one
   row on a desktop, as many 220 px columns as fit, two cards on a phone, then
   «All N (M more)»); a stalling seat first; a remote card has the remote look,
-  a static dashed tick with a lock, and opens that machine's own Delegatus; a
+  one plain line with a lock saying its tick is set there (no box: the
+  machine is named on the line above), and opens that machine's own Delegatus; a
   local card opens the project's board with its seat. Its count badge is
   named «Needs you N» for a screen reader.
 - «Needs you», from any screen, opens the Legatus screen with its column on
@@ -343,19 +344,19 @@ after it and run `git merge-file` over the planned edits first. #4444 and
 
 ---
 
-## Slice 5 — Answer timer and the Legatus decision log (backend)
+## Slice 5 — Answer timer (backend)
 
 **Goal.** Each form Legatus can answer carries its own deadline, set by
 Legatus. At the deadline Legatus takes the form's recommended answers under
 its own name. The operator extends, cancels and restores the timer in one
-tap. Every Legatus decision lands in one bounded log.
+tap. Deadline decisions use the decision log from slice 9.
 
 **Which forms get a timer.** A form Legatus can settle with recommendations
 alone: questions only and no variants (a variant has no recommended flag,
 `types.ts:13-19`); exactly one recommended option per question, which
 publication already enforces (`src/lib/prototypeReview/input.ts:16-28`); no
 native association (autonomy is refused there, `decision.ts:244`, `:250`);
-no secret request (#4508); owned by this install; the project's Legatus
+no secret request (#4508); owned by this install; the installation's Legatus
 switch on; a Legatus seat on this install. Every other form says that only
 the operator can answer it.
 
@@ -374,35 +375,23 @@ the operator can answer it.
   operator check (`http.ts:253-258`, agent credentials and the spawn
   capability refused). Extend adds 30 minutes; cancel stores the time left;
   restore re-arms now plus that time, as the prototype's toggle does.
-- The per-project switch's storage: `SeatTickSettings.legatus { enabled,
-  updatedAt, setBy, why }`, absent meaning on (R6a); only the operator
-  changes it. It acts only while this install has a Legatus seat, so every
-  existing fixture without one stays on today's path.
 - One clock for the nearest armed deadline, re-armed on each change and read
   back at boot, beside the delivery worker (`deliveryWorker.ts:237-240`). A
   fire touches the expired forms only; nothing scans the store per tick.
-- The deadline decision: `decidePrototype` (`decision.ts:236`) with a new
-  context `{ kind: "legatus", conversationId, via: "deadline" }` beside
-  `autonomous-seat` (`:55`), `skip: true` taking `recommendedAnswers`.
-  Existing guards keep any operator answer: an in-process decision on a
-  decided round is refused (`:308`), and so is a round no longer waiting
-  (`:245-247`). `decidedBy` gains `{ kind: "legatus", conversationId, via? }`
-  (`types.ts:83`); the delivery text names Legatus (`decision.ts:61-65`).
+- The deadline decision uses the Legatus context in `decidePrototype`
+  from slice 9, with `skip: true` taking `recommendedAnswers`. It extends the
+  saved author with a deadline marker. The waiting and ownership checks
+  still apply when the timer fires.
 - Delivery by kind of form: a seat's own form goes to that project's seat
   (`decision.ts:313`); a question-only task round goes to the project's seat
   with its task header; a Legatus form goes to Legatus (slice 9); a project
   without a seat keeps the answer saved in `waiting-seat`; another install's
   round never arms.
-- The Legatus decision log: a bounded state collection (2,000 rows or 90
-  days) holding only Legatus's own decisions: `{ id, at, project, machine?,
-  reviewId?, taskId?, subject, chosen, afterDeadline?, ruleId?, mine?,
-  changed? }`, written in the same mutation as the decision. Read
-  `GET /api/legatus/decisions?before=&limit=50`, operator only, returning
-  the cited rule's words and date. «It's mine»
-  (`POST /api/legatus/decisions/<id>/mine`, operator only) sets `mine` and
-  keeps the cited rule (`keptByOperatorAt`, `roleTypes.ts:143`); the record
-  stays Legatus's. «Change» on a form decision is the operator's amendment
-  through the existing changed-decision path (`decision.ts:301-322`).
+- Add a deadline marker to the slice 9 log. «It's mine»
+  (`POST /api/legatus/decisions/<id>/mine`, operator only) records adoption
+  and keeps the cited rule (`keptByOperatorAt`, `roleTypes.ts:143`).
+  The record retains Legatus's authorship. «Change» uses the existing
+  operator amendment path in `decision.ts`.
 - View contract, fixed here so slice 6 can start on fixtures:
   `OperatorDecisionView.timer: { state: "running" | "cancelled", at,
   remainingMs?, extendedMs, basis, takes: [{ questionId, label }] } |
@@ -463,8 +452,6 @@ danger tokens. The prototype's `TimerRing` (fixture at `c0f7da57`,
 - «Withdraw the form» moves into the open card's footer under «Answer», and
   an orchestrator's one-question form shows its options straight under the
   timer (prototype README, "Still missing").
-- The project switch «Legatus decides for this project» in the tick panel's
-  autonomy section (`SeatTickAutonomy`, `SeatTickBody.tsx:908-914`).
 
 **Tests.** `DecisionColumn.dom.test.tsx`: order by deadline, the actions'
 requests, the draft line only with a held draft, the operator-only state,
@@ -528,7 +515,7 @@ base.
 **Goal.** A log the operator may read and never has to clear.
 
 **Reuse.** `DecisionTabs` (`DecisionColumn.tsx:148-170`) and the phone
-sheet's tabs; slice 5's log read and actions; slice 4's author badge.
+sheet's tabs; slice 9's log read, slice 5's log actions and slice 4's author badge.
 
 **Changes.**
 - The tab «Answered for you» after «Needs you N» and «Reports», with no count.
@@ -557,85 +544,64 @@ and phone drivers at every width, language and theme.
 
 ---
 
-## Slice 9 — Legatus decides for the orchestrators; its own form; the project switch (#4490)
+## Slice 9 — Direct answers and the installation switch (#4490)
 
-**Goal.** Legatus answers what seats would bring to the operator, asks
-through its own form where it is unsure, and the project switch means
-"Legatus decides here".
+The December 1 decision brings direct answers forward. The operator enables
+one switch for the whole installation in onboarding v2 or in Settings. New and
+existing installations start with the switch off. After deployment, enabling
+it remains the operator's action.
 
-**Reuse.** Slice 5's `legatus` context; taskless publication
-(`input.ts:30-41`, `http.ts:113-118`); Telegram post and answer
-(`telegramPost.ts:263`, `telegramAnswer.ts:35`, the owner actor
-`decision.ts:218-221`); the autonomy record and overlay (`autonomy.ts:16-29`,
-`:94-103`); attention routing (`routing.ts:111`, `:124`).
+- One row, `src/components/settings/LegatusRow.tsx`, is the control. Settings
+  → Roles shows it under the worker limit, and the setup guide's Orchestrator
+  step shows the same row under its facts, next to the line about forms in
+  "Needs you". The per-project seat tick panel keeps its per-seat draft and
+  Save, so the installation switch does not live there. A write from a page
+  without the owner's session is refused and the row says that only the owner
+  can change it. When a read fails, the row shows the error and offers a retry.
 
-**Changes.**
-- `legatus_decide { reviewId, answers | skip, ruleId? }` for the Legatus
-  seat on any project, replacing the own-project check of the seat context
-  (`decision.ts:244`); refused for a native association or a secret request;
-  writes the decision under Legatus's name and a log row.
-- Legatus's own form: the Legatus seat publishes taskless forms filed under
-  the project they are about; the round's source names the Legatus
-  conversation; the answer goes to Legatus; the card has no precedents,
-  weights, confidence or class (round 1).
-- Telegram: Legatus's forms post through the existing path and state the
-  deadline and the option Legatus takes; the owner's text reply decides as
-  the operator with `originalReply`.
-- With the switch on, the seat asks and Legatus answers: the seat's
-  autonomy overlay stops, the 8/12/24 h episode control goes
-  (`SeatTickBody.tsx:16`), a running episode ends at its `until`, and the
-  snake ring (`SeatTickSwitch.tsx:135-170`) means the switch is on. The
-  operator's switch-off is the operator's decision, and slice 3's curator
-  brief carries it into memory.
-- Legatus owns seatless projects' waits and the seats' own «blocked»
-  reports, so those leave the button (completing slice 1's fallback).
-- Until slice 10, Legatus chooses between answering now and setting a
-  deadline by its own judgement; slice 10 supplies the measured default.
+- `GET /api/operator/settings` exposes `legatus: null` until the first
+  explicit write, or `legatus: { enabled, changedAt, changedBy }`. Both
+  controls use `PUT /api/operator/settings` with `{ legatusEnabled: boolean }`.
+  The same-origin operator or team owner session supplies the actor. Agent
+  credentials and the spawn capability are refused. The switch is local to
+  the installation and excluded from settings transfer.
+- `legatus_decide { reviewId, answers | skip, ruleId? }` uses the ordinary
+  MCP request key. It uses `decidePrototype` in
+  `src/lib/prototypeReview/decision.ts` with `decidedBy: { kind: "legatus",
+  conversationId }` and an optional validated rule citation. The designated
+  Legatus seat can answer across reachable local projects. Its wake includes
+  waiting form ids and asks it to consult role memory and take the form's
+  recommendations by default.
+- Legatus may answer waiting question-only forms routed to a project seat.
+  Native associations, secret requests, explicit operator approvals, variant
+  reviews, foreign rounds and settled forms stay with their existing workflows.
+  An operator answer already saved takes precedence. A later operator answer
+  from the web or an authenticated Telegram reply can amend Legatus's choice.
+  Local reads include the author kind. The decision delivery worker presents
+  the saved Legatus author and message key when it sends or recovers the answer.
+  A successor Legatus seat receives unresolved forms even if its predecessor
+  already received them in a wake.
+- `GET /api/legatus/decisions?limit=50&before=` is an operator-only log of
+  Legatus's own decisions. It returns newest entries first, with a cursor
+  in `nextBefore`, each answer's selected labels and its attributed author.
+  The same SQLite transaction records the form decision and its log entry.
+  Retention caps the log at 2,000 decisions and the read window at 90 days.
+  Operator amendments preserve the original Legatus entry.
 
-**Tests.** A Telegram reply is recorded as the operator's with its text; a
-deadline default is authored by Legatus; silence never changes an author (a
-seven-day-old Legatus decision is still Legatus's); a seat of another
-project cannot use Legatus's context; a native association is refused; a
-Legatus form's answer reaches Legatus; with the switch off no deadline arms
-and `legatus_decide` is refused for that project. `src/lib/monitor/autonomy.test.ts`
-and `src/lib/mcp/autonomy.test.ts` cover the overlay change; their fixtures
-enter the new path only where they designate a Legatus seat.
+**Tests.** Prove the default and operator-only switch, each refusal, the
+operator-first race, delivery to the seat and an independently retained log
+entry. Both controls persist through the same API. Render them in both
+themes on phones and desktop with the existing browser drivers.
 
-**UI states.** The switch and the snake ring in the tick panel; a Legatus
-form in the column and in chat; kanban and phone drivers.
-
-**Overlaps.** #4261 (`SeatTickBody.tsx`), #4508.
+The timer remains in slices 5 and 6. Legatus publishing its own forms,
+Telegram presentation, and changes to existing seat autonomy are separate work.
 
 ---
 
-## Slice 10 — Shadow answers, agreement and trust (#4489)
+## Slice 10 — Dropped (#4489)
 
-**Goal.** Legatus learns where it may decide at once. Trust picks between
-answering now and asking with a deadline, and sets how long the deadline
-runs.
-
-**Data.** An append-only, sealed `legatus-predictions` collection: `{ id,
-reviewId, questionId, class, choice, confidence, at, digest }`, refused once
-the round has a decision. Agreement per class and key with the weights of
-design R3a (typed 1.0, a non-recommended click 0.9, a recommended click 0.6,
-accept-all 0.5), a 30-day half-life, double weight on contested questions
-and on an operator change of a Legatus action, the Wilson lower bound at
-z = 1.28 with effective n ≥ 5, and the R2a thresholds 0.6 / 0.8 / 0.9 for
-reversible and irreversible classes. A level rises after three passes above
-its threshold and falls at once on an operator change; two changes in seven
-days cap it at "proposes" for seven days; an explicit operator rule is a
-floor, and when agreement drops below 0.6 Legatus asks in a form whether the
-rule still stands. No prediction shows before the operator answers (R9a).
-
-**UI.** The data behind slice 4's closed «How far Legatus decides alone»
-line: classes per level and the 30-day agreement. Kanban and phone drivers
-render the disclosure closed and open with real counts, every width,
-language and theme.
-
-**Tests.** A prediction after the answer is discarded; three disagreements
-lower the level; an override lowers it at once; a rule floor holds; a
-fabricated review id and a Legatus record presented as the operator's are
-refused.
+The December 1 decision drops shadow answers, agreement tracking, trust
+scoring and their disclosure. Slice 9 supplies the opt-in for direct answers.
 
 ---
 
@@ -661,10 +627,8 @@ in its form (R10a). Acceptance: the remote refuses a command outside the
 list and stops a long one by its own timeout.
 
 **11c. Issues in this repository** (Codex, M). `issue_report`'s approval
-gate accepts Legatus as author for this repository at the class's trust
-level; a privacy hint from the check turns the case into a Legatus form.
-Acceptance: without hints and at "decides alone" the issue publishes; with a
-hint it becomes a form.
+gate can accept Legatus as author for this repository under a separately
+defined approval policy. A privacy hint keeps the issue in the approval flow.
 
 ---
 
@@ -723,7 +687,7 @@ both themes.
 
 **14b. Telegram daily digest** (Codex, M). One message a day, edited in
 place: Legatus's decisions with links, forms waiting with their deadlines,
-spend and trust changes once slices 10 and 12c exist. A reply is recorded as
+and spend once slice 12c exists. A reply is recorded as
 the operator's typed text. Acceptance: a quiet day sends nothing.
 
 ---
@@ -774,14 +738,13 @@ starts, and runs the other branch's tests on the combined tree.
 
 - A meta-orchestrator doing the operator's work: slices 2, 9, 11 and 12 give
   it a seat, decisions, duties and detectors.
-- No direct prohibitions, a trust model through shadow answers: slices 9 and
-  10; the only refusals are platform facts (native association, secrets).
-- Operator and Legatus decisions never mix: `decidedBy` names Legatus
-  (slice 5), rule sources name their author and the server sets it from
+- Installation-wide opt-in for direct answers: slice 9, off by default.
+- Operator and Legatus decisions have separate provenance: `decidedBy` names
+  Legatus (slice 9), rule sources name their author and the server sets it from
   proof (slice 3), «It's mine» marks a record without changing its author
   (slices 5 and 8).
 - Hand-typed text weighs most: literal-quote proof and the kept band in
-  selection (slice 3), the R3a weights (slice 10).
+  selection (slice 3).
 - Remembered decisions live in the existing role memory, with no new
   surface: slice 3.
 - «Needs you» holds only real questions, one list, opening the Legatus

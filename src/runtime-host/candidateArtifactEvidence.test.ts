@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { binding, clean, passingArtifact, passingReport } from "./fixtures/candidateArtifactEvidence";
 import {
-  CANDIDATE_ARTIFACT_CHECK, CANDIDATE_ARTIFACT_LIMIT, CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactExternalId,
+  CANDIDATE_ARTIFACT_CHECK, CANDIDATE_ARTIFACT_LIMIT, CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactExternalId, candidateArtifactGitHub,
   candidateArtifactVerdict, expectedCandidateArtifactRepository, parseCandidateArtifactEvidence, readCandidateArtifactEvidence,
   type CandidateArtifactEvidence,
 } from "./candidateArtifactEvidence";
@@ -40,8 +40,7 @@ test("the consumer recomputes load and requires complete clean paired evidence f
 });
 
 function api(evidence: CandidateArtifactEvidence, workflow: object) {
-  return (async (url: string, options: RequestInit) => {
-    expect(options.redirect).toBe("error");
+  return (async (url: string) => {
     expect(new URL(url).host).toBe("api.github.com");
     if (url.includes("/check-runs?")) return Response.json({ check_runs: [{
       id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: "success",
@@ -53,10 +52,83 @@ function api(evidence: CandidateArtifactEvidence, workflow: object) {
   }) as typeof fetch;
 }
 
+const successfulRun = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
+  path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
+
+test("a renamed repository yields the same artifact evidence verdict", async () => {
+  const reply = api(passingArtifact(), successfulRun);
+  const fetcher = (async (url: string, options: RequestInit) => {
+    const { pathname, search } = new URL(url);
+    if (pathname.startsWith("/repos/example/old-repo/")) {
+      if (options.redirect === "error") throw new TypeError("redirect disallowed by fetch");
+      return new Response(null, { status: 301, headers: {
+        location: pathname.replace("/repos/example/old-repo/", "/repositories/123/") + search,
+      } });
+    }
+    expect(pathname).toMatch(/^\/(repos\/example\/new-repo|repositories\/123)\//);
+    return reply(url, options);
+  }) as typeof fetch;
+  const current = await readCandidateArtifactEvidence("example/new-repo", binding, fetcher);
+  expect(current.state).toBe("pass");
+  expect(await readCandidateArtifactEvidence("example/old-repo", binding, fetcher)).toEqual(current);
+});
+
+test.each([
+  [301, "https://example.invalid/repositories/123"],
+  [301, "http://api.github.com/repositories/123"],
+  [301, "https://api.github.com:444/repositories/123"],
+  [301, "https://example:@api.github.com/repositories/123"],
+  [301, ""],
+  [301, "https://["],
+  [302, "/repositories/123"],
+  [303, "/repositories/123"],
+] as const)("refuses artifact redirect %i to %s without another request", async (status, location) => {
+  const calls: string[] = [];
+  const fetcher = (async (url: string) => {
+    calls.push(url);
+    return new Response(null, { status, headers: location ? { location } : undefined });
+  }) as typeof fetch;
+  expect(await readCandidateArtifactEvidence("example/old-repo", binding, fetcher)).toEqual({
+    state: "unavailable", detail: "artifact evidence unavailable (GitHub read failed); retry the deployment",
+  });
+  expect(calls).toHaveLength(1);
+});
+
+test.each([404, 301])("shares headers and one deadline across at most three redirects (fourth response: %i)", async finalStatus => {
+  const statuses = [301, 307, 308, finalStatus];
+  const requests: RequestInit[] = [];
+  const fetcher = (async (_url: string, options: RequestInit) => {
+    const status = statuses[requests.length] ?? 200;
+    requests.push(options);
+    return new Response("{}", { status, headers: { location: `/repositories/${requests.length}` } });
+  }) as typeof fetch;
+  await expect(candidateArtifactGitHub(fetcher, "example/old-repo", "/check-runs", "fixture"))
+    .rejects.toThrow(finalStatus === 301 ? "GitHub artifact redirect refused" : "GitHub HTTP 404");
+  expect(requests).toHaveLength(4);
+  expect(requests[0]?.signal).toBeInstanceOf(AbortSignal);
+  for (const request of requests) {
+    expect(request.redirect).toBe("manual");
+    expect(request.signal).toBe(requests[0]?.signal);
+    expect(new Headers(request.headers).get("authorization")).toBe("Bearer fixture");
+  }
+});
+
+test("publishing an artifact check still refuses redirects", async () => {
+  const requests: RequestInit[] = [];
+  const fetcher = (async (_url: string, options: RequestInit) => {
+    requests.push(options);
+    if (options.redirect === "error") throw new TypeError("redirect disallowed by fetch");
+    return new Response(null, { status: 307, headers: { location: "/repositories/123/check-runs" } });
+  }) as typeof fetch;
+  await expect(candidateArtifactGitHub(fetcher, "example/old-repo", "/check-runs", "fixture", {}))
+    .rejects.toThrow("redirect disallowed by fetch");
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.method).toBe("POST");
+});
+
 test("the check is correlated with the exact successful trusted workflow attempt", async () => {
   const evidence = passingArtifact();
-  const run = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
-    path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
+  const run = successfulRun;
   const read = (input: object) => readCandidateArtifactEvidence("example/repo", binding, api(evidence, input));
   expect((await read(run)).state).toBe("pass");
   expect((await read({ ...run, status: "in_progress" })).state).toBe("pending");

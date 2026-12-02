@@ -252,8 +252,9 @@ export async function candidateArtifactGitHub(
   fetcher: typeof fetch, repository: string, route: string, token?: string, body?: object,
 ): Promise<unknown> {
   if (!/^[a-z\d_.-]+\/[a-z\d_.-]+$/i.test(repository) || !route.startsWith("/")) throw new Error("invalid artifact repository");
-  const response = await fetcher(`https://api.github.com/repos/${repository}${route}`, {
-    redirect: "error",
+  let url = `https://api.github.com/repos/${repository}${route}`;
+  const options: RequestInit = {
+    redirect: body ? "error" : "manual",
     signal: AbortSignal.timeout(15_000),
     headers: {
       accept: "application/vnd.github+json",
@@ -262,7 +263,19 @@ export async function candidateArtifactGitHub(
       ...(body ? { "content-type": "application/json" } : {}),
     },
     ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
-  });
+  };
+  let response = await fetcher(url, options);
+  for (let hops = 0; !body && [301, 302, 303, 307, 308].includes(response.status); hops++) {
+    const location = response.headers.get("location");
+    const target = location ? URL.parse(location, url) : null;
+    await response.body?.cancel();
+    if (hops >= 3 || ![301, 307, 308].includes(response.status) || !target
+      || target.protocol !== "https:" || target.host !== "api.github.com" || target.username || target.password) {
+      throw new Error("GitHub artifact redirect refused");
+    }
+    url = target.href;
+    response = await fetcher(url, options);
+  }
   if (!response.ok) {
     const reset = Number(response.headers.get("x-ratelimit-reset"));
     const retryAfter = (response.status === 403 || response.status === 429) && reset > 0 && reset < 8.64e12

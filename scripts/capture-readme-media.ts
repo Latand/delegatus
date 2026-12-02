@@ -521,6 +521,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     NEXT_TELEMETRY_DISABLED: "1",
     /* A production server: without this it would send the install ping. */
     DELEGATUS_TELEMETRY: "0",
+    DELEGATUS_AGENT_CPU: source.DELEGATUS_AGENT_CPU,
     /* One multiplexed stream is a request that never ends, so a page using
        it never reaches network idle; each stream on its own connection
        draws the same page and lets the capture wait for it. */
