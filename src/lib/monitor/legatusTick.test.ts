@@ -5,6 +5,7 @@ import { childFixture, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, ha
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { agentRegistry } from "@/lib/agent/registry";
 import { POST as messagePOST } from "@/app/api/orchestrator/message/route";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/monitor/seat-tick/settings/route";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
@@ -169,10 +170,15 @@ test("a designated Legatus writes an attributed schedule history row through HTT
 test("native direct delivery checks the current Legatus grant at transport admission", () => isolated(async project => {
   const { revoke } = memberSeat(project);
   designate(DESTINATION, destinationWorker);
+  // The relay looks up the original send using indexes prepared at Viewer startup.
+  await agentRegistry().prepareRecoveryIndexes();
   const body = { conversationId: destinationWorker, clientMessageId: "native-legatus-send", text: "Check the destination backlog" };
+  let transportCalls = 0;
   let admissions = 0;
   setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
+    transportCalls++;
     expect(message).toMatchObject({ policy: "queue", origin: { role: "legatus", conversationId: LEGATUS }, text: body.text });
+    message.admissionGuard!();
     revoke();
     message.admissionGuard!();
     admissions++;
@@ -184,6 +190,7 @@ test("native direct delivery checks the current Legatus grant at transport admis
     })));
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ error: "legatus_seat_access_changed", admission: "refused" });
+    expect(transportCalls).toBe(1);
     expect(admissions).toBe(0);
     expect(pendingSeatAgenda(DESTINATION, 10)).toEqual([]);
   } finally { setConversationHostDependenciesForTests(null); }
