@@ -6,6 +6,8 @@ import fs from "node:fs";
 import type { BigIntStats, StatOptions, Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import * as fenceLock from "../../runtime-host/fenceLock";
+import { createDependencyScratch, recoverDependencyScratch } from "./dependencyScratch";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
 import type { Pipeline } from "./types";
 import { lockedFixture } from "./fixtures/lockedDependencies";
@@ -64,7 +66,6 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin").each(
 
 test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("recovery waits for the installer that inherited a revoked worker's scratch lease", async () => {
   const f = fixture();
-  const { createDependencyScratch } = await import("./dependencyScratch");
   const lease = await createDependencyScratch(f.pipeline.worktreeDir, "held-install");
   const child = spawn(process.execPath, ["-e", "await Bun.stdin.text()"], { stdio: ["pipe", "ignore", "ignore", lease.fd] });
   const exited = once(child, "close");
@@ -84,34 +85,109 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("reco
   }
 });
 
-test.each(["symlink", "hardlink"])("a %s at the repository exclude path preserves its target and refuses scratch creation", async kind => {
+test.each(["symlink", "hardlink", "linked info", "read-only"])("a %s exclude path keeps preparation in the Git admin directory", async kind => {
+  const f = fixture();
+  const checkout = f.pipeline.worktreeDir;
+  const admin = path.join(checkout, ".git"), info = path.join(admin, "info"), exclude = path.join(info, "exclude");
+  const registry = path.join(admin, "delegatus-dependency-scratch");
+  const external = path.join(f.root, "external-info"), target = path.join(f.root, "keep");
+  const open = fs.openSync;
+  // Model EACCES even when the suite runs with permission to write read-only files.
+  const access = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof open>) => {
+    const [file, flags] = args;
+    if (kind === "read-only" && file === exclude && typeof flags === "number" && (flags & fs.constants.O_RDWR)) {
+      throw Object.assign(new Error("read-only exclude"), { code: "EACCES" });
+    }
+    return open(...args);
+  });
+  try {
+    expect((await realExec("git", ["init", "--template="], checkout)).code).toBe(0);
+    fs.mkdirSync(external);
+    fs.writeFileSync(target, "keep these bytes");
+    if (kind === "linked info") fs.symlinkSync(external, info, "dir");
+    else {
+      fs.mkdirSync(info, { recursive: true });
+      if (kind === "symlink") fs.symlinkSync(target, exclude);
+      else if (kind === "hardlink") fs.linkSync(target, exclude);
+      else fs.writeFileSync(exclude, "existing rule", { mode: 0o444 });
+    }
+    let copies = 0;
+    expect(await prepareWorktreeDependencies(f.pipeline, { platform: "linux", copyFile: async (from, to) => {
+      expect(scratchNames(checkout)).toEqual([]);
+      expect(path.relative(registry, String(to)).split(path.sep)[0]).toMatch(/^[\w-]+\.seed$/);
+      await fs.promises.copyFile(from, to);
+      copies++;
+    } })).toBe("clone");
+    expect(copies).toBe(1);
+    expect(fs.readFileSync(path.join(f.local, "fixture/index.js"), "utf8")).toBe("original\n");
+    expect(fs.readFileSync(target, "utf8")).toBe("keep these bytes");
+    expect(fs.readdirSync(external)).toEqual([]);
+    if (kind === "read-only") expect(fs.readFileSync(exclude, "utf8")).toBe("existing rule");
+    expect(scratchNames(checkout)).toEqual([]);
+    expect(fs.readdirSync(registry)).toEqual([]);
+  } finally { access.mockRestore(); f.close(); }
+});
+
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("recovery clears an abandoned checkout scratch after the exclude file becomes linked", async () => {
   const f = fixture();
   try {
     const checkout = f.pipeline.worktreeDir;
     expect((await realExec("git", ["init"], checkout)).code).toBe(0);
-    const exclude = path.join(checkout, ".git", "info", "exclude"), target = path.join(f.root, "keep");
-    fs.mkdirSync(path.dirname(exclude), { recursive: true });
-    fs.rmSync(exclude, { force: true });
+    const abandoned = await createDependencyScratch(checkout, "abandoned");
+    await expect(abandoned.dispose(async () => { throw new Error("permit revoked"); })).rejects.toThrow("permit revoked");
+    expect(scratchNames(checkout)).toEqual([path.basename(abandoned.scratch)]);
+    const exclude = path.join(checkout, ".git/info/exclude"), target = path.join(f.root, "keep");
+    fs.unlinkSync(exclude);
     fs.writeFileSync(target, "keep these bytes");
-    if (kind === "symlink") fs.symlinkSync(target, exclude);
-    else fs.linkSync(target, exclude);
-    await expect(prepareWorktreeDependencies(f.pipeline)).rejects.toThrow("invalid repository exclude file");
-    expect(fs.readFileSync(target, "utf8")).toBe("keep these bytes");
+    fs.symlinkSync(target, exclude);
+    await recoverDependencyScratch(checkout, () => {});
     expect(scratchNames(checkout)).toEqual([]);
+    expect(fs.readdirSync(path.join(checkout, ".git/delegatus-dependency-scratch"))).toEqual([]);
+    expect(fs.readFileSync(target, "utf8")).toBe("keep these bytes");
   } finally { f.close(); }
 });
 
-test("a linked repository info directory refuses scratch creation before writing an exclude file", async () => {
+test("recovery leaves an unregistered lease available to its creator", async () => {
   const f = fixture();
   try {
     const checkout = f.pipeline.worktreeDir;
-    expect((await realExec("git", ["init", "--template="], checkout)).code).toBe(0);
-    const target = path.join(f.root, "external-info");
-    fs.mkdirSync(target);
-    fs.symlinkSync(target, path.join(checkout, ".git", "info"), "dir");
-    await expect(prepareWorktreeDependencies(f.pipeline)).rejects.toThrow("invalid repository info directory");
-    expect(fs.readdirSync(target)).toEqual([]);
-    expect(scratchNames(checkout)).toEqual([]);
+    expect((await realExec("git", ["init"], checkout)).code).toBe(0);
+    const registry = path.join(checkout, ".git/delegatus-dependency-scratch");
+    fs.mkdirSync(registry);
+    const filename = path.join(registry, "starting.lease"), fd = fs.openSync(filename, "wx+");
+    const lockAttempt = spyOn(fenceLock, "tryLockFenceExclusive");
+    try {
+      await recoverDependencyScratch(checkout, () => { throw new Error("unregistered lease selected for cleanup"); });
+      expect(lockAttempt).not.toHaveBeenCalled();
+      const lock = fenceLock.tryLockFenceExclusive({ filename, fd });
+      expect(lock).not.toBeNull();
+      lock?.release();
+      expect(fs.statSync(filename).ino).toBe(fs.fstatSync(fd).ino);
+      expect(fs.readFileSync(filename, "utf8")).toBe("");
+    } finally { lockAttempt.mockRestore(); fs.closeSync(fd); }
+  } finally { f.close(); }
+});
+
+test.each(["original", "replaced"])("a creator refused the lock cleans up only its own lease (%s)", async kind => {
+  const f = fixture();
+  try {
+    const checkout = f.pipeline.worktreeDir;
+    expect((await realExec("git", ["init"], checkout)).code).toBe(0);
+    const registry = path.join(checkout, ".git/delegatus-dependency-scratch"), filename = path.join(registry, "starting.lease");
+    const tryLock = fenceLock.tryLockFenceExclusive;
+    const contend = spyOn(fenceLock, "tryLockFenceExclusive").mockImplementation(target => {
+      if (target.filename !== filename) return tryLock(target);
+      if (kind === "replaced") {
+        fs.unlinkSync(filename);
+        fs.writeFileSync(filename, "replacement");
+      }
+      return null;
+    });
+    try {
+      await expect(createDependencyScratch(checkout, "starting")).rejects.toThrow("dependency scratch claim busy");
+      expect(fs.readdirSync(registry)).toEqual(kind === "replaced" ? ["starting.lease"] : []);
+      if (kind === "replaced") expect(fs.readFileSync(filename, "utf8")).toBe("replacement");
+    } finally { contend.mockRestore(); }
   } finally { f.close(); }
 });
 

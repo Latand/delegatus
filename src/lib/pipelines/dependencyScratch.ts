@@ -14,7 +14,7 @@ const git = promisify(execFile);
 const stat = (name: string) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
 const identity = (entry: fs.BigIntStats) => `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
 
-async function excludeScratch(checkout: string) {
+async function writeScratchExclude(checkout: string) {
   if (!stat(path.join(checkout, ".git"))) return;
   // --git-path can resolve a symlink at info/exclude before lstat sees it.
   const { stdout } = await git("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
@@ -47,6 +47,16 @@ async function excludeScratch(checkout: string) {
       }
     } finally { lock.release(); }
   } finally { fs.closeSync(fd); }
+}
+
+async function excludeScratch(checkout: string): Promise<boolean> {
+  try {
+    await writeScratchExclude(checkout);
+    return true;
+  } catch {
+    // Recovery can still remove owned directories. New work stays at its seed.
+    return false;
+  }
 }
 
 export function dependencyScratchPath(checkout: string, claim: string) {
@@ -100,16 +110,32 @@ function claimLease(root: string, checkout: string, claim: string, create: boole
     throw error;
   }
   const record = fs.fstatSync(fd, { bigint: true });
+  const sameLease = () => {
+    const current = stat(filename);
+    return current?.dev === record.dev && current.ino === record.ino;
+  };
   let lock: HeldFenceLock | null = null;
+  let claimed = false;
   try {
-    if (record.isFile()) lock = tryLockFenceExclusive({ filename, fd });
-    const registered = () => Number(record.size) <= 200 && /^\*\n# \d+:\d+:\d+\n$/.test(fs.readFileSync(fd, "utf8"));
-    if (!lock || stat(filename)?.ino !== record.ino || (!create && !registered())) {
-      lock?.release();
-      fs.closeSync(fd);
-      return;
+    if (!record.isFile()) return;
+    // Only the creator may lock a lease before its owner record is written.
+    if (!create) {
+      if (!record.size || record.size > 200) return;
+      if (!/^\*\n# \d+:\d+:\d+\n$/.test(fs.readFileSync(fd, "utf8"))) return;
     }
-  } catch (error) { fs.closeSync(fd); throw error; }
+    lock = tryLockFenceExclusive({ filename, fd });
+    if (!lock || !sameLease()) return;
+    claimed = true;
+  } finally {
+    if (!claimed) {
+      try {
+        if (create && sameLease()) fs.unlinkSync(filename);
+      } finally {
+        lock?.release();
+        fs.closeSync(fd);
+      }
+    }
+  }
   const held = lock;
   const close = () => {
     // POSIX releases on the last close, including an installer that inherited
@@ -134,7 +160,7 @@ function claimLease(root: string, checkout: string, claim: string, create: boole
       }
     }
     if (owns(seed)) await fs.promises.rm(seed, { recursive: true, force: true });
-    if (!stat(seed) && stat(filename)?.ino === record.ino) fs.unlinkSync(filename);
+    if (!stat(seed) && sameLease()) fs.unlinkSync(filename);
   };
   return { scratch, seed, filename, fd, close, owns, remove };
 }
@@ -169,7 +195,7 @@ export async function recoverDependencyScratch(checkout: string, permit: () => v
 }
 
 export async function createDependencyScratch(checkout: string, claim: string = randomUUID()) {
-  await excludeScratch(checkout);
+  const canPublish = await excludeScratch(checkout);
   const root = await registry(checkout);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!stat(root)?.isDirectory()) throw new Error("invalid dependency scratch registry");
@@ -181,9 +207,8 @@ export async function createDependencyScratch(checkout: string, claim: string = 
     const owns = created = stat(lease.seed)!;
     fs.writeFileSync(lease.fd, ownerRule(owns));
     fs.linkSync(lease.filename, path.join(lease.seed, ".gitignore"));
-    if (stat(lease.scratch)) throw new Error("dependency scratch path already occupied");
-    // On filesystems without no-replace rename, keep working from the seed.
-    const scratch = publishNoReplace(lease.seed, lease.scratch) ? lease.scratch : lease.seed;
+    if (canPublish && stat(lease.scratch)) throw new Error("dependency scratch path already occupied");
+    const scratch = canPublish && publishNoReplace(lease.seed, lease.scratch) ? lease.scratch : lease.seed;
     return { scratch, owns, fd: lease.fd, async dispose(permit?: () => Promise<void>) {
       try { await permit?.(); await lease.remove(); } finally { lease.close(); }
     } };
