@@ -5,6 +5,7 @@ import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskList
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
 import { blockingWaitRole, type StateLockHolder } from "@/lib/blockingWaits";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
@@ -663,6 +664,7 @@ const stateSchema = [
     PRIMARY KEY(collection, row_key),
     FOREIGN KEY(collection) REFERENCES state_collections(collection) ON DELETE CASCADE
   )`,
+  ...legatusTimerSchema,
   // Keep the privacy clock outside the pruned change journal and surviving
   // rows. All writers, including imports and physical deletes, advance it in
   // their own transaction; request and scope bookkeeping leave it untouched.
