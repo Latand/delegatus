@@ -106,7 +106,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           if (media.availability !== "ready") { notes.push(`${label} unavailable: ${media.availability}.`); continue; }
           if (media.kind !== "photo" && !video) {
             const retryForFrames = result.tool === "get_media" && result.arguments?.transcribe === true
-              && media.kind === "document" && /^video\//i.test(media.mime_type ?? "")
+              && media.kind === "document" && isInboundVideo(media.mime_type)
               && (output.selected_frames === undefined || (Array.isArray(output.selected_frames) && output.selected_frames.length === 0));
             notes.push(retryForFrames
               ? "Only the file was returned. To request frames, call get_media again with frame_percentages and without transcribe."
