@@ -5,6 +5,7 @@ import path from "node:path";
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises";
 import { tryLockFenceExclusive } from "../../runtime-host/fenceLock";
 import type { ExecPort, ExecResult } from "../workflows/provision";
+import { createDependencyScratch, recoverDependencyScratch } from "./dependencyScratch";
 import { dependencyPayloadScan } from "./dependencyPayloadScan";
 
 const CACHE_VERSION = "v4";
@@ -342,6 +343,7 @@ type PreparationOptions = {
   assertCurrent?: () => void;
   repository?: string;
   budgetMs?: number;
+  privatePreparationFollows?: boolean;
   onWriterWait?: (identity: string) => void | Promise<void>;
   onWriterAcquired?: (fence: DependencyCacheFence) => Promise<void>;
   onStep?: (step: DependencyPreparationStep) => Promise<void>;
@@ -613,7 +615,15 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
   };
 
   try {
-    if (!await usesLockedDependencies(cwd)) return false;
+    if (!await usesLockedDependencies(cwd)) {
+      // The provisioning worker performs private recovery after its installer
+      // census, holding any prior install intent for adoption.
+      if (!options.privatePreparationFollows) await recoverDependencyScratch(cwd, () => {
+        remaining();
+        options.assertCurrent?.();
+      });
+      return false;
+    }
     if (!(await stat(path.join(cwd, ".git")))?.isFile()) return false;
     await options.onStep?.("checkingDependencies");
     cwd = await fs.realpath(cwd);
@@ -652,6 +662,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
     const assertInputsNow = (plan: DependencyPlan) =>
       plan.reads.assertCurrentNow("dependency inputs changed during preparation; retry setup");
 
+    await recoverDependencyScratch(cwd, async () => { await options.beforeEffect?.("link-cache"); assertCurrent(); });
     enter("validation", "existing link and seal");
     const before = entryNow(local);
     if (before?.isSymbolicLink() && entryNow(cache)) {
@@ -933,8 +944,8 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
       assertWriter();
       await options.beforeEffect?.("link-cache");
       assertWriter();
-      const linkRoot = await fs.mkdtemp(path.join(cwd, ".delegatus-dependencies-"));
-      const link = path.join(linkRoot, "node_modules");
+      const lease = await createDependencyScratch(cwd);
+      const link = path.join(lease.scratch, "node_modules");
       let preserved: string | undefined;
       try {
         assertWriter();
@@ -980,7 +991,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
         return true;
       } finally {
         try {
-          await fs.rm(linkRoot, { recursive: true, force: true });
+          await lease.dispose();
           if (preserved && !entryNow(path.join(preserved, "node_modules"))) await fs.rmdir(preserved);
         } catch (error) {
           if (!committed) throw error;
