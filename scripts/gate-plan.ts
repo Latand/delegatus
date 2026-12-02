@@ -45,6 +45,11 @@ export const proseOnly = (file: string) => /\.(?:md|mdx|txt)$/i.test(file);
 
 export const NATIVE_GROUP = "native Codex";
 
+function pushPrivacy(base: string): Step {
+  return { name: "privacy", command: ["bun", "scripts/privacy-publication-gate.ts", "--base", base,
+    "--require-known-values", "--check-commits", "--added-lines"] };
+}
+
 /** Pure planning: discovery and process execution happen outside this function. */
 export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvironment): Step[] {
   changedFiles = [...new Set(changedFiles)];
@@ -52,10 +57,7 @@ export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvir
   const steps: Step[] = [];
   const comparator = env.comparator ?? "scripts/local-gate-tests.ts";
   if (mode === "pre-commit") steps.push({ name: "staged whitespace", command: ["git", "diff", "--cached", "--check"] });
-  if (mode === "pre-push") {
-    steps.push({ name: "privacy", command: ["bun", "scripts/privacy-publication-gate.ts", "--base", env.base,
-      "--require-known-values", "--check-commits", "--added-lines"] });
-  }
+  if (mode === "pre-push") steps.push(pushPrivacy(env.base));
   // A push that changes nothing (a read-only stage, a branch that only trails
   // main) has nothing a test could judge: whatever fails is already on main.
   // Privacy still reads every commit the push carries.
@@ -462,17 +464,15 @@ function identifyChecks(inputs: PlanInputs, steps: Step[], bindings: string, com
   });
 }
 
-/** Read stable selection inputs first. An admitted child can validate the
- * parent's recorded discovery files by identity and reuse its immutable plan. */
-export function gatePlan(root: string, operation: Operation, env: NodeJS.ProcessEnv = process.env, execPath = process.execPath,
-  expectedPlanId?: string): GatePlan {
+const commitAt = (root: string, revision: string) => git(root, ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`]);
+
+function gateChanges(root: string, operation: Operation) {
   const { profile } = operation;
   const batch = operation.profile === "batch" ? operation : undefined;
-  const commit = (revision: string) => git(root, ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`]);
-  const subject = commit(batch?.subject ?? "HEAD");
+  const subject = commitAt(root, batch?.subject ?? "HEAD");
   const publishedTree = operation.profile !== "batch" && operation.publishedTree;
-  const base = batch ? commit(batch.base) : profile === "pre-commit" ? preCommitComparisonBase(root)
-    : publishedTree ? commit(publishedTree) : git(root, ["merge-base", subject, "origin/main"]);
+  const base = batch ? commitAt(root, batch.base) : profile === "pre-commit" ? preCommitComparisonBase(root)
+    : publishedTree ? commitAt(root, publishedTree) : git(root, ["merge-base", subject, "origin/main"]);
   const tree = profile === "pre-commit" ? git(root, ["write-tree"]) : git(root, ["rev-parse", `${subject}^{tree}`]);
   const diff = (args: string[]) => pathsFrom(root, ["diff", "--name-only", "-z", ...args, "--"]);
   const dirty = batch || profile === "pre-commit" ? [] : [...new Set([
@@ -484,6 +484,24 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
   const changedPaths = [...new Set([...files, ...(batch ? diff(["--no-renames", base, subject])
     : profile === "pre-commit" ? diff(["--cached", "--no-renames"])
     : dirty.length ? [...diff(["--no-renames"]), ...diff(["--cached", "--no-renames"])] : [])])].sort();
+  return { profile, batch, subject, base, tree, dirty, files, changedPaths };
+}
+
+/** Prepared GitHub CI publications share Git subject selection with the full
+ * gate. Only these two commands participate in the preparation handoff. */
+export function ciPublicationPlan(root: string, publishedTree: string | undefined, env: NodeJS.ProcessEnv) {
+  const { base, subject, tree, changedPaths } = gateChanges(root, { profile: "pre-push", publishedTree });
+  const steps: Step[] = [effectiveStep(pushPrivacy(base), process.execPath, env),
+    { name: "publication whitespace", command: ["git", "diff", "--check", base, "HEAD", "--"] }];
+  return { version: VERSION, planId: fingerprint([VERSION, base, subject, tree, changedPaths, steps]),
+    base, changedPaths, checks: steps.map(step => ({ step })) };
+}
+
+/** Read stable selection inputs first. An admitted child can validate the
+ * parent's recorded discovery files by identity and reuse its immutable plan. */
+export function gatePlan(root: string, operation: Operation, env: NodeJS.ProcessEnv = process.env, execPath = process.execPath,
+  expectedPlanId?: string): GatePlan {
+  const { profile, batch, subject, base, tree, dirty, files, changedPaths } = gateChanges(root, operation);
   const selector = fingerprint([import.meta.path, path.join(import.meta.dir, "ci-platform-scope.ts"),
     path.resolve(import.meta.dir, "../src/lib/accounts/codexVersions.ts")].map(fileFingerprint));
   const trustPolicy = fingerprint([profile, ...[".githooks/pre-push", ".githooks/pre-commit", "scripts/local-gate-capabilities.json",
@@ -557,7 +575,7 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
     if (fileFingerprint(path.join(root, file)) !== digest) throw retry(file);
   }
   const bindings = fingerprint([runtimeBinding, sourceInputs]);
-  const reviewed = batch?.reviewed?.map(row => ({ number: row.number, base: commit(row.base), head: commit(row.head) }));
+  const reviewed = batch?.reviewed?.map(row => ({ number: row.number, base: commitAt(root, row.base), head: commitAt(root, row.head) }));
   const changeClass = profile === "pre-commit" ? "staged" : !files.length ? "empty"
     : files.every(proseOnly) ? "prose" : runtime ? "runtime" : "source";
   const inputs: PlanInputs = { version: VERSION, profile, subject, base, tree, changeClass, changedPaths, selector, trustPolicy,
