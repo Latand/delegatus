@@ -273,6 +273,15 @@ jobs:
           trap - EXIT
           cat "$RUNNER_TEMP/red-controls.log"
 
+      - name: Verify deployment handoff adoption
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/handoff.XXXXXXXX")"
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
+
       # Cache compiler work only; every run still builds and verifies its own
       # output. Dependency, interpreter and build-config changes fence reuse.
       - name: Verify cleaner filesystem isolation on the current Codex pin
