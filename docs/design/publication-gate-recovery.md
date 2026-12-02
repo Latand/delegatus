@@ -10,9 +10,9 @@ supervisor's execution allowance and CPU wait ledger. Its cleanup grace starts
 after the execution allowance. Isolated comparators inherit the same timing
 rules through their own supervisors.
 
-A publication that reaches its hook deadline while waiting for a slot releases
-its worker. The queue saves the original FIFO sequence and wait start for
-the same lane and accepted head. Other lanes can use the slot during backoff.
+The queue saves the FIFO sequence and wait start when it registers a lane and
+accepted head. A hook deadline, a queue writer lock timeout or a timeout waiting
+for a legacy holder releases the worker. Other lanes can use the slot during backoff.
 The next wrapper resumes that position under its own process identity, checks
 current priority and capacity, and claims a slot. An unclaimed position expires
 after 24 hours. The controller shows “waiting for CPU admission for publication

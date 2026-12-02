@@ -263,7 +263,8 @@ export class CpuAdmissionQueue {
         const columns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(tickets)").all().map(row => row.name));
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
         return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
-          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission");
+          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission")
+          && !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications_expiry'").get();
       };
       if (!schemaReady()) {
         const opened = this.now();
@@ -271,6 +272,11 @@ export class CpuAdmissionQueue {
           // Another opener may have finished while this one waited.
           if (schemaReady()) return;
           this.db.exec("CREATE TABLE IF NOT EXISTS tickets (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, since INTEGER NOT NULL, owner TEXT)");
+          this.db.exec(`CREATE TABLE IF NOT EXISTS deferred_publications (
+            publication TEXT PRIMARY KEY, since INTEGER NOT NULL, fifo_seq INTEGER NOT NULL, deferred INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS deferred_publications_fifo ON deferred_publications(fifo_seq);
+          CREATE INDEX IF NOT EXISTS deferred_publications_expiry ON deferred_publications(deferred)`);
           this.db.exec("CREATE TABLE IF NOT EXISTS suspended (key TEXT PRIMARY KEY)");
           this.db.exec("CREATE TABLE IF NOT EXISTS admission (id INTEGER PRIMARY KEY, last INTEGER)");
           this.db.exec("INSERT OR IGNORE INTO admission VALUES (1, NULL)");
@@ -361,29 +367,17 @@ export class CpuAdmissionQueue {
     }
   }
   close(): void { this.db.close(); }
-  /** A deferred publication leaves the runnable queue entirely. Only its
-   * scheduling coordinates survive the wrapper, bound to the lane and head. */
-  deferPublication(key: string, owner: ProcessIdentity, publication: string): void {
-    this.db.transaction(() => {
-      this.db.exec(`CREATE TABLE IF NOT EXISTS deferred_publications (
-        publication TEXT PRIMARY KEY, since INTEGER NOT NULL, fifo_seq INTEGER NOT NULL, deferred INTEGER NOT NULL
-      )`);
-      const now = this.now(), identity = JSON.stringify(owner);
-      this.db.query("DELETE FROM deferred_publications WHERE deferred < ?").run(now - CPU_QUEUE_ABANDONED_MS);
-      this.db.query(`INSERT OR REPLACE INTO deferred_publications
-        SELECT ?, since, fifo_seq, ? FROM tickets WHERE key = ? AND owner = ?`)
-        .run(publication, now, key, identity);
-      this.db.query("DELETE FROM tickets WHERE key = ? AND owner = ?").run(key, identity);
-    }).immediate();
+  cancelWaitingCommand(key: string, owner: ProcessIdentity): void {
+    this.db.query("DELETE FROM tickets WHERE key = ? AND owner = ?").run(key, JSON.stringify(owner));
   }
   private resumePublication(key: string, owner: ProcessIdentity, publication: string, now: number): void {
-    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications'").get()) return;
-    // Inside the poll transaction, the insert trigger rebuilds legacy order
-    // from the original FIFO sequence; the new owner still has to win a slot.
-    const inserted = this.db.query(`INSERT OR IGNORE INTO tickets (key, owner, since, fifo_seq, polled)
-      SELECT ?, ?, since, fifo_seq, ? FROM deferred_publications WHERE publication = ? AND deferred >= ?`)
-      .run(key, JSON.stringify(owner), now, publication, now - CPU_QUEUE_ABANDONED_MS);
-    if (inserted.changes) this.db.query("DELETE FROM deferred_publications WHERE publication = ?").run(publication);
+    this.db.query("DELETE FROM deferred_publications WHERE deferred < ?").run(now - CPU_QUEUE_ABANDONED_MS);
+    // A concurrent wrapper may still own the original ticket. Only restore
+    // its FIFO sequence once the runnable row has gone.
+    this.db.query(`INSERT OR IGNORE INTO tickets (key, owner, since, fifo_seq, polled)
+      SELECT ?, ?, since, fifo_seq, ? FROM deferred_publications AS saved WHERE publication = ?
+      AND NOT EXISTS (SELECT 1 FROM tickets WHERE fifo_seq = saved.fifo_seq)`)
+      .run(key, JSON.stringify(owner), now, publication);
   }
   cancel(key: string): void {
     this.db.query("DELETE FROM stage_admissions WHERE key = ?").run(key);
@@ -708,6 +702,13 @@ export class CpuAdmissionQueue {
         this.orderLegacyTicketsByPriority();
       }
       const ticket = this.db.query<Ticket, [string]>("SELECT * FROM tickets WHERE key = ?").get(key)!;
+      if (gate?.publication && owner && ticket.owner === JSON.stringify(owner)) {
+        // Save with registration. A later lock timeout can prevent every exit
+        // write, and a peer will reap the dead wrapper's runnable ticket.
+        this.db.query(`INSERT INTO deferred_publications (publication, since, fifo_seq, deferred)
+          VALUES (?, ?, ?, ?) ON CONFLICT(publication) DO UPDATE SET deferred = excluded.deferred
+          WHERE deferred_publications.fifo_seq = excluded.fifo_seq`).run(gate.publication, ticket.since, ticket.fifo_seq, now);
+      }
       const waitedMs = Math.max(0, now - ticket.since);
       const budget = Math.max(0, this.maxWaitMs - waitedMs);
       // Owned commands and ownerless starts share spacing, but only count
@@ -760,7 +761,11 @@ export class CpuAdmissionQueue {
           // recoverable admission until their own start checkpoint is read.
           if (!owner && (key.startsWith("stage:") || key.startsWith("workflow:"))) {
             this.db.query("INSERT OR IGNORE INTO stage_admissions VALUES (?)").run(key);
-          } else this.cancel(key);
+          } else {
+            this.cancel(key);
+            // Slotless claims from older wrappers also consume the ticket.
+            if (owner) this.db.query("DELETE FROM deferred_publications WHERE fifo_seq = ?").run(ticket.fifo_seq);
+          }
           if (gate?.slot !== undefined && owner) {
             // Earlier legacy claims are covered by the probe and last check.
             // A later legacy claim sees this head until the owner exits. Its

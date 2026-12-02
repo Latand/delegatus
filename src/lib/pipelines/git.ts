@@ -2797,9 +2797,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
   const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
-  // Older preparers can expire an admission without preserving its FIFO age.
+  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
-    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueResume");
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
   const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };

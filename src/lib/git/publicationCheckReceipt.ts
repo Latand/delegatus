@@ -20,7 +20,7 @@ export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefin
 /** Preparation and per-file checkpointing shipped in different revisions.
  * An older candidate can create a publication receipt while still deferring
  * every comparator write until final completion. */
-export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume"): boolean {
+export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration"): boolean {
   try {
     const file = path.join(root, "scripts/local-gate-capabilities.json");
     const stat = fs.lstatSync(file);

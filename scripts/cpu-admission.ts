@@ -595,8 +595,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     ? JSON.stringify([lane, head.toLowerCase()]) : undefined;
   const checkDeadline = () => {
     if (Date.now() >= admitBy) {
-      if (publication) queue.deferPublication(key!, owner, publication);
-      else queue.cancel(key!);
+      queue.cancelWaitingCommand(key!, owner);
       throw new PublicationAdmissionExpired();
     }
   };
@@ -673,7 +672,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
         if (cap === undefined) break;
         const { waitedMs, stalledMs } = queue.slotWait(key!);
         if (cap === "legacy-drain" && waitedMs > CPU_QUEUE_MAX_WAIT_MS + CPU_QUEUE_STALE_GRACE_MS) {
-          await lockWait(() => queue.cancel(key!));
+          await lockWait(() => queue.cancelWaitingCommand(key!, owner));
           console.error("gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.");
           process.exitCode = 75;
           return;
