@@ -498,3 +498,47 @@ was, keyline included (on a light card the ring is the card's own colour).
   the dark card. The costumes already keep mid-to-light hats and the tuxedo's
   lifted charcoal (§9), and the glasses frames and the body's red edge are the
   figure's own shape.
+
+## 12. Legatus: a Roman legate's helmet
+
+Slice 14a of `docs/design/legatus/build-plan.md`. Until it, Legatus wore the
+neutral tuxedo and its seat was named and drawn as an orchestrator. Now
+Legatus wears its own costume over the same mark, by the rules of §9: one
+layer, flat colours, ink inside x 3–61 and y 2–62, the keyline in the light
+drawing only.
+
+- **The helmet** is a steel bowl (`#C3CDD9`) that covers the hair, with short
+  cheek guards at the temples and a flat gold brow band (`#F2B530`), drawn as
+  colour inside the bowl's outline so the band adds no second ink edge over
+  the glasses.
+- **The crest** is a red horsehair plume (`#E11D2E`) that rises from the
+  crown and sweeps back to the upper right, where the mark's own hair tip
+  points. Drawn as a fan standing on the crown (earlier passes), it hid the
+  bowl and read as a red cap at 18 px; drawn as a front-on crest it was a
+  thin bump. The sweep keeps the steel visible and gives a silhouette no
+  other costume has.
+- **Against its neighbours.** The builder is all yellow with a straight brim,
+  the merger a blue cap with a peak, the orchestrator an indigo band with
+  cups, the neutral agent grey hair and sunglasses. The helmet is the only
+  grey dome with a red plume, and it stays apart from them at 14 and 18 px in
+  both themes (`$LLV_EVIDENCE_DIR/legatus-identity/sheet-*`).
+
+The role's colour is `--rf-legatus` in `src/styles/roleFrames.css`: crimson
+`#b91c1c` (ink and fill `#991b1b`) on the light theme and `#f87171` (ink
+`#fca5a5`) on the dark one, at least 5.7:1 against the cards and canvases of
+its theme, with gold as its gradient partner. It is apart from the
+orchestrator's indigo.
+
+Which seat is Legatus's is decided in one place: `seatRole(project)` in
+`src/lib/roleFrames.ts`, by `isLegatusProject`. `conversationFrameRole` uses
+it for a seat, so the phone's conversation screen, the readers and the agent
+window, the seat and the dock, and the needs-you rows wear Legatus there and
+the orchestrator on every project's seat. A message a seat sends is still
+stamped `orchestrator`, which the relay's ownership checks read; the
+provenance routes (`/api/log/provenance`, `/api/structured-user/provenance`)
+name it Legatus when the sending conversation's project is Legatus's
+(`src/lib/runtime/seatSenderRole.ts`), so the internal card in another feed
+reads «Легат». The helmet replaces the Landmark glyph on the Legatus screen's
+bar (18 px) and seat cards (26 px), the rail's Legatus row (14 px), the
+phone's project switcher (18 px) and the author badge (14 px). «Start
+Legatus» keeps its glyph.

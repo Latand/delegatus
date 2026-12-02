@@ -2210,6 +2210,25 @@ test("the kanban seat's inline header draws the predecessor link as a glyph, wit
   expect(docked.getAttribute("aria-label")).toBeNull();
 });
 
+test("the dock names and draws Legatus's own seat as Legatus, and a project's seat as its orchestrator", async () => {
+  const dock = mountDock([]);
+  const read = () => {
+    const header = dock.host.querySelector('[data-seat-head="dock"]')!;
+    return {
+      role: dock.host.querySelector('[data-role-host="dock"]')!.getAttribute("data-role"),
+      mark: header.querySelector("[data-role-mark]")!.getAttribute("data-role-mark"),
+      avatar: header.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar"),
+      title: header.querySelector(".font-semibold")!.textContent,
+    };
+  };
+  dock.open("legatus:install-1");
+  await settle();
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", avatar: "legatus", title: "Legatus" });
+  dock.open("atlas");
+  await settle();
+  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", avatar: "orchestrator", title: "Orchestrator" });
+});
+
 test("the Legatus seat wears its own title and mark, draws its lines under the header and its column, and «Needs you» pressed anywhere opens that column", async () => {
   resetDecisionSurfacesForTests();
   incumbentStatus = incumbent();
@@ -2235,7 +2254,10 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   const head = host.querySelector("[data-seat-head]")!;
   expect(head.querySelector(".seat-title strong")!.textContent).toBe("Legatus");
   expect(head.querySelector(".seat-title .proj")).toBeNull();
-  expect(head.querySelector("[data-legatus-mark]")).not.toBeNull();
+  /* Its mark is Legatus's own costume and frame role, never the orchestrator's headset (slice 14a). */
+  expect(head.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+  expect(head.querySelector("[data-role-mark]")!.getAttribute("data-role-mark")).toBe("legatus");
+  expect(head.querySelector('[data-role-avatar="orchestrator"]')).toBeNull();
   expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
   /* The header's facts row counts the machine's workers in the project limit chip's place. */
   expect(head.querySelector("[data-orchestrator-identity] [data-test-legatus-workers]")).not.toBeNull();

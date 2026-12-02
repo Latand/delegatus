@@ -4,7 +4,7 @@ import type { TFunction } from "@/lib/i18n";
 import { drawnLaneMovement, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
-import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatRole, type FrameRole } from "@/lib/roleFrames";
 
 import { attentionEntryProject, type MobileAttentionEntry } from "./attentionQueue";
 import { cleanTitle } from "../utils";
@@ -92,11 +92,11 @@ export function needsYouCounts(queue: readonly MobileAttentionEntry[]): Map<stri
 /**
  * Which kind of agent waits behind a row, from the authorities the role
  * frames already read (`conversationFrameRole`): an orchestrator's question is
- * the seat's, a conversation wears its pipeline stage's role or its spawn
+ * the seat's (Legatus's on its own project), a conversation wears its pipeline stage's role or its spawn
  * role, and a parked lane wears the role of the stage it stopped on.
  */
 export function needsYouEntryRole(entry: MobileAttentionEntry, pipelines: readonly Pipeline[]): FrameRole {
-  if (entry.kind === "update") return "orchestrator";
+  if (entry.kind === "update") return seatRole(entry.decision.project);
   /* A review waits on its task; no agent stands behind the row. */
   if (entry.kind === "prototype" || entry.kind === "secret-request") return "neutral";
   if (entry.kind === "pipeline") {
@@ -106,7 +106,7 @@ export function needsYouEntryRole(entry: MobileAttentionEntry, pipelines: readon
     return conversationFrameRole({ stage: stageRole(stage) });
   }
   const { file, reason } = entry.item;
-  if (reason.kind === "decision") return "orchestrator";
+  if (reason.kind === "decision") return seatRole(entry.item.project);
   return conversationFrameRole({ stage: stageRole(stagePosition(pipelines, file.path)?.stage ?? null), file });
 }
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Landmark, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
+import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
@@ -22,6 +22,7 @@ import {
   ORCHESTRATOR_SYSTEM_PROMPT,
 } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import type { FileEntry } from "@/lib/types";
@@ -524,6 +525,8 @@ export function OrchestratorPanel({
   /* A press on «Needs you» anywhere opens the Legatus column on its first tab. */
   const needsNonce = useLegatusNeedsRequest();
   const isLegatus = Boolean(legatus);
+  /* The seat's role and name follow its project: Legatus's own seat is Legatus, in the dock too. */
+  const role = seatRole(project);
   useEffect(() => {
     /* eslint-disable-next-line react-hooks/set-state-in-effect -- a press on «Needs you» elsewhere opens this column once */
     if (isLegatus && takeLegatusNeedsRequest()) openDecisions();
@@ -562,7 +565,7 @@ export function OrchestratorPanel({
       data-orchestrator-state={state.kind}
       data-orchestrator-mode={rotating ? "rotate" : "default"}
       aria-label={t("orchPanel.regionAria", { project: projectName })}
-      {...(variant === "dock" ? { "data-role-host": "dock", "data-role": "orchestrator" } : {})}
+      {...(variant === "dock" ? { "data-role-host": "dock", "data-role": role } : {})}
     >
       {variant === "seat" && collapsed && placement === "side" ? (
         /* Side, collapsed: a 44 px rail, one button whose dots keep the state
@@ -587,20 +590,21 @@ export function OrchestratorPanel({
         </button>
       ) : variant === "seat" ? (
         <header className="seat-head" data-seat-head={collapsed ? "strip" : "full"}>
-          <RoleFrameMark role={legatus ? "legatus" : "orchestrator"} />
+          <RoleFrameMark role={role} />
           {/* docs/design/ghost-seat.md §6.5: while the seat's parallel self
               runs, the avatar gains its outline twin and a chip beside the
               state points at the block in the feed. The avatar is Delegatus
-              in the orchestrator's headset (docs/design/role-avatars.md); the
-              engine and model keep their chips in the incumbent row. */}
+              in the orchestrator's headset (docs/design/role-avatars.md), or
+              in Legatus's crested helmet on Legatus's seat; the engine and
+              model keep their chips in the incumbent row. */}
           <span className="relative inline-flex shrink-0">
-            {legatus
-              ? <span data-legatus-mark="" className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full bg-accent-soft text-accent"><Landmark className="h-4 w-4" aria-hidden /></span>
+            {role === "legatus"
+              ? <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={26} /></span>
               : <RoleAvatar role="orchestrator" size={26} />}
             {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
           </span>
           <span className="seat-title">
-            <strong>{legatus ? t("legatus.title") : t("orchPanel.title")}</strong>
+            <strong>{t(seatTitleKey(project))}</strong>
             {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
             <StateBadge state={state} file={file} word />
             {liveDeputy && !collapsed ? <SeatDeputyChip deputy={liveDeputy} /> : null}
@@ -692,13 +696,13 @@ export function OrchestratorPanel({
         </header>
       ) : (
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3" data-seat-head="dock">
-        <RoleFrameMark role="orchestrator" />
+        <RoleFrameMark role={role} />
         <span className="relative inline-flex shrink-0">
-          <RoleAvatar role="orchestrator" size={28} />
+          <RoleAvatar role={role} size={28} />
           {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={28} /> : null}
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-body font-semibold text-primary">{t("orchPanel.title")}</span>
+          <span className="truncate text-body font-semibold text-primary">{t(seatTitleKey(project))}</span>
           <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
         </span>
         {liveDeputy ? <SeatDeputyChip deputy={liveDeputy} /> : null}

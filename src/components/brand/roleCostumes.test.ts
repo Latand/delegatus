@@ -15,10 +15,9 @@ import { costumeSvg } from "./roleCostumes";
 describe("role costumes", () => {
   test("every id in ROLE_IDS and the agent with no role resolves to a drawing", () => {
     expect([...FRAME_ROLES]).toEqual([...ROLE_IDS, "neutral"]);
-    const costumed = FRAME_ROLES.filter(role => role !== "legatus");
-    const drawings = costumed.map(role => costumeSvg(role));
-    expect(new Set(drawings).size).toBe(costumed.length);
-    expect(costumeSvg("legatus")).toBe(costumeSvg("neutral"));
+    const drawings = FRAME_ROLES.map(role => costumeSvg(role));
+    /* Legatus wears its own drawing now (slice 14a): no two roles share one. */
+    expect(new Set(drawings).size).toBe(FRAME_ROLES.length);
     for (const svg of drawings) {
       expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">')).toBe(true);
       expect(svg.endsWith("</svg>")).toBe(true);
@@ -60,7 +59,37 @@ describe("role costumes", () => {
     expect(agent).toContain('fill="#FFFFFF" d="M23.5 45.4H40.5L32 61Z"');
     expect(agent).toContain('M25.2 44.2 31 47.2 25.2 50.4Z');
     /* Every costumed role keeps the clear glasses (the reviewer's loupe replaces its right lens). */
-    for (const role of ROLE_IDS.filter(role => role !== "legatus")) expect(costumeSvg(role)).toContain('<g fill="#FBEBDD" stroke="#231B1C" stroke-width="3.6"');
+    for (const role of ROLE_IDS) expect(costumeSvg(role)).toContain('<g fill="#FBEBDD" stroke="#231B1C" stroke-width="3.6"');
+  });
+
+  test("Legatus wears a Roman legate's crested helmet over the mark, covering the hair", async () => {
+    const svg = costumeSvg("legatus");
+    /* The same character: the red body, the cream belly, the clear glasses with both pupils. */
+    expect(svg).toContain('fill="#E0392B" d="M32 7C18 7');
+    expect(svg).toContain('cx="32" cy="54" rx="15" ry="11" fill="#F7DCC6"');
+    expect(svg).toContain('<circle cx="22" cy="31" r="2.3"');
+    expect(svg).toContain('<circle cx="42" cy="31" r="2.3"');
+    /* One costume layer over a hidden head of hair: neither the swept hair nor its trimmed copy is drawn. */
+    expect(svg).not.toContain('fill="#7B6D68"');
+    /* Read the pixels at the 64 grid: steel at the bowl's side, gold on the brow band, the red crest above the crown, the helmet's red-free cheek guards. */
+    const scale = 4;
+    const { data, info } = await sharp(Buffer.from(costumeSvg("legatus", "dark")), { density: 72 * scale }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const at = (x: number, y: number) => {
+      const index = (Math.round(y * scale) * info.width + Math.round(x * scale)) * info.channels;
+      return [data[index]!, data[index + 1]!, data[index + 2]!, data[index + 3]!];
+    };
+    const near = (pixel: number[], hex: string) => {
+      const target = [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16));
+      return pixel[3]! > 240 && target.every((value, channel) => Math.abs(value - pixel[channel]!) <= 6);
+    };
+    expect(near(at(16, 13.5), "#C3CDD9")).toBe(true); // the bowl
+    expect(near(at(11.6, 26), "#C3CDD9")).toBe(true); // the left cheek guard
+    expect(near(at(52.2, 26), "#C3CDD9")).toBe(true); // the right cheek guard
+    expect(near(at(32, 18.4), "#F2B530")).toBe(true); // the brow band
+    expect(near(at(40, 6.6), "#E11D2E")).toBe(true); // the crest
+    expect(near(at(50, 8), "#E11D2E")).toBe(true); // the crest's sweep above the bowl
+    /* The crest stands above the bowl: nothing of the helmet is drawn over the top left of the canvas, so the crest is the silhouette's top. */
+    expect(at(14, 6)[3]).toBe(0);
   });
 
   test("all ink sits inside x 3–61, y 2–62 of the 64 grid, so the keyline never meets the edge", async () => {

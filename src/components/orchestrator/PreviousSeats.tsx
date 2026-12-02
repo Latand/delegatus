@@ -8,6 +8,7 @@ import { EngineMark } from "@/components/EngineMark";
 import { KanbanPopover } from "@/components/kanban/kanbanMenus";
 import { MobileSheetRow } from "@/components/mobile/MobileSheet";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
+import { seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import type { OrchestratorSeatStatus } from "./seatState";
@@ -414,7 +415,7 @@ export function MobilePreviousSeatsScreen({ status, currentEngine = null, onBack
     <div className="flex flex-col" data-mobile-previous-list="">
       {/* Back to the seat sheet, named for it: «Current» here would read as
           a link to the live seat, which the list itself carries. */}
-      {back(t("orchPanel.title"), onBack)}
+      {back(t(seatTitleKey(status?.seat?.project ?? status?.pending?.project)), onBack)}
       {current.length ? (
         <>
           <p className="pb-1 pt-2 text-label font-semibold text-muted">{t("orchPanel.seatCurrent")}</p>

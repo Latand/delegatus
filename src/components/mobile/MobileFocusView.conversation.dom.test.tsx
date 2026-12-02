@@ -84,7 +84,8 @@ const OVERRIDES: Record<string, unknown> = {
     const body = url.startsWith("/api/orchestrator/seat/status") ? incumbentBody
       : url.startsWith("/api/orchestrator/seat") ? seatBody
         : {};
-    return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    /* The seat read also reads its revision header (#4545), so the double carries headers. */
+    return { ok: true, status: 200, headers: new Headers(), json: async () => body, text: async () => JSON.stringify(body) };
   }) as unknown as typeof fetch,
 };
 /** The project's seat, as `GET /api/orchestrator/seat` answers it. */
@@ -727,6 +728,7 @@ test("the seat's conversation names the role without the account tag, asks what 
   try {
     await mountSeatConversation();
     expect(barTitle()).toBe("Orchestrator");
+    expect(bar().querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("orchestrator");
     expect(dom.document.querySelector("[data-mobile2-chat-account]")).toBeNull();
     const field = dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
     expect(field.getAttribute("placeholder")).toBe("what should get done in atlas?");
@@ -738,6 +740,29 @@ test("the seat's conversation names the role without the account tag, asks what 
   } finally {
     resetPrototypeReviewStoreForTests();
   }
+});
+
+test("Legatus's own seat conversation is named and drawn as Legatus on the phone, never as the orchestrator", async () => {
+  const seatFile = entry({ path: "/legatus.jsonl", title: "Watch every seat", conversationId: "conv-legatus", activity: "idle", project: "legatus:install-1", mtime: Math.floor(Date.now() / 1000) - 30 });
+  seatBody = {
+    seat: {
+      project: "legatus:install-1", seatEpoch: 1, conversationId: "conv-legatus", path: seatFile.path,
+      mandate: "Coordinate the seats.", promptVersion: 3, predecessorConversationId: null, state: "active",
+      intent: { clientRequestId: "legatus-req-1", mode: "spawn", launchId: null, error: null },
+      designatedAt: "2026-09-01T10:00:00.000Z", activatedAt: "2026-09-01T10:00:02.000Z",
+    },
+    pending: null,
+    exists: true,
+  };
+  const { host } = browser();
+  const nav = createMobileNav(host);
+  detach = nav.attach();
+  mount(nav, [seatFile, sibling], seatFile.path);
+  await settle();
+  await settle();
+  expect(barTitle()).toBe("Legatus");
+  expect(bar().querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+  expect(dom.document.querySelector('[data-role-host="phone"]')!.getAttribute("data-role")).toBe("legatus");
 });
 
 test("a conversation that is not the seat keeps its own title and account tag", async () => {

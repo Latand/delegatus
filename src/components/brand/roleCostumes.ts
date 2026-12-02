@@ -165,12 +165,23 @@ const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator" | "legatus">, Costu
   },
 };
 
+/* Legatus, the operator's deputy over every seat (docs/design/legatus/build-plan.md,
+   slice 14a): a Roman legate's helmet. A steel bowl with cheek guards at the
+   temples, a gold brow band, and a red crest standing on a gold holder. */
+const LEGATUS_HELMET = "M9 21C8.6 19.4 9.8 18 11.4 17.6C12.2 11.4 20.5 7.6 32 7.6S51.8 11.4 52.6 17.6C54.2 18 55.4 19.4 55 21L54.6 27C54.4 30.4 53 33 51.2 33.4C50.2 33.6 49.6 32.8 49.6 31.6V21H14.4V31.6C14.4 32.8 13.8 33.6 12.8 33.4C11 33 9.6 30.4 9.4 27Z";
+const LEGATUS_COSTUME: Costume = {
+  hair: "none",
+  front: `<clipPath id="g"><path d="${LEGATUS_HELMET}"/></clipPath><path d="${LEGATUS_HELMET}" fill="#C3CDD9"/>`
+    + `<path clip-path="url(#g)" d="M4 17.6C16 15.4 48 15.4 60 17.6V22H4Z" fill="#F2B530"/><path d="${LEGATUS_HELMET}" fill="none" ${OUT}/>`
+    + `<path d="M22 12C22.5 5.8 30.5 3.4 39 3.4C46.5 3.4 53.8 4.6 59.6 7.4C58.6 11 55.6 13.8 51.6 14.8C47.8 12.2 42.4 11.2 37.6 11.6C32.2 12 26.6 12.6 22 12Z" fill="#E11D2E" ${OUT}/>`,
+};
+
 /* The curator shares the cleaner's drawing; only the cap fabric changes to
    lime, between the approved amber and green caps (operator, 2026-10-12). */
 const CURATOR_CAP = "#84CC16";
 const COSTUMES: Record<FrameRole, Costume> = {
   ...APPROVED_COSTUMES,
-  legatus: NEUTRAL_COSTUME,
+  legatus: LEGATUS_COSTUME,
   curator: {
     ...APPROVED_COSTUMES.cleaner,
     front: APPROVED_COSTUMES.cleaner.front?.replaceAll(/fill="#(?:F472B6|DB2777)"/g, `fill="${CURATOR_CAP}"`),

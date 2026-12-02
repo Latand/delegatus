@@ -32,6 +32,8 @@ import { suggestTaskIcon } from "@/lib/tasks/taskIconSuggest";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { runtimeScope } from "@/lib/runtime/contracts";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
+import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { DEFAULT_ROLE_FRAME } from "@/lib/roleFrames";
 
 /*
  * The phone's browser evidence driver: the real Viewer at phone width, in
@@ -8386,6 +8388,103 @@ browserTest("task chip: the phone task screen's Ask button attaches the task and
   fs.writeFileSync(path.join(EVIDENCE_CHIP, "phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
   if (failures.length) throw new Error(failures.join("\n"));
 }, 180_000);
+
+describe("Legatus identity on the phone (slice 14a)", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 14a, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal` at
+   * 390 px, uk, light and dark: the switcher's Legatus row (its helmet at
+   * 18 px), the Legatus screen's seat card (26 px) and Legatus's own
+   * conversation opened from that card, whose bar says «Легат» and draws the
+   * helmet where a project seat draws the headset. Each frame is read first.
+   *
+   *     LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Legatus identity on the phone"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/phone/` with `readings-phone.json`.
+   */
+  browserTest("the switcher row, the seat card and Legatus's own conversation say «Легат» and wear the helmet", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity", "phone");
+    const bundle = path.resolve(".artifacts/legatus-identity-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const marks = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} img[data-role-avatar]`)].map((image) => {
+      const box = image.getBoundingClientRect();
+      return { role: image.getAttribute("data-role-avatar"), size: Math.round(box.height), dark: getComputedStyle(image).content.startsWith("url(") };
+    }), scope);
+    try {
+      for (const theme of ["light", "dark"] as const) {
+        const base = `390-uk-${theme}`;
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: "uk-UA" });
+        try {
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", "uk"); } catch {}`);
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2`);
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+
+          /* The switcher's Legatus row: the helmet at the row icon's 18 px, the label whole. */
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          const row = { marks: await marks(page, "[data-mobile2-legatus]"), ...(await page.evaluate(() => {
+            const row = document.querySelector("[data-mobile2-legatus]") as HTMLElement;
+            return { text: row.textContent ?? "", height: Math.round(row.getBoundingClientRect().height), landmark: row.querySelectorAll("svg.lucide-landmark").length };
+          })) };
+          readings[`${base}-sheet`] = row;
+          if (row.marks.length !== 1 || row.marks[0]!.role !== "legatus" || row.marks[0]!.size !== 18) fail("sheet", `the row's mark ${JSON.stringify(row.marks)}`);
+          if (!row.text.includes("Легат") || row.height < 44 || row.landmark) fail("sheet", `the row ${JSON.stringify(row)}`);
+          await page.screenshot({ path: path.join(out, `${base}-sheet.png`) });
+
+          /* The Legatus screen: its seat card leads with the helmet at 26 px. */
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          const card = { marks: await marks(page, "[data-mobile2-seat-card] [data-legatus-mark]"), title: await page.evaluate(() => document.querySelector("[data-mobile2-seat-card]")?.textContent?.includes("Легат") ?? false) };
+          readings[`${base}-screen`] = card;
+          if (card.marks.length !== 1 || card.marks[0]!.role !== "legatus" || card.marks[0]!.size !== 26 || !card.title) fail("screen", `the seat card ${JSON.stringify(card)}`);
+          await page.screenshot({ path: path.join(out, `${base}-screen.png`) });
+
+          /* Legatus's own conversation, opened from its card. */
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction(() => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === "Легат", undefined, { timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(700);
+          const conversation = { marks: await marks(page, "[data-mobile2-bar]"), ...(await page.evaluate(() => {
+            const title = document.querySelector("[data-mobile2-title-text]");
+            const range = document.createRange();
+            if (title) range.selectNodeContents(title);
+            return {
+              title: title?.textContent?.trim() ?? null,
+              titleCut: title ? Math.round((range.getBoundingClientRect().width - title.getBoundingClientRect().width) * 10) / 10 : null,
+              host: document.querySelector('[data-role-host="phone"]')?.getAttribute("data-role") ?? null,
+              orchestratorWords: (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes("Оркестратор"),
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          })) };
+          readings[`${base}-conversation`] = { ...conversation, pageErrors };
+          if (conversation.title !== "Легат" || conversation.host !== "legatus" || conversation.orchestratorWords) fail("conversation", `the bar ${JSON.stringify(conversation)}`);
+          if (conversation.marks.length !== 1 || conversation.marks[0]!.role !== "legatus" || conversation.marks[0]!.size !== 26) fail("conversation", `the bar's mark ${JSON.stringify(conversation.marks)}`);
+          if ((conversation.titleCut ?? 0) > 0.5 || conversation.sideways > 0) fail("conversation", `cut or sideways ${JSON.stringify(conversation)}`);
+          const allMarks = [...row.marks, ...card.marks, ...conversation.marks];
+          if (allMarks.some((mark) => mark.dark !== (theme === "dark"))) fail("theme", `the ${theme} theme draws the wrong picture ${JSON.stringify(allMarks)}`);
+          if (pageErrors.length) fail("page", pageErrors.join("; "));
+          await page.screenshot({ path: path.join(out, `${base}-conversation.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});
 
 describe("Legatus screen on the phone", () => {
   /*

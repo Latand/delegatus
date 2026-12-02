@@ -111,6 +111,21 @@ test("each row's role: the spawn role, the orchestrator for a question in the re
   expect(roles[`/beta:waiting:${NOW - 1_000}`]).toBe("neutral");
 });
 
+test("a question from Legatus's own seat wears Legatus, and a project seat's keeps the orchestrator", () => {
+  const legatusSeat = file("/legatus-seat", "legatus:install-a", {
+    bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }],
+    bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" },
+  } as Partial<FileEntry>);
+  const queue = buildNeedsYouQueue([...FILES, legatusSeat], PIPELINES, NOW, []);
+  const roleOf = (id: string) => needsYouEntryRole(queue.find((entry) => entry.id === id)!, PIPELINES);
+  expect(roleOf("ask-legatus")).toBe("legatus");
+  expect(roleOf("ask-1")).toBe("orchestrator");
+  /* An update a seat wrote: its project names the seat. */
+  const update = (project: string) => ({ kind: "update", id: `auto-update:${project}`, decision: { project } }) as unknown as Parameters<typeof needsYouEntryRole>[0];
+  expect(needsYouEntryRole(update("legatus:install-a"), PIPELINES)).toBe("legatus");
+  expect(needsYouEntryRole(update("alpha"), PIPELINES)).toBe("orchestrator");
+});
+
 test("«Dismiss» names exactly what the row drew: a report by seq, a conversation by its reason, a lane by its movement", () => {
   const byId = new Map(QUEUE.map((entry) => [entry.id, entry] as const));
   expect(needsYouSubject(byId.get("ask-2")!)).toEqual({ kind: "report", seq: 22 });
