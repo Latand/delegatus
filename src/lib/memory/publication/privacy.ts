@@ -14,8 +14,10 @@ import { readProjectCatalog } from "@/lib/scanner/projectCatalogStore";
 import { lastScannedProjectCatalog } from "@/lib/scanner/scanCache";
 import { projectKeysIn } from "@/lib/transfer/projectKeys";
 import { roleRowsWithPrefix } from "../roleViewSource";
+import { machineRuleNamesProject } from "../roleProblems";
 import { rulePrivacyHints } from "../roleStore";
 import { ProfileError, type parseProfileTree } from "../localProfile/format";
+import { isCanonicalPublicManifest } from "./manifest";
 
 export type PrivateTree = ReturnType<typeof parseProfileTree>;
 export type Files = Map<string, string>;
@@ -31,9 +33,10 @@ export function publicationPrivacy(tree: PrivateTree, privateRemotes: string[] =
   };
   add(tree.profile.name, readSelf()?.label, os.hostname());
   for (const remote of privateRemotes) repository(remote);
-  for (const entry of readProjectCatalog().files.values()) {
-    add(entry.project, entry.projectName);
-    repository(entry.projectRoot);
+  for (const entry of readProjectCatalog().records().values()) {
+    if (typeof entry.project === "string") add(entry.project);
+    if (typeof entry.projectName === "string") add(entry.projectName);
+    if (typeof entry.projectRoot === "string") repository(entry.projectRoot);
   }
   for (const [key, entry] of Object.entries(tree.profile.projects)) add(key, entry.name);
   for (const [key, remote] of Object.entries(recordedProjectRemotes({ strict: true }))) { add(key); repository(remote); }
@@ -62,7 +65,13 @@ export function publicationPrivacy(tree: PrivateTree, privateRemotes: string[] =
     if (row.hints?.length) hinted.add(row.id);
   }
   const fingerprint = sha256(JSON.stringify([[...labels].sort(), [...why].sort(), [...rules].map(([s, ids]) => [s, [...ids].sort()]).sort(), [...hinted].sort()]));
-  return { labels, why, rules, hinted, fingerprint };
+  const terms = new Map<string, { normalized: string; compact: string; literalCompact: string }>();
+  for (const term of [...labels, ...why, ...rules.keys()]) {
+    const decoded = canonicalSensitiveText(term, true);
+    const normalized = (decoded.error ? term : decoded.text).normalize("NFKC");
+    terms.set(term, { normalized, compact: compactSensitiveText(normalized), literalCompact: compactSensitiveText(term) });
+  }
+  return { labels, why, rules, hinted, terms, fingerprint };
 }
 export type Privacy = ReturnType<typeof publicationPrivacy>;
 
@@ -74,15 +83,18 @@ export function privateReason(text: string, source: RuleSource | WrittenOriginal
   if (canonical.error) return "invalid_text";
   const normalized = canonical.text.normalize("NFKC");
   const compact = compactSensitiveText(normalized);
+  const literalCompact = compactSensitiveText(text);
   const contains = (term: string) => {
-    const needle = compactSensitiveText(term);
-    return needle ? compact.includes(needle) : normalized.includes(term);
+    if (text.includes(term)) return true;
+    const needle = privacy.terms.get(term)!;
+    if (needle.literalCompact && (literalCompact.includes(needle.literalCompact) || compact.includes(needle.literalCompact))) return true;
+    return needle.compact ? compact.includes(needle.compact) : !!needle.normalized && normalized.includes(needle.normalized);
   };
   const [hint] = rulePrivacyHints(normalized);
   if (hint) return hint;
   if (/\b\S+@\S+\b/u.test(normalized)) return "email_address";
   if (/(?:\/(?:home|Users)\/|[A-Z]:\\Users\\)/iu.test(normalized)) return "home_path";
-  if (projectKeysIn(normalized.toLowerCase()).length) return "project_key";
+  if (projectKeysIn(normalized.toLowerCase().replaceAll("_", " ")).length) return "project_key";
   for (const name of privacy.labels) if (contains(name)) return "project_identity";
   for (const reason of privacy.why) if (contains(reason)) return "private_reason";
   for (const [rule, ids] of privacy.rules) {
@@ -91,10 +103,15 @@ export function privateReason(text: string, source: RuleSource | WrittenOriginal
       if (!("prefix" in source) && text === rule) continue;
       if ("prefix" in source && text === source.prefix + rule + "\n") {
         // The first match must start at the body, including in the compact view.
-        const needle = compactSensitiveText(rule);
-        const atBody = needle ? compact.indexOf(needle) === compactSensitiveText(source.prefix).length
-          : normalized.indexOf(rule) === source.prefix.length;
-        if (atBody) continue;
+        const needle = privacy.terms.get(rule)!;
+        const prefixLength = compactSensitiveText(source.prefix).length;
+        const atBody = needle.compact ? compact.indexOf(needle.compact) === prefixLength
+          : normalized.indexOf(needle.normalized) === source.prefix.length;
+        const literalInHeader = needle.literalCompact && [compact, literalCompact].some(view => {
+          const index = view.indexOf(needle.literalCompact);
+          return index >= 0 && index < prefixLength;
+        });
+        if (atBody && !literalInHeader) continue;
       }
     }
     return "stored_rule";
@@ -125,19 +142,36 @@ export async function writtenGate(files: Files, privacy: Privacy, originals: Map
     // Profile checks below enforce every stored text, including each scoped original.
     // Also supply the general CLI with all values that have no permitted occurrence.
     const bodies = new Set([...originals.values()].map(source => source.rule));
-    const known = [...privacy.labels, ...privacy.why, ...[...privacy.rules.keys()].filter(rule => !bodies.has(rule))];
-    await writeFile(values, known.map(value => JSON.stringify({ value })).join("\n"), { mode: 0o600 });
+    const privateTexts = [...privacy.why, ...[...privacy.rules.keys()].filter(rule => !bodies.has(rule))];
+    const writeValues = (file: string, terms: string[]) =>
+      writeFile(file, terms.map(value => JSON.stringify({ value })).join("\n"), { mode: 0o600 });
+    await writeValues(values, [...privacy.labels, ...privateTexts]);
+    const paths: string[] = [];
+    const batches: { batch: string[]; valuesFile: string }[] = [];
     for (const [file, bytes] of files) {
       const absolute = path.join(tree, file);
       await mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
       await writeFile(absolute, bytes, { mode: 0o600 });
-      const reason = privateReason(await readFile(absolute, "utf8"), originals.get(file), privacy)
-        ?? privateReason(file, undefined, privacy);
+      const written = await readFile(absolute, "utf8");
+      const check = (scope: Privacy) => privateReason(written, originals.get(file), scope) ?? privateReason(file, undefined, scope);
+      let reason: string | null = check(privacy);
+      if (reason === "project_identity" && file === "profile.json" && isCanonicalPublicManifest(written)) {
+        // The fixed path and schema can spell a repository name. Scope this exception
+        // to these exact bytes. Machine fingerprints and private texts still apply.
+        reason = check({ ...privacy, labels: new Set() });
+        const valuesFile = path.join(scratch, "manifest-values.jsonl");
+        await writeValues(valuesFile, privateTexts);
+        batches.push({ batch: [file], valuesFile });
+      } else {
+        paths.push(file);
+      }
+      if (!reason && file.startsWith("machine/") && machineRuleNamesProject(written)) reason = "LESSON_WRONG_LEVEL";
       if (reason) rejected.set(file, reason);
     }
-    const paths = [...files.keys()];
     for (let offset = 0; offset < paths.length; offset += 128) {
-      const batch = paths.slice(offset, offset + 128);
+      batches.push({ batch: paths.slice(offset, offset + 128), valuesFile: values });
+    }
+    for (const { batch, valuesFile } of batches) {
       try {
         const gate = path.resolve("scripts/privacy-publication-gate.ts");
         const bun = process.versions.bun ? process.execPath : process.env.LLV_BUN_EXECUTABLE || "bun";
@@ -146,7 +180,7 @@ export async function writtenGate(files: Files, privacy: Privacy, originals: Map
             cwd: scratch, timeout: 45_000, maxBuffer: 1024 * 1024, encoding: "utf8",
             env: { NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TMPDIR: scratch, HOME: scratch,
               LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: fingerprints,
-              LLV_PRIVACY_KNOWN_VALUES_FORMAT: "jsonl", LLV_PRIVACY_KNOWN_VALUES_FILE: values },
+              LLV_PRIVACY_KNOWN_VALUES_FORMAT: "jsonl", LLV_PRIVACY_KNOWN_VALUES_FILE: valuesFile },
           });
         if (stdout.trim() !== "PRIVACY GATE: PASS") throw new Error();
       } catch (error) {

@@ -17,6 +17,7 @@ import type { JsonCaller } from "../profileModel";
 import { ProfileError } from "../localProfile/format";
 import { publicationSource } from "../localProfile/service";
 import { cleanRules, defaultLevels, gateReview, levels, publicFiles, reviewRow } from "./cleaner";
+import { publicLicense, publicManifest } from "./manifest";
 import { checkTarget, destination, emitPublicTree, type OutputPorts, type Target } from "./output";
 import { fingerprintFile, publicationPrivacy, sha256 } from "./privacy";
 
@@ -24,9 +25,8 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const token = z.string().regex(/^[a-f0-9]{32}$/u);
 const targetSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("file") }).strict(),
   z.object({ kind: z.literal("repository"), url: z.string().min(1).max(2048) }).strict()]);
-const license = z.enum(["CC0-1.0", "CC-BY-4.0", "MIT", "Apache-2.0"]);
 export const actionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("clean"), levels: z.array(levels).max(4).default(defaultLevels), target: targetSchema, license }).strict(),
+  z.object({ action: z.literal("clean"), levels: z.array(levels).max(4).default(defaultLevels), target: targetSchema, license: publicLicense }).strict(),
   z.object({ action: z.literal("drop"), review: token, hash: digest, ids: z.array(z.string().regex(/^r_[a-f0-9]{16}$/u)).min(1).max(2048) }).strict(),
   z.object({ action: z.literal("publish"), review: token, hash: digest }).strict(),
   z.object({ action: z.literal("stop") }).strict(),
@@ -128,8 +128,7 @@ export async function publicationAction(action: z.infer<typeof actionSchema>, po
     if (action.action === "clean") {
       await checkTarget(action.target, snapshot.binding.privateRemotes, ports.request);
       const at = (ports.now?.() ?? new Date()).toISOString();
-      const { format, version, language } = snapshot.tree.profile;
-      const manifest = JSON.stringify({ format, version, visibility: "public", language, license: action.license, published: at.slice(0, 7) }, null, 2) + "\n";
+      const manifest = publicManifest(snapshot.tree.profile.language, action.license, at.slice(0, 7));
       const rows = await cleanRules(snapshot.tree, snapshot.privacy, action.levels, snapshot.binding.excluded, ports.model, authorize);
       await gateReview(rows, manifest, snapshot.privacy);
       await authorize();
@@ -171,6 +170,6 @@ export async function publicationAction(action: z.infer<typeof actionSchema>, po
 export async function publicationStatus() {
   const binding = await publicationSource();
   const state = await load(statePath("profiles", binding.profileId + ".publication.json"));
-  return { stopped: state.stopped, defaultLevels, licenses: license.options, review: state.draft ? preview(state.draft, state) : null,
+  return { stopped: state.stopped, defaultLevels, licenses: publicLicense.options, review: state.draft ? preview(state.draft, state) : null,
     publications: state.published.map(({ target, commit, at }) => ({ target, commit, at })) };
 }

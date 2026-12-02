@@ -4,11 +4,13 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { recordProjectRemote } from "@/lib/projects/aliases";
+import { readProjectCatalog, seedProjectCatalogForTests } from "@/lib/scanner/projectCatalogStore";
 import { inProfileInstall } from "../localProfile/install.fixture";
 import { createProfile, publicationSource, setExclusion } from "../localProfile/service";
 import type { JsonCaller } from "../profileModel";
 import { roleMemoryCollection } from "../roleStore";
 import type { RoleMemoryRule } from "../roleTypes";
+import { swarmRuleId } from "../swarmPack";
 import { defaultLevels, publicFiles, publicRule, reviewOriginals, type ReviewRow } from "./cleaner";
 import { checkTarget } from "./output";
 import { publicationPrivacy, writtenGate } from "./privacy";
@@ -90,6 +92,79 @@ test("numbered model output loses each private row and the written gate refuses 
   const modified = await writtenGate(new Map([[original.file, original.bytes + rows[7].rule]]), privacy, originals);
   expect(modified.get(original.file)).toBe("stored_rule");
   expect([...failures.keys()].sort()).toEqual([...controls.keys()].sort());
+}), 60_000);
+
+test("review and independent rule files reject encoded reasons, emphasized keys, retained names and project-specific moves", () => inProfileInstall(async () => {
+  const hidden = { ...sample(99, "project:" + project), why: "Measure the ochre%20sample first." };
+  const kept = { ...sample(20), rule: "Place the teal%20sample last." };
+  const unknownKey = "dir-" + "4".repeat(32);
+  const rootName = "speckled-spindle";
+  const projectName = "Amber bobbin";
+  const cases = [
+    { text: "Check again. " + hidden.why, reason: "private_reason" },
+    { text: "Check again. " + decodeURIComponent(hidden.why), reason: "private_reason" },
+    { text: `Check _${unknownKey}_ again.`, reason: "project_key" },
+    { text: `Check the ${rootName} trays.`, reason: "project_identity" },
+    { text: `Check the ${projectName} trays.`, reason: "project_identity" },
+    { text: "Follow the conventions in **this** project.", reason: "LESSON_WRONG_LEVEL" },
+  ].map((item, i) => ({ ...item, source: sample(i + 1) }));
+  await install([...cases.map(item => item.source), kept, hidden]);
+  seedProjectCatalogForTests({ files: { fixture: {
+    cwd: "/srv/fixtures/checkout", projectRoot: "/srv/fixtures/" + rootName, projectName,
+  } } });
+  expect(readProjectCatalog().files.size).toBe(0);
+  const ports = answer(row => {
+    const item = cases.find(item => item.source.rule === row.text);
+    if (!item) return keep(row);
+    return item.reason === "LESSON_WRONG_LEVEL" ? { text: item.text, target: "machine", disposition: "move" }
+      : { text: item.text, target: "builder", disposition: "rewrite" };
+  });
+  const preview = await (await publicationAction(clean, ports)).json();
+  expect(ports.observed.map(row => row.text).sort()).toEqual([kept.rule, ...cases.map(item => item.source.rule)].sort());
+  for (const { source, reason } of cases) {
+    expect(preview.rows.find((row: ReviewRow) => row.id === source.id)).toMatchObject({ disposition: "drop", after: null, publicText: null, reason });
+  }
+  const files = publicFiles(preview.rows, JSON.stringify(preview.manifest));
+  const keptRule = publicRule(preview.rows.find((row: ReviewRow) => row.id === kept.id))!;
+  expect([...files.keys()].sort()).toEqual(["profile.json", keptRule.file].sort());
+  expect(files.get(keptRule.file)).toBe(keptRule.prefix + kept.rule + "\n");
+
+  const { repo, head } = await publicationSource();
+  const privacy = publicationPrivacy(await repo.profileTree(head));
+  expect(privacy.labels.has(unknownKey)).toBe(false);
+  const controls = cases.map(({ text, reason }) => {
+    const machine = reason === "LESSON_WRONG_LEVEL";
+    const ruleId = swarmRuleId(machine ? "machine" : "builder", text);
+    const file = (machine ? "machine/" : "roles/builder/all-projects/") + ruleId + ".md";
+    return { file, bytes: `---\nid: ${ruleId}\n---\n${text}\n`, reason };
+  });
+  const controlFiles = new Map(controls.map(({ file, bytes }) => [file, bytes] as const));
+  controlFiles.set(keptRule.file, keptRule.bytes);
+  controlFiles.set("duplicate.md", keptRule.bytes);
+  const failures = await writtenGate(controlFiles, privacy, reviewOriginals(preview.rows));
+  expect(failures.has(keptRule.file)).toBe(false);
+  expect(failures.get("duplicate.md")).toBe("stored_rule");
+  for (const { file, reason } of controls) expect(failures.get(file)).toBe(reason);
+}), 60_000);
+
+test("a repository named profile permits the canonical manifest and refuses the same identity elsewhere", () => inProfileInstall(async () => {
+  const a = sample(1), b = sample(2);
+  await install([a, b]);
+  recordProjectRemote({ project: "repo-" + "3".repeat(32), canonicalRemote: "forge.invalid/fixtures/profile" });
+  const ports = answer(row => row.text === a.rule ? { text: "Inspect the profile trays.", target: "builder", disposition: "rewrite" } : keep(row));
+  const preview = await (await publicationAction(clean, ports)).json();
+  expect(preview.rows.find((row: ReviewRow) => row.id === a.id)).toMatchObject({ disposition: "drop", reason: "project_identity" });
+  expect(preview.changes.map((change: { after: { id: string } }) => change.after.id)).toEqual([b.id]);
+  const { repo, head } = await publicationSource();
+  const privacy = publicationPrivacy(await repo.profileTree(head));
+  const manifest = JSON.stringify(preview.manifest, null, 2) + "\n";
+  const failures = await writtenGate(new Map([["profile.json", manifest], ["copy.json", manifest],
+    ["control.md", "Inspect the profile trays.\n"]]), privacy, new Map());
+  expect(failures.has("profile.json")).toBe(false);
+  expect(failures.get("copy.json")).toBe("project_identity");
+  expect(failures.get("control.md")).toBe("project_identity");
+  const altered = JSON.stringify({ ...preview.manifest, name: "profile" }, null, 2) + "\n";
+  expect((await writtenGate(new Map([["profile.json", altered]]), privacy, new Map())).get("profile.json")).toBe("project_identity");
 }), 60_000);
 
 test("a Ukrainian review drops a project-specific machine move and retains the generic rule", () => inProfileInstall(async () => {
