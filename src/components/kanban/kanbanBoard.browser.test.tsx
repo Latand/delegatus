@@ -53020,9 +53020,13 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
           await settle(page, "a", 7);
           const ground = await page.locator("[data-xp-player=a] [data-xp-stage]").evaluate((node) => getComputedStyle(node).backgroundColor);
           if (ground.replace(/\s/g, "") !== "rgb(248,245,240)") failures.push(`question 1 ${at}: the stage's ground is ${ground}, not the light sunken surface`);
-          await page.locator("[data-xp-player=a]").scrollIntoViewIfNeeded();
+          await page.locator("[data-xp-band]").evaluate((node) => node.scrollIntoView({ block: "center" }));
           const issuesA = await page.evaluate(MEASURE) as string[];
-          await shot(page.locator("[data-xp-band]"), `q1-showA-slide7-${at}.png`);
+          /* The option's line sits on the band's top border: the frame takes 14 px above the band so it is whole. */
+          const band = (await page.locator("[data-xp-band]").boundingBox())!;
+          const top = Math.max(0, band.y - 14);
+          await page.screenshot({ path: path.join(out, `q1-showA-slide7-${at}.png`), clip: { x: Math.max(0, band.x - 2), y: top, width: band.width + 4, height: band.y + band.height - top + 2 } });
+          written.push(`q1-showA-slide7-${at}.png`);
           await page.evaluate("window.xp.openB()");
           await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
           await xp(page, "b", "go", 5);

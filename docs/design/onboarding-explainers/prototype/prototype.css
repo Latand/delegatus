@@ -110,17 +110,6 @@
 .xp-fill { animation-name: xp-fill; animation-timing-function: linear; animation-fill-mode: both; }
 @keyframes xp-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
 
-/* A running lane: the accent bar's light moves along it. */
-@media (prefers-reduced-motion: no-preference) {
-  .xp-running {
-    background-image: linear-gradient(90deg, transparent 0, color-mix(in srgb, var(--color-brand) 60%, transparent) 50%, transparent 100%);
-    background-size: 40px 100%;
-    background-repeat: no-repeat;
-    animation: xp-run 1.4s linear infinite;
-  }
-}
-@keyframes xp-run { from { background-position: -40px 0; } to { background-position: calc(100% + 40px) 0; } }
-
 /* The band's question line sits on its top border, so it adds no height to the step. */
 [data-xp-question-note] { position: absolute; top: -8px; left: 12px; padding: 0 4px; background: var(--color-card); }
 

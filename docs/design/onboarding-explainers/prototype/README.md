@@ -40,10 +40,13 @@ the report; the watch opening out of the tick.
   clip-path and `stroke-dashoffset`. Item kinds are the map's: `disc` (a
   character: the product's `RoleAvatar` in a dark disc, or the person; the
   orchestrator's watch bezel with its lavender arc; halo, away and off),
-  `square` (the board), `clock` (the tick), `watch`, `row` (a task row),
-  `bubble` (the composer), `chip`, `label`, `mark`, `switch`, `box` (the
-  previous choice), `lane` and `paper` with five bodies: question, catalog,
-  log, report and the answered record. A `morph` carries a box along a
+  `square` (the board), `clock` (the tick), `watch` (a dial with no word of
+  its own), `row` (a task row: Inbox, In progress, waiting on your answer or
+  done, and a timed change of its line), `bubble` (the composer), `chip`,
+  `label`, `mark`, `switch` (the product's knob in the card surface), `box`
+  (the previous choice) and `paper` with five bodies: question, catalog,
+  log, report and the answered record. A disc's name can leave at a time
+  (`nameUntil`) when a paper covers its disc. A `morph` carries a box along a
   quadratic arc with the film's tilt and opens it by clipping, so words never
   scale; folding back is the same in reverse. Lines are cubic curves with
   level ends and an open chevron about 85 % along; dashed links end in a dot
@@ -52,16 +55,19 @@ the report; the watch opening out of the tick.
   final picture at once.
 - `scenes.ts`: the storyboards of design §5 and §6 staged for the wide stage
   (the band's width, 646 px in the 1440 dialog) and the narrow one (334 px on
-  the phone and at 820). Every map part carries `data-xp-part` with its id
+  the phone and at 820). Question papers are fitted to their titles by a
+  generous estimate of the wrapped lines (8 px a character). Every map part carries `data-xp-part` with its id
   from design table 5.1; `PARTS` names the slide each first appears on.
 - `strings.ts`: every word in uk and en. Board, the role names, Tick, the
   board's columns, «Потрібні ви», «Звіти», the recommended pill, the two
-  switches and the answered record come from the product's own tables through
-  `t()`. Ukrainian strings join one-letter words to the next word and each
+  switches, the answered record and the card's «Потрібна ваша відповідь» come
+  from the product's own tables through `t()`. Ukrainian strings join one-letter words to the next word and each
   dash to the word before it with a no-break space.
 - `prototype.css`: the product's stylesheet with this directory as a second
   Tailwind source; the rules that hide the old picture; the stage's dark
   scope, ground rings, papers, riding dot, quiet and away looks.
+- `player.tsx` draws the segments ahead of the current one in the muted text
+  tone, at 3:1 or more against the band in both themes.
 
 Query string: `?scenario=orchestrator-first[&xstage=film|theme][&xshow=a|b][&xslide=n][&xauto=0]`.
 `xstage=theme` draws question 1's second option, the stage following the
@@ -120,7 +126,8 @@ slide frames. File names carry the show, slide, width, theme and language:
   A5's iris, A6's log turning into the report at 25, 50 and 75 %, A7's tone
   sweep);
 - `q1-show<A|B>-slide<n>-<width>-light-<lang>.png`: question 1's second
-  option on A7 and B5, at 1440 light uk and 390 light en;
+  option on A7 and B5, at 1440 light uk and 390 light en; the A7 frame takes
+  14 px above the band so the option's line on its top border is whole;
 - `show<A|B>-<width>-<theme>-<lang>.webm`: the show playing by itself from
   slide 1 to its end, at 1440 light uk and 390 dark uk;
 - `readings.json`: every file, every reading, every `/brand/schemes/`
@@ -170,13 +177,16 @@ be reported before any real frame is read.
   by the mid-movement frames and the videos.
 - A4's movement runs 4.6 s, not 4.1 s: the catalog paper unfolds (600 ms)
   before «Лампа» types into it, so the typing starts at 1.45 s.
-- The A1 composer bubble fades as the Request arrow draws; the arrow's riding
-  dot carries the request, so the bubble does not shrink into the dot.
+- The A1 composer bubble stays over the Request arrow in A1's final picture,
+  so the request's words are on screen; it fades as A2 starts.
 - The watch opens as an iris while it travels from the tick to its place
-  beside the log. On the 334 px stage the log takes the lower band over the
-  quiet builder and reviewer, and the watch sits on its left edge.
-- On the 334 px stage the «Поле пошуку» row is not drawn on A2 and A6, whose
-  papers open over the lower half that holds it; it stands again on A3–A5.
+  beside the log. On the 334 px stage the log opens in the lower band with
+  the watch on its left edge.
+- The «Поле пошуку» row is not drawn on A2, whose curves cross where it docks,
+  nor on the 334 px stage's A6, whose report covers it; it stands again on
+  A3–A5.
+- The narrow stage of Show A is 472 px for every slide, so its lower band,
+  used by A4's catalog and A5's log, is empty on the other slides.
 - Question 2's helmet frames are not rendered here; #4726 has not landed, and
   the shows draw whatever `RoleAvatar role="legatus"` draws on `main`.
 

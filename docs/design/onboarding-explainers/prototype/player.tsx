@@ -170,14 +170,15 @@ export function Player({ show, lang, motion, film, autoplay, initialSlide = 1, r
   );
 
   /* The film's segmented line: passed segments in the accent; the current one fills over movement and hold while
-     the show plays by itself (at once under reduced motion). Wide: each segment is a button with a 24 px target. */
+     the show plays by itself (at once under reduced motion). Wide: each segment is a button with a 24 px target.
+     Segments ahead take the muted text tone, which keeps 3:1 against the band in both themes. */
   const fill = scene ? scene.dur + HOLD_MS : 0;
   const segments = (
     <div data-xp-segments="" aria-hidden={wide ? undefined : true} className="flex w-full items-center gap-1" style={{ width: stageW }}>
       {Array.from({ length: total }, (_, i) => {
         const state = i < index ? "passed" : i === index ? "current" : "ahead";
         const bar = (
-          <span className="relative block h-[3px] w-full overflow-hidden rounded-full bg-strong">
+          <span className="relative block h-[3px] w-full overflow-hidden rounded-full bg-muted">
             {state === "passed" ? <span className="absolute inset-0 bg-accent" /> : null}
             {state === "current" ? (
               <span key={`${slideKey}-${running}`} data-xp-fill="" className={`absolute inset-0 origin-left bg-accent ${running && motion ? "xp-fill" : ""}`}

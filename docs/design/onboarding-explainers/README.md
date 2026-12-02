@@ -178,6 +178,7 @@ the seat.
 | The request | Request | Доручення | Request | Запит | the step's lead and `line2` say «запити», «запит» (`uk.ts:4366`, `uk.ts:6805`) |
 | The map's title | From request to report | Від доручення до звіту | From request to report | Від запиту до звіту | follows the request |
 | Where forms wait | not named | not named | Needs you · 1 | Потрібні ви · 1 | `decisions.waiting` |
+| A task that waits on your answer | not drawn | not drawn | Needs your answer | Потрібна ваша відповідь | the card's line, `cardState.you.plain` |
 | Where reports go | Project report | Звіт проєкту | Reports | Звіти | `reportLog.title` (`en.ts:1110`, `uk.ts:1102`) |
 | The pull request | Pull request, View changes | Запит на злиття, Переглянути зміни | the link "#12" | посилання «#12» | Reports entries link pull requests (the guide) |
 | The recommended answer | not drawn | not drawn | recommended | рекомендовано | `proto.q.recommended` |
@@ -392,7 +393,7 @@ A7 adds none.
 Starting positions at stage pixels (centres); the driver's readings decide the
 final label offsets.
 
-| Part | Wide stage, band width × 232 (646 at 1440) | Narrow stage, 334 × 392 |
+| Part | Wide stage, band width × 232 (646 at 1440) | Narrow stage, 334 × 472 |
 |---|---|---|
 | You | (44, 108), disc 40, name below | (44, 96), disc 40, name below |
 | Orchestrator | (190, 108), disc 44 in a 56 bezel, name below and left of the dashed line | (167, 96), the same, name below |
@@ -411,13 +412,23 @@ the reviewer's mint curve rising back to the board.
 
 **Papers** open over the quiet map in the part of the stage whose map parts
 have not appeared yet or are not the slide's actors, and never cover the
-slide's actors or their names. Wide: the right third (x 392–640) for the
-question, the log and the report, beside the reviewer for the catalog. Narrow:
-the lower half (y 170–386) while the actors are above, the upper half
-(y 12–170) while they are below.
+slide's actors or their names. A paper that covers a quiet character covers
+its name too: on the wide stage the builder's name leaves with its disc under
+the log (A5) and the report (A6). Wide: the right third (x 406–630) for the
+question, the log and the report, which keeps their shadows off the stage's
+edge; the catalog opens beside the reviewer in the band under the board
+(x 194–524, y 156–226), and the reviewer's mint curve leaves the reviewer's
+upper left so it runs above that band. Narrow: the question and the report in
+the middle band (y 189–379); the catalog (x 70–322, y 380–464) and the log
+(x 12–322, y 372–466) in the lower band under the builder and the reviewer,
+which the narrow stage adds for them, so You, the orchestrator and Legatus
+stay uncovered on A4. Every paper is fitted to its content: a question paper
+is 132 px with a one-line title and 19 px taller for each further line.
 
 **Tokens** that are no map part: the request bubble (A1), the task rows (A1–A6,
-docked under the board between slides), the **Needs you** chip under You
+docked between slides above the board and left of its centre on the wide
+stage, at x 222–398, and left of the board on the narrow one, 4 px apart), the
+**Needs you** chip under You
 (A2–A6), the **Reports** chip under it (A6), the branch chip (A3), the watch
 (A5) and the papers. A7 removes them all.
 
@@ -435,14 +446,15 @@ their words at full tone (4.9).
   orchestrator does the same. 300 a composer bubble (a raised dark pill, 12 px
   text, a lavender send disc at its right end) appears above the Request
   arrow's start, and the request types into it (35 ms a character, about
-  0.8 s). 1150 the Request arrow draws with its dot (400 ms) and the bubble
-  rides it, its words fading first and its pill shrinking into the dot
-  (450 ms). 1650 the bezel's arc sweeps once round (500 ms): the orchestrator
+  0.8 s). 1150 the Request arrow draws with its dot (400 ms) under the bubble,
+  which stays: the slide's final picture names what was asked. 1650 the bezel's arc sweeps once round (500 ms): the orchestrator
   has taken the request. 1900 the orchestrator → board arrow draws (300 ms)
   and the board rises (200 ms). 2150 two task rows leave the orchestrator along
-  that arrow, 120 ms apart, and dock under the board (400 ms each): «Поле
+  that arrow, 120 ms apart, and dock beside the board (400 ms each): «Поле
   пошуку · Вхідні» with a muted ring and «Пошук у каталозі · У роботі» with an
   accent dot. About 2.6 s.
+- **Final picture:** the bubble «Додай пошук у магазині» / "Add search to the
+  store" over the Request arrow, the orchestrator, the board and its two rows.
 - **Stays:** it is the first slide and starts from an empty stage.
 - **Caption:** uk «Ви пишете запит, а оркестратор розкладає його на задачі.» ·
   en "You write a request; the orchestrator makes it into tasks."
@@ -467,8 +479,8 @@ their words at full tone (4.9).
   it. 2300 you answer: «У назвах» takes the accent tint and its radio becomes
   your mark (200 ms); the chip's count leaves (160 ms). 2600 a mint pulse runs
   from You back to the paper (400 ms). About 3.0 s.
-- **Stays:** the five parts of A1, quiet; the «Поле пошуку» row under the
-  board.
+- **Stays:** the five parts of A1, quiet. The bubble and the «Поле пошуку»
+  row fade (200 ms): the question's curves cross where the row docks.
 - **Final picture:** the paper answered by you, both curves, the chip without
   its count.
 - **Caption:** uk «Оркестратор питає вас або, з вашого дозволу, Легата.» · en
@@ -485,16 +497,17 @@ their words at full tone (4.9).
 #### A3. One agent builds it
 
 - **Adds:** `board-builder`, `builder`.
-- **Moves:** 0 the paper folds back along its arc into the row under the board
-  (400 ms). 400 the board → builder curve draws with its dot (400 ms); 600 the
+- **Moves:** 0 the paper folds back along its arc into the row beside the
+  board (400 ms); the «Поле пошуку» row returns. 400 the board → builder curve draws with its dot (400 ms); 600 the
   builder rises at its end (200 ms). 800 the row rides the curve to the builder
   (600 ms) and docks under it. 1400 a branch chip slides out of the row: a
   branch icon and «гілка search» / "search branch" in 11 px mono (200 ms).
   1600 the builder's hard hat bobs twice (2 × 200 ms): the work. About 2.0 s.
 - **Stays:** everything from A2 except the paper and its curves; Legatus and
   its link go quiet.
-- **Caption:** uk «Один агент робить це в окремій копії коду.» · en "One agent
-  builds it in its own copy of the code."
+- **Caption:** uk «Один агент робить задачу в окремій копії коду.» · en "One
+  agent works on the task in its own copy of the code." The caption names the
+  task, a thing the person saw on A1, so it reads without A2's caption.
 - **Screen reader:** uk «Розробник бере задачу й додає пошук в окремій копії
   коду, на власній гілці.» · en "A builder takes the task and adds search in a
   separate copy of the code, on a branch of its own."
@@ -504,22 +517,28 @@ their words at full tone (4.9).
 - **Adds:** `builder-reviewer`, `reviewer`, `reviewer-board`.
 - **Moves:** 0 the builder → reviewer line draws (400 ms); 200 the reviewer
   rises (200 ms). 400 the row rides to the reviewer (400 ms) and unfolds into
-  the catalog paper beside it (600 ms): a search field with a magnifier, and
-  below it the lamp and the chair pictures (7.2). 1000 «Лампа» types into the
+  the catalog paper beside it (600 ms), in the band under the board: the lamp
+  and the chair pictures on its left (7.2); «Каталог» / "Catalog" and a search
+  field with a magnifier on the right, with the result line under them. 1000 «Лампа» types into the
   field, capital Л first (5 × 45 ms). 1300 the pictures dim to 0.3 and the line
   «✕ Немає результатів» / "✕ No results" shows in the warning tone (200 ms).
   1500 a fail edge draws from the reviewer back to the builder in the warning
-  tone, labelled «виправити» / "fix", carrying a ✕ (400 ms). 1950 the
+  tone, labelled «виправити» / "fix", carrying a ✕ (400 ms); on the narrow
+  stage the label sits left of the ✕, clear of the catalog under it. 1950 the
   builder's hat bobs (300 ms) and a pulse returns along the builder → reviewer
   line (400 ms). 2650 the reviewer's disc crossfades to a fresh one (200 ms);
   its name gains «новий» / "new" for 1 s. 2900 «Лампа» types again. 3200 the
-  lamp's picture returns alone at full tone, the chair's leaves, and the line
-  reads «✓ 1 товар» / "✓ 1 product" in success (200 ms); the fail edge fades
-  (300 ms). 3500 the row, now with a ✓, rides the mint reviewer → board curve
-  back under the board (600 ms); the catalog paper stays open. About 4.1 s.
+  lamp's picture returns alone at full tone, the chair's leaves, «✕ Немає
+  результатів» is struck through and stays, and «✓ 1 товар» / "✓ 1 product"
+  shows beside it (or under it on the narrow stage) in success (200 ms); the
+  fail edge fades (300 ms). 3500 the row, now with a ✓, rides the mint
+  reviewer → board curve back to its place beside the board (600 ms); the
+  catalog paper stays open. About 4.1 s.
 - **Stays:** A3's parts, quiet; the branch chip folds into the row.
-- **Final picture:** the catalog paper showing the found lamp; the row with ✓
-  under the board; the fail edge gone.
+- **Final picture:** the catalog paper beside the reviewer, showing the failed
+  try struck through above or before the passed one and the found lamp; the
+  row with ✓ beside the board; the fail edge gone. You, the orchestrator and
+  Legatus stay uncovered.
 - **Caption:** uk «Інший агент перевіряє, як покупець, доки все не запрацює.» ·
   en "Another agent tests it like a shopper until it passes."
 - **Screen reader:** uk «Рев'юер перевіряє пошук як покупець: вводить «Лампа» з
@@ -541,14 +560,18 @@ their words at full tone (4.9).
   "⏱ No report yet" in the warning tone. 1600 the watch opens out of the tick
   as an iris (a circle growing from the tick's disc to 80 px at its place
   beside the log, 300 ms): a dark dial, a steel bezel ring with 60 minute
-  ticks, twelve cream hour bars, a lavender hand and the word «Тікер» / "Tick"
-  under its pin; a thin muted wire draws from the watch to the log (200 ms).
+  ticks, twelve cream hour bars and a lavender hand. It carries no word: the
+  tick's own name stays the only «Тікер» / "Tick" on the stage. A thin muted
+  wire draws from the watch to the log (200 ms). On the wide stage the log
+  covers the builder, and the builder's name fades with it (160 ms).
   1900 the hand sweeps 180° (600 ms) while a pulse runs the plain line from the
   tick to the board (400 ms): a check. The log's ⏱ line blinks once (200 ms).
   2500 a pulse runs the dashed link from the tick up to the orchestrator
   (300 ms); the bezel's arc sweeps (400 ms) and the orchestrator's disc gains a
   soft accent halo: it is awake. About 3.0 s.
-- **Stays:** A4's parts, quiet; the row is now the log.
+- **Stays:** A4's parts, quiet; the row is now the log. On the narrow stage
+  the log opens in the lower band with the watch at its left edge, and the
+  builder and the reviewer stay in view above it.
 - **Final picture:** the watch open, its hand at four o'clock, the log open,
   the orchestrator's halo.
 - **Caption:** uk «Тікер бачить, що час звітувати, і будить оркестратора.» · en
@@ -573,7 +596,8 @@ their words at full tone (4.9).
   under You (160 ms). 1500 the pull request's link «#12» fades in last
   (100 ms). 1700 an accent ring pulses twice round the drawn merge switch
   (2 × 300 ms); it stays off. About 2.4 s.
-- **Stays:** A5's parts, quiet; the halo fades.
+- **Stays:** A5's parts, quiet; the halo fades. On the wide stage the report
+  covers the builder and the reviewer, and neither name shows without its disc.
 - **Caption:** uk «Ви отримуєте звіт і самі вирішуєте, коли мерджити.» · en "You
   get the report and decide when to merge."
 - **Screen reader:** uk «Оркестратор надсилає вам звіт: пошук готовий, рев'ю й
@@ -632,15 +656,16 @@ under them. The token is the question paper.
 
 ### 6.1 Parts and geometry
 
-| Part | Wide stage, band width × 256 | Narrow stage, 334 × 420 |
+| Part | Wide stage, band width × 256 | Narrow stage, 334 × 432 |
 |---|---|---|
-| Question paper | x 16–266, y 20–196, with its second sheet | x 12–322, y 12–168 |
-| You | (440, 52), disc 44; name and «Можете відповісти» / "You can answer" to the right | (60, 236), disc 40; name and sub-label below |
-| Legatus | (440, 168), disc 44; name and «Для всіх ваших проєктів» / "For all your projects" to the right | (274, 236), disc 40; name and sub-label below, wrapped at 120 px |
-| Previous choice | x 300–420, y 104–136 | between You and Legatus, y 214–258 |
-| The answer's return | a mint curve from Legatus to the paper's lower right, its chip at (340, 206) | a mint curve from Legatus up to the paper's lower right |
-| The switch | the product's switch drawn, with «Легат відповідає на форми», at y 238 | full width at y 396 |
-| The lane | a 1 px bar under the paper, running or stopped | the same |
+| Question paper | x 16–266 from y 18, fitted to its content (132 px with a one-line title, 19 px more per line), with its second sheet | x 12–322 from y 54, fitted the same way |
+| The task's row | the product's task row «Пошук у каталозі» under the paper at y 210, x 16–266, its line «Потрібна ваша відповідь» / "Needs your answer" (the card's own words, `cardState.you.plain`) with a warning dot while the question waits, «У роботі» / "In progress" with the accent dot while it runs | the same row on top, x 12–212, y 30 |
+| You | (440, 52), disc 44; name and «Можете відповісти» / "You can answer" to the right | (60, 270), disc 40; name and sub-label below |
+| Legatus | (440, 168), disc 44; name and «Для всіх ваших проєктів» / "For all your projects" to the right | (274, 270), disc 40; name and sub-label below, wrapped at 120 px |
+| Previous choice | x 432–608, y 92–128 | between You and Legatus, y 245–291 |
+| The answer's return | a mint curve from Legatus to the chip on the paper's lower right corner | a mint curve from Legatus up to the same corner |
+| The orchestrator (B4) | (330, 68) in its bezel, name below, a mint line from the record to it | (167, 196), name to the right, a mint line down from the record |
+| The switch | the product's switch drawn, with «Легат відповідає на форми», at y 238 | full width at y 412 |
 
 The wide stage is 24 px taller than Show A's because 03's switch row sits
 under the actors.
@@ -649,15 +674,14 @@ under the actors.
 
 #### B1. While you are away
 
-- **Moves:** 0 a task row «Пошук у каталозі · У роботі» stands at the paper's
-  lower left with its lane bar running (the product's moving light). 200 the
-  row unfolds into the question paper (950 ms), the same paper as A2. 1150 You
-  fade in (200 ms) and the curve to You draws (400 ms); the chip «Потрібні ви ·
-  1» pops under You's name. 1750 you go away: the disc turns to an outline in
-  the muted tone and a small moon badge appears (300 ms). 2050 the paper's
-  header gains the wait's age in the product's short format, counting 1 h,
-  2 h, 4 h (3 × 200 ms), and the lane bar stops (its light leaves, the bar
-  turns muted). About 2.8 s.
+- **Moves:** 0 the task's row «Пошук у каталозі · У роботі» fades in at its
+  place (200 ms). 200 the question paper unfolds out of it (950 ms), the same
+  paper as A2; the row stays. 1150 You fade in, away: an outline in the muted
+  tone with a small moon badge (200 ms); the curve to You draws (400 ms) and
+  the chip «Потрібні ви · 1» pops beside You's name. 2050 the paper's header
+  gains the wait's age in the product's short format, counting 1 h, 2 h, 4 h
+  (3 × 200 ms), and the row's line turns to «Потрібна ваша відповідь» with a
+  warning dot: the work stands. About 2.8 s.
 - **Caption:** uk «Поки вас немає, питання чекає, і робота стоїть.» · en "While
   you're away, a question waits and the work stands."
 - **Screen reader:** uk «Уночі оркестратор вас про щось питає. Вас немає,
@@ -689,9 +713,9 @@ under the actors.
   in 12 px semibold. 900 a pulse runs from the box to Legatus (300 ms). 1200
   Legatus picks: «У назвах» takes the accent tint and its radio becomes
   Legatus's 14 px head (200 ms); the chip's count leaves. 1500 the mint return
-  draws from Legatus to the paper with its dot (400 ms) and the chip «✓ Лише в
-  назвах» / "✓ Names only" settles on it (200 ms). 2100 the lane bar runs
-  again. About 2.4 s.
+  draws from Legatus to the paper with its dot (400 ms) and the chip «✓ У
+  назвах» / "✓ Names only", the option's own words, settles on the paper's
+  corner (200 ms). 2100 the row's line turns back to «У роботі». About 2.4 s.
 - **Stays:** B2's picture; You stay away.
 - **Caption:** uk «Увімкнений, він відповідає, спираючись на ваші рішення.» · en
   "Switched on, it answers based on your past choices."
@@ -707,12 +731,15 @@ under the actors.
 #### B4. The work goes on
 
 - **Moves:** 0 the paper folds up into the product's answered record (400 ms):
-  «✓ Відповідь · 03:12» and the question with «У назвах» in accent. 400 an
-  orchestrator head (20 px) fades in below the record (200 ms); the mint chip
-  travels to it along a short curve (400 ms) and sits beside it with
-  Legatus's 14 px head as its sender: the orchestrator learns Legatus
-  answered. 1000 the lane bar runs on under the record; the previous-choice box
-  and the return curve fade (300 ms). About 2.0 s.
+  «Відповідь · 03:12», the question, and «У назвах» signed with Legatus's
+  head. 400 the orchestrator fades in beside the record in its bezel, named
+  «Оркестратор» (200 ms). 600 a mint line draws from the record to it (300 ms)
+  while the chip, with Legatus's 14 px head as its sender, travels into the
+  orchestrator and is gone (400 ms): the orchestrator learns Legatus answered.
+  The answer shows once, on the record. The row reads «У роботі»; the
+  previous-choice box and the return curve fade (300 ms). About 2.0 s.
+- **Final picture:** the record, the named orchestrator with the mint line
+  into it, the row in progress; You away, Legatus, the switch on.
 - **Stays:** You (away), Legatus, the switch on.
 - **Caption:** uk «Робота йде далі; оркестратор знає, що відповів Легат.» · en
   "The work goes on; the orchestrator knows Legatus answered."
@@ -723,25 +750,28 @@ under the actors.
 
 #### B5. Your word is final
 
-- **Moves:** 0 you come back: the disc fills and the moon leaves (300 ms). 300
-  a new question paper slides onto the stack, the answered record tucking
-  behind it as the second sheet (500 ms): «Показувати ціни в результатах?» /
-  "Show prices in the results?", «Так» / "Yes" with «рекомендовано», and «Ні» /
-  "No". 800 both curves draw to it, solid (300 ms). 1100 you answer first:
-  «Так» takes the tint and your mark (200 ms). 1300 Legatus's curve ends in a
-  bar at the paper's edge (200 ms): it leaves the form. 1600 you slide the
-  switch off (200 ms). 1800 Legatus turns to a muted outline and its bar-ended
-  curve goes quiet (300 ms). About 2.1 s.
-- **Final picture:** the new paper answered by you, You awake, Legatus off
-  with its quiet bar-ended curve, the switch off, which is where the real
-  switch under the show stands by default.
+- **Moves:** 0 you come back: the disc fills and the moon leaves (300 ms); the
+  record fades. 300 the task's row raises a new question: a paper unfolds out
+  of it (700 ms), «Показувати ціни в результатах?» / "Show prices in the
+  results?", «Так» / "Yes" with «рекомендовано», and «Ні» / "No"; the row
+  reads «Потрібна ваша відповідь». 1000 the curve to You draws (300 ms). 1150
+  Legatus's dashed curve draws toward the paper and ends in a bar short of it.
+  1300 you answer first: «Так» takes the tint and your mark (200 ms) and a
+  mint dot runs from You to the paper (300 ms); Legatus's bar stays: the
+  question is yours. 1500 the row turns to «У роботі». 1700 you slide the
+  switch off (200 ms). 1900 Legatus turns to a muted outline (200 ms). About
+  2.1 s.
+- **Final picture:** the new paper answered with your mark, Legatus's dashed
+  curve stopped by its bar short of the paper (your answer came first), You
+  awake, the switch off and Legatus off (Legatus can be switched off any
+  time), which is where the real switch under the show stands by default.
 - **Caption:** uk «Ваша відповідь перша, а Легата можна будь-коли вимкнути.» ·
   en "Your answer comes first; switch Legatus off any time."
-- **Screen reader:** uk «Питання, на яке ви відповіли першими, лишається вашим:
-  Легат його не чіпає. Легата можна вимкнути будь-коли, і тоді кожна форма
-  знову чекає на вас.» · en "A question you answer first stays yours; Legatus
-  leaves it. You can switch Legatus off at any time, and every form waits for
-  you again."
+- **Screen reader:** uk «Задача ставить нове питання, і ви відповідаєте
+  першими: воно лишається вашим, Легат його не чіпає. Легата можна вимкнути
+  будь-коли, і тоді кожна форма знову чекає на вас.» · en "The task asks a new
+  question, and you answer it first: it stays yours, and Legatus leaves it. You
+  can switch Legatus off at any time, and every form waits for you again."
 
 ### 6.3 What each slide draws as Legatus lands
 
@@ -779,7 +809,8 @@ timer ring adds 1.0 s to B3 once it lands.
 | Node discs, the bezel, the board's square, the tick's disc | They rise, sweep, glow and go quiet |
 | Characters | `RoleAvatar`, the product's vector drawing; the stage's dark scope gives it the dark drawing (`roleAvatarDarkCss.ts:23`), and it follows #4726 when that lands. No bytes added: the drawings are data URIs already in the bundle |
 | Papers: question, catalog field, log, report, answered record | They unfold, fold and change their text |
-| The watch | Its hand sweeps and it carries the word «Тікер» / "Tick"; the film's watch is an 870×870 raster with its label burned in (en "Ticker", where the product says Tick), 436 KB inside each language's 05-ticker.svg |
+| The watch | Its hand sweeps; it carries no word, so the tick's own name stays the one «Тікер» / "Tick" on the stage. The film's watch is an 870×870 raster with its label burned in (en "Ticker", where the product says Tick), 436 KB inside each language's 05-ticker.svg |
+| The switch's knob | The product's switch (`MergeOnReviewRow.tsx`) draws its on knob in the card surface; the dark theme repaints `.bg-brand` with the accent, so a cream knob would vanish into the track |
 | The switch | The product's switch, drawn, labelled with the product's string |
 | The ground's rings | A CSS `repeating-radial-gradient` at about 2 % over `--color-sunken` |
 
@@ -870,8 +901,8 @@ and pale lines nearly vanish on white (the renders on white in
 adds no palette.
 
 **The cost.** In the light theme the stage is the heaviest thing on the step.
-It keeps to the height the map needs (232 px wide, 392 px narrow) and adds no
-frame of its own.
+It keeps to the height the map and its papers need (232 px wide, 472 px
+narrow) and adds no frame of its own.
 
 **The alternative, for the question.** The stage follows the page: ground
 `--color-sunken` (#f8f5f0), names `--color-primary`, lines `--color-accent`
@@ -894,12 +925,17 @@ puts Request and Report at 7.6 px, under the 11 px floor. Neither width can
 use the diagram scaled; each draws the same parts at stage pixels, and the
 phone turns the map's flow downward (5.2, 6.1).
 
-- **Show A** 334 × 392: You and the orchestrator on top with Request and
+- **Show A** 334 × 472: You and the orchestrator on top with Request and
   Report between them, Legatus and the tick to the orchestrator's right, the
-  board below, the builder and the reviewer at the bottom. Papers take the full
-  width (310 px) over the half of the stage whose actors are not playing.
-- **Show B** 334 × 420: the paper on top, You and Legatus side by side under
-  it, the previous choice between them, the switch at the foot.
+  board below, the builder and the reviewer under it. The question and the
+  report take the full width (310 px) over the middle band; the catalog and
+  the log open in the lower band under the builder and the reviewer, so no
+  paper covers You, the orchestrator or Legatus while the builder and the
+  reviewer play. That band is empty on the other slides: the cost of keeping
+  one stage height for the whole show.
+- **Show B** 334 × 432: the task's row on top, the paper under it, You and
+  Legatus side by side under that, the previous choice between them, the
+  switch at the foot.
 - **Words** stay at stage size: names 13 px, labels 12 px, pills and
   sub-labels 11 px; sub-labels wrap at 120 px.
 - **Controls** are 44 px (9.2).
@@ -934,7 +970,7 @@ it with the changes.
 | Control | Wide, fine pointer | Narrow or coarse pointer |
 |---|---|---|
 | Back, Next | 32 px ghost icon buttons (‹ ›) with labels for assistive tech | 44 px |
-| Position | The film's segmented line: one 3 px segment per slide across the stage's width, passed segments in accent; each segment is a button with a 24 px tall target | the same line, drawn only (`aria-hidden`); paging by Back, Next and swipe |
+| Position | The film's segmented line: one 3 px segment per slide across the stage's width, passed segments in accent, segments ahead in the muted text tone (about 4.8:1 on the band in both themes, over the 3:1 a control needs); each segment is a button with a 24 px tall target | the same line, drawn only (`aria-hidden`); paging by Back, Next and swipe |
 | Pause / Play | 32 px, shown while the show plays by itself or is paused | 44 px |
 | Play again | Next becomes ↻ on the last slide | the same |
 | Swipe | — | a horizontal swipe on the stage pages; it locks to an axis after 10 px |
@@ -1019,7 +1055,7 @@ nothing about this machine.
 | Stays | Changes |
 |---|---|
 | Autoplay rules, holds, Pause, Play again, keys, swipe, 32/44 px targets, live region, the ResizeObserver that picks wide or narrow at 600 px | The position is the segmented line of 9.2 with its fill; the counter goes |
-| `HOLD_MS` 3000 after the slide settles | Stage heights per show: A 232 wide and 392 narrow, B 256 and 420 |
+| `HOLD_MS` 3000 after the slide settles | Stage heights per show: A 232 wide and 472 narrow, B 256 and 432 |
 | `register` API for the driver (`go`, `play`, `pause`) | The `variant` prop goes |
 
 ### 11.3 Scenes, strings, fixture and stylesheet

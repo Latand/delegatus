@@ -61,20 +61,21 @@ type Base = {
 };
 
 export type Timed = { at?: number; until?: number };
+/** A task row's column word and dot: Inbox (ring), In progress (accent), waiting for your answer (warning), done. */
+export type RowState = "inbox" | "progress" | "waiting" | "done";
 
 export type Item = Base & (
-  | { kind: "disc"; face: Face; size: number; name?: string; nameAt?: "below" | "above" | "left" | "right" | "below-left"; nameW?: number; sub?: string; bezel?: boolean; halo?: number; away?: boolean; off?: boolean; fx?: string; tag?: { text: string } & Timed }
+  | { kind: "disc"; face: Face; size: number; name?: string; nameAt?: "below" | "above" | "left" | "right" | "below-left"; nameW?: number; nameUntil?: number; sub?: string; bezel?: boolean; halo?: number; away?: boolean; off?: boolean; fx?: string; tag?: { text: string } & Timed }
   | { kind: "square"; name: string; nameAt?: "below" | "left" | "right" }
   | { kind: "clock"; name: string; nameAt?: "right" | "below" | "left"; fx?: string }
-  | { kind: "watch"; word: string; hand: number; fx?: string }
-  | { kind: "row"; w: number; title: string; column: string; state: "inbox" | "progress" | "done"; press?: number; checkAt?: number; compact?: boolean }
+  | { kind: "watch"; hand: number; fx?: string }
+  | { kind: "row"; w: number; title: string; column: string; state: RowState; then?: { column: string; state: RowState; at: number }; press?: number; checkAt?: number; compact?: boolean }
   | { kind: "bubble"; text: string; typeAt?: number; w?: number }
   | { kind: "chip"; text: string; icon?: "check"; count?: number; countUntil?: number; face?: Face; mono?: boolean; tone?: Tone; fx?: string }
   | { kind: "label"; text: string; tone?: Tone | "secondary" | "primary"; strong?: boolean; w?: number; align?: "left" | "center" | "right" }
   | { kind: "mark"; icon: "cross" | "check"; tone: Tone }
   | { kind: "switch"; on: boolean; flipAt?: number; label: string; w?: number; fx?: string }
   | { kind: "box"; small: string; big: string; w: number }
-  | { kind: "lane"; w: number; running: boolean; runAt?: number; stopAt?: number }
   | { kind: "paper"; w: number; h: number; body: Paper; blankAt?: number }
 );
 
@@ -218,7 +219,7 @@ function Bezel({ size }: { size: number }) {
   );
 }
 
-function Name({ text, at, w, strong = true, sub = false }: { text: string; at: string; w?: number; strong?: boolean; sub?: boolean }) {
+function Name({ text, at, w, strong = true, sub = false, until }: { text: string; at: string; w?: number; strong?: boolean; sub?: boolean; until?: number }) {
   const place: Record<string, string> = sub && at === "right" ? { right: "left-full bottom-1/2 ml-3 mb-[1px]" } : {
     below: "left-1/2 top-full mt-1.5 -translate-x-1/2 text-center",
     above: "left-1/2 bottom-full mb-1.5 -translate-x-1/2 text-center",
@@ -227,7 +228,7 @@ function Name({ text, at, w, strong = true, sub = false }: { text: string; at: s
     "below-left": "right-1/2 top-full mt-1.5 mr-2 text-right",
   };
   return (
-    <span data-xp-text="" className={`absolute leading-[16px] text-body text-brand ${strong ? "font-semibold" : ""} ${w ? "" : "whitespace-nowrap"} ${place[at]}`} style={w ? { width: w } : undefined}>{text}</span>
+    <span data-xp-text="" data-xp-until={until} className={`absolute leading-[16px] text-body text-brand ${strong ? "font-semibold" : ""} ${w ? "" : "whitespace-nowrap"} ${place[at]}`} style={w ? { width: w } : undefined}>{text}</span>
   );
 }
 
@@ -241,7 +242,8 @@ function DrawnSwitch({ on, flipAt, tone = "stage" }: { on: boolean; flipAt?: num
   const track = (state: boolean) => state
     ? "border-accent bg-accent"
     : tone === "paper" ? "xp-paper-off" : "border-strong bg-well";
-  const knob = (state: boolean) => (state ? "translate-x-[17px] bg-brand" : `translate-x-[1px] ${tone === "paper" ? "xp-paper-knob" : "bg-muted"}`);
+  /* On: the product's knob is the card surface (MergeOnReviewRow.tsx); the dark theme repaints .bg-brand with the accent. */
+  const knob = (state: boolean) => (state ? "translate-x-[17px] bg-card shadow" : `translate-x-[1px] ${tone === "paper" ? "xp-paper-knob" : "bg-muted"}`);
   const draw = (state: boolean, t?: Timed) => (
     <span {...timed(t)} className={`xp-ink col-start-1 row-start-1 block h-5 w-9 rounded-full border ${track(state)}`}>
       <span className={`mt-[1px] block h-4 w-4 rounded-full ${knob(state)}`} />
@@ -298,26 +300,36 @@ function paperBody(body: Paper): ReactNode {
         </span>
       );
     case "catalog": {
+      /* Compact, beside the reviewer (design A4): the pictures on the left; the head and the field over the result
+         line on the right. The failed try stays on the paper, struck through, above the passed one. */
       const typed = (text: string, at?: number, until?: number) => (
         <span data-xp-text="" {...timed({ until })} className="col-start-1 row-start-1 whitespace-nowrap text-ui leading-[16px]"><Typed text={text} at={at} /></span>
       );
+      const miss = body.miss;
+      const none = (struck: boolean, t?: Timed) => (
+        <span data-xp-text="" {...timed(t)} className={`xp-paper-warning col-start-1 row-start-1 whitespace-nowrap text-ui font-semibold leading-[16px] ${struck ? "line-through decoration-[1.5px]" : ""}`}>{body.noneText}</span>
+      );
       return (
-        <span className="flex flex-col gap-1.5">
-          <span data-xp-text="" data-xp-line="" className="text-ui font-semibold leading-[16px]">{body.head}</span>
-          <span className="xp-paper-field flex h-[26px] items-center gap-1.5 rounded-[6px] border px-2" data-xp-line="">
-            <Search aria-hidden width={12} height={12} className="xp-paper-soft shrink-0" />
-            <span className="grid min-w-0">
-              {body.first !== undefined ? typed(body.field, body.first, body.again) : null}
-              {typed(body.field, body.second)}
+        <span className="flex items-center gap-2.5">
+          <span className="flex shrink-0 gap-1" data-xp-line="">
+            <span data-xp-fx={miss ? `dim:${miss[0]}:${miss[1]}` : undefined} className="xp-tile xp-tile-lamp block rounded-[4px]" style={tile(body.image, body.tile, 745, 356)} />
+            {miss ? <span data-xp-until={miss[1]} data-xp-fx={`dim:${miss[0]}:${miss[1] + 400}`} className="xp-tile xp-tile-chair block rounded-[4px]" style={tile(body.image, body.tile * 235 / 356, 1115, 235)} /> : null}
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="flex items-center gap-1.5" data-xp-line="">
+              <span data-xp-text="" className="shrink-0 text-ui font-semibold leading-[16px]">{body.head}</span>
+              <span className="xp-paper-field flex h-6 min-w-0 flex-1 items-center gap-1.5 rounded-[6px] border px-2">
+                <Search aria-hidden width={12} height={12} className="xp-paper-soft shrink-0" />
+                <span className="grid min-w-0">
+                  {body.first !== undefined ? typed(body.field, body.first, body.again) : null}
+                  {typed(body.field, body.second)}
+                </span>
+              </span>
             </span>
-          </span>
-          <span className="flex gap-1.5" data-xp-line="">
-            <span data-xp-fx={body.miss ? `dim:${body.miss[0]}:${body.miss[1]}` : undefined} className="xp-tile xp-tile-lamp block rounded-[4px]" style={tile(body.image, body.tile, 745, 356)} />
-            {body.miss ? <span data-xp-until={body.miss[1]} data-xp-fx={`dim:${body.miss[0]}:${body.miss[1] + 400}`} className="xp-tile xp-tile-chair block rounded-[4px]" style={tile(body.image, body.tile * 235 / 356, 1115, 235)} /> : null}
-          </span>
-          <span className="grid" data-xp-line="">
-            {body.miss ? <span data-xp-text="" {...timed({ at: body.miss[0], until: body.miss[1] })} className="xp-paper-warning col-start-1 row-start-1 text-ui font-semibold leading-[16px]">{body.noneText}</span> : null}
-            <span data-xp-text="" {...timed({ at: body.miss?.[1] })} className="xp-paper-success col-start-1 row-start-1 text-ui font-semibold leading-[16px]">{body.foundText}</span>
+            <span className="flex flex-wrap items-center gap-x-2.5" data-xp-line="">
+              <span className="grid">{miss ? <>{none(false, { at: miss[0], until: miss[1] })}{none(true, { at: miss[1] })}</> : none(true)}</span>
+              <span data-xp-text="" {...timed({ at: miss?.[1] })} className="xp-paper-success whitespace-nowrap text-ui font-semibold leading-[16px]">{body.foundText}</span>
+            </span>
           </span>
         </span>
       );
@@ -388,7 +400,7 @@ function body(item: Item): ReactNode {
             <FaceDisc face={item.face} size={item.size} away={item.away} off={item.off} />
           </span>
           {item.away ? <span className="xp-ink absolute -right-1 -top-1 flex h-[18px] w-[18px] items-center justify-center rounded-full border border-strong bg-raised text-accent"><Moon aria-hidden width={11} height={11} /></span> : null}
-          {item.name ? <Name text={item.name} at={at} w={item.nameW} sub={Boolean(item.sub)} /> : null}
+          {item.name ? <Name text={item.name} at={at} w={item.nameW} sub={Boolean(item.sub)} until={item.nameUntil} /> : null}
           {item.sub ? <Sub text={item.sub} at={at} w={item.nameW} /> : null}
           {item.tag ? <span data-xp-text="" {...timed(item.tag)} className="absolute left-full top-0 ml-1 whitespace-nowrap rounded-full bg-accent-soft px-1.5 text-label leading-4 text-accent">{item.tag.text}</span> : null}
         </span>
@@ -433,14 +445,24 @@ function body(item: Item): ReactNode {
             </g>
             <circle cx={r} cy={r} r={3} fill="var(--color-accent)" />
           </svg>
-          <span data-xp-text="" className="absolute left-1/2 top-[50px] -translate-x-1/2 whitespace-nowrap text-label font-semibold leading-[14px] text-brand">{item.word}</span>
         </span>
       );
     }
     case "row": {
-      const dot = item.state === "progress" ? "bg-accent" : item.state === "done" ? "bg-success" : "border border-muted";
+      const dot = (state: RowState) => state === "progress" ? "bg-accent" : state === "done" ? "bg-success" : state === "waiting" ? "bg-warning" : "border border-muted";
+      const check = item.checkAt !== undefined || item.state === "done"
+        ? <Check {...timed({ at: item.checkAt })} aria-hidden width={14} height={14} className={`xp-ink relative shrink-0 text-success ${item.compact ? "" : "ml-auto"}`} />
+        : null;
+      const column = (text: string, state: RowState, t?: Timed) => (
+        <span {...timed(t)} className="col-start-1 row-start-1 flex items-center gap-1">
+          <span className={`xp-ink block h-[7px] w-[7px] shrink-0 rounded-full ${dot(state)}`} />
+          <span data-xp-text="" className="whitespace-nowrap text-label leading-[14px] text-secondary">{text}</span>
+          {/* Narrow rows carry the ✓ after the column word, so it never meets the title. */}
+          {item.compact ? check : null}
+        </span>
+      );
       return (
-        <span className="xp-box relative flex items-center gap-2 overflow-hidden rounded-[8px] border border-strong bg-raised px-2 py-1" style={{ width: item.w }}>
+        <span className="xp-box relative flex items-center gap-2 overflow-hidden rounded-[8px] border border-strong bg-raised px-2 py-[3px]" style={{ width: item.w }}>
           {item.press !== undefined ? <span data-xp-at={item.press} className="absolute inset-0 bg-accent-soft" /> : null}
           {item.compact ? null : (
             <span className="xp-ink relative flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[6px] bg-accent-soft text-accent">
@@ -449,12 +471,11 @@ function body(item: Item): ReactNode {
           )}
           <span className="relative flex min-w-0 flex-col">
             <span data-xp-text="" className={`whitespace-nowrap font-semibold leading-[15px] text-primary ${item.compact ? "text-label" : "text-ui"}`}>{item.title}</span>
-            <span className="flex items-center gap-1">
-              <span className={`xp-ink block h-[7px] w-[7px] shrink-0 rounded-full ${dot}`} />
-              <span data-xp-text="" className="text-label leading-[14px] text-secondary">{item.column}</span>
+            <span className="grid">
+              {item.then ? <>{column(item.column, item.state, { until: item.then.at })}{column(item.then.column, item.then.state, { at: item.then.at })}</> : column(item.column, item.state)}
             </span>
           </span>
-          {item.checkAt !== undefined || item.state === "done" ? <Check {...timed({ at: item.checkAt })} aria-hidden width={14} height={14} className="xp-ink relative ml-auto shrink-0 text-success" /> : null}
+          {item.compact ? null : check}
         </span>
       );
     }
@@ -504,16 +525,6 @@ function body(item: Item): ReactNode {
           </span>
         </span>
       );
-    case "lane": {
-      const run = item.runAt !== undefined, stop = item.stopAt !== undefined;
-      return (
-        <span className="xp-ink grid" style={{ width: item.w }}>
-          {stop ? <span data-xp-until={item.stopAt} className="xp-running col-start-1 row-start-1 block h-1 rounded-full bg-accent" /> : null}
-          {run ? <span data-xp-until={item.runAt} className="col-start-1 row-start-1 block h-1 rounded-full bg-strong" /> : null}
-          <span {...timed({ at: stop ? item.stopAt : run ? item.runAt : undefined })} className={`col-start-1 row-start-1 block h-1 rounded-full ${item.running ? "xp-running bg-accent" : "bg-strong"}`} />
-        </span>
-      );
-    }
     case "paper":
       return (
         <span className="xp-paper-stack relative block" style={{ width: item.w, height: item.h }}>
@@ -803,7 +814,7 @@ export function Stage({ scene, width, motion, slideKey, restart, film, onSettled
   const previous = useRef<{ scene: Scene; key: string; restart: number } | null>(null);
   useLayoutEffect(() => {
     const node = root.current!;
-    /* CSS transitions (the quiet tone returning on A7) and CSS animations (a running lane) keep running; only this engine's animations restart. */
+    /* CSS transitions (the quiet tone returning on A7) keep running; only this engine's animations restart. */
     for (const animation of node.getAnimations({ subtree: true })) if (!(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation)) animation.cancel();
     /* A restart (autoplay starting, Play again) draws its first slide from an empty stage. */
     const before = previous.current?.restart === restart ? previous.current : null;
