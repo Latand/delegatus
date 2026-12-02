@@ -118,6 +118,7 @@ import type { Flow, FlowEngine } from "@/lib/flows/types";
 import type { DismissedBy } from "@/lib/attention/dismissalTypes";
 import { OPERATOR_PAUSE_RESUME_ACTOR, pauseResumeDetail, type PauseResumeActor } from "@/lib/pauseResumeActor";
 import { isVisualCriticStage, visualCriticSkipRefusal } from "@/lib/prototypeReview/criticGate";
+import { latestOperationalStageAttempt } from "./attemptSelection";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, withRuntimeRecoveryReads, type RuntimeHostClient } from "@/lib/runtime/client";
 import { runtimeHostSocket, structuredHostsEnabled, supervisedRuntimeHostUnavailableReason } from "@/lib/runtime/flags";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
@@ -5161,7 +5162,6 @@ async function advancePipeline(
   accepted = false,
 ): Promise<void> {
   const successor = passSuccessor(pipeline, stage, attempt);
-  const detail = successor.handoff && !successor.recheck ? FAIL_EDGE_BUDGET_SPENT_DETAIL : null;
   /* #1938, #2187: a fix that took a spent budget's last findings and wrote a
      new head leaves a head nobody reviewed. Under the default `advance` the
      terminal gate re-checks the final fix once, while a nonterminal gate takes
@@ -5179,7 +5179,10 @@ async function advancePipeline(
     await parkForReview(pipeline, stage, attempt, successor.handoff, ports);
     return;
   }
-  if (successor.next === null) {
+  const critic = outstandingCriticBefore(pipeline, successor.next);
+  const next = critic?.id ?? successor.next;
+  const detail = successor.handoff && !successor.recheck ? FAIL_EDGE_BUDGET_SPENT_DETAIL : null;
+  if (next === null) {
     await clearEngineTaskNote(pipeline);
     pipeline.cursor = null;
     pipeline.state = "completed";
@@ -5195,14 +5198,31 @@ async function advancePipeline(
   }
   pipeline.cursor = {
     admittedAt: ports.now(),
-    stageId: successor.next,
+    stageId: next,
     state: "pending",
     input: successor.handoff && !successor.recheck ? budgetSpentInput(attempt?.output ?? null, successor.handoff) : attempt?.output ?? null,
-    activatedBy: attempt ? { stageId: stage.id, attempt: attempt.n, edge: "pass", ...(successor.recheck ? { budgetRecheck: true as const } : {}) } : null,
+    activatedBy: attempt ? { stageId: stage.id, attempt: attempt.n, edge: "pass", ...(successor.recheck && !critic ? { budgetRecheck: true as const } : {}) } : null,
   };
   pipeline.state = "running";
   pipeline.stateDetail = detail;
   pipeline.pausedState = null;
+}
+
+/** Run repair-only validation until the lane would finish or join the critic's
+    pass path. A failed attempt still owes review if its host exited without a verdict. */
+function outstandingCriticBefore(pipeline: Pipeline, next: string | null): PipelineStage | null {
+  for (const critic of pipeline.stages) {
+    if (critic.onFail?.onExhausted !== "park" || critic.id === next) continue;
+    const review = latestOperationalStageAttempt(pipeline, critic.id);
+    if (!review || !isVisualCriticStage(critic, review)) continue;
+    if (review.state !== "failed" && !(review.state === "needs_decision" && review.decisionRequested)) continue;
+    if (next === null) return critic;
+    // Stored graphs have acyclic pass edges and every target exists.
+    for (let id = critic.next; id !== null; id = pipeline.stages.find(stage => stage.id === id)!.next) {
+      if (id === next) return critic;
+    }
+  }
+  return null;
 }
 
 /** A terminal advance gate owes one check of its final fix. Nonterminal gates
@@ -5217,7 +5237,7 @@ function passSuccessor(
     ? pipeline.stages.find((candidate) => candidate.id === activation.stageId) ?? null
     : null;
   const sourceAttempt = source && activation
-    ? pipeline.runs.find((run) => run.stageId === source.id)?.attempts[activation.attempt - 1] ?? null
+    ? runFor(pipeline, source.id)?.attempts.find(candidate => candidate.n === activation.attempt && !candidate.historical) ?? null
     : null;
   const terminalGrant = attempt ? terminalReviewGrantForAttempt(pipeline, stage, attempt) : null;
   if (source?.next === null && source.onFail && failEdgeExhaustion(source.onFail) === "advance"
@@ -10995,9 +11015,26 @@ async function tickRunStage(
 ): Promise<void> {
   const canSpendRecoveryCheck = () => ports.monotonicNow() < recoveryAccountingDeadline;
   const prior = currentAttempt(pipeline, stage.id);
-  const attempt = pipeline.cursor?.state === "pending" && prior && ["passed", "failed", "needs_decision", "skipped"].includes(prior.state)
-    ? await newAttempt(pipeline, stage, ports.now())
-    : prior ?? await newAttempt(pipeline, stage, ports.now());
+  const cursor = pipeline.cursor;
+  const needsAttempt = !prior || (cursor?.state === "pending"
+    && ["passed", "failed", "needs_decision", "skipped"].includes(prior.state));
+  if (needsAttempt && cursor?.state === "pending" && cursor.activatedBy?.edge !== "fail") {
+    // An older controller could checkpoint the repair's pass directly at publication.
+    const critic = outstandingCriticBefore(pipeline, stage.id);
+    if (critic) {
+      const source = cursor.activatedBy;
+      pipeline.cursor = {
+        stageId: critic.id,
+        state: "pending",
+        admittedAt: ports.now(),
+        input: cursor.input,
+        activatedBy: source ? { stageId: source.stageId, attempt: source.attempt, edge: source.edge } : null,
+      };
+      pipeline.stateDetail = null;
+      return;
+    }
+  }
+  const attempt = needsAttempt ? await newAttempt(pipeline, stage, ports.now()) : prior;
   if (!attempt || pipeline.state === "needs_decision") return;
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {
