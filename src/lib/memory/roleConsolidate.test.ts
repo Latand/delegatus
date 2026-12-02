@@ -68,3 +68,16 @@ test("reviewed corrections remain eligible for evidence-ranked emergency evictio
   const newest = rule("b", { createdAt: "2026-10-25T00:00:00.000Z" });
   expect(retainRules([reviewed, newest], at, new Set(), 20, { canCurate: false, evidence: () => new Map() }).archived).toEqual(["a"]);
 });
+
+test("decision provenance survives exact duplicate merges and excludes their survivor from emergency eviction", () => {
+  const decision = rule("decision", { source: { origin: "decision", project: "fixture", author: "clicked", reviewId: "fixture-form", roleId: null, fixRound: false } });
+  const ordinary = rule("ordinary", { rule: decision.rule, curatedAt: at });
+  const merged = appendRule([ordinary], decision, at);
+  expect(merged.active[0]).toMatchObject({ id: ordinary.id, source: ordinary.source, acceptedDecisionIds: [decision.id] });
+  expect(merged.changed).toContainEqual(expect.objectContaining({ id: decision.id, source: decision.source, mergedInto: ordinary.id }));
+  for (const protectedRule of [decision, merged.active[0]!]) {
+    const result = retainRules([protectedRule, rule("old"), rule("z", { createdAt: "2026-10-26T00:00:00.000Z" })], at, new Set(), 20);
+    expect(result.archived).toEqual(["old"]);
+    expect(result.active.map(row => row.id)).toContain(protectedRule.id);
+  }
+});
