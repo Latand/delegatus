@@ -184,6 +184,60 @@ test("a large retained board returns an authorized page while projection rebuild
   } finally { rebuild.mockRestore(); }
 });
 
+for (const filter of ["open", "status", "query"] as const) {
+  test(`list_tasks walks a board with 40 aliases using the ${filter} filter`, async () => {
+    const h = await harness();
+    h.indexed();
+    const aliases = Array.from({ length: 39 }, (_, index) => `prior-board-${index}`);
+    const keys = [OWN, "legacy-board", ...aliases];
+    const earlier = "2026-11-06T11:00:00.000Z";
+    const statuses = ["inbox", "blocked", "done"] as const;
+    const tasks = Array.from({ length: keys.length * 2 }, (_, index): BoardTask => ({
+      id: `task_${String(index).padStart(3, "0")}`, project: keys[index % keys.length]!,
+      text: index % 2 ? "Collect field notes" : "Check fixture",
+      status: statuses[index % statuses.length]!, placement: "unplaced", assignments: [],
+      createdAt: earlier, updatedAt: index < keys.length ? earlier : AT,
+    }));
+    const noise = filter === "query" ? Array.from({ length: 250 }, (_, index): BoardTask => ({
+      ...tasks[0]!, id: `z_noise_${String(index).padStart(3, "0")}`, project: keys[index % 2 ? 2 : 0]!, updatedAt: AT,
+    })) : [];
+    const foreign: BoardTask = { ...tasks[1]!, id: "unrelated_task", project: FOREIGN, updatedAt: AT };
+    // Register aliases after writing so the index still contains the old keys.
+    saveTasks([...tasks, ...noise, foreign]);
+    expect(persistProjectAliases(aliases.map(source => ({ source, target: OWN, displayName: "Example Board" })))).toBe(true);
+
+    const expected = tasks.filter(task => filter === "open" ? task.status !== "done"
+      : filter === "status" ? task.status === "blocked" : task.text === "Collect field notes").reverse().map(task => task.id);
+    const limit = 13;
+    const args = { project: OWN, limit, ...(filter === "open" ? { openOnly: true }
+      : filter === "status" ? { status: "blocked" } : { query: "FIELD NOTES" }) };
+    const seen: string[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < Math.ceil(expected.length / limit) + 2; page++) {
+      const result = await h.call("list_tasks", { ...args, cursor });
+      if (!result.ok || !Array.isArray(result.tasks)) throw Error("expected a task page");
+      const rows = result.tasks as Pick<BoardTask, "id" | "project">[];
+      expect(result).toMatchObject({ count: rows.length, cursorReset: false });
+      expect(result.omissions ?? []).not.toContain("taskPage");
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every(row => row.project === OWN)).toBe(true);
+      seen.push(...rows.map(row => row.id));
+      const hasMore = seen.length < expected.length;
+      expect(result.hasMore).toBe(hasMore);
+      if (!hasMore) {
+        expect(result.nextCursor).toBeNull();
+        break;
+      }
+      if (typeof result.nextCursor !== "string") throw Error("expected a continuation cursor");
+      expect(cursors.has(result.nextCursor)).toBe(false);
+      cursor = result.nextCursor;
+      cursors.add(cursor);
+    }
+    expect(seen).toEqual(expected);
+  });
+}
+
 test("task page deadline during index scan refuses safely and names the time budget", async () => {
   const h = await harness(); h.indexed();
   saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({

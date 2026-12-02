@@ -5,19 +5,20 @@ import { pipelineTaskMembershipReady } from "@/lib/state/pipelineEvidenceIndex";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { taskListFields, taskListIndex, taskListIndexCurrent, taskListSeekSql } from "@/lib/state/taskListIndexes";
 import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { taskPriority, type BoardTask } from "@/lib/tasks/types";
 import { yieldToRuntime } from "@/lib/cooperative";
 import type { BoardScope, Source } from "./boardSelection";
 import { LIST_ANSWER_BYTES } from "./listAnswers";
 
 const SCAN_LIMIT = 256;
-const PARTITION_LIMIT = 32;
 const LINK_LIMIT = 64;
 const STATUSES = ["inbox", "assigned", "blocked", "done"];
 const COUNTS = ["total", "remainingCount", "omittedCount"];
 type Position = { id: string; time: string };
 type Candidate = Position & { project: string; status: string };
+type Partition = { key: string; state: string };
+type Batch = { partition: Partition; rows: Candidate[]; hasMore: boolean };
 type ReferenceTask = Pick<BoardTask, "id" | "project" | "text" | "workLinks">;
 export type TaskReferenceMatcher = (task: ReferenceTask) => boolean | undefined;
 type Metadata = { text?: string; placement?: string; priority?: string; workLinks?: string };
@@ -83,13 +84,6 @@ export async function indexedTaskPage<Row>(
   const identity = databaseFileIdentity(source.filename);
   const expired = () => now() >= deadline;
   const statuses = (scope.statuses?.length ? scope.statuses : STATUSES).filter(status => !scope.openOnly || status !== "done");
-  const projects = scope.project
-    ? [scope.project, ...Object.keys(projectAliasSnapshot().aliases).filter(key => key !== scope.project && canonicalProject(key) === scope.project)]
-    : [""];
-  if (!scope.ids.length && projects.length * statuses.length > PARTITION_LIMIT) {
-    return { ...deferredTaskPage(), retryHint: "Narrow the status filter or request task ids." };
-  }
-
   const matchesText = (task: ReferenceTask) => matchesReference ? matchesReference(task)
     : !scope.query || task.text.toLowerCase().includes(scope.query);
   const matchesTask = (task: BoardTask) => (!scope.project || canonicalProject(task.project) === scope.project)
@@ -105,29 +99,62 @@ export async function indexedTaskPage<Row>(
     started = now();
   };
   const { project: storedProject, status, time } = taskListFields;
-  const scan = async (after: Position | undefined) => {
-    const found = new Map<string, Candidate>();
-    for (const key of projects) for (const state of statuses) {
+  const scan = async (partitions: Partition[], after: Position | undefined) => {
+    if (!partitions.length) return { candidates: [], complete: true };
+    // Read a bounded scan prefix plus at most one batch of lookahead per
+    // partition. Only one alias snapshot is used to enumerate the partitions.
+    const batchSize = Math.max(8, Math.ceil((SCAN_LIMIT + 1) / partitions.length));
+    const readBatch = async (partition: Partition, position: Position | undefined) => {
       if (expired()) return null;
+      const { key, state } = partition;
       const db = sharedStateReadonlyDatabase(source.filename);
       const seek = (phase: "head" | "tied" | "older", bindings: SQLQueryBindings[], cap: number) =>
         db.query<Candidate, SQLQueryBindings[]>(taskListSeekSql(!!key, phase)).all(...(key ? [key, state] : [state]), ...bindings, cap);
       // Separate seeks keep the id constraint indexed when thousands of rows
       // share the same timestamp as the cursor.
-      const sameTime = after && after.time >= scope.updatedSince
-        ? seek("tied", [after.time, after.id], SCAN_LIMIT + 1) : [];
-      const older = after && sameTime.length <= SCAN_LIMIT
-        ? seek("older", [after.time, scope.updatedSince], SCAN_LIMIT + 1 - sameTime.length)
-        : after ? [] : seek("head", [scope.updatedSince], SCAN_LIMIT + 1);
-      for (const row of [...sameTime, ...older]) {
-        const previous = found.get(row.id);
-        if (!previous || compare(row, previous) < 0) found.set(row.id, row);
-      }
+      const sameTime = position && position.time >= scope.updatedSince
+        ? seek("tied", [position.time, position.id], batchSize) : [];
+      const older = position && sameTime.length < batchSize
+        ? seek("older", [position.time, scope.updatedSince], batchSize - sameTime.length)
+        : position ? [] : seek("head", [scope.updatedSince], batchSize);
+      const rows = [...sameTime, ...older].reverse();
       if (expired()) return null;
       await pause();
+      return { partition, rows, hasMore: rows.length === batchSize };
+    };
+
+    // Keep the newest available candidate at the end. A partition is refilled
+    // only after its last buffered row wins the merge, before choosing again.
+    const batches: Batch[] = [];
+    const compareBatches = (a: Batch, b: Batch) => compare(b.rows.at(-1)!, a.rows.at(-1)!);
+    for (const partition of partitions) {
+      const batch = await readBatch(partition, after);
+      if (!batch) return null;
+      if (batch.rows.length) batches.push(batch);
     }
-    const ordered = [...found.values()].sort(compare);
-    return { candidates: ordered.slice(0, SCAN_LIMIT), complete: ordered.length <= SCAN_LIMIT };
+    batches.sort(compareBatches);
+
+    const found = new Map<string, Candidate>();
+    while (batches.length && found.size <= SCAN_LIMIT) {
+      let batch = batches.pop()!;
+      const row = batch.rows.pop()!;
+      if (!found.has(row.id)) found.set(row.id, row);
+      if (found.size > SCAN_LIMIT) break;
+      if (!batch.rows.length && batch.hasMore) {
+        const next = await readBatch(batch.partition, row);
+        if (!next) return null;
+        batch = next;
+      }
+      if (!batch.rows.length) continue;
+      let low = 0, high = batches.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (compareBatches(batches[mid]!, batch) < 0) low = mid + 1;
+        else high = mid;
+      }
+      batches.splice(low, 0, batch);
+    }
+    return { candidates: [...found.values()].slice(0, SCAN_LIMIT), complete: found.size <= SCAN_LIMIT };
   };
 
   const hasMetadataFilters = Boolean(scope.placement || scope.priorities?.length || scope.query);
@@ -150,6 +177,8 @@ export async function indexedTaskPage<Row>(
   const keyed = new Map<string, BoardTask>();
   let referenceDeferred = false;
   let scanned;
+  const partitions = scope.ids.length ? [] : (scope.project ? projectAliasKeys(scope.project) : [""])
+    .flatMap(key => statuses.map(state => ({ key, state })));
   if (scope.ids.length) {
     for (const id of scope.ids) {
       if (expired()) return deferredDeadlineTaskPage(boundary && typeof cursor === "string" ? cursor : undefined);
@@ -167,7 +196,7 @@ export async function indexedTaskPage<Row>(
     const index = scope.project ? taskListIndex.project : taskListIndex.installation;
     const definition = db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(index)?.sql;
     if (!taskListIndexCurrent(index, definition)) return deferredTaskPage();
-    scanned = await scan(boundary);
+    scanned = await scan(partitions, boundary);
     if (!scanned) return deferredDeadlineTaskPage(boundary && typeof cursor === "string" ? cursor : undefined);
   }
 
@@ -220,7 +249,7 @@ export async function indexedTaskPage<Row>(
   else if (remainingCount !== undefined) {
     if (!boundary) total = rows.length + remainingCount;
     else {
-      const head = await scan(undefined);
+      const head = await scan(partitions, undefined);
       if (!head && expired()) deadlineHit = true;
       else if (head?.complete) total = await count(head.candidates);
     }
