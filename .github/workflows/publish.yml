@@ -220,7 +220,7 @@ jobs:
 
       - name: Install dependencies
         if: steps.registry.outputs.exists == 'false'
-        run: bun install --frozen-lockfile
+        run: node workflow-source/scripts/ci-install.mjs
 
       - name: Audit dependencies before publish
         if: steps.registry.outputs.exists == 'false'
