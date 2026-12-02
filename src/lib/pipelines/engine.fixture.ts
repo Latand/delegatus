@@ -57,7 +57,7 @@ const rawCreatePipelineFromRequest = engineModule.createPipelineFromRequest;
 const createPipelineFromRequest: typeof rawCreatePipelineFromRequest = async (request, ports, options) =>
   await rawCreatePipelineFromRequest({ src: "/codex/creator.jsonl", ...request }, ports, options);
 const { registerPipelineTick } = await import("./controllerSignal");
-const { loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
+const { findPipelineRecord, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
 const { durableStageTurnEvidence } = await import("./durableEvidence");
 const { projectPipelineEvents } = await import("@/lib/lifecycle/projector");
 const { edgeRoundsUsed, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeMaxRounds, failEdgeRoundsUsed, pipelineCompletedUnreviewed } = await import("./failEdgeBudget");
@@ -1760,15 +1760,15 @@ function expectPipelineLeaseFree() {
 
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
-  await create(h.ports, stages);
-  await tickPipelines([], h.ports);
-  process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
-  let checks = 0;
-  h.ports.structuredDeliveryPublication = () => ++checks <= 2 ? "ready" : "unbound";
-  try { await tickPipelines([], h.ports); }
-  finally { delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; }
+  const lane = await create(h.ports, stages);
+  // Provisioning can reserve and dispatch in the first tick. Hold delivery
+  // as soon as the real reservation is persisted, including on that tick.
+  const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
+  h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
+  for (let tick = 0; tick < 2 && !reservation(); tick++) await tickPipelines([], h.ports);
   h.ports.structuredDeliveryPublication = () => "ready";
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.activation?.phase).toBe("reserved");
+  expect(reservation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
   return h;
 }
 
