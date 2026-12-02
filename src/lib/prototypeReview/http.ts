@@ -1,3 +1,5 @@
+import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
+import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -11,7 +13,7 @@ import { refuseAnonymous, teamActor } from "@/lib/team";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
-import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds, readFormRound } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
@@ -161,6 +163,15 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   try {
     const body = await request.json();
+    if (body?.reviewId !== undefined) {
+      const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+      if (!acceptNativeRelayHandoff(request, body, "form-read")) throw new PrototypeError("form caller is unavailable", 403);
+      const caller = nativeRelayConversation(request) ?? world.caller(request).conversationId;
+      const target = legatusFormTarget(caller, body.reviewId, body.taskId);
+      const expected = request.headers.get(PROTOTYPE_RECEIPT_SCOPE_HEADER);
+      if (expected !== null && (!caller || expected !== encodeURIComponent(legatusFormReceiptScope(caller, target)))) throw new PrototypeReceiptScopeError();
+      return NextResponse.json(readFormRound(target.round), { headers: { "cache-control": "private, no-store" } });
+    }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
       await refreshSeatDeliveries(target.seat!,delivery);

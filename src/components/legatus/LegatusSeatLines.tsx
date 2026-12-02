@@ -1,5 +1,6 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useEffect, useState } from "react";
 
 import { ChevronRight } from "@/components/icons";
@@ -161,7 +162,7 @@ export function LegatusSeatLines({ project, now, initialSystem, tick = true, fra
 
 /** The tick's state with its last and next wake, in the switch's own words. */
 function LegatusTickLine({ project, now }: { project: string; now: number }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const tick = useSeatTickSettings(project, true, "summary");
   const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
   return (

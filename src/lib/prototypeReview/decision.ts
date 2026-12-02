@@ -36,7 +36,7 @@ import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
-import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
@@ -301,8 +301,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     if (inProcess(request)) {
       request.authorize(project);
       if (request.kind === "legatus") {
-        const seat = currentLegatusSeat(request.conversationId);
-        if (!legatusDecisionsEnabled() || !seat || !legatusSeatProjectAccess(seat)(project)) {
+        if (!legatusDecisionsEnabled() || !legatusSeatForProject(request.conversationId, project)) {
           throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
         }
         if (taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)) {

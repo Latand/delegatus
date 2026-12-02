@@ -1,5 +1,8 @@
 import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
+import { PrototypeError } from "@/lib/prototypeReview/input";
+import { redactMonitorText } from "./redact";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -54,6 +57,32 @@ function readableAgenda() {
   return db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get() ? db : null;
 }
 
+/** Render submitted text as JSON strings on one physical line. Clip after
+ * redaction and count escaped units so quotes cannot inflate the wake. */
+function formPreview(entry: SeatAgendaEntry, recipient: string): string {
+  let target;
+  try { target = legatusFormTarget(recipient, entry.ref, entry.task_id); }
+  catch (error) { if (error instanceof PrototypeError) return ""; throw error; }
+  if (target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
+  const submitted = target.round.questions!;
+  let shortened = submitted.length > 7;
+  const quote = (value: string, limit: number) => {
+    const clean = redactMonitorText(value).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+    let result = "";
+    for (const char of clean) {
+      // Escape markup delimiters too: Delegatus also recognizes bracketed
+      // references and HTML comments outside the form.
+      const escaped = "<>[]`".includes(char) ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : JSON.stringify(char).slice(1, -1);
+      if (result.length + escaped.length > limit) { shortened = true; result += "…"; break; }
+      result += escaped;
+    }
+    return `"${result}"`;
+  };
+  const questions = submitted.slice(0, 7).map(q =>
+    `question ${quote(q.text, 80)}, recommended ${quote(q.options.find(option => option.recommended)?.label ?? "", 48)}`);
+  return `Form content${shortened ? " (shortened; read_prototype_review has the full form)" : ""}: ${questions.join(" | ")}`;
+}
+
 export function pendingSeatAgenda(project: string, limit: number, excluded: readonly string[] = [], holdUrgent = false): SeatAgendaEntry[] {
   const db = readableAgenda();
   if (!db) return [];
@@ -78,7 +107,7 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   const scope = reachable ? JSON.stringify(reachable) : null;
   const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
-  if (!legatus) return entries;
+  if (!legatus || !seat?.conversationId) return entries;
   for (const entry of entries) {
     if (entry.kind !== "legatus-question" || entry.task_id !== null) continue;
     // The wake needs the issue_report show reference. Read only the option
@@ -91,7 +120,8 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
     const digest = issueReportOptionDigest(option?.label);
     if (digest) entry.reportDigest = digest;
   }
-  return entries;
+  const recipient = seat.conversationId;
+  return entries.map(entry => entry.kind === "legatus-question" && !entry.reportDigest ? { ...entry, text: formPreview(entry, recipient) } : entry);
 }
 
 const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1
@@ -110,8 +140,8 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
   if (isLegatusProject(project)) {
     const seat = currentLegatusSeat(recipient);
     if (!seat || seat.project !== project) return false;
-    const canReach = legatusSeatProjectAccess(seat);
-    return rows.every(row => canReach(row.source_project));
+    const reachable = legatusReachableProjects(seat);
+    return reachable === null || rows.every(row => reachable.includes(row.source_project));
   }
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;

@@ -35,6 +35,17 @@ test("bounded provenance POST resolves the persisted sender", async () => {
   expect(await response.json()).toEqual({ [ref]: { origin: "agent", senderRole: "reviewer" } });
 });
 
+test("a seat's message the registry cannot place keeps the stored role word beside the other answers", async () => {
+  const seat = decodeCodexStructuredUserText(await encodeCodexStructuredUserText("seat fixture", undefined, null, { kind: "agent", role: "orchestrator", conversationId: "conversation_unplaced" })).metadataRef!;
+  const reviewer = decodeCodexStructuredUserText(await encodeCodexStructuredUserText("reviewer fixture", undefined, null, { kind: "agent", role: "reviewer" })).metadataRef!;
+  const response = await POST(request({ refs: [seat, reviewer] }));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    [seat]: { origin: "agent", senderRole: "orchestrator", senderConversationId: "conversation_unplaced" },
+    [reviewer]: { origin: "agent", senderRole: "reviewer" },
+  });
+});
+
 test("hostile requests are rejected before their body is consumed", async () => {
   const cases: Record<string, string>[] = [{ origin: "https://foreign.invalid" }, { origin: "null" }, { host: "foreign.invalid" }, { "sec-fetch-site": "cross-site" }];
   for (const headers of cases) {

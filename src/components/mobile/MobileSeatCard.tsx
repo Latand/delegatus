@@ -3,10 +3,12 @@
 import { Bot, ChevronRight, LoaderCircle, RotateCw, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
+import { seatRole } from "@/lib/roleFrames";
 import { applySpawnedConversationSnapshot } from "@/hooks/useFiles";
 import { refreshRuntime } from "@/hooks/useRuntime";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { requestFilesRefresh } from "@/lib/filesEvents";
-import { useLocale } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import { derivedSpawnTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
@@ -89,7 +91,8 @@ const SEAT_WORD_TONE: Record<SeatBadgeKind, SeatBadgeTone> = {
 
 /** The seat's mark: the phone's one avatar-shaped element, and it stands for
     a role rather than for a person. */
-function SeatMark() {
+function SeatMark({ project }: { project: string }) {
+  if (seatRole(project) === "legatus") return <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={32} /></span>;
   return (
     <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-accent-soft text-accent" aria-hidden>
       <Bot className="h-[18px] w-[18px]" />
@@ -177,7 +180,7 @@ export function MobileSeatCard({
       card's action, and the section under it. */
   legatus?: LegatusCardSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const nav = useMobileNavStore();
   const navState = useMobileNav();
   const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
@@ -613,8 +616,8 @@ export function MobileSeatCard({
         className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-[8px] px-0.5 py-1 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
       >
         <span className="relative inline-flex shrink-0">
-          {legatus ? legatus.mark : <SeatMark />}
-          {liveDeputy ? <DeputyTwin engine={file?.engine ?? "claude"} avatarPx={32} /> : null}
+          {legatus ? legatus.mark : <SeatMark project={project} />}
+          {liveDeputy ? <DeputyTwin project={project} engine={file?.engine ?? "claude"} avatarPx={32} /> : null}
         </span>
         {view.shape === "invitation" ? (
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">

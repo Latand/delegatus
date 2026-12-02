@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { isStagingMode } from "@/lib/staging";
-import { clientIdValid, configuredClientId, credentialStorageSupported, DYNAMIC_CLIENT, PLAN_SCOPE, planConfigured } from "./constants";
+import { clientIdValid, configuredClientId, credentialStorageSupported, DYNAMIC_CLIENT, PLAN_SCOPE, planEnabled } from "./constants";
 import { PlanError, unusableRefresh } from "./errors";
 import { validateIdentity } from "./idToken";
 import { PlanOAuth } from "./oauth";
@@ -31,11 +31,15 @@ export class PlanSession {
     return undefined;
   }
 
-  async status(model: string, owner: boolean, local: boolean): Promise<PlanStatus> {
+  /**
+   * Whether the browser runs on this machine is never decided here: a proxy
+   * can rewrite Host to 127.0.0.1. While an attempt waits for its callback the
+   * owner's answer says so, and the row offers the paste field either way.
+   */
+  async status(model: string, owner: boolean): Promise<PlanStatus> {
+    if (!planEnabled()) return { state: "off" };
     if (isStagingMode()) return { state: "off_staging" };
     if (!credentialStorageSupported()) return { state: "off_unsupported_platform" };
-    if (!planConfigured()) return { state: "off_unconfigured" };
-    if (owner && !local) return { state: "remote_browser" };
     try {
       const wasChanging = this.oauth.pending || this.signingOut;
       const row = await this.store.credentials();
@@ -51,14 +55,15 @@ export class PlanSession {
         ...(row?.email && !row.signedOut ? { account: { email: row.email } } : {}),
         ...(row?.models && !row.signedOut ? { planModels: { voiceBackend: row.models.includes(model) } } : {}),
         revocationConfirmed: row?.revocationConfirmed,
-        authorizeUrl: this.oauth.retryUrl };
+        authorizeUrl: this.oauth.retryUrl,
+        ...(state === "connecting" && this.oauth.awaitingCallback ? { awaitingCallback: true } : {}) };
     } catch (error) {
       return owner ? { state: "error", reason: error instanceof PlanError ? error.reason : "credential_file" } : { state: "error" };
     }
   }
 
   async eligible(model: string): Promise<boolean> {
-    if (isStagingMode() || this.signingOut || !planConfigured() || !credentialStorageSupported()) return false;
+    if (isStagingMode() || this.signingOut || !planEnabled() || !credentialStorageSupported()) return false;
     try {
       const row = await this.store.credentials();
       return !this.unavailable(row, model);
@@ -66,7 +71,7 @@ export class PlanSession {
   }
 
   async voiceBilling(model: string): Promise<"plan" | "policy_denied" | "not_eligible" | undefined> {
-    if (isStagingMode() || !planConfigured() || !credentialStorageSupported()) return undefined;
+    if (isStagingMode() || !planEnabled() || !credentialStorageSupported()) return undefined;
     try {
       const row = await this.store.credentials();
       if (row?.planRestriction === "policy_denied") return "policy_denied";
@@ -147,7 +152,7 @@ export class PlanSession {
   }
 
   async respond(body: Record<string, unknown> & { model: string }, signal: AbortSignal, owner: () => boolean) {
-    if (!planConfigured() || !credentialStorageSupported()) throw new PlanError("plan_disabled");
+    if (!planEnabled() || !credentialStorageSupported()) throw new PlanError("plan_disabled");
     validatePlanRequest(body);
     if (!owner()) throw new PlanError("plan_disabled");
     const grantAtAdmission = await this.store.credentials();
@@ -187,8 +192,13 @@ export class PlanSession {
     return this.oauth.start(consent, guard);
   }
 
+  paste(address: unknown, guard: () => boolean): Promise<void> {
+    if (this.signingOut) throw new PlanError("busy");
+    return this.oauth.paste(address, guard);
+  }
+
   async replaceRejectedRegistration(clientId: string, guard: () => boolean): Promise<void> {
-    if (!planConfigured()) throw new PlanError("plan_disabled");
+    if (!planEnabled()) throw new PlanError("plan_disabled");
     const dynamic = clientId === DYNAMIC_CLIENT && configuredClientId() === DYNAMIC_CLIENT;
     if ((!dynamic && !clientIdValid(clientId)) || configuredClientId() !== clientId) throw new PlanError("invalid_request");
     await this.store.transaction("credentials", async () => {

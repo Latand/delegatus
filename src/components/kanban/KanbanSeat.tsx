@@ -6,7 +6,8 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, 
 import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
 import { seatGrowth } from "@/lib/composerScroll";
 import { observeSeatGrowthInputs } from "./seatGrowthInputs";
-import { useLocale } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import { seatRole } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { OrchestratorPanel, type LegatusSeatSlots, type SeatSignal } from "@/components/orchestrator/OrchestratorPanel";
@@ -63,7 +64,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   /** The Legatus screen's seat: its title, the lines under its header and its cross-project column. */
   legatus?: LegatusSeatSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const seat = useKanbanSeat(project);
   /* The board's agent window, where the head's expand button opens the seat's conversation. */
   const openInWindow = useContext(AgentWindowOpener);
@@ -363,7 +364,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
         data-collapsed={seat.collapsed ? "1" : "0"}
         data-placement={seat.placement}
         data-role-host="seat"
-        data-role="orchestrator"
+        data-role={seatRole(project)}
         {...(legatus ? { "data-legatus-seat": "" } : {})}
         {...(side || seat.collapsed ? {} : { "data-composer-grows": "" })}
         style={style}
