@@ -63,8 +63,8 @@ export function scopeDirectory(scope: string): string | null {
   return projectKey.test(project) ? `roles/${role}/projects/${project}` : null;
 }
 
-export function validProfileRule(row: { id: unknown; scope: unknown; rule: unknown; why: unknown }): row is ProfileRule {
-  return typeof row.id === "string" && ruleId.test(row.id)
+export function validProfileRule(row: unknown): row is ProfileRule {
+  return fields(row, ["id", "scope", "rule", "why"]) && typeof row.id === "string" && ruleId.test(row.id)
     && typeof row.scope === "string" && scopeDirectory(row.scope) !== null
     && line(row.rule, RULE_MAX_CHARS) && line(row.why, WHY_MAX_CHARS, true);
 }

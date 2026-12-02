@@ -1,7 +1,7 @@
 import { canonicalRuleText, sameRule } from "../roleConsolidate";
 import { scopeProject } from "../roleScopes";
 import type { ProfileRule } from "./format";
-import { validateReviewRow } from "./syncRecords";
+import { conflictReason, decodeReviewRow } from "./syncRecords";
 
 export type RuleTree = ReadonlyMap<string, ProfileRule>;
 export interface Conflict {
@@ -80,7 +80,7 @@ function identical(a?: ProfileRule, b?: ProfileRule) {
 /** Inputs and output use S1 rule files keyed by id. Only Here uses store-side
  * project keys. Transport owns commit construction and ref comparison. */
 export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTree, options: MergeOptions = {}) {
-  for (const [id, row] of options.deferred ?? []) validateReviewRow(row, "deferred:" + id);
+  for (const [id, row] of options.deferred ?? []) decodeReviewRow(row, "deferred:" + id);
   const mapping = projectMapping(options);
   // Base can advance several times while a fetched folder waits for a mapping.
   const comparisonBase = (id: string) => {
@@ -99,12 +99,12 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
     const remoteAtLocalId = id !== localId ? remote.get(localId) ?? null : null;
     conflicts.push({ kind: "conflict", id, localId, local: left ?? null, remote: right ?? null,
       remoteAtLocalId,
-      reason: !left || !right ? "removal" : left.scope !== right.scope ? "level" : "wording" });
+      reason: conflictReason(left, right) });
     pinned.add(id);
     pinned.add(localId);
   };
   for (const open of options.conflicts ?? []) {
-    validateReviewRow(open, "conflict:" + open.id);
+    decodeReviewRow(open, "conflict:" + open.id);
     conflict(open.id, open.localId);
   }
   const conflictIds = new Set(pinned);

@@ -1,97 +1,111 @@
+import { z } from "zod";
 import { ProfileError, profileName, projectKey, ruleId, validProfileRule, type ProfileRule } from "./format";
 import type { Conflict, DeferredImport } from "./merge";
-import { objectId } from "./repository";
+import { objectId, profileId } from "./repository";
 import type { Binding, SyncRecord } from "./service";
 
-const validId = (id: unknown): id is string => typeof id === "string" && ruleId.test(id);
-const validCount = (count: unknown) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
-const validRef = (ref: unknown) => typeof ref === "string" && objectId.test(ref);
-const validIds = (ids: unknown) => Array.isArray(ids) && ids.every(validId);
-const validDate = (date: unknown) => typeof date === "string" && Number.isFinite(Date.parse(date));
-function validMap(value: unknown, entry: (key: string, value: unknown) => boolean) {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    && Object.entries(value).every(([key, item]) => entry(key, item));
+const id = z.string().regex(ruleId);
+const ids = z.array(id);
+const ref = z.string().regex(objectId);
+const count = z.int().nonnegative();
+const date = z.string().refine(value => Number.isFinite(Date.parse(value)));
+const project = z.string().regex(projectKey);
+// Check the persisted keys themselves, including keys a JSON map parser may discard.
+function keyedMap<T>(keys: RegExp, values: z.ZodType<T>) {
+  return z.custom<Record<string, T>>(raw => raw !== null && typeof raw === "object" && !Array.isArray(raw)
+    && Object.entries(raw).every(([key, value]) => keys.test(key) && values.safeParse(value).success));
 }
-const validHolds = (holds: unknown) => validMap(holds, (id, reason) =>
-  validId(id) && (reason === "privacy_hint" || reason === "unsupported_scope"));
+const holds = keyedMap(ruleId, z.enum(["privacy_hint", "unsupported_scope"]));
+const acknowledgements = keyedMap(ruleId, z.string().regex(/^[a-f0-9]{64}$/u));
+const database = z.string().nullable();
+const outcome = z.strictObject({
+  at: date, outcome: z.enum(["synced", "conflicts", "failed"]), detail: z.string().optional(),
+});
+const plan = z.strictObject({ ruleCount: count, holds });
+const projection = plan.extend({
+  revision: z.int().min(-1), projectCounts: keyedMap(projectKey, count), manifestBlob: ref.nullable(),
+});
 
-function validProjection(projection: Binding["projection"]) {
-  return projection && Number.isSafeInteger(projection.revision) && projection.revision >= -1
-    && validCount(projection.ruleCount) && validHolds(projection.holds)
-    && validMap(projection.projectCounts, (key, count) => projectKey.test(key) && validCount(count))
-    && (projection.manifestBlob === null || validRef(projection.manifestBlob));
+const localBinding = z.strictObject({
+  kind: z.literal("binding"), profileId: z.string().regex(profileId), name: z.string().refine(profileName),
+  language: z.enum(["uk", "en"]), storage: z.strictObject({ kind: z.literal("local") }),
+  generation: z.string().min(1), base: ref.nullable(), parent: ref.nullable(), commitCount: count,
+  creator: z.strictObject({ pid: count, expiresAt: count }).optional(), plan: plan.optional(),
+  baseDatabase: database.optional(), pendingIds: ids.optional(), acknowledgements: acknowledgements.optional(),
+  excluded: ids, heldBack: ids, autoApply: z.literal(false), folderMap: keyedMap(projectKey, project),
+  lastSync: outcome.nullable(), projection,
+});
+// Before the first apply, S1 can save a creation claim, a plan or a retry.
+// Every apply writes the complete merged shape in the same transaction.
+const mergedBinding = localBinding.extend({
+  base: ref, baseDatabase: database, pendingIds: ids, acknowledgements, lastSync: outcome,
+  lastMerge: z.string().min(1), autoApply: z.boolean(), converged: z.boolean(), pendingPush: z.boolean(),
+  conflictCount: count, sharedRuleCount: count, deferredCount: count, keptBoth: keyedMap(ruleId, id),
+  creator: z.undefined().optional(), plan: z.undefined().optional(),
+}).refine(row => row.lastSync.outcome === "failed" || row.lastSync.outcome === (row.conflictCount ? "conflicts" : "synced"));
+const binding = z.union([
+  localBinding.refine(row => row.base === null
+    ? row.parent === null && row.commitCount === 0 && (row.lastSync === null || row.lastSync.outcome === "failed")
+    : row.creator === undefined && row.plan === undefined && row.commitCount > 0
+      && row.lastSync !== null && row.lastSync.outcome !== "conflicts"),
+  mergedBinding,
+]);
+
+export function conflictReason(local?: ProfileRule | null, remote?: ProfileRule | null): Conflict["reason"] {
+  if (!local || !remote) return "removal";
+  return local.scope === remote.scope ? "wording" : "level";
 }
+const rule = z.custom<ProfileRule>(validProfileRule);
+const conflict = z.strictObject({
+  kind: z.literal("conflict"), id, localId: id, local: rule.nullable(), remote: rule.nullable(),
+  remoteAtLocalId: rule.nullable(), reason: z.enum(["wording", "removal", "level"]),
+}).refine(row => (row.local === null || row.local.id === row.localId)
+  && (row.remote === null || row.remote.id === row.id)
+  && (row.remoteAtLocalId === null || (row.id !== row.localId && row.remoteAtLocalId.id === row.localId))
+  && row.reason === conflictReason(row.local, row.remote));
 
-const localFields = new Set(["kind", "profileId", "name", "language", "storage", "generation", "base", "parent",
-  "baseDatabase", "commitCount", "creator", "plan", "pendingIds", "acknowledgements", "excluded", "heldBack",
-  "autoApply", "folderMap", "lastSync", "projection"]);
-const mergeFields = new Set(["lastMerge", "converged", "deferredCount", "conflictCount", "sharedRuleCount", "pendingPush", "keptBoth"]);
+const deferred = z.strictObject({
+  kind: z.literal("deferred"), id, before: rule.nullable(), remote: rule,
+}).refine(row => row.remote.id === row.id && (row.before === null || row.before.id === row.id));
 
-export function validateMergeBinding(row: Binding) {
-  const { projection, lastSync, plan, creator } = row;
-  if (typeof row.profileId !== "string" || !row.profileId || !profileName(row.name)
-    || (row.language !== "en" && row.language !== "uk") || row.storage?.kind !== "local"
-    || typeof row.generation !== "string" || !row.generation || !validCount(row.commitCount)
-    || (row.parent !== null && !validRef(row.parent)) || (row.base !== null && !validRef(row.base))
-    || !validIds(row.excluded) || !validIds(row.heldBack)
-    || !validMap(row.folderMap, (key, target) => projectKey.test(key) && typeof target === "string" && projectKey.test(target))
-    || !validProjection(projection)
-    || (lastSync !== null && (!lastSync || !validDate(lastSync.at) || !["synced", "conflicts", "failed"].includes(lastSync.outcome)))
-    || (row.baseDatabase != null && typeof row.baseDatabase !== "string")
-    || (creator !== undefined && (!creator || !validCount(creator.pid) || !validCount(creator.expiresAt)))
-    || (plan !== undefined && (!plan || !validCount(plan.ruleCount) || !validHolds(plan.holds)))
-    || (row.pendingIds !== undefined && !validIds(row.pendingIds))
-    || (row.acknowledgements !== undefined && !validMap(row.acknowledgements, (id, review) => validId(id) && typeof review === "string"))) {
-    throw new ProfileError("corrupt_profile_merge_binding", 500);
-  }
+// Affected membership rows can still carry a local project key before succession.
+const scope = z.string().regex(/^(?:machine|project:[^:\s*]+|role:(?:\*|[^:\s*]+):[^:\s*]+)$/u);
+const syncFields = { kind: z.literal("sync"), id: z.string().min(1), at: date, base: ref.nullable(), fetched: ref,
+  scopes: z.array(scope), conflicts: ids, automatic: ids };
+const sync = z.discriminatedUnion("operation", [
+  z.strictObject({ ...syncFields, operation: z.literal("apply"), pushed: ref.optional() }),
+  z.strictObject({ ...syncFields, operation: z.literal("resolve"),
+    resolution: z.strictObject({ id, choice: z.enum(["local", "remote", "both", "keep", "delete"]) }) }),
+]).refine(row => row.operation === "apply" || (row.base === row.fetched && !row.automatic.length
+  && !row.conflicts.includes(row.resolution.id)));
 
-  // S1 writes only local fields. First apply adds the entire merge state.
-  const extra = Object.keys(row).filter(key => !localFields.has(key));
-  if (!extra.length && row.autoApply === false) return;
-  if (!extra.every(key => mergeFields.has(key)) || typeof row.lastMerge !== "string" || !row.lastMerge || !validRef(row.base)
-    || typeof row.autoApply !== "boolean" || typeof row.converged !== "boolean" || typeof row.pendingPush !== "boolean"
-    || !validCount(row.deferredCount) || !validCount(row.conflictCount) || !validCount(row.sharedRuleCount)
-    || !validMap(row.keptBoth, (local, remote) => validId(local) && validId(remote))) {
-    throw new ProfileError("corrupt_profile_merge_binding", 500);
-  }
+function decode<T>(schema: z.ZodType<T>, raw: unknown, error: string): T {
+  const result = schema.safeParse(raw);
+  if (!result.success) throw new ProfileError(error, 500);
+  return result.data;
 }
-
-function ruleAt(row: ProfileRule | null, id: string) {
-  return row?.id === id && validProfileRule(row);
+function parseJson(json: string, error: string): unknown {
+  try { return JSON.parse(json); }
+  catch { throw new ProfileError(error, 500); }
 }
-
-export function validateReviewRow(row: Conflict | DeferredImport, key?: string) {
-  if (!validId(row?.id) || (key !== undefined && key !== row.kind + ":" + row.id)) {
-    throw new ProfileError("corrupt_profile_review_row", 500);
-  }
-  if (row.kind === "deferred") {
-    if (!ruleAt(row.remote, row.id) || (row.before !== null && !ruleAt(row.before, row.id))) {
-      throw new ProfileError("corrupt_profile_deferred_import", 500);
-    }
-    return;
-  }
-  if (row.kind !== "conflict" || !validId(row.localId) || !["wording", "removal", "level"].includes(row.reason)
-    || (row.local !== null && !ruleAt(row.local, row.localId)) || (row.remote !== null && !ruleAt(row.remote, row.id))
-    || (row.remoteAtLocalId !== null && (row.id === row.localId || !ruleAt(row.remoteAtLocalId, row.localId)))) {
-    throw new ProfileError("corrupt_profile_conflict", 500);
-  }
+export function decodeBinding(raw: unknown): Binding {
+  return decode(binding, raw, "corrupt_profile_merge_binding");
 }
-
-export function readReviewRow(key: string, json: string) {
+export function readBinding(json: string): Binding {
+  return decodeBinding(parseJson(json, "corrupt_profile_merge_binding"));
+}
+export function decodeReviewRow(raw: unknown, key?: string): Conflict | DeferredImport {
+  const kind = raw && typeof raw === "object" && "kind" in raw && raw.kind;
   let row: Conflict | DeferredImport;
-  try { row = JSON.parse(json); }
-  catch { throw new ProfileError("corrupt_profile_review_row", 500); }
-  validateReviewRow(row, key);
+  if (kind === "conflict") row = decode(conflict, raw, "corrupt_profile_conflict");
+  else if (kind === "deferred") row = decode(deferred, raw, "corrupt_profile_deferred_import");
+  else throw new ProfileError("corrupt_profile_review_row", 500);
+  if (key !== undefined && key !== row.kind + ":" + row.id) throw new ProfileError("corrupt_profile_review_row", 500);
   return row;
 }
-
-export function validateSyncRecord(row: SyncRecord) {
-  if (typeof row.id !== "string" || !row.id || !validDate(row.at)
-    || (row.base !== null && !validRef(row.base)) || !validRef(row.fetched)
-    || !Array.isArray(row.scopes) || !row.scopes.every(scope => typeof scope === "string")
-    || !validIds(row.conflicts) || !validIds(row.automatic)) throw new ProfileError("corrupt_profile_sync", 500);
-  if (row.operation === "apply" && row.resolution === undefined && (row.pushed === undefined || validRef(row.pushed))) return;
-  if (row.operation === "resolve" && row.pushed === undefined && row.resolution && validId(row.resolution.id)
-    && ["local", "remote", "both", "keep", "delete"].includes(row.resolution.choice)) return;
-  throw new ProfileError("corrupt_profile_sync", 500);
+export function readReviewRow(key: string, json: string) {
+  return decodeReviewRow(parseJson(json, "corrupt_profile_review_row"), key);
+}
+export function decodeSyncRecord(raw: unknown): SyncRecord {
+  return decode(sync, raw, "corrupt_profile_sync");
 }

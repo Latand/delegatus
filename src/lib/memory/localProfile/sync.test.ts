@@ -12,7 +12,7 @@ import { deleteRule, leaveSeatLessons, lessonKnownValuesFile, refreshLessonKnown
 import { storedProfileReviewTexts } from "../roleViewSource";
 import type { ProfileRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
-import { bindings, createProfile, getBinding, setExclusion } from "./service";
+import { bindings, createProfile, exportProfile, getBinding, profileHistory, profilePanel, setExclusion } from "./service";
 import { applyProfileMerge, confirmProfilePush, previewProfileMerge, profileConflicts, resolveProfileConflict } from "./sync";
 
 const ref = (n: number) => n.toString(16).padStart(40, "0");
@@ -40,24 +40,26 @@ async function reviewed(base: ReturnType<typeof snapshot>, remote: ReturnType<ty
   return applyProfileMerge(input, (await previewProfileMerge(input)).review);
 }
 
-// Change one field in the writer's saved bytes, then compare every profile
-// row (including projection and history) across the refused operations.
+// Mutate a real writer's JSON. Compare both collections while the damaged
+// bytes are still present, then restore the fixture for the next independent case.
 async function withDamagedRow(key: string, field: string, value: unknown, check: () => Promise<void>) {
   const store = (await bindings())!;
   const db = new Database(store.filename);
   try {
-    const column = "UPDATE state_rows SET value_json = ";
     const match = " WHERE collection = 'memory_profile_sync' AND row_key = ?";
+    const saved = db.query<{ value_json: string }, [string]>("SELECT value_json FROM state_rows" + match).get(key)!;
+    const update = "UPDATE state_rows SET value_json = ";
     const result = value === undefined
-      ? db.query(column + "json_remove(value_json, ?)" + match).run(field, key)
-      : db.query(column + "json_set(value_json, ?, json(?))" + match).run(field, JSON.stringify(value), key);
+      ? db.query(update + "json_remove(value_json, ?)" + match).run(field, key)
+      : db.query(update + "json_set(value_json, ?, json(?))" + match).run(field, JSON.stringify(value), key);
     expect(result.changes).toBe(1);
-    const rows = db.query("SELECT row_key, value_json FROM state_rows WHERE collection = 'memory_profile_sync' ORDER BY row_key");
+    const rows = db.query("SELECT collection, row_key, value_json FROM state_rows WHERE collection IN ('role_memory', 'memory_profile_sync') ORDER BY collection, row_key");
     const before = rows.all();
     const revisions = [store.revision(), roleMemoryCollection()!.revision()];
     await check();
     expect(rows.all()).toEqual(before);
     expect([store.revision(), roleMemoryCollection()!.revision()]).toEqual(revisions);
+    db.query(update + "?" + match).run(saved.value_json, key);
   } finally { db.close(); }
 }
 
@@ -94,6 +96,110 @@ test.each(["missing", "invalid entry"])("a merged binding refuses an exclusion l
     await expect(previewProfileMerge(input)).rejects.toThrow("corrupt_profile_merge_binding");
     await expect(applyProfileMerge(input)).rejects.toThrow("corrupt_profile_merge_binding");
   });
+}));
+
+test("a saved wording conflict with a missing remote side refuses listing and deletion", () => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const remote = snapshot(ref(2), { ...original, rule: remoteText });
+  await reviewed(base, remote);
+  const [open] = await profileConflicts();
+  expect(open.reason).toBe("wording");
+  await withDamagedRow("conflict:" + open.id, "$.remote", null, async () => {
+    await expect(profileConflicts()).rejects.toThrow("corrupt_profile_conflict");
+    await expect(resolveProfileConflict(open.id, "delete", open.review)).rejects.toThrow("corrupt_profile_conflict");
+  });
+}));
+
+test("a saved cross-ID level conflict refuses local version metadata on the incoming rule", () => inProfileInstall(async () => {
+  const base = await start();
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
+  const incoming = { ...example(2, "role:*:builder"), rule: localText };
+  await reviewed(base, snapshot(ref(2), original, incoming));
+  const [open] = await profileConflicts();
+  expect(open).toMatchObject({ id: incoming.id, localId: original.id, reason: "level" });
+  expect(roleMemoryCollection()!.get("r:" + incoming.id)).toBeNull();
+  await withDamagedRow("conflict:" + incoming.id, "$.remote.versionOf", original.id, async () => {
+    await expect(profileConflicts()).rejects.toThrow("corrupt_profile_conflict");
+    await expect(resolveProfileConflict(incoming.id, "remote", open.review)).rejects.toThrow("corrupt_profile_conflict");
+  });
+}));
+
+test("a merged binding must retain the pending export of a newly included rule", () => inProfileInstall(async () => {
+  const privateRule = example(2, "machine");
+  seed([original, privateRule]);
+  const created = await createProfile("Tiles", "en", [privateRule.id]);
+  const base = snapshot(created.profile!.base!, original);
+  await reviewed(base, base);
+  await setExclusion(privateRule.id, false);
+  expect((await getBinding()).pendingIds).toEqual([privateRule.id]);
+  const input = { base, remote: base };
+  const preview = await previewProfileMerge(input);
+  expect(preview.tree.has(privateRule.id)).toBe(true);
+  await withDamagedRow("binding", "$.pendingIds", undefined, async () => {
+    await expect(previewProfileMerge(input)).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(applyProfileMerge(input, preview.review)).rejects.toThrow("corrupt_profile_merge_binding");
+  });
+}));
+
+test("a merged binding with an unusable repository ID stops every opener", () => inProfileInstall(async () => {
+  const base = await start();
+  await reviewed(base, base);
+  const input = { base, remote: base };
+  await withDamagedRow("binding", "$.profileId", "invalid", async () => {
+    await expect(profilePanel()).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(profileHistory(null)).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(exportProfile()).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(previewProfileMerge(input)).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(applyProfileMerge(input)).rejects.toThrow("corrupt_profile_merge_binding");
+  });
+}));
+
+test("an empty affected scope prevents push confirmation", () => inProfileInstall(async () => {
+  const base = await start();
+  const { record } = await reviewed(base, snapshot(ref(2), { ...original, rule: remoteText }));
+  expect(record.scopes).toEqual(["machine"]);
+  await withDamagedRow("sync:" + record.id, "$.scopes", [""], async () => {
+    await expect(confirmProfilePush(record.id, ref(3))).rejects.toThrow("corrupt_profile_sync");
+  });
+}));
+
+test("a malformed sync detail refuses the panel read and the next apply", () => inProfileInstall(async () => {
+  const base = await start();
+  await reviewed(base, base);
+  await withDamagedRow("binding", "$.lastSync.detail", {}, async () => {
+    await expect(getBinding()).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(profilePanel()).rejects.toThrow("corrupt_profile_merge_binding");
+    await expect(applyProfileMerge({ base, remote: base })).rejects.toThrow("corrupt_profile_merge_binding");
+  });
+}));
+
+test("each saved S3 record rejects unknown fields and wrong value types", () => inProfileInstall(async () => {
+  const base = await start();
+  const second = example(2, "machine"), folder = example(3, "project:" + waitingFolder);
+  seed([{ ...original, rule: localText }, second]);
+  const { record } = await reviewed(base, snapshot(ref(2), { ...original, rule: remoteText },
+    { ...second, rule: "Place the square tile on a shelf." }, folder));
+  const open = (await profileConflicts()).find(row => row.id === original.id)!;
+  const resolution = await resolveProfileConflict(open.id, "local", open.review);
+  const store = (await bindings())!;
+  const cases = [
+    ["binding", "$", "commitCount", "corrupt_profile_merge_binding"],
+    ["conflict:" + second.id, "$", "reason", "corrupt_profile_conflict"],
+    ["conflict:" + second.id, "$.remote", "why", "corrupt_profile_conflict"],
+    ["deferred:" + folder.id, "$", "before", "corrupt_profile_deferred_import"],
+    ["sync:" + record.id, "$", "scopes", "corrupt_profile_sync"],
+    ["sync:" + resolution.record.id, "$", "at", "corrupt_profile_sync"],
+    ["sync:" + resolution.record.id, "$.resolution", "choice", "corrupt_profile_sync"],
+  ];
+  for (const [key, path, field, error] of cases) {
+    expect(store.get(key)).toBeTruthy();
+    for (const name of ["extraField", field]) {
+      await withDamagedRow(key, path + "." + name, false, async () => {
+        expect(() => store.get(key)).toThrow(error);
+      });
+    }
+  }
 }));
 
 test.each([false, true])("confirmation checks the stored sync ID, already pushed %p", confirmed => inProfileInstall(async () => {

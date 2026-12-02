@@ -11,7 +11,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
-import { validateMergeBinding, validateReviewRow, validateSyncRecord } from "./syncRecords";
+import { decodeBinding, decodeSyncRecord, readBinding, decodeReviewRow } from "./syncRecords";
 import { blobId, ProfileRepository } from "./repository";
 
 interface MergeState {
@@ -70,10 +70,17 @@ function key(row: ProfileRow) {
     default: return row.kind;
   }
 }
-function validateSyncRow(row: ProfileRow) {
-  if (row.kind === "binding") validateMergeBinding(row);
-  if (row.kind === "conflict" || row.kind === "deferred") validateReviewRow(row);
-  if (row.kind === "sync") validateSyncRecord(row);
+function decodeProfileRow(raw: unknown): ProfileRow {
+  const row = raw as ProfileRow | null;
+  switch (row?.kind) {
+    case "binding": return decodeBinding(raw);
+    case "sync": return decodeSyncRecord(raw);
+    case "conflict": case "deferred": return decodeReviewRow(raw);
+    case "pack": if (typeof row.base === "string" && typeof row.data === "string") return row; break;
+    case "entry": if (typeof row.id === "string" && typeof row.scope === "string") return row; break;
+    case "membership": if (typeof row.scope === "string" && Array.isArray(row.active)) return row; break;
+  }
+  throw new ProfileError("corrupt_profile_record", 500);
 }
 const seed = { collection, schemaVersion: 1, migrationId: "local-memory-profile-v2", key, loadRecords: () => [] };
 let handle: { file: string; store: SqliteStateCollection<ProfileRow> } | undefined;
@@ -88,23 +95,15 @@ export async function bindings(create = false) {
   handle?.store.close();
   const store = new SqliteStateCollection<ProfileRow>(file, {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
-    validate: validateSyncRow,
-    decode: raw => {
-      const row = raw as ProfileRow;
-      if (row) validateSyncRow(row);
-      if (row?.kind === "sync" || row?.kind === "conflict" || row?.kind === "deferred") return row;
-      if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
-      if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
-      if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;
-      return row?.kind === "binding" && row.storage?.kind === "local" && typeof row.generation === "string" && row.projection?.holds ? row : null;
-    },
+    validate: decodeProfileRow, decode: decodeProfileRow,
+    decodeError: error => error instanceof ProfileError ? error : new ProfileError("corrupt_profile_record", 500),
   });
   handle = { file, store };
   return store;
 }
 function bindingRow(store: SqliteStateCollection<ProfileRow> | null) {
   const row = store?.get("binding");
-  if (row && row.kind !== "binding") throw new ProfileError("invalid_binding", 500);
+  if (row && row.kind !== "binding") throw new ProfileError("corrupt_profile_merge_binding", 500);
   return row ?? null;
 }
 async function save(prior: Binding | null, next: Binding, options: {
@@ -143,7 +142,7 @@ async function restoredBinding(row: Binding, identity: string) {
   if (!incident?.backup || path.basename(incident.backup) !== incident.backup) return false;
   const saved = readStateCollectionSelection(statePath(BACKUP_DIRECTORY, incident.backup), collection, { keys: ["binding"] })?.rows[0];
   if (!saved) return false;
-  const backup = JSON.parse(saved.valueJson) as Binding;
+  const backup = readBinding(saved.valueJson);
   return backup.profileId === row.profileId && backup.base === row.base;
 }
 async function settle(repo: ProfileRepository, row: Binding): Promise<Binding> {
@@ -214,6 +213,7 @@ async function record(row: Binding) {
     // After SQLite commits, every operation that uses the ref can replay this CAS.
     return panel(await settle(repo, row));
   } catch (error) {
+    if (error instanceof ProfileError && error.code.startsWith("corrupt_profile_")) throw error;
     if (!row.base || !(error instanceof ProfileError && error.status === 409)) {
       const detail = error instanceof ProfileError ? error.code : "profile_unavailable";
       try { await save(row, { ...row, generation: randomUUID(), creator: undefined, lastSync: { at: new Date().toISOString(), outcome: "failed", detail } }, { database }); }

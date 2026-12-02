@@ -15,7 +15,7 @@ import { type Change, type Conflict, type DeferredImport, planProfileMerge, proj
 import { collection, type IndexRow, memoryRevision, privacyReview, projectChanges } from "./projection";
 import { blobId, objectId } from "./repository";
 import { bindings, getBinding, type Binding, type MergedBinding, type SyncRecord } from "./service";
-import { readReviewRow } from "./syncRecords";
+import { conflictReason, readReviewRow } from "./syncRecords";
 
 type Delta = Awaited<ReturnType<typeof projectChanges>>;
 export interface MergeInput {
@@ -173,7 +173,7 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
     const other = input.remote.rules.get(key);
     return !other || row.rule !== other.rule || row.scope !== other.scope || row.why !== other.why;
   });
-  const next: MergedBinding = { ...binding, keptBoth, base: input.remote.ref, parent: binding.base === input.remote.ref ? binding.parent : binding.base,
+  const next: MergedBinding = { ...binding, creator: undefined, plan: undefined, keptBoth, base: input.remote.ref, parent: binding.base === input.remote.ref ? binding.parent : binding.base,
     generation: id, lastMerge: id, conflictCount: plan.conflicts.length, sharedRuleCount: plan.tree.size,
     pendingPush, converged: binding.converged || (!pendingPush && !plan.deferredImports.length && !plan.conflicts.length),
     deferredCount: plan.deferredRows.length, baseDatabase: database, projection: delta.projection, pendingIds: [],
@@ -209,7 +209,7 @@ function observed(row: Conflict, binding: Binding) {
   const local = current?.kind === "rule" && current.state === "active" && !current.versionOf ? ruleFields(current) : null;
   const mapping = projectMapping({ folderMap: binding.folderMap, canonicalProject: projectAliasResolver() });
   if (local) local.scope = mapping.treeScope(local.scope, row.local ?? row.remote ?? undefined);
-  const reason = !local || !row.remote ? "removal" : local.scope === row.remote.scope ? "wording" : "level";
+  const reason = conflictReason(local, row.remote);
   const currentRow: Conflict = { ...row, local, reason };
   const shared = row.localId !== row.id ? store?.get("r:" + row.id) : null;
   const sharedLocal = shared?.kind === "rule" ? { ...ruleFields(shared), state: shared.state } : null;

@@ -11,6 +11,7 @@ import { statePath } from "@/lib/configDir";
 import { PROFILE_REF, ProfileError } from "./format";
 
 const ZERO = "0".repeat(40);
+export const profileId = /^[a-f0-9-]{36}$/u;
 export const objectId = /^[a-f0-9]{40}$/u;
 export function blobId(text: string) {
   return createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
@@ -22,7 +23,7 @@ export class ProfileRepository {
   readonly directory: string;
   private readonly deadline = Date.now() + 60_000;
   constructor(id: string) {
-    if (!/^[a-f0-9-]{36}$/u.test(id)) throw new ProfileError("invalid_binding", 500);
+    if (!profileId.test(id)) throw new ProfileError("invalid_binding", 500);
     this.directory = statePath("profiles", id + ".git");
   }
 
