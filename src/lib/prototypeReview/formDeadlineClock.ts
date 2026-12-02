@@ -1,4 +1,4 @@
-import { withFileTransaction, FileTransactionBusyError } from "@/lib/state/fileTransaction";
+import { FileTransactionAdmissionError, FileTransactionBusyError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { decidePrototype } from "./decision";
@@ -28,6 +28,7 @@ import { prototypeWorld, type PrototypeWorld } from "./world";
 export const FORM_DEADLINE_IDLE_POLL_MS = 60_000;
 export const FORM_DEADLINE_MAX_WAIT_MS = FORM_DEADLINE_IDLE_POLL_MS;
 const FIRE_PAGE = 16;
+const BUSY_ROUND_RETRY_MS = 1_000;
 /** The Legatus decision log drops rows past 90 days at most this often, decisions or not. */
 export const LEGATUS_LOG_PRUNE_INTERVAL_MS = 60 * 60_000;
 
@@ -40,7 +41,7 @@ export interface FormDeadlineClockPorts {
   /** Who receives a decided form: the project's seat. */
   world: PrototypeWorld;
 }
-export type FormDeadlineOutcome = "decided" | "answered" | "ineligible" | "held" | "skipped";
+export type FormDeadlineOutcome = "decided" | "answered" | "ineligible" | "held" | "busy" | "skipped";
 
 const productionPorts = (): FormDeadlineClockPorts => ({
   now: Date.now,
@@ -114,12 +115,18 @@ export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcom
         await pruneLegatusDecisionLog(ports.now()).catch(error => console.error("[legatus log] prune failed", error instanceof Error ? error.message : String(error)));
       }
       if (!legatusTimerSwitchOn() || !localLegatusSeat()) return results;
-      for (const row of expiredFormDeadlines(ports.now(), FIRE_PAGE)) {
+      const due = expiredFormDeadlines(ports.now(), FIRE_PAGE);
+      for (const row of due) {
         try { results.push({ reviewId: row.reviewId, outcome: await fireFormDeadline(row.reviewId, ports) }); }
         catch (error) {
           retry = FORM_DEADLINE_IDLE_POLL_MS;
           if (!(error instanceof FileTransactionBusyError)) console.error("[form deadline] fire failed", row.reviewId, error instanceof Error ? error.message : String(error));
         }
+      }
+      if (results.some(row => row.outcome === "busy")) {
+        // Continue draining a full page that made progress before backing off.
+        retry = due.length === FIRE_PAGE && results.some(row => row.outcome === "decided" || row.outcome === "answered" || row.outcome === "ineligible")
+          ? 0 : BUSY_ROUND_RETRY_MS;
       }
     } catch (error) {
       retry = FORM_DEADLINE_IDLE_POLL_MS;
@@ -136,6 +143,17 @@ export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcom
 
 const firedAtDeadline = (round: PrototypeReviewRound | undefined) => round?.decision?.decidedBy?.kind === "legatus" && round.decision.decidedBy.via === "deadline";
 
+/** Leave a busy round armed. Nested store and switch admission still use the
+    normal state retry, reacquiring the round and reading it again each time. */
+function tryDeadlineDecision(reviewId: string, decide: () => FormDeadlineOutcome): FormDeadlineOutcome {
+  const site = "form deadline decision";
+  try { return withFileTransactionAttempt(decisionLock(reviewId), site, decide); }
+  catch (error) {
+    if (error instanceof FileTransactionAdmissionError && error.callSite === site) return "busy";
+    throw error;
+  }
+}
+
 /**
  * Decide one expired form as Legatus, under the round's decision lock. The
  * record is re-read there: a cancel, an extension or an answer that won the
@@ -146,7 +164,7 @@ const firedAtDeadline = (round: PrototypeReviewRound | undefined) => round?.deci
  */
 export async function fireFormDeadline(reviewId: string, ports: Pick<FormDeadlineClockPorts, "now" | "deliver" | "world">): Promise<FormDeadlineOutcome> {
   let owed: { taskId: string | null } | null = null;
-  const outcome = await withFileTransaction(decisionLock(reviewId), "prototype decision is busy", () => withPrototypeState(() => withLegatusTimerSwitch((): FormDeadlineOutcome => {
+  const outcome = await withPrototypeState(() => tryDeadlineDecision(reviewId, () => withLegatusTimerSwitch((): FormDeadlineOutcome => {
     const now = ports.now();
     const record: FormDeadline | null = readFormDeadline(reviewId);
     if (!record || record.state !== "running" || Date.parse(record.at) > now) return "skipped";

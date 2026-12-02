@@ -8,6 +8,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
+import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { setFormDeadlineBinding } from "@/lib/mcp/formDeadlineTool";
@@ -21,7 +22,7 @@ import { decisionsPOST } from "./http";
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { prototypeDelivery } from "./decision";
 import { deliverPrototypeDecision, resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests } from "./deliveryWorker";
-import { findPrototypeRound, publishPrototype } from "./store";
+import { decisionLock, findPrototypeRound, publishPrototype } from "./store";
 import { clearSeatRoundsForTests } from "./seatRounds";
 import { prototypeReviewReplica } from "./model";
 import { isPrototypeReplica } from "./replica";
@@ -461,6 +462,36 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log)").get()).toEqual({ total: 0 });
   setSystemTime(new Date(NOW + 91 * 24 * 60 * MINUTE));
   expect(await (await log()).json()).toEqual({ decisions: [], nextBefore: null });
+});
+
+test.each(["retry", "cancel", "extend"] as const)("a held decision lock lets another expired form decide before release (%s)", async action => {
+  const clock = fakeClock();
+  const first = await seatForm("Earlier deadline");
+  const second = await seatForm("Later deadline");
+  await setDeadline(first.id, 5);
+  await setDeadline(second.id, 6);
+  startFormDeadlineClock({ ...clock.ports, deliver: async () => {} });
+  clock.advance(6 * MINUTE);
+  const before = readFormDeadline(first.id);
+  await withFileTransaction(decisionLock(first.id), "hold the earlier round", async () => {
+    expect(await clock.elapse()).toEqual([{ reviewId: first.id, outcome: "busy" }, { reviewId: second.id, outcome: "decided" }]);
+    expect(findPrototypeRound(null, second.id)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+    expect(findPrototypeRound(null, first.id)?.decision).toBeUndefined();
+    expect(readFormDeadline(first.id)).toEqual(before);
+  });
+  const delay = clock.armed()!.ms;
+  expect(delay).toBeGreaterThan(0);
+  expect(delay).toBeLessThanOrEqual(1_000);
+  if (action !== "retry") {
+    expect((await operatorPOST({ project: PROJECT, reviewId: first.id, deadline: action })).status).toBe(200);
+  }
+  clock.advance(delay);
+  expect(await clock.elapse()).toEqual(action === "retry" ? [{ reviewId: first.id, outcome: "decided" }] : []);
+  if (action === "retry") expect(findPrototypeRound(null, first.id)?.decision?.decidedBy).toMatchObject({ kind: "legatus", via: "deadline" });
+  else {
+    expect(findPrototypeRound(null, first.id)?.decision).toBeUndefined();
+    expect(readFormDeadline(first.id)).toMatchObject(action === "cancel" ? { state: "cancelled" } : { state: "running", at: new Date(NOW + 35 * MINUTE).toISOString() });
+  }
 });
 
 test("a slow delivery holds back neither another expired form nor the next re-arm", async () => {
