@@ -51,7 +51,7 @@
         "meanDifference": 0.617,
         "ringsClipped": 1
       },
-      "sha256": "eac958197d58326710ba92b2170d94eff165c7b0589d5a3507a88dc4e0257244"
+      "sha256": "16b941cc1d88039d6d1cbe66d6633f333e55e3487bddf03e34e7d2814a484309"
     },
     {
       "path": "conversation.svg",
@@ -74,7 +74,7 @@
         "meanDifference": 0.351,
         "ringsClipped": 2
       },
-      "sha256": "ccb467d8ec5b7f1266a0eb1d658dd90557f985101e4c52d8e5b38d6fbb323eb5"
+      "sha256": "b7f8ae7933481871930800835207b5f1c792c5db18ff8af52b2236e6009fba17"
     },
     {
       "path": "pipeline.svg",
@@ -97,7 +97,7 @@
         "meanDifference": 0.165,
         "ringsClipped": 1
       },
-      "sha256": "68c523c8fdf8a22202ee821b8b9d55f3a0227b933be1f5ea8fe00552be52981c"
+      "sha256": "056384007efe0857cb05c64aaca6843b8f208b68c5f16521dddc39a573c874e7"
     },
     {
       "path": "card-menu.svg",
@@ -143,7 +143,7 @@
         "meanDifference": 0.217,
         "ringsClipped": 1
       },
-      "sha256": "0430b0067e4ca0fdbc2ed1c42f1f0b9d523fcd883a92d94c1276cccca88a4f0a"
+      "sha256": "bc5331a4e9a263ebb8ca759ac023fc678684cda66ee5e21c10e5af64592ee25f"
     },
     {
       "path": "phone-conversation.svg",
@@ -160,7 +160,7 @@
         "meanDifference": 0.735,
         "ringsClipped": 0
       },
-      "sha256": "f50aa542166b3b8e2b851b1bf8f6a3ec7c9727c8f6e0227cbcdc8cc914b155ac"
+      "sha256": "74ed9b3d4e9f4381033c8e43919811fec089acc0f30cc4d3250d8d776a134d8f"
     },
     {
       "path": "phone-board.svg",
