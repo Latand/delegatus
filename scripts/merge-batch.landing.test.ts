@@ -3,7 +3,7 @@ import { writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { git, MergeBatch, commandRunner, type CommandRunner, candidateOf, requiredVerdict } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
-import { batchView, cleanupBatchFixtures, extendPr, isolateBatchGateLocks, landingFixture, restartBatch, review, unchangedCulprit } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, review, unchangedCulprit } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -21,7 +21,7 @@ test("one batch rebase-merges without a local receipt with exact head, closes or
   expect(f.commands).toHaveLength(2);
   expect(f.commands[0]).toContain("--check-commits");
   expect(f.commands[1]).toContain("--paths");
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(f.calls.filter((args) => args[1] === "close").map((args) => args[args.indexOf("--comment") + 1]))
     .toEqual(state.rows.map((row) => `Landed on main as ${row.commit} through #99. https://github.com/example/fixture/pull/99`));
   expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-12"])).toContain(a);
@@ -44,7 +44,7 @@ test("an attributed red required check drops its PR and lands the remainder", as
   await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
   const state = await f.batch.land();
   expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain("b.txt");
 });
 
@@ -53,7 +53,7 @@ test("an unattributable red merges nothing", async () => {
   const a = f.addPr(12, "a.txt", "good");
   await f.batch.build(`12@${a}`); await f.batch.gate();
   await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(0);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
 });
 
 test("privacy log notices remain diagnostic when every reviewed member check is green", async () => {
@@ -65,7 +65,7 @@ test("privacy log notices remain diagnostic when every reviewed member check is 
   await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
   expect(f.batch.read().rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(f.batch.read().hostedAttribution?.at(-1)).toMatchObject({ check: "privacy", source: "privacy diagnostic" });
-  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
   expect(f.calls.some(args => args[0] === "run" && args[1] === "view")).toBeTrue();
 });
 
@@ -91,7 +91,7 @@ test("a required check from another GitHub App stays pending and cannot merge", 
     return f.batch.gh(args);
   };
   await expect(restartBatch(f, gh).land()).rejects.toThrow("polling bound");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 });
 
 test("a red check run from the required App attributes only the member red on its reviewed head", async () => {
@@ -105,7 +105,7 @@ test("a red check run from the required App attributes only the member red on it
     if (args[0] === "api" && args[1]?.includes("/check-runs")) {
       const sha = /\/commits\/([a-f0-9]+)\/check-runs/.exec(args[1])?.[1];
       const failing = sha === built.tip || sha === bad;
-      return JSON.stringify({ name: "typecheck", status: "COMPLETED", conclusion: failing ? "FAILURE" : "SUCCESS", app_id: 17 });
+      return JSON.stringify({ name: "typecheck", status: "completed", conclusion: failing ? "failure" : "success", app_id: 17 });
     }
     if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && f.batch.read().tip === built.tip) return JSON.stringify({
       state: "OPEN", baseRefName: "main", headRefName: f.batch.read().branch, headRefOid: built.tip,
@@ -119,7 +119,7 @@ test("a red check run from the required App attributes only the member red on it
   const state = await restartBatch(f, gh).land();
   expect(state.rows.map(row => row.status)).toEqual(["culprit", "merged"]);
   expect(state.hostedAttribution?.[0]).toMatchObject({ check: "typecheck", prs: [12], source: "reviewed head" });
-  expect(f.calls.some(args => args[1] === "merge")).toBeTrue();
+  expect(f.calls.some(isBatchMerge)).toBeTrue();
 });
 
 test("same-name red check from another App cannot identify a member", async () => {
@@ -142,7 +142,7 @@ test("same-name red check from another App cannot identify a member", async () =
   };
   await expect(restartBatch(f, gh).land()).rejects.toThrow("Cannot attribute red required checks");
   expect(f.batch.read().rows[0]!.status).toBe("clean");
-  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
 });
 
 test("retargeting the batch PR during member review leaves both branches untouched", async () => {
@@ -155,21 +155,37 @@ test("retargeting the batch PR during member review leaves both branches untouch
     return result;
   };
   await expect(restartBatch(f, gh).land()).rejects.toThrow("Batch destination or head changed at merge boundary");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
   expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split(/\s/)[0]).toBe(f.base);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${f.batch.read().branch}`]).split(/\s/)[0]).toBe(f.batch.read().tip);
 });
 
-test("a member advancing while the final snapshot is read excludes its old patch", async () => {
+test("retargeting after the final batch-only read stops the write to either branch", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  git(f.repo, ["push", "origin", `${f.base}:refs/heads/alternate`]);
+  await f.batch.build(`12@${head}`);
+  let reads = 0;
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && ++reads === 2) f.setBatchBase("alternate");
+    return result;
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("Batch destination or head changed at merge boundary");
+  expect(reads).toBe(2);
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
+  for (const ref of ["main", "alternate"]) expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${ref}`]).split("\t")[0]).toBe(f.base);
+});
+
+test.each([1, 2])("a member advancing after snapshot %i excludes its old patch", async after => {
   const f = landingFixture();
   const a = f.addPr(12, "a.txt", "first"), b = f.addPr(13, "b.txt", "second");
   const built = await f.batch.build(`12@${a},13@${b}`);
-  let changed = false;
+  let snapshots = 0;
   const gh = async (args: string[]) => {
     const result = await f.batch.gh(args);
-    if (!changed && args[0] === "pr" && args[1] === "view" && args[2] === "13"
-      && args[4] === "number,headRefOid") {
-      changed = true;
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "13"
+      && args[4] === "number,headRefOid" && ++snapshots === after) {
       const next = extendPr(f, 12, { "a.txt": "advanced" });
       f.views.get(12)!.headRefOid = next;
       f.views.get(12)!.headRefName = "topic-12";
@@ -180,7 +196,59 @@ test("a member advancing while the final snapshot is read excludes its old patch
   expect(landed.rows.map(row => row.status)).toEqual(["head-moved", "merged"]);
   expect(landed.tip).not.toBe(built.tip);
   expect(git(f.repo, ["ls-tree", "--name-only", landed.tip])).not.toContain("a.txt");
-  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(landed.tip);
+  expect(f.calls.find(isBatchMerge)!.at(-1)).toBe(`sha=${landed.tip}`);
+});
+
+test.each([
+  { change: "retarget", reply: "green" }, { change: "retarget", reply: "lost-response" },
+  { change: "member push", reply: "green" }, { change: "member push", reply: "lost-response" },
+] as const)("a $change inside the forge write stops closure across restart ($reply)", async ({ change, reply }) => {
+  const f = landingFixture(reply);
+  const head = f.addPr(12, "a.txt", "healthy");
+  git(f.repo, ["branch", "alternate", f.base]);
+  git(f.repo, ["push", "origin", "alternate"]);
+  const built = await f.batch.build(`12@${head}`);
+  const gh = async (args: string[]) => {
+    if (isBatchMerge(args)) {
+      if (change === "retarget") f.setBatchBase("alternate");
+      else extendPr(f, 12, { "a.txt": "new work" });
+    }
+    return f.batch.gh(args);
+  };
+  const destination = change === "retarget" ? "alternate" : "main";
+  await expect(restartBatch(f, gh).land()).rejects.toThrow(`GitHub merged batch #99 into ${destination}`);
+  const state = f.batch.read();
+  expect(state.landingIncident).toContain(change === "retarget" ? "destination or head" : `#12 ${head} ->`);
+  expect(state.landed).toBeFalse();
+  expect(state.rows[0]!.status).toBe("clean");
+  const landed = git(f.repo, ["rev-parse", `origin/${destination}`]);
+  expect(git(f.repo, ["rev-parse", `${landed}^{tree}`])).toBe(git(f.repo, ["rev-parse", `${built.tip}^{tree}`]));
+  expect(git(f.repo, ["rev-parse", change === "retarget" ? "origin/main" : "origin/alternate"])).toBe(f.base);
+  const retry = await commandRunner(f.repo, [process.execPath, join(import.meta.dir, "merge-batch.ts"), "land"], {
+    ...isolatedEnvironment(join(f.root, "resume"), process.env), TMPDIR: f.root,
+    LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+  });
+  expect(retry.code).toBe(1);
+  expect(retry.output).toContain(state.landingIncident!);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  expect(f.calls.some(args => args[1] === "close")).toBeFalse();
+});
+
+test("a legacy run with a locally excluded member must rebuild the original reviewed list", async () => {
+  const f = landingFixture();
+  const first = f.addPr(12, "first.txt", "first"), second = f.addPr(13, "second.txt", "second");
+  const state = await f.batch.build(`12@${first},13@${second}`);
+  // The old gate removed the last patch and stored a consistent reduced tip.
+  state.version = 3;
+  state.rows[1]!.status = "culprit";
+  state.rows[1]!.detail = "local test regression";
+  state.tip = state.rows[0]!.commit;
+  git(state.work, ["reset", "--hard", state.tip]);
+  f.batch.save(state);
+  const calls = f.calls.length;
+  await expect(restartBatch(f).land()).rejects.toThrow("build the original reviewed list in a fresh TMPDIR");
+  expect(f.calls).toHaveLength(calls);
+  expect(git(f.repo, ["rev-parse", "origin/main"])).toBe(f.base);
 });
 
 test("a successful merge with a lost response recovers receipts without rebuilding or merging again", async () => {
@@ -190,7 +258,7 @@ test("a successful merge with a lost response recovers receipts without rebuildi
   const state = await f.batch.land();
   expect(state.rows[0]!.status).toBe("merged");
   expect((await f.batch.land()).rows[0]!.detail).toBe("closed");
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
 });
 
 test("a red required check names a member only on its reviewed head, then rebuilds and waits for the remainder", async () => {
@@ -217,7 +285,7 @@ test("a red required check names a member only on its reviewed head, then rebuil
   };
   const batch = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, gh, async () => {
     waited++;
-    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(isBatchMerge)).toBeFalse();
   });
   const state = await batch.land();
   expect(waited).toBe(1);
@@ -225,7 +293,7 @@ test("a red required check names a member only on its reviewed head, then rebuil
   expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
   expect(state.rows[1]!.detail).toBe("typecheck: failed on unchanged reviewed head");
   expect(state.hostedAttribution).toEqual([{ candidate: candidateOf(built), tip: built.tip, check: "typecheck", prs: [13], source: "reviewed head" }]);
-  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(state.tip);
+  expect(f.calls.find(isBatchMerge)!.at(-1)).toBe(`sha=${state.tip}`);
   expect(state.gated).toBeNull();
   expect(f.commands).toHaveLength(4);
   unchangedCulprit(f, 13, bad);
@@ -248,7 +316,7 @@ test.each(["wrong head", "different check", "pending rerun"])("hosted attributio
   await expect(restartBatch(f, gh).land()).rejects.toThrow(`Cannot attribute red required checks on ${built.tip}: typecheck`);
   expect(f.batch.read().rows[0]!.status).toBe("clean");
   expect(f.batch.read().hostedAttribution).toBeUndefined();
-  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
   expect(f.commands).toHaveLength(2);
 });
 
@@ -260,7 +328,7 @@ test("a single moved member cannot publish or merge its reviewed patch", async (
   const state = await f.batch.land();
   expect(state.rows[0]!.status).toBe("head-moved");
   expect(state.tip).toBe(built.base);
-  expect(f.calls.some(args => ["create", "merge", "close"].includes(args[1]!) && !args.includes("--help"))).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || ["create", "close"].includes(args[1]!))).toBeFalse();
   expect(f.commands).toEqual([]);
 });
 
@@ -328,7 +396,7 @@ test.each([
   const state = await restartBatch(f, gh).land();
   expect(reads).toBe(1);
   expect(state.rows[0]!.status).toBe(blocked ? "culprit" : "merged");
-  expect(f.calls.filter(args => args[1] === "merge")).toHaveLength(blocked ? 0 : 1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(blocked ? 0 : 1);
 });
 
 test.each([false, true])("the batch PR itself observes the human rule, bot=%s", async bot => {
@@ -342,7 +410,7 @@ test.each([false, true])("the batch PR itself observes the human rule, bot=%s", 
   if (bot) expect((await restartBatch(f, gh).land()).landed).toBeTrue();
   else {
     await expect(restartBatch(f, gh).land()).rejects.toThrow("Batch review: human change request outstanding");
-    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(isBatchMerge)).toBeFalse();
   }
 });
 
@@ -359,7 +427,7 @@ test.each([12, 99])("unreadable or malformed reviews for PR %s fail closed", asy
       return f.batch.gh(args);
     };
     await expect(restartBatch(f, gh).land()).rejects.toThrow();
-    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(isBatchMerge)).toBeFalse();
     expect(f.batch.read().mergeIntent).toBeUndefined();
   }
 }, 30_000);
@@ -380,7 +448,7 @@ test.each([0, 3])("a later review-read failure preserves membership and its cap 
   expect(interrupted.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(interrupted.refreshes).toBe(spent);
   expect(interrupted.gated).toEqual(state.gated);
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
   // A new process runs the real gate state machine with isolated fixture
   // command results and the same forge heads. Its receipt must include both
   // patches still present in the tip; no partial removal may be certified.
@@ -416,7 +484,7 @@ test.each([0, 3])("a later review-read failure preserves membership and its cap 
       LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9",
     });
     expect(retry.code).toBe(1); expect(retry.output).toContain("Membership revalidation required more than three times");
-    expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(isBatchMerge)).toBeFalse();
   }
 }, 30_000);
 
@@ -435,7 +503,7 @@ test("a restarted gate refuses partial persisted membership while its removed pa
   expect(result.code).toBe(1); expect(result.output).toContain("tip does not match its clean membership");
   expect(f.batch.read().gated).toBeNull();
   await expect(restartBatch(f).land()).rejects.toThrow("Batch tip does not match its clean membership");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 });
 
 test("authority changing while reviews await prevents the exact-tip merge", async () => {
@@ -448,7 +516,7 @@ test("authority changing while reviews await prevents the exact-tip merge", asyn
     return result;
   };
   await expect(restartBatch(f, gh).land()).rejects.toThrow("verified machine principal");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 });
 
 test.each(["publication", "merge"])("the final %s guard refuses worktree changes after an awaited check", async boundary => {
@@ -467,7 +535,7 @@ test.each(["publication", "merge"])("the final %s guard refuses worktree changes
     return result;
   };
   await expect(restartBatch(f, gh, run).land()).rejects.toThrow("Batch worktree changed outside this run");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
   if (boundary === "publication") expect(f.batch.read().published).toBeNull();
 });
 
@@ -479,7 +547,7 @@ test.each([false, undefined])("missing strict protection refuses every publicati
     ? JSON.stringify({ required_status_checks: { contexts: ["privacy"], strict } }) : f.batch.gh(args);
   await expect(restartBatch(f, gh).land()).rejects.toThrow("strict required checks");
   expect(f.batch.read().published).toBeNull();
-  expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
 });
 
 test("membership revalidation cap remains durable and does not certify an exhausted candidate", async () => {
@@ -500,7 +568,7 @@ test("membership revalidation cap remains durable and does not certify an exhaus
   expect(result.code).toBe(1);
   expect(result.output).toContain("Membership revalidation required more than three times");
   expect(f.batch.read().gated).toBeNull();
-  expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
 });
 
 test.each(["patch", "order", "head"])("landing refuses changed immutable membership %s", async change => {
@@ -514,5 +582,5 @@ test.each(["patch", "order", "head"])("landing refuses changed immutable members
   state.gated = null;
   f.batch.save(state);
   await expect(restartBatch(f).land()).rejects.toThrow(change === "order" ? "tip does not match its clean membership" : "does not match its reviewed head");
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 });

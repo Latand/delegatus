@@ -2,7 +2,7 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, fixture, isolateBatchGateLocks, landingFixture, successfulCommand, testResult } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -23,8 +23,12 @@ test("landing uses hosted checks and leaves optional local test execution out", 
   const a = f.addPr(12, "check.test.ts", "candidate regression coverage");
   const bad = f.addPr(13, "bad.txt", "bad");
   const c = f.addPr(14, "healthy.txt", "healthy");
-  await f.batch.build(`12@${a},13@${bad},14@${c}`);
-  await f.batch.gate();
+  const built = await f.batch.build(`12@${a},13@${bad},14@${c}`);
+  const diagnostic = await f.batch.gate();
+  expect(diagnostic.tip).toBe(built.tip);
+  expect(diagnostic.rows).toEqual(built.rows);
+  expect(diagnostic.gated).toBeNull();
+  expect(diagnostic.attributionLog.map(entry => entry.prs)).toEqual([[13]]);
   const landed = await f.batch.land();
   expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
   expect(git(f.repo, ["log", "--reverse", "--format=%s", `${landed.base}..HEAD`]).split("\n")).toEqual(["Feature 12 (#12)", "Feature 13 (#13)", "Feature 14 (#14)"]);
@@ -36,7 +40,7 @@ test("landing uses hosted checks and leaves optional local test execution out", 
 });
 
 for (const restored of ["assertion", "file"] as const) {
-  test(`local gate diagnoses a native ${restored} regression without changing membership`, async () => {
+  test(`a membership rebuild restores the second failing ${restored} and diagnoses its member`, async () => {
     const f = landingFixture("green", async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
       ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args));
     f.seed("a.js", "exports.value = 1;\n");
@@ -62,20 +66,28 @@ for (const restored of ["assertion", "file"] as const) {
     expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
     expect(gated.gated).toBeNull();
     expect(gated.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["A", [12]]]);
-    const landed = await f.batch.land();
-    expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
-    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual([
-      "Feature 12 (#12)", "Feature 13 (#13)", "Feature 14 (#14)",
-    ]);
-    for (const [number, head] of [[12, first], [13, second]] as const) {
-      expect(landed.rows.find(row => row.number === number)!.head).toBe(head);
-      expect(git(f.repo, ["ls-remote", "origin", `refs/heads/topic-${number}`]).split(/\s/)[0]).toBe(head);
-    }
-    const native = await commandRunner(f.repo, [process.execPath, "test", `./${firstTestFile}`,
-      ...(restored === "file" && existsSync(join(f.repo, "restored.test.ts")) ? ["./restored.test.ts"] : [])]);
-    expect(native.code).toBe(1);
-    expect(native.output).toContain("1 fail");
-    expect(report(landed)).not.toContain("culprit test regression");
+    extendPr(f, 12, { "a.js": "exports.value = 3;\n" });
+    const interrupted = restartBatch(f, async args => {
+      if (args[0] === "pr" && args[1] === "view" && args[2] === "99") throw new Error("hosted checks unavailable");
+      return f.batch.gh(args);
+    });
+    await expect(interrupted.land()).rejects.toThrow("hosted checks unavailable");
+    const rebuilt = await restartBatch(f).gate();
+    expect(rebuilt.rows.map(row => row.status)).toEqual(["head-moved", "clean", "clean"]);
+    expect(rebuilt.tip).not.toBe(gated.tip);
+    expect(rebuilt.gated).toBeNull();
+    expect(rebuilt.attributionLog.at(-1)).toMatchObject({ test: { name: "B" }, prs: [13],
+      candidate: { prs: [{ number: 13, head: second }, { number: 14, head: healthy }] } });
+
+    f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
+    const landed = await restartBatch(f, async args => {
+      if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && f.batch.read().tip === rebuilt.tip) return batchView(f, "FAILURE");
+      return f.batch.gh(args);
+    }).land();
+    expect(landed.rows.map(row => row.status)).toEqual(["head-moved", "culprit", "merged"]);
+    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 14 (#14)");
+    expect((await commandRunner(f.repo, [process.execPath, "test", `./${firstTestFile}`,
+      ...(restored === "file" ? ["./restored.test.ts"] : [])])).code).toBe(0);
   }, 30_000);
 }
 
@@ -204,7 +216,7 @@ for (const mode of ["new", "modified"] as const) {
     expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
     expect(git(state.work, ["show", `${detector}:adder.test.ts`])).toBe(contents.trimEnd());
     expect(readFileSync(join(state.work, "adder.test.ts"), "utf8")).toBe(contents);
-    expect(f.calls.some(args => args[0] === "pr" && ["create", "merge", "close"].includes(args[1]!))).toBeFalse();
+    expect(f.calls.some(args => isBatchMerge(args) || (args[0] === "pr" && ["create", "close"].includes(args[1]!)))).toBeFalse();
     expect(git(f.repo, ["rev-parse", "main"])).toBe(main);
     for (const [number, head] of [[13, implementation], [14, detector]] as const) {
       expect(git(f.repo, ["ls-remote", "origin", `refs/heads/topic-${number}`]).split(/\s/)[0]).toBe(head);

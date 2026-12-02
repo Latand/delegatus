@@ -28,7 +28,7 @@ test("gh 2.45 builds a batch with the same closing lines despite its unsupported
   expect(calls.some(args => args[0] === "api" && args[1] === "graphql" && args.includes("--paginate"))).toBeTrue();
 });
 
-test.each(["missing flag", "help failed", "old metadata", "unknown version"])("gh without a required capability refuses before worktree or bootstrap: %s", async fault => {
+test.each(["old metadata", "unknown version"])("gh without a required capability refuses before worktree or bootstrap: %s", async fault => {
   const f = fixture();
   const head = f.addPr(12, "a.txt", "healthy");
   const before = git(f.repo, ["worktree", "list", "--porcelain"]);
@@ -43,17 +43,10 @@ test.each(["missing flag", "help failed", "old metadata", "unknown version"])("g
       if (fault === "unknown version") throw new Error("version unavailable");
       return f.gh(args);
     }
-    if (args.join(" ") === "pr merge --help") {
-      if (fault === "help failed") throw new Error("unknown command");
-      return "Usage: gh pr merge [flags]\n  --rebase";
-    }
     return f.gh(args);
   });
-  const metadataMissing = ["old metadata", "unknown version"].includes(fault);
-  await expect(batch.build(`12@${head}`)).rejects.toThrow(metadataMissing
-    ? "Missing gh capability: pr view --json headRefOid (requires gh >= 2.18.0)"
-    : "Missing gh capability: pr merge --match-head-commit (requires gh >= 2.13.0)");
-  expect(calls).toEqual(metadataMissing ? [["--version"]] : [["--version"], ["pr", "merge", "--help"]]);
+  await expect(batch.build(`12@${head}`)).rejects.toThrow("Missing gh capability: pr view --json headRefOid (requires gh >= 2.18.0)");
+  expect(calls).toEqual([["--version"]]);
   expect(commands).toEqual([]);
   expect(git(f.repo, ["worktree", "list", "--porcelain"])).toBe(before);
   expect(readdirSync(f.root).sort()).toEqual(files);

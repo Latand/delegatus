@@ -2,7 +2,7 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, chmodSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { report, GATE_SLOT, git, MergeBatch, localGateCommands, commandRunner, type CommandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, extendPr, fixture, isolateBatchGateLocks, landingFixture, successfulCommand, testResult } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -380,7 +380,7 @@ test("an explicit diagnostic samples native main again after hosted removal", as
   }, async () => { throw new Error(pause); });
   await expect(land.land()).rejects.toThrow(pause);
   expect(f.batch.read().published).toBe(f.batch.read().tip);
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 
   baselineRuns = 0;
   validatedRemainder = false;

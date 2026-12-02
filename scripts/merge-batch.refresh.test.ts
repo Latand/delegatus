@@ -3,7 +3,7 @@ import { writeFileSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
-import { batchView, cleanupBatchFixtures, FIXED_CARRY_TIME, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, FIXED_CARRY_TIME, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -38,7 +38,7 @@ test("T1 four main-only moves carry the original validation, rerun publication p
   expect(f.commands.filter(args => args.includes("--check-commits"))).toHaveLength(5);
   expect(f.commands.filter(args => args.includes("--paths"))).toHaveLength(5);
   expect(f.commands.some(args => args.includes("tsc") || args.some(arg => arg.endsWith("eslint-changes.ts")) || args[3] === "test")).toBeFalse();
-  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(state.gated!.carried!.at(-1)!.tip);
+  expect(f.calls.find(isBatchMerge)!.at(-1)).toBe(`sha=${state.gated!.carried!.at(-1)!.tip}`);
   expect(report(state)).toContain(`Fully validated: ${JSON.stringify(validated.candidate)}`);
   expect(report(state)).toContain(`Carried: main ${state.base}`);
 }, 30_000);
@@ -89,7 +89,7 @@ test("a member head moving during hosted checks stays open and the rebuilt tip g
   expect(state.refreshes).toBe(1);
   expect(f.commands).toHaveLength(4);
   expect(state.gated).toBeNull();
-  expect(f.calls.find(args => args[1] === "merge")!.at(-1)).toBe(state.tip);
+  expect(f.calls.find(isBatchMerge)!.at(-1)).toBe(`sha=${state.tip}`);
   expect(state.tip).not.toBe(built.tip);
   expect(f.calls.filter(args => args[1] === "close").map(args => args[2])).toEqual(["12"]);
 });
@@ -115,7 +115,7 @@ test("an unattributable hosted red on a refreshed tip stops without local work a
   await expect(restartBatch(f, gh).land()).rejects.toThrow("Cannot attribute red required checks");
   expect(f.commands.filter(args => args.includes("tsc"))).toHaveLength(0);
   expect(fallbackLogs).toBe(2);
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 });
 
 test("the finite land bound and carried evidence survive a fresh process adapter", async () => {
@@ -140,7 +140,7 @@ test("the finite land bound and carried evidence survive a fresh process adapter
   expect(result.code).toBe(1); expect(result.output).toContain("polling bound");
   expect(f.commands).toHaveLength(commands);
   expect(f.batch.read().gated!.carried).toEqual(exhausted.gated!.carried);
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 }, 30_000);
 
 test.each([false, true])("a legacy receipt is reusable only on its exact tuple, main moved=%s", async moved => {
@@ -167,7 +167,7 @@ test.each(["candidate privacy", "body privacy", "create", "edit", "reviews", "me
     if (boundary === "edit" && !preparedEdit && args[0] === "pr" && args[1] === "view" && args[2] === "99") {
       preparedEdit = true; f.seed("advance-edit.txt", "prepare edit"); return batchView(f, "SUCCESS", "BEHIND");
     }
-    if (!moved && boundary === "merge refusal" && args[1] === "merge" && !args.includes("--help")) { advance(); throw new Error("strict protection refused stale main"); }
+    if (!moved && boundary === "merge refusal" && isBatchMerge(args)) { advance(); throw new Error("strict protection refused stale main"); }
     const result = await f.batch.gh(args);
     if (!moved && ((args[0] === "pr" && args[1] === boundary) || (boundary === "reviews" && args[1]?.includes("/99/reviews?")))) advance();
     return result;
@@ -182,7 +182,7 @@ test.each(["candidate privacy", "body privacy", "create", "edit", "reviews", "me
   expect(moved).toBeTrue(); expect(state.refreshes).toBe(0);
   const carries = state.gated!.carried!;
   expect(carries.at(-1)!.main).toBe(state.base);
-  expect(f.calls.findLast(args => args[1] === "merge")!.at(-1)).toBe(carries.at(-1)!.tip);
+  expect(f.calls.findLast(isBatchMerge)!.at(-1)).toBe(`sha=${carries.at(-1)!.tip}`);
   expect(state.rows[0]!.status).toBe("merged");
 }, 30_000);
 
@@ -249,7 +249,7 @@ test("T4 a carried hosted typecheck red stops while an explicit real TypeScript 
   await expect(land()).rejects.toThrow("Cannot attribute red required checks");
   expect(types).toBe(typesAfterDiagnostics);
   expect(bisects).toBe(1);
-  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+  expect(f.calls.some(isBatchMerge)).toBeFalse();
 }, 60_000);
 
 const shellArgument = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;

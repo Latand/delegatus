@@ -30,6 +30,11 @@ the shared slot available between checks. If the recorder exits without a
 terminal record, the wait reports an unknown result. Preserve the batch
 state and reconcile the worktree and forge before clearing a stale lock.
 
+Each culprit exclusion records its source. Older version 3 runs could exclude
+members using local test evidence. If an exclusion lacks a recorded source,
+landing stops. Check the outcome of any existing batch PR, then use a fresh
+`TMPDIR` and the complete original reviewed list for a new build.
+
 `build` fetches fresh main and each listed PR, checks its open/non-draft/main
 base and reviewed head, and allocates a temporary worktree on a unique
 `merge-batch/…` branch. It leaves the caller's checkout untouched. In list
@@ -70,10 +75,21 @@ approves or dismisses it. Comments and pending reviews leave it standing.
 A member with an outstanding human request returns to its lane, and the
 script rebuilds the remainder. An outstanding human request on the batch PR,
 unreadable reviews or unverified App installation authority stop the merge.
-The script checks main and reviewed heads again and uses
-`gh pr merge --rebase --match-head-commit`. It verifies the landed chain's
-patches and closes each unchanged original with its landed SHA and batch URL.
-Original branches and moved PRs remain available for their lanes.
+Immediately before the write, one GitHub query reads the batch destination,
+base SHA, head and all included member PRs. The script sends a rebase merge
+request for that PR with the verified batch SHA. GitHub enforces the batch SHA
+at the write. A concurrent retarget can still land the patch on another branch,
+and a concurrent member push can still land the previously reviewed patch.
+The merge endpoint has no precondition for either value.
+[GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+
+After the write, including recovery from a lost reply, the script reads the
+merged destination, batch head, merge commit and member heads together. A
+mismatch records the observed merge in the run file and stops before closing
+any original PR. Inspect the destination and reconcile the member changes
+before another pass. A change reversed between observations can escape detection.
+On a verified merge the script checks the landed chain on main, maps its patches
+and closes each still-unchanged original with its landed SHA and batch URL.
 
 ## Optional local validation
 
@@ -157,8 +173,8 @@ omission clears it, combined removals find a minimal clearing set. If all
 implementation removals leave a failure, native test inventories are checked on
 the tested main and each member's reviewed base and head. A case absent on main
 and added by a member names that member with reason
-`member-specific: adds the failing test`; the remaining batch is rebuilt and
-gated. Each member's increase in native registrations identifies contributors
+`member-specific: adds the failing test`. The local command records the
+attribution and stops with the same membership. Each member's increase in native registrations identifies contributors
 to a group of identical case names; occurrence numbers can change when those
 independent additions are merged. An observed native-main failure with the same
 case name in another file is pre-existing, including a moved case, and appears
@@ -181,9 +197,9 @@ If the all-removed control remains red without native evidence of a moved
 failure or member-added case, the local gate retains the detector and refuses
 to assign a culprit. Historical stale-copy attribution records remain
 readable in the append-only report; new validations never create them.
-A case that passes on main and breaks on the candidate, a new file fault
-included, drops only the PR whose removal clears it; the batch is rebuilt and
-the rest is validated again.
+A case or file that passes on main and fails on the candidate can identify
+the PR whose omission clears it. The omission is a diagnostic experiment.
+The run records the finding and leaves the candidate available for hosted checks.
 
 The receipt keeps the tested tuple, current decisions and skipped test files.
 A main-only refresh can carry the receipt as diagnostic history when the

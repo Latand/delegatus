@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { candidateOf, git } from "./merge-batch";
-import { batchView, cleanupBatchFixtures, isolateBatchGateLocks, landingFixture, restartBatch, unchangedCulprit } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, unchangedCulprit } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -43,13 +43,13 @@ for (let seed = 1; seed <= 12; seed++) {
         greenTip = state.tip;
         return batchView(f);
       }
-      if (args[0] === "pr" && ["create", "edit", "merge"].includes(args[1]!) && !args.includes("--help")) {
+      if (isBatchMerge(args) || (args[0] === "pr" && ["create", "edit"].includes(args[1]!))) {
         const state = f.batch.read(), published = candidateOf(state);
         expect(state.gated).toBeNull();
         expect(published.main).toBe(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split(/\s/)[0]!);
         for (const pr of published.prs) expect(f.views.get(pr.number)!.headRefOid).toBe(pr.head);
         expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`]).split(/\s/)[0]).toBe(state.tip);
-        if (args[1] === "merge") expect(args.at(-1)).toBe(greenTip);
+        if (isBatchMerge(args)) expect(args).toContain(`sha=${greenTip}`);
         publications++;
       }
       return f.batch.gh(args);

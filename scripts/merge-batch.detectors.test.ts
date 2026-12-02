@@ -2,7 +2,7 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, extendPr, isolateBatchGateLocks, landingFixture, limitTest, realTests, reviewedDetectorsGreen, successfulCommand } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, landingFixture, limitTest, realTests, reviewedDetectorsGreen, successfulCommand } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -80,7 +80,7 @@ test("an unreviewed weakening of a built contract replacement cannot earn a rece
   await expect(f.batch.gate()).rejects.toThrow("Batch worktree changed outside this run");
   expect(f.batch.read().gated).toBeNull();
   await expect(f.batch.land()).rejects.toThrow("Batch worktree changed outside this run");
-  expect(f.calls.some(args => args[0] === "pr" && ["create", "merge", "close"].includes(args[1]!))).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || (args[0] === "pr" && ["create", "close"].includes(args[1]!)))).toBeFalse();
 }, 60_000);
 
 for (const scope of ["adjacent", "batch union"] as const) {

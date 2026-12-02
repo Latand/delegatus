@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { report, GATE_SLOT, batchMessage, touchedTests, noticePrs, requiredVerdict, nextRefresh, MAX_REQUIRED_CHECK_POLLS, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
 import { bindMergerContract } from "../src/lib/pipelines/mergerContract.fixture";
-import { cleanupBatchFixtures, fixture, isolateBatchGateLocks, landingFixture, seedTrustedPrivacyFiles, successfulCommand, trustedPrivacyRunner } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, seedTrustedPrivacyFiles, successfulCommand, trustedPrivacyRunner } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -32,7 +32,7 @@ test("a deferred conflict only fast-forwards its original branch after landing, 
   const sha = state.rows[1]!.resolution!;
   expect(git(work, ["rev-list", "--parents", "-n", "1", sha]).split(" ")).toHaveLength(3);
   expect(git(work, ["ls-remote", "origin", "refs/heads/topic-13"])).toContain(sha);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(git(work, ["show", "--remerge-diff", "--format=", sha])).toContain("second resolved");
 });
 
@@ -94,7 +94,7 @@ test.each(["same repository", "case folded without suffix", "foreign repository"
     expect(existsSync(join(contract.receipt, "refused"))).toBe(false);
     expect(await contract.settle()).toBeNull();
     expect(git(f.repo, ["rev-parse", "HEAD"])).toBe(laneHead);
-    expect(f.calls.filter(args => args[1] === "merge")).toHaveLength(1);
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

@@ -2,7 +2,7 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, extendPr, isolateBatchGateLocks, fixture, landingFixture, realTests, successfulCommand } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, extendPr, isBatchMerge, isolateBatchGateLocks, fixture, landingFixture, realTests, successfulCommand } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -207,7 +207,7 @@ test("a Bun preload retains a literal detector and refuses publication without p
   const retained = await commandRunner(state.work, [process.execPath, "test", "./feature.test.ts"]);
   expect(retained.code).toBe(1);
   expect(retained.output).toContain("(fail) feature invariant");
-  expect(f.calls.some(args => args[0] === "pr" && ["create", "merge", "close"].includes(args[1]!))).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || (args[0] === "pr" && ["create", "close"].includes(args[1]!)))).toBeFalse();
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`])).toBe("");
   expect(git(f.repo, ["rev-parse", "main"])).toBe(main);
   for (const [number, head] of [[12, implementation], [14, detector]] as const) {

@@ -5,7 +5,7 @@ import { withAgentConfigSandbox } from "../src/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "../src/lib/agent/spawnPolicy";
 import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
 import { git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
-import { batchView, cleanupBatchFixtures, fixture, isolateBatchGateLocks, landingFixture, restartBatch, seedRealTrustedPrivacyFiles, realBodyPrivacyRunner, seedTrustedPrivacyFiles, trustedPrivacyRunner } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, seedRealTrustedPrivacyFiles, realBodyPrivacyRunner, seedTrustedPrivacyFiles, trustedPrivacyRunner } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -67,9 +67,9 @@ test("a stale branch privacy scanner cannot block publication after pinned main 
   expect(landed.rows[0]!.status).toBe("merged");
   expect(trustedDirs.length).toBe(3);
   expect(trustedDirs.every((directory) => directory !== landed.work)).toBe(true);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  const mergeCall = f.calls.find((args) => args[1] === "merge")!;
-  expect(mergeCall[mergeCall.indexOf("--repo") + 1]).toBe("https://github.com/example/fixture");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  const mergeCall = f.calls.find(isBatchMerge)!;
+  expect(mergeCall[1]).toBe("repos/example/fixture/pulls/99/merge");
 });
 
 test("the real main scanner checks the batch, then an unproven hosted red blocks landing", async () => {
@@ -111,7 +111,7 @@ test("the real main scanner checks the batch, then an unproven hosted red blocks
     expect(scan.code).toBe(0);
     expect(scan.output).toBe("PRIVACY GATE: PASS\n");
   }
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(0);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).not.toBe("");
 }, 30_000);
 
@@ -175,7 +175,7 @@ test.each([
     f.forge.committerName = "Fixture Principal";
     f.forge.committerEmail = ["noreply", "fixture.example.invalid"].join("@");
     await expect(batch.land()).rejects.toThrow("verified machine principal");
-    expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+    expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
     expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split("\t")[0]).toBe(built.base);
     expect(batch.read().mergeIntent).toBeUndefined();
     // The identical gated batch can land after machine credentials are available.
@@ -202,7 +202,7 @@ test.each(["", "null", "{}", "other/fixture", "example/fixture-other", "other/ex
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.installationResponse = response;
   await expect(f.batch.land()).rejects.toThrow("verified machine principal");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
   expect(f.batch.read().published).toBeNull();
 });
 
@@ -212,7 +212,7 @@ test.each(["personal", "app-user"] as const)("%s credentials cannot prove an ins
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.credential = credential;
   await expect(f.batch.land()).rejects.toThrow("verified machine principal");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
 });
 
 test.each([undefined, "other/fixture"])("an undeclared merger explains how to enable App routing before publication: %j", async (declared) => {
@@ -237,7 +237,7 @@ test.each([undefined, "other/fixture"])("an undeclared merger explains how to en
     expect((refusal as Error).message).toContain("JSON array of owner/name strings");
     expect((refusal as Error).message).toContain("launch a new merger");
     expect((refusal as Error).message).not.toMatch(/403|private credential diagnostic/);
-    expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
     expect(batch.read().published).toBeNull();
     expect(batch.read().mergeIntent).toBeUndefined();
     expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split("\t")[0]).toBe(built.base);
@@ -253,7 +253,7 @@ test("unreadable forge credentials refuse landing without disclosing diagnostics
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.unavailable = true;
   await expect(f.batch.land()).rejects.toThrow("personal or unverified credentials refused");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
 });
 
 test("a declared merger points to the App credential and installation when verification fails", async () => {
@@ -269,7 +269,7 @@ test("a declared merger points to the App credential and installation when verif
     expect((refusal as Error).message).toContain("encrypted App credential and repository installation");
     expect((refusal as Error).message).toContain("launch a new merger");
     expect((refusal as Error).message).not.toMatch(/add the repository|private credential diagnostic/);
-    expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
     expect(f.batch.read().published).toBeNull();
     expect(f.batch.read().mergeIntent).toBeUndefined();
     f.forge.unavailable = false;
@@ -293,7 +293,7 @@ test("forge credentials are checked again immediately before the merge", async (
   await batch.build(`12@${head}`); await batch.gate();
   await expect(batch.land()).rejects.toThrow("verified machine principal");
   expect(f.calls.filter((args) => args[0] === "api" && args[1] === "installation/repositories?per_page=100")).toHaveLength(4);
-  expect(f.calls.some((args) => args[1] === "merge")).toBe(false);
+  expect(f.calls.some(isBatchMerge)).toBe(false);
   expect(batch.read().mergeIntent).toBeUndefined();
 });
 
@@ -315,7 +315,7 @@ test("a personal attribution trailer makes only its PR the culprit", async () =>
   const state = await f.batch.land();
 
   expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit", "merged"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   for (const row of state.rows.filter((entry) => entry.status === "merged")) {
     expect(git(state.work, ["show", "-s", "--format=%B", row.commit])).not.toContain(personalEmail);
   }
@@ -336,7 +336,7 @@ test("a hosted fingerprint notice stays diagnostic without a red reviewed-head c
   const state = f.batch.read();
   expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
   expect(state.hostedAttribution?.at(-1)).toMatchObject({ check: "privacy", prs: [13], source: "privacy diagnostic" });
-  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain(badPath);
 });
 
@@ -365,7 +365,7 @@ test.each(["candidate", "body"])("T5 refreshed %s privacy refusal prevents the n
   expect(state.gated!.carried).toHaveLength(1);
   expect(state.published).not.toBe(state.tip);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`]).split(/\s/)[0]).toBe(state.published!);
-  expect(f.calls.filter(args => args[1] === "edit" || args[1] === "merge")).toEqual([]);
+  expect(f.calls.filter(args => args[1] === "edit" || isBatchMerge(args))).toEqual([]);
 });
 
 test("the real main scanner publishes a healthy remainder with a stale branch hook", async () => {
@@ -408,6 +408,6 @@ test("the real main scanner publishes a healthy remainder with a stale branch ho
     expect(scan.code).toBe(0);
     expect(scan.output).toBe("PRIVACY GATE: PASS\n");
   }
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).toContain("scripts");
 });
