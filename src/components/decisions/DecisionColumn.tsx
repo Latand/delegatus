@@ -188,7 +188,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       data-decision-expanded={expandedId ?? ""}
       className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}
     >
-      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
+      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
       {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
       {tail?.count ? tail.node : null}

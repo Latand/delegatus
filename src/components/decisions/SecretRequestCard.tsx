@@ -152,7 +152,7 @@ export function SecretRequestCard({ request, onCollapse, onUpdate }: {
         <SecretTarget data-secret-title="" target={target} className="flex-1 text-ui font-semibold text-primary" />
         <time dateTime={new Date(request.createdAt).toISOString()} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(new Date(request.createdAt).toISOString(), locale)}</time>
       </FoldHeader>
-      <div className="flex min-w-0 flex-col gap-2 px-3 pb-1 pt-2 text-ui leading-snug text-primary">
+      <div className="flex min-w-0 flex-col gap-2 px-3 pb-1 pt-2 text-ui leading-snug text-primary has-[details[open]]:pb-3">
         <p data-secret-reason="" className="m-0 truncate text-secondary" dir="auto" title={request.purpose}>{reason}</p>
         {unencrypted() ? <p role="status" className="m-0 text-label text-warning">{t("secretRequest.unencrypted")}</p> : null}
         <form onSubmit={(event) => { event.preventDefault(); void submit("value"); }} autoComplete="off" className="flex min-w-0 flex-col gap-1.5">

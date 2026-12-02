@@ -1271,6 +1271,144 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
   }
 }
 
+/** The secret request cards with long names (`&decisions=secrets-long`): a 54-character file and a 57-character variable
+ *  written to `.env`. Read from rendered boxes and text ranges: the title ends left of the time, the short file name
+ *  stays whole, a folded row keeps room above and below its wrapped title, the saved status stays inside the list,
+ *  and the last line of the open Details has room under it. */
+export async function captureSecretRequestLongNames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-long-"));
+  const server = await serveEvidenceFixture(bundle);
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  const file = `sr_${"3".repeat(32)}`;
+  const env = `sr_${"4".repeat(32)}`;
+  try {
+    for (const width of phone ? [320, 390, 600] : [1000, 1440]) for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+      const tag = `${width}-${language}-${scheme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=secrets-long&lang=${language}`,
+        { width, height: phone ? 844 : 900 }, scheme, language, "reduce", phone, 1, new Date("2026-11-26T18:00:00Z"));
+      const frame = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+      try {
+        if (phone) await page.locator("[data-mobile2-seat-open]").click();
+        else {
+          const seat = page.locator("[data-kanban-seat]");
+          await seat.waitFor();
+          for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+            await page.locator("[data-attention-toast-dismiss]").first().click();
+          }
+          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+          await page.locator('[data-decision-strip="5"], [data-decision-tab-count="5"]').first().waitFor();
+          if (!await page.locator('[data-decision-strip="5"]').isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+        }
+        await page.locator('[data-decision-strip="5"]').click();
+        const scope = page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
+        await scope.locator("[data-secret-request]").waitFor();
+        const settle = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        /* A wrapped folded row keeps at least 8 px between its text and each border, and a one-line row stays 44 px. */
+        const row = await scope.locator(`[data-decision-row="${file}"]`).evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node.querySelector(":scope > span")!);
+          const lines = [...range.getClientRects()].filter(r => r.width > 0.5);
+          const top = Math.min(...lines.map(r => r.top));
+          const bottom = Math.max(...lines.map(r => r.bottom));
+          return { above: top - box.top, below: box.bottom - bottom, lines: new Set(lines.map(r => Math.round(r.top))).size, height: box.height };
+        });
+        readings.push({ tag, state: "folded-long", ...row });
+        if (row.lines > 1) {
+          expect(row.above, `${tag}: room above the wrapped title`).toBeGreaterThanOrEqual(8);
+          expect(row.below, `${tag}: room below the wrapped title`).toBeGreaterThanOrEqual(8);
+        } else expect(row.height, `${tag}: a one-line row stays 44 px`).toBeGreaterThanOrEqual(44);
+        await frame("01-folded");
+        for (const [id, state] of [[file, "file"], [env, "env"]] as const) {
+          if (await scope.locator(`[data-secret-request="${id}"]`).count() === 0) {
+            await scope.locator(`[data-decision-row="${id}"]`).click();
+            await scope.locator(`[data-secret-request="${id}"]`).waitFor();
+          }
+          await settle();
+          const card = scope.locator(`[data-secret-request="${id}"]`);
+          const head = await card.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            const title = node.querySelector<HTMLElement>("[data-secret-title]")!;
+            const time = node.querySelector("header time")!.getBoundingClientRect();
+            const chevron = node.querySelector("[data-decision-collapse] > svg:last-child")!.getBoundingClientRect();
+            const last = title.lastElementChild as HTMLElement;
+            return { titleRight: title.getBoundingClientRect().right, timeLeft: time.left, timeRight: time.right,
+              chevronRight: chevron.right, cardRight: box.right, fileCut: last.scrollWidth > last.clientWidth + 0.5, text: title.textContent ?? "" };
+          });
+          readings.push({ tag, state, ...head });
+          expect(head.titleRight, `${tag} ${state}: the title ends left of the time`).toBeLessThanOrEqual(head.timeLeft + 0.5);
+          expect(head.chevronRight, `${tag} ${state}: time and chevron stay inside the card`).toBeLessThanOrEqual(head.cardRight + 0.5);
+          if (state === "env") {
+            expect(head.fileCut, `${tag}: «→ .env» stays whole`).toBe(false);
+            expect(head.text).toContain(" → .env");
+          }
+          if (state === "file") expect(head.text).toContain("remote-desktop");
+          /* The last line of the open Details has room under it. */
+          await card.locator("[data-secret-details] summary").click();
+          await settle();
+          const gap = await card.evaluate(node => {
+            const bottoms: number[] = [];
+            const walker = document.createTreeWalker(node.querySelector("[data-secret-details] dl")!, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              if (!text.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNode(text);
+              for (const line of range.getClientRects()) bottoms.push(line.bottom);
+            }
+            return node.getBoundingClientRect().bottom - Math.max(...bottoms);
+          });
+          readings.push({ tag, state: `${state}-details`, gap });
+          expect(gap, `${tag} ${state}: room under the last Details line`).toBeGreaterThanOrEqual(8);
+          await frame(`02-${state}-details`);
+          await card.locator("[data-secret-details] summary").click();
+        }
+
+        /* Answering the long variable's request: the status line stays inside the list. */
+        await page.route("**/api/secret-requests/*/value", async route => {
+          const closed = new URL(route.request().url()).pathname.split("/")[3]!;
+          const remaining = await page.evaluate(async (id) => {
+            window.dispatchEvent(new CustomEvent("fixture-secret-closed", { detail: id }));
+            return (await (await fetch("/api/projects/decisions?project=atlas")).json()).secretRequests;
+          }, closed);
+          await route.fulfill({ status: 200, json: { secretRequests: remaining } });
+        });
+        await scope.locator(`[data-secret-request="${env}"] input`).fill("demo-value-only");
+        await scope.locator(`[data-secret-request="${env}"] [data-secret-save]`).click();
+        await scope.locator("[data-decision-feedback]").waitFor();
+        await settle();
+        const status = await page.evaluate(() => {
+          const list = document.querySelector("[data-decision-list]")!.getBoundingClientRect();
+          const node = document.querySelector("[data-decision-feedback]")!;
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          let outside = 0;
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const range = document.createRange();
+            range.selectNode(text);
+            for (const line of range.getClientRects()) if (line.left < list.left - 0.5 || line.right > list.right + 0.5) outside++;
+          }
+          return { outside, text: node.textContent ?? "" };
+        });
+        readings.push({ tag, state: "saved-long", ...status });
+        expect(status.outside, `${tag}: every line of the status is inside the list`).toBe(0);
+        expect(status.text).toContain(".env");
+        await frame("03-saved");
+        expect(pageErrors).toEqual([]);
+      } catch (error) {
+        await frame("failed").catch(() => {});
+        failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-long-names.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
 /** Finished-frame lifetime, shared by the existing board and phone drivers.
  * Serve the real state copy after deleting this case's capture directory. */
 export async function captureDoneFrames(browser: Browser, phone: boolean) {
