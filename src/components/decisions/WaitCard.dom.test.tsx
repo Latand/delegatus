@@ -26,6 +26,7 @@ Object.assign(globalThis, {
 const { LegatusColumn } = await import("@/components/legatus/LegatusScreen");
 const { DecisionOriginProvider } = await import("./decisionOrigin");
 const { DecisionList } = await import("./DecisionColumn");
+const { NeedsYouWaitRows } = await import("@/components/legatus/NeedsYouWaitRows");
 const { receipts } = await import("@/components/mobile/MobileReceipt");
 const { overlayDismissals, resetDismissalOverlayForTests, useDismissalOverlay } = await import("@/components/attention/dismissalOverlay");
 const { buildNeedsYouQueue } = await import("@/components/attention/attentionQueue");
@@ -113,6 +114,24 @@ test("a stopped lane says the project and the reason; the engine's words, the ti
   await click(card.querySelector("[data-wait-open]"));
   expect(opened.at(-1)).toBe("lane-a");
   expect(posts).toEqual([]);
+});
+
+test("a failed launch is the same short card: its error under Details, its own reason in the dismissal", async () => {
+  const file = { path: "spawn:launch-1", conversationId: "conversation_launch", project: "shop", title: "Refund worker", mtime: NOW } as never;
+  const item = { id: "spawn:launch-1:launch-failed", file, project: "shop", tier: "blocked", since: NOW - 60,
+    reason: { kind: "launch", id: "spawn:launch-1:launch-failed", since: NOW - 60, raisedAt: NOW - 60, clocked: true, header: "spawn ENOENT codex", dismissal: null, route: null } } as never;
+  const dismissed: unknown[] = [];
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => { root!.render(<NeedsYouWaitRows entries={[{ kind: "conversation", id: "spawn:launch-1:launch-failed", item }]} onOpen={(entry) => opened.push(entry.id)} onDismiss={(subject) => dismissed.push(subject)} />); });
+  const card = host.querySelector("[data-wait-card]")!;
+  expect(card.querySelector("[data-wait-reason]")!.textContent).toBe(translate("en", "needs.why.launch"));
+  expect(card.textContent).not.toContain("ENOENT");
+  await click(card.querySelector("[data-wait-details]"));
+  expect(card.querySelector("[data-wait-raw]")!.textContent).toBe("spawn ENOENT codex");
+  await click(card.querySelector("[data-wait-dismiss]"));
+  expect(dismissed).toEqual([{ kind: "conversation", conversationId: "conversation_launch", path: "spawn:launch-1", reasonId: "spawn:launch-1:launch-failed", reason: "launch" }]);
 });
 
 test("one press takes a stopped lane off the list at once and leaves the lane alone; Undo brings it back", async () => {

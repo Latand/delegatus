@@ -36,11 +36,7 @@ export function nonFormWaits(entries: readonly MobileAttentionEntry[]): MobileAt
 
 const MARK = { conversation: Bot, update: RefreshCw } as const;
 
-/** An entry that stopped rather than asked: it draws as the short card. */
-function stoppedWait(entry: MobileAttentionEntry): entry is Extract<MobileAttentionEntry, { kind: "pipeline" | "conversation" }> {
-  return entry.kind === "pipeline" || (entry.kind === "conversation" && entry.item.reason.kind === "launch");
-}
-
+/** An entry that stopped rather than asked, as the short card. */
 function StoppedWaitCard({ entry, where, nowMs, onOpen, onDismiss, touch }: {
   entry: Extract<MobileAttentionEntry, { kind: "pipeline" | "conversation" }>;
   where: string | null; nowMs: number; onOpen: () => void; onDismiss?: DismissWait; touch: boolean;
@@ -84,7 +80,7 @@ export function NeedsYouWaitRows({ entries, onOpen, onDismiss, touch = false }: 
         if (entry.kind === "prototype" || entry.kind === "secret-request") return null;
         const project = attentionEntryProject(entry);
         const where = project && origin ? origin.projectName(project) : null;
-        if (stoppedWait(entry)) return <StoppedWaitCard key={entry.id} entry={entry} where={where} nowMs={nowSeconds * 1000} onOpen={() => onOpen(entry)} onDismiss={onDismiss} touch={touch} />;
+        if (entry.kind === "pipeline" || (entry.kind === "conversation" && entry.item.reason.kind === "launch")) return <StoppedWaitCard key={entry.id} entry={entry} where={where} nowMs={nowSeconds * 1000} onOpen={() => onOpen(entry)} onDismiss={onDismiss} touch={touch} />;
         const text = needsYouRowText(t, entry);
         const Mark = MARK[entry.kind];
         /* How long it has waited. */
