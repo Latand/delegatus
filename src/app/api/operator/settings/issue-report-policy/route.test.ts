@@ -8,6 +8,8 @@ import { OPERATOR_COOKIE } from "@/lib/agent/operatorSession";
 import { createHash } from "node:crypto";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { destinationRelay } from "@/lib/externalRelay/ownerDestination.fixture";
+import { updateRelayStore } from "@/lib/externalRelay/store";
 import * as reportPolicy from "./route";
 
 const ORIGIN = "http://localhost";
@@ -66,7 +68,30 @@ test("the issue-report policy is separate and only the owner can write it", asyn
   }
 });
 
-test("the team owner can change the report policy and a member cannot", async () => {
+test("an unclaimed installation without operator proof keeps delegation off", async () => {
+  const prior = [process.env.LLV_OPERATOR_TOKEN, process.env.DELEGATUS_OPERATOR_TOKEN, process.env.LLV_TOKEN];
+  delete process.env.LLV_TOKEN;
+  delete process.env.LLV_OPERATOR_TOKEN;
+  delete process.env.DELEGATUS_OPERATOR_TOKEN;
+  try {
+    const page = new NextRequest(ORIGIN, { headers: { host: "localhost", accept: "text/html" } });
+    const issued = teamGate(page, { bearerAuthenticated: false })?.cookies.get(OPERATOR_COOKIE);
+    const cookie = OPERATOR_COOKIE + "=" + issued!.value;
+    fs.writeFileSync(path.join(directory, "legatus-issue-report-policy.json"), JSON.stringify({
+      enabled: true, changedBy: { kind: "operator" }, changedAt: "2026-10-01T00:00:00.000Z", revision: "legacy",
+    }));
+    const refusal = await reportPolicy.PUT(policyRequest(true, { cookie }));
+    expect(refusal.status).toBe(403);
+    expect((await refusal.json()).error).toContain("independent operator proof");
+    expect(await reportPolicy.GET(policyRequest(undefined, { cookie })).json()).toEqual({ policy: null });
+  } finally {
+    if (prior[0] !== undefined) process.env.LLV_OPERATOR_TOKEN = prior[0];
+    if (prior[1] !== undefined) process.env.DELEGATUS_OPERATOR_TOKEN = prior[1];
+    if (prior[2] !== undefined) process.env.LLV_TOKEN = prior[2];
+  }
+});
+
+test("a team owner also needs independent proof to enable the report policy", async () => {
   const store = teamStore();
   const owner = { id: "owner-fixture", name: "Owner", role: "owner" as const, status: "active" as const,
     color: "teal" as const, telegram: null, createdAt: "2026-10-01T00:00:00.000Z", createdBy: "claim", revokedAt: null };
@@ -76,8 +101,27 @@ test("the team owner can change the report policy and a member cannot", async ()
   const credentials = (id: string) => ({
     cookie: `${MEMBER_COOKIE}=${mintSession(store, id, "passkey", { surface: "desktop", browser: "other" }).value}`,
   });
-  expect((await reportPolicy.PUT(policyRequest(true, credentials(member.id)))).status).toBe(403);
-  expect(await (await reportPolicy.PUT(policyRequest(true, credentials(owner.id)))).json()).toMatchObject({
-    policy: { enabled: true, changedBy: { kind: "member", memberId: owner.id } },
-  });
+  const credential = createHash("sha256").update("team proof fixture").digest("hex");
+  const prior = process.env.DELEGATUS_OPERATOR_TOKEN;
+  process.env.DELEGATUS_OPERATOR_TOKEN = credential;
+  try {
+    const refused = await reportPolicy.PUT(policyRequest(true, credentials(owner.id)));
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).error).toContain("separately configured operator token");
+    expect((await reportPolicy.PUT(policyRequest(true, { ...credentials(member.id), "x-llv-operator-token": credential }))).status).toBe(403);
+    expect(await (await reportPolicy.PUT(policyRequest(true, { ...credentials(owner.id), "x-llv-operator-token": credential }))).json()).toMatchObject({
+      policy: { enabled: true, changedBy: { kind: "member", memberId: owner.id } },
+    });
+    const relay = destinationRelay();
+    updateRelayStore(state => ({ ...state, relays: [relay] }));
+    store.updateMember({ ...owner, telegram: { userId: relay.owner.id, username: null, firstName: "Owner", linkedAt: owner.createdAt } });
+    const paired = mintSession(store, owner.id, "telegram", { surface: "desktop", browser: "other" });
+    const pairedOwner = { cookie: MEMBER_COOKIE + "=" + paired.value };
+    expect((await reportPolicy.PUT(policyRequest(false, pairedOwner))).status).toBe(200);
+    expect((await reportPolicy.PUT(policyRequest(true, credentials(owner.id)))).status).toBe(403);
+    expect((await reportPolicy.PUT(policyRequest(true, pairedOwner))).status).toBe(200);
+  } finally {
+    if (prior === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN;
+    else process.env.DELEGATUS_OPERATOR_TOKEN = prior;
+  }
 });

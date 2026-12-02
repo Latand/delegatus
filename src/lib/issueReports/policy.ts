@@ -1,3 +1,8 @@
+import type { NextRequest } from "next/server";
+import { hasOperatorToken } from "@/lib/agent/operatorAuthority";
+import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
+import { authenticatedOwner } from "@/lib/team";
+import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import manifest from "../../../package.json";
@@ -10,9 +15,10 @@ import { issueReportFormLanguage, issueReportOptionDigest } from "./approvalForm
 import { readIssueReportText } from "./store";
 
 const policyFile = () => statePath("legatus-issue-report-policy.json");
-const ownRepository = githubRepositoryOfRemote(manifest.repository.url);
+export const delegatedIssueRepository = githubRepositoryOfRemote(manifest.repository.url);
 
 interface IssueReportPolicy extends LegatusSetting {
+  operatorProof: true;
   revision: string;
 }
 
@@ -22,10 +28,25 @@ export interface LegatusReportApproval {
   policyRevision: string;
 }
 
+export function issueReportPairedOwner(): string | undefined {
+  try {
+    const destination = ownerReviewDestination();
+    return destination.installationOwner ? destination.chatId : undefined;
+  } catch { return undefined; }
+}
+
+/** Called after the route authorizes the browser actor. A bootstrap owner
+ * session alone has no proof independent of the local installation claim. */
+export function issueReportOperatorProof(request: NextRequest): boolean {
+  if (hasOperatorToken(request)) return true;
+  if (!request.cookies.has(MEMBER_COOKIE)) return false;
+  return authenticatedOwner(request, issueReportPairedOwner());
+}
+
 export function readIssueReportPolicy(): IssueReportPolicy | null {
   try {
     const policy = JSON.parse(readFileSync(policyFile(), "utf8")) as IssueReportPolicy;
-    if (typeof policy.enabled !== "boolean" || typeof policy.revision !== "string" || !policy.revision
+    if (policy.operatorProof !== true || typeof policy.enabled !== "boolean" || typeof policy.revision !== "string" || !policy.revision
       || !Number.isFinite(Date.parse(policy.changedAt))) return null;
     const actor = policy.changedBy;
     if (actor?.kind !== "operator" && !(actor?.kind === "member" && typeof actor.memberId === "string" && actor.memberId)) return null;
@@ -37,7 +58,7 @@ export function readIssueReportPolicy(): IssueReportPolicy | null {
 export function setIssueReportPolicy(enabled: boolean, changedBy: LegatusSetting["changedBy"]): IssueReportPolicy {
   const prior = readIssueReportPolicy();
   if (prior?.enabled === enabled) return prior;
-  const policy = { enabled, changedBy, changedAt: new Date().toISOString(), revision: randomUUID() };
+  const policy: IssueReportPolicy = { operatorProof: true, enabled, changedBy, changedAt: new Date().toISOString(), revision: randomUUID() };
   writeJsonDurably(policyFile(), policy);
   return policy;
 }
@@ -45,15 +66,15 @@ export function setIssueReportPolicy(enabled: boolean, changedBy: LegatusSetting
 /** Recover the full digest from the option, then check the entire server-built
  * form against the immutable preview. Legacy previews need human approval. */
 export function legatusReportApproval(round: PrototypeReviewRound, target: string | null, directory?: string): LegatusReportApproval | null {
-  if (!ownRepository || target?.toLowerCase() !== ownRepository || round.taskId !== null || round.nativeAssociation
+  if (!delegatedIssueRepository || target?.toLowerCase() !== delegatedIssueRepository || round.taskId !== null || round.nativeAssociation
     || !legatusDecisionsEnabled()) return null;
   const policy = readIssueReportPolicy();
   if (!policy?.enabled) return null;
   const digest = issueReportOptionDigest(round.questions?.[0]?.options[0]?.label);
   const preview = digest && readIssueReportText(digest, directory);
-  if (!preview || !preview.privacyJudgment || preview.hints?.length !== 0 || preview.hintWarnings?.length !== 0
+  if (!preview || preview.privacyJudgment?.disposition !== "clear" || preview.hints?.length !== 0 || preview.hintWarnings?.length !== 0
     || !issueReportFormLanguage(round, preview)) return null;
-  return { digest: preview.digest, repository: ownRepository, policyRevision: policy.revision };
+  return { digest: preview.digest, repository: delegatedIssueRepository, policyRevision: policy.revision };
 }
 
 export function sameReportApproval(left: LegatusReportApproval | null | undefined, right: LegatusReportApproval | null | undefined): boolean {

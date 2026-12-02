@@ -1,10 +1,9 @@
-import { hasOperatorToken } from "@/lib/agent/operatorAuthority";
 import type { NextRequest } from "next/server";
-import { readIssueReportPolicy, setIssueReportPolicy } from "@/lib/issueReports/policy";
+import { issueReportOperatorProof, readIssueReportPolicy, setIssueReportPolicy } from "@/lib/issueReports/policy";
 import { keysJson, keysOwnerGate, readBoundedJson } from "@/lib/keys/access";
 import { withLegatusDecisionSetting } from "@/lib/operator/settings";
 import { waitForStateLock } from "@/lib/state/lockWait";
-import { teamActor, teamMode } from "@/lib/team";
+import { teamActor } from "@/lib/team";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,8 +16,8 @@ function policyWriter(request: NextRequest) {
   const refused = keysOwnerGate(request);
   if (refused) return { refused };
   const actor = teamActor(request);
-  if ((actor.kind === "member" && teamMode() === "team") || (actor.kind === "operator" && hasOperatorToken(request))) return { actor };
-  return { refused: keysJson({ error: "An owner session or a solo session with the separate operator token is required." }, 403) };
+  if ((actor.kind === "member" || actor.kind === "operator") && issueReportOperatorProof(request)) return { actor };
+  return { refused: keysJson({ error: "Changing this policy requires independent operator proof. Sign in as the paired Telegram owner or present the separately configured operator token." }, 403) };
 }
 
 export async function PUT(request: NextRequest) {

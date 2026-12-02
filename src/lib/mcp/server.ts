@@ -3,6 +3,7 @@ import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/account
 import { taskDeclarationSchema, acceptTaskSchema } from "@/lib/tasks/accounting";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { FLOW_RETIREMENT } from "@/lib/flows/retirement";
+import { restoreReportHints, type StoredReportHint } from "@/lib/issueReports/scrub";
 import { ISSUE_REPORT_RESPONSE_RULE } from "@/lib/issueReports/approvalForm";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
 import { telegramReactionMessageIdSchema, telegramReactionSchema } from "@/lib/telegram/bot/reactions";
@@ -3040,6 +3041,14 @@ export function createMcpToolService(
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
+        // A hints receipt carries locations. Only the original request can
+        // supply the draft bytes to render those locations, including on replay.
+        if (typedTool === "issue_report" && effectiveArgs.action === "hints" && result.ok && Array.isArray(result.hintLocations)
+          && typeof effectiveArgs.title === "string" && typeof effectiveArgs.body === "string") {
+          const { hintLocations, ...receipt } = result;
+          const report = { title: effectiveArgs.title.trim(), body: effectiveArgs.body.trim() };
+          result = { ...receipt, hints: restoreReportHints(report, hintLocations as StoredReportHint[]) };
+        }
         const images = relayImages(result);
         const imageGuard = relayImageGuard(result);
         const imageNote = relayImageNote(result);
@@ -4390,7 +4399,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   issue_report: [
     "Prepare a Delegatus bug report through the dedicated issue-reporter. Any identified session can prepare a preview. Publication requires a saved decision on its exact text.",
     "action hints takes title and body and returns advisory matches with their class, span and location. Review the whole text and remove identifying content and operator quotes.",
-    "action preview takes title, body and privacyJudgment (assessment, removed, harmlessHints with reasons, uncertainties). It stores the text and returns its digest, remaining hints and any source warnings.",
+    "action preview takes title, body and privacyJudgment (assessment, removed, harmlessHints with reasons, uncertainties, and disposition clear or operator-review). It stores the text and returns its digest, remaining hints and any source warnings.",
     "action show takes digest and returns the stored text, judgment, hints, warnings and localized previewText. The seat shows previewText in chat and passes approvalForm.issueReport to publish_prototype_review without taskId.",
     "The operator may approve any preview. The current local Legatus may use legatus_decide on a clean report for the repository in Delegatus's manifest when both the installation switch and the operator's separate issue-report policy are enabled. Any hint or unavailable hint source leaves the form for the operator.",
     "action publish takes digest. A designated seat files the stored title and body after the newest matching form in its seat lineage has an explicit approving choice. Edits need a new preview and form. Operator amendments take effect before publication. A successful call returns issueUrl. Replaying a digest returns the same issue. An uncertain outcome is reconciled before another write.",
@@ -5483,6 +5492,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     title: z.string().optional().describe("preview only: the public issue title in English, one line."),
     body: z.string().optional().describe("preview only: the public issue body in English in the repository's issue style: symptom, observed evidence, impact, expected behaviour, suggested investigation."),
     privacyJudgment: z.object({
+      disposition: z.enum(["clear", "operator-review"]).optional().describe("Select operator-review for any unresolved privacy concern. Delegation requires an explicit clear disposition."),
       assessment: z.string().trim().min(1).max(3000),
       removed: z.string().trim().min(1).max(3000),
       harmlessHints: z.string().trim().min(1).max(3000),

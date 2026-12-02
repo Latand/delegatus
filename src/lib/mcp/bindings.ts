@@ -170,12 +170,12 @@ import { BRIDGE_REPORT_COMPLETE_MAX_BYTES, isBridgeReportClass, isBridgeReportOu
 import { bridgeReportComplete, findBridgeReport, recordBridgeReportTelegram, scopedReportId } from "@/lib/bridge/store";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { EMPTY_DENY_LIST, type PublicDenyList } from "@/lib/bridge/publicSafe";
-import { legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
-import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalForm, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
+import { delegatedIssueRepository, legatusReportApproval, sameReportApproval } from "@/lib/issueReports/policy";
+import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RESPONSE_RULE, issueReportApprovalReplies, issueReportDecisionApproves, issueReportFormLanguage } from "@/lib/issueReports/approvalForm";
 import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
-import { ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
-import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, readIssueReportPreview, readIssueReportText, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
+import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
+import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportWasShown, readIssueReportPreview, readIssueReportText, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
 import { ForgeAppWriteRefused } from "@/lib/forge/appWrite";
 import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
@@ -218,6 +218,8 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
 import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments";
 import { statePath } from "@/lib/configDir";
+import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
@@ -2255,6 +2257,26 @@ async function issueReportDenyList(control: ViewerControlDependencies | null, de
   }
 }
 
+/** Capture before reading names and compare inside decision or claim admission.
+ * Accounts, project names and seats can also be served by pre-import JSON. */
+function issueReportSourceRevision(dependencies: ViewerMcpDomainDependencies): string | null {
+  const lessons = storedLessonRevision();
+  if (dependencies.publicDenyList) {
+    const own = (dependencies.viewerProjects?.() ?? viewerOwnProjects())[0] ?? null;
+    try { return JSON.stringify([lessons, dependencies.publicDenyList(own)]); }
+    catch { return null; }
+  }
+  const database = statePath("state.sqlite");
+  const collections = readStateCollectionRevisions(database, ["accounts", "project_aliases", "project_remotes", "worktree_recovery", "orchestrator_seats"]);
+  const files = ["claude-accounts.json", "codex-accounts.json", "copilot-accounts.json", "project-aliases.json",
+    "project-remotes.json", "orchestrator-seats.json", "telegram/bot.sqlite", "telegram/bot.sqlite-wal"];
+  const versions = files.map(file => {
+    const stat = fs.statSync(statePath(file), { bigint: true, throwIfNoEntry: false });
+    return stat ? [stat.dev, stat.ino, stat.ctimeNs, stat.size].join("/") : null;
+  });
+  return JSON.stringify([lessons, databaseFileIdentity(database), [...collections], versions, os.hostname(), os.homedir(), os.userInfo().username]);
+}
+
 function issueReportTarget(dependencies: ViewerMcpDomainDependencies) {
   return dependencies.issueReportRepository ? dependencies.issueReportRepository() : delegatusIssueRepository(viewerPackageManifest.repository.url);
 }
@@ -2300,7 +2322,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     if (action === "hints") {
       await waitForStateLock("issue-report.hints", () => retainIssueReportHints(issueReportDigest({ title, body }), review, directory));
       return {
-        ...review,
+        hintLocations: review.hints.map(reportHintLocation), hintWarnings: review.hintWarnings,
         next: "Re-read the whole title and body yourself. A hint may be a false alarm; a clean result proves nothing. Rewrite private content and provide your own privacyJudgment with the preview.",
       };
     }
@@ -2310,7 +2332,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       return typeof value === "string" && value.trim().length > 0 && value.length <= 3000;
     })) throw refuse("preview needs your privacyJudgment: assessment, removed, harmlessHints with reasons, and uncertainties", "issue_report_invalid", { field: "privacyJudgment" });
     const privacyJudgment = {
-      assessment: judgment.assessment, removed: judgment.removed,
+      disposition: judgment.disposition, assessment: judgment.assessment, removed: judgment.removed,
       harmlessHints: judgment.harmlessHints, uncertainties: judgment.uncertainties,
     };
     const preview = await waitForStateLock("issue-report.preview", () => recordIssueReportPreview({ title, body, privacyJudgment, ...review }, caller.conversationId, { directory }));
@@ -2432,18 +2454,28 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
      number of seats and processes publishing one digest, one creates it. */
   const operatorRequired = () => refuse("This report requires operator approval. Show the current preview and have the operator decide the form.",
     "issue_report_approval_required", { status: 403, reviewId: form.id });
-  const permitsPublication = await waitForStateLock("issue-report.consent", () => issueReportConsent(digest));
-  const takeClaim = (validate?: (round: PrototypeReviewRound) => void) => mutateSeatRound(form.id, current => {
+  const permitsPublication = await waitForStateLock("issue-report.consent", () => issueReportConsent(digest, directory));
+  const takeClaim = (validate?: (round: PrototypeReviewRound) => "publish" | "operator-review") => mutateSeatRound(form.id, current => {
     context?.assertCaller?.();
     context?.signal?.throwIfAborted();
-    if (latestForm()?.id !== current.id || current.decision?.revision !== approved.revision || !permitsPublication()) throw operatorRequired();
-    validate?.(current);
+    if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
+      || !permitsPublication(!!delegated)) throw operatorRequired();
+    const legatusPublisher = repository.toLowerCase() === delegatedIssueRepository && currentLegatusSeat(seat);
+    if (!delegated && (current.priorDelegatedReport || legatusPublisher) && !current.decision.reportOperatorProof) throw operatorRequired();
+    if (validate?.(current) === "operator-review") {
+      // Reuse the answered round. A concurrent retry sees it waiting, and a
+      // later human answer has a distinct delivery revision and message key.
+      if (readIssueReportPreview(digest, directory)?.state !== "preview") return false;
+      current.priorDelegatedReport = { at: current.decision.at, revision: current.decision.revision ?? 1 };
+      delete current.decision;
+      return "operator-review" as const;
+    }
     return claimIssueReportPublication(digest, claim, directory);
   });
 
-  let claimed: boolean;
+  let claimed: boolean | "operator-review";
   if (delegated && author?.kind === "legatus") {
-    const validate = (current: PrototypeReviewRound) => {
+    const validate = (current: PrototypeReviewRound): "publish" | "operator-review" => {
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
       const legatus = authorizedReportLegatus(dependencies, author.conversationId);
       const active = project && orchestratorSeatFor(project).active;
@@ -2451,24 +2483,29 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
         || publisher.kind !== "manager" || publisher.via || publisher.conversationId !== seat) throw operatorRequired();
       if (!legatus || !legatusSeatProjectAccess(legatus)(current.project)
         || current.decision?.decidedBy?.kind !== "legatus" || current.decision.decidedBy.conversationId !== author.conversationId
-        || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))
         || delegated.digest !== digest || delegated.repository !== repository.toLowerCase()) throw operatorRequired();
+      const preview = readIssueReportText(digest, directory);
+      if (!preview) throw operatorRequired();
+      if (preview.hints?.length || preview.hintWarnings?.length) return "operator-review";
+      if (!issueReportWasShown(digest, author.conversationId, directory)
+        || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))) throw operatorRequired();
+      return "publish";
     };
     // Amendments and stored lessons share the seat round's SQLite writer.
     // Scan outside it, then retry from fresh sources if admission outlived the scan.
     const attemptClaim = async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const revision = storedLessonRevision();
+        const revision = issueReportSourceRevision(dependencies);
         const hints = await collectIssueReportHints(report, control, dependencies);
         if (hints.hints.length || hints.hintWarnings.length) {
           await waitForStateLock("issue-report.hints", () => retainIssueReportHints(digest, hints, directory));
-          throw operatorRequired();
         }
         try {
           return await waitForStateLock("issue-report.publish", () => withLegatusDecisionSetting(() =>
             withIssueReportReview(digest, directory, () => takeClaim(current => {
-              validate(current);
-              if (storedLessonRevision() !== revision) throw new RoleMemoryChanged();
+              const result = validate(current);
+              if (result === "publish" && (!revision || issueReportSourceRevision(dependencies) !== revision)) throw new RoleMemoryChanged();
+              return result;
             }))), { signal: context?.signal });
         } catch (error) {
           if (!(error instanceof RoleMemoryChanged)) throw error;
@@ -2478,6 +2515,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     };
     claimed = await attemptClaim();
   } else claimed = await waitForStateLock("issue-report.publish", () => takeClaim(), { signal: context?.signal });
+  if (claimed === "operator-review") throw operatorRequired();
   if (!claimed) {
     const current = readIssueReportPreview(digest, directory);
     if (current?.state === "published" && current.publication?.issueUrl) return { ...view(current), published: true, replay: true };
@@ -9207,7 +9245,10 @@ function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control
     try {
       const round = findSeatRound(reviewId);
       const directory = dependencies.issueReportsDir?.();
-      const checkReport = (form: PrototypeReviewRound) => legatusReportApproval(form, issueReportTarget(dependencies), directory);
+      const checkReport = (form: PrototypeReviewRound) => {
+        const approval = legatusReportApproval(form, issueReportTarget(dependencies), directory);
+        return approval && issueReportWasShown(approval.digest, conversationId, directory) ? approval : null;
+      };
       const reportForm = round?.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID) ? round : undefined;
       if (reportForm) {
         assert(reportForm.project);
@@ -9215,8 +9256,8 @@ function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control
         if (!seat || !legatusSeatProjectAccess(seat)(reportForm.project)) throw new PrototypeError("Report form is outside this seat's project access", 403);
       }
       const checked = reportForm ? checkReport(reportForm) : null;
-      const permitsDecision = checked && await waitForStateLock("issue-report.consent", () => issueReportConsent(checked.digest));
-      const revision = checked && storedLessonRevision();
+      const permitsDecision = checked && await waitForStateLock("issue-report.consent", () => issueReportConsent(checked.digest, directory));
+      const revision = checked && issueReportSourceRevision(dependencies);
       if (checked) {
         const preview = readIssueReportText(checked.digest, directory);
         if (!preview) throw new PrototypeError("Report text changed; ask the operator", 409);
@@ -9227,8 +9268,8 @@ function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control
         }
       }
       const approveIssueReport = (current: PrototypeReviewRound) =>
-        checked && permitsDecision?.()
-          && storedLessonRevision() === revision && sameReportApproval(checked, checkReport(current)) ? checked : undefined;
+        checked && revision && permitsDecision?.(true)
+          && sameReportApproval(checked, checkReport(current)) && issueReportSourceRevision(dependencies) === revision ? checked : undefined;
       const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
         assert();
         if (!legatusDecisionsEnabled()) throw new PrototypeError("Legatus decisions are off for this installation", 403);

@@ -223,7 +223,7 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
   return collection("read")?.get(reviewId) ?? undefined;
 }
 
-interface ReportConsent { digest: string; approved: boolean }
+interface ReportConsent { digest: string; approved: boolean; operatorProof?: true }
 
 function reportDigest(round: PrototypeReviewRound | undefined): string | undefined {
   const question = round?.questions?.[0];
@@ -250,7 +250,7 @@ const consentSeed: StateCollectionSeed<unknown> = {
         || Number(issueReportDecisionApproves(b.decision)) - Number(issueReportDecisionApproves(a.decision)));
     for (const round of human) {
       const digest = reportDigest(round);
-      if (digest) rows.set(digest, { digest, approved: issueReportDecisionApproves(round.decision) });
+      if (digest) rows.set(digest, { digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
     }
     return [...rows.values()];
   },
@@ -270,7 +270,7 @@ function consentStore() {
     key: row => row.digest, clone: structuredClone,
     decode: raw => {
       const row = raw as Partial<ReportConsent> | null;
-      return typeof row?.digest === "string" && typeof row.approved === "boolean" ? { digest: row.digest, approved: row.approved } : null;
+      return typeof row?.digest === "string" && typeof row.approved === "boolean" ? { digest: row.digest, approved: row.approved, operatorProof: row.operatorProof === true ? true : undefined } : null;
     },
   });
   cachedConsent = { identity: identity(filename), store };
@@ -278,12 +278,13 @@ function consentStore() {
 }
 
 /** Open before decision admission so the migration never nests a write. */
-export function issueReportConsent(digest: string): () => boolean {
+export function issueReportConsent(digest: string, directory?: string): (delegated: boolean) => boolean {
   const store = consentStore();
-  return () => {
+  return delegated => {
     if (cachedConsent?.store !== store || cachedConsent.identity !== identity(store.filename)) return false;
     const consent = store.get(digest);
-    return consent === null || (consent.digest === digest && consent.approved);
+    if (!consent) return !delegated || readIssueReportText(digest, directory)?.consentTracked === true;
+    return consent.digest === digest && consent.approved && (!delegated || consent.operatorProof === true);
   };
 }
 
@@ -300,7 +301,7 @@ export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeRe
     const previousRevision = round.decision?.revision;
     const result = change(round);
     if (digest && humanDecision(round) && round.decision?.revision !== previousRevision) {
-      records.push({ digest, approved: issueReportDecisionApproves(round.decision) });
+      records.push({ digest, approved: issueReportDecisionApproves(round.decision), operatorProof: round.decision?.reportOperatorProof });
     }
     if (JSON.stringify(round) !== before) tx.put(round);
     return result;
