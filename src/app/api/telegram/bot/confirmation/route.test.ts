@@ -218,6 +218,27 @@ test("owner revocation while the bot checks rights prevents the file transport",
 });
 
 
+test("revoking the owner after sender selection leaves the next agent send gated", async () => {
+  const { view, input } = await pending();
+  let selected = false;
+  service["deps"].publicationTarget = () => {
+    selected = true;
+    teamStore().revokeSession(sessionId, new Date(Date.now()).toISOString());
+    return null;
+  };
+  const response = await POST(request("POST", { id: view.id, digest: view.digest, approve: true }));
+  expect(selected).toBe(true);
+  expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403, body: { code: "forbidden" } });
+  const store = service["store"]();
+  expect(store.postingState(db => db.query("SELECT digest FROM file_send_approvals").all())).toEqual([]);
+  expect(store.sendRow("confirmed-document:conversation_fixture", `file-confirmation:${view.id}`)).toMatchObject({ state: "failed", errorCode: "forbidden" });
+  const retry = await agentPOST(request("POST", { ...input, clientRequestId: "after-selection" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "A".repeat(43) }));
+  const body = await retry.json();
+  expect(body).toMatchObject({ code: "document_forbidden_path", confirmation: { id: expect.any(String) } });
+  expect(body.confirmation.id).not.toBe(view.id);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
 test.each(["changed", "expired", "chat-revoked", "migrated", "uncertain"] as const)("owner confirmation refuses %s and never resends", async mode => {
   const { view, filename } = await pending();
   if (mode === "changed") fs.writeFileSync(filename, "Changed contents");

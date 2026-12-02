@@ -1348,7 +1348,7 @@ test.each(["content", "recipient", "options", "sender", "conversation", "roots"]
   transport.script("sendDocument", ok({ message_id: 195, date: T0 + 100 }));
   await service.decideFileConfirmation(pending.id, pending.digest, true, () => {});
 
-  if (change === "content") fs.appendFileSync(filename, "\n");
+  if (change === "content") fs.writeFileSync(filename, FORGE_TOKEN.slice(0, -1) + "8");
   if (change === "sender") saveBotToken(fakeBotToken("5151515"), "5151515", NOW);
   if (change === "roots") service.setDocumentRoots([path.join(HOME, "other")]);
   const again = await refusal(() => sendDocument(document, {
@@ -1361,10 +1361,80 @@ test.each(["content", "recipient", "options", "sender", "conversation", "roots"]
   const next = service.fileConfirmation(again.extra.confirmation!.id);
   expect(next.state).toBe("pending");
   expect(next.id).not.toBe(pending.id);
+  if (change === "content") {
+    expect(next.files[0]!.bytes).toBe(pending.files[0]!.bytes);
+    expect(next.files[0]!.sha256).not.toBe(pending.files[0]!.sha256);
+    expect(next.reasons).toEqual(pending.reasons);
+  }
   if (change !== "roots") expect(next.digest).not.toBe(pending.digest);
   expect(JSON.stringify([again.message, again.extra, pending, next])).not.toContain(FORGE_TOKEN);
   expect(transport.callsOf("sendDocument")).toHaveLength(1);
 });
+
+test("a new root warning after sender selection prevents the owner grant and delivery", async () => {
+  await allowedTeam();
+  const document = { path: documentFile(path.join(HANDOFF, "report.md"), FORGE_TOKEN) };
+  const error = await refusal(() => sendDocument(document));
+  const pending = service.fileConfirmation(error.extra.confirmation!.id);
+  service["deps"].publicationTarget = () => {
+    service.setDocumentRoots([path.join(HOME, "other")]);
+    return null;
+  };
+  await expect(service.decideFileConfirmation(pending.id, pending.digest, true, () => {}))
+    .rejects.toMatchObject({ code: "confirmation_invalid" });
+  const next = await refusal(() => sendDocument(document, { clientRequestId: "after-root-change" }));
+  expect(next.code).toBe("document_outside_roots");
+  expect(service.fileConfirmation(next.extra.confirmation!.id).digest).toBe(pending.digest);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
+test("adding the reviewed folder to the roots preserves exact document consent", async () => {
+  await allowedTeam();
+  const folder = path.join(HOME, "reports");
+  const document = { path: documentFile(path.join(folder, "report.md"), FORGE_TOKEN) };
+  const first = await refusal(() => sendDocument(document));
+  const pending = service.fileConfirmation(first.extra.confirmation!.id);
+  expect(pending.reasons.map(reason => reason.code)).toEqual(["document_outside_roots", "document_secret"]);
+  transport.script("sendDocument", ok({ message_id: 195, date: T0 }), ok({ message_id: 196, date: T0 }));
+  await service.decideFileConfirmation(pending.id, pending.digest, true, () => {});
+  service.setDocumentRoots([HANDOFF, folder]);
+  expect(await sendDocument(document, { clientRequestId: "inside-root" })).toMatchObject({ messageIds: [196] });
+  expect(confirmationSequence).toBe(1);
+  expect(transport.callsOf("sendDocument")).toHaveLength(2);
+});
+
+test.each(["caption", "html", "filename", "outside path", "symlink target", "missing path"] as const)(
+  "a secret in the document %s stays out of the response, journals and chat", async field => {
+    await allowedTeam();
+    const clean = documentFile(path.join(HANDOFF, "report.md"), FORGE_TOKEN);
+    // Seed both journals with a real request and owner decision.
+    const first = await refusal(() => sendDocument({ path: clean }));
+    const pending = service.fileConfirmation(first.extra.confirmation!.id);
+    transport.script("sendDocument", ok({ message_id: 195, date: T0 }));
+    await service.decideFileConfirmation(pending.id, pending.digest, true, () => {});
+
+    const outside = path.join(HOME, FORGE_TOKEN, "report.md");
+    const link = path.join(HANDOFF, "linked.md");
+    if (field === "outside path" || field === "symlink target") documentFile(outside, FORGE_TOKEN);
+    if (field === "symlink target") fs.symlinkSync(outside, link);
+    const file = field === "symlink target" ? link : field === "outside path" || field === "missing path" ? outside : clean;
+    const metadata = field === "caption" ? { caption: FORGE_TOKEN } : field === "filename" ? { filename: FORGE_TOKEN + ".md" }
+      : field === "html" ? { caption: FORGE_TOKEN.slice(0, 3) + "<b>" + FORGE_TOKEN.slice(3) + "</b>" } : {};
+    const error = await refusal(() => sendDocument({ path: file, ...metadata }, { clientRequestId: "metadata", format: field === "html" ? "html" : "plain" }));
+    expect(error.code).toBe("document_secret");
+    expect(error.extra.confirmation).toBeUndefined();
+    const store = service["store"]();
+    const records = store.postingState(db => [
+      db.query("SELECT * FROM file_send_confirmations").all(), db.query("SELECT * FROM file_send_approvals").all(),
+      db.query("SELECT * FROM sends").all(), db.query("SELECT * FROM messages").all(),
+    ]);
+    const calls = transport.callsOf("sendDocument");
+    expect(calls).toHaveLength(1);
+    expect(confirmationSequence).toBe(1);
+    expect(JSON.stringify([error.message, error.extra, records, calls.map(call => call.params.caption),
+      service.readMessages({ chat: "team-reports" })])).not.toContain(FORGE_TOKEN);
+  },
+);
 
 test("a reused approval cannot follow a Telegram chat migration", async () => {
   await allowedTeam();

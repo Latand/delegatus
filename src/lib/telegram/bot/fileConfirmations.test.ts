@@ -77,8 +77,8 @@ test("approving a digest at capacity evicts the oldest grant", async () => {
       approval.authorize(true);
       return { messageIds: [1] };
     });
-    expect(confirmations.isOwnerApproved("0", "prior-scope")).toBe(false);
-    expect(confirmations.isOwnerApproved("1", "prior-scope")).toBe(true);
+    expect(confirmations.isOwnerApproved("0", ["prior-scope"])).toBe(false);
+    expect(confirmations.isOwnerApproved("1", ["prior-scope"])).toBe(true);
     expect(store.postingState(db => db.query("SELECT COUNT(*) AS n FROM file_send_approvals").get())).toEqual({ n: 256 });
   } finally { store.close(); }
 });

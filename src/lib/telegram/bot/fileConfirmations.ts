@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { TelegramBotStore } from "./store";
 import { TelegramBotError } from "./errors";
-import type { FileConfirmationView, FileSendOptions } from "./fileConfirmationContract";
+import { permitsRepeatSend, type FileConfirmationView, type FileSendOptions } from "./fileConfirmationContract";
 
 export const FILE_CONFIRMATION_TTL_MS = 600_000;
 const PENDING_CAP = 128;
 type Snapshot = Pick<FileConfirmationView, "kind" | "chatId" | "chatTitle" | "topicId" | "options" | "files" | "reasons"> & { botId: string };
-export type FileSendApproval = { digest: string; warningScope: string | null; authorize(senderSelected: boolean): void };
+export type FileSendApproval = { digest: string; warnings: string[]; authorize(dispatch: boolean): void };
 
 /** The digest covers the full operation. A new send key grants no new permission. */
 export function fileSendDigest(snapshot: Snapshot): string {
@@ -17,9 +17,8 @@ function invalid(): never { throw new TelegramBotError("confirmation_invalid", "
 
 /** Path warnings depend on live root configuration, which is outside the send digest.
  * A new warning needs review even when the file and destination are identical. */
-export function secretWarningScope(reasons: Snapshot["reasons"]): string | null {
-  return reasons.some(reason => reason.code === "document_secret")
-    ? createHash("sha256").update(JSON.stringify(reasons.filter(reason => reason.code !== "document_secret"))).digest("hex") : null;
+export function warningFingerprints(reasons: Snapshot["reasons"]): string[] {
+  return reasons.map(reason => createHash("sha256").update(JSON.stringify(reason)).digest("hex"));
 }
 
 /** Pending links belong to one Viewer. Only verified owner decisions enter the
@@ -53,8 +52,13 @@ export class FileSendConfirmations {
       db.query("DELETE FROM file_send_confirmations WHERE id IN (SELECT id FROM file_send_confirmations ORDER BY rowid DESC LIMIT -1 OFFSET 256)").run();
     });
   }
-  isOwnerApproved(digest: string, scope: string): boolean {
-    return this.journal(db => !!db.query("SELECT 1 FROM file_send_approvals WHERE digest=? AND warning_scope=?").get(digest, scope));
+  isOwnerApproved(digest: string, warnings: string[]): boolean {
+    const row = this.journal(db => db.query<{ warning_scope: string }, [string]>(
+      "SELECT warning_scope FROM file_send_approvals WHERE digest=?",
+    ).get(digest));
+    if (!row) return false;
+    const reviewed = row.warning_scope.split(",");
+    return warnings.every(warning => reviewed.includes(warning));
   }
   private remember(digest: string, scope: string, approvedBy: string): void {
     this.journal(db => db.transaction(() => {
@@ -102,19 +106,19 @@ export class FileSendConfirmations {
     const view = { ...entry.view, state: approve ? "approved" as const : "rejected" as const, decidedAt: this.now().toISOString(), decidedBy: "owner" as const };
     this.record(view);
     if (!approve) return { rejected: true };
-    const scope = secretWarningScope(entry.reasons);
+    const warnings = warningFingerprints(entry.reasons);
     let remembered = false;
-    const check = (senderSelected: boolean) => {
+    const check = (dispatch: boolean) => {
       const approvedBy = authorize() ?? "owner";
       if (this.now().getTime() >= Date.parse(view.expiresAt)) invalid();
       // The selected sender has passed the live chat, digest and posting checks.
-      if (senderSelected && scope && !remembered) {
-        this.remember(digest, scope, approvedBy);
+      if (dispatch && permitsRepeatSend(entry.kind, entry.reasons) && !remembered) {
+        this.remember(digest, warnings.join(","), approvedBy);
         remembered = true;
       }
     };
     try {
-      const answer = await send(entry.kind, { ...entry.options, clientRequestId: `file-confirmation:${id}` }, { digest, warningScope: scope, authorize: check });
+      const answer = await send(entry.kind, { ...entry.options, clientRequestId: `file-confirmation:${id}` }, { digest, warnings, authorize: check });
       this.record({ ...view, state: "sent", messageIds: (answer as { messageIds?: number[] }).messageIds });
       return answer;
     } catch (error) {
