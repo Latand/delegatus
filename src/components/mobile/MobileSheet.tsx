@@ -109,6 +109,7 @@ export function MobileSheet({
   full = false,
   titleHidden = false,
   onClose,
+  onEscape,
   children,
   receiptStore,
 }: {
@@ -126,6 +127,8 @@ export function MobileSheet({
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
   onClose: () => void;
+  /** Escape alone, for a sheet whose page steps back on it; the ×, the scrim and the drag stay `onClose`. */
+  onEscape?: () => void;
   children: ReactNode;
   /** Tests inject their own receipt store; the app uses the singleton. */
   receiptStore?: ReceiptStore;
@@ -136,7 +139,7 @@ export function MobileSheet({
   const [expanded, setExpanded] = useState(false);
   const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressedAt = useRef<number | null>(null);
-  useModalLayer({ containerRef: sheetRef, onClose });
+  useModalLayer({ containerRef: sheetRef, onClose: onEscape ?? onClose });
   useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
   const detent: SheetDetent = expandable && expanded ? "expanded" : "collapsed";
 

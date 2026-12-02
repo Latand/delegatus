@@ -229,7 +229,7 @@ function seatSettledDeploys(input: SeatTickCheckInput): readonly SeatTickDeployI
 
 function deployLabel(deploy: SeatTickDeployInput): string {
   const outcome = deploy.phase === "succeeded" ? "succeeded" : `ended ${deploy.phase}`;
-  return `deploy settled: the deployment you started ${outcome}, sha ${shortId(deploy.sha)}${deploy.error ? `, error: ${deploy.error}` : ""}`;
+  return `deploy settled: the deployment you started ${outcome}, sha ${shortId(deploy.sha)}${deploy.workNotice ? `. Protected work needs a decision. ${deploy.workNotice}` : ""}${deploy.error ? `, error: ${deploy.error}` : ""}`;
 }
 
 /** A standalone child with a live host behind it (#1465): open work, exactly
@@ -1177,6 +1177,7 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
     label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
+      : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
     itemVersion: agendaVersionFor(entry),
