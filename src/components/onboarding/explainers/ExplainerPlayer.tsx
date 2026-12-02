@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent } from "react";
 
 import { useLocale } from "@/lib/i18n";
 
@@ -55,7 +55,6 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
   const motion = !useSyncExternalStore(onReducedChange, reduced, () => true);
   const total = SHOWS[show].slides;
   const root = useRef<HTMLElement>(null);
-  const toggleRef = useRef<HTMLButtonElement>(null);
   const nextRef = useRef<HTMLButtonElement>(null);
   const [width, setWidth] = useState(0);
   const [slide, setSlide] = useState(1);
@@ -69,8 +68,11 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
   const held = hovered || focused || hidden;
   /* The slide Play was pressed on after its movement had ended: only its hold is left to fill. */
   const [resumed, setResumed] = useState<string | null>(null);
+  /* Reduced motion switched on ends the show where it is; switching it off again does not resume it. */
+  if (playing && !motion) setPlaying(false);
 
-  useEffect(() => {
+  /* Before the first paint, so the stage takes its height at once and moves nothing under it. */
+  useLayoutEffect(() => {
     const node = root.current!;
     const measure = () => setWidth(Math.floor(node.getBoundingClientRect().width));
     measure();
@@ -116,8 +118,11 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
     setTake((value) => value + 1);
     setPlaying(true);
   }, []);
-  useEffect(() => {
-    if (autoplay === "off" || !motion || started.current) return;
+  /* The view is measured on the drawn stage: the space kept for it is shorter than the phone's, and 60 % of that can
+     show while most of the stage is below the fold. */
+  const drawn = width > 0;
+  useLayoutEffect(() => {
+    if (autoplay === "off" || !motion || started.current || (autoplay === "view" && !drawn)) return;
     const node = root.current!;
     let inView = autoplay === "now";
     const start = () => { if (inView && document.visibilityState !== "hidden" && spend()) playFromStart(); };
@@ -131,7 +136,7 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
       document.removeEventListener("visibilitychange", start);
       observer?.disconnect();
     };
-  }, [autoplay, motion, spend, playFromStart]);
+  }, [autoplay, motion, drawn, spend, playFromStart]);
 
   useEffect(() => {
     const visibility = () => setHidden(document.visibilityState === "hidden");
@@ -147,16 +152,25 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
   const lastSlide = slide >= total;
   /* Playing by itself ends once the last slide has drawn. */
   const running = playing && motion && !(lastSlide && settled === slideKey);
-  const onSettled = useCallback((key: string) => {
-    /* Pause leaves with the show's end: focus that stood on it goes to the control that stays. */
-    if (lastSlide && toggleRef.current && document.activeElement === toggleRef.current) nextRef.current?.focus();
-    setSettled(key);
-  }, [lastSlide]);
+  /* Pause / Play leaves on the last slide and under reduced motion. Focus that stood on it goes to the control that
+     stays, so the keys keep working. The button is already gone in the effect, so its own focus and blur tell; a blur
+     of the whole window leaves it the document's focused element. */
+  const hasToggle = motion && (running || !lastSlide);
+  const toggleFocused = useRef(false);
+  useLayoutEffect(() => {
+    if (hasToggle || !toggleFocused.current) return;
+    toggleFocused.current = false;
+    nextRef.current?.focus();
+  }, [hasToggle]);
 
+  /* Until a start or a page the show rests on slide 1, drawn whole (design §9.3). */
+  const rested = useRef(true);
   const page = (target: number) => {
+    const to = Math.min(total, Math.max(1, target));
+    if (to !== slide) rested.current = false;
     spend();
     setPlaying(false);
-    setSlide(Math.min(total, Math.max(1, target)));
+    setSlide(to);
   };
   /* Play is the person's own word: the pointer and the focus that pressed it hold nothing until they leave and return. */
   const release = () => { setHovered(false); setFocused(false); };
@@ -164,6 +178,8 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
     spend();
     if (running) { setPlaying(false); return; }
     release();
+    /* Play on the resting slide 1 plays its movement too. */
+    if (rested.current && take === 0) { playFromStart(); return; }
     setResumed(settled === slideKey ? slideKey : null);
     setPlaying(true);
   };
@@ -200,8 +216,9 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
   const button = "flex h-8 w-8 shrink-0 items-center justify-center rounded-control text-secondary hover:bg-well hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 aria-disabled:opacity-40 aria-disabled:hover:bg-transparent pointer-coarse:h-11 pointer-coarse:w-11";
   const controls = (
     <div data-xp-controls="" className={`flex items-center ${wide ? "gap-0.5" : "justify-between gap-1"}`}>
-      {motion && (running || !lastSlide) ? (
-        <button ref={toggleRef} type="button" data-xp-toggle={running ? "pause" : "play"} className={button} aria-label={L.w(running ? "pause" : "play")} onClick={toggle}>
+      {hasToggle ? (
+        <button type="button" data-xp-toggle={running ? "pause" : "play"} className={button} aria-label={L.w(running ? "pause" : "play")} onClick={toggle}
+          onFocus={() => { toggleFocused.current = true; }} onBlur={(event) => { toggleFocused.current = document.activeElement === event.currentTarget; }}>
           {running ? <Pause aria-hidden className="h-4 w-4" /> : <Play aria-hidden className="h-4 w-4" />}
         </button>
       ) : null}
@@ -271,7 +288,7 @@ export function ExplainerPlayer({ show, autoplay, onAutoplayed }: {
       </div>
       {scene ? (
         <div data-xp-swipe="" className="touch-pan-y" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { swipe.current = null; }}>
-          <Stage scene={scene} before={before} width={stageWidth} scale={scale} motion={motion} move={move} slideKey={slideKey} onSettled={onSettled} />
+          <Stage scene={scene} before={before} width={stageWidth} scale={scale} motion={motion} rest={take === 0} move={move} slideKey={slideKey} onSettled={setSettled} />
         </div>
       ) : <div style={{ height: SHOWS[show].wideHeight }} />}
       {segments}

@@ -230,7 +230,7 @@ export function orchestratorScene(n: number, { L, layout, W, image }: StageConte
   }
   if (n === 5) {
     add(makePaper("catalog-fold", g.catalog, catalog(false), { until: 300, morph: { other: rowBox(rowAt(1)), at: 0, dur: 300, back: true, skinText: L.w("task"), apex: g.apex } }));
-    add({ ...row("row-done", L.w("task"), progress, "progress", rowAt(1), { checkAt: 0 } as Partial<Item>), until: 900, enter: "none", at: 300 });
+    add({ ...row("row-checked", L.w("task"), progress, "progress", rowAt(1), { checkAt: 0 } as Partial<Item>), until: 900 });
     add(makePaper("log", g.log, log(2300), { morph: { other: rowBox(rowAt(1)), at: 900, dur: 700, skinText: L.w("task"), apex: g.apex } }));
     /* The watch opens out of the tick and carries no word of its own: the tick's name stays the one «Тікер». */
     add({ id: "watch", kind: "watch", hand: 120, fx: "hand:1900:-60:120", x: g.watch[0], y: g.watch[1], from: g.tick, travel: 300, at: 1600, iris: { at: 1600, dur: 300 } });

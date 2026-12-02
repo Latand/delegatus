@@ -52627,8 +52627,9 @@ describe("background maintenance in the System panel and Settings", () => {
  * slide's final picture under reduced motion and the step's first screen with
  * each show, at 1440 and 390 in light and dark, uk and en, at 820 and 360 in
  * light, and slide 4 with the file missing. With
- * LLV_ONBOARDING_EXPLAINERS_MOTION=1 also frames inside each slide's movement
- * and one video per show at 1440 light uk and 390 dark uk.
+ * LLV_ONBOARDING_EXPLAINERS_MOTION=1 also frames inside each slide's movement,
+ * the focus and reduced-motion readings on a moving show, and one video per
+ * show at 1440 light uk and 390 dark uk.
  * LLV_ONBOARDING_EXPLAINERS_COMBOS (comma-separated, e.g. 1440-dark-uk)
  * renders a subset of the slide frames.
  */
@@ -53033,7 +53034,7 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
 
       if (process.env.LLV_ONBOARDING_EXPLAINERS_MOTION === "1") {
         /* Inside the movement: halfway through each slide, and the moments the design names. */
-        const moments: Record<ShowName, Record<number, number[]>> = { orchestrator: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.25, 0.5, 0.75], 7: [0.3, 0.5, 0.82], 8: [0.1, 0.5] }, legatus: {} };
+        const moments: Record<ShowName, Record<number, number[]>> = { orchestrator: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.01, 0.25, 0.5, 0.75], 7: [0.3, 0.5, 0.82], 8: [0.1, 0.5] }, legatus: { 3: [0.25, 0.75], 4: [0.01, 0.25, 0.4], 5: [0.25, 0.85] } };
         for (const take of [{ width: 1440, theme: "light", lang: "uk", named: false }, { width: 390, theme: "dark", lang: "uk", named: false }, { width: 1440, theme: "light", lang: "en", named: true }, { width: 390, theme: "light", lang: "en", named: true }] as const) {
           const phone = take.width === 390;
           const { context, page } = await openFixture(browser, url, { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
@@ -53050,6 +53051,52 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
             failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
           } finally { await context.close(); }
         }
+        /* The focus and the movement, in a real browser: End and → from the focused Play keep the focus in the player,
+           and reduced motion switched on inside a movement ends the show on its slide. */
+        {
+          const { context, page } = await openFixture(browser, url, { width: 1440, height: 900 }, "light", "en", "no-preference");
+          const motionRunning = (show: ShowName) => page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
+          try {
+            await openStep(page);
+            await page.mouse.move(4, 4);
+            await openLegatus(page, false);
+            for (const show of ["orchestrator", "legatus"] as const) {
+              const player = page.locator(`[data-xp-player=${show}]`);
+              const reading: Record<string, unknown> = { focus: show };
+              for (const name of ["End", "ArrowRight"]) {
+                await go(page, show, 1);
+                await player.locator("[data-xp-toggle]").focus();
+                for (let i = 0; i < SLIDES[show] && Number(await player.getAttribute("data-xp-slide")) < SLIDES[show]; i++) await page.keyboard.press(name);
+                const slide = Number(await player.getAttribute("data-xp-slide"));
+                const next = await player.evaluate((node) => node.contains(document.activeElement) && document.activeElement!.hasAttribute("data-xp-next"));
+                await page.keyboard.press("Home");
+                const home = Number(await player.getAttribute("data-xp-slide"));
+                reading[name] = { slide, next, home };
+                if (slide !== SLIDES[show] || !next || home !== 1) failures.push(`focus ${show} ${name}: ${JSON.stringify(reading[name])}`);
+              }
+              await go(page, show, show === "orchestrator" ? 4 : 3);
+              await player.locator("[data-xp-toggle]").click();
+              await page.waitForTimeout(400);
+              const moving = await motionRunning(show);
+              const slide = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "reduce" });
+              await page.waitForSelector(`[data-xp-player=${show}]:not([data-xp-playing]) [data-xp-stage][data-xp-still]`, { state: "attached" });
+              const left = await motionRunning(show);
+              const kept = await player.evaluate((node) => node.contains(document.activeElement));
+              for (const issue of await page.evaluate(MEASURE) as string[]) failures.push(`reduced inside ${show}: ${issue}`);
+              await page.waitForTimeout(3400);
+              const after = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "no-preference" });
+              await page.waitForTimeout(300);
+              const resumed = await player.getAttribute("data-xp-playing");
+              reading.reduced = { moving, left, kept, slide, after, resumed };
+              if (!moving || left || !kept || slide !== after || resumed !== null) failures.push(`reduced inside ${show}: ${JSON.stringify(reading.reduced)}`);
+              readings.push(reading);
+            }
+          } catch (error) {
+            failures.push(`focus and reduced motion: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
         /* Each show playing by itself to its end: the orchestrator's once it is in view, Legatus's as it opens. */
         for (const take of [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const) for (const show of ["orchestrator", "legatus"] as const) {
           const phone = take.width === 390;
@@ -53064,6 +53111,18 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
             await page.goto(url);
             await openStep(page);
             await page.mouse.move(4, 4);
+            /* A phone opens on the facts: the show under them rests on slide 1 until it is in view. */
+            const resting = () => page.evaluate(() => {
+              const player = document.querySelector<HTMLElement>("[data-xp-player=orchestrator]")!;
+              const box = player.getBoundingClientRect(), body = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
+              const inView = Math.round(100 * Math.max(0, Math.min(box.bottom, body.bottom) - Math.max(box.top, body.top)) / box.height);
+              return { inView, playing: player.hasAttribute("data-xp-playing"), running: player.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length, drawn: [...player.querySelectorAll("[data-xp-item]")].filter((item) => getComputedStyle(item).opacity === "1").length };
+            });
+            if (show === "orchestrator" && phone) {
+              const rest = await resting();
+              readings.push({ video: name, beforeView: rest });
+              if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: before its start the stage reads ${JSON.stringify(rest)}`);
+            }
             if (show === "legatus") await openLegatus(page, phone);
             await page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.scrollIntoView({ block: "center" }));
             await page.mouse.move(4, 4);
@@ -53086,8 +53145,12 @@ describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
               await page.locator("[data-onboarding-step=orchestrator]").click();
               await page.mouse.move(4, 4);
               await page.waitForSelector("[data-xp-player=orchestrator][data-xp-slide=\"1\"]", { state: "attached" });
+              const back = await resting();
               await page.waitForTimeout(700);
-              if (await page.locator("[data-xp-player=orchestrator][data-xp-playing]").count()) failures.push(`video ${name}: the show plays again on the way back`);
+              const later = await resting();
+              readings.push({ video: name, back, later });
+              for (const rest of [back, later]) if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: on the way back the stage reads ${JSON.stringify(rest)}`);
+              await shot(page, `orchestrator-return-${take.width}-${take.theme}-${take.lang}.png`);
             }
             const video = page.video()!;
             await context.close();

@@ -120,8 +120,8 @@ export function legatusScene(n: number, { L, layout, W }: StageContext): Scene {
     taskRow("waiting", { then: { column: progress, state: "progress", at: 2100 } } as Partial<Item>);
     you(true);
     arrows.push({ id: "to-you", d: g.toYou, tone: "muted", quiet: true });
-    add({ id: "needs-count", kind: "chip", text: L.needsYou(1), x: g.needs[0], y: g.needs[1], anchor: wide ? "left" : "center", until: 1200, enter: "none" });
-    needs(false, { at: 1200, enter: "fade" });
+    needs(true, { until: 1200 });
+    needs(false, { id: "needs-none", at: 1200, enter: "fade" });
     legatus(false);
     switchItem(true, { flipAt: 0 } as Partial<Item>);
     arrows.push({ id: "to-legatus", d: g.toLegatus, dashed: true, until: 200 });
@@ -159,8 +159,8 @@ export function legatusScene(n: number, { L, layout, W }: StageContext): Scene {
     pulses.push({ id: "yours", d: g.toYouPrices, at: 1300, dur: 300, tone: "success", reverse: true });
     arrows.push({ id: "from-legatus", d: g.fromLegatus, dashed: true, head: "bar", at: 1150 });
     switchItem(false, { flipAt: 1700 } as Partial<Item>);
-    add({ id: "legatus-on", kind: "disc", face: "legatus", size: wide ? 44 : 40, x: g.legatus[0], y: g.legatus[1], until: 1900, enter: "none" });
-    legatus(true, { at: 1900, enter: "fade" });
+    legatus(false, { until: 1900 });
+    legatus(true, { id: "legatus-off", at: 1900, enter: "fade" });
   }
   return { items, arrows, pulses, h: g.h, dur: LEGATUS_MOVEMENT[n - 1] };
 }

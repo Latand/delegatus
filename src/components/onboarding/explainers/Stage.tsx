@@ -15,26 +15,28 @@ import { animateLayer } from "./stageMotion";
  *
  * `move` names the slide and the take; `slideKey` adds the size. A stage that
  * only changes its size (a phone turned, a scrollbar appearing) draws the same
- * picture again without replaying it.
+ * picture again without replaying it. `rest` says no show has been started: a
+ * stage that mounts then stands on its final picture.
  */
-export function Stage({ scene, before, width, scale, motion, move, slideKey, onSettled }: {
-  scene: Scene; before: Scene | null; width: number; scale: number; motion: boolean; move: string; slideKey: string; onSettled: (key: string) => void;
+export function Stage({ scene, before, width, scale, motion, rest, move, slideKey, onSettled }: {
+  scene: Scene; before: Scene | null; width: number; scale: number; motion: boolean; rest: boolean; move: string; slideKey: string; onSettled: (key: string) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const played = useRef<string | null>(null);
   useLayoutEffect(() => {
-    const resized = played.current === move;
+    const whole = played.current === move || (played.current === null && rest);
     played.current = move;
-    if (!motion) { onSettled(slideKey); return; }
     const node = root.current!;
     /* CSS transitions (the quiet tone returning on the closing map) keep running; only the movement restarts. */
-    const mine = () => node.getAnimations({ subtree: true }).filter((animation) => !(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation));
+    const mine = () => typeof node.getAnimations !== "function" ? [] : node.getAnimations({ subtree: true }).filter((animation) => !(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation));
     for (const animation of mine()) animation.cancel();
+    /* Reduced motion, also when it is switched on inside a movement: the slide stands on its final picture. */
+    if (!motion) { onSettled(slideKey); return; }
     let live = true;
     void animateLayer(node, scene, before).then(() => { if (live) onSettled(slideKey); });
-    if (resized) for (const animation of mine()) animation.finish();
+    if (whole) for (const animation of mine()) animation.finish();
     return () => { live = false; };
-  }, [scene, before, move, slideKey, motion, onSettled]);
+  }, [scene, before, rest, move, slideKey, motion, onSettled]);
   return (
     <div className="mx-auto overflow-hidden rounded-[8px]" style={{ width: width * scale, height: scene.h * scale }}>
       <div ref={root} data-xp-stage="" data-xp-still={motion ? undefined : ""} aria-hidden

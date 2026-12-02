@@ -294,7 +294,7 @@ function body(item: Item): ReactNode {
     case "row": {
       const dot = (state: RowState) => state === "progress" ? "bg-accent" : state === "done" ? "bg-success" : state === "waiting" ? "bg-warning" : "border border-muted";
       const check = item.checkAt !== undefined || item.state === "done"
-        ? <Check {...timed({ at: item.checkAt })} aria-hidden width={14} height={14} className="xp-ink relative shrink-0 text-success" />
+        ? <Check {...timed({ at: item.checkAt || undefined })} aria-hidden width={14} height={14} className="xp-ink relative shrink-0 text-success" />
         : null;
       const column = (text: string, state: RowState, t?: Timed) => (
         <span {...timed(t)} className="col-start-1 row-start-1 flex items-center gap-1">

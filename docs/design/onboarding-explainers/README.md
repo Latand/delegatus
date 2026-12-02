@@ -1010,7 +1010,9 @@ guide, when 60 % of the player is in view and the page is visible; Show B
 plays when its disclosure opens. Either stops for good at its last slide and
 at the first press, key or swipe, and holds while hovered, focused or hidden.
 Pause stays visible while it plays (WCAG 2.2.2). Returning to the step shows
-slide 1, paused; nothing is stored.
+slide 1, paused; nothing is stored. Until a start or a page the stage rests on
+slide 1's final picture with nothing moving, before the start as well; Play on
+it plays slide 1 from its beginning.
 
 ### 9.4 Reduced motion
 
@@ -1018,6 +1020,8 @@ Under `prefers-reduced-motion: reduce` nothing moves: no autoplay, no typing,
 no unfolding, no drawing lines, no pulses, no sweeping hands, no segment fill.
 Each slide shows its final picture (section 5.3 and 6.2 name each), with every
 paper open or folded as its final picture says. Paging swaps slides at once.
+Switched on while a show plays, it ends the show on that slide, whole; switched
+off again, it resumes nothing.
 
 ### 9.5 Keyboard and screen readers
 
@@ -1028,7 +1032,8 @@ paper open or folded as its final picture says. Paging swaps slides at once.
 - The stage is `aria-hidden`; each slide exposes its caption and its
   screen-reader line.
 - Tab reaches Pause, Back, the segments (wide) and Next; ← and → page; Home
-  and End jump; Escape stays the dialog's.
+  and End jump; Escape stays the dialog's. When Pause / Play leaves (the last
+  slide, reduced motion), the focus on it goes to Next / Play again.
 - The caption is a polite live region while the person pages and silent during
   autoplay.
 - The Show B disclosure is a button with `aria-expanded`; closing it returns
@@ -1212,7 +1217,8 @@ Asked with their frames on 2026-12-02 and answered the same day.
   `line3` are gone with their last user.
 - The guide remembers for one opening that Show A has played by itself.
 - Every page plays its slide's movement from where the slide before it ended,
-  whichever slide the person came from. On a wide step the caption and the
+  whichever slide the person came from: what stood there is drawn from the
+  first frame, and what replaces it waits for its own moment. On a wide step the caption and the
   controls share one 32 px line. A stage under 334 px wide (a 360 px phone) is
   the narrow one drawn a little smaller.
 - Play pressed by the person plays, with the pointer or the focus still on the
@@ -1233,7 +1239,8 @@ Asked with their frames on 2026-12-02 and answered the same day.
   product's keys serve every word of table 3.4 and "merged" on A7.
 - Tests: `shows.test.ts` (the closing map equals the sum of the parts before
   it; A7's order), `ExplainerPlayer.dom.test.tsx` (paging, the one start by
-  itself, what holds it, reduced motion, the disclosure). Rendered evidence:
+  itself, what holds it, focus, reduced motion, what a movement carries over
+  from the slide before, the disclosure). Rendered evidence:
   the block "onboarding explainers" of the kanban driver.
 
 ## 14. Alternatives considered

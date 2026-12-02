@@ -8,7 +8,11 @@
  *     fades, pops, travels from `from` or along `path`, unfolds out of another
  *     box (`morph`, the film's card on its arc, §4.6) or opens as an iris;
  *   - an item that stood on the previous slide at another place glides there;
- *   - a transient (`until`) exists only while the slide plays.
+ *   - a transient (`until`) exists only while the slide plays; one that stood
+ *     on the previous slide is there from the first frame;
+ *   - a standing item keeps its id only while it keeps its look: one that
+ *     replaces another at `at` has an id of its own, and the other is a
+ *     transient until then.
  *
  * Under reduced motion nothing animates and transients are never drawn, so
  * every slide shows its final picture at once (design §9.4).

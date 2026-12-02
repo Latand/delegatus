@@ -1,4 +1,4 @@
-import { TONE_STROKE, type Box, type Item, type Morph, type Scene, type Tone } from "./scene";
+import { TONE_STROKE, type Box, type Item, type Morph, type Pt, type Scene, type Tone } from "./scene";
 
 /*
  * The movement of a slide (design §4.5–§4.9), laid over its final picture with
@@ -64,6 +64,13 @@ function morphFrames(own: Box, m: Morph): Keyframe[] {
     frames.push({ offset: p, transform: `translate(${x - ex}px, ${y - ey}px) rotate(${tiltAt(p)}deg)`, clipPath: `inset(${iy}px ${ix + e}px ${iy + e}px ${ix}px round ${8 + 2 * p}px)` });
   }
   return m.back ? frames.reverse().map((frame, i, all) => ({ ...frame, offset: i / (all.length - 1) })) : frames;
+}
+
+/** The transform that puts an item at `from`, held by the same corner as when it stood there on the slide before. */
+function shift(item: Item, from: Pt, was?: Item): string {
+  const held = (anchor: Item["anchor"]) => (anchor === "left" ? 0 : anchor === "right" ? -100 : -50);
+  const anchor = was ? held(was.anchor) - held(item.anchor) : 0;
+  return `translate(${anchor ? `calc(${from[0] - item.x}px + ${anchor}%)` : `${from[0] - item.x}px`}, ${from[1] - item.y}px)`;
 }
 
 function fadeIn(node: Element, at: number, dur = 160) { return node.animate([{ opacity: 0 }, { opacity: 1 }], { delay: at, duration: dur, fill: "backwards" }); }
@@ -155,13 +162,14 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
       if (item.until !== undefined && !ir.out) running.push(fadeOut(node, item.until, 120));
     } else if (item.until !== undefined) {
       const total = item.until + (item.cut ? 1 : 160);
-      const atOnce = at === 0 && item.enter === "none";
+      /* What stood on the slide before is there from the first frame, whenever its own movement starts. */
+      const atOnce = was !== undefined || (at === 0 && item.enter === "none");
       running.push(node.animate([
         ...(atOnce ? [{ opacity: 1, offset: 0 }] : [{ opacity: 0, offset: 0 }, { opacity: 0, offset: at / total }, { opacity: 1, offset: Math.min(1, (at + (item.enter === "none" ? 1 : 120)) / total) }]),
         { opacity: 1, offset: item.until / total }, { opacity: 0, offset: 1 },
       ], { duration: total, fill: "both" }));
       if (item.path) running.push(...travelAlong(node, item, at, travel));
-      else if (item.from) running.push(node.animate([{ transform: `translate(${item.from[0] - item.x}px, ${item.from[1] - item.y}px)` }, { transform: "none" }], { delay: at, duration: travel, easing: EASE, fill: "both" }));
+      else if (item.from) running.push(node.animate([{ transform: shift(item, item.from, was) }, { transform: "none" }], { delay: at, duration: travel, easing: EASE, fill: "both" }));
       else if (item.enter === "rise") running.push(node.animate([{ transform: "translateY(8px)" }, { transform: "none" }], { delay: at, duration: 200, easing: EASE, fill: "backwards" }));
       else if (item.enter === "pop") running.push(node.animate([{ transform: "scale(0.6)" }, { transform: "none" }], { delay: at, duration: 160, easing: EASE, fill: "backwards" }));
     } else if (!was) {
