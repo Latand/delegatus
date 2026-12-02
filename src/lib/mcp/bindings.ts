@@ -57,6 +57,8 @@ import { namedProjectDirectory, resolveNamedProject, ProjectNameRefusal, type Na
 import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
+import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -8909,7 +8911,7 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request.", {
+  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
     code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
 }
@@ -8925,9 +8927,31 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
         project: typeof args.project === "string" ? args.project : liveOwnerRelayProject(attribution.conversationId),
         code: typeof details?.code === "string" ? details.code : null,
       }).catch(() => false);
+      // Refused before any write: the owner's next message can name the project.
+      // A project the target itself names wrongly is a settings fault, not a question.
+      const remembered = !(error instanceof McpDispatchUncertainError) && (args.project !== undefined || details?.code === "project_required")
+        ? await rememberProjectQuestion(attribution.conversationId, text(args.text), details?.code).catch(() => null) : null;
+      // Only one request waits for a project in a chat: the owner hears which one stopped waiting.
+      if (remembered?.replaced && error instanceof McpToolRefusal)
+        error.message = `${error.message} The owner's earlier request ${JSON.stringify(remembered.replaced)} was also waiting for a project; it was not handed over and no longer waits. Tell the owner.`;
     }
     throw error;
   }
+}
+
+/** An owner relay may name a project as the owner said it, in any spelling.
+ * Only one designated project fitting that name resolves; several stay a question. */
+function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown): string {
+  if (!(refusal instanceof McpToolRefusal) || refusal.details.code !== "unknown_project") throw refusal;
+  const directory = namedProjectDirectory(dependencies);
+  const matches = spokenProjectMatches(named, directory, new Set([...directory.active].filter(project => !isLegatusProject(project))));
+  if (matches.length === 1) return matches[0]!;
+  if (!matches.length) throw refusal;
+  const candidateNames = matches.map(project => ({ project, name: directory.labels.get(project) ?? project }));
+  throw new McpToolRefusal(`ambiguous project: ${candidateNames.map(row => row.name).join(", ")}; ask which project`, {
+    code: "ambiguous_project", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+    candidates: matches, candidateNames,
+  });
 }
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
@@ -8961,7 +8985,15 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const ownerConversationId = !seat && owner && !owner.requesterRequestId ? attribution.conversationId : null;
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
-  const project = forRecovery ? null : await resolveOrchestratorToolProject(orchestratorSendProject(args, ownerConversationId), dependencies);
+  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId);
+  let project: string | null = null;
+  if (named !== null) {
+    try { project = resolveOrchestratorToolProject(named, dependencies); }
+    catch (error) {
+      if (!ownerConversationId || args.project === undefined) throw error;
+      project = ownerSpokenProject(named, dependencies, error);
+    }
+  }
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
@@ -9935,11 +9967,13 @@ export function viewerMcpBindings(
         const result = await sendMessageToOrchestrator(args, viewerControlForCall(controlDependencies, context), domainDependencies, context);
         if (ownerConversationId) {
           const value = objectRecord(result) ? result : {};
+          const status = value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain";
           await recordOwnerRelayHandoffOutcome(ownerConversationId, {
-            status: value.ok === true || value.state === "queued" || value.outcome === "queued" ? "accepted" : value.ok === false ? "refused" : "uncertain",
+            status,
             project: typeof value.project === "string" ? value.project : typeof args.project === "string" ? args.project : liveOwnerRelayProject(ownerConversationId),
             code: typeof value.code === "string" ? value.code : null,
           }).catch(() => false);
+          if (status === "accepted") await forgetProjectQuestionFor(ownerConversationId).catch(() => undefined);
         }
         return result;
       } catch (error) {
