@@ -78,11 +78,12 @@ test("task writes retain the field author through a clear, another seat's edit, 
 test("a card body refresh preserves title provenance and a renamed heading produces one change", () => {
   const f = fixture();
   const task = f.create("notice");
+  const operator = { actor: "operator", explicit: true } as const;
   f.observe();
-  f.patch(task.id, { text: task.text + "\nUpdated observation" });
+  f.patch(task.id, { text: task.text + "\nUpdated observation" }, operator);
   expect(loadTasks(f.file)[0]!.fieldEdits).toEqual(task.fieldEdits);
   expect(f.observe().units).toEqual([]);
-  f.patch(task.id, { text: "New heading\nUpdated observation" }, { actor: "operator" });
+  f.patch(task.id, { text: "New heading\nUpdated observation" }, operator);
   expect(f.observe().units).toMatchObject([{ field: "title", value: fieldHash("New heading"), edit: { by: "operator" } }]);
 });
 
