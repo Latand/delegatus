@@ -652,3 +652,57 @@ for (const order of ["oldest first", "newest first"] as const) {
     expect(host.innerHTML).not.toContain(mask(B));
   });
 }
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: a waiting sign-in offers the address field; a refused address is explained, nothing is echoed, and a good one finishes`, async () => {
+  setLocale(lang);
+  let refuse = true;
+  let plan: Record<string, unknown> = { state: "connecting", awaitingCallback: true };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    if (refuse) return Response.json({ reason: "paste_other_attempt" }, { status: 400 });
+    plan = { state: "connected", account: { email: "Example account" }, acknowledged: true };
+    return Response.json({ ok: true });
+  });
+  const host = await mount(<KeysMenuPage onImport={() => {}} />);
+  const field = row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste]")!;
+  expect(field.textContent).toContain(translate(lang, "chatgptPlan.paste.hint"));
+  expect(field.textContent).toContain(translate(lang, "chatgptPlan.paste.label"));
+  const input = field.querySelector<HTMLInputElement>("input")!;
+  expect(input.type).toBe("password");
+  const address = "http://127.0.0.1:1/auth/callback?state=fixture-state&code=fixture-code";
+  const fill = async () => act(async () => {
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(input, address);
+    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  const send = async () => {
+    await act(async () => { field.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+    await settle(); await settle();
+  };
+  await fill();
+  await send();
+  expect(calls.filter(call => call.method === "POST")).toEqual([{ url: "/api/chatgpt-plan", method: "POST", body: { action: "paste", address } }]);
+  expect(input.value).toBe("");
+  expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste-refusal]")!.textContent).toBe(translate(lang, "chatgptPlan.reason.paste_other_attempt"));
+  expect(row(host, "chatgpt-plan").getAttribute("data-chatgpt-plan-state")).toBe("connecting");
+  expect(host.innerHTML).not.toContain("fixture-code");
+  refuse = false;
+  await fill();
+  await send();
+  expect(row(host, "chatgpt-plan").getAttribute("data-chatgpt-plan-state")).toBe("connected");
+  expect(host.querySelector("[data-chatgpt-plan-paste]")).toBeNull();
+  expect(host.innerHTML).not.toContain("fixture-code");
+});
+
+test("the address field stays hidden once the callback was taken, and the off setting removes the row", async () => {
+  serve(answer(), call => call.url === "/api/chatgpt-plan" ? Response.json({ state: "connecting" }) : undefined);
+  let host = await mount(<KeysMenuPage onImport={() => {}} />);
+  expect(row(host, "chatgpt-plan").getAttribute("data-chatgpt-plan-state")).toBe("connecting");
+  expect(host.querySelector("[data-chatgpt-plan-paste]")).toBeNull();
+  act(() => root?.unmount());
+  document.body.innerHTML = "";
+  serve(answer(), call => call.url === "/api/chatgpt-plan" ? Response.json({ state: "off" }) : undefined);
+  host = await mount(<KeysMenuPage onImport={() => {}} />);
+  expect(host.querySelector("[data-keys-row='chatgpt-plan']")).toBeNull();
+  expect([...host.querySelectorAll("[data-keys-row]")].map(node => node.getAttribute("data-keys-row"))).toContain("openai");
+});

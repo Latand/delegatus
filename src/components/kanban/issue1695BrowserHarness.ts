@@ -2681,6 +2681,11 @@ const noPlanAction = async (row: Locator) => {
 const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
+  planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
   planKeys("connected", " [data-keys-menu][role=menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     const menu = row.getByRole("menu");
@@ -2707,9 +2712,7 @@ const PLAN_FRAMES = [
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
   }),
-  planKeys("remote", "[data-chatgpt-plan-state='remote_browser']", noPlanAction),
   planKeys("staging", "[data-chatgpt-plan-state='off_staging']", noPlanAction),
-  planKeys("unconfigured", "[data-chatgpt-plan-state='off_unconfigured']", noPlanAction),
   planKeys("unsupported", "[data-chatgpt-plan-state='off_unsupported_platform']", noPlanAction),
   planKeys("declined", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("unconfirmed", " a[href='https://chatgpt.com/settings']"),
