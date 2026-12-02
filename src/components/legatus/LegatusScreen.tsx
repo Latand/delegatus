@@ -251,12 +251,18 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
 
   const legatusKey = read?.project ?? null;
   const workers = read?.workers ?? null;
+  const incident = read?.incident;
+  const incidentLine = useMemo(() => incident ? (
+    <p data-legatus-incident="" className="m-0 px-3 py-2 text-ui text-warning">
+      {incident.lane ? <a className="underline" href={`#pipeline=${encodeURIComponent(incident.lane)}`}>{incident.detail}</a> : incident.detail}
+    </p>
+  ) : null, [incident]);
   const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
-    belowHeader: <LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
+    belowHeader: <>{incidentLine}<LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} /></>,
     column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,
     count: waitingCount,
     ...(workers ? { workersFact: <LegatusWorkers workers={workers} desktop /> } : {}),
-  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers]);
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers, incidentLine]);
 
   /* The orchestrators stand in the seat's own column: its width, whether the
      default or one the operator dragged, so the screen has one left and one right edge. */
@@ -314,12 +320,12 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
                     setTab("decisions");
                     document.querySelector("[data-legatus-column]")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
                   }} />,
-                  section: <LegatusSeatLines project={read.project} now={now} tick={false} framed={false} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
+                  section: <>{incidentLine}<LegatusSeatLines project={read.project} now={now} tick={false} framed={false} {...(initialSystem !== undefined ? { initialSystem } : {})} /></>,
                 }} />
             ) : (
               <section aria-label={t("legatus.title")} className="flex items-start gap-2 rounded-surface border border-border bg-card px-1 py-1">
                 <span className="pl-2 pt-3"><LegatusMark /></span>
-                {notStarted}
+                <div className="min-w-0">{notStarted}{incidentLine}</div>
               </section>
             )}
             {/* The column grows with its rows under the screen's one scroll: a
@@ -346,6 +352,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           <strong className="text-body text-primary">{t("legatus.title")}</strong>
         </header>
         {notStarted}
+        {incidentLine}
         <div className="flex min-h-0 flex-1 flex-col border-t border-border">
           <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} />
         </div>

@@ -1,3 +1,4 @@
+import { hostStartIndex, recordedHostStarts } from "./hostStartHealth";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -509,6 +510,7 @@ const launchSetupRows = `collection='receipts' AND (
       OR json_array_length(value_json,'$.hostSetup.processes')>0))
 )`;
 const registryLaunchSetupIndexes = declaredIndexes([
+  hostStartIndex,
   `CREATE INDEX IF NOT EXISTS registry_launch_setup_by_key_v3 ON registry_rows(row_key) WHERE ${launchSetupRows}`,
 ]);
 const registryRowIndexes = declaredIndexes([
@@ -5402,6 +5404,8 @@ export class SqliteAgentRegistryStore {
       AND row_key>? ORDER BY row_key LIMIT ?`)
       .all(selection.after, selection.limit).map(row => row.row_key);
   }
+
+  hostStartReadings() { return recordedHostStarts(this.db); }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
     return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`

@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import { statePath } from "./configDir";
-import { initializeStateCollections, readStateCollectionRows, SqliteStateCollection } from "./state/sqliteStateStore";
+import { initializeStateCollections, sharedStateReadonlyDatabase, readStateCollectionRows, SqliteStateCollection } from "./state/sqliteStateStore";
 import { servingHeapDiagnostics } from "./heapDiagnostics";
 import { readHeapSeriesMemory } from "./heapSeriesMemory";
 
@@ -107,4 +108,16 @@ export function readHeapSeries(filename = statePath("state.sqlite"), now = Date.
   return { mode: "series", intervalMs: HEAP_SERIES_INTERVAL_MS, retentionMs: HEAP_SERIES_RETENTION_MS,
     maxRows: HEAP_SERIES_MAX_ROWS, maxRowBytes: HEAP_SERIES_MAX_ROW_BYTES,
     recorder: { started: !!recorder, failures: recorder?.failures ?? 0, lastSuccessAt: recorder?.lastSuccessAt ?? null }, samples };
+}
+
+/** Read scalars from the timestamp-keyed tail without decoding the retained
+ * attribution and memory breakdowns. Each recorder writes one row per interval. */
+export function readRecentHeapMeasurements(now: number, filename = statePath("state.sqlite")) {
+  if (!existsSync(filename)) return [];
+  type Measurement = Pick<HeapSeriesRow, "at" | "pid" | "heapSize" | "uptimeSeconds">;
+  return sharedStateReadonlyDatabase(filename).query<Measurement, [string, string, number]>(`
+    SELECT json_extract(value_json,'$.at') AS at,json_extract(value_json,'$.pid') AS pid,
+      json_extract(value_json,'$.heapSize') AS heapSize,json_extract(value_json,'$.uptimeSeconds') AS uptimeSeconds
+    FROM state_rows WHERE collection='heap_series' AND row_key>=? AND row_key<? AND json_extract(value_json,'$.pid')=?
+    ORDER BY row_key DESC LIMIT 6`).all(String(now - 6 * HEAP_SERIES_INTERVAL_MS), String(now + 1), process.pid).reverse();
 }

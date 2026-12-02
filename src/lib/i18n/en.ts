@@ -6620,6 +6620,7 @@ export const en = {
   "seatTick.reason.deploySettled": "your deploy settled",
   "seatTick.reason.permissionRequest": "a permission request waits",
   "seatTick.reason.workerAsk": "a worker's question waits on the orchestrator",
+  "seatTick.reason.legatusIncident": "Delegatus needs attention",
   "seatTick.reason.legatusQuestion": "a form is waiting",
   "seatTick.reason.operatorLaunch": "the operator launched an agent",
   "seatTick.reason.legatusMessage": "Legatus sent a message",

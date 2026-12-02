@@ -9,12 +9,12 @@ import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
-import { readOperatorSettings } from "@/lib/operator/settings";
+import { legatusDecisionsEnabled, readOperatorSettings } from "@/lib/operator/settings";
 
 export interface SeatAgendaEntry {
   seq: number;
   id: string;
-  kind: "legatus-question" | "operator-launch" | "legatus-message";
+  kind: "legatus-incident" | "legatus-question" | "operator-launch" | "legatus-message";
   target: string;
   source_project: string;
   ref: string;
@@ -68,13 +68,13 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   const reachable = legatus && seat ? legatusReachableProjects(seat) : null;
   if (reachable?.length === 0) return [];
   const sender = !legatus && seat?.conversationId && legatusSeatProjectAccess(seat)(project) ? seat.conversationId : "";
-  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
+  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number, number]>(
     `SELECT * FROM seat_agenda WHERE target = ?1 AND pending = 1 AND id NOT IN (SELECT value FROM json_each(?2))
-      AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
+      AND (kind != 'legatus-incident' OR ?7=1) AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
       AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5))) ORDER BY urgent DESC, seq LIMIT ?6`);
   const excludedIds = JSON.stringify(agendaIds(excluded));
   const scope = reachable ? JSON.stringify(reachable) : null;
-  return keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
+  return keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit, legatus && reachable === null && legatusDecisionsEnabled() ? 1 : 0))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
 }
 
@@ -95,7 +95,8 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
     const seat = currentLegatusSeat(recipient);
     if (!seat || seat.project !== project) return false;
     const canReach = legatusSeatProjectAccess(seat);
-    return rows.every(row => canReach(row.source_project));
+    return rows.every(row => row.kind === "legatus-incident"
+      ? legatusDecisionsEnabled() && legatusReachableProjects(seat) === null : canReach(row.source_project));
   }
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;

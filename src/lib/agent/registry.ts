@@ -1,3 +1,4 @@
+import { hostStartsFromReceipts } from "./hostStartHealth";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
@@ -5953,7 +5954,7 @@ export class AgentRegistry {
   accountCreditGuardRevision(): number { return this.creditGuardRevision; }
   invalidateAccountCreditGuard(): void { this.creditGuardRevision += 1; }
   private readonly beforeDualWriteMutationReplace: (() => void) | undefined;
-  private readOnlyCache: { signature: string; snapshot: RegistryFile; termination: {
+  private readOnlyCache: { signature: string; snapshot: RegistryFile; hostStarts?: ReturnType<typeof hostStartsFromReceipts>; termination: {
     versions: Map<string, string>; owners: Map<string, AgentRegistryEntry[]>; conversationsByPath: Map<string, Set<string>>;
   } } | null = null;
   private readonly mirrorCheckpointMs: number;
@@ -9075,6 +9076,14 @@ export class AgentRegistry {
       receipt.launchProfile = emptyLaunchProfile({ ...receipt.launchProfile, title: queuedTitle }, this.mcpGrantPolicy);
       return clone(receipt);
     });
+  }
+
+  hostStartReadings() {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) return this.sqliteStore.hostStartReadings();
+    const file = this.readOnlySnapshot();
+    const cache = this.readOnlyCache;
+    if (cache?.snapshot === file) return cache.hostStarts ??= hostStartsFromReceipts(Object.values(file.receipts));
+    return hostStartsFromReceipts(Object.values(file.receipts));
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {

@@ -464,6 +464,11 @@ function stalledLanes(input: SeatTickCheckInput): { pipeline: SeatTickPipelineIn
   return found;
 }
 
+export function seatActivityStalled(activity: SeatTickActivity): boolean {
+  return !suppressStall(activity) && (activity.lifecycle === "gone" ||
+    activity.turnState === "busy" && (verifiedIdle(activity) || isStalledActivity(activity)));
+}
+
 /**
  * The children that are not moving (#1465), by the same two rules as the lanes
  * above and never by arithmetic over a launch instant.
@@ -1176,12 +1181,14 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
     kind: "agenda",
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
     label: entry.kind === "legatus-message" ? `Legatus message: ${JSON.stringify(entry.text)}`
+      : entry.kind === "legatus-incident" ? entry.text
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
     itemVersion: agendaVersionFor(entry),
   }));
   const reasons = [...new Set(entries.slice(0, limit).map(entry => entry.kind))]
     .map(kind => ({ kind, detail: kind === "legatus-message" ? "Legatus sent a message for the seat"
+      : kind === "legatus-incident" ? "A sustained installation problem needs attention"
       : kind === "legatus-question" ? "A form started waiting" : "The operator launched an agent" }));
   return { kind: "wake", items, reasons, deferred: entries.length - items.length, gaps: [],
     skippedChildren: { stale: 0, unreadable: 0, unchanged: 0 } };

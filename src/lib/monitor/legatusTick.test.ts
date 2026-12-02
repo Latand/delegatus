@@ -716,3 +716,50 @@ test("a successor receives waiting forms acknowledged by its predecessor, with s
     updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
   }
 }));
+
+test("incident wakes follow the installation switch and recheck the recipient at delivery", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const { recordIncidentObservations, visibleLegatusIncident } = await import("./legatusIncidents");
+  const { seatAgendaAuthorized } = await import("./seatAgenda");
+  const set = (enabled: boolean) => updateOperatorSettings({ legatus: { enabled, changedBy: { kind: "operator" } } }, AT);
+  const signal = { kind: "disk" as const, subject: "agenda-volume", at: NOW, since: NOW - 5 * MINUTE,
+    text: "The state volume has 1 GiB free. Review disk usage." };
+  try {
+    set(false);
+    await recordIncidentObservations([signal]);
+    expect(visibleLegatusIncident()?.detail).toBe(signal.text);
+    expect(pendingSeatAgenda(project, 20)).toEqual([]);
+    set(true);
+    const entries = pendingSeatAgenda(project, 20);
+    expect(entries).toMatchObject([{ kind: "legatus-incident", text: signal.text }]);
+    const versions = entries.map(agendaVersionFor);
+    expect(seatAgendaAuthorized(project, LEGATUS, versions)).toBe(true);
+    set(false);
+    expect(seatAgendaAuthorized(project, LEGATUS, versions)).toBe(false);
+    set(true);
+    const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+      stateFile: path.join(process.env.LLV_STATE_DIR!, "incident-tick.json"),
+      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "incident-wake" } }));
+    const wake = await runSeatTickCheck(project, rig.deps);
+    expect(wake?.reasons).toEqual(["legatus-incident"]);
+    expect(rig.sent[0]?.text).toContain(signal.text);
+    await acknowledgeSeatAgenda(project, versions);
+    await recordIncidentObservations([{ ...signal, at: NOW + 2 * MINUTE }]);
+    expect(pendingSeatAgenda(project, 20)).toEqual([]);
+  } finally {
+    await recordIncidentObservations([{ ...signal, at: NOW + 3 * MINUTE, text: null }]);
+    set(false);
+  }
+}));
+
+test("a successor closes its predecessor's incident before the next seat reading", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const { closeRetiredSeatIncidents, recordIncidentObservations, visibleLegatusIncident } = await import("./legatusIncidents");
+  await recordIncidentObservations([{ kind: "seat", subject: project, seatEpoch: seat.seatEpoch, at: NOW, since: NOW - 10 * MINUTE,
+    text: "The seat has an open turn and its host is stalled. Check its transcript." }]);
+  await closeRetiredSeatIncidents(NOW + MINUTE, () => true);
+  expect(visibleLegatusIncident()?.seat_epoch).toBe(seat.seatEpoch);
+  designate(project, "conversation_fixture_replacement");
+  await closeRetiredSeatIncidents(NOW + 2 * MINUTE, () => true);
+  expect(visibleLegatusIncident()).toBeNull();
+}));

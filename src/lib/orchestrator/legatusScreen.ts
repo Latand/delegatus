@@ -1,3 +1,4 @@
+import { visibleLegatusIncident } from "@/lib/monitor/legatusIncidents";
 import { remoteAgents } from "@/lib/links/agentFeed";
 import { linkedContext, type LinkedContext } from "@/lib/links/linked";
 import { readPeers } from "@/lib/links/state";
@@ -70,6 +71,7 @@ export interface LegatusScreenRead {
   pending: boolean;
   /** The machine's workers against its default limit: what Legatus keeps loaded. Null when unread. */
   workers: { running: number; limit: number } | null;
+  incident?: { detail: string; lane: string | null };
   orchestrators: LegatusOrchestratorCard[];
 }
 
@@ -80,6 +82,7 @@ export interface LegatusScreenSources {
   linked: () => LinkedContext;
   remoteSeats: (project: string) => ReturnType<typeof remoteAgents>;
   peerUrls: () => ReadonlyMap<string, string>;
+  incident?: () => { detail: string; lane: string | null } | null;
   machineWorkers: () => { running: number; limit: number } | null;
   /** Opened once per request; the function it returns answers one project's tick summary. */
   ticks: () => (project: string) => SeatTickSettingsAnswer | null;
@@ -120,6 +123,7 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
     const reading = workerReading("");
     return { running: reading.runningMachine, limit: reading.machine };
   },
+  incident: visibleLegatusIncident,
   ticks: seatTickSummaries,
 };
 
@@ -178,8 +182,10 @@ export function legatusScreenRead(
     ...(row.stale ? { stale: true } : {}),
     ...(owner ? { url: urls.get(row.install) ?? null } : {}),
   })));
+  const incident = owner && sources.incident ? safely(sources.incident) : null;
   return {
     project,
+    ...(incident ? { incident: { detail: incident.detail, lane: incident.lane } } : {}),
     seat: held?.active ? seatView(held.active) : null,
     owner,
     pending: Boolean(held?.pending),
