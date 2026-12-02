@@ -109,6 +109,28 @@ for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] a
   expect(host.innerHTML).not.toContain("0".repeat(16));
 });
 
+for (const lang of ["en", "uk"] as const) test(`${lang}: asked for the plan, the page waits for its status, then focuses the sign-in button once`, async () => {
+  setLocale(lang);
+  let state = "not_connected";
+  serve(answer(), (call) => call.url === "/api/chatgpt-plan" ? Response.json({ state }) : undefined);
+  const host = await mount(<KeysMenuPage onImport={() => {}} focusKey="chatgpt-plan" focusSeq={1} />);
+  const plan = row(host, "chatgpt-plan");
+  expect(plan.querySelector("[data-chatgpt-plan-intro]")!.textContent).toBe(translate(lang, "chatgptPlan.intro"));
+  expect(document.activeElement).toBe(plan.querySelector("[data-chatgpt-plan-start]"));
+  /* A later render of the same request takes no focus back. */
+  (document.activeElement as HTMLElement).blur();
+  state = "connected";
+  await act(async () => { root!.render(<KeysMenuPage onImport={() => {}} focusKey="chatgpt-plan" focusSeq={1} />); });
+  await settle(); await settle();
+  expect(plan.contains(document.activeElement)).toBe(false);
+});
+
+for (const [state, target] of [["plan_limit", "[data-chatgpt-plan-menu]"], ["off_unconfigured", "[data-keys-row='chatgpt-plan']"]] as const) test(`asked for the plan while it is ${state}, with no sign-in to offer, focus still lands on its row`, async () => {
+  serve(answer(), (call) => call.url === "/api/chatgpt-plan" ? Response.json({ state }) : undefined);
+  const host = await mount(<KeysMenuPage onImport={() => {}} focusKey="chatgpt-plan" focusSeq={1} />);
+  expect(document.activeElement).toBe(host.querySelector(target));
+});
+
 test("copy puts the key on the clipboard without showing it, through one reveal request named copy", async () => {
   serve(answer());
   const host = await mount(<KeysMenuPage onImport={() => {}} />);

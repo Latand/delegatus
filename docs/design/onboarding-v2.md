@@ -548,7 +548,7 @@ statement about OpenAI are in
 | Route | What it needs | What it serves | Who pays |
 |---|---|---|---|
 | The Codex account's own ChatGPT sign-in | a Codex account signed in with ChatGPT | Codex agents; a whole Voice Delegatus call on the `codex` backend; recorded dictation on the `chatgpt` backend | the subscription, on every paid tier |
-| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on the computer that runs Delegatus; Delegatus's own grant | the text delegation turns of a call the owner starts on the API voice backend (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
+| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on the computer that runs Delegatus; Delegatus's own grant | the text delegation turns of a call the owner starts on the API voice backend, and since 2026-12-02 Asks you, Memory in chats and Learned rules (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
 | A key of an API project linked to the plan's API credits | Pro or Business, at least seven days old; the subscriber claims the credits and creates the key | read aloud, Asks you, Memory in chats, Learned rules, live dictation, the audio of the API voice backend | the plan's monthly credits (Pro: 100, 200 or 500 dollars by tier) until they are spent, then the organization's own billing |
 | Any other OpenAI API key | a key pasted by the person | the same six uses | the person's API balance |
 
@@ -605,6 +605,13 @@ sign-in and an OpenRouter key, with a saved choice first
 (`src/lib/openaiServices/policy.ts`). Their quality on that route and the
 allowance they spend are not yet measured.
 
+The sign-in's own row in Settings → Keys names what it serves before anyone
+signs in (`chatgptPlan.intro`): "Use your ChatGPT plan for Voice Delegatus’s
+text turns, Asks you, Memory in chats and Learned rules." While nothing serves
+the three classifiers, or a saved choice of the plan waits for it, the plan's
+option on their pages offers "Go to ChatGPT sign-in", which opens Keys on that
+row.
+
 ### 6.3 What the step shows
 
 The wording and the two groups below were drawn on 2026-11-25, before the
@@ -625,7 +632,8 @@ In this order, at both widths:
    field, Save.
 3. **Continue with ChatGPT** (slice 6, once PR #4416 has merged): that
    lane's button and states, with one line under it saying what it changes:
-   "Calls on the API voice run their delegation on your plan."
+   "Calls on the API voice run their delegation on your plan, and Asks you,
+   Memory in chats and Learned rules can run on it."
 4. **The six rows in two groups,** each row with the feature's name, the
    existing one-line description (`openaiServices.what.*`) and its switch.
 

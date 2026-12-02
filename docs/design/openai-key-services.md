@@ -10,7 +10,10 @@ usable saved choice, and otherwise the first usable of an OpenAI key, the
 ChatGPT plan sign-in (through `/v1/responses`) and an OpenRouter key
 (`src/lib/openaiServices/policy.ts`). A saved choice is kept while it is away.
 The interface asks for a key only when none of the three is usable, in one
-muted line with the way to Keys. For these three features this replaces the
+muted line with the way to Keys. On a feature page, a saved choice that is away
+offers its way back even while another provider serves: «Add the key», or
+«Go to ChatGPT sign-in» on the plan's option, which opens Keys on the plan's
+row; with nothing usable every option offers it. For these three features this replaces the
 defaults, the held-choice wording and the explanation keys described below.
 Dictation, read aloud and voice retain their existing policy.
 

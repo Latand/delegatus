@@ -4,7 +4,7 @@ import { AudioLines, Brain, ChevronRight, ListChecks, Lock, MessageCircleQuestio
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { SettingSwitch } from "@/components/ProjectSettingRow";
-import { KEYS_CHANGED_EVENT, openKeys, serviceSettled } from "@/components/keys/openKeys";
+import { KEYS_CHANGED_EVENT, openKeys, serviceSettled, type KeysTarget } from "@/components/keys/openKeys";
 import { useVoiceCompanionSettings } from "@/hooks/useVoiceCompanionSettings";
 import { invalidateLiveToken } from "@/hooks/useDictation";
 import { useLocale, type MessageKey } from "@/lib/i18n";
@@ -274,18 +274,20 @@ function OptionRow({ feature, state, option, size, locked, onChoose }: {
   /* A classifier with nothing to run on has no choice in force. */
   const selected = state.effective === option.id && (!classifier || state.available);
   const openai = option.id === openaiId(feature);
-  /* The key this choice waits for: every option that lacks one lands on it in «Keys». A classifier that already runs asks for none. */
-  const missingKey = option.available || (classifier && state.available) ? null : openai ? "openai" : keyProvider(option.id) ? option.id : null;
   /* The choice the operator made before it went away. For voice, dictation and read aloud it waits, amber, for the OpenAI key; a classifier runs elsewhere meanwhile and says so quietly. */
   const held = state.held && (classifier ? option.id === state.requested : openai);
+  /* Where in «Keys» this choice is set up: its key's row, or the ChatGPT plan's. A classifier that already runs asks for nothing, except for the choice it is waiting for. */
+  const missing: KeysTarget | null = option.available || (classifier && state.available && !held) ? null
+    : openai ? "openai" : option.id === "chatgpt-plan" || keyProvider(option.id) ? option.id as KeysTarget : null;
   const reason = held ? t(classifier ? "openaiServices.savedAway" : "openaiServices.held") : unavailableReason(t, feature, option);
   const disabled = locked || !option.available;
   const small = sheet ? "text-label leading-4" : "text-ui leading-4";
-  /* «Add the key» sits beside the radio's label on the phone, under it in the window, never inside the label. */
-  const addKey = missingKey ? (
-    <button type="button" data-openai-add-key={missingKey} onClick={() => openKeys(missingKey)}
+  /* «Add the key», or the way to the ChatGPT sign-in, sits beside the radio's label on the phone, under it in the window, never inside the label. */
+  const plan = missing === "chatgpt-plan";
+  const setUp = missing ? (
+    <button type="button" data-openai-add-key={plan ? undefined : missing} data-openai-plan-sign-in={plan ? "" : undefined} onClick={() => openKeys(missing)}
       className={`shrink-0 self-start rounded-[6px] font-semibold text-accent hover:underline ${FOCUS} ${sheet ? "min-h-11 px-1 text-label" : "ml-6 min-h-6 text-ui"}`}>
-      {t("openaiServices.addKey")}
+      {t(plan ? "openaiServices.planSignIn" : "openaiServices.addKey")}
     </button>
   ) : null;
   /* On a landscape phone a row keeps only its 44 px target (the hairlines part the rows), so the screen ends on a whole row with no wide band under it. */
@@ -303,7 +305,7 @@ function OptionRow({ feature, state, option, size, locked, onChoose }: {
           {reason ? <span data-openai-option-reason={held ? "held" : "unavailable"} className={`font-medium ${held && !classifier ? "text-warning" : "text-muted"} ${small}`}>{reason}</span> : null}
         </span>
       </label>
-      {addKey}
+      {setUp}
     </div>
   );
 }

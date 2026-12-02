@@ -205,7 +205,8 @@ every other stage read.
    the hook therefore offers nothing and records the new turn reason
    `memorySource`; the per-project Shared memory setting is kept as it is and
    takes effect again in the other positions. The project's existing
-   last-turn line says so (`view.ts:17`, `memory.last.*` in `en.ts:27` and
+   last-turn line says so, naming the «Delegatus memory» switch on the same
+   page (`view.ts:17`, `memory.last.*` in `en.ts:27` and
    `uk.ts:27`) with one more reason string, so no new control appears. Recall over curated rules stays
    deferred.
 9. **Budgets stay as they are through the trial.** The orchestrator's

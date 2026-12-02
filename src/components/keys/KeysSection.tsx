@@ -6,7 +6,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import { copyText } from "@/components/feed/CopyButton";
 import { OpenAiServicesList, type ServiceFeature } from "@/components/keys/OpenAiServices";
 import { CHATGPT_SETTINGS_URL, PLAN_USAGE_URL, type PlanStatus } from "@/lib/chatgptPlan/public";
-import { KEYS_CHANGED_EVENT } from "@/components/keys/openKeys";
+import { KEYS_CHANGED_EVENT, type KeysTarget } from "@/components/keys/openKeys";
 import { ValueField } from "@/components/keys/ValueField";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 import { useLocale } from "@/lib/i18n";
@@ -668,11 +668,23 @@ function useChatGPTPlan(open: boolean) {
 const visiblePlanReasons = ["declined", "client_rejected", "account_mismatch", "registration_incomplete",
   "credential_file", "host_file", "expired", "retry_later", "busy", "not_eligible", "request_invalid", "policy_denied"] as const;
 
-function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; plan: ReturnType<typeof useChatGPTPlan> }) {
+function ChatGPTPlanRow({ size, owner, plan, focus, focusSeq }: { size: Size; owner: boolean; plan: ReturnType<typeof useChatGPTPlan>; focus: boolean; focusSeq: number }) {
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const { status, busy, failed, actionFailed, action, manualUrl, load } = plan;
+  const row = useRef<HTMLDivElement>(null);
+  /* Opened from a place that asked for the plan: its sign-in button takes focus, else the row's first control, else the row itself.
+     The row appears once its status is read, and each request runs once, so signing out later moves no focus. */
+  const read = status !== null;
+  const answered = useRef<number | null>(null);
+  useEffect(() => {
+    const node = row.current;
+    if (!focus || !read || !node || answered.current === focusSeq) return;
+    answered.current = focusSeq;
+    node.scrollIntoView?.({ block: "nearest" });
+    (node.querySelector<HTMLElement>("[data-chatgpt-plan-start]") ?? node.querySelector<HTMLElement>("button, a[href]") ?? node).focus({ preventScroll: true });
+  }, [focus, focusSeq, read]);
   if (!status) return null;
   const { state, reason } = status;
   const explanation = visiblePlanReasons.find(candidate => candidate === reason);
@@ -688,7 +700,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
     { label: t("chatgptPlan.signOut"), data: "plan-sign-out", run: () => void action("sign-out") },
   ];
   return (
-    <div data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${sheet ? "gap-2 px-4 py-2" : "gap-1 rounded-control px-2 py-1"}`}>
+    <div ref={row} tabIndex={-1} data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${FOCUS} ${sheet ? "gap-2 px-4 py-2" : "gap-1 rounded-control px-2 py-1"}`}>
       <div className={`flex items-center gap-1 ${sheet ? "min-h-11" : "min-h-[34px]"}`}>
         <div className="flex min-w-0 flex-1 flex-col gap-px">
           <span className="font-semibold text-body text-primary">{t("chatgptPlan.title")}</span>
@@ -703,7 +715,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         </IconButton> : null}
       </div>
       {owner && canSignOut && anchor ? <RowMenu anchor={anchor} items={items} onClose={() => setAnchor(null)} full={!sheet} /> : null}
-      {owner && state === "not_connected" && reason !== "declined" ? <p className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
+      {owner && state === "not_connected" && reason !== "declined" ? <p data-chatgpt-plan-intro="" className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
       {owner && explanation ?
         <p role="status" className="text-ui text-warning">{t(`chatgptPlan.reason.${explanation}`)}</p> : null}
       {owner && state === "reconnect_required" && reason === "client_rejected" ?
@@ -781,7 +793,7 @@ function Notices({ answer, failed, reload, size }: { answer: KeysAnswer | null; 
 
 /** The keys page of the header menu; `onImport` opens the import page under it, `focusKey` the key a place asked for, `focusSeq` which request it was (the same key asked twice opens twice). */
 export function KeysMenuPage({ size = "menu", onImport, onOpenService, focusKey = null, focusSeq = 0 }: {
-  size?: Size; onImport: () => void; focusKey?: KeyId | null; focusSeq?: number;
+  size?: Size; onImport: () => void; focusKey?: KeysTarget | null; focusSeq?: number;
   /** Opens one feature's provider page; the features the OpenAI key can serve list under its row when given. */
   onOpenService?: (feature: ServiceFeature) => void;
 }) {
@@ -812,7 +824,7 @@ export function KeysMenuPage({ size = "menu", onImport, onOpenService, focusKey 
         {answer?.keys.map((entry) => (
           <Fragment key={entry.id}>
             <KeyRow entry={entry} size={size} staging={answer.staging} owner={answer.owner} focus={entry.id === focusKey} focusSeq={focusSeq} optimism={optimism} />
-            {entry.id === "openai" ? <ChatGPTPlanRow size={size} owner={answer.owner} plan={plan} /> : null}
+            {entry.id === "openai" ? <ChatGPTPlanRow size={size} owner={answer.owner} plan={plan} focus={focusKey === "chatgpt-plan"} focusSeq={focusSeq} /> : null}
             {entry.id === "openai" && onOpenService ? <OpenAiServicesList size={size} onOpen={onOpenService}
               planActive={answer.owner && plan.status?.state === "connected" && plan.status.planModels?.voiceBackend !== false} /> : null}
           </Fragment>

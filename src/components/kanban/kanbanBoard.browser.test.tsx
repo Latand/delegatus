@@ -53052,13 +53052,16 @@ describe("any key or sign-in", () => {
     mutateOperatorAsks((file) => { file.spend.usd = 1.214; });
     for (let index = 0; index < 14; index++) memoryIndex().recordInjectionActivity(index < 9 ? "decisions" : index < 12 ? "prepared" : "noMatches");
 
+    /* The installation's «Delegatus memory» switch, as its row reads it. */
+    const unchosen = { choice: null, phase: null };
+    let source: object = unchosen;
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/keys": (request: Request) => keysList.GET(new NextRequest(request)),
       "/api/openai-services": (request: Request) => request.method === "PUT" ? services.PUT(new NextRequest(request)) : services.GET(new NextRequest(request)),
       "/api/chatgpt-plan": (request: Request) => planRoute.GET(new NextRequest(request)),
       "/api/asks-you": (request: Request) => request.method === "PUT" ? asksRoute.PUT(new NextRequest(request)) : asksRoute.GET(),
       "/api/memory/settings": (request: Request) => memoryRoute.GET(new NextRequest(request)),
-      "/api/memory/source": { choice: null, phase: null },
+      "/api/memory/source": () => Response.json(source),
       "/api/asks-you/key": { present: false, source: null },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/team": { mode: "solo" },
@@ -53231,12 +53234,27 @@ describe("any key or sign-in", () => {
             if (boxes) failures.push(`${scene}-memory-${combo}: an amber box is drawn`);
             if (scene !== "none" && await page.locator(`${surface} [data-memory-enter-key]`).count()) failures.push(`${scene}-memory-${combo}: «Open Keys» is offered while a provider serves`);
             if (scene === "openai") {
-              for (const reason of LAST) {
-                if (!wanted(`last-${reason}`)) continue;
+              const told = async (reason: Parameters<ReturnType<typeof memoryIndex>["recordLastTurn"]>[4], line: string | null) => {
                 memoryIndex().recordLastTurn("atlas", "conversation_fixture", `fixture-${reason}`, Date.now(), reason, reason === "prepared" ? Date.now() + 600_000 : null);
                 await page.evaluate(() => window.dispatchEvent(new Event("delegatus:provider-key-changed")));
-                await page.waitForFunction((text) => document.querySelector("[data-memory-last-turn]")?.textContent?.trim() === text, say(`memory.last.${reason}`), { timeout: 10_000 });
-                await frame(`last-${reason}`, surface, memoryArea, [{ selector: "[data-memory-last-turn]", words: say(`memory.last.${reason}`) }]);
+                await page.waitForFunction((text) => (document.querySelector("[data-memory-last-turn]")?.textContent?.trim() ?? null) === text, line, { timeout: 10_000 });
+              };
+              for (const reason of LAST) {
+                if (!wanted(`last-${reason}`)) continue;
+                if (reason === "prepared" || reason === "unconfirmed") {
+                  /* Memory picked whose arrival is unknown draws nothing: a line stands first, so its going is seen. */
+                  await told("delivered", say("memory.last.delivered"));
+                  await told(reason, null);
+                  await frame(`last-${reason}`, surface, memoryArea, [{ selector: "[data-memory-setting] [role=status]", words: explains }]);
+                  continue;
+                }
+                const paused = reason === "memorySource";
+                if (paused) { source = { choice: "delegatus", phase: "active", orchestrator: true }; await openSettings("memory"); }
+                await told(reason, say(`memory.last.${reason}`));
+                if (paused) await page.locator(`${surface} [data-memory-source-switch][aria-checked="true"]`).waitFor({ timeout: 10_000 });
+                await frame(`last-${reason}`, surface, memoryArea, [{ selector: "[data-memory-last-turn]", words: say(`memory.last.${reason}`) },
+                  ...(paused ? [{ selector: "[data-memory-source-title]", words: say("memorySource.title") }] : [])]);
+                if (paused) { source = unchosen; await openSettings("memory"); }
               }
               /* A line left from a state that has passed draws nothing. */
               memoryIndex().recordLastTurn("atlas", "conversation_fixture", "fixture-stale", Date.now(), "noKey");
@@ -53248,18 +53266,28 @@ describe("any key or sign-in", () => {
 
             await openSettings("keys");
             await page.waitForFunction(({ words }) => document.querySelector('[data-openai-service="memory"] [data-openai-service-now]')?.textContent?.trim() === words, { words: row }, { timeout: 10_000 });
-            await frame(`${scene}-keys`, surface, "[data-openai-services]", (["asks", "memory", "rules"] as const).map((feature) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words: row })));
+            /* Signed out, the plan's row says what the sign-in would serve. */
+            await frame(`${scene}-keys`, surface, "[data-openai-services]", [...(scene === "chatgpt" ? [] : [{ selector: "[data-chatgpt-plan-intro]", words: say("chatgptPlan.intro") }]),
+              ...(["asks", "memory", "rules"] as const).map((feature) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words: row }))]);
             await tap(`${surface} [data-openai-service="memory"]`);
             await page.locator(`${surface} [data-openai-feature-page="memory"] [data-openai-option="chatgpt-plan"]`).waitFor();
             const selected = scene === "chatgpt" ? "chatgpt-plan" : scene === "openai" ? "openai" : "openrouter";
             await frame(`${scene}-feature`, surface, "[data-openai-feature-page]", scene === "none"
-              ? (["openai", "chatgpt-plan", "openrouter"] as const).map((id) => ({ selector: `[data-openai-option="${id}"] [data-openai-option-reason]`, words: say("openaiServices.notSetUp") }))
-              : scene === "held" ? [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: '[data-openai-option="openai"] [data-openai-option-reason="held"]', words: say("openaiServices.savedAway") }]
+              ? [...(["openai", "chatgpt-plan", "openrouter"] as const).map((id) => ({ selector: `[data-openai-option="${id}"] [data-openai-option-reason]`, words: say("openaiServices.notSetUp") })),
+                { selector: "[data-openai-plan-sign-in]", words: say("openaiServices.planSignIn") }]
+              : scene === "held" ? [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: '[data-openai-option="openai"] [data-openai-option-reason="held"]', words: say("openaiServices.savedAway") },
+                { selector: '[data-openai-option="openai"] [data-openai-add-key="openai"]', words: say("openaiServices.addKey") }]
               : [{ selector: "[data-openai-feature-now]", words: scene === "chatgpt" ? say("chatgptPlan.title") : name }]);
             const checked = await page.locator(`${surface} [data-openai-option] input:checked`).evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).value));
             if (checked.join() !== (scene === "none" ? "" : selected)) failures.push(`${scene}-feature-${combo}: checked ${checked.join() || "nothing"}`);
             const asking = await page.locator(`${surface} [data-openai-add-key]`).count();
-            if ((scene !== "none") !== (asking === 0)) failures.push(`${scene}-feature-${combo}: ${asking} «Add the key» buttons`);
+            const signIn = await page.locator(`${surface} [data-openai-plan-sign-in]`).count();
+            if (asking !== (scene === "none" ? 2 : scene === "held" ? 1 : 0) || signIn !== (scene === "none" ? 1 : 0)) failures.push(`${scene}-feature-${combo}: ${asking} «Add the key» and ${signIn} plan sign-in buttons`);
+            if (scene === "none" && wanted("none-feature-opens-plan")) {
+              await tap(`${surface} [data-openai-plan-sign-in]`);
+              await page.locator(`${surface} [data-keys-row="chatgpt-plan"] [data-chatgpt-plan-start]:focus`).waitFor({ timeout: 10_000 }).catch(() => failures.push(`none-feature-opens-plan-${combo}: the sign-in button has no focus`));
+              await frame("none-feature-opens-plan", surface, '[data-keys-row="chatgpt-plan"]', [{ selector: "[data-chatgpt-plan-intro]", words: say("chatgptPlan.intro") }, { selector: "[data-chatgpt-plan-start]", words: say("chatgptPlan.continue") }]);
+            }
 
             for (const on of scene === "none" ? [false, true] : [scene !== "openai"]) {
               await seed(scene, on);

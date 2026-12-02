@@ -226,7 +226,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a refresh that fails af
   expect(host.querySelector("[data-memory-numbers]")).not.toBeNull();
 });
 
-const TOLD = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
+const TOLD = ["delivered", "noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
 for (const lang of ["en", "uk"] as const) test(`${lang}: the status row says what happened to the last message, in words of its own for each outcome`, async () => {
   setLocale(lang);
   const said: string[] = [];
@@ -236,6 +236,10 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: the status row says wha
     const line = host.querySelector("[data-memory-status] [data-memory-last-turn]")!.textContent!.trim();
     expect(line).toBe(translate(lang, `memory.last.${reason}`));
     expect(line).not.toMatch(/memory\.last|OpenRouter|OpenAI/);
+    /* No line speaks of a delivery being confirmed, which the operator can neither see nor act on. */
+    if (reason !== "unprovenOrigin") expect(line).not.toMatch(/confirm|підтверд/i);
+    /* The pause by the installation's choice names the switch that sets it, on this same page. */
+    if (reason === "memorySource") expect(line).toContain(translate(lang, "memorySource.title"));
     expect(host.querySelectorAll("[data-memory-status]")).toHaveLength(1);
     said.push(line);
     act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
@@ -252,6 +256,8 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: the last message's line
     { enabled: false, reasons: ["projectOff"], lastTurn: "timeout" },
     ...["noKey", "capped", "notOwner"].map((reason) => ({ enabled: true, reasons: [reason], lastTurn: "timeout" })),
     { enabled: true, status: "unavailable", lastTurn: "timeout" },
+    /* Memory picked whose arrival is not known: nothing to know or do. */
+    ...["prepared", "unconfirmed"].map((lastTurn) => ({ enabled: true, reasons: [], lastTurn })),
   ];
   for (const answer of silent) {
     serve(() => answer);

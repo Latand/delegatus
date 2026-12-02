@@ -149,10 +149,10 @@ const LINE = { menu: "text-ui leading-snug", sheet: "text-label leading-snug" } 
 
 /* What the page says about the last message. The other reasons are either
    said by the page's own state (off, nothing set up, the cap, another
-   release) or old news by now, so they draw nothing. */
+   release), old news by now, or leave nothing to know or do (memory picked
+   whose arrival is not known yet or never was), so they draw nothing. */
 const LAST_TURN: Partial<Record<MemoryTurnReason, MessageKey>> = {
-  delivered: "memory.last.delivered", prepared: "memory.last.prepared", unconfirmed: "memory.last.unconfirmed",
-  noCandidates: "memory.last.noCandidates", noMatches: "memory.last.noMatches",
+  delivered: "memory.last.delivered", noCandidates: "memory.last.noCandidates", noMatches: "memory.last.noMatches",
   late: "memory.last.late", timeout: "memory.last.timeout", candidateTimeout: "memory.last.candidateTimeout",
   failed: "memory.last.failed", cancelled: "memory.last.cancelled", invalidTurn: "memory.last.invalidTurn",
   unprovenOrigin: "memory.last.unprovenOrigin", ledgerPending: "memory.last.ledgerPending", memorySource: "memory.last.memorySource",

@@ -28,13 +28,15 @@ export function onServiceSettled(feature: string, listener: () => void): () => v
   return () => window.removeEventListener(SERVICE_SETTLED_EVENT, handle);
 }
 
-export interface OpenKeysRequest { key: KeyId | null }
+/** A place in «Keys» that can be asked for: one key's row, or the ChatGPT plan's. */
+export type KeysTarget = KeyId | "chatgpt-plan";
+export interface OpenKeysRequest { key: KeysTarget | null }
 
 /* A request no menu took within this long is stale: it must not open a menu the operator opens later by hand. */
 const PENDING_MS = 3_000;
 let pending: { request: OpenKeysRequest; at: number } | null = null;
 
-export function openKeys(key: KeyId | null = null): void {
+export function openKeys(key: KeysTarget | null = null): void {
   if (typeof window === "undefined") return;
   pending = { request: { key }, at: Date.now() };
   window.dispatchEvent(new CustomEvent<OpenKeysRequest>(OPEN_KEYS_EVENT, { detail: { key } }));

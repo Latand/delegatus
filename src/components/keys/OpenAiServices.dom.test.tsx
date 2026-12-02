@@ -35,7 +35,7 @@ const { OpenAiFeaturePage, SERVICE_FEATURES, resetOpenAiServicesForTests } = awa
 const { HeaderMenuPanel, HeaderMenuSheet } = await import("@/components/headerMenu/HeaderMenu");
 const { SettingsWindowHost } = await import("@/components/settings/SettingsWindow");
 const { MobileNavContext } = await import("@/components/mobile/mobileNav");
-const { OPEN_KEYS_EVENT, serviceSettled, settleKeys } = await import("./openKeys");
+const { OPEN_KEYS_EVENT, onOpenKeys, serviceSettled, settleKeys } = await import("./openKeys");
 const { invalidateLiveToken, prewarmLiveToken, useDictation } = await import("@/hooks/useDictation");
 const transcribeToken = await import("@/app/api/transcribe/token/route");
 const transcribeBackend = await import("@/app/api/transcribe/backend/route");
@@ -1208,10 +1208,33 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: with nothing set up the
   const feature = await mount(<OpenAiFeaturePage feature="asks" />);
   expect([...feature.querySelectorAll<HTMLInputElement>("[data-openai-option] input")].map((input) => [input.checked, input.disabled])).toEqual([[false, true], [false, true], [false, true]]);
   expect([...feature.querySelectorAll("[data-openai-add-key]")].map((node) => node.getAttribute("data-openai-add-key"))).toEqual(["openai", "openrouter"]);
+  /* The plan's row has its own way in, which asks «Keys» for the plan's row. */
+  const signIn = option(feature, "chatgpt-plan").querySelector("[data-openai-plan-sign-in]")!;
+  expect(words(signIn)).toBe(say(lang, "openaiServices.planSignIn"));
+  const asked: unknown[] = [];
+  const off = onOpenKeys(({ key }) => asked.push(key));
+  await click(signIn);
+  off(); settleKeys();
+  expect(asked).toEqual(["chatgpt-plan"]);
   await saveOpenAiKey(keys);
   expect(listed(keys).slice(0, 3)).toEqual(["asks: OpenAI", "memory: OpenAI", "rules: OpenAI"]);
   expect(radio(feature, "openai").checked).toBe(true);
-  expect(feature.querySelector("[data-openai-add-key]")).toBeNull();
+  expect(feature.querySelector("[data-openai-add-key], [data-openai-plan-sign-in]")).toBeNull();
+});
+
+for (const away of ["openai", "chatgpt-plan"] as const) test(`a held ${away} choice offers its way back while another provider runs it, and no other option does`, async () => {
+  file("openai-services.json", JSON.stringify({ version: 1, openai: {}, classifiers: { memory: away } }));
+  serve();
+  const feature = await mount(<OpenAiFeaturePage feature="memory" />);
+  expect(radio(feature, "openrouter").checked).toBe(true);
+  expect(words(option(feature, away).querySelector("[data-openai-option-reason='held']"))).toBe(say("en", "openaiServices.savedAway"));
+  const offers = [...feature.querySelectorAll<HTMLElement>("[data-openai-add-key], [data-openai-plan-sign-in]")];
+  expect(offers.map((node) => node.closest("[data-openai-option]")!.getAttribute("data-openai-option"))).toEqual([away]);
+  const asked: unknown[] = [];
+  const off = onOpenKeys(({ key }) => asked.push(key));
+  await click(offers[0]!);
+  off(); settleKeys();
+  expect(asked).toEqual([away]);
 });
 
 test("a saved choice whose key is gone says so quietly on its page while another provider runs it", async () => {
@@ -1227,7 +1250,8 @@ test("a saved choice whose key is gone says so quietly on its page while another
   const reason = option(feature, "openai").querySelector("[data-openai-option-reason='held']")!;
   expect(words(reason)).toBe(say("en", "openaiServices.savedAway"));
   expect(reason.className).not.toContain("text-warning");
-  expect(feature.querySelector("[data-openai-add-key]")).toBeNull();
+  expect([...feature.querySelectorAll("[data-openai-add-key]")].map((node) => node.getAttribute("data-openai-add-key"))).toEqual(["openai"]);
+  expect(radio(feature, "openrouter").checked).toBe(true);
 });
 
 for (const lang of ["en", "uk"] as const) test(`${lang}: a ChatGPT sign-in alone serves the three classifiers, and signing out under «Keys» is read again by the list`, async () => {

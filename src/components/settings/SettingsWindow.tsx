@@ -11,7 +11,7 @@ import { KeepAwakeMenuRow, useKeepAwake } from "@/components/KeepAwakeControl";
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { KeysImportPage, KeysMenuPage, KeysStateWord } from "@/components/keys/KeysSection";
 import { featureName, OpenAiFeaturePage, type ServiceFeature } from "@/components/keys/OpenAiServices";
-import { onOpenKeys, pendingKeys, settleKeys } from "@/components/keys/openKeys";
+import { onOpenKeys, pendingKeys, settleKeys, type KeysTarget } from "@/components/keys/openKeys";
 import { LAYER, Z } from "@/components/layers";
 import { openLinkedSettings } from "@/components/links/openLinkedSettings";
 import { MemoryPanel, MemoryReadingProvider, MemoryStateWord } from "@/components/memory/MemoryPage";
@@ -27,7 +27,6 @@ import { OPEN_TELEMETRY_SETTINGS_EVENT } from "@/components/telemetry/TelemetryS
 import { OPEN_VOICE_COMPANION_SETTINGS_EVENT } from "@/components/voiceCompanion/VoiceCompanionSetting";
 import { isPhoneViewport, useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type MessageKey } from "@/lib/i18n";
-import type { KeyId } from "@/lib/keys/shared";
 
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
 import { DiskCleanerRow } from "./DiskCleanerRow";
@@ -72,7 +71,7 @@ const stateWord = (section: SettingsSection, phone: boolean): ReactNode => {
   return null;
 };
 
-interface KeysFocus { key: KeyId | null; seq: number }
+interface KeysFocus { key: KeysTarget | null; seq: number }
 
 function GeneralSection({ phone, sub, go, back }: { phone: boolean; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void }) {
   const { t, locale } = useLocale();
