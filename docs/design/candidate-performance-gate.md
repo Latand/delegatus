@@ -1,9 +1,9 @@
 # Candidate performance gate
 
-Status: revised 2026-12-01 for #4286. The full synthetic scenario runs once per
+Revised 2026-12-02. The full synthetic scenario runs once per
 release artifact, in CI, under recorded conditions. Each managed install checks
 that artifact's evidence and runs five local checks before it promotes. Every
-install whose runtime host predates the change that carries this revision
+install whose runtime host predates artifact evidence
 keeps the per-machine run described in earlier revisions of this document,
 until its runtime host moves past that change (§8).
 
@@ -15,9 +15,9 @@ until its runtime host moves past that change (§8).
   request shows CPU-seconds per release before and after.
 - **Operator instruction, 2026-11-30, about 23:10 UTC** (paraphrased): do not
   wait for the operator's own earlier decision on this gate. Decide on the
-  project seat's recommendation under the latency rule: a latency change blocks
-  only when it at least doubles against its base or a person would feel it.
-  Record the decision with a way to undo it, and queue the work.
+  project seat's recommendation, record the decision with a way to undo it,
+  and queue the work. The December clarification defines the current latency
+  threshold.
 - **Seat decision, 2026-11-30 23:15 UTC**, adopting the proposal in #4286:
   1. The full synthetic candidate load runs once per release artifact under
      reproducible conditions. Its evidence is bound to the exact image digest
@@ -29,14 +29,16 @@ until its runtime host moves past that change (§8).
      information or memory pressure over a recorded threshold) is classified as
      spoiled and measured again. Outside load alone never grants promotion and
      never counts as a regression.
-  4. A regression blocks only at twice the artifact's own base or more, or when
-     a person would feel it. Smaller misses are notes.
+  4. Judge timing regressions against the artifact's base (§5).
   5. This document is revised in the same change. It required a passing
      per-machine report before promotion, partly because an empty registry once
      hid a regression; a check that catches that class stays.
 
   Undo: the per-machine gate stays in force until the change merges. Reverting
   the change restores it (§8).
+- **Operator clarification, 2026-12-02** (paraphrased). A timing blocks at
+  twice its base or higher when the increase is perceptible and repeated pairs
+  confirm it. Smaller line misses are notes in the evidence and deploy record.
 - **Sources:** issue #4286; the evidence in #4263 (a 16-core, 31 GB desktop
   install refused four update targets in a row on 19–20 November); related
   #4248 and #4241. The task record that carries the decision is private to the
@@ -76,9 +78,8 @@ until its runtime host moves past that change (§8).
    regression. Failures that are deadlines expiring are separated from
    failures that lose or corrupt state, so load can excuse only the first kind
    and only by a repeat (§4).
-5. A timing reading blocks only when it rises by a perceptible step and either
-   doubles against its base or crosses the metric's felt line, and a repeat
-   reproduces it. Everything else is a note (§5).
+5. A perceptible doubling flags a timing. Three clean matched pairs decide
+   whether the increase reproduces (§5).
 6. The empty-registry class stays caught three ways: the scenario's
    sufficiency minimums, a minimum scenario version the deploying release
    accepts, and the real-state rehearsal over this install's own history
@@ -140,7 +141,7 @@ Workflow `.github/workflows/candidate-performance.yml`:
 | Setting | Value | Why |
 | --- | --- | --- |
 | Triggers | `push` to `main`; `push` of `v*` tags; `workflow_dispatch` with a `revision` input (a full SHA reachable from `main`); `pull_request` into `main` limited to the workflow, its driver and the harness files | Every deployable tip, every release tag, a way to measure a tip that was skipped, and a dry run for changes to the harness itself |
-| Concurrency | main pushes, tags and dispatches share a group keyed by the full commit SHA, with `queue: max` and `cancel-in-progress: false`; pull requests group by ref and cancel | Every distinct main tip is eligible for measurement. A tag or dispatch waits for a measurement of the same commit and reuses its passing evidence |
+| Concurrency | main pushes, tags and dispatches share a group keyed by the full commit SHA, with `queue: max` and `cancel-in-progress: false`; pull requests group by ref and cancel | Every distinct main tip is eligible for measurement. A tag or dispatch waits for a measurement of the same commit. An explicit dispatch reuses a validated producer pass and takes fresh measurements when the producer recorded a regression |
 | Runner | `ubuntu-24.04` (GitHub publishes the standard public-repository runner as 4 vCPUs and 16 GB; the job records what it got) | A fixed, small, ephemeral machine with no other tenant job; small machines are where degradations show |
 | Container | `candidatePerformanceDockerArgs` plus `--cpus 4 --memory 12g --memory-swap 12g`, `--network none`, `--init`, no mounts; the report comes back on standard output as it does today | The quota fixes the reference even if GitHub enlarges the runner; no swap means the container's own memory overrun fails the run and every swap-in on the host is outside load |
 | Image | `docker buildx build --target candidate-gate` from that commit's tree, default `LLV_RUNTIME_HOME`, GitHub Actions cache; the measured image's ID and its `dev.live-log-viewer.revision` label go into the envelope | The scenario runs the candidate's own code, as it does today |
@@ -166,19 +167,21 @@ The driver, `scripts/candidate-artifact-evidence.ts`, does this in order:
    is empty and every timing is a note. A GitHub read failure leaves the
    comparison unresolved and fails the job for retry.
 5. **Confirm.** When §5 flags a metric, build the base commit's gate image
-   and run base and candidate once more, back to back. The regression stands
-   only if this paired run flags the same metric.
+   once and measure three fresh base/candidate pairs back to back. Retry each
+   spoiled pair once, starting with its base. The comparison with the
+   historical ancestor triggers confirmation and contributes no paired vote.
 6. **Publish.** On push and dispatch events, create the
    `candidate-performance-evidence` check run on the measured commit with the
    envelope as its `output.text` and a readable summary; upload the full
    reports, logs included, as a workflow artifact for people. Pull request runs
    publish nothing. The job fails for every verdict other than `pass`.
 
-Budget, worst case: image build 25 min, three attempts 30 min, two preflight
-waits 20 min, then a confirmation with a base build of 25 min and two runs of
-10 min: 120 min, under the 150-minute timeout. The usual path is one build and
-one run. Unauthenticated limits do not apply here; the base lookup makes at
-most 20 authenticated reads.
+The usual path is one build and one run. Confirmation reuses both images.
+A build has 25 minutes and a pair has two 10-minute container windows.
+Before starting the base build or each pair (including retries), the driver
+checks that its full allowance fits in the job's remaining time. It reserves
+five minutes of the 150-minute job for cleanup and publication. Insufficient
+time produces an inconclusive verdict. The base lookup checks up to 20 ancestors with authenticated reads.
 
 **Calibration before relying on it.** The scenario passed every correctness
 check on three CPUs and 8 GiB in the RG2 adoption runs
@@ -202,10 +205,10 @@ refuses to publish a larger one; nothing is truncated.
 | `scenario` | `id` (`retained-history`), `version` (integer), `harnessDigest` (SHA-256 over the sorted harness files, for provenance) |
 | `producer` | workflow path, run id, run attempt, event, ref |
 | `conditions` | runner image version, CPU count and model, memory, kernel, Docker, Bun and Chromium versions, the container quota |
-| `attempts` | each attempt's start, duration, load summary, spoiled flag and signals, breaches with their kinds (at most five attempts, at most 20 breach lines each) |
+| `attempts` | each attempt's start, duration, load summary, spoiled flag and signals, breaches with their kinds (up to three initial attempts plus twelve confirmation runs including spoiled retries, at most 20 breach lines each) |
 | `final` | the accepted attempt's runner report without its log, and its load summary |
 | `base` | base revision, its run id and scenario version, and its timing vector; `null` when none was comparable |
-| `confirmation` | the paired base and candidate timing vectors and their load, or `null` |
+| `confirmation` | the last complete confirmation pair and its load, or `null`; the reader reconstructs all paired ratios from adjacent clean base and candidate attempts |
 | `comparison` | regressions (metric, class, base, candidate, ratio, increase) and notes |
 | `verdict` | `pass`, `regression`, `failed` (a correctness or sufficiency breach) or `spoiled` (inconclusive after three attempts), with a one-line `detail` |
 | `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job |
@@ -274,14 +277,19 @@ reason in the right-hand column:
 | The envelope parses, is schema version 1 and is within size | "artifact evidence for `<sha>` is malformed: `<first field>`" |
 | `artifact.revision` and `artifact.image.revisionLabel` equal the revision, and `artifact.tree` equals the revision's tree in the mirror | "artifact evidence names `<revision>`/`<tree>`; the candidate is `<sha>`/`<tree>`" |
 | `scenario.version` is at least this release's minimum | "artifact evidence measured scenario `<n>`; this release accepts `<min>` or later" |
-| `verdict` is `pass` | the verdict's detail: the regressions, the failed checks, or "artifact measurement inconclusive: spoiled by outside load three times (`<signal>`); re-run the workflow" |
-| Recomputed here: `candidatePerformanceEvidence(final.report)` passes, the load rule finds `final` clean, and §5 against `base` and `confirmation` finds no regression | the recomputed reason; this release's rules win |
+| The producer recorded a pass, or a timing regression backed by raw measurements and a clean confirmation pair. The completed check and workflow attempt both report the corresponding conclusion. | A failed or spoiled measurement keeps the producer's reason. Inconsistent conclusions or missing evidence refuse deployment. |
+| Recomputed here: `candidatePerformanceEvidence(final.report)` passes, the load rule finds `final` clean, and §5 against the baseline and recorded pairs finds no regression | the recomputed reason; this release's rules win |
 
 The whole list runs at the start of `build-candidate`, before any image is
 built, so a missing or refused artifact costs no build. The adapter keeps the
 envelope it read in `state/deployments/artifact-evidence/`, keyed by the
 candidate's container identity. `verify-candidate` checks it again against the
-built candidate's digest, revision and tree. GitHub being unreachable or
+built candidate's digest, revision and tree. A historical timing-only refusal
+for a sub-doubling overrun can pass with its original confirmation pair.
+A perceptible doubling requires three clean pairs under §5. The stored
+envelope retains the producer's verdict and comparison. The deployment record includes the
+recomputed timing notes in `artifactPerformance.notes` and local paired timing
+notes in `localChecks.timing.notes`. GitHub being unreachable or
 rate-limited is "artifact evidence unavailable (`<cause>`, retry after
 `<time>`)".
 
@@ -344,10 +352,9 @@ container sees the live state directory.
 Budget inside the 600 s `verify-candidate` limit: the scenario's own limit was
 480 s, which left 120 s for every other part of the action. The rehearsal takes
 over 420 s of the scenario's share. Copying a 2 GB registry at 100 MB/s takes
-20 s; four boots of at most 90 s each take 360 s in the worst case, so a
-second pair is started only when the measured duration of the first pair fits
-the time left. A repeat that does not fit leaves the outcome inconclusive and
-retryable.
+20 s. Each boot has a 90 s limit. Before each further pair, the adapter
+checks that another pair of the observed duration fits the remaining budget.
+A repeat that does not fit leaves the outcome inconclusive and retryable.
 
 ## 4. Outside load: spoiled measurements
 
@@ -383,7 +390,8 @@ still read new reports.
 | `measurement` | too few writes, reads, builds, requests, rounds, calls, inputs, views or loop samples, a serving window under 75 s, a missing first build, browser or server-loop reading | refuse | measure again |
 
 A spoiled attempt never passes and is never compared for regressions. After
-three spoiled attempts in CI the verdict is `spoiled`. Locally, after two
+three spoiled initial attempts in CI the verdict is `spoiled`. Each confirmation
+pair has one retry if either member is spoiled. Locally, after two
 spoiled pairs, the deployment is refused as retryable (§7).
 
 Examples:
@@ -415,42 +423,33 @@ classes follow the usual response-time limits of 0.1 s, 1 s and 10 s (Nielsen,
 | transition | 5 s | each release activation and its event loop; successor ready; re-hosting every live worker; longest worker progress gap; the rehearsal's registry open, which includes migrating this install's history and is paid once, while the activation holds agents |
 
 A metric with candidate value `c` and base value `b` is **flagged** when
-`c − b ≥ Δ` and either `c ≥ 2b` or `c > L`. A flag blocks only when the
-confirmation run (CI) or the second pair (rehearsal) flags the same metric.
-Every other reading, an over-line reading included, is a note in the
-envelope or the deployment record and in the pull request where it matters.
-The rule never blocks below the latency rule's two conditions: the increase
-must be perceptible, and then it must double or cross the line a person feels.
+`c ≥ 2b` and `c − b ≥ Δ`. For each flagged metric, at least two of three
+clean pairs must meet both thresholds. This puts the median of the three
+candidate/base ratios at or above 2× and requires a perceptible increase in
+the same pairs. The comparison uses multiplication so a zero base still
+requires a perceptible increase. Absolute lines produce diagnostic warnings.
 
-Examples:
+- A board drawn in 18,412 ms against 16,886 ms exceeds its 10 s line by
+  8,412 ms. The 9% increase passes with a note.
+- An interaction rising from 100 to 200 ms meets both thresholds exactly.
+  Paired ratios of 2.0, 1.9 and 2.1 confirm it when both doublings are
+  perceptible. Ratios of 2.0, 1.9 and 1.8 leave a note.
+- A keyed write rising from 4 to 9 ms stays below the 100 ms step and passes.
+- Successor activation rising from 6 to 13 s meets the transition thresholds
+  even below its 15 s line.
 
-- Viewer event loop max while serving, base 180 ms, candidate 420 ms: +240 ms
-  and 2.3×. Flagged; the confirmation reads 200 and 410 ms, so it blocks.
-- First-boot event loop 1,032 ms against its 1,000 ms line (a refusal in
-  October, `docs/investigations/latency-overblocking.md`), base 900 ms:
-  +132 ms is under the 1 s step. Note.
-- Concurrent writer max 539.9 ms against 500 ms, base 480 ms: +60 ms. Note.
-  With a base of 300 ms it is +240 ms over the line: flagged, and it blocks
-  only if the confirmation repeats it.
-- Keyed write p95 from 4 ms to 9 ms: 2.25×, +5 ms. Note.
-- Successor activation from 6 s to 13 s: 2.2×, +7 s. Flagged although it is
-  under the 15 s line.
-- Browser board drawn 11.9 s, then 17.0 s (the RG2 pair in
-  `evidence/candidate-state-history.json`, different code, three CPUs): +5.1 s
-  and over 10 s. Flagged; the paired confirmation decides whether a person
-  will wait five more seconds.
-- Rehearsal on a 30,000-row install: registry open 0.4 s for the serving
-  release and 3.9 s for the candidate, which migrates. +3.5 s is under the
-  5 s step: note. First usable board 6.0 s against 13.0 s, then 6.5 s against
-  12.8 s on the repeat: blocks as small-machine degradation.
+CI compares with the nearest passing ancestor of the same scenario version
+and runner class (§1). Each fresh CI pair measures that base followed by the
+candidate. The local rehearsal uses the serving release and counts its first
+clean pair among the three. With no comparable base for a metric, its reading
+is a note. Several smaller increases can accumulate across releases. Their
+absolute-line warnings remain visible.
 
-Base rules. CI compares with the nearest passing ancestor of the same scenario
-version and runner class (§1). The rehearsal compares with the serving release
-on the same machine. With no comparable base, timings are notes. A metric the
-base lacks is a note. Regressions that each stay under twice their base can
-add up over many commits; the felt lines catch the sum once a person would
-feel it, and comparing against the release an install actually serves is in
-"Deferred".
+An incumbent applies the rules shipped in its own release. An earlier
+incumbent can still refuse new evidence under its previous thresholds or
+attempt limit. An updated incumbent accepts earlier passing envelopes when
+no current flag needs confirmation. A current flag with only one recorded
+pair requires fresh evidence for the exact revision.
 
 ## 6. Keeping the empty-registry class caught
 
@@ -739,7 +738,7 @@ measured by slice A's workflow.
 | Where the scenario runs | (a) hosted CI on every main tip and tag; (b) release tags only; (c) a self-hosted runner on an operator machine; (d) keep it per machine and quiet the serving release's workers (#4263, proposal 1) | (a). Installs update to main tips, so tags alone leave most deployable artifacts unmeasured. (c) spends the operator's CPU and puts a self-hosted runner on a public repository. (d) keeps a run per install, which the order removes |
 | Where the evidence lives | (a) a check run with the envelope in its text; (b) git notes pushed by CI; (c) an OCI artifact on the container registry; (d) a workflow artifact | (a). Installs already read check runs without a token and bind them to the Actions app; no ref races; visible on the commit. (b) races between concurrent writers. (c) needs a registry client in the adapter. (d) needs a token to download |
 | What binds evidence to the promoted image | (a) commit and tree, with the measured digest recorded; (b) promote the CI-built image by digest | (a), because installs build their own images. (b) changes the deploy model and is deferred |
-| The base | (a) the nearest passing ancestor, with a paired repeat when flagged; (b) always run base and candidate together; (c) the release each install serves | (a). (b) doubles CI for every artifact; the paired repeat buys the same protection against runner noise only when a flag needs it. (c) is deferred |
+| The base | (a) the nearest passing ancestor, with a paired repeat when flagged; (b) always run base and candidate together; (c) the release each install serves | (a). (b) doubles CI for every artifact; the three pairs measure runner noise only when a flag needs confirmation. (c) is deferred |
 | Small-machine degradation | (a) a paired real-state rehearsal before promotion; (b) one board read after promotion with rollback on failure; (c) absolute lines | (a). (b) turns every miss into a promotion and a rollback, a path #4241 shows is fragile. (c) is the over-blocking that `docs/investigations/latency-overblocking.md` counted |
 
 ## 12. Check against the requirement
@@ -750,7 +749,7 @@ measured by slice A's workflow.
 | Evidence bound to image digest and scenario version; missing or mismatched refuses with a clear reason | §2 |
 | Local checks: storage, readiness, handoff, one board read, rollback; four failure classes each checked locally and separately | §3 |
 | Spoiled measurements labelled, measured again; outside load never grants promotion or counts as a regression | §4 |
-| Twice the base or felt blocks; smaller misses are notes | §5 |
+| Confirmed perceptible doubling blocks; smaller misses are notes | §5 |
 | Empty-registry class still caught | §6 |
 | This document revised in the same change | this revision |
 | CPU-seconds per release before and after, repeated runs on recorded data | §9 |
