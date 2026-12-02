@@ -1,7 +1,7 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
-import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner } from "./merge-batch";
+import { report, git, MergeBatch, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
 import { batchView, cleanupBatchFixtures, FIXED_CARRY_TIME, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
@@ -167,18 +167,26 @@ test.each(["candidate privacy", "body privacy", "create", "edit", "reviews", "me
     if (boundary === "edit" && !preparedEdit && args[0] === "pr" && args[1] === "view" && args[2] === "99") {
       preparedEdit = true; f.seed("advance-edit.txt", "prepare edit"); return batchView(f, "SUCCESS", "BEHIND");
     }
-    if (!moved && boundary === "merge refusal" && isBatchMerge(args)) { advance(); throw new Error("strict protection refused stale main"); }
     const result = await f.batch.gh(args);
     if (!moved && ((args[0] === "pr" && args[1] === boundary) || (boundary === "reviews" && args[1]?.includes("/99/reviews?")))) advance();
     return result;
   };
   const run: CommandRunner = async (cwd, args, env) => {
+    if (args[0] === "gh") {
+      const request = args.slice(1);
+      if (!moved && boundary === "merge refusal" && isBatchMerge(request)) {
+        expect(request).toContain("--include");
+        advance();
+        return { code: 1, output: "HTTP/2.0 405 Method Not Allowed\r\n\r\n" };
+      }
+      return { code: 0, output: await gh(request) };
+    }
     const result = await f.batch.run(cwd, args, env);
     if (!moved && args[3] === "scripts/privacy-publication-gate.ts" && ((boundary === "candidate privacy" && args.includes("--check-commits"))
       || (boundary === "body privacy" && args.includes("--paths")))) advance();
     return result;
   };
-  const state = await restartBatch(f, gh, run).land();
+  const state = await new MergeBatch(f.repo, f.batch.stateFile, run, undefined, async () => {}, () => FIXED_CARRY_TIME).land();
   expect(moved).toBeTrue(); expect(state.refreshes).toBe(0);
   const carries = state.gated!.carried!;
   expect(carries.at(-1)!.main).toBe(state.base);

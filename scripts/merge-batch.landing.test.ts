@@ -145,6 +145,43 @@ test("same-name red check from another App cannot identify a member", async () =
   expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
 });
 
+test("main moving at the merge boundary republishes and lands once with the PR's original base OID", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  const built = await f.batch.build(`12@${head}`);
+  let newMain: string | undefined;
+  const gh = async (args: string[]) => {
+    if (!newMain && args.some(arg => arg.startsWith("query=query LandingSnapshot("))) {
+      expect(f.batch.read().published).toBe(built.tip);
+      f.seed("advance.txt", "main moved");
+      newMain = git(f.repo, ["rev-parse", "origin/main"]);
+    }
+    return f.batch.gh(args);
+  };
+  const landed = await restartBatch(f, gh).land();
+  expect(landed.base).toBe(newMain!);
+  expect(landed.published).toBe(landed.tip);
+  expect(landed.tip).not.toBe(built.tip);
+  expect(f.calls.filter(args => args[1] === "edit")).toHaveLength(1);
+  const writes = f.calls.filter(isBatchMerge);
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toContain(`sha=${landed.tip}`);
+  expect(landed.rows[0]!.detail).toBe("closed");
+});
+
+test("an unreadable main ref at the merge boundary leaves the batch open", async () => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`);
+  const gh = async (args: string[]) => {
+    const result = await f.batch.gh(args);
+    return args.some(arg => arg.startsWith("query=query LandingSnapshot("))
+      ? JSON.stringify({ ...JSON.parse(result), main: null }) : result;
+  };
+  await expect(restartBatch(f, gh).land()).rejects.toThrow("Cannot verify main");
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
+});
+
 test("retargeting the batch PR during member review leaves both branches untouched", async () => {
   const f = landingFixture();
   const head = f.addPr(12, "a.txt", "healthy");
@@ -259,6 +296,41 @@ test("a successful merge with a lost response recovers receipts without rebuildi
   expect(state.rows[0]!.status).toBe("merged");
   expect((await f.batch.land()).rows[0]!.detail).toBe("closed");
   expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+});
+
+test.each(["connection reset", "HTTP/2.0 502 Bad Gateway"])("a delayed merge after %s recovers each original with one write", async diagnostic => {
+  const f = landingFixture();
+  const a = f.addPr(12, "a.txt", "first"), b = f.addPr(13, "b.txt", "second");
+  const built = await f.batch.build(`12@${a},13@${b}`);
+  const writes: string[][] = [];
+  const run: CommandRunner = async (cwd, args, env) => {
+    if (args[0] !== "gh") return f.batch.run(cwd, args, env);
+    const request = args.slice(1);
+    if (isBatchMerge(request)) {
+      writes.push(request);
+      return { code: 1, output: diagnostic };
+    }
+    return { code: 0, output: await f.batch.gh(request) };
+  };
+  const resume = () => new MergeBatch(f.repo, f.batch.stateFile, run).land();
+  await expect(resume()).rejects.toThrow("Merge outcome unknown");
+  expect(f.batch.read().mergeIntent).toBe(built.tip);
+  await expect(resume()).rejects.toThrow("Recorded merge attempt is still open");
+  expect(f.batch.read().mergeIntent).toBe(built.tip);
+  expect(f.calls.some(args => args[1] === "close")).toBeFalse();
+
+  // The forge now applies the request whose client already disconnected.
+  await f.batch.gh(writes[0]!);
+  const mergedTip = git(f.repo, ["rev-parse", "origin/main"]);
+  const landed = await resume();
+  expect(writes).toHaveLength(1);
+  expect(landed.tip).toBe(built.tip);
+  expect(landed.base).toBe(built.base);
+  expect(landed.landPolls).toBe(1);
+  expect(landed.rows.map(row => [row.status, row.commit])).toEqual([
+    ["merged", git(f.repo, ["rev-parse", `${mergedTip}^`])], ["merged", mergedTip],
+  ]);
+  expect(f.calls.filter(args => args[1] === "close").map(args => args[2])).toEqual(["12", "13"]);
 });
 
 test("a red required check names a member only on its reviewed head, then rebuilds and waits for the remainder", async () => {

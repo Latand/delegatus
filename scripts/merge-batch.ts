@@ -470,9 +470,12 @@ const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeS
 
 type LandingPull = Pick<PrView, "number" | "state" | "baseRefName" | "headRefName" | "headRefOid" | "isDraft">;
 type LandingSnapshot = {
-  batch: LandingPull & { baseRefOid: string; mergeCommit: { oid: string } | null };
+  main: string;
+  batch: LandingPull & { mergeCommit: { oid: string } | null };
   members: { reviewed: BatchRow; current: LandingPull }[];
 };
+
+class MergeRefused extends Error {}
 
 /** Mirrors the engine's human-review rule without importing its state graph.
  * The paginated endpoint emits reviews in chronological order. */
@@ -502,6 +505,10 @@ export class MergeBatch {
     readonly now: () => string = () => new Date().toISOString()) {
     this.gh = gh ?? (async (args) => {
       const result = await this.run(repo, ["gh", ...args]);
+      if (result.code && args.includes("--include")) {
+        const status = /^HTTP\/\d+(?:\.\d+)? (403|404|405|409|422)\b/.exec(result.output)?.[1];
+        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})`);
+      }
       if (result.code) throw new Error("GitHub command failed; no merge verdict can be established");
       return result.output.trim();
     });
@@ -1390,12 +1397,17 @@ export class MergeBatch {
     const fields = "number state isDraft baseRefName headRefName headRefOid";
     const members = clean.map(row => `p${row.number}: pullRequest(number:${row.number}) { ${fields} }`);
     const query = `query LandingSnapshot($owner:String!,$name:String!) { repository(owner:$owner,name:$name) {
-      batch: pullRequest(number:${state.batch!.number}) { ${fields} baseRefOid mergeCommit { oid } }
+      main: ref(qualifiedName:"refs/heads/main") { target { oid } }
+      batch: pullRequest(number:${state.batch!.number}) { ${fields} mergeCommit { oid } }
       ${members.join("\n")} } }`;
     const response = JSON.parse(await this.gh(["api", "graphql", "--hostname", "github.com", "-f", `owner=${owner}`, "-f", `name=${name}`,
-      "-f", `query=${query}`, "--jq", ".data.repository"])) as Record<string, LandingPull> & { batch: LandingSnapshot["batch"] };
+      "-f", `query=${query}`, "--jq", ".data.repository"])) as Record<`p${number}`, LandingPull> & {
+        batch: LandingSnapshot["batch"]; main: { target: { oid: string } } | null;
+      };
     if (response?.batch?.number !== state.batch!.number) throw new Error("Cannot verify batch PR at merge boundary");
-    return { batch: response.batch, members: clean.map(reviewed => {
+    const main = response.main?.target?.oid;
+    if (!main || !/^[a-f0-9]{40}$/.test(main)) throw new Error("Cannot verify main at merge boundary");
+    return { main, batch: response.batch, members: clean.map(reviewed => {
       const current = response[`p${reviewed.number}`];
       if (current?.number !== reviewed.number || !/^[a-f0-9]{40}$/.test(current.headRefOid)) {
         throw new Error(`Cannot verify member #${reviewed.number} at merge boundary`);
@@ -1420,8 +1432,7 @@ export class MergeBatch {
       if (snapshot.batch.state !== "OPEN" || snapshot.batch.baseRefName !== "main" || snapshot.batch.headRefOid !== state.tip) {
         throw new Error("Recorded merge attempt has an unexpected PR state, destination or head. Inspect the batch PR.");
       }
-      delete state.mergeIntent;
-      this.save(state);
+      throw new Error("Recorded merge attempt is still open. Inspect the batch PR and resume land after GitHub confirms the merge.");
     }
     const protection = JSON.parse(await this.gh(["api", `repos/${repository}/branches/main/protection`])) as {
       required_status_checks?: { strict?: boolean; contexts?: string[]; checks?: { context: string; app_id?: number | null }[] };
@@ -1506,7 +1517,7 @@ export class MergeBatch {
           || before.batch.headRefName !== state.branch || before.batch.headRefOid !== state.tip) {
           throw new Error("Batch destination or head changed at merge boundary; nothing merged");
         }
-        if (before.batch.baseRefOid !== state.base || before.members.some(({ reviewed, current }) => current.state !== "OPEN"
+        if (before.main !== state.base || before.members.some(({ reviewed, current }) => current.state !== "OPEN"
           || current.isDraft || current.baseRefName !== "main" || current.headRefName !== reviewed.view.headRefName || current.headRefOid !== reviewed.head)) {
           if (await this.refresh(state)) continue;
           throw new Error("Base or member changed at merge boundary; nothing merged");
@@ -1517,13 +1528,19 @@ export class MergeBatch {
         state.mergeIntent = state.tip; this.save(state);
         try {
           await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",
-            "-X", "PUT", "-f", "merge_method=rebase", "-f", `sha=${state.tip}`]);
+            "--include", "-X", "PUT", "-f", "merge_method=rebase", "-f", `sha=${state.tip}`]);
         } catch (error) {
+          // A definitive refusal survives even if the following read fails.
+          if (error instanceof MergeRefused) {
+            delete state.mergeIntent;
+            this.save(state);
+          }
           const outcome = await this.landingSnapshot(state, repository);
           if (outcome.batch.state === "MERGED") return this.recordLanding(state, outcome);
+          if (!(error instanceof MergeRefused)) {
+            throw new Error("Merge outcome unknown. Resume land to reconcile the recorded attempt.", { cause: error });
+          }
           if (outcome.batch.state !== "OPEN" || outcome.batch.baseRefName !== "main" || outcome.batch.headRefOid !== state.tip) throw error;
-          delete state.mergeIntent;
-          this.save(state);
           if (await this.refresh(state)) continue;
           throw error;
         }

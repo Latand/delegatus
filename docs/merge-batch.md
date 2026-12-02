@@ -75,13 +75,22 @@ approves or dismisses it. Comments and pending reviews leave it standing.
 A member with an outstanding human request returns to its lane, and the
 script rebuilds the remainder. An outstanding human request on the batch PR,
 unreadable reviews or unverified App installation authority stop the merge.
-Immediately before the write, one GitHub query reads the batch destination,
-base SHA, head and all included member PRs. The script sends a rebase merge
-request for that PR with the verified batch SHA. GitHub enforces the batch SHA
+Immediately before the write, one GitHub query reads the current tip of
+`refs/heads/main`, the batch PR's destination and head, and all included member
+PRs. If main has advanced, the batch refreshes and the new tip needs fresh
+hosted checks. The script requests a rebase merge for that PR with the
+verified batch SHA. GitHub enforces the batch SHA
 at the write. A concurrent retarget can still land the patch on another branch,
 and a concurrent member push can still land the previously reviewed patch.
 The merge endpoint has no precondition for either value.
 [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+
+If the merge reply is lost and GitHub still shows the PR as open, the run
+retains the attempted SHA. Resume `land` after GitHub reports the merge.
+While the outcome is unknown, each resume reads the PR and leaves the batch
+and its originals in place. If the PR stays open indefinitely, reconcile the
+attempt with GitHub before starting a fresh batch. A definitive HTTP refusal
+allows the same run to try again.
 
 After the write, including recovery from a lost reply, the script reads the
 merged destination, batch head, merge commit and member heads together. A

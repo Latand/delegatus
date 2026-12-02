@@ -91,6 +91,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     installationResponse: "example/fixture",
     committerName: "Forge Automation", committerEmail: ["noreply", "forge.example.invalid"].join("@") };
   let merged = false, mergedTip = "", reds = 0, refreshes = 0, batchBase = "main";
+  let baseAtCreation: string | undefined;
   let batchChecks: Record<string, unknown>[] = [];
   const commands: string[][] = [];
   const defaultRun: CommandRunner = async (_cwd, args, env) => {
@@ -113,9 +114,14 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
       expect(args).toContain("owner=example");
       expect(args).toContain("name=fixture");
       const state = JSON.parse(readFileSync(stateFile, "utf8"));
-      return JSON.stringify({ batch: { number: 99, state: merged ? "MERGED" : "OPEN", isDraft: false, baseRefName: batchBase,
-        baseRefOid: git(f.repo, ["rev-parse", `refs/remotes/origin/${batchBase}`]), headRefName: state.branch, headRefOid: state.tip,
-        mergeCommit: merged ? { oid: mergedTip } : null },
+      const main = git(f.repo, ["rev-parse", "origin/main"]);
+      return JSON.stringify({
+        main: snapshot.includes('ref(qualifiedName:"refs/heads/main")') ? { target: { oid: main } } : null,
+        batch: {
+          number: 99, state: merged ? "MERGED" : "OPEN", isDraft: false, baseRefName: batchBase,
+          baseRefOid: baseAtCreation, headRefName: state.branch, headRefOid: state.tip,
+          mergeCommit: merged ? { oid: mergedTip } : null,
+        },
         ...Object.fromEntries([...snapshot.matchAll(/p(\d+): pullRequest\(number:(\d+)\)/g)].map(([, alias, number]) =>
           [`p${alias}`, f.views.get(Number(number))])) });
     }
@@ -148,6 +154,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
     if (args[0] === "api" && args[1]!.includes("/pulls/") && !isBatchMerge(args)) return "https://github.com/example/fixture.git";
     if (args[0] === "pr" && args[1] === "view" && Number(args[2]) !== 99) return f.gh(args);
     if (args[0] === "pr" && args[1] === "create") {
+      baseAtCreation = git(f.repo, ["rev-parse", "origin/main"]);
       const body = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
       for (const row of batch.rows.filter((row: { status: string }) => row.status === "clean")) {
         for (const issue of row.view.closingIssuesReferences) expect(body).toContain(`Closes #${issue.number}`);
