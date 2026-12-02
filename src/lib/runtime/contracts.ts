@@ -1048,7 +1048,34 @@ export interface ViewerDeploymentOwner {
   startIdentity: string | null;
 }
 
+/** Native checkout recovery is observed independently of release health. */
+export interface DeploymentWorkItem {
+  conversationId: string | null;
+  hostKey: string | null;
+  stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
+  owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
+  state: "recovered" | "owed" | "given_up";
+  reason: string;
+}
+
+export interface DeploymentWorkVerdict {
+  noRestart?: true;
+  state: "observing" | "recovered" | "needs_decision";
+  cutAt: string;
+  deadlineAt: string;
+  settledAt: string | null;
+  recovered: number;
+  owed: number;
+  givenUp: number;
+  inventoryError?: string;
+  /** A bounded sample, with unresolved identities first. */
+  items: DeploymentWorkItem[];
+  /** Relative to the installation state directory. */
+  inventory: string;
+}
+
 export interface ViewerDeploymentStatus {
+  protectedWork?: DeploymentWorkVerdict;
   /** Live adapter observation; does not authorize readiness or terminal state. */
   servingProgress?: string;
   /** Request keys that joined this deployment while it was already active. */
@@ -1106,6 +1133,7 @@ export interface ViewerDeploymentListOptions {
 }
 
 export interface ViewerDeploymentSummary {
+  protectedWork?: DeploymentWorkVerdict;
   deploymentId: string;
   phase: ViewerDeploymentPhase;
   sha: string;
@@ -1175,6 +1203,7 @@ export function viewerDeploymentSummary(row: ViewerDeploymentStatus): ViewerDepl
   return { deploymentId: row.deploymentId, phase: row.phase, sha: row.revision, terminal: row.terminal,
     startedAt: row.createdAt ?? null, finishedAt: row.terminal ? row.updatedAt ?? null : null,
     error: compactViewerDeploymentError(row.error),
+    ...(row.protectedWork ? { protectedWork: row.protectedWork } : {}),
     ...(row.servingProgress ? { servingProgress: compactViewerDeploymentError(row.servingProgress)! } : {}) };
 }
 

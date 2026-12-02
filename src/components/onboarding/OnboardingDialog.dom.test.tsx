@@ -246,6 +246,65 @@ test("a saved role memory cap survives model and engine edits and the bulk move,
   }
 });
 
+/* The operator's case (2026-12-02): the accounts read took five seconds, and while it was out the mapping said Codex
+   was not connected and offered to move its roles. While the read is out, and after it fails, nothing is blamed and
+   nothing is offered; the answer, with every Codex account signed in, warns about nothing either. */
+test("the mapping blames no engine while the accounts read is out or after it failed, and the answer warns about nothing", async () => {
+  const { mergeRoleDefinitions } = await import("@/lib/roles/store");
+  const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
+  expect(roles.some((role) => role.config.engine === "codex")).toBe(true);
+  rolesBody = { roles };
+  agyBody = AGY_MISSING;
+  /* One held answer serves every read of it: the two engine stores and the guide's command check. */
+  const reusable = (body: unknown) => { const response = new Response("{}"); response.json = async () => body; return response; };
+  let land!: (response: Response) => void;
+  answerAccounts(new Promise<Response>((resolve) => { land = resolve; }));
+  requests.length = 0;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  /* Antigravity's `agy` is missing here, a confirmed absence that keeps its own dot; Claude and Codex are what the read holds. */
+  const blamed = () => ["[data-mapping-banner]", "[data-mapping-blocked]", "[data-mapping-connect]", "[data-engine-segment='codex'] [data-engine-state-dot]", "[data-engine-segment='claude'] [data-engine-state-dot]", "[data-mapping-neither]"].filter((selector) => host.querySelector(selector));
+  try {
+    flushSync(() => root.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
+    await until(() => Boolean(host.querySelector("[data-mapping-row='reviewer']")));
+    expect(host.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts")).toBe("loading");
+    expect(blamed()).toEqual([]);
+    expect(host.textContent).not.toContain("is not connected");
+    const signedIn = (id: string) => ({ id, label: id, kind: "managed", authPresent: true, loginPending: false, loginState: "idle", deviceAuth: null, limits: { state: "stale", session: { usedPercent: 100 }, weekly: { usedPercent: 99 } } });
+    land(reusable({ claude: { active: "a", cli: "found", accounts: [signedIn("a")] }, codex: { active: "a", cli: "found", accounts: ["a", "b", "c", "d"].map(signedIn) } }));
+    await until(() => !host.querySelector("[data-mapping-accounts]"));
+    /* Claude and Codex are signed in; only Antigravity, whose `agy` is missing, is confirmed absent, and no shipped row runs on it. */
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+    expect(host.querySelector("[data-mapping-neither]")).toBeNull();
+    expect(host.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(host.querySelector("[data-mapping-row='reviewer'] [data-engine-segment='codex'] [data-engine-state-dot]")).toBeNull();
+    expect(requests.some((request) => request.method === "PUT")).toBe(false);
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+  /* A read that fails: one line with a retry, and still nothing blamed or moved. */
+  answerAccounts(Promise.resolve(new Response("{}", { status: 503 })));
+  const failedHost = document.createElement("div");
+  document.body.appendChild(failedHost);
+  const failedRoot = createRoot(failedHost);
+  try {
+    flushSync(() => failedRoot.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
+    await until(() => failedHost.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts") === "failed");
+    expect(failedHost.querySelector("[data-mapping-banner]")).toBeNull();
+    expect(failedHost.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(failedHost.querySelector("[data-mapping-accounts-retry]")?.textContent).toBe("Try again");
+    expect(requests.some((request) => request.method === "PUT")).toBe(false);
+  } finally {
+    flushSync(() => failedRoot.unmount());
+    failedHost.remove();
+    rolesBody = { roles: [] };
+    agyBody = null;
+    answerAccounts({ claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } });
+  }
+});
+
 /* Visual judgement runs on Claude, never Codex: its row offers no Codex segment
    to click, and with Claude out the banner moves every other Claude row, the
    orchestrator's own among them (docs/design/onboarding-v2.md §5). */
@@ -2144,7 +2203,35 @@ async function openMappingOnAntigravity() {
   return { host, done: () => { flushSync(() => root.unmount()); host.remove(); agyBody = null; rolesBody = { roles: [] }; } };
 }
 
-test("Antigravity is not connected just because the accounts read has no section for it", async () => {
+test("Antigravity is not connected just because the accounts read has no section for it, and an answer that says nothing of it blames it for nothing", async () => {
+  const { host, done } = await openMappingOnAntigravity();
+  try {
+    /* Neither read names `agy` or its sign-in: the engine is not known yet. It is not connected, and nothing claims it is not. */
+    await until(() => host.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts") === "failed");
+    const row = host.querySelector("[data-mapping-row='builder']")!;
+    expect(row.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(row.querySelector("[data-mapping-connect]")).toBeNull();
+    expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
+    expect(row.querySelector("[data-mapping-headroom]")).toBeNull();
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+    /* The same answer with its section: `agy` found and no sign-in recorded. No check has answered, and a launch counts
+       that record as signed in, so nothing is confirmed absent: no row is blocked, no dot and no banner, after the
+       mapping's one automatic check has also come back without an answer. */
+    requests.length = 0;
+    agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] };
+    flushSync(() => (host.querySelector("[data-mapping-accounts-retry]") as HTMLElement).click());
+    await until(() => requests.some((request) => request.url.includes("/api/accounts/antigravity") && request.method === "POST") && !host.querySelector("[data-mapping-accounts]"));
+    expect(row.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(row.querySelector("[data-mapping-connect]")).toBeNull();
+    expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  } finally {
+    done();
+  }
+});
+
+test("an Antigravity recorded signed out is not connected, with its dot and Sign in", async () => {
+  agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "signed_out", plan: null, checkedAt: null, authPresent: false }] };
   const { host, done } = await openMappingOnAntigravity();
   try {
     await until(() => Boolean(host.querySelector("[data-mapping-row='builder'] [data-mapping-connect=antigravity]")));

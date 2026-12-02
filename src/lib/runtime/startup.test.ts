@@ -7843,3 +7843,21 @@ test("a replaced transcript cannot prove that its predecessor turn survived star
     expect(viewer.attempts).toEqual([]);
   } finally { await viewer.close(); }
 });
+
+test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s generation recognized by startup", async status => {
+  setSystemTime(Date.parse("2026-11-17T13:00:00Z"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-deploy-cut-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const sessionId = ["f7000000", "0000", "4000", "8000", "000000000001"].join("-");
+  const active = addStructuredRestartConversation(registry, directory, { engine: "claude",
+    sessionId, status, turn: "busy", activeTurnRef: "released-turn", transcriptRecords: recentClaudeRecords("tool-call") });
+  addStructuredRestartConversation(registry, directory, { engine: "claude", sessionId: sessionId.slice(0, -1) + "2",
+    status: "dead", turn: "terminal", transcriptRecords: recentClaudeRecords("end-turn") });
+  const viewer = restartCutStartup(registry, directory);
+  try {
+    expect(registry.deploymentHostTurns().map(row => row.conversationId)).toEqual([active.conversation.id]);
+    await viewer.boot();
+    expect(viewer.cuts()).toMatchObject([{ conversationId: active.conversation.id, hostKey: `claude:${sessionId}`,
+      turnRef: "released-turn", reason: "viewer-restart" }]);
+  } finally { await viewer.close(); registry.close(); }
+});

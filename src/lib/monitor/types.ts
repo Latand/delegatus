@@ -578,6 +578,7 @@ export interface SeatTickPipelineInput {
  * host accepts it, and the gather joins the two.
  */
 export interface SeatTickDeployInput {
+  workNotice?: string;
   deploymentId: string;
   /** The terminal phase: succeeded, rolled-back or failed. */
   phase: string;
