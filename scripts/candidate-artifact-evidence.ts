@@ -288,9 +288,16 @@ function producerFromEnvironment(): CandidateArtifactProducer {
   };
 }
 
-async function publish(repository: string, token: string, evidence: CandidateArtifactEvidence, text: string): Promise<void> {
+export function canReuseCandidateArtifact(event: CandidateArtifactProducer["event"], existing: CandidateArtifactVerdict): boolean {
+  return existing.state === "pass" && (event === "push"
+    || (event === "workflow_dispatch" && existing.evidence.verdict === "pass"));
+}
+
+export async function publishCandidateArtifact(
+  repository: string, token: string, evidence: CandidateArtifactEvidence, text: string, fetcher: typeof fetch = fetch,
+): Promise<void> {
   const conclusion = evidence.verdict === "pass" ? "success" : "failure";
-  await candidateArtifactGitHub(fetch, repository, "/check-runs", token, {
+  await candidateArtifactGitHub(fetcher, repository, "/check-runs", token, {
     name: CANDIDATE_ARTIFACT_CHECK,
     head_sha: evidence.artifact.revision,
     external_id: candidateArtifactExternalId(evidence.producer),
@@ -313,7 +320,7 @@ async function main(): Promise<void> {
     if (producer.event === "push" && requested !== await git("rev-parse", "HEAD")) throw new Error("push artifact must match the checked-out commit");
   }
   const read = (target: CandidateArtifactBinding) => readCandidateArtifactEvidence(repository, target, fetch, { token, pendingLookup: false });
-  if (producer.event !== "pull_request" && (await read(binding)).state === "pass") {
+  if (producer.event !== "pull_request" && canReuseCandidateArtifact(producer.event, await read(binding))) {
     console.log("Passing evidence already exists for this artifact.");
     return;
   }
@@ -364,7 +371,7 @@ async function main(): Promise<void> {
   const roundtrip = candidateArtifactVerdict(parseCandidateArtifactEvidence(text), binding);
   if (evidence.verdict === "pass" && roundtrip.state !== "pass") throw new Error(roundtrip.detail);
   writeFileSync(path.join(output, "evidence.json"), text + "\n");
-  if (producer.event !== "pull_request" && token) await publish(repository, token, evidence, text);
+  if (producer.event !== "pull_request" && token) await publishCandidateArtifact(repository, token, evidence, text);
   console.log(`${evidence.detail}\nRunner CPU-seconds: ${evidence.cpu.runnerSeconds.toFixed(2)}`);
   if (evidence.verdict !== "pass") process.exitCode = 1;
 }

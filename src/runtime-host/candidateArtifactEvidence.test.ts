@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { binding, clean, passingArtifact, passingReport } from "./fixtures/candidateArtifactEvidence";
+import { binding, clean, passingArtifact, passingReport, publishedBoardRegression } from "./fixtures/candidateArtifactEvidence";
 import {
   CANDIDATE_ARTIFACT_CHECK, CANDIDATE_ARTIFACT_LIMIT, CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactExternalId, candidateArtifactGitHub,
   candidateArtifactVerdict, expectedCandidateArtifactRepository, parseCandidateArtifactEvidence, readCandidateArtifactEvidence,
@@ -65,32 +65,6 @@ function api(evidence: CandidateArtifactEvidence, workflow: object, checkConclus
 
 const successfulRun = { id: 31, run_attempt: 2, head_branch: "main", head_sha: binding.revision,
   path: CANDIDATE_ARTIFACT_WORKFLOW, event: "push", status: "completed", conclusion: "success" };
-
-function publishedBoardRegression(candidate = 18_412, repeat = 19_103, pairs = 1) {
-  const evidence = passingArtifact();
-  const metric = "browser board drawn";
-  const base = 16_886;
-  const initial = evidence.attempts[0]!;
-  evidence.final!.report.measurements!.browser!.readyMaxMs = candidate;
-  initial.timings![metric] = candidate;
-  evidence.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: evidence.scenario.version,
-    timings: { ...initial.timings, [metric]: base } };
-  evidence.confirmation = {
-    base: { timings: { ...initial.timings, [metric]: 17_445 }, load: clean },
-    candidate: { timings: { ...initial.timings, [metric]: repeat }, load: clean },
-  };
-  for (let index = 0; index < pairs; index++) {
-    evidence.attempts.push(
-      { ...initial, phase: "confirmation-base", ...evidence.confirmation.base },
-      { ...initial, phase: "confirmation-candidate", ...evidence.confirmation.candidate },
-    );
-    evidence.cpu.containerSeconds.push(initial.cpu, initial.cpu);
-  }
-  evidence.verdict = "regression";
-  evidence.comparison.regressions = [{ metric, class: "wait", base, candidate, ratio: candidate / base, increase: candidate - base }];
-  evidence.detail = `confirmed artifact regression: ${metric} ${candidate}ms against ${base}ms`;
-  return evidence;
-}
 
 const failedRun = { ...successfulRun, conclusion: "failure" };
 

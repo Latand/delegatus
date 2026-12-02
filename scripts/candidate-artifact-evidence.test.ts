@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { binding, clean, passingArtifact, passingReport } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
-import { measureCandidateArtifact, nearestCandidateArtifactBase, type Measurement } from "./candidate-artifact-evidence";
-import { candidateArtifactVerdict, parseCandidateArtifactEvidence, type CandidateArtifactEvidence } from "../src/runtime-host/candidateArtifactEvidence";
+import { binding, clean, passingArtifact, passingReport, publishedBoardRegression } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
+import { canReuseCandidateArtifact, measureCandidateArtifact, nearestCandidateArtifactBase, publishCandidateArtifact, type Measurement } from "./candidate-artifact-evidence";
+import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactVerdict, parseCandidateArtifactEvidence, type CandidateArtifactEvidence } from "../src/runtime-host/candidateArtifactEvidence";
 
 const image = passingArtifact().artifact.image;
 const baseImage = { ...image, revisionLabel: "c".repeat(40) };
@@ -12,6 +12,45 @@ const base = {
   revision: baseImage.revisionLabel, scenarioVersion: 1, runId: 3,
   timings: { "Viewer event-loop delay max": 180 },
 };
+
+test("an explicit dispatch remeasures a published 9% regression that the reader accepts", () => {
+  const published = publishedBoardRegression();
+  const existing = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(published)), binding);
+  expect(existing).toMatchObject({ state: "pass", evidence: { verdict: "regression" } });
+  expect(canReuseCandidateArtifact("workflow_dispatch", existing)).toBe(false);
+  expect(canReuseCandidateArtifact("push", existing)).toBe(true);
+});
+
+test("a fresh passing dispatch measurement publishes a successful check for the requested revision", async () => {
+  const measured = await measureCandidateArtifact(image, {
+    run: async () => reading(), base: async () => null, buildBase: async () => { throw new Error("unexpected confirmation"); },
+  });
+  const evidence = { ...passingArtifact(), ...measured };
+  evidence.producer = { ...evidence.producer, event: "workflow_dispatch", runId: 32, runAttempt: 1 };
+  const requests: Request[] = [];
+  const fetcher = (async (url: string, init: RequestInit) => {
+    requests.push(new Request(url, init));
+    return Response.json({});
+  }) as typeof fetch;
+  await publishCandidateArtifact("example/repo", "fixture", evidence, JSON.stringify(evidence), fetcher);
+  expect(requests).toHaveLength(1);
+  const request = requests[0]!;
+  expect(request.method).toBe("POST");
+  expect(new URL(request.url).pathname).toBe("/repos/example/repo/check-runs");
+  const check = await request.json() as { output: { text: string } };
+  expect(check).toMatchObject({
+    name: CANDIDATE_ARTIFACT_CHECK, head_sha: binding.revision, external_id: "candidate-performance:32:1",
+    status: "completed", conclusion: "success",
+  });
+  const published = parseCandidateArtifactEvidence(check.output.text);
+  expect(published).toEqual(evidence);
+  expect(candidateArtifactVerdict(published, binding).state).toBe("pass");
+});
+
+test("an explicit dispatch reuses a validated producer pass", () => {
+  const existing = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(passingArtifact())), binding);
+  expect(canReuseCandidateArtifact("workflow_dispatch", existing)).toBe(true);
+});
 
 test("a spoiled deadline is repeated and every attempt retains its CPU", async () => {
   const noisy = passingReport({ ...clean, stealPercent: 14, containerCpuSeconds: 99 });
