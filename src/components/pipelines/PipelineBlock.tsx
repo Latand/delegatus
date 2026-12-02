@@ -42,7 +42,7 @@ import {
   blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { currentLaunchMemoryWait, currentProviderWait } from "@/lib/pipelines/stageChip";
 import { laneState } from "@/components/kanban/cardState";
 import { attachPipelineCreationLink, dismissPipelineCreation, retryPipelineCreationRead, type CreationCard } from "@/hooks/useFiles";
 
@@ -658,8 +658,10 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const moved = pipelineMovedAtMs(pipeline);
   const selected = props.selected ?? NO_STAGES;
   const title = pipelineTitle(t, pipeline);
-  const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const progress = providerReason ?? pipelineProgress(t, summary, nameOf);
+  const memoryWait = currentLaunchMemoryWait(pipeline);
+  const resourceReason = memoryWait || currentProviderWait(pipeline)?.condition.kind === "transient"
+    ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
+  const progress = resourceReason ?? pipelineProgress(t, summary, nameOf);
   const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
@@ -669,7 +671,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
     "data-needs": owner === "you" ? "1" : undefined,
     "data-seat-stop": seatStop ? "1" : undefined,
     /* A stop nobody is asked about (an automatic retry, a cleared wait) waits in grey. */
-    "data-stop-waits": (needs || currentProviderWait(pipeline) || laneMergeWord(pipeline) === "stopped") && owner === "waiting" ? "1" : undefined,
+    "data-stop-waits": (needs || memoryWait || currentProviderWait(pipeline) || laneMergeWord(pipeline) === "stopped") && owner === "waiting" ? "1" : undefined,
   };
 
   if (density === "card") {
@@ -790,7 +792,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
      menu of its own keeps its head row; at 390 px the chain, the age and a
      44 px ⋯ do not fit one line. */
   const chainHead = !showTitle && !props.onMenu;
-  const laneReason = !managed && !answers ? providerReason ?? (pipeline.state === "provisioning" ? pipelineReason(t, pipeline, nameOf, nowMs) : null) : null;
+  const laneReason = !managed && !answers ? resourceReason ?? (pipeline.state === "provisioning" ? pipelineReason(t, pipeline, nameOf, nowMs) : null) : null;
   return (
     <div className="pblock" role="group" aria-label={t("kanban.pipelineAria", { title, progress })} {...root} data-managed={managed ? "" : undefined}>
       {chainHead ? null : (
@@ -855,7 +857,7 @@ export function PipelineStateLine({ summary, nowMs }: { summary: KanbanPipeline;
     pipelineEnded(pipeline) ? null : position.charAt(0).toLocaleLowerCase() + position.slice(1),
     moved === null ? null : humanizeDuration(blockAgeSeconds((nowMs - moved) / 1000)),
   ].filter((part): part is string => Boolean(part));
-  const waiting = pipeline.state === "running" && Boolean(currentProviderWait(pipeline));
+  const waiting = pipeline.state === "running" && Boolean(currentLaunchMemoryWait(pipeline) || currentProviderWait(pipeline));
   const head = (
     <>
       <span className="pstate-word" data-pstate={waiting ? "waiting" : pipeline.state}>{waiting ? t("pipelinePresentation.waiting") : pipelineStateLabel(t, pipeline.state)}</span>
@@ -957,7 +959,8 @@ function ScreenBlock(props: PipelineBlockProps & {
     const report = (pipeline.stageReports ?? []).filter((entry) => entry.stageId === chip.stage.id).at(-1) ?? null;
     if (report && (!attempt || report.attempt === attempt.n)) return <StageReportLine pipeline={pipeline} entry={report} names={names} shown={ANSWER_FINDINGS} />;
     if (!attempt) return null;
-    if (pipeline.cursor?.stageId === chip.stage.id && currentProviderWait(pipeline)?.condition.kind === "transient") {
+    if (pipeline.cursor?.stageId === chip.stage.id
+      && (currentLaunchMemoryWait(pipeline) || currentProviderWait(pipeline)?.condition.kind === "transient")) {
       return <p className="stage-report" data-stage-now={chip.stage.id}>{pipelineReason(t, pipeline, nameOf, nowMs)}</p>;
     }
     const live = ATTEMPT_LIVE.has(attempt.state);

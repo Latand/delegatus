@@ -99,6 +99,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { launchMemoryShortage, LAUNCH_MEMORY_FLOOR_MIB, spawnMemoryRefusalMiB } from "@/lib/agent/spawnMemory";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -476,6 +477,7 @@ export interface PipelinePorts {
       the retry's project, role and stage profile, so the required headroom is
       the scoped cap that retry will launch with. */
   memoryHeadroom?(priorLimitBytes: number, launch?: AgentMemoryScopeInput): { availableBytes: number; requiredBytes: number } | null;
+  launchMemoryShortage?(): number | null;
   /** Null means hosted, a timestamp means dead/absent since then, and undefined
       means the registry cannot provide authoritative host evidence. */
   conversationHostUnavailableSince?(conversationId: string): Promise<string | null | undefined>;
@@ -2214,7 +2216,9 @@ export function defaultPipelinePorts(
         error: receipt.error,
         staged: receipt.key !== null,
         neverBegan: receipt.state === "failed" && !receipt.rejection
-          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
+          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error)
+            || spawnMemoryRefusalMiB(receipt.error) !== null && receipt.hostSetup?.phase !== "executing"
+              && receipt.hostSetup?.execPermitGranted !== true && !receipt.hostSetup?.processes.length && failedUnstagedLaunchSetup(receipt))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
@@ -2750,6 +2754,7 @@ export function defaultPipelinePorts(
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
     memoryHeadroom: (priorLimitBytes, launch) => agentMemoryHeadroom(Object.values(snapshot().entries).filter((entry) => entry.structuredHost && entry.status !== "dead" && entry.status !== "unhosted").length + 1, priorLimitBytes, launch ? agentMemoryScopes(launch) : undefined),
+    launchMemoryShortage,
     conversationOutOfMemory: async (conversationId) => {
       const current = snapshot();
       const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -7486,6 +7491,49 @@ function deployCutHoldsAttempt(cut: StageInterruption | null, ports: PipelinePor
 }
 
 const MEMORY_WAIT_BUDGET = { budgetMs: 30 * 60_000, retryBaseMs: 60_000, retryMaxMs: 5 * 60_000 };
+const LAUNCH_MEMORY_WAIT = { budgetMs: 30 * 60_000, retryBaseMs: 5_000, retryMaxMs: 30_000 };
+const LAUNCH_MEMORY_DETAIL = "waiting for launch memory: ";
+
+function launchMemoryWaitDetail(availableMiB: number): string {
+  return `${availableMiB} MiB RAM available, ${LAUNCH_MEMORY_FLOOR_MIB} MiB required`;
+}
+
+async function parkLaunchMemoryWait(pipeline: Pipeline, attempt: PipelineStageAttempt, availableMiB: number): Promise<void> {
+  if (attempt.launchMemoryWait) attempt.launchMemoryWait.availableMiB = availableMiB;
+  await park(pipeline, `Launch memory did not recover within 30 minutes (${launchMemoryWaitDetail(availableMiB)}). Retry stage after memory is freed.`, attempt);
+}
+
+function launchMemoryRetry(attempt: PipelineStageAttempt, now: string) {
+  return nextBoundedWait(attempt.launchMemoryWait, now, now, LAUNCH_MEMORY_WAIT);
+}
+
+function bookLaunchMemoryRetry(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  next: NonNullable<ReturnType<typeof launchMemoryRetry>>, availableMiB: number, ports: PipelinePorts): void {
+  attempt.launchMemoryWait = { ...next.wait, availableMiB, requiredMiB: LAUNCH_MEMORY_FLOOR_MIB };
+  pipeline.stateDetail = LAUNCH_MEMORY_DETAIL + launchMemoryWaitDetail(availableMiB);
+  ports.scheduleTick?.(next.delayMs);
+}
+
+async function holdForLaunchMemory(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
+  if (!ports.launchMemoryShortage && !attempt.launchMemoryWait) return false;
+  const now = ports.now();
+  if (unixMs(attempt.launchMemoryWait?.retryAfter ?? "") > unixMs(now)) return true;
+  const availableMiB = ports.launchMemoryShortage?.() ?? null;
+  if (availableMiB === null) {
+    if (attempt.launchMemoryWait) attempt.launchMemoryWait.availableMiB = null;
+    if (pipeline.stateDetail?.startsWith(LAUNCH_MEMORY_DETAIL)) pipeline.stateDetail = null;
+    return false;
+  }
+  const next = launchMemoryRetry(attempt, now);
+  if (next) bookLaunchMemoryRetry(pipeline, attempt, next, availableMiB, ports);
+  else await parkLaunchMemoryWait(pipeline, attempt, availableMiB);
+  return true;
+}
+
+function refusedLaunchMemory(receipt: PipelineSpawnReceipt | null): number | null {
+  return receipt?.state === "failed" && receipt.neverBegan === true ? spawnMemoryRefusalMiB(receipt.error) : null;
+}
+
 async function retryOutOfMemoryStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, kill: AgentMemoryKill, ports: PipelinePorts): Promise<void> {
   const attempts = runFor(pipeline, stage.id)!.attempts;
   const previous = attempts[attempts.indexOf(attempt) - 1];
@@ -9287,6 +9335,12 @@ async function spawnCorrelatedRunStage(
           : isLaunchAdmissionContention(error) || isAccountMutationContention(message) || message.includes(REGISTRY_WRITER_BUSY) ? "writer"
             : isStructuredDeliveryControllerFailure(message) ? "controller" : "host",
           expired ? attempt.spawnAdmissionBudget!.lastFailure ?? message : message);
+        const memoryReceipt = attempt.launchId && spawnMemoryRefusalMiB(message) !== null ? ports.spawnReceipt(attempt.launchId) : null;
+        if (memoryReceipt?.error === message && refusedLaunchMemory(memoryReceipt) !== null) {
+          controllerFailure = message;
+          failedReceipt = memoryReceipt;
+          break;
+        }
         if (!isTransientStructuredSpawnFailure(message)) throw error;
         /* An unavailable controller is a publication this process is between,
            not a rejected launch, so it gets the wall-clock wait budget; every
@@ -9331,12 +9385,14 @@ async function spawnCorrelatedRunStage(
       // charged between calls. CPU and update holds suspend that clock.
       const failedAt = ports.now();
       if (failedReceipt) {
-        if (await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist, true)) return;
+        const memoryMiB = refusedLaunchMemory(failedReceipt);
+        if (memoryMiB === null && await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist, true)) return;
         /* Claimed under the identity retry-stage uses, so a later manual
            retry of the same launch is idempotent; a claim that finds the
            receipt settled after all parks, and the completed-receipt
            reconcile adopts the launch on the next tick. */
         const deferred = await deferRetiredLaunchRetry(pipeline, stage, attempt, failedReceipt, admissionStartedAt, failedAt, ports);
+        if (memoryMiB !== null) assertSetupCurrent();
         if (deferred === "exhausted" && (controllerFailure === SEND_LOST_REASON || isLaunchWriterRefusal(controllerFailure))) {
           throw new Error(controllerWaitParkDetail(attempt, failedAt, controllerFailure));
         }
@@ -9410,6 +9466,7 @@ async function spawnCorrelatedRunStage(
     delete attempt.backgroundWait;
     delete attempt.controllerWait;
     delete attempt.spawnAdmissionBudget;
+    delete attempt.launchMemoryWait;
     if (spawned.memoryCap) attempt.memoryCap = spawned.memoryCap;
     attempt.launchId = spawned.launchId;
     attempt.conversationId = spawned.conversationId;
@@ -9581,6 +9638,7 @@ function stageStartRetryHeld(pipeline: Pipeline, now: number): boolean {
   const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
   return !!attempt && attempt.state === "pending" && (Boolean(openRuntimeSwitch(attempt))
     || unixMs(attempt.memoryWait?.retryAfter ?? "") > now
+    || unixMs(attempt.launchMemoryWait?.retryAfter ?? "") > now
     || unixMs(attempt.controllerWait?.retryAfter ?? "") > now
     || unixMs(attempt.providerWait?.resumeAt ?? "") > now);
 }
@@ -11061,6 +11119,10 @@ async function tickRunStage(
       return;
     }
     if (await holdStageLaunchForUpdate(pipeline, ports, persist)) return;
+    if (await holdForLaunchMemory(pipeline, attempt, ports)) {
+      ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+      return;
+    }
     if (await waitForMemory(pipeline, stage, attempt, ports)) {
       ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
       return;
@@ -12948,7 +13010,7 @@ async function reconcileParkedStructuredSpawn(pipeline: Pipeline, ports: Pipelin
   if (!stage || stage.kind !== "run") return false;
   const attempt = currentAttempt(pipeline, stage.id);
   if (!attempt?.launchId || attempt.paneId || attempt.verdict || attempt.completedAt) return false;
-  if (!isStructuredSpawnPark(pipeline, attempt)) return false;
+  if (!isStructuredSpawnPark(pipeline, attempt) && spawnMemoryRefusalMiB(attempt.error) === null) return false;
   const receipt = ports.spawnReceipt(attempt.launchId);
   if (unresolvedSpawnPark(attempt) && receipt && ["starting", "path-pending"].includes(receipt.state)) {
     await waitForUnresolvedLaunch(pipeline, stage, attempt, ports);
@@ -13113,6 +13175,8 @@ async function deferRetiredLaunchRetry(
   ports: PipelinePorts,
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
+  const memoryMiB = refusedLaunchMemory(receipt);
+  const memoryRetry = memoryMiB === null ? null : launchMemoryRetry(attempt, now);
   const fencedFirstMessage = failure === SEND_LOST_REASON;
   const claimId = `${pipeline.id}:${stage.id}:${receipt.launchId}`;
   const control = activationFence(findPipelineRecord(pipeline.id) ?? pipeline);
@@ -13132,6 +13196,13 @@ async function deferRetiredLaunchRetry(
         || launch.retryClaimId === claimId && launch.generationMatches === true)
       && !pipelineSurvivorRefusal(current);
   };
+  if (memoryMiB !== null) {
+    if (!eligible()) return "settled";
+    if (!memoryRetry) {
+      await parkLaunchMemoryWait(pipeline, attempt, memoryMiB);
+      return "waiting";
+    }
+  }
   const fencedRetrySafe = async () => eligible()
     && await ports.fencedFirstMessageRetrySafe?.(receipt.launchId, receipt.conversationId, eligible) === true && eligible();
   if (fencedFirstMessage) {
@@ -13239,7 +13310,7 @@ async function deferRetiredLaunchRetry(
     attempt.controllerWait = { startedAt: attempt.controllerWait?.startedAt ?? now, rounds: retries + 1,
       retryAfter: new Date(unixMs(now) + delay).toISOString() };
     ports.scheduleTick?.(delay);
-  } else if (bookControllerWaitRound(attempt, since, now, ports, neverBegan
+  } else if (!memoryRetry && bookControllerWaitRound(attempt, since, now, ports, neverBegan
     ? { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }
     : spawnWaitBudget(failure)) === "exhausted") return "exhausted";
   if (attempt.retiredLaunches?.length
@@ -13276,6 +13347,12 @@ async function deferRetiredLaunchRetry(
     await clearEngineTaskNote(pipeline);
   }
   setCursorState(pipeline, stage.id, "pending");
+  if (memoryRetry && memoryMiB !== null) {
+    attempt.startedAt = null;
+    bookLaunchMemoryRetry(pipeline, attempt, memoryRetry, memoryMiB, ports);
+    ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+    return "waiting";
+  }
   syncControllerWaitStateDetail(pipeline, attempt, failure);
   if (fencedFirstMessage) pipeline.stateDetail = `stage first message fenced before execution; automatic retry ${attempt.fencedMessageRetries} of ${FENCED_MESSAGE_RETRY_DELAYS_MS.length} at ${attempt.controllerWait!.retryAfter}`;
   if (neverBegan) pipeline.stateDetail = `stage spawn deferred: ${redactBounded(failure, 300)}; retry at ${attempt.controllerWait?.retryAfter ?? now}`;
@@ -13511,6 +13588,7 @@ function stageActivationIsWaiting(pipeline: Pipeline, nowMs: number): boolean {
   const attempt = currentAttempt(pipeline, stageId);
   return unixMs(attempt?.controllerWait?.retryAfter ?? "") > nowMs
     || unixMs(attempt?.providerWait?.resumeAt ?? "") > nowMs
+    || unixMs(attempt?.launchMemoryWait?.retryAfter ?? "") > nowMs
     || unixMs(attempt?.memoryWait?.retryAfter ?? "") > nowMs;
 }
 

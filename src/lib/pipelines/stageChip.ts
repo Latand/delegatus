@@ -49,6 +49,12 @@ export function currentProviderWait(pipeline: Pipeline): NonNullable<PipelineSta
   return wait && wait.turnTs > 0 && !wait.actionAt ? wait : null;
 }
 
+export function currentLaunchMemoryWait(pipeline: Pipeline) {
+  if (pipeline.state !== "running" || pipeline.cursor?.state !== "pending") return null;
+  const wait = latestAttempt(pipeline, pipeline.cursor.stageId)?.launchMemoryWait;
+  return wait && wait.availableMiB !== null ? { ...wait, availableMiB: wait.availableMiB } : null;
+}
+
 /**
  * Resolves a stage's chip state from its latest attempt and the pipeline cursor,
  * following the state matrix: a terminal attempt state wins; otherwise a stage
@@ -75,7 +81,7 @@ export function stageChipState(pipeline: Pipeline, stage: PipelineStage): StageC
   }
   const onCursor = pipeline.cursor?.stageId === stage.id;
   if (onCursor && pipelineCursorActive(pipeline)) {
-    if (currentProviderWait(pipeline)) return "pending";
+    if (currentProviderWait(pipeline) || currentLaunchMemoryWait(pipeline)) return "pending";
     if (pipeline.cursor?.state === "committing" || attempt?.state === "committing") return "committing";
     if (stage.kind === "review-loop" || pipeline.cursor?.state === "reviewing" || attempt?.state === "reviewing") return "reviewing";
     return "running";

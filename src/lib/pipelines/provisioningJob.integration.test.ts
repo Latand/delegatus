@@ -85,6 +85,84 @@ test("concurrent provisions defer to a queued repository owner and all start the
   }
 }));
 
+test.each([false, true])("concurrent lanes retry exhausted state patches during provisioning (persistent=%s)", persistent =>
+  withControllerAuditState(async () => {
+    const { h, repo, root, base } = await realWorktreeLane("provision-patch-backoff", BUILD_ONLY as never);
+    const exec = h.ports.provisionExec!;
+    let wall = Date.parse("2026-11-26T10:00:00Z");
+    let short = true;
+    const parked: string[] = [];
+    const hooks = { parked: (lane: Pipeline) => { parked.push(lane.id); } };
+    h.ports.now = () => new Date(wall).toISOString();
+    h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => 0, arm: () => () => {} };
+    h.ports.provisionExec = async (command, args, cwd, signal, options) => {
+      if (short && cwd === repo && command === "git" && args.includes("--git-common-dir")) {
+        await withProvisioningCheckpoint(tx => {
+          for (let row = 0; row < 9; row++) tx.get(`budget-fixture-${row}`);
+        }, 500);
+      }
+      return exec(command, args, cwd, signal, options);
+    };
+    try {
+      const lanes = await Promise.all([1, 2, 3].map(async number => {
+        const created = await createPipelineFromRequest({
+          task: `Provision lane ${number} after a state write refusal`, repoDir: repo, baseRef: base,
+          publication: "internal", stages: BUILD_ONLY as never,
+        }, h.ports);
+        if (!created.pipeline) throw new Error(created.error);
+        return created.pipeline;
+      }));
+      const read = () => Promise.all(lanes.map(async lane => (await findControllerPipeline(lane.id))!));
+      const advance = async () => Promise.all((await read()).map(row => advanceProvisioningJob(row, h.ports, hooks)));
+      const waiting = async (delay: number) => {
+        for (const row of await read()) {
+          expect(row).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("state patch row budget exceeded"),
+            provisioningJob: { step: "resolvingRepository", status: "waiting",
+              waitReason: "state-patch-row-budget-exceeded", retryAt: wall + delay } });
+          expect(row.runs[0]?.attempts).toHaveLength(0);
+        }
+        expect(parked).toHaveLength(0);
+      };
+      const countBefore = h.spawnInputs.length;
+      await advance();
+      await waiting(5000);
+      wall += 4999;
+      expect(await advance()).toEqual([undefined, undefined, undefined]);
+      wall++;
+      if (persistent) {
+        for (const backoff of [10_000, 20_000, 40_000, 60_000, 45_000]) {
+          await advance();
+          await waiting(backoff);
+          wall += backoff;
+        }
+        await advance();
+        expect(parked.toSorted()).toEqual(lanes.map(lane => lane.id).toSorted());
+        for (const row of await read()) {
+          expect(row).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("State patch row budget still exceeded"),
+            provisioningJob: { status: "parked" } });
+        }
+        expect(h.spawnInputs).toHaveLength(countBefore);
+        return;
+      }
+      short = false;
+      for (const row of await read()) {
+        expect(await advanceProvisioningJob(row, h.ports, hooks)).toBe(true);
+      }
+      await driveProvisioning(h.ports, async () => (await read()).every(row => row.runs[0]?.attempts[0]?.state === "running"));
+      expect(parked).toHaveLength(0);
+      for (const row of await read()) {
+        expect(row.provisioningJob).toBeUndefined();
+        expect(row.runs[0]!.attempts).toHaveLength(1);
+        expect(h.spawnInputs.slice(countBefore).filter(input => input.cwd === row.worktreeDir)).toHaveLength(1);
+      }
+    } finally {
+      await settleProvisioningJobsForTests();
+      await settlePipelineControllerJobs();
+      await settlePipelineStopReadLanes();
+      await removeProvisioningFixture(root);
+    }
+  }), 25_000);
+
 test.each([[5, true], [9, false]] as const)("a %i-row provisioning checkpoint retries at most once (commits=%s)", (rows, commits) =>
   withControllerAuditState(async () => {
     const h = harness();

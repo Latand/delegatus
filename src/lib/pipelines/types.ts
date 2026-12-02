@@ -627,6 +627,8 @@ export type PipelineStageAttempt = {
   };
   outOfMemory?: Pick<import("@/lib/runtime/agentMemory").AgentMemoryKill, "at" | "limitBytes" | "limit">;
   memoryWait?: PipelineBoundedWait;
+  /** Host launch admission, including a shortage observed before a receipt exists. */
+  launchMemoryWait?: PipelineBoundedWait & { availableMiB: number | null; requiredMiB: number };
   /** Bounded wait for the remote pipeline branch after an approved review
       whose final remote read the network failed (#1692). Same shape and
       arithmetic as `controllerWait`, kept apart because that wait ends the
