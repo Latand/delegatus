@@ -1,6 +1,8 @@
 import type { NextRequest } from "next/server";
 import { hasOperatorToken } from "@/lib/agent/operatorAuthority";
-import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
+import { knownRelay } from "@/lib/externalRelay/knownRelays";
+import { readRelayStore } from "@/lib/externalRelay/store";
+import { machineTelegramOwner } from "@/lib/externalRelay/trustedRequesters";
 import { authenticatedOwner } from "@/lib/team";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { randomUUID } from "node:crypto";
@@ -30,8 +32,13 @@ export interface LegatusReportApproval {
 
 export function issueReportPairedOwner(): string | undefined {
   try {
-    const destination = ownerReviewDestination();
-    return destination.installationOwner ? destination.chatId : undefined;
+    const { relays } = readRelayStore();
+    const owner = machineTelegramOwner(relays);
+    const origin = knownRelay("celestia")!.origin;
+    if (owner && /^[1-9]\d*$/.test(owner) && Number.isSafeInteger(Number(owner))
+      && relays.some(relay => relay.origin === origin && relay.paused === false
+        && relay.owner.namespace === "telegram" && relay.owner.id === owner)) return owner;
+    return undefined;
   } catch { return undefined; }
 }
 

@@ -117,9 +117,15 @@ test("a team owner also needs independent proof to enable the report policy", as
     store.updateMember({ ...owner, telegram: { userId: relay.owner.id, username: null, firstName: "Owner", linkedAt: owner.createdAt } });
     const paired = mintSession(store, owner.id, "telegram", { surface: "desktop", browser: "other" });
     const pairedOwner = { cookie: MEMBER_COOKIE + "=" + paired.value };
-    expect((await reportPolicy.PUT(policyRequest(false, pairedOwner))).status).toBe(200);
+    delete process.env.DELEGATUS_OPERATOR_TOKEN;
+    updateRelayStore(state => ({ ...state, relays: [{ ...relay, targets: relay.targets.map(target => ({ ...target, enabled: false })) }] }));
+    const disabled = await reportPolicy.PUT(policyRequest(false, pairedOwner));
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).toMatchObject({ policy: { enabled: false, changedBy: { kind: "member", memberId: owner.id } } });
     expect((await reportPolicy.PUT(policyRequest(true, credentials(owner.id)))).status).toBe(403);
     expect((await reportPolicy.PUT(policyRequest(true, pairedOwner))).status).toBe(200);
+    updateRelayStore(state => ({ ...state, relays: [{ ...relay, paused: true }] }));
+    expect((await reportPolicy.PUT(policyRequest(false, pairedOwner))).status).toBe(403);
   } finally {
     if (prior === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN;
     else process.env.DELEGATUS_OPERATOR_TOKEN = prior;

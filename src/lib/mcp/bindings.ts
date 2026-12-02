@@ -132,7 +132,7 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, readExistingPrototypeDismissals, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -2342,6 +2342,8 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator reviews hinted reports. Under the installation’s issue-report policy, Legatus can explicitly approve a clean report for the Delegatus repository. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
+  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
+  const initialLegatus = action === "publish" && seat ? currentLegatusSeat(seat) : null;
   const givenDigest = text(args.digest);
   const resolvedDigest = await resolveIssueReportDigest(givenDigest ?? "", directory);
   if (resolvedDigest.kind === "ambiguous") throw refuse("digest is ambiguous; pass more characters", "short_id_ambiguous", { field: "digest", retryable: false, candidates: resolvedDigest.candidates });
@@ -2354,7 +2356,6 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       "issue_report_digest_mismatch", { status: 409 },
     );
   }
-  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
   if (action === "show") {
     if (!stored.hints) {
       const review = await collectIssueReportHints(stored, control, dependencies);
@@ -2456,13 +2457,27 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   const operatorRequired = () => refuse("This report requires operator approval. Show the current preview and have the operator decide the form.",
     "issue_report_approval_required", { status: 403, reviewId: form.id });
   const permitsPublication = await waitForStateLock("issue-report.consent", () => issueReportConsent(digest, directory));
-  const takeClaim = (validate?: (round: PrototypeReviewRound) => "publish" | "operator-review") => mutateSeatRound(form.id, current => {
+  const takeClaim = (validate?: (round: PrototypeReviewRound) => "publish" | "operator-review",
+    assertSources?: () => void) => mutateSeatRound(form.id, current => {
     context?.assertCaller?.();
     context?.signal?.throwIfAborted();
     if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
       || !permitsPublication(!!delegated)) throw operatorRequired();
-    const legatusPublisher = repository.toLowerCase() === delegatedIssueRepository && currentLegatusSeat(seat);
-    if (!delegated && (current.priorDelegatedReport || legatusPublisher) && !current.decision.reportOperatorProof) throw operatorRequired();
+    const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
+    const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
+    if (delegated || legatusPublisher || current.priorDelegatedReport) {
+      if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
+      const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
+      const active = project && orchestratorSeatFor(project).active;
+      if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
+        || publisher.kind !== "manager" || publisher.via || publisher.conversationId !== seat || publisher.role !== caller.role) throw operatorRequired();
+      if (legatusPublisher) {
+        const currentSeat = authorizedReportLegatus(dependencies, seat);
+        if (!initialLegatus || !currentSeat || currentSeat.project !== initialLegatus.project
+          || currentSeat.seatEpoch !== initialLegatus.seatEpoch) throw operatorRequired();
+      }
+      if (!delegated && !current.decision.reportOperatorProof) throw operatorRequired();
+    }
     if (validate?.(current) === "operator-review") {
       // Reuse the answered round. A concurrent retry sees it waiting, and a
       // later human answer has a distinct delivery revision and message key.
@@ -2471,24 +2486,29 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       delete current.decision;
       return "operator-review" as const;
     }
-    return claimIssueReportPublication(digest, claim, directory);
+    assertSources?.();
+    if (!claimIssueReportPublication(digest, claim, directory)) return false;
+    try {
+      // File-backed names and Telegram can commit while the claim is created.
+      assertSources?.();
+    } catch (error) {
+      releaseIssueReportPublication(digest, directory);
+      throw error;
+    }
+    return true;
   });
 
   let claimed: boolean | "operator-review";
   if (delegated && author?.kind === "legatus") {
     const validate = (current: PrototypeReviewRound): "publish" | "operator-review" => {
-      const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
-      const legatus = authorizedReportLegatus(dependencies, author.conversationId);
-      const active = project && orchestratorSeatFor(project).active;
-      if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
-        || publisher.kind !== "manager" || publisher.via || publisher.conversationId !== seat) throw operatorRequired();
-      if (!legatus || !legatusSeatProjectAccess(legatus)(current.project)
-        || current.decision?.decidedBy?.kind !== "legatus" || current.decision.decidedBy.conversationId !== author.conversationId
+      if (current.decision?.decidedBy?.kind !== "legatus" || current.decision.decidedBy.conversationId !== author.conversationId
         || delegated.digest !== digest || delegated.repository !== repository.toLowerCase()) throw operatorRequired();
       const preview = readIssueReportText(digest, directory);
       if (!preview) throw operatorRequired();
       if (preview.hints?.length || preview.hintWarnings?.length) return "operator-review";
-      if (!issueReportWasShown(digest, author.conversationId, directory)
+      const legatus = authorizedReportLegatus(dependencies, author.conversationId);
+      if (!legatus || !legatusSeatProjectAccess(legatus)(current.project)
+        || !issueReportWasShown(digest, author.conversationId, directory)
         || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))) throw operatorRequired();
       return "publish";
     };
@@ -2503,10 +2523,8 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
         }
         try {
           return await waitForStateLock("issue-report.publish", () => withLegatusDecisionSetting(() =>
-            withIssueReportReview(digest, directory, () => takeClaim(current => {
-              const result = validate(current);
-              if (result === "publish" && (!revision || issueReportSourceRevision(dependencies) !== revision)) throw new RoleMemoryChanged();
-              return result;
+            withIssueReportReview(digest, directory, () => takeClaim(validate, () => {
+              if (!revision || issueReportSourceRevision(dependencies) !== revision) throw new RoleMemoryChanged();
             }))), { signal: context?.signal });
         } catch (error) {
           if (!(error instanceof RoleMemoryChanged)) throw error;

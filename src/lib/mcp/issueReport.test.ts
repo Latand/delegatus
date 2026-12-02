@@ -1,4 +1,7 @@
 import { Database } from "bun:sqlite";
+import { dismissAttention } from "@/lib/attention/dismissals";
+import * as seatRounds from "@/lib/prototypeReview/seatRounds";
+import { TelegramBotStore } from "@/lib/telegram/bot/store";
 import * as reportStore from "@/lib/issueReports/store";
 import * as settings from "@/lib/operator/settings";
 import { roleMemoryCollection } from "@/lib/memory/roleStore";
@@ -987,6 +990,26 @@ test("Legatus needs independent operator proof to publish from a saved human ans
   expect(readIssueReportPreview(digest, sandbox)?.publication?.approvedBy).toEqual(operator);
 });
 
+test.each([false, true])("rotation during claim admission refuses a saved human answer with operator proof %s", async proved => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
+  const digest = await previewed(h);
+  const reviewId = await h.asks(digest, legatusCaller);
+  await h.decides(reviewId, YES, proved ? process.env.DELEGATUS_OPERATOR_TOKEN : undefined);
+  const consent = seatRounds.issueReportConsent;
+  const admission = spyOn(seatRounds, "issueReportConsent").mockImplementationOnce((...args) => {
+    designate(project, OTHER_SEAT);
+    return consent(...args);
+  });
+  try {
+    expect(await h.call(legatusCaller, { action: "publish", digest })).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+    expect(admission).toHaveBeenCalledTimes(1);
+    expect(readIssueReportPreview(digest, sandbox)?.state).toBe("preview");
+    expect(h.published).toEqual([]);
+  } finally { admission.mockRestore(); }
+});
+
 test.each(["publish twice", "text changed", "target changed", "policy revoked", "installation disabled", "new hint", "operator amends"] as const)(
   "Legatus approves its exact preview and the publication claim checks it again: %s", async change => {
     const project = ensureLegatusProject();
@@ -1092,7 +1115,7 @@ test("repeat previews accumulate a source warning and a later private name", asy
   expect(await h.call(SEAT_CALLER, { action: "show", digest: first.digest })).toMatchObject({ hints: repeat.hints, hintWarnings: first.hintWarnings });
 });
 
-test.each(["declined digest", "hints only", "conflict before decision", "conflict before claim", "amendment at admission", "lesson at admission", "name at admission", "unread digest", "reporter flagged", "legacy eviction", "clean"] as const)(
+test.each(["declined digest", "hints only", "conflict before decision", "conflict before claim", "withdrawn", "hint after approver rotation", "amendment at admission", "lesson at admission", "name at admission", "unread digest", "reporter flagged", "legacy eviction", "clean"] as const)(
   "a separate publishing seat observes the report's current authority and privacy evidence: %s", async change => {
     const project = ensureLegatusProject();
     designate(project, legatusCaller.conversationId!);
@@ -1151,6 +1174,14 @@ test.each(["declined digest", "hints only", "conflict before decision", "conflic
     expect(answer.ok).toBe(canDecide);
     await settlePrototypeDeliveriesForTests();
     if (change === "conflict before claim") ownership = PROJECT;
+    if (change === "withdrawn") {
+      const target = { kind: "prototype" as const, taskId: null, reviewId };
+      expect((await dismissAttention(target, { kind: "operator", surface: "desktop" })).dismissed).toEqual([target]);
+    }
+    if (change === "hint after approver rotation") {
+      designate(project, OTHER_SEAT);
+      people.push("recipient");
+    }
     const original = settings.withLegatusDecisionSetting;
     const admission = spyOn(settings, "withLegatusDecisionSetting").mockImplementationOnce(commit => {
       if (change === "amendment at admission") {
@@ -1182,11 +1213,68 @@ test.each(["declined digest", "hints only", "conflict before decision", "conflic
     try {
       expect((await h.call(SEAT_CALLER, { action: "publish", digest })).ok).toBe(change === "clean");
       expect(h.published).toHaveLength(change === "clean" ? 1 : 0);
+      if (change === "withdrawn") expect(claim).not.toHaveBeenCalled();
       if (change === "name at admission") expect(readIssueReportPreview(digest, sandbox)?.hints).toContainEqual(expect.objectContaining({ class: "account" }));
       if (change === "lesson at admission") expect(readIssueReportPreview(digest, sandbox)?.hints?.length).toBeGreaterThan(0);
     } finally { claim.mockRestore(); admission.mockRestore(); }
+    if (change === "hint after approver rotation") {
+      people.length = 0;
+      expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, details: { reason: "not_answered" } });
+      expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id)).toEqual([reviewId]);
+      expect(readLegatusDecisions(5).decisions).toMatchObject([{ reviewId, decidedBy: { kind: "legatus", conversationId: legatusCaller.conversationId } }]);
+      expect(h.published).toEqual([]);
+    }
+    if (change === "withdrawn") {
+      expect(readIssueReportPreview(digest, sandbox)?.state).toBe("preview");
+      expect(loadSeatRounds(PROJECT).find(round => round.id === reviewId)?.decision?.decidedBy?.kind).toBe("legatus");
+    }
     if (change === "declined digest" || change === "legacy eviction") {
       await h.decides(reviewId, YES, process.env.DELEGATUS_OPERATOR_TOKEN);
       expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
     }
   }, 30_000);
+
+test.each(["Copilot", "Telegram"] as const)("a %s name committed during reservation reopens the operator form", async source => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const bot = new TelegramBotStore(path.join(privacyState, "telegram", "bot.sqlite"));
+  try {
+    const h = harness({ repository: () => ownRepository, legatusProject: () => project, controlRead: async url => {
+      const params = new URL(url, "http://fixture.invalid").searchParams;
+      if (params.get("op") === "chats") return { chats: bot.chats().map(row => ({ chat: row.chatId })) };
+      return { ...bot.messagesPage(params.get("chat")!, { limit: 100, maxChars: 1 }) };
+    } });
+    const digest = await previewed(h);
+    const reviewId = await h.asks(digest);
+    await h.call(legatusCaller, { action: "show", digest });
+    expect(await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "approve-clean-report", reviewId, ...YES })).toMatchObject({ ok: true });
+    await settlePrototypeDeliveriesForTests();
+    const reserve = reportStore.claimIssueReportPublication;
+    const claim = spyOn(reportStore, "claimIssueReportPublication").mockImplementationOnce((...args) => {
+      const reserved = reserve(...args);
+      expect(reserved).toBe(true);
+      if (source === "Copilot") {
+        const file = path.join(privacyState, "copilot-accounts.json");
+        fs.writeFileSync(file + ".tmp", JSON.stringify({ version: 1, active: null, accounts: [{ id: "fixture", label: "recipient", createdAt: 0 }] }));
+        fs.renameSync(file + ".tmp", file);
+      } else {
+        bot.applyUpdates([{ update_id: 1, message: { message_id: 1, date: Math.floor(Date.now() / 1000),
+          chat: { id: -42, type: "group" }, from: { id: 42, first_name: "recipient" }, text: "Hello" } }], new Date());
+      }
+      return reserved;
+    });
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+      }
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(h.published).toEqual([]);
+      expect(readIssueReportPreview(digest, sandbox)).toMatchObject({ state: "preview",
+        hints: expect.arrayContaining([expect.objectContaining({ class: source === "Copilot" ? "account" : "person" })]) });
+      expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id)).toEqual([reviewId]);
+    } finally { claim.mockRestore(); }
+  } finally { bot.close(); }
+}, 30_000);

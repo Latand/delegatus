@@ -301,7 +301,8 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     if (inProcess(request)) {
       request.authorize(project);
       if (request.kind === "legatus") {
-        if (!legatusDecisionsEnabled() || !legatusSeatForProject(request.conversationId, project)) {
+        const seat = legatusSeatForProject(request.conversationId, project);
+        if (!legatusDecisionsEnabled() || !seat) {
           throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
         }
         if (taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)) {
