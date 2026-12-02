@@ -149,6 +149,46 @@ test("a clone-only report destination saves its topic and delivers through the p
   }
 });
 
+test("publication policy defaults to full, records the operator and rejects agent writes", async () => {
+  const project = "repo-publication-policy";
+  const policy = async () => (await (await get(project)).json()).githubCiDecides;
+  expect(await policy()).toEqual({ enabled: false, changedAt: null, changedBy: null });
+  expect((await put({ project, githubCiDecides: "yes" })).status).toBe(400);
+  expect((await put({ project, githubCiDecides: true, changedBy: "client-value" })).status).toBe(200);
+  const chosen = await policy();
+  expect(chosen).toEqual({ enabled: true, changedAt: expect.any(String), changedBy: "operator" });
+  const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy");
+  setCallerConversationResolverForTests(() => "conversation_policy_worker");
+  try {
+    const refused = await PUT(new NextRequest(`${ORIGIN}/api/projects/settings`, {
+      method: "PUT", headers: { origin: ORIGIN, host: "127.0.0.1:8899", "content-type": "application/json",
+        [VIEWER_SPAWN_CAPABILITY_HEADER]: Buffer.alloc(32, 1).toString("base64url") },
+      body: JSON.stringify({ project, githubCiDecides: false }),
+    }));
+    expect(refused.status).toBe(403);
+    expect(await policy()).toEqual(chosen);
+  } finally { setCallerConversationResolverForTests(null); }
+  expect((await put({ project, githubCiDecides: false })).status).toBe(200);
+  expect((await policy()).enabled).toBe(false);
+});
+
+test("publication lanes and settings GET share the audited choice across a repository rename", async () => {
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const { githubCiDecidesSetting, setGithubCiDecides } = await import("@/lib/projects/settings");
+  const previous = "repo-publication-before", current = "repo-publication-after";
+  const original = { enabled: true, changedBy: "operator", changedAt: "2026-10-01T00:00:00Z" };
+  const override = { enabled: false, changedBy: "operator", changedAt: "2026-10-02T00:00:00Z" };
+  expect(setGithubCiDecides(previous, true, original.changedBy, original.changedAt)).toEqual(original);
+  expect(persistProjectAliases([{ source: previous, target: current, displayName: "Fixture" }])).toBe(true);
+  for (const choice of [original, override]) {
+    if (choice === override) expect(setGithubCiDecides(current, false, choice.changedBy, choice.changedAt)).toEqual(choice);
+    for (const project of [current, previous]) {
+      expect(githubCiDecidesSetting(project)).toEqual(choice);
+      expect((await (await get(project)).json()).githubCiDecides).toEqual(choice);
+    }
+  }
+});
+
 test("pipeline stage runtime defaults to local and only an operator can change it", async () => {
   const project = "repo-cloud-runtime";
   expect((await (await get(project)).json()).pipelineStageRuntime).toBe("local");

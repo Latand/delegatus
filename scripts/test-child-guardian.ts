@@ -2,8 +2,9 @@ import fs from "node:fs";
 import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { recordedSupervisorObligation, recordedSupervisorRefusal, supervisorCancellation, writeEnvelope } from "../src/lib/recordedChecks/wire";
+import { cpuBudgetTimer, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmissionBudget";
 
-const [ledger, ownerJson] = process.argv.slice(2);
+const [ledger, ownerJson, supervisedBudget] = process.argv.slice(2);
 const owner = JSON.parse(ownerJson!) as ProcessIdentity;
 const recorded = recordedSupervisorObligation();
 const input = fs.openSync(ledger!, "r");
@@ -53,7 +54,13 @@ let interrupted = false;
 process.on("SIGTERM", () => { interrupted = true; });
 process.on("SIGINT", () => { interrupted = true; });
 let expired = false;
-const bound = setTimeout(() => { expired = true; }, 15 * 60 * 1000);
+// The portable supervisor owns an execution deadline and a private queue
+// ledger. Give it time to finish cleanup after its own timer fires.
+const allowance = supervisedBudget === undefined ? 15 * 60_000 : Number(supervisedBudget);
+if (!Number.isSafeInteger(allowance) || allowance <= 0) throw new Error("invalid guardian budget");
+const expire = () => { expired = true; };
+const bound = supervisedBudget ? undefined : setTimeout(expire, allowance);
+const stopTimer = supervisedBudget ? cpuBudgetTimer(allowance, () => cpuInheritedWaitMs(), expire) : () => clearTimeout(bound);
 try {
   while (!interrupted && !expired && !recordedSupervisorRefusal(recorded) && processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid) && !fs.existsSync(`${ledger}.done`)) {
     read(); await Bun.sleep(100);
@@ -78,4 +85,4 @@ try {
     writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
   }
   process.exitCode = survivors.length || expired ? 1 : 0;
-} finally { clearTimeout(bound); fs.closeSync(input); }
+} finally { stopTimer(); fs.closeSync(input); }
