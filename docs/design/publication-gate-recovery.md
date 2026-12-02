@@ -10,8 +10,12 @@ supervisor's execution allowance and CPU wait ledger. Its cleanup grace starts
 after the execution allowance. Isolated comparators inherit the same timing
 rules through their own supervisors.
 
-A publication that reaches its hook deadline while waiting for a slot yields
-its ticket. The controller shows “waiting for CPU admission for publication
+A publication that reaches its hook deadline while waiting for a slot releases
+its worker. The queue saves the original FIFO sequence and wait start for
+the same lane and accepted head. Other lanes can use the slot during backoff.
+The next wrapper resumes that position under its own process identity, checks
+current priority and capacity, and claims a slot. An unclaimed position expires
+after 24 hours. The controller shows “waiting for CPU admission for publication
 checks” and retries the accepted head after one minute, five minutes, then
 every fifteen minutes. A wait consumes no check-failure or producer-repair
 allowance. This also applies when Cloud checks exhaust their availability
@@ -20,7 +24,9 @@ retries and the local fallback queues. A failed check or unconfirmed cleanup ret
 Projects use the full local publication plan by default. On a project using
 the repository publication hook, an operator can set `githubCiDecides` to
 `true` through `PUT /api/projects/settings` with the project key in `project`.
-The publication verifies pushed commits with the privacy gate and runs
+The publisher reads this choice before preparing dependencies. In CI mode a
+cold checkout can load the privacy scanner's dependencies from the publisher's
+installation. The publication verifies pushed commits with the privacy gate and runs
 `git diff --check` from the merge base to the accepted head. The native
 transport verifies the receipt and scans privacy inputs again. GitHub CI
 judges types, tests and the other heavy checks. Set the switch to `false`

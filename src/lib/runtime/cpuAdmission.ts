@@ -113,6 +113,7 @@ function linuxPollAge(row: Ticket, clock: LinuxGatePoll | null): number | null {
 type GateSlot = { slot: number | null; cap: number };
 type GateCheck = {
   cap: number;
+  publication?: string;
   slot?: number | null;
   lastBeforeProbe: number | null;
   occupiedSlots?: number;
@@ -360,6 +361,30 @@ export class CpuAdmissionQueue {
     }
   }
   close(): void { this.db.close(); }
+  /** A deferred publication leaves the runnable queue entirely. Only its
+   * scheduling coordinates survive the wrapper, bound to the lane and head. */
+  deferPublication(key: string, owner: ProcessIdentity, publication: string): void {
+    this.db.transaction(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS deferred_publications (
+        publication TEXT PRIMARY KEY, since INTEGER NOT NULL, fifo_seq INTEGER NOT NULL, deferred INTEGER NOT NULL
+      )`);
+      const now = this.now(), identity = JSON.stringify(owner);
+      this.db.query("DELETE FROM deferred_publications WHERE deferred < ?").run(now - CPU_QUEUE_ABANDONED_MS);
+      this.db.query(`INSERT OR REPLACE INTO deferred_publications
+        SELECT ?, since, fifo_seq, ? FROM tickets WHERE key = ? AND owner = ?`)
+        .run(publication, now, key, identity);
+      this.db.query("DELETE FROM tickets WHERE key = ? AND owner = ?").run(key, identity);
+    }).immediate();
+  }
+  private resumePublication(key: string, owner: ProcessIdentity, publication: string, now: number): void {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications'").get()) return;
+    // Inside the poll transaction, the insert trigger rebuilds legacy order
+    // from the original FIFO sequence; the new owner still has to win a slot.
+    const inserted = this.db.query(`INSERT OR IGNORE INTO tickets (key, owner, since, fifo_seq, polled)
+      SELECT ?, ?, since, fifo_seq, ? FROM deferred_publications WHERE publication = ? AND deferred >= ?`)
+      .run(key, JSON.stringify(owner), now, publication, now - CPU_QUEUE_ABANDONED_MS);
+    if (inserted.changes) this.db.query("DELETE FROM deferred_publications WHERE publication = ?").run(publication);
+  }
   cancel(key: string): void {
     this.db.query("DELETE FROM stage_admissions WHERE key = ?").run(key);
     this.db.query("DELETE FROM suspended WHERE key = ?").run(key);
@@ -629,6 +654,7 @@ export class CpuAdmissionQueue {
           decisions.push(`passed over ${row.key}: its owner process ${identity.pid}${reason} has not checked in for ${Math.round(quiet / 1_000)} s; its next check returns it to its place`);
         }
       }
+      if (gate?.publication && owner && !sampledTickets.has(key)) this.resumePublication(key, owner, gate.publication, now);
       // The insert is the poll: tickets_poll stamps an existing row with `now`.
       this.db.query("INSERT OR IGNORE INTO tickets (key, since, owner) VALUES (?, ?, ?)").run(key, now, owner ? JSON.stringify(owner) : null);
       this.db.query("DELETE FROM suspended WHERE key = ?").run(key);

@@ -54,8 +54,20 @@ test.each(["pass", "whitespace", "privacy", "policy change"] as const)("GitHub C
   expect(recorded).not.toContain("scripts/local-gate-tests.ts");
 }, 90_000);
 
-test.each([false, true])("publisher applies project policy through native transport (revoked: %s)", async revoked => {
-  const f = fixture(), http = await httpFixture(f, false), previous = loadPipelines();
+test.each(["pass", "revoked", "privacy", "whitespace", "full"] as const)("publisher applies project policy to a cold head with a lockfile mismatch (%s)", async scenario => {
+  const f = fixture();
+  fs.writeFileSync(f.writablePath("bun.lock"), JSON.stringify({ lockfileVersion: 1, configVersion: 1, workspaces: { "": { name: "fixture" } }, packages: {} }));
+  fs.mkdirSync(f.writablePath("lint-tool"));
+  fs.writeFileSync(f.writablePath("lint-tool/package.json"), '{"name":"lint-tool","version":"1.0.0"}');
+  fs.writeFileSync(f.writablePath("package.json"), '{"name":"fixture","devDependencies":{"lint-tool":"file:./lint-tool"}}');
+  fs.appendFileSync(f.writablePath("record.ts"), `\nif (process.argv[2] === "scripts/privacy-publication-gate.ts") {
+    const { decodeHTMLStrict } = await import("entities");
+    if (decodeHTMLStrict("&amp;") !== "&") process.exit(1);
+  }\n`);
+  if (scenario === "privacy") f.env.HOOK_FAIL = "scripts/privacy-publication-gate.ts";
+  if (scenario === "whitespace") fs.appendFileSync(f.writablePath("example.ts"), "// changed line" + " ".repeat(2) + "\n");
+  commitFixtureInputs(f);
+  const http = await httpFixture(f, false), previous = loadPipelines();
   const project = "repo-ci-publication";
   try {
     const subject = pipelineCorpus(2, 1)[1]!;
@@ -63,20 +75,38 @@ test.each([false, true])("publisher applies project policy through native transp
     subject.delivery = { target: { repository: "repo-fixture", remote: http.remote, branch: "refs/heads/main" },
       disposition: "owner", publish: "enabled", active: true, ownerId: subject.id, epoch: 1, journal: [] };
     savePipelines([subject]);
-    expect(setGithubCiDecides(project, true, "operator")).toBeTruthy();
+    setGithubCiDecides(project, scenario !== "full", "operator");
+    const installs: string[] = [], preparations: string[] = [];
     const exec: ExecPort = async (command, args, cwd, env, options) => {
+      if (args[0] === "install") {
+        const install = await realExec(process.execPath, args, cwd, { ...f.env, ...env }, options);
+        installs.push(install.stderr);
+        return install;
+      }
       const result = await realExec(command, args, cwd, { ...f.env, ...env }, options);
       if (args.includes("--publication-prepare")) {
-        expect(result.code, result.stderr).toBe(0);
-        expect(env?.LLV_GATE_PUBLICATION_POLICY).toBe("github-ci");
-        if (revoked) setGithubCiDecides(project, false, "operator");
+        preparations.push(result.stderr);
+        if (scenario === "revoked") setGithubCiDecides(project, false, "operator");
       }
       return result;
     };
     const result = await publishPipelineBranch(subject, exec, { acceptedSha: f.head });
-    expect(result.ok, JSON.stringify(result)).toBe(!revoked);
-    expect(http.rpc()).toBe(revoked ? 0 : 1);
-    expect(f.calls().some(call => call.args[0] === "scripts/local-gate-tests.ts")).toBe(false);
+    expect(result.ok, JSON.stringify(result)).toBe(scenario === "pass");
+    expect(http.rpc()).toBe(scenario === "pass" ? 1 : 0);
+    if (scenario === "full") {
+      expect(installs).toHaveLength(1);
+      expect(installs[0]).toContain("frozen");
+      expect(preparations).toHaveLength(0);
+    } else {
+      expect(installs).toHaveLength(0);
+      expect(preparations).toHaveLength(1);
+      expect(preparations[0]).toContain("pre-push: privacy");
+      if (scenario !== "privacy") expect(preparations[0]).toContain("pre-push: publication whitespace");
+      if (scenario === "whitespace") expect(preparations[0]).toContain("trailing whitespace");
+      if (scenario === "revoked") expect(result.ok ? "" : result.error).toContain("policy changed");
+      expect(f.calls().filter(call => call.args[0] === "scripts/privacy-publication-gate.ts")).toHaveLength(scenario === "pass" ? 2 : 1);
+      expect(f.calls().some(call => call.args[0] === "scripts/local-gate-tests.ts")).toBe(false);
+    }
   } finally { setGithubCiDecides(project, false, "operator"); savePipelines(previous); http.close(); }
 }, 90_000);
 
@@ -182,12 +212,15 @@ test("retired publication marker 2 refuses without transport or uploaded objects
   } finally { savePipelines(previous); http.close(); }
 }, 90_000);
 
-for (const capability of ["absent", "unsupported", "malformed"] as const) {
+for (const capability of ["absent", "unsupported", "malformed", "expiring admission"] as const) {
   test(`a gate with ${capability} preparation capability uses canonical checks and one gated push`, async () => {
     const f = fixture();
     delete f.env.LLV_GATE_PUBLICATION_RECEIPT;
     const marker = f.writablePath("scripts/local-gate-capabilities.json");
     if (capability === "absent") fs.rmSync(marker);
+    else if (capability === "expiring admission") fs.writeFileSync(marker, JSON.stringify({
+      publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1,
+    }));
     else fs.writeFileSync(marker, capability === "unsupported" ? '{"publicationPrepare":4}' : '{');
     // The native entry point retains the ordinary pre-push protocol. In
     // particular, nothing may try its unknown --publication-prepare argument.
@@ -292,7 +325,7 @@ for (const [scenario, capability] of [["slow privacy", 1], ["changed input", 3],
 
 test.each([["short preparation", 70_000], ["long preparation", 600_000]] as const)("an overrun after %s ends with its deadline verdict before Git's pack timeout", async (_label, preparationMs) => {
   const f = fixture();
-  fs.writeFileSync(f.writablePath("scripts/local-gate-capabilities.json"), '{"publicationPrepare":3,"publicationCheckpoints":1,"publicationCpuAdmission":1}\n');
+  fs.writeFileSync(f.writablePath("scripts/local-gate-capabilities.json"), '{"publicationPrepare":3,"publicationCheckpoints":1,"publicationCpuAdmission":1,"publicationQueueResume":1}\n');
   commitFixtureInputs(f);
   const clock = path.join(f.dir, ".git", "transport-clock");
   const preload = path.join(f.dir, ".git", "transport-clock.ts");

@@ -590,9 +590,13 @@ async function serveQueue(queue: CpuAdmissionQueue) {
   if (process.env.LLV_GATE_PUBLICATION_ADMIT_BY !== undefined && (!Number.isSafeInteger(admitBy) || admitBy <= 0)) {
     throw new Error("publication CPU admission deadline must be a positive Unix timestamp in milliseconds");
   }
+  const lane = process.env.LLV_GATE_LANE_ID, head = process.env.LLV_GATE_PUSH_HEAD;
+  const publication = Number.isFinite(admitBy) && lane && head && /^[a-f0-9]{40}$/i.test(head)
+    ? JSON.stringify([lane, head.toLowerCase()]) : undefined;
   const checkDeadline = () => {
     if (Date.now() >= admitBy) {
-      queue.cancel(key!);
+      if (publication) queue.deferPublication(key!, owner, publication);
+      else queue.cancel(key!);
       throw new PublicationAdmissionExpired();
     }
   };
@@ -617,7 +621,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     if (mode === "--claim" && (full || legacyBlocks())) return { reason, wait: null, slotBlocked: true };
     checkOwner();
     const gate = {
-      lastBeforeProbe, cap: configuredSlots, occupiedSlots: full ? undefined : capacity.busy,
+      lastBeforeProbe, cap: configuredSlots, publication, occupiedSlots: full ? undefined : capacity.busy,
       firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
       slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
     };

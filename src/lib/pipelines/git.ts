@@ -2741,13 +2741,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
+  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
   // fenced executor retains setup failures and cancels them on supersession.
   // Verify even an existing installation: an interrupted install may have
   // left node_modules incomplete, or a merged lockfile may have moved on.
-  if (fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
+  if (!ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
     && ["bun.lock", "bun.lockb"].some((file) => fs.existsSync(path.join(pipeline.worktreeDir, file)))) {
     try {
       // The shared graph installer calls Bun through the same fenced executor.
@@ -2796,10 +2797,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
   const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
-  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
-  // Older checkpoint-capable hooks can still dispatch the wall-clock guardian.
+  // Older preparers can expire an admission without preserving its FIFO age.
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
-    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationCpuAdmission");
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueResume");
   const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
@@ -2812,6 +2812,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
     LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
+    // On a cold checkout Bun can resolve the privacy scanner's imports
+    // from the publisher's installed tools without installing the project.
+    ...(ciDecides ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",

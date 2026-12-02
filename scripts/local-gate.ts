@@ -11,7 +11,7 @@ import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openS
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
-import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { cacheDirectory, checkEnvironment, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
@@ -467,6 +467,8 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
   delete checkEnv.LLV_GATE_RUNNER;
   const toolRoot = path.resolve(import.meta.dir, "..");
   const toolFiles = gateToolFiles(toolRoot);
+  const ciPlan = steps.some(step => step.name === "publication whitespace");
+  const moduleRoots = [path.join(root, "node_modules"), ...(env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean)];
   let unavailableReason = "dirty worktree";
   const snapshot = () => {
     try {
@@ -483,8 +485,13 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
         pins.push(path.join(runtimeCache, `codex-${version}/node_modules/@openai/codex-linux-${process.arch}/vendor/${target}-unknown-linux-musl/bin/codex`));
       }
       const which = (name: string) => Bun.which(name, { PATH: checkEnv.PATH ?? "" });
-      const tools = [process.execPath, which("bun"), which("bunx"), which("node"), which("git"), ...pins,
-        ...["node_modules/.bun/lock", "node_modules/typescript/package.json", "node_modules/eslint/package.json"].map(file => path.join(root, file))];
+      const tools = ciPlan ? [process.execPath, which("bun"), which("git")]
+        : [process.execPath, which("bun"), which("bunx"), which("node"), which("git"), ...pins,
+          ...["node_modules/.bun/lock", "node_modules/typescript/package.json", "node_modules/eslint/package.json"].map(file => path.join(root, file))];
+      // The privacy scanner imports entities. Bind its local and fallback
+      // installations to the receipt, even when the checkout has no compiler.
+      const dependencies = ciPlan ? fingerprint(moduleRoots.map(directory => dependencyTreeFingerprint(directory, "entities")))
+        : installedFingerprint(root);
       // Hash what the checks receive, never store its values. Execution roots,
       // deadlines and CPU tickets belong to a run, rather than its result.
       const environment = fingerprint([environmentFingerprint(checkEnv), shellStartupFingerprint(root, env.BASH_ENV)]);
@@ -493,7 +500,7 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
         head: fingerprint(head), tree: fingerprint(tree), base: fingerprint(base),
         branch: fingerprint(spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout),
         runtime: fingerprint([Bun.version, process.platform, process.arch]),
-        toolchain: fingerprint(toolchain), dependencies: installedFingerprint(root),
+        toolchain: fingerprint(toolchain), dependencies,
         "working inputs": workingInputsFingerprint(root), environment,
         "git config": fingerprint(git(root, ["config", "--list", "--show-origin"])),
       };
