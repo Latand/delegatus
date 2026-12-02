@@ -12,6 +12,7 @@ import { FileRuntimeEventStore } from "./eventStore";
 import { AgentMemoryCell, GIB, planAgentMemory } from "./agentMemory";
 import { killOwnedRun, type LiveRun } from "@/lib/agent/headless";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { SERVING_CONTAINER_PRIORITY } from "../../runtime-host/containerPriority";
 import { stopTerminalStructuredOrphan } from "./registry";
 
 const kernelTest = process.env.LLV_SIGNAL_SANDBOX_KERNEL_TEST === "1" ? test : test.skip;
@@ -246,23 +247,38 @@ test.skipIf(process.env.LLV_SIGNAL_SANDBOX_KERNEL_TEST !== "1" || !process.env.L
   const foreignIdentity = captureProcessIdentity(foreign.pid!);
   const source = `import {spawnSignalSandbox, signalAgentDomain, signalDomain, resolveSignalTooling} from './src/lib/runtime/agentSignalSandbox.ts';
 import fs from 'node:fs';
+import {execFileSync} from 'node:child_process';
+const { readServicePriority } = await import('./src/lib/runtime/servicePriority.ts');
+const priority = await readServicePriority();
+if (!priority?.gateComparison || priority.warning) throw Error('Serving and gate branch weights: '+JSON.stringify(priority));
+// Force the image's local fallback. The owned runner stamps its command PID.
+if (${mode === "completion"}) {
+  const privateView=execFileSync('/bin/bash',['/app/scripts/gate-slot.sh','/bin/sh','-c',
+    'test "$LLV_PORTABLE_TEST_RUNNER_PID" = "$$" && exec /bin/cat /proc/self/cgroup'],{
+    encoding:'utf8', timeout:8000, env:{...process.env, LLV_GATE_RUNNER:'off',
+      DBUS_SESSION_BUS_ADDRESS:'unix:path='+process.env.HOME+'/unavailable-bus', XDG_RUNTIME_DIR:process.env.HOME}
+  });
+  if(privateView.trim()!=='0::/') throw Error('Unexpected portable gate cgroup: '+privateView);
+}
 const tooling=resolveSignalTooling();
 if(tooling.gate.startsWith('/app/')) throw new Error('container path escaped into host tooling');
 const code=${JSON.stringify(`try {process.kill(${foreign.pid},'SIGTERM');throw Error('foreign signal succeeded')} catch(e) {if(e.code!=='ESRCH')throw e;}
 const child=Bun.spawn(['/bin/sleep','30']);child.kill('SIGTERM');await child.exited;if(child.signalCode!=='SIGTERM')throw Error('own cleanup failed');
-const gate=Bun.spawn(['bash',process.env.FIXTURE_GATE,'/bin/echo','container-gate'],{stdout:'pipe',stderr:'pipe'});
+const gate=Bun.spawn(['bash',process.env.FIXTURE_GATE,'/bin/cat','/proc/self/cgroup'],{stdout:'pipe',stderr:'pipe'});
 const [status,out,err]=await Promise.all([gate.exited,new Response(gate.stdout).text(),new Response(gate.stderr).text()]);
-if(status!==0||out.trim()!=='container-gate')throw Error(err);
+if(status!==0)throw Error(err);
+const group=out.trim().split('\\n').find(line=>line.startsWith('0::'))?.slice(3);
+if(!group?.startsWith(process.env.FIXTURE_GATE_BRANCH+'/') || !/[/]delegatus-gate-[^/]+[.]service$/.test(group)) throw Error('Unexpected managed gate group: '+out);
 if(${mode === "interruption"}) {await Bun.write(${JSON.stringify(proofFile)},'ready');await Bun.sleep(60_000);}
 console.log('container signal proof complete');`)};
-const child=await spawnSignalSandbox('bun',['-e',code],{env:{...process.env,FIXTURE_GATE:tooling.gate},stdio:['ignore','pipe','pipe']});
+const child=await spawnSignalSandbox('bun',['-e',code],{env:{...process.env,FIXTURE_GATE:tooling.gate,FIXTURE_GATE_BRANCH:priority.gateComparison.gateBranch},stdio:['ignore','pipe','pipe']});
 fs.writeFileSync(${JSON.stringify(domainFile + ".new")},JSON.stringify(signalDomain(child)));
 fs.renameSync(${JSON.stringify(domainFile + ".new")},${JSON.stringify(domainFile)});
 let out='',err='';child.stdout.on('data',x=>out+=x);child.stderr.on('data',x=>err+=x);
 try {await new Promise(r=>child.once('close',r));if(child.exitCode!==0||out.trim()!=='container signal proof complete')throw Error(err||out);console.log('bridge passed');}
 finally {if(child.exitCode===null&&child.signalCode===null)signalAgentDomain(child,'SIGKILL');}
 `;
-  const create = spawnSync("docker", ["create", "--privileged", "--pid=host", "--network=host", "--user", `${process.getuid!()}:${process.getgid!()}`,
+  const create = spawnSync("docker", ["create", ...SERVING_CONTAINER_PRIORITY, "--privileged", "--pid=host", "--network=host", "--user", `${process.getuid!()}:${process.getgid!()}`,
     "--mount", `type=bind,source=${root},target=${root}`, "--workdir", "/app",
     "-e", `HOME=${home}`, "-e", `XDG_CONFIG_HOME=${root}/config`, "-e", `LLV_STATE_DIR=${root}/state`,
     "-e", `XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR}`, "-e", `DBUS_SESSION_BUS_ADDRESS=${process.env.DBUS_SESSION_BUS_ADDRESS}`,
