@@ -4,6 +4,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import * as dismissals from "@/lib/attention/dismissals";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
@@ -24,14 +25,14 @@ import { prototypeDelivery } from "./decision";
 import { deliverPrototypeDecision, resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests } from "./deliveryWorker";
 import { decisionLock, findPrototypeRound, publishPrototype } from "./store";
 import { clearSeatRoundsForTests } from "./seatRounds";
-import { prototypeReviewReplica } from "./model";
+import { prototypeReviewNotices, prototypeReviewReplica, seatRoundNotice } from "./model";
 import { isPrototypeReplica } from "./replica";
 import { questions } from "./questionnaire.fixture";
 import { clearFormDeadlinesForTests, expiredFormDeadlines, FORM_DEADLINE_DUE_SQL, FORM_DEADLINE_EXTEND_MS, formTimerEligibility, operatorFormDeadline, readFormDeadline,
   seedFormDeadlinesForTests, setFormDeadline, type FormDeadline } from "./formDeadlines";
 import { PrototypeError } from "./input";
 import { FORM_DEADLINE_IDLE_POLL_MS, fireFormDeadline, resetFormDeadlineClockForTests, runFormDeadlineClock, startFormDeadlineClock, type FormDeadlineClockPorts } from "./formDeadlineClock";
-import { operatorDecisions, withNoticeTimers } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, withNoticeTimers } from "./read";
 import type { OperatorDecisionsRead, PrototypeDecision, PrototypeQuestion, PrototypeReviewNotice, PrototypeReviewRound } from "./types";
 
 /* docs/design/legatus/build-plan.md, slice 5: the answer timer and the
@@ -400,6 +401,45 @@ test("notices and the column carry the timer state for counts and order; forms w
   expect(column.find(view => view.id === pending.id)?.timer).toBeUndefined();
   installSwitch(false);
   expect(withNoticeTimers([notice(timed)])[0]!.timer).toEqual({ state: "operator-only" });
+});
+
+test("Decisions reads share one dismissal snapshot across waiting forms; a subsequent timer write checks again", async () => {
+  const seat = await seatForm("Timed seat form");
+  await setDeadline(seat.id, 30);
+  const tasks = Array.from({ length: 80 }, (_, i) => {
+    const task = boardTask(`task-read-${i}`);
+    const round = { ...seat, taskId: task.id, id: `pr_${i.toString(16).padStart(32, "0")}` };
+    return { ...task, prototypeReviews: [round] };
+  });
+  const index = new Map<string, dismissals.AttentionDismissalV1>();
+  const hide = (reviewId: string, taskId: string | null) => {
+    const subject = `prototype:${reviewId}`;
+    index.set(subject, { subject, kind: "prototype", taskId, at: AT, by: { kind: "operator" }, conversationId: null, path: null, reason: null, reasonId: null });
+  };
+  for (let i = 1; i < 800; i++) hide(`pr_${(1000 + i).toString(16).padStart(32, "0")}`, null);
+  const hidden = tasks[0]!.prototypeReviews[0]!;
+  hide(hidden.id, hidden.taskId);
+  const snapshot = spyOn(dismissals, "readExistingPrototypeDismissals").mockImplementation(() => new Map(index));
+  try {
+    const project = operatorDecisions(PROJECT, tasks, seat.id);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(project.round?.timer?.state).toBe("running");
+    expect(project.decisions).toHaveLength(80);
+    expect(project.decisions.some(row => row.id === hidden.id)).toBe(false);
+    snapshot.mockClear();
+    expect(operatorDecisionsAcross(key => key === PROJECT, tasks).decisions).toEqual(project.decisions);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+
+    hide(seat.id, null);
+    const notices = [seatRoundNotice(seat), ...prototypeReviewNotices(tasks.slice(0, 2))];
+    snapshot.mockClear();
+    expect(withNoticeTimers(notices, tasks).map(row => row.timer))
+      .toEqual([{ state: "operator-only" }, { state: "operator-only" }, undefined]);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    const before = readFormDeadline(seat.id);
+    expect(await refusal(setDeadline(seat.id, 40))).toMatchObject({ message: expect.stringContaining("not-waiting") });
+    expect(readFormDeadline(seat.id)).toEqual(before);
+  } finally { snapshot.mockRestore(); }
 });
 
 test("the Legatus log is operator-only, newest first, bounded, marks deadline decisions, and «It's mine» keeps the author and the cited rule", async () => {

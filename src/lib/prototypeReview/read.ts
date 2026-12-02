@@ -114,9 +114,11 @@ export function decisionAuthor(decidedBy: PrototypeDecision["decidedBy"]): Proto
   return decidedBy?.kind === "legatus" ? "legatus" : decidedBy?.kind === "agent" ? "seat" : "operator";
 }
 
-/** The installation half of timer eligibility, read once per answer. */
-function timerEnvironment() {
-  return { switchOn: legatusTimerSwitchOn(), legatus: !!localLegatusSeat() };
+/** Timer views use the same dismissals as the round list and the selected round. */
+function timerEnvironment(index = prototypeDismissals()) {
+  const switchOn = legatusTimerSwitchOn();
+  return { switchOn, legatus: switchOn && !!localLegatusSeat(),
+    hidden: (reviewId: string, taskId: string | null) => index.get(`prototype:${reviewId}`)?.taskId === taskId };
 }
 function withTimer<T extends PrototypeRoundRead>(view: T, round: PrototypeReviewRound | undefined, task: BoardTask | null,
   environment: ReturnType<typeof timerEnvironment>): T & { timer?: OperatorDecisionView["timer"] } {
@@ -162,7 +164,7 @@ export function operatorDecisionsAcross(allows: (project: string) => boolean, ta
 
 function decisionsWhere(allows: (project: string) => boolean, tasks: readonly BoardTask[], seatRounds: readonly PrototypeReviewRound[],
   index: ReturnType<typeof prototypeDismissals>): OperatorDecisionView[] {
-  const environment = timerEnvironment();
+  const environment = timerEnvironment(index);
   const now = Date.now();
   const fromTasks = tasks.filter(task => allows(canonicalProject(task.project)) && !runsElsewhere(task)).flatMap(task => {
     const rounds = task.prototypeReviews ?? [];
@@ -185,14 +187,14 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
 }
 
 /** One round of a project by its id, open or answered: a seat's own or a task's. */
-export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index?: ReadonlyMap<string, AttentionDismissalV1>): OperatorDecisionView | null {
+export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
   const key = canonicalProject(project);
   const seat = loadSeatRounds(key).find(round => round.id === reviewId);
-  if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment());
+  if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));
   const task = tasks.find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(round => round.id === reviewId));
   const round = task ? readPrototypeReviews(task, index).rounds.find(entry => entry.id === reviewId) : undefined;
   return round && task ? withTimer({ ...round, taskTitle: firstLineTitle(task.text) },
-    round.supersededBy || round.hidden ? undefined : task.prototypeReviews?.find(held => held.id === reviewId), task, timerEnvironment()) : null;
+    round.supersededBy || round.hidden ? undefined : task.prototypeReviews?.find(held => held.id === reviewId), task, timerEnvironment(index)) : null;
 }
 
 /** The seat's waiting forms and undelivered answers, beside the tasks' rounds. */

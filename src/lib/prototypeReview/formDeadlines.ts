@@ -197,10 +197,12 @@ function prototypeHidden(reviewId: string, taskId: string | null): boolean {
 
 /** What a form tells the operator about its deadline. Undefined: the form
     qualifies and Legatus has not set a deadline yet. */
-export function formTimerView(round: PrototypeReviewRound, task: BoardTask | null, record: FormDeadline | null = readFormDeadline(round.id),
-  environment?: { switchOn: boolean; legatus: boolean }): FormTimerView | undefined {
+export function formTimerView(round: PrototypeReviewRound, task: BoardTask | null, record?: FormDeadline | null,
+  environment?: { switchOn: boolean; legatus: boolean; hidden?: (reviewId: string, taskId: string | null) => boolean }): FormTimerView | undefined {
   if (round.decision) return undefined;
-  if (!formTimerEligibility(round, task, environment).ok) return { state: "operator-only" };
+  if ((environment && (!environment.switchOn || !environment.legatus))
+    || !formTimerEligibility(round, task, environment, environment?.hidden).ok) return { state: "operator-only" };
+  if (record === undefined) record = readFormDeadline(round.id);
   if (!record || record.state === "closed") return undefined;
   const takes = recommendedAnswers(round.questions!).map(answer => {
     const question = round.questions!.find(q => q.id === answer.questionId)!;
