@@ -14,6 +14,7 @@ import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { namedProjectDirectory } from "@/lib/projects/nameResolution";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { createTask, patchTask, TASK_DETAILS_LIMIT, TASK_TEXT_LIMIT } from "@/lib/tasks/commands";
@@ -241,8 +242,10 @@ function taskIdFor(identity: string): string {
     `8${identity.slice(17, 20)}`, identity.slice(20, 32)].join("-");
 }
 
-async function submitDirective(project: string, key: string, text: string, allowed: () => boolean): Promise<boolean> {
-  const origin = { kind: "operator" as const };
+/** Deliver an owner directive to the project's designated seat once per key.
+ * A retry with the same key and payload recovers the original send. */
+export async function submitDirective(project: string, key: string, text: string, allowed: () => boolean,
+  origin: MessageOrigin = { kind: "operator" }): Promise<boolean> {
   const admitted = resolveOrchestratorRelay(project, undefined, { origin, text }, text, key);
   if (!admitted.ok || admitted.terminalReceipt?.state === "failed") return false;
   if (admitted.operationId) return true;

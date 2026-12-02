@@ -52982,3 +52982,137 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     expect(failures).toEqual([]);
   }, 3_600_000);
 });
+
+describe("relay target project choice in the relay card", () => {
+  browserTest("a target's project select, its hint and its grant warning at 390 and 1440, light and dark, uk", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-project");
+    fs.mkdirSync(out, { recursive: true });
+    const assetRoot = fs.mkdtempSync(path.join(os.tmpdir(), "relay-project-browser-"));
+    const server = await serveEvidenceFixture(assetRoot);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const lang = "uk" as const;
+    const combos = ([390, 1440] as const).flatMap(width => (["light", "dark"] as const).map(scheme => ({ width, scheme })));
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const { width, scheme } of combos) {
+        const phone = width <= 440;
+        const context = await browser.newContext({
+          viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
+          timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}),
+        });
+        const page = await context.newPage();
+        const errors: string[] = [];
+        page.on("pageerror", error => errors.push(error.message));
+        try {
+          await page.clock.install({ time: new Date("2026-12-02T08:00:00.000Z") });
+          await context.addInitScript(({ lang }) => {
+            localStorage.setItem("llv_lang", lang);
+            // Invented projects and bots; a long name tests the select's width.
+            const projects = [
+              { project: "repo-atlas", label: "Атлас" },
+              { project: "repo-beacon", label: "Маяк — довга назва проєкту для перевірки ширини" },
+            ];
+            const settings: Record<string, { project: string | null; grantStatus: string }> = {
+              unset: { project: null, grantStatus: "none" },
+              granted: { project: "repo-atlas", grantStatus: "active" },
+              retired: { project: "repo-retired", grantStatus: "suspended" },
+            };
+            const target = (id: string, name: string) => ({
+              id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
+              model: "opus", effort: null, concurrency: 1, hardCapMinutes: 30, ...settings[id],
+            });
+            const relay = {
+              id: "relay", origin: "https://relay.example", name: "Ретранслятор", description: "",
+              owner: { namespace: "telegram", id: "owner", display_name: "Власник", handle: null },
+              pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
+              targets: [target("unset", "Бот підтримки"), target("granted", "Бот продажів"), target("retired", "Старий бот")],
+            };
+            const writes: string[] = [];
+            const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+            const relayFetch = (url: URL, init?: RequestInit): Response | null => {
+              const method = (init?.method ?? "GET").toUpperCase();
+              if (url.pathname === "/api/accounts") return json({
+                claude: { active: "main", accounts: [{ id: "main", label: "Account A", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }] },
+                codex: { active: "", accounts: [] },
+              });
+              if (!url.pathname.startsWith("/api/external-relay")) return null;
+              if (method !== "GET") { writes.push(`${method} ${url.pathname} ${String(init?.body ?? "")}`); return json({ relay }); }
+              if (url.pathname === "/api/external-relay") return json({ relays: [relay], pending: [], projects,
+                status: [{ id: "relay", state: { state: "polling" }, running: {} }] });
+              if (url.pathname === "/api/external-relay/known") return json({ known: [] });
+              if (url.pathname === "/api/external-relay/trusted-requesters") {
+                const id = url.searchParams.get("target") ?? "";
+                const own = relay.targets.find(item => item.id === id)!;
+                const entries = id === "unset" ? [] : [{ id: "owner", label: "Власник", kind: "paired-owner", tier: "owner",
+                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
+                  entries, pending: null, otherSession: null, history: [] });
+              }
+              return json({ error: "not_found" }, 404);
+            };
+            let fetcher = window.fetch;
+            Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+              fetcher = (async (input: RequestInfo | URL, init?: RequestInit) =>
+                relayFetch(new URL(String(input), location.origin), init) ?? next(input, init)) as typeof fetch;
+            } });
+            Object.assign(window, { relayProjectWrites: () => writes });
+          }, { lang });
+          await page.goto(server.base);
+          await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          const card = page.locator("[data-external-relay-settings] [data-external-relay='relay']");
+          await card.locator("[data-external-relay-target='unset']").waitFor({ timeout: 15_000 });
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+            const row = card.locator(`[data-external-relay-target='${id}']`);
+            const fold = row.locator("[data-external-relay-target-fold]");
+            if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
+            const select = row.locator("[data-external-relay-project]");
+            await select.waitFor();
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
+              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? "Атлас" : "repo-retired");
+            expect(await row.locator("[data-external-relay-project-grants]").count()).toBe(id === "unset" ? 0 : 1);
+            await row.scrollIntoViewIfNeeded();
+            const geometry = await row.evaluate((element, phone) => {
+              const viewport = document.documentElement.clientWidth;
+              const controls = [...element.querySelectorAll<HTMLElement>("button, a, input, select")].filter(node => node.getClientRects().length > 0 && !node.hidden);
+              const defects = controls.flatMap(node => {
+                const box = node.getBoundingClientRect();
+                const name = Object.keys(node.dataset)[0] ?? node.getAttribute("aria-label") ?? node.tagName.toLowerCase();
+                const outside = box.left < -0.5 || box.right > viewport + 0.5;
+                const short = phone && box.height < 44 && node.tagName === "SELECT";
+                return outside || short ? [{ name, outside, short }] : [];
+              });
+              const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
+                && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
+              const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+                labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
+            }, phone);
+            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            const file = `${lang}-${width}-${scheme}-${state}.png`;
+            await row.screenshot({ path: path.join(out, file) });
+            readings.push({ lang, width, scheme, state, file, ...geometry });
+          }
+          // Choosing and clearing write through the existing settings route.
+          const unsetRow = card.locator("[data-external-relay-target='unset']");
+          const fold = unsetRow.locator("[data-external-relay-target-fold]");
+          if (await fold.getAttribute("aria-expanded") !== "true") await (phone ? fold.tap() : fold.click());
+          await unsetRow.locator("[data-external-relay-project]").selectOption("repo-atlas");
+          await page.waitForFunction(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites().length > 0, undefined, { timeout: 10_000 });
+          expect(await page.evaluate(() => (window as unknown as { relayProjectWrites(): string[] }).relayProjectWrites()))
+            .toEqual(['PATCH /api/external-relay/relays/relay {"target":{"id":"unset","project":"repo-atlas"}}']);
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally {
+      await browser.close();
+      sockets.close();
+      server.stop();
+      fs.rmSync(assetRoot, { recursive: true, force: true });
+    }
+  }, 300_000);
+});

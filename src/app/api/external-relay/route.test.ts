@@ -413,3 +413,22 @@ test("recent answers and one exchange are read-only reads for the operator alone
     setCallerConversationResolverForTests(null);
   }
 });
+test("status offers each designated project as a relay target's project, by its name and without the Legatus seat", async () => {
+  const seats = await import("@/lib/orchestrator/seats");
+  const { legatusProjectKey } = await import("@/lib/projects/serviceProject");
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  expect(persistProjectAliases([
+    { source: "project-beacon", target: "project-beacon", displayName: "Beacon" },
+    { source: "project-atlas", target: "project-atlas", displayName: "Atlas" },
+  ])).toBe(true);
+  const seat = (project: string) => ({ project, conversationId: `conversation_${project}`, seatEpoch: 1 }) as unknown as ReturnType<typeof seats.activeOrchestratorSeats>[number];
+  const active = spyOn(seats, "activeOrchestratorSeats").mockReturnValue([seat("project-beacon"), seat("project-atlas"), seat(legatusProjectKey("install-fixture"))]);
+  try {
+    const response = await GET(new NextRequest(`${origin}/api/external-relay`, local()));
+    expect(response.status).toBe(200);
+    expect((await response.json()).projects).toEqual([
+      { project: "project-atlas", label: "Atlas" },
+      { project: "project-beacon", label: "Beacon" },
+    ]);
+  } finally { active.mockRestore(); }
+});

@@ -66,7 +66,7 @@ const click = async (element: Element | null | undefined) => {
   await act(async () => (element as HTMLElement).click());
   await act(async () => settle());
 };
-/** Unfolds a target's row, where its engine, model, effort, concurrency and member limit are. */
+/** Unfolds a target's row, where its engine, model, effort, concurrency, member limit and project are. */
 const unfold = async (row: Element) => {
   if (row.querySelector("[data-external-relay-target-fold]")?.getAttribute("aria-expanded") !== "true") await click(row.querySelector("[data-external-relay-target-fold]"));
   return row;
@@ -213,8 +213,8 @@ test("a paired relay: poller state, last outcome and progress, per-target settin
   /* Unfolded in place: the new-agent form's engine pills, model and effort, then concurrency and the member limit. */
   await unfold(first);
   expect(first.querySelector('[data-external-relay-engine] [role=radio][aria-checked="true"]')?.textContent).toBe("Claude");
-  expect(Array.from(first.querySelectorAll("select")).map((select) => (select as HTMLSelectElement).value)).toEqual(["opus", "low", "2"]);
-  expect(Array.from(first.querySelectorAll("select")).map((select) => select.getAttribute("aria-label"))).toEqual(["Model · Support bot", "Effort · Support bot", "At once · Support bot"]);
+  expect(Array.from(first.querySelectorAll("select")).map((select) => (select as HTMLSelectElement).value)).toEqual(["opus", "low", "2", ""]);
+  expect(Array.from(first.querySelectorAll("select")).map((select) => select.getAttribute("aria-label"))).toEqual(["Model · Support bot", "Effort · Support bot", "At once · Support bot", "Project · Support bot"]);
   expect((first.querySelector("[data-external-relay-member-limit]") as HTMLInputElement).value).toBe("10");
   /* One row is open at a time. */
   const second = card.querySelector("[data-external-relay-target=bot-2]")!;
@@ -1096,3 +1096,38 @@ for (const surface of ["settings", "onboarding"] as const) {
     expect(host.querySelector("[role=alert]")).toBeNull();
   });
 }
+
+test("a target's project is chosen, cleared and kept through the existing settings write", async () => {
+  accounts({ codex: [signedIn("work")] });
+  const projects = [{ project: "repo-atlas", label: "Atlas" }, { project: "repo-beacon", label: "Beacon" }];
+  answers.relay = { relays: [relay({ targets: [
+    target({ engine: "codex", model: "gpt-6-astra", answered_by: "install", grantStatus: "none" }),
+    target({ id: "bot-2", name: "Other bot", engine: "codex", model: "gpt-6-astra", project: "repo-retired", grantStatus: "active" }),
+  ] })], pending: [], status: [], projects };
+  route((url, init) => url === "/api/external-relay/relays/relay-1" && init?.method === "PATCH" ? jsonResponse({ relay: relay() }) : undefined);
+  const host = await mount(<ExternalRelaySection />);
+  const patches = () => harness.calls.filter((call) => call.method === "PATCH").map((call) => call.body);
+  const first = await unfold(host.querySelector("[data-external-relay-target=bot-1]")!);
+  const select = (row: Element, name: string) => row.querySelector<HTMLSelectElement>(`select[aria-label="Project · ${name}"]`)!;
+  expect(Array.from(select(first, "Support bot").options).map(option => [option.value, option.text]))
+    .toEqual([["", "Not set"], ["repo-atlas", "Atlas"], ["repo-beacon", "Beacon"]]);
+  expect(select(first, "Support bot").value).toBe("");
+  expect(first.textContent).toContain("Without a project, the relay asks which one.");
+  // No trusted requester to suspend: no warning about them.
+  expect(first.querySelector("[data-external-relay-project-grants]")).toBeNull();
+  await choose(select(first, "Support bot"), "repo-atlas");
+  expect(patches()).toEqual([{ target: { id: "bot-1", project: "repo-atlas" } }]);
+
+  // A stored project no longer offered stays selected under its key, and clearing it saves null.
+  const second = await unfold(host.querySelector("[data-external-relay-target=bot-2]")!);
+  expect(select(second, "Other bot").value).toBe("repo-retired");
+  expect(Array.from(select(second, "Other bot").options).map(option => option.value)).toEqual(["", "repo-retired", "repo-atlas", "repo-beacon"]);
+  expect(second.querySelector("[data-external-relay-project-grants]")?.textContent)
+    .toBe("Changing the project suspends this target’s trusted requesters, the owner included, until they are added again for the new project.");
+  await choose(select(second, "Other bot"), "");
+  expect(patches().at(-1)).toEqual({ target: { id: "bot-2", project: null } });
+  try {
+    await act(async () => setLocale("uk"));
+    expect(second.querySelector("select[aria-label='Проєкт · Other bot'] option")?.textContent).toBe("Не вибрано");
+  } finally { await act(async () => setLocale("en")); }
+});

@@ -10,7 +10,24 @@ import {
   publicRelay,
   readRelayStore,
 } from "@/lib/externalRelay/store";
+import { projectDisplayName } from "@/lib/displayNames";
+import { activeOrchestratorSeats, canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
+import { projectAliasSnapshot } from "@/lib/projects/aliases";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 export const runtime = "nodejs";
+
+/** Projects a relay target can hand the owner's requests to: those with a designated seat. */
+function relayProjectOptions(): { project: string; label: string }[] {
+  try {
+    const names = projectAliasSnapshot().displayNames;
+    const projects = new Set(activeOrchestratorSeats().map(seat => canonicalOrchestratorProject(seat.project)));
+    return [...projects].filter(project => !isLegatusProject(project))
+      .map(project => ({ project, label: projectDisplayName(project, names[project]) }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  } catch {
+    return [];
+  }
+}
 export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   const denied = guardRelayRoute(req);
@@ -26,5 +43,6 @@ export async function GET(req: NextRequest) {
     },
     pending: store.pending.map(publicPending),
     status: externalRelayRows(),
+    projects: relayProjectOptions(),
   });
 }

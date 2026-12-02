@@ -89,8 +89,11 @@ type StatusRow = {
   state: { state: string; lastOutcome: string | null; lastOutcomeAt: string | null; alarm?: string | null; alarmAt?: string | null; lastProgress: { targetId: string; label: string; at: string } | null };
   running: Record<string, number>;
 };
+/** A project a target can hand the owner's requests to: one with a designated seat. */
+export type RelayProjectOption = { project: string; label: string };
 export type RelayState = {
   relays: RelayView[];
+  projects?: RelayProjectOption[];
   pending: PendingView[];
   status: StatusRow[];
   reviewDestination?: { reason: OwnerDestinationReason } | { targetName: string; installationOwner: boolean };
@@ -455,9 +458,36 @@ function SettingLine({ label, children }: { label: string; children: ReactNode }
  * pills, model and effort of the new-agent form, the concurrency, the member
  * limit with who it exempts, and what the target still needs.
  */
-function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fresh = false }: {
+/**
+ * Where the owner's handoffs go when the message names no project. Cleared,
+ * the relay asks the owner which project. The route re-scopes trusted
+ * requesters when the project changes; the second line says so first.
+ */
+function ProjectField({ target, projects, actions }: { target: Target; projects: readonly RelayProjectOption[]; actions: Actions }) {
+  const { t } = useLocale();
+  const listed = target.project === null || projects.some(option => option.project === target.project);
+  return (
+    <>
+      <SettingLine label={t("externalRelay.target.project")}>
+        <Select aria-label={`${t("externalRelay.target.project")} · ${target.name}`} value={target.project ?? ""} disabled={actions.busy}
+          data-external-relay-project="" className={`min-w-0 max-w-[60%] sm:w-56 ${PHONE_SELECT}`}
+          onChange={(event) => { const project = event.target.value || null; if (project !== target.project) actions.patchTarget(target, { project }); }}>
+          <option value="">{t("externalRelay.target.projectNone")}</option>
+          {listed ? null : <option value={target.project!}>{target.project}</option>}
+          {projects.map(option => <option key={option.project} value={option.project}>{option.label}</option>)}
+        </Select>
+      </SettingLine>
+      <p className="text-caption leading-4 text-muted">{t("externalRelay.target.projectHint")}</p>
+      {target.grantStatus && target.grantStatus !== "none"
+        ? <p data-external-relay-project-grants="" className="text-caption leading-4 text-muted">{t("externalRelay.target.projectGrants")}</p> : null}
+    </>
+  );
+}
+
+function TargetRow({ relay, target, projects, running, signedIn, actions, open, onOpen, fresh = false }: {
   relay: RelayView;
   target: Target;
+  projects: readonly RelayProjectOption[];
   /** A clone this page just created: its row is tinted and marked «Новий». */
   fresh?: boolean;
   running: number;
@@ -562,6 +592,7 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
             <MemberLimitField target={target} actions={actions} />
           </SettingLine>
           <p className="text-caption leading-4 text-muted">{t("externalRelay.target.memberLimitHint")}</p>
+          <ProjectField target={target} projects={projects} actions={actions} />
           <TrustedRequesters relay={relay.id} target={target.id} project={target.project} grantStatus={target.grantStatus ?? "none"} />
           {noAccount ? (
             <p data-external-relay-no-account="" className="flex items-start gap-1.5 text-caption leading-4 text-warning">
@@ -604,7 +635,7 @@ async function adoptTargets(relayId: string, targets: Target[], engine: RelayEng
  * the others (the sidebar's entry for the service) and open in the agent window.
  * For clone-capable relays the card also shows the agent's latest request.
  */
-function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: RelayView; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
+function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -711,7 +742,7 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
       {relay.targets.length ? (
         <div className="flex min-w-0 flex-col">
           {relay.targets.map((target) => (
-            <TargetRow key={target.id} relay={relay} target={target} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
+            <TargetRow key={target.id} relay={relay} target={target} projects={projects} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
               open={open === target.id} onOpen={() => setOpen((value) => value === target.id ? null : target.id)} fresh={target.id === freshId} />
           ))}
         </div>
@@ -767,7 +798,7 @@ export function ExternalRelaySection({ pairEngine = null, pairDisabled = false, 
         ) : null;
         const connected = state.relays.map((relay) => relay.origin);
         const cards = state.relays.map((relay) => (
-          <RelayCard key={relay.id} relay={relay} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
+          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
         ));
         const pairing = <RelayPairing key="pairing" resume={resume} disabled={pairDisabled} known={known} connected={connected} onPaired={paired} onChanged={() => void refresh()} />;
         // The one-button connection leads while a built-in relay is still to connect.
