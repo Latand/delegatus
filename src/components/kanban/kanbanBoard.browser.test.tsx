@@ -23134,7 +23134,8 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       for (const width of [1440, 1000, 390] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const phone = width === 390;
         const name = `${width}-${lang}-${theme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=empty&scenario=stops`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const url = `${server.base}?lang=${lang}&legatus=empty&scenario=stops`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
         const fail = (what: string) => failures.push(`${name}: ${what}`);
         const scope = phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]";
         const shot = (part: string) => page.screenshot({ path: path.join(STOPS_OUT, `${name}-${part}.png`) });
@@ -23239,7 +23240,9 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           agree(await read(), 8, "after Undo");
           await page.locator(`${scope} [data-wait-card]:has([data-decision-row="${secretId}"]) [data-wait-dismiss]`).click();
           await page.waitForTimeout(400);
-          await page.reload();
+          /* The app keeps its place in the hash and drops the query, so the reload asks for the same scene again. */
+          await page.goto("about:blank");
+          await page.goto(url);
           await openList();
           const again = await read();
           readings[`${name}-reloaded`] = again;

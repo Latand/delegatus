@@ -51,15 +51,15 @@ export function WaitCard({ reason, clip = false, where, age, open, onToggle, onD
           className={`group flex min-h-11 min-w-0 flex-1 flex-col justify-center gap-0.5 rounded-surface py-2 pl-3 text-left ${FOCUS}`}
         >
           <span data-wait-reason="" className={`block w-full text-ui font-semibold text-primary ${clip ? "truncate" : "[overflow-wrap:anywhere]"}`}>{reason}</span>
-          <span className="flex w-full min-w-0 items-start gap-1.5 text-label text-muted">
+          <span className="flex w-full min-w-0 items-start gap-2 text-label text-muted">
             {where || age ? (
               /* One line: the age gives way whole before the project's name is cut. */
-              <span className="flex h-[1lh] min-w-0 flex-wrap gap-x-1 overflow-hidden">
+              <span className="flex h-[1lh] min-w-0 flex-1 flex-wrap gap-x-1 overflow-hidden">
                 {where ? <span data-wait-project="" className="max-w-full truncate">{where}</span> : null}
                 {age ? <span data-attention-age="" className="shrink-0">{where ? "· " : ""}{age}</span> : null}
               </span>
             ) : null}
-            <span className="inline-flex shrink-0 items-center gap-0.5 font-semibold group-hover:text-primary">
+            <span className="ml-auto inline-flex shrink-0 items-center gap-0.5 font-semibold group-hover:text-primary">
               {t("secretRequest.details")}<ChevronDown className={`h-3.5 w-3.5 ${open ? "rotate-180" : ""}`} aria-hidden />
             </span>
           </span>

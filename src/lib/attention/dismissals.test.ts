@@ -575,13 +575,15 @@ test("an archived finished ask is durably cleared and stays restored after Undo 
 
 test("a secret request's card leaves every read and the request stays open; a new request asks, and Undo brings the card back", async () => {
   const roots = process.env.LLV_SECRET_ROOTS;
-  process.env.LLV_SECRET_ROOTS = sandbox;
+  /* Outside the state directory, which a request may never write into. */
+  const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "llv-dismissed-secrets-")));
+  process.env.LLV_SECRET_ROOTS = folder;
   try {
     const { createSecretRequest, findSecretRequestRecord } = await import("@/lib/secretRequests/store");
     const { operatorSecretRequests, operatorSecretRequestsAcross, secretRequestNotices } = await import("@/lib/secretRequests/operatorRead");
     const project = "secret-fixture";
     const ask = (name: string) => createSecretRequest({ project, requester: { conversationId: `fixture-${name}`, role: "agent", title: "Fixture", engine: "codex", model: null, seat: { conversationId: "fixture-seat", title: null } } },
-      { clientRequestId: name, purpose: `Provision ${name}`, destination: { kind: "file", path: path.join(sandbox, name) } });
+      { clientRequestId: name, purpose: `Provision ${name}`, destination: { kind: "file", path: path.join(folder, name) } });
     const first = await ask("one");
     const target = parseDismissalTarget({ kind: "secret-request", requestId: first.id }, { allowSubjects: true });
     const marks = async () => Object.fromEntries((await secretRequestNotices()).map((row) => [row.id, row.dismissed === true]));
@@ -609,6 +611,7 @@ test("a secret request's card leaves every read and the request stays open; a ne
   } finally {
     if (roots === undefined) delete process.env.LLV_SECRET_ROOTS;
     else process.env.LLV_SECRET_ROOTS = roots;
+    fs.rmSync(folder, { recursive: true, force: true });
   }
 });
 
