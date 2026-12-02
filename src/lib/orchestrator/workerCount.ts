@@ -12,7 +12,7 @@ export interface WorkerCountSources {
   children: () => readonly { conversationId: string; parentConversationId: string; pipeline: boolean; deputy: boolean }[];
   deputies?: () => readonly string[];
 }
-function workerSeats(parentIds: ReadonlySet<string>) {
+function workerSeats(parentIds: ReadonlySet<string>, resolveDirectories: boolean) {
   const active = activeOrchestratorSeats();
   const registry = agentRegistry();
   const parentContexts = parentIds.size ? registry.workerSeatContexts([...parentIds]) : new Map<string, { conversationId: string; directories: string[] }>();
@@ -26,11 +26,11 @@ function workerSeats(parentIds: ReadonlySet<string>) {
     try { return fs.statSync(directory).isDirectory(); } catch { return false; }
   }) ?? null;
   return [
-    ...active.map(seat => ({ project: seatProjectNow(seat, cwdOf), conversationId: seat.conversationId ? contexts.get(seat.conversationId)?.conversationId ?? seat.conversationId : null })),
+    ...active.map(seat => ({ project: resolveDirectories ? seatProjectNow(seat, cwdOf) : seat.project, conversationId: seat.conversationId ? contexts.get(seat.conversationId)?.conversationId ?? seat.conversationId : null })),
     ...historical.map(seat => ({ project: canonicalOrchestratorProject(seat.project), conversationId: contexts.get(seat.conversationId)?.conversationId ?? seat.conversationId })),
   ];
 }
-export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}) {
+export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}, { resolveSeatDirectories = true } = {}) {
   const byProject = new Map<string, number>();
   const add = (project: string) => {
     const key = canonicalOrchestratorProject(project);
@@ -41,7 +41,7 @@ export function projectWorkerCounts(sources: Partial<WorkerCountSources> = {}) {
   }
   const children = (sources.children ?? (() => agentRegistry().liveWorkerChildren()))();
   const parentIds = new Set(children.map(child => child.parentConversationId));
-  const seats = new Map((sources.seats ?? (() => workerSeats(parentIds)))().flatMap(seat => seat.conversationId ? [[seat.conversationId, seat.project] as const] : []));
+  const seats = new Map((sources.seats ?? (() => workerSeats(parentIds, resolveSeatDirectories)))().flatMap(seat => seat.conversationId ? [[seat.conversationId, seat.project] as const] : []));
   const counted = new Set<string>();
   const deputies = new Set(sources.deputies ? sources.deputies() : deputyConversationRefs()?.conversationIds ?? []);
   for (const child of children) {

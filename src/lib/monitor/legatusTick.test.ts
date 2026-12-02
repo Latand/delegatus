@@ -716,3 +716,18 @@ test("a successor receives waiting forms acknowledged by its predecessor, with s
     updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
   }
 }));
+
+test("only the Legatus seat runs the capacity check, including a tick with no model wake due", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const checks: string[] = [];
+  for (const active of [seat, designate(DESTINATION, destinationWorker)]) {
+    const rig = harness({ seat: active, now: NOW + MINUTE, settings: defaultSeatTickSettings(active.project),
+      stateFile: path.join(process.env.LLV_STATE_DIR!, `capacity-tick-${active.conversationId}.json`) });
+    rig.deps.sources!.capacityGovernor = async (id, conversationId, epoch) => {
+      checks.push(`${id}/${conversationId}/${epoch}`);
+    };
+    await runSeatTickCheck(active.project, rig.deps);
+    if (active === seat) expect(rig.sent).toHaveLength(0);
+  }
+  expect(checks).toEqual([`${project}/${LEGATUS}/${seat.seatEpoch}`]);
+}));

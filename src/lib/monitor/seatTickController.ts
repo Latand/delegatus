@@ -1550,6 +1550,8 @@ async function runSeatTickCheckWithJournal(
       work.source("liveness", () => target.liveness(...args), []);
     if (key === "workerAsks" && target.workerAsks) return (...args: Parameters<NonNullable<SeatTickSources["workerAsks"]>>) =>
       work.source("workerAsks", () => target.workerAsks!(...args), null);
+    if (key === "capacityGovernor" && target.capacityGovernor) return (...args: Parameters<NonNullable<SeatTickSources["capacityGovernor"]>>) =>
+      work.source("capacityGovernor", () => target.capacityGovernor!(...args), undefined);
     if (key === "recordRuleReports" && target.recordRuleReports) return (project: string, at: string) =>
       work.source("recordRuleReports", () => target.recordRuleReports!(project, at), undefined);
     if (key === "prepareRead" && target.prepareRead) return async () => {
@@ -2436,7 +2438,9 @@ async function check(
      the gather pages from and starts the hourly bound, and a rotation means
      taking the payload back out of the queue the row carried it across the
      rotation for. */
-  if (legatus && sources.seatFor(canonical).active?.conversationId) {
+  const governorSeat = legatus ? sources.seatFor(canonical).active : null;
+  if (governorSeat?.conversationId) {
+    await sources.capacityGovernor?.(canonical, governorSeat.conversationId, governorSeat.seatEpoch);
     await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
   }
   const opening = sources.now();
