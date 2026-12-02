@@ -685,7 +685,7 @@ files; commits with hooks. `src/runtime-host/**`, `bin/**` and the
    Learned rules (`ListChecks`), Dictation (`Mic`), Read aloud (`Volume2`),
    Voice Delegatus (`AudioLines`). When `held`, the line is amber
    «<provider>, no key». When the OpenAI key is present, a divider and the
-   muted footnote «Codex agents keep signing in with their subscription.»
+   muted footnote «Codex agents sign in with their own Codex accounts; the key and sign-in on this page do not change them.»
    close the group. Its data is one `GET /api/openai-services` when the page
    mounts and after any key change. The group renders in every key state; it
    is absent when that GET is refused (team member) or fails (no new notice;
@@ -769,7 +769,7 @@ while OpenAI serves them).
 | Key text (en) | uk |
 | --- | --- |
 | Choose OpenAI in each setting | OpenAI вибирається в налаштуваннях |
-| Codex agents keep signing in with their subscription. | Агенти Codex і далі входять за підпискою. |
+| Codex agents sign in with their own Codex accounts; the key and sign-in on this page do not change them. | Агенти Codex входять через свої акаунти Codex; ключ і вхід на цій сторінці їх не змінюють. |
 | Memory in chats | Пам’ять у розмовах |
 | Read aloud | Читання вголос |
 | <name>, no key | <name>, без ключа |

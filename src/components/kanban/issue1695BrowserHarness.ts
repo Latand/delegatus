@@ -2672,6 +2672,20 @@ const planKeys = (scene: string, selector: string, interact?: (row: Locator) => 
     if (await row.evaluate(element => element.previousElementSibling?.getAttribute("data-keys-row")) !== "openai")
       throw new Error("ChatGPT plan must follow the OpenAI key");
     await interact?.(row);
+    const read = await row.evaluate(element => {
+      const left = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getClientRects()[0]!.left; };
+      const input = element.querySelector<HTMLInputElement>("[data-chatgpt-plan-paste] input");
+      let clipped = 0;
+      if (input) {
+        const style = getComputedStyle(input);
+        const pen = document.createElement("canvas").getContext("2d")!;
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        clipped = pen.measureText(input.placeholder).width - (input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+      }
+      return { offColumn: left(element.querySelector("span.font-semibold")!) - left(element.previousElementSibling!.querySelector("span.font-semibold")!), clipped };
+    });
+    if (Math.abs(read.offColumn) > 1) throw new Error(`The plan row starts ${read.offColumn.toFixed(1)} px off the key names`);
+    if (read.clipped > 0) throw new Error(`The address placeholder is cut by ${read.clipped.toFixed(1)} px`);
   },
   defining: `[data-keys-row='chatgpt-plan']${selector}`,
 });
@@ -2681,6 +2695,18 @@ const noPlanAction = async (row: Locator) => {
 const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
+  planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
+  planKeys("ended", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-paste-refusal='paste_no_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+    // The field goes with the attempt and the list moves up under the pointer: no row is framed hovered.
+    await row.locator("[data-chatgpt-plan-paste]").waitFor({ state: "detached" });
+    await row.page().mouse.move(0, 0);
+  }),
   planKeys("connected", " [data-keys-menu][role=menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     const menu = row.getByRole("menu");
@@ -2698,7 +2724,10 @@ const PLAN_FRAMES = [
     await row.locator("[role=status]").nth(1).waitFor();
     await row.locator("[data-chatgpt-plan-start]").waitFor();
   }),
-  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]"),
+  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]", async row => {
+    const actions = await row.locator("button:not([data-chatgpt-plan-menu])").count();
+    if (actions !== 1) throw new Error(`A rejected registration offered ${actions} actions`);
+  }),
   planKeys("limit", "[data-chatgpt-plan-state='plan_limit'] [data-keys-menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
@@ -2707,9 +2736,7 @@ const PLAN_FRAMES = [
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
   }),
-  planKeys("remote", "[data-chatgpt-plan-state='remote_browser']", noPlanAction),
   planKeys("staging", "[data-chatgpt-plan-state='off_staging']", noPlanAction),
-  planKeys("unconfigured", "[data-chatgpt-plan-state='off_unconfigured']", noPlanAction),
   planKeys("unsupported", "[data-chatgpt-plan-state='off_unsupported_platform']", noPlanAction),
   planKeys("declined", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("unconfirmed", " a[href='https://chatgpt.com/settings']"),
