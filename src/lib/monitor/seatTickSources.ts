@@ -39,6 +39,7 @@ import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenanc
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
@@ -1372,7 +1373,7 @@ function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | n
         }
         const observation = observations.get(condition.engine)?.find(row => row.engine === condition.engine && row.accountId === condition.accountId);
         const window = observation?.limits?.[condition.window];
-        pauseConditionMet = liveFreshObservation(observation, now) && !!window
+        pauseConditionMet = liveFreshObservation(observation, now) && !!window && !quotaWindowExpired(window, now)
           && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < condition.belowPercent;
       }
       return [pipeline.id, { pausedBy: by, pausedAt: pipeline.pausedAt ?? pipeline.createdAt,

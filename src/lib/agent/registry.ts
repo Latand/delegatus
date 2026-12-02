@@ -11997,7 +11997,7 @@ export class AgentRegistry {
   }
 
   engineRouting(engine: AgentEngine): { activeAccountId: string | null; revision: number } {
-    return this.readKeyed(file => clone(file.engineRouting[engine]));
+    return this.readKeyed(file => clone(file.engineRouting[engine]), { skipColdKeyInitialization: true });
   }
 
   migrationIntent(id: string): MigrationIntent | null {
@@ -13016,12 +13016,41 @@ export class AgentRegistry {
     return finished.acquired;
   }
 
+  accountsPanelSnapshot() {
+    return this.readKeyed(file => {
+      const phases = new Map<string, Map<string, number>>();
+      const count = (id: string, phase: string, n: number) => {
+        let row = phases.get(id);
+        if (!row) phases.set(id, row = new Map());
+        row.set(phase, (row.get(phase) ?? 0) + n);
+      };
+      const store = this.sqliteMode === "read" || this.sqliteMode === "sqlite" ? this.sqliteStore : null;
+      if (!store) {
+        for (const { migration } of Object.values(file.conversations)) {
+          if (migration) count(migration.intentId, migration.phase, 1);
+        }
+      }
+      const migrationIntents = registryRowsMatching(file, "migrationIntents", "state", "draining")
+        .filter(intent => intent.scope !== "conversation");
+      const failed = store?.failedAccountMigrationIds() ?? [...phases.keys()].filter(id => phases.get(id)?.has("failed-recoverable"));
+      for (const id of failed) {
+        const intent = file.migrationIntents[id];
+        if (intent?.state === "complete" && intent.scope !== "conversation") migrationIntents.push(intent);
+      }
+      if (store) for (const intent of migrationIntents) {
+        for (const row of store.accountMigrationPhaseCounts(intent.id)) count(intent.id, row.phase, row.count);
+      }
+      return { phases, migrationIntents, engineRouting: file.engineRouting,
+        autoBalance: file.autoBalance, quotaObservations: file.quotaObservations };
+    }, { skipColdKeyInitialization: true });
+  }
+
   autoBalancePolicy(engine: AgentEngine): AutoBalancePolicy {
-    return this.readKeyed(file => clone(file.autoBalance[engine]));
+    return this.readKeyed(file => clone(file.autoBalance[engine]), { skipColdKeyInitialization: true });
   }
 
   quotaObservations(engine: AgentEngine): DurableQuotaObservation[] {
-    return this.readKeyed(file => clone(Object.values(file.quotaObservations[engine])));
+    return this.readKeyed(file => clone(Object.values(file.quotaObservations[engine])), { skipColdKeyInitialization: true });
   }
 
   /** Records one account's live reading outside the controller's evaluation
@@ -13039,7 +13068,7 @@ export class AgentRegistry {
       for (const observation of observations) {
         file.quotaObservations[observation.engine][observation.accountId] = clone(observation);
       }
-    });
+    }, { deliveryOnly: true, skipColdKeyInitialization: true });
   }
 
   recordQuotaEvaluation(input: {
@@ -13073,7 +13102,7 @@ export class AgentRegistry {
       }
       policy.revision += 1;
       return { sustained, routeRevision: file.engineRouting[input.engine].revision, policy: clone(policy) };
-    });
+    }, { deliveryOnly: true, skipColdKeyInitialization: true });
   }
 
   setAutoBalancePolicy(engine: AgentEngine, enabled: boolean, expectedRevision?: number): AutoBalancePolicy {

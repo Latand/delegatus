@@ -5,7 +5,7 @@ import { activeClaudeAccountId, claudeAccountsMutationLocked, claudeLegacyAccoun
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "@/lib/accounts/claudeLogin";
 import { providerCredentialChangedAt, readProviderMessageHealth } from "@/lib/accounts/claudeProviderHealth";
 import { antigravityAccountSection } from "@/lib/accounts/antigravityAccountSection";
-import { cliInstalls, cliReports } from "@/lib/accounts/engineConnection";
+import { cliInstalls, currentCliReports } from "@/lib/accounts/engineConnection";
 import { activeCopilotAccountId, listCopilotAccounts } from "@/lib/accounts/copilot";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { accountProjectRows } from "@/lib/accounts/projectAccountsView";
@@ -14,10 +14,11 @@ import {
   accountProjectBindings,
   type AccountProjectBinding,
 } from "@/lib/accounts/projectBindings";
+import { readPassState } from "@/lib/maintenance/passLedger";
+import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } from "@/lib/accounts/migration/controllerSignal";
 import { agentRegistry } from "@/lib/agent/registry";
-import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
-import { accountProjection, currentObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
+import { accountProjection, currentObservation, freshQuotaObservation, liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { AUTO_BALANCE_THRESHOLD } from "@/lib/accounts/migration/quotaPolicy";
 import type { MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
@@ -34,40 +35,22 @@ function copilotLaunchSection() {
   };
 }
 
-/** Each intent's conversations' migration phases (#2761). The archive never
-    takes a conversation that carries a migration, so the hot rows hold every
-    one; enumerating every conversation of the history once per completed
-    intent held this panel for 15-20 s with eight views open. */
-function migrationPhasesByIntent(snapshot: ReturnType<ReturnType<typeof agentRegistry>["snapshot"]>): Map<string, string[]> {
-  const phases = new Map<string, string[]>();
-  for (const [, conversation] of hotRegistryRows(snapshot, "conversations")) {
-    const migration = conversation.migration;
-    if (!migration) continue;
-    const known = phases.get(migration.intentId);
-    if (known) known.push(migration.phase);
-    else phases.set(migration.intentId, [migration.phase]);
-  }
-  return phases;
-}
+type AccountsSnapshot = ReturnType<ReturnType<typeof agentRegistry>["accountsPanelSnapshot"]>;
 
-function migrationProjection(
-  engine: MigrationEngine,
-  snapshot: ReturnType<ReturnType<typeof agentRegistry>["snapshot"]>,
-  phasesByIntent: ReadonlyMap<string, readonly string[]>,
-) {
-  const intent = Object.values(snapshot.migrationIntents)
+function migrationProjection(engine: MigrationEngine, snapshot: AccountsSnapshot) {
+  const intent = snapshot.migrationIntents
     .filter((candidate) => {
       if (candidate.engine !== engine) return false;
       /* A conversation-scoped reseat (issue #97) is not an engine migration:
          its card carries its own annotation, the panel banner stays down. */
       if (candidate.scope === "conversation") return false;
       if (candidate.state === "draining") return true;
-      return candidate.state === "complete" && (phasesByIntent.get(candidate.id) ?? []).includes("failed-recoverable");
+      return candidate.state === "complete" && snapshot.phases.get(candidate.id)?.has("failed-recoverable");
     })
     .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0] ?? null;
   if (!intent) return null;
-  const phases = phasesByIntent.get(intent.id) ?? [];
-  const count = (phase: string) => phases.filter((candidate) => candidate === phase).length;
+  const phases = snapshot.phases.get(intent.id) ?? new Map<string, number>();
+  const count = (phase: string) => phases.get(phase) ?? 0;
   const committed = count("committed");
   const rolledBack = count("rolled-back");
   const targetLabel = (engine === "claude" ? listClaudeAccounts() : listCodexAccounts())
@@ -83,19 +66,19 @@ function migrationProjection(
     counts: {
       done: committed + rolledBack,
       waitingTurn: count("waiting-turn"),
-      inFlight: phases.filter((phase) => ["requested", "preparing", "successor-starting", "verifying"].includes(phase)).length,
+      inFlight: ["requested", "preparing", "successor-starting", "verifying"].reduce((sum, phase) => sum + count(phase), 0),
       failed: count("failed-recoverable"),
-      total: phases.length,
+      total: [...phases.values()].reduce((sum, n) => sum + n, 0),
     },
     startedAt: intent.createdAt,
   };
 }
 
-function autoBalanceProjection(engine: MigrationEngine, snapshot: ReturnType<ReturnType<typeof agentRegistry>["snapshot"]>, now: number) {
+function autoBalanceProjection(engine: MigrationEngine, snapshot: AccountsSnapshot, now: number) {
   const policy = snapshot.autoBalance[engine];
-  const draining = Object.values(snapshot.migrationIntents).some((intent) => intent.engine === engine && intent.state === "draining" && intent.scope !== "conversation");
+  const draining = snapshot.migrationIntents.some((intent) => intent.engine === engine && intent.state === "draining" && intent.scope !== "conversation");
   const fresh = Object.values(snapshot.quotaObservations[engine]).some((observation) =>
-    liveFreshObservation(observation, now));
+    freshQuotaObservation(observation, now));
   const cooling = Boolean(policy.cooldownUntil && Date.parse(policy.cooldownUntil) > now);
   return {
     ...policy,
@@ -118,9 +101,9 @@ export async function GET() {
   /* Whether each engine's command resolves (#1876): a bounded `--version`,
      cached for a minute, started before the durable reads so it overlaps them.
      `GET /api/accounts/cli` re-probes on demand. */
-  const cliProbe = cliReports();
+  const cli = currentCliReports();
   const registry = agentRegistry();
-  const snapshot = registry.readOnlySnapshot();
+  const snapshot = registry.accountsPanelSnapshot();
   const now = Date.now();
   const claudeObservations = snapshot.quotaObservations.claude;
   const codexObservations = snapshot.quotaObservations.codex;
@@ -220,16 +203,17 @@ export async function GET() {
       login,
     };
   });
-  const phasesByIntent = migrationPhasesByIntent(snapshot);
-  const codexMigration = migrationProjection("codex", snapshot, phasesByIntent);
-  const claudeMigration = migrationProjection("claude", snapshot, phasesByIntent);
+  const codexMigration = migrationProjection("codex", snapshot);
+  const claudeMigration = migrationProjection("claude", snapshot);
   const codexAuto = autoBalanceProjection("codex", snapshot, now);
   const claudeAuto = autoBalanceProjection("claude", snapshot, now);
-  const cli = await cliProbe;
   const claudeCli = cli.claude.presence;
   const codexCli = cli.codex.presence;
   const antigravityCli = cli.antigravity.presence;
+  const refresh = await readPassState("account-quota");
   return NextResponse.json({
+    quotaRefresh: { last: refresh.last, consecutiveFailures: refresh.failures,
+      stalled: refresh.failures >= 3 || !!refresh.last && now - Date.parse(refresh.last.at) > 3 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS },
     codex: {
       active: listedOr(codexAccountList, snapshot.engineRouting.codex.activeAccountId) ?? listedOr(codexAccountList, activeCodexAccountId()) ?? "",
       cli: codexCli,

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
 
 import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
@@ -126,7 +127,8 @@ export type CliProgram = EngineName | "copilot";
 const CLI_PROBE_TIMEOUT_MS = 3_000;
 /** How long one check of a program's command answers for. */
 export const CLI_PROBE_TTL_MS = 60_000;
-const cliCache = new Map<CliProgram, { at: number; value: Promise<CliInstall & { presence: CliPresence }> }>();
+type CliReport = CliInstall & { presence: CliPresence };
+const cliCache = new Map<CliProgram, { at: number; value: Promise<CliReport>; last?: CliReport }>();
 
 const VERSION = /\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?/;
 
@@ -190,7 +192,9 @@ export function cliReport(program: CliProgram, { fresh = false, now = Date.now()
   if (!fresh && cached && now - cached.at < CLI_PROBE_TTL_MS) return cached.value;
   const binary = binaryForProgram(program);
   const value = probeCliVersion(binary).then(({ presence, version }) => ({ presence, version, path: presence === "found" ? shownPath(program, binary) : null }));
-  cliCache.set(program, { at: now, value });
+  const entry = { at: now, value, last: cached?.last };
+  cliCache.set(program, entry);
+  void value.then(report => { entry.last = report; });
   return value;
 }
 
@@ -207,6 +211,21 @@ export type CliReports = Record<CliProgram, CliInstall & { presence: CliPresence
 export async function cliReports(options: CliCheckOptions = {}): Promise<CliReports> {
   const reports = await Promise.all(CLI_PROGRAMS.map((program) => cliReport(program, options)));
   return Object.fromEntries(CLI_PROGRAMS.map((program, index) => [program, reports[index]])) as CliReports;
+}
+
+/** Serve the latest completed version while one check per program refines it.
+    On a cold read the filesystem supplies executable presence and path. */
+export function currentCliReports(): CliReports {
+  return Object.fromEntries(CLI_PROGRAMS.map(program => {
+    void cliReport(program);
+    const last = cliCache.get(program)?.last;
+    if (last) return [program, last];
+    const binary = binaryForProgram(program);
+    const found = process.platform === "win32"
+      ? (path.isAbsolute(binary) ? fs.existsSync(binary) : findAgentBinary(binary, { home: homeDirectory() }) !== null)
+      : cliResolvable(binary);
+    return [program, { presence: found ? "found" : "missing", path: found ? shownPath(program, binary) : null, version: null }];
+  })) as CliReports;
 }
 
 /** What the guide's status popovers read of each program: where it was found and its version. */

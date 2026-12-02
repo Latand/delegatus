@@ -174,7 +174,7 @@ function diskMtime(): number {
   try { return fs.statSync(limitsCacheFile()).mtimeMs; } catch { return -1; }
 }
 
-/** The quota controller's periodic tick runs in the inventory sidecar, a
+/** The quota controller's periodic pass runs in its own worker, a
     separate OS process from the Viewer that serves `/api/limits`. Both read and
     write this one file, so a copy loaded from disk is reloaded once the other
     process has written it (issue #1849). A cache seeded in memory, never loaded

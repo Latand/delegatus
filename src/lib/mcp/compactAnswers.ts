@@ -11,7 +11,7 @@
  * without `compact` for a liveness row.
  */
 import { createHash } from "node:crypto";
-import { liveFreshObservation } from "@/lib/accounts/accountProjection";
+import { freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
@@ -421,7 +421,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
           /* Whether the observation is recent enough for the automatic switch to
              act on — the same test the accounts panel draws "stale" from. */
-          fresh: liveFreshObservation(observation, input.now),
+          fresh: freshQuotaObservation(observation, input.now),
           plan: limits?.plan ?? null,
           session: windowRow(limits?.session),
           weekly: windowRow(limits?.weekly),

@@ -57,7 +57,7 @@ test.each([
   const third = { id: "third", authPresent: true };
   const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET), observation("third", 30, reset)];
   for (const pool of [[...accounts, third], [third, ...accounts], [...accounts].reverse().concat(third)]) {
-    expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+    expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: reset === null ? "default" : "spare" });
   }
 });
 
@@ -128,6 +128,16 @@ test("a fresh transcript-reconciled usage limit removes that account from automa
     kind: "available",
     accountId: "spare",
   });
+});
+
+test("a fresh authentication check cannot renew an old transcript window", () => {
+  const sample = observation("default", 100, RESET);
+  sample.provenance.source = "transcript";
+  sample.limits!.session!.observedAt = (NOW - 600_000) / 1000;
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
+  delete sample.limits!.session!.observedAt;
+  sample.limits!.capturedAt = (NOW - 600_000) / 1000;
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
 });
 
 function copilotSnapshot(accountId: string, usedPercent: number, resetsAt: number | null, observedAt = NOW - 10 * 60_000): DurableQuotaObservation {
@@ -208,19 +218,19 @@ test("headless selection keeps reset unknown when any exhausted governing window
   });
 });
 
-test("headless selection keeps reset unknown when exhausted evidence names an expired reset", () => {
+test("a passed reset leaves an authenticated account eligible", () => {
   const expiredReset = Math.floor(NOW / 1_000) - 1;
   expect(selectHeadlessAccount([accounts[0]!], [observation("default", 100, expiredReset)], "default", [], NOW)).toEqual({
-    kind: "exhausted",
-    resetsAt: null,
+    kind: "available",
+    accountId: "default",
   });
 });
 
-test("the hold verdict keeps an expired reset that selection reports as unknown, and the reading it rests on (#3158)", () => {
+test("the stage guard treats a passed reset as unknown", () => {
   const expiredReset = Math.floor(NOW / 1_000) - 1;
   const observations = [observation("default", 100, expiredReset)];
   expect(accountQuotaVerdict(observations, "default", NOW)).toEqual({
-    capacity: "exhausted", resetsAt: expiredReset, observedAt: new Date(NOW - 1_000).toISOString() });
+    capacity: "unknown", resetsAt: null, observedAt: new Date(NOW - 1_000).toISOString() });
   expect(accountQuotaVerdict([observation("default", 100)], "default", NOW)).toMatchObject({ capacity: "exhausted", resetsAt: null });
 });
 

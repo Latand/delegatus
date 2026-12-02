@@ -75,6 +75,13 @@ export function gatingWindows(
   return reported ? [...windows, { window: tierWindowKey(reported.tier), value: reported }] : windows;
 }
 
+export function quotaWindowExpired(window: LimitWindow | null | undefined, now: number, capturedAt?: number | null): boolean {
+  if (!window) return false;
+  const observed = window.observedAt ?? capturedAt;
+  return (window.resetsAt != null && window.resetsAt <= Math.floor(now / 1000))
+    || (observed != null && now - observed * 1000 > AUTO_BALANCE_FRESH_MS);
+}
+
 export function effectiveRemaining(observation: QuotaObservation, now = Date.now(), options: EffectiveRemainingOptions = {}): EffectiveRemaining | null {
   if (!Number.isFinite(now) || !Number.isFinite(observation.observedAt) ||
     (observation.authCheckedAt !== undefined && !Number.isFinite(observation.authCheckedAt))) return null;
@@ -88,6 +95,8 @@ export function effectiveRemaining(observation: QuotaObservation, now = Date.now
     .filter((entry): entry is { window: QuotaWindowKey; value: LimitWindow } => entry.value !== null && entry.value !== undefined);
   if (reportedWindows.some(({ value }) => !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100 ||
     (value.resetsAt !== null && (!Number.isSafeInteger(value.resetsAt) || value.resetsAt < 0)))) return reached ? { window: "session", percent: 0 } : null;
+  if ((observation.engine === "codex" || observation.engine === "claude")
+    && reportedWindows.some(({ value }) => quotaWindowExpired(value, now))) return null;
   const windows = reportedWindows;
   if (!windows.length) return reached ? { window: "session", percent: 0 } : null;
   return windows.map(({ window, value }) => ({ window, percent: reached ? 0 : 100 - value.usedPercent }))

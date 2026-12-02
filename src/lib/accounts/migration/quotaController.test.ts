@@ -896,9 +896,10 @@ test("a hung probe times out without delaying or blanking the other accounts", a
       { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
     ];
     const controller = new QuotaController(registry, {
-      list: () => accounts,
+      list: () => [...accounts, { ...accounts[0]!, id: "account-c" }],
       active: () => "default",
       async probe(engine, account, now) {
+        if (account.id === "account-c") throw new Error("read failed");
         if (account.id === "default") return await new Promise<never>(() => { /* wedged provider */ });
         return {
           engine,
@@ -911,7 +912,8 @@ test("a hung probe times out without delaying or blanking the other accounts", a
         };
       },
     }, "boot-hung-probe-test", () => Date.parse("2026-07-10T12:00:00.000Z"), 50);
-    await controller.tick("codex");
+    expect(await controller.refresh("codex")).toBe(false);
+    expect(registry.quotaObservations("codex").find(row => row.accountId === "account-c")?.provenance.reason).toBe("quota-probe-failed");
     expect(registry.snapshot().quotaObservations.codex.default?.provenance).toMatchObject({ source: "unavailable", reason: "quota-probe-timeout" });
     expect(registry.snapshot().quotaObservations.codex.managed?.limits?.session?.usedPercent).toBe(40);
   } finally {

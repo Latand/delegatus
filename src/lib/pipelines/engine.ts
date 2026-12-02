@@ -96,7 +96,7 @@ import {
 import { claudeProjectRoots, listClaudeAccounts, mirroredClaudeTranscriptPath } from "@/lib/accounts/claude";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
-import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
@@ -9943,18 +9943,20 @@ function stageAccountBlocked(pipeline: Pipeline, attempt: PipelineStageAttempt, 
   return null;
 }
 
-/** Whether a hold has ended: its known reset passed, or a reading newer than
-    the one that confirmed it shows capacity. */
-function accountHoldEnded(hold: PipelineAccountHold, quota: ReturnType<typeof accountQuotaVerdict>, ports: PipelinePorts): boolean {
-  if (hold.resetsAt !== null && unixMs(ports.now()) >= hold.resetsAt * 1_000) return true;
+/** A subscription hold needs current evidence. Paid-credit risk remains an
+    exhausted verdict until verified headroom or spending approval. */
+function accountHoldEnded(engine: FlowEngine, hold: PipelineAccountHold, quota: ReturnType<typeof accountQuotaVerdict>, ports: PipelinePorts): boolean {
+  const now = unixMs(ports.now());
+  if (hold.resetsAt !== null && now >= hold.resetsAt * 1_000) return true;
+  if ((engine === "claude" || engine === "codex") && quota.capacity === "unknown" && quota.observedAt && hold.observedAt
+    && now - unixMs(hold.observedAt) > AUTO_BALANCE_FRESH_MS) return true;
   return quota.capacity === "available" && quota.observedAt !== null
     && (hold.observedAt === null || unixMs(quota.observedAt) > unixMs(hold.observedAt));
 }
 
 /** Records or refreshes the confirmed exhaustion behind an account suspension
     (issue #3158). Only a reading newer than the one behind the hold refreshes
-    it; a later read that has only aged, or the same reading after its reset
-    passed, leaves the confirmed reset in place, and the hold ends there. */
+    it. The capacity verdict and the clock determine when the hold ends. */
 function recordAccountHold(attempt: PipelineStageAttempt, blocked: string | null, ports: PipelinePorts): void {
   const suspension = attempt.suspension!;
   if (suspension.reason !== "account" || !ports.accountQuota) return;
@@ -9970,14 +9972,14 @@ function recordAccountHold(attempt: PipelineStageAttempt, blocked: string | null
     && (prior.observedAt === null || unixMs(quota.observedAt) > unixMs(prior.observedAt)))) {
     suspension.hold = { accountId, resetsAt: quota.resetsAt, observedAt: quota.observedAt };
   }
-  if (suspension.hold && accountHoldEnded(suspension.hold, quota, ports)) delete suspension.hold;
+  if (suspension.hold && accountHoldEnded(attempt.effectiveRole.engine, suspension.hold, quota, ports)) delete suspension.hold;
 }
 
 /** Reads the hold's account quota for this attempt; an unreadable reading
     neither confirms nor ends a hold. */
 function accountHoldEndedNow(attempt: PipelineStageAttempt, hold: PipelineAccountHold, ports: PipelinePorts): boolean {
   try {
-    return !!ports.accountQuota && accountHoldEnded(hold, ports.accountQuota(attempt.effectiveRole.engine, hold.accountId,
+    return !!ports.accountQuota && accountHoldEnded(attempt.effectiveRole.engine, hold, ports.accountQuota(attempt.effectiveRole.engine, hold.accountId,
       attempt.effectiveRole.model), ports);
   } catch { return false; }
 }

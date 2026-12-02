@@ -876,3 +876,47 @@ test("failed Codex login exposes a safe reason without provider error text", asy
   expect(body.codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({ loginState: "failed", loginReason: "start-failed" });
   expect(JSON.stringify(body)).not.toContain("private-provider-detail");
 });
+
+test("the panel keeps the last percentage and chooses an account again after its reset", async () => {
+  const at = Date.UTC(2026, 11, 2, 3);
+  const clock = spyOn(Date, "now").mockReturnValue(at);
+  try {
+    const account = createManagedCodexAccount("Account A");
+    authenticateCodex(account);
+    setActiveCodexAccount(account.id);
+    const reset = at / 1000 + 60;
+    const observedAt = new Date(at).toISOString();
+    agentRegistry().setEngineRouting("codex", account.id);
+    agentRegistry().recordQuotaObservation({ engine: "codex", accountId: account.id, authenticated: true,
+      authCheckedAt: observedAt, observedAt, bootId: "fixture", provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly: { usedPercent: 100, resetsAt: reset }, plan: null, capturedAt: at / 1000 } });
+    clock.mockReturnValue(reset * 1000);
+    const { codex } = await (await GET()).json();
+    expect(codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({
+      nextChosen: true, limits: { state: "stale", weekly: { usedPercent: 100 }, checkedAt: observedAt },
+    });
+  } finally { clock.mockRestore(); }
+});
+
+test("three failed quota passes are visible until a successful pass, and a silent scheduler is visible too", async () => {
+  const { recordPass, resetPassLedgerForTests } = await import("@/lib/maintenance/passLedger");
+  const minute = 60_000;
+  const start = Date.UTC(2026, 11, 2, 4);
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  resetPassLedgerForTests();
+  const status = async () => (await (await GET()).json()).quotaRefresh;
+  try {
+    for (let minuteIndex = 0; minuteIndex < 3; minuteIndex++) {
+      const now = start + minuteIndex * minute;
+      clock.mockReturnValue(now);
+      recordPass("account-quota", { at: new Date(now).toISOString(), outcome: "time-cap", removed: 0, errors: 1 }, { backoff: false });
+      expect(await status()).toMatchObject({ consecutiveFailures: minuteIndex + 1, stalled: minuteIndex === 2 });
+    }
+    const last = start + 3 * minute;
+    clock.mockReturnValue(last);
+    recordPass("account-quota", { at: new Date(last).toISOString(), outcome: "done", removed: 0, errors: 0 }, { backoff: false });
+    expect(await status()).toMatchObject({ consecutiveFailures: 0, stalled: false });
+    clock.mockReturnValue(last + 3 * minute + 1);
+    expect(await status()).toMatchObject({ stalled: true, last: { outcome: "done" } });
+  } finally { clock.mockRestore(); resetPassLedgerForTests(); }
+});

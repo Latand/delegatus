@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { currentObservation } from "./accountProjection";
 import { creditGuardUsedPercent, retainCreditGuardEvidence } from "./creditGuard";
 import { accountCreditGuardBlock } from "./creditPolicy";
 
@@ -146,7 +147,7 @@ export function exhaustionNeedsLiveRead(
   const exhausted = gatingWindows(observation.engine, observation.limits, model)
     .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry.value] : []);
   if (!exhausted.length) return false;
-  if (observation.provenance.source !== "live") return true;
+  if (observation.provenance.source !== "live" || !currentObservation(observation, now)) return true;
   const nowSeconds = Math.floor(now / 1_000);
   return exhausted.some((window) => window.resetsAt === null || window.resetsAt <= nowSeconds);
 }

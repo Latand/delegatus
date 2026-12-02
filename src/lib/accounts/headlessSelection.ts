@@ -1,8 +1,6 @@
-import { AUTO_BALANCE_THRESHOLD, gatingWindows } from "./migration/quotaPolicy";
+import { AUTO_BALANCE_THRESHOLD, AUTO_BALANCE_FRESH_MS, gatingWindows, quotaWindowExpired } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
-
-const FRESH_QUOTA_MS = 5 * 60 * 1_000;
 
 export type HeadlessAccountSelection =
   | { kind: "available"; accountId: string }
@@ -29,19 +27,8 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }
-  // A Claude window's reset bounds its exhaustion independently of probe age.
-  // Keep stale partial balances unknown and preserve authentication/credit policy.
-  if (observation.engine === "claude" && observation.authenticated && !paidCredits
-    && ["live", "cache", "transcript"].includes(observation.provenance.source)) {
-    const spent = gatingWindows("claude", observation.limits, model).flatMap(({ value }) =>
-      value && value.usedPercent === 100 ? [value] : []);
-    const future = spent.filter(window => Number.isSafeInteger(window.resetsAt) && window.resetsAt! > Math.floor(now / 1000));
-    if (future.length) return { kind: "exhausted", resetsAt: Math.max(...future.map(window => window.resetsAt!)) };
-    if (spent.length && spent.every(window => Number.isSafeInteger(window.resetsAt)
-      && window.resetsAt! > 0 && window.resetsAt! <= Math.floor(now / 1000))) return { kind: "unknown" };
-  }
-  const observationFresh = now - observedAt <= FRESH_QUOTA_MS;
-  const authFresh = now - authCheckedAt <= FRESH_QUOTA_MS;
+  const observationFresh = now - observedAt <= AUTO_BALANCE_FRESH_MS;
+  const authFresh = now - authCheckedAt <= AUTO_BALANCE_FRESH_MS;
   const copilotTranscript = observation.engine === "copilot" && observation.provenance.source === "transcript";
   /* Freshness is decided before auth: an old negative auth probe says unknown,
      preserving the account as a fallback while its next probe is pending. */
@@ -56,12 +43,17 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   /* A tier weekly (issues #1358, #1796) gates an unattended spawn like the
      general week does, but only the tier the spawn's own model draws on
      (issue #1431); an unstated model resolves to the launch default. */
-  const windows = gatingWindows(observation.engine, observation.limits, model)
+  const reported = gatingWindows(observation.engine, observation.limits, model)
     .map((entry) => entry.value)
     .filter((window) => window !== null && window !== undefined);
-  if (!windows.length || windows.some((window) => !Number.isFinite(window.usedPercent) || window.usedPercent < 0 || window.usedPercent > 100 || (window.resetsAt !== null && (!Number.isSafeInteger(window.resetsAt) || window.resetsAt < 0)))) {
+  if (!reported.length || reported.some((window) => !Number.isFinite(window.usedPercent) || window.usedPercent < 0 || window.usedPercent > 100 || (window.resetsAt !== null && (!Number.isSafeInteger(window.resetsAt) || window.resetsAt < 0)))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
+  const capturedAt = observation.provenance.source === "transcript" ? observation.limits.capturedAt : null;
+  const windows = observation.engine === "codex" || observation.engine === "claude"
+    ? reported.filter(window => !quotaWindowExpired(window, now, capturedAt)) : reported;
+  // A second governing window can still prove exhaustion after the first resets.
+  if (windows.length < reported.length && !windows.some(window => window.usedPercent >= 100)) return { kind: "unknown" };
   const remaining = Math.min(...windows.map((window) => 100 - window.usedPercent));
   const nowSeconds = Math.floor(now / 1_000);
   const exhaustedWindows = windows.filter((window) => window.usedPercent >= 100);
@@ -71,7 +63,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const staleCopilotExhaustion = copilotTranscript && !observationFresh && remaining <= 0
     && exhaustedWindows.length > 0
     && exhaustedWindows.every((window) => window.resetsAt !== null && window.resetsAt > nowSeconds)
-    && now - authCheckedAt <= FRESH_QUOTA_MS;
+    && now - authCheckedAt <= AUTO_BALANCE_FRESH_MS;
   if (!observationFresh && !staleCopilotExhaustion) {
     return { kind: "unknown" };
   }
@@ -115,7 +107,7 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
  * Selects an authenticated account for an unattended spawn. Confirmed fresh
  * headroom wins, then an account whose quota is unknown. Exhaustion is only
  * reported when every authenticated account has a fresh zero-capacity sample,
- * a Claude spent window before its reset, or a paid-credit guard hold.
+ * or a paid-credit guard hold.
  *
  * Within each retry tier, accounts above the existing balance threshold (25%
  * remaining in EVERY governing window) spend their soonest binding reset first.

@@ -353,6 +353,10 @@ export class QuotaController {
   }
 
   async tick(engine: QuotaEngine): Promise<void> {
+    await this.refresh(engine);
+  }
+
+  async refresh(engine: QuotaEngine, ownsRelease: () => boolean = () => true): Promise<boolean> {
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -363,12 +367,13 @@ export class QuotaController {
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot) return; // The next tick reads the catalog that won.
+    if (!snapshot || !ownsRelease()) return false; // The next tick reads the catalog that won.
     const now = this.now();
     const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
-      const credentialIdentity = this.probe.credentialIdentity?.(engine, account);
+      let credentialIdentity: string | null | undefined = null;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        credentialIdentity = this.probe.credentialIdentity?.(engine, account);
         const observation = await Promise.race([
           this.probe.probe(engine, account, now),
           new Promise<never>((_, reject) => {
@@ -385,15 +390,17 @@ export class QuotaController {
     }));
     // Keychain reads may start a child; do them before admission. A Viewer
     // login during admission is also fenced by the collection revision below.
-    const credentialsUnchanged = results.map(({ account, credentialIdentity }) => credentialIdentity !== null
-      && credentialIdentity === this.probe.credentialIdentity?.(engine, account));
+    const credentialsUnchanged = results.map(({ account, credentialIdentity }) => {
+      try { return credentialIdentity !== null && credentialIdentity === this.probe.credentialIdentity?.(engine, account); }
+      catch { return false; }
+    });
     const currentRevision = accountsCollectionRevision();
     const current = new Map(this.probe.list(engine).map((account) => [account.id, account]));
     const active = this.probe.active(engine);
     const accepted = await withViewerOperation("registry.write", () => this.registry.accountMutationWrite("quota.commit", () => {
       // A switch (including switch-away-and-back), removal or login mutation
       // invalidates the read. Never let an old probe restore retired state.
-      if (currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
+      if (!ownsRelease() || currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
         || snapshot.routing !== this.registry.engineRouting(engine).revision
         || snapshot.active !== active) return [];
       const observations: QuotaObservation[] = [];
@@ -516,5 +523,12 @@ export class QuotaController {
         if (observation.limits) adoptClaudeLimitsSnapshot(observation.accountId, observation.limits, observation.observedAt, now);
       }
     }
+    return observations.length === results.length && results.every(result => result.reason === null)
+      && observations.every(row => {
+        if (row.provenance.staleSince || row.provenance.source === "cache") return false;
+        const account = current.get(row.accountId);
+        if (engine === "codex" && account && "authPresent" in account && account.authPresent) return row.provenance.source === "live";
+        return true;
+      });
   }
 }

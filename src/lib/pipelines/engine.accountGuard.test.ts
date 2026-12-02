@@ -408,7 +408,7 @@ test("80 guarded ticks hold one stopped attempt until the reset, then one replac
   for (let tick = 0; tick < 80; tick++) {
     await tickPipelines([], f.h.ports);
     most = Math.max(most, f.attempts().length);
-    if (tick % 4 === 3) f.read("account-a", 100);
+    if (tick % 2 === 1) f.read("account-a", 100);
     f.advance(120_000);
   }
   expect(most).toBe(1);
@@ -438,9 +438,21 @@ test("80 guarded ticks hold one stopped attempt until the reset, then one replac
   expect(f.attempts()[1]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
 });
 
+test.each([false, true])("a stage rechecks its aged subscription hold with paid balance=%s", async paid => {
+  const f = await guardedAccountClock();
+  if (paid) f.observations[0]!.limits!.credits = { hasCredits: true, balance: "1", unlimited: false };
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()[0]!.suspension?.hold).toBeDefined();
+  f.advance(6 * 60_000);
+  await tickPipelines([], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(paid ? 1 : 2);
+  if (!paid) expect(f.attempts()[1]?.launchId).toEqual(expect.any(String));
+});
+
 test("a newer reading with headroom ends the hold before the reset, once", async () => {
   const f = await guardedAccountClock();
-  for (let tick = 0; tick < 6; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
+  for (let tick = 0; tick < 2; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
   expect(f.attempts()).toHaveLength(1);
   f.read("account-a", 40);
   await tickPipelines([], f.h.ports);
@@ -468,7 +480,7 @@ test("a replacement refused at launch by a fresh exhausted reading launches agai
   expect(f.attempts()).toHaveLength(2);
   const nextReset = f.resetsAt + 6 * 3_600;
   f.read("account-a", 100, nextReset);
-  for (let tick = 0; tick < 40; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
+  for (let tick = 0; tick < 40; tick++) { f.read("account-a", 100, nextReset); await tickPipelines([], f.h.ports); f.advance(120_000); }
   expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[1]).toMatchObject({ launchId: null, suspension: { hold: { accountId: "account-a", resetsAt: nextReset } } });
   expect(f.current().stateDetail).toContain(`to reset at ${new Date(nextReset * 1_000).toISOString()}`);
@@ -481,13 +493,14 @@ test("a replacement refused at launch by a fresh exhausted reading launches agai
   expect(f.attempts()[1]!.suspension).toBeUndefined();
 });
 
-test("a replacement never returns to an account its predecessor left held, over 80 ticks of refreshed and aged readings", async () => {
+test("a replacement never returns to an account its predecessor left held, over 80 ticks of confirmed exhaustion", async () => {
   const f = await guardedAccountClock(["account-a", "account-b"]);
   f.read("account-b", 100);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
-  // Both readings age into "unknown": B is no held account, so it takes the stage.
+  // B ages into unknown capacity while A still has confirmed exhaustion.
   f.advance(6 * 60_000);
+  f.read("account-a", 100);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: expect.any(String) });
@@ -495,7 +508,7 @@ test("a replacement never returns to an account its predecessor left held, over 
   await tickPipelines([], f.h.ports);
   let most = f.attempts().length;
   for (let tick = 0; tick < 80; tick++) {
-    if (tick % 4 === 0) { f.read("account-a", 100); f.read("account-b", 100); }
+    if (tick % 2 === 0) { f.read("account-a", 100); f.read("account-b", 100); }
     f.advance(120_000);
     await tickPipelines([], f.h.ports);
     most = Math.max(most, f.attempts().length);
@@ -525,15 +538,17 @@ test("a predecessor hold that newer headroom ended stays ended after that readin
 
   // A's positive reading ages into "unknown"; no new exhaustion of A arrives.
   f.advance(6 * 60_000);
-  f.read("account-c", 100);
+  f.read("account-b", 100); f.read("account-c", 100);
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts().map(attempt => attempt.accountId)).toEqual(["account-a", "account-b", "account-c", "account-a"]);
   expect(f.attempts()[3]).toMatchObject({ state: "running", launchId: expect.any(String), restartContext: { previousAttempt: 3 } });
 
   // Only new exhaustion of A establishes another hold.
-  f.read("account-a", 100);
-  for (let tick = 0; tick < 20; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
+  for (let tick = 0; tick < 20; tick++) {
+    for (const id of ["account-a", "account-b", "account-c"]) f.read(id, 100);
+    await tickPipelines([], f.h.ports); f.advance(120_000);
+  }
   expect(f.attempts()).toHaveLength(4);
   expect(f.attempts()[3]).toMatchObject({ suspension: { hold: { accountId: "account-a", resetsAt: f.resetsAt } } });
 });
@@ -571,10 +586,12 @@ test("a never-launched attempt that launches again on another account keeps its 
   f.read("account-b", 100, laterReset);
   await tickPipelines([], f.h.ports);
   f.advance(6 * 60_000);
+  f.read("account-a", 100);
   f.read("account-b", 100, laterReset); // B is fresh again when its replacement launches
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(1);
   f.advance(6 * 60_000);
+  f.read("account-a", 100);
   await tickPipelines([], f.h.ports);
   f.read("account-b", 100, laterReset);
   await tickPipelines([], f.h.ports);
@@ -583,16 +600,17 @@ test("a never-launched attempt that launches again on another account keeps its 
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-b", launchId: null,
     suspension: { hold: { accountId: "account-b", resetsAt: laterReset } } });
 
-  // A resets first: the never-launched attempt launches there and keeps B held.
+  // A resets first while B still has confirmed exhaustion.
   f.advance(f.resetsAt * 1_000 - f.now() + 60_000);
-  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }
+  for (let tick = 0; tick < 3; tick++) { f.read("account-b", 100, laterReset); await tickPipelines([], f.h.ports); f.advance(120_000); }
   expect(f.attempts()).toHaveLength(2);
   expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", launchId: expect.any(String),
     accountHolds: [{ accountId: "account-b", resetsAt: laterReset }] });
   // A runs out again before B resets: the stage waits, B stays held.
   const againReset = laterReset + 3_600;
   for (let tick = 0; tick < 20; tick++) {
-    if (tick % 4 === 0) f.read("account-a", 100, againReset);
+    f.read("account-a", 100, againReset);
+    f.read("account-b", 100, laterReset);
     await tickPipelines([], f.h.ports);
     f.advance(120_000);
   }
@@ -609,10 +627,8 @@ test("the same exhausted reading, still fresh when its reset passes, keeps the r
   await tickPipelines([], f.h.ports);
   f.advance(120_000);
   await tickPipelines([], f.h.ports);
-  expect(f.attempts()).toHaveLength(1);
   expect(f.attempts()[0]!.suspension?.hold).toBeUndefined();
-  // No new reading: once the old one ages, one replacement launches.
-  f.advance(10 * 60_000);
+  // The recorded reset alone permits the replacement.
   await tickPipelines([], f.h.ports);
   await tickPipelines([], f.h.ports);
   expect(f.attempts()).toHaveLength(2);

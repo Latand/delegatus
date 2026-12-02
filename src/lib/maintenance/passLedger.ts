@@ -11,7 +11,7 @@ import { statePath } from "@/lib/configDir";
 import { diskWorsened, validDiskBaseline, type DiskBaseline } from "./diskWorsening";
 
 export const MAINTENANCE_PASS_KINDS = ["disk-cleaner", "attempt-temp", "worktrees", "temp", "temporary-data",
-  "release-retention", "file-scan", "account-migrations"] as const;
+  "release-retention", "file-scan", "account-migrations", "account-quota"] as const;
 export type MaintenancePassKind = typeof MAINTENANCE_PASS_KINDS[number];
 export const PASS_OUTCOMES = ["done", "failed", "memory-cap", "time-cap", "owners-unreadable"] as const;
 export type PassOutcome = typeof PASS_OUTCOMES[number];
@@ -119,13 +119,13 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
 } = {}): void {
   try {
     const previous = passState(kind);
-    const failed = options.backoff !== false && passBacksOff(result);
+    const failed = (kind === "account-quota" || options.backoff !== false) && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
-    const disk = failed ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const disk = failed && options.backoff !== false ? options.disk ?? shared.__delegatusDiskObservation : undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + BACKOFF_STEPS_MS[Math.min(failures, BACKOFF_STEPS_MS.length) - 1]! : null,
+      notBefore: failed && options.backoff !== false ? Date.parse(result.at) + BACKOFF_STEPS_MS[Math.min(failures, BACKOFF_STEPS_MS.length) - 1]! : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),
     };

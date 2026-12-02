@@ -5499,6 +5499,23 @@ export class SqliteAgentRegistryStore {
     return `sqlite:${databaseFileIdentity(this.filename)}:${this.revision()}:${this.changeId()}`;
   }
 
+  failedAccountMigrationIds(): string[] {
+    const source = this.changesReady ? "registry_hot_rows" : "registry_rows";
+    const rows = this.db.query<{ id: string }, []>(`SELECT json_extract(value_json,'$.migration.intentId') AS id
+      FROM ${source} WHERE collection='conversations'
+      AND json_extract(value_json,'$.migration.phase')='failed-recoverable'`).all();
+    return [...new Set(rows.map(row => row.id))];
+  }
+
+  accountMigrationPhaseCounts(id: string) {
+    const source = this.changesReady ? "registry_hot_rows" : "registry_rows";
+    return this.db.query<{ phase: string; count: number }, [string]>(`
+      SELECT json_extract(value_json,'$.migration.phase') AS phase, count(*) AS count
+      FROM ${source} WHERE collection='conversations'
+        AND json_extract(value_json,'$.migration.intentId')=?
+      GROUP BY phase`).all(id);
+  }
+
   /** A scalar predicate for held history; no conversation body or grants are
    * reconstructed just to discover a parked failure. */
   conversationMigrationPhase(id: string): string | null {

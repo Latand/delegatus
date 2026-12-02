@@ -31,10 +31,10 @@ test.each(["session", "weekly", "tier"] as const)("Claude selection and stage gu
       // observation, model and clock; its hold retains the quota verdict.
       const guarded = selectHeadlessAccount([ACCOUNTS[0]!], observations, RESERVED, [], NOW, input.model);
       const quota = accountQuotaVerdict(observations, RESERVED, NOW, input.model);
-      expect(guarded.kind === "exhausted").toBe(usedPercent === 100);
-      expect(quota).toEqual({ capacity: usedPercent === 100 ? "exhausted" : age === 1000 ? "available" : "unknown",
-        resetsAt: usedPercent === 100 ? reset : null, observedAt: sample.observedAt });
-      expect(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] })).toEqual(usedPercent === 100
+      expect(guarded.kind === "exhausted").toBe(age === 1000 && usedPercent === 100);
+      expect(quota).toEqual({ capacity: age === 1000 && usedPercent === 100 ? "exhausted" : age === 1000 ? "available" : "unknown",
+        resetsAt: age === 1000 && usedPercent === 100 ? reset : null, observedAt: sample.observedAt });
+      expect(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] })).toEqual(age === 1000 && usedPercent === 100
         ? { kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED] }
         : { kind: "available", accountId: RESERVED });
       expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
@@ -67,7 +67,7 @@ test("a Claude stage selected at 99 percent is guarded only after a newer readin
   expect(selectProjectAccount(launch)).toEqual({ kind: "available", accountId: RESERVED });
 });
 
-test.each(["session", "weekly", "tier"] as const)("Claude %s exhaustion survives stale observation and auth clocks until reset", window => {
+test.each(["session", "weekly", "tier"] as const)("Claude %s exhaustion becomes unknown when the observation ages", window => {
   const reset = Math.floor(NOW / 1_000) + 3600;
   const sample = observation(RESERVED, 0);
   sample.observedAt = sample.authCheckedAt = new Date(NOW - 10 * 60_000).toISOString();
@@ -76,19 +76,19 @@ test.each(["session", "weekly", "tier"] as const)("Claude %s exhaustion survives
   else sample.limits![window] = spent;
   const request = { project: ATLAS, engine: "claude" as const, model: "fable", accounts: ACCOUNTS,
     observations: [sample], bindings: [], preferredId: RESERVED, now: NOW };
-  expect(selectProjectAccount(request)).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(request)).toEqual({ kind: "available", accountId: RESERVED });
   expect(selectProjectAccount({ ...request, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
-  expect(selectProjectAccount({ ...request, accounts: [ACCOUNTS[0]!] })).toMatchObject({ kind: "exhausted", resetsAt: reset });
+  expect(selectProjectAccount({ ...request, accounts: [ACCOUNTS[0]!] })).toEqual({ kind: "available", accountId: RESERVED });
   expect(selectProjectAccount({ ...request, now: reset * 1000 })).toEqual({ kind: "available", accountId: RESERVED });
   if (window === "tier") expect(selectProjectAccount({ ...request, model: "opus" })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
-test("all allowed stale Claude windows spent report the earliest reset", () => {
+test("all stale Claude windows leave the allowed pool eligible", () => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const observations = [observation(RESERVED, 100, reset + 3600), observation(SPARE, 100, reset)];
   for (const item of observations) item.observedAt = item.authCheckedAt = new Date(NOW - 600_000).toISOString();
   expect(selectProjectAccount({ project: ATLAS, engine: "claude", accounts: ACCOUNTS, observations, bindings: [], now: NOW }))
-    .toEqual({ kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED, SPARE] });
+    .toEqual({ kind: "available", accountId: RESERVED });
 });
 
 test.each([1000, 600_000])("a spent Claude primary admits only its allowed fallback, observation age %i", age => {
@@ -98,8 +98,8 @@ test.each([1000, 600_000])("a spent Claude primary admits only its allowed fallb
   const input = { project: ATLAS, engine: "claude" as const, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
     observations: [sample, observation(SPARE, 31), observation("account-outside", 0)],
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], preferredId: RESERVED, now: NOW };
-  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] })).toMatchObject({ kind: "exhausted", resetsAt: reset });
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: age === 1000 ? SPARE : RESERVED });
+  expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] }).kind).toBe(age === 1000 ? "exhausted" : "available");
   expect(selectProjectAccount({ ...input, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
@@ -116,7 +116,7 @@ test.each(["cache", "transcript"] as const)("a carried Claude spent window remai
   sample.observedAt = sample.authCheckedAt = new Date(NOW - 600_000).toISOString();
   sample.provenance = { source, reason: "carried reading", staleSince: sample.observedAt };
   const input = { project: ATLAS, engine: "claude" as const, accounts: [ACCOUNTS[0]!], observations: [sample], bindings: [], now: NOW };
-  expect(selectProjectAccount(input)).toMatchObject({ kind: "exhausted", resetsAt: reset });
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: RESERVED });
   expect(selectProjectAccount({ ...input, now: reset * 1000 })).toEqual({ kind: "available", accountId: RESERVED });
 });
 

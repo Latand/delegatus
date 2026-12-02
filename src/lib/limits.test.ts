@@ -1596,7 +1596,7 @@ test("every model tier the provider meters becomes its own window, and a spawn i
 
   // The gate follows the same data: each model answers to its own window, and a
   // model the provider meters no bucket for answers to the general week alone.
-  const now = Date.now();
+  const now = Date.parse("2026-09-19T09:00:00Z");
   const observation = {
     engine: "claude" as const,
     accountId: "default",
@@ -1747,7 +1747,7 @@ async function usageRowLabels(data: UsageData): Promise<string[]> {
 }
 
 function usageGate(data: UsageData, model: string) {
-  const now = Date.now();
+  const now = Date.parse("2026-09-19T09:00:00Z");
   return effectiveRemaining({
     engine: "claude" as const,
     accountId: "default",
@@ -1833,18 +1833,7 @@ test("a tier the provider meters under a codename becomes its own window, labell
     const quota = reconcileQuotaReadings({ limits: data, observedAt: Date.now() / 1000, stale: false, source: "live" }, null, Date.now() / 1000);
     return limitRows(quota, (key, params) => translate("en", key, params)).map((row) => row.label);
   };
-  const gate = (data: Awaited<ReturnType<typeof fetchClaudeLimits>>["data"], model: string) => {
-    const now = Date.now();
-    return effectiveRemaining({
-      engine: "claude" as const,
-      accountId: "default",
-      authenticated: true,
-      limits: data,
-      provenance: { source: "live" as const, reason: null, staleSince: null },
-      observedAt: now,
-      authCheckedAt: now,
-    }, now, { model });
-  };
+  const gate = usageGate;
 
   /* The provider's own labelled list names the window and the model it meters,
      so the row reads as the operator's model and the gate finds Fable's own
