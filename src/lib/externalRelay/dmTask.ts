@@ -318,12 +318,16 @@ export async function answerDmTask(
         if (prior.phase !== "creating" || loadTasksByIds(new Set([taskId])).length) return answer(copy.replayed);
         if (canonicalRelayProject(prior.project) !== choiceProject) return answer(copy.unavailable);
       }
+    } else if (prior?.choice && prior.phase !== "choice") {
+      // Only the button claim can confirm a selected project. A redelivery
+      // of the original DM shares its receipt, even after the card exists.
+      return answer(copy.unavailable);
     } else if (prior?.phase === "creating") {
       const [boardTask] = loadTasksByIds(new Set([taskId]));
       if (boardTask?.project === prior.project) {
         prior = { ...prior, phase: "created" };
         writeRelayFile(file, prior);
-      } else if (prior.choice) return answer(copy.unavailable);
+      }
     }
     let project = prior?.phase !== "choice" ? prior?.project : choiceProject;
     if (!project) {

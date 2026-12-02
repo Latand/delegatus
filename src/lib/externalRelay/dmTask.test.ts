@@ -33,6 +33,8 @@ const { startTestRelay } = await import("./testRelay");
 const { sampleRequest } = await import("./request.fixture");
 const { formatGuide } = await import("./rich.fixture");
 
+type WireClaim = { request_id: string; lease_id: string; chat: unknown };
+
 const atlas = "project-atlas";
 const beacon = "project-beacon";
 const stamp = "2026-05-01T12:00:00.000Z";
@@ -60,7 +62,8 @@ let directives: StructuredMessageRequest[];
 let completions: ExternalRelayCompletion[];
 let heartbeat: () => void;
 let emptyClaim: (() => Promise<void>) | undefined;
-let nextClaim: { chat: unknown } | undefined;
+let nextClaim: WireClaim | undefined;
+let leaseCalls: { path: string; lease: string }[];
 let claimBody: unknown;
 let checkChoiceWire: boolean;
 let completionRefusal: 415 | 422 | null;
@@ -112,15 +115,29 @@ beforeEach(async () => {
     directives.push(message);
     return { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: "fixture-operation" };
   });
+  let activeClaim: WireClaim | undefined;
+  let acknowledged = false;
+  leaseCalls = [];
   service = await startTestRelay((req, body) => {
     if (req.url?.endsWith("/requests/claim") && nextClaim) {
       claimBody = body;
       const request = nextClaim;
       nextClaim = undefined;
+      activeClaim = request;
+      acknowledged = false;
       return { body: { request } };
     }
     if (req.url?.endsWith("/requests/claim") && emptyClaim) return emptyClaim().then(() => ({ status: 204 }));
+    if (checkChoiceWire && req.url && (req.url.endsWith("/heartbeat") || req.url.endsWith("/complete"))) {
+      const lease = (body as { lease_id: string }).lease_id;
+      leaseCalls.push({ path: req.url, lease });
+      const action = req.url.endsWith("/heartbeat") ? "heartbeat" : "complete";
+      if (!activeClaim || req.url !== `/v1/requests/${activeClaim.request_id}/${action}`
+        || lease !== activeClaim.lease_id || (action === "complete" && !acknowledged))
+        return { status: 409, body: { error: { code: "lease_lost" } } };
+    }
     if (req.url?.endsWith("/heartbeat")) {
+      acknowledged = true;
       heartbeat();
       return { body: { status: "ok" } };
     }
@@ -133,6 +150,7 @@ beforeEach(async () => {
         completionRefusal = null;
         return { status, body: { error: { code: status === 422 ? "invalid_format" : "unsupported_media_type" } } };
       }
+      activeClaim = undefined;
       return { body: { status: "accepted", duplicate: false } };
     }
     return { status: 404 };
@@ -164,9 +182,14 @@ afterAll(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+function nextClaimIds() {
+  const sequence = ++claims;
+  return { request_id: `request-${sequence}`, lease_id: `lease_${String(sequence).padStart(20, "0")}` };
+}
+
 function claim(author = owner, text = "Fix Atlas build output", message = "trigger") {
   return {
-    ...sampleRequest, request_id: `request-${++claims}`, claimed_at: stamp,
+    ...sampleRequest, ...nextClaimIds(), claimed_at: stamp,
     chat: { key: chatKey, type: "private" }, features: [contextFeature, feature, "relay_rich_messages"],
     input: {
       ...sampleRequest.input, format: formatGuide, requester: author, respond_to: message,
@@ -193,11 +216,11 @@ function button(answer: ExternalRelayAnswer, label: string, author = owner) {
   return event;
 }
 
-async function claimThroughRelay<T extends { chat: unknown }>(request: T) {
+async function claimThroughRelay<T extends WireClaim>(request: T) {
   validateWire("RequestChat", request.chat);
   if ("button_choice" in request) validateWire("RelayButtonChoice", request.button_choice);
   nextClaim = request;
-  const result = await relayCall<{ request: unknown }>(paired.api_base, "/requests/claim", "POST",
+  const result = await relayCall<{ request: T }>(paired.api_base, "/requests/claim", "POST",
     relayClaimBody(paired), paired.credential, { timeoutMs: 1000 });
   expect(result.status).toBe(200);
   validateWire("Claimed", result.body);
@@ -229,7 +252,7 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
   expect(send).toHaveBeenCalledTimes(0);
 
   const event = button(offered, "Atlas", author);
-  const press = { ...dm, request_id: "press", button_choice: event,
+  const press = { ...dm, ...nextClaimIds(), button_choice: event,
     features: rich ? [contextFeature, feature, richFeature] : dm.features,
     answer: { ...dm.answer, max_chars: rich ? 32000 : 4000 },
     input: { ...dm.input, ...(rich ? { format } : {}), owner_instructions: null, documents: [], request_text: null } };
@@ -244,11 +267,14 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
   });
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
   expect(directives[0]?.text).toContain(task!.id);
+  expect(leaseCalls).toEqual([dm, press].flatMap(request => ["heartbeat", "complete"].map(action => ({
+    path: `/v1/requests/${request.request_id}/${action}`, lease: request.lease_id,
+  }))));
 
   const done = completions.length;
   expect(await runClaimedRequest(paired, press, undefined, { leaseWorker: false })).toEqual(completions.at(-1) ?? null);
   expect(completions).toHaveLength(done);
-  const replay = await reply(await claimThroughRelay({ ...press, request_id: "second-press" }));
+  const replay = await reply(await claimThroughRelay({ ...press, ...nextClaimIds() }));
   expect(replay.text).toBe("This project choice was already used.");
   expect(replay.buttons).toEqual(rich ? [] : undefined);
   expect(newTasks()).toEqual([task!]);
@@ -299,6 +325,39 @@ test("an owner gets one assigned card and one owner directive on the inferred pr
   if (exit !== 0) throw new Error(`Restarted relay exited with ${exit}\n${stdout}\n${stderr}`);
   expect(completions.at(-1)).toMatchObject({ answer: { buttons: [[{ url: expectedLink }]] } });
   expect(newTasks()).toHaveLength(1);
+});
+
+test("a trusted requester's card link belongs to the acknowledged button claim", async () => {
+  checkChoiceWire = true;
+  const original = claim(trusted, "Fix the build output");
+  const { format, ...input } = original.input;
+  const dm = { ...original, features: [contextFeature, feature], input,
+    answer: { max_chars: 4000, progress: "notes" } };
+  const offered = await reply(await claimThroughRelay(dm));
+  const press = { ...dm, ...nextClaimIds(), button_choice: button(offered, "Atlas", trusted),
+    features: [...dm.features, "relay_rich_messages"], input: { ...input, format },
+    answer: { max_chars: 32000, progress: "notes" } };
+  const callback = await claimThroughRelay(press);
+  expect(callback.request_id).not.toBe(dm.request_id);
+  expect(callback.lease_id).not.toBe(dm.lease_id);
+  expect(await runClaimedRequest(paired, { ...callback, lease_id: dm.lease_id }, undefined, { leaseWorker: false })).toBeNull();
+  expect(leaseCalls.slice(2)).toEqual([{ path: `/v1/requests/${press.request_id}/heartbeat`, lease: dm.lease_id }]);
+  expect(completions).toHaveLength(1);
+  expect(newTasks()).toEqual([]);
+  expect(directives).toEqual([]);
+
+  const answer = await reply(callback, true);
+  const [card] = newTasks();
+  expect(answer).toMatchObject({ reply_to: null, buttons: [[{ url: `${publicAddress}/#task=${card!.id}` }]] });
+  expect(leaseCalls.slice(3)).toEqual([
+    { path: `/v1/requests/${press.request_id}/heartbeat`, lease: press.lease_id },
+    { path: `/v1/requests/${press.request_id}/complete`, lease: press.lease_id },
+  ]);
+  const repeatedDm = await reply(await claimThroughRelay({ ...dm, ...nextClaimIds() }));
+  expect(repeatedDm.text).toBe("This project choice is unavailable. Resend the task request.");
+  expect(repeatedDm.buttons).toBeUndefined();
+  expect(newTasks()).toEqual([card!]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
 });
 
 test("a live trusted requester reaches only the granted project as an owner request", async () => {
@@ -830,8 +889,8 @@ test("a choice-only lease keeps the text fallback when the peer refuses either k
   expect(newTasks()).toEqual([]);
   expect(send).toHaveBeenCalledTimes(0);
 
-  const delivered = await reply(await claimThroughRelay({ ...dm, request_id: "delivered-choices" }));
-  const press = { ...dm, request_id: "plain-url-fallback", button_choice: button(delivered, "Atlas") };
+  const delivered = await reply(await claimThroughRelay({ ...dm, ...nextClaimIds() }));
+  const press = { ...dm, ...nextClaimIds(), button_choice: button(delivered, "Atlas") };
   completionRefusal = 415;
   const answer = await reply(await claimThroughRelay(press));
   expect(answer).toMatchObject({ reply_to: null, text: expect.stringContaining("#task=") });
