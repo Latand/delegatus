@@ -14,7 +14,9 @@ compatibility raises the major version.
 - **Legatus can answer seats' decision forms, behind one switch that starts
   off.** Settings → Roles and the setup guide's Orchestrator step show "Legatus
   answers forms". Only the owner changes it, and the server records who changed
-  it and when. While it is off, forms wait for you. While it is on, the
+  it and when. While it is off, Legatus answers nothing; a project seat whose
+  own autonomy setting is active can still decide eligible forms through its own
+  decision path, which this switch leaves alone. While it is on, the
   installation's Legatus seat answers eligible waiting forms with
   `legatus_decide`, usually with the recommended option, after reading role
   memory; an answer you give first stands. Forms tied to a native association,
@@ -26,26 +28,38 @@ compatibility raises the major version.
   and a project seat's message reaches it at its next wake or as an urgent
   queued delivery ([#4535], [#4688]).
 - **Claude Code, Codex and Antigravity install with a button.** On a Linux
-  install, the owner's setup rows offer Install: a bounded HTTPS download with
-  every redirect checked and the SHA-256 recorded, then the installer runs for
-  at most five minutes with its own process group and none of the Viewer's
-  settings or keys. The row shows the step and seconds with Cancel and Details,
-  and a failure shows its reason, Try again and the command. A Viewer restart
-  takes over a running install. Team members, containers, staging releases and
-  other systems see the command to run instead ([#4645]).
+  install on x64 or arm64, the owner's setup rows offer Install. Claude Code and
+  Antigravity use the vendor's script: a bounded HTTPS download with every
+  redirect checked and the SHA-256 recorded, then the installer runs for at most
+  five minutes with its own process group and none of the Viewer's settings or
+  keys. A Viewer restart takes over a running script install. Codex installs a
+  pinned package and checks it with a compatibility probe; it records no script
+  hash, and a restart marks an interrupted Codex install failed, so press Try
+  again. The row shows the step and seconds with Cancel and Details, and a
+  failure shows its reason, Try again and the command. Team members,
+  containers, staging releases, macOS and Windows see the command to run
+  instead, and a Linux architecture other than x64 and arm64 shows that the
+  vendors publish no build, with neither a button nor a command ([#4645]).
 - **Windows and WSL 2 setups get further.** On native Windows the Claude Code
   and Codex install prompts check for a WSL 2 distribution, run
   `wsl --install` (or `wsl --install -d Ubuntu`) when it is missing, cover the
   approval prompt, a reboot and first-run setup, then continue inside WSL 2. A
   Viewer inside WSL 2 creates projects in Windows folders: the folder picker
-  lists the Windows drives, and a pasted `D:\projects\app` or `\\wsl$\…` path
-  becomes its Linux path ([#4610], [#4612]).
+  lists the Windows drives, and a pasted `D:\projects\app` becomes its Linux
+  path. A pasted `\\wsl$\…` share converts only when it names the Viewer's own
+  distribution; another or an unidentified distribution stays as typed
+  ([#4610], [#4612]).
 - **Agents can ask for a secret without seeing it.** The project's seat and the
   agents it launched call `request_secret`, and `read_secret_request` shows the
-  request's state; the seat reads its whole project. The value never reaches an
-  agent path. The operator enters it, and the agent receives one fixed message
-  when the request is entered, declined or expired, recovered after an
-  interruption and stopped after three attempts ([#4659]).
+  request's state; the seat reads its whole project. The request, its receipt
+  and the outcome message carry no value: the operator enters it in a Delegatus
+  card, and Delegatus writes it to the destination file under the operator's
+  identity. An agent of the project with access to that filesystem can read the
+  saved file, as the card says. Delegatus tries to notify the requesting agent
+  with one fixed message when the request is entered, declined or expired; when
+  that agent's stage has settled or it is unreachable, the project's current
+  seat gets the message instead. Delivery is recovered after an interruption and
+  ends after three failed attempts ([#4659]).
 - **Celestia clones are created through MCP, with portraits.** `relay_clones`
   lists clones, creates the Telegram confirmation link, follows or cancels an
   open request and sets or clears its portrait. It can generate candidate
@@ -59,16 +73,20 @@ compatibility raises the major version.
   re-checks a stale address when it opens and shows a corrected Caddy and nginx
   configuration beside a blocking proxy fault ([#4649]).
 - **Resources shows CPU load next to memory.** A CPU row after RAM reads "load
-  5.8 / 24" (the one-minute load average over cores), turns amber from 70% of
-  the cores and red above. A Windows host shows no row ([#4615]).
+  5.8 / 24" (the one-minute load average over cores), turns amber at 70% of
+  the cores and red at 100% (on ten cores, amber from a load of 7 and red from
+  10). A Windows host shows no row ([#4615]).
 - **Stopped lanes stay in view.** A lane stopped for more than 6 hours comes back
   to its seat with its age and reason, then daily, plus a daily list of lanes
-  stopped over 24 hours; paused lanes are raised and labelled, never closed
-  automatically. The stopped age appears on the Gantt chart and in Needs you.
+  stopped over 24 hours; paused lanes are raised and labelled. The stopped age appears on the Gantt chart and in Needs you.
   An agent's third and fourth due-date moves need a step, and a fifth is refused
   unless the write finishes the task; the operator's own moves have no limit. Board maintenance, on by default, closes
   lanes whose work is already on the base or that stood idle for 14 days, and
-  sends the rest to the seat as one list; branches and worktrees stay
+  sends the rest to the seat as one list; branches and worktrees stay. It never
+  closes a lane the operator paused, a lane paused until an account-usage or
+  future-date resume condition, a lane waiting on a decision form, an automatic
+  retry, a running agent or an operator hold. A lane an agent paused with none
+  of these can be closed once its work is on the base or it has gone idle
   ([#4642]).
 - **`DELEGATUS_ALLOWED_HOSTS` admits more Host names on a keyed Viewer.** Entries
   are separated by commas, semicolons or spaces and must be literal names;
@@ -87,8 +105,9 @@ compatibility raises the major version.
   processes stops before walking anything ([#4558]).
 - **Every Delegatus Telegram message goes out through the paired clone.** Private
   chats use the install's own clone, never the first service clone in the list,
-  and a review carries all its frames in ordered
-  rich messages of up to ten attachments with a link to the full review. A
+  and a review goes out as ordered rich
+  messages of up to ten attachments each. The preview carries at most 50 frames,
+  however many the review holds, and links to the full review. A
   verified refusal records its destination and reason before the bot fallback,
   and an uncertain send keeps its original key ([#4644], [#4663]). A seat
   sign-in notice goes only to the owner's private chat through the verified
@@ -99,32 +118,39 @@ compatibility raises the major version.
   replacement and checkout switches install and verify the user drop-ins that
   weight the Viewer 1000/1000 and the agent slice 20/20, and System shows the
   kernel's readback ([#4647]).
-- **A seat's link to an address this install never linked waits for your
-  answer.** The form on this install allows the link only when you pick Allow;
-  Agent, Skip and free text allow nothing, and "Do not link" is the recommended
-  answer. Addresses with a record behave as before ([#4650]).
+- **A seat's link to an address a solo install never linked waits for your
+  answer.** The form allows the link only when you pick Allow; Agent, Skip and
+  free text allow nothing, and "Do not link" is the recommended answer.
+  Addresses with a record behave as before. On a team install the owner always
+  answers the form, and the form recommends confirming ([#4650]).
 - **Delivery and controls read the central agent facts.** Send, steer, inject,
   interrupt, answers, idle fences and native queue routing consume one set of
   host facts, and native writes recheck ownership, turn and request identity at
   the moment of the write ([#4205]).
-- **Compact System shows one disk warning per filesystem.** Volumes that share a
-  device or report identical sizes collapse into one row with the lowest free
-  space and the highest severity ([#4680]).
+- **Compact System groups disk warnings by filesystem.** Volumes that share a
+  device ID collapse into one row. As an approximate fallback, volumes with
+  different device IDs that report the same total capacity and free space within
+  a tolerance (the larger of 1 GiB and 0.5% of the capacity) also share a row, so
+  two separate disks that look alike can be merged. Each row shows the lowest
+  free space and the highest severity of its volumes ([#4680]).
 - **Reviewers and fix rounds block on latency only at twice the base or more, or
   when users would feel it.** Smaller misses are noted in the pull request. The
   fix-round guidance, the deployer role and the pipeline spec description carry
   the same rule ([#4632]).
 - **Stages share the machine's package caches.** Full-access stages keep the
   Bun, uv and Go module caches in use instead of filling their own scratch, and
-  the scratch accounting measures a root again as soon as its attempt releases it
-  ([#4566]).
+  when an attempt releases its scratch root, the accounting queues a new
+  measurement for a later sweep, and an incomplete sweep can defer the full
+  reading again ([#4566]).
 
 ### Fixed
 - **Team members' images reach the agent.** Uploads from the composer and the
   task form are open to project members, and the text no longer goes out
-  without a picture that failed to upload. A shared project chat accepted images
-  only up to 16 KiB; attachments now use the 80 MiB envelope and each
-  conversation and project is authorized before dispatch. A failed attachment
+  without a picture that failed to upload. A shared project chat limited the whole
+  JSON request, pictures included, to 16 KiB, so an inline image of about 13 KiB
+  already exceeded it. The request envelope is now 80 MiB, and each image keeps
+  its own size and type limits; each conversation and project is authorized
+  before dispatch. A failed attachment
   keeps the draft, shows its error in English and Ukrainian and blocks sending
   ([#4638], [#4682]).
 - **A packaged install verifies its agents' Viewer capability again.** The
@@ -138,13 +164,17 @@ compatibility raises the major version.
   changed sharing list answers `409 sharing-changed`; the sender retries after
   0.25, 1 and 3 seconds. A refused page names the failed limit in the
   `x-delegatus-limit` header and the link row shows it ([#4649]).
-- **Voice calls ride out short drops.** A 3-second ICE gap or 20 seconds of
-  failed polls keeps the provider session, with one interrupt and one resume
-  line; after five seconds the call is replaced automatically with the playback
+- **Voice calls ride out short drops.** Failed polls retry at a capped backoff
+  while the media stays healthy: 20 seconds of failed polls keep one provider
+  session and continuous audio with no cut. A media (ICE) interruption of about
+  3 seconds keeps the provider session, with one interrupt and one resume line;
+  one past five seconds replaces the call automatically with the playback
   position kept ([#4655]).
 - **Relay owner handoffs and answers.** An owner's explicit request to pass
-  work on reaches the project seat ([#4617]), and owner answers carry only the
-  user-facing reply, with commentary dropped ([#4607]).
+  work on reaches the project seat ([#4617]), and on the verified reply paths owner answers carry only the
+  user-facing reply, with commentary dropped ([#4607]). A native first turn whose
+  send was uncertain and whose transcript echo was confirmed can still pick an
+  earlier assistant message as the answer; that case is follow-up work.
 - **Auto-merge counts a passed terminal review that has no fail edge**
   ([#4654]).
 - **The deployment check follows a renamed GitHub repository.** Artifact
@@ -171,19 +201,26 @@ compatibility raises the major version.
   ([#4608]).
 
 ### Security
-- **A seat's link to a never-linked address needs the owner's Allow** on this
-  install before anything is claimed or shared ([#4650]).
-- **A request that uses an extra Host name must carry a matching Origin.** The
-  check runs on API writes through the proxy and directly on the streaming and
-  composer-upload routes, memory search open, the memory hook and v1 peer
-  pairing; requests without an Origin stay available to non-browser clients
-  ([#4624]).
-- **Team member uploads stay with their uploader.** A member reads or attaches
-  only their own task images, and a streamed upload must come from the sender
+- **A seat's link to an address a solo install never linked needs the
+  operator's Allow** before anything is claimed or shared. On a team install the
+  owner answers every such form ([#4650]).
+- **On guarded writes, an Origin that a request supplies must match its extra
+  Host name.** The check runs on API writes through the proxy and directly on the
+  streaming and composer-upload routes, memory search open, the memory hook and
+  v1 peer pairing. Ordinary reads are not checked, and requests without an
+  Origin stay available to non-browser clients ([#4624]).
+- **Unsent team member uploads stay with their uploader.** An image still in a
+  composer can be read or attached only by whoever uploaded it. Once a task of a
+  project holds the image, any member with access to that project can read it
+  and attach it to their own task. A streamed upload must come from the sender
   ([#4638]).
-- **Dependencies.** `ws` moves to 8.23.0, and `cross-spawn` to 7.1.0 and `tar` to
-  8.0.0 through overrides, the first releases that fix their high and critical
-  advisories.
+- **Dependencies.** `ws` moves to 8.23.0, and `cross-spawn` to 7.1.0 through an
+  override, the first releases that fix their high and critical advisories. The
+  Sigstore provenance libraries move to `@sigstore/bundle` 5.0.1, `@sigstore/tuf`
+  5.0.1 and `@sigstore/verify` 4.1.4, which no longer depend on `tar`; a fresh
+  install of the package and the repository both pass `bun audit` at the high
+  level. These releases declare Node 22.22.2 or later for the provenance check
+  that runs in the `node` on your path.
 
 ### Maintainer notes
 - **Synthetic candidate performance.** CI measures each release artifact once
