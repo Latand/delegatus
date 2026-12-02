@@ -1,10 +1,10 @@
-import { cliAt, expect, fixture, path, readFileSync, root, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { cliAt, expect, fixture, path, readFileSync, root, spawnSync, processTest, test, writeFileSync } from "./local-gate-tests.fixture";
 import { confirmFailures, parseReport } from "./local-gate-tests";
 
 const assertion = (value: string) => `import { describe, expect, test } from "bun:test";
 describe("contract", () => test("endpoint ready", () => expect(${JSON.stringify(value)}).toBe("ready")));`;
 
-test.each([["old port", 0, "PRE-EXISTING"], ["ready", 1, "NEW"]] as const)(
+processTest.each([["old port", 0, "PRE-EXISTING"], ["ready", 1, "NEW"]] as const)(
   "recorded comparator verdict with baseline value %s", (baseline, code, label) => {
     const f = fixture(assertion(baseline));
     writeFileSync(path.join(f.dir, "example.test.ts"), assertion("current port"));
@@ -17,7 +17,7 @@ test.each([["old port", 0, "PRE-EXISTING"], ["ready", 1, "NEW"]] as const)(
   },
 );
 
-test.each(["head", "base", "both", "persistent", "no summary", "partial pass", "partial pass persistent", "head owned deadline", "base owned deadline", "phase cutoff"] as const)(
+processTest.each(["head", "base", "both", "persistent", "no summary", "partial pass", "partial pass persistent", "head owned deadline", "base owned deadline", "phase cutoff"] as const)(
   "the whole-file retry preserves the verdict after an incomplete %s observation", mode => {
     const f = fixture("");
     const marker = path.join(f.scratch, "samples");
@@ -76,7 +76,7 @@ try {
   },
 );
 
-test.each([[2, 0, 2], [1, 0, 1], [3, 1, 2]] as const)(
+processTest.each([[2, 0, 2], [1, 0, 1], [3, 1, 2]] as const)(
   "recorded duplicate assertion verdict with %s head failures", (failures, newFailures, preexistingFailures) => {
     const source = `import { describe, expect, test } from "bun:test";
 import { basename } from "node:path";
@@ -131,7 +131,7 @@ test.each([{ retriedRows: [1] }, { retriedRows: [0, 1] }])(
   },
 );
 
-test.each([2, 3])("Bun object rows with a repeated formatted name refuse changed failure rows", count => {
+processTest.each([2, 3])("Bun object rows with a repeated formatted name refuse changed failure rows", count => {
   const cases = (values: boolean[]) => `import { test, expect } from "bun:test";
 test.each(${JSON.stringify(values.map((ok, index) => ({ prompt: `design ${index}`, access: "read-write", sandbox: "full", ok })))})(
   "launches with an in-lane file for $access/$sandbox (%s)", ({ ok }) => expect(ok).toBe(true));`;
@@ -148,7 +148,7 @@ test.each(${JSON.stringify(values.map((ok, index) => ({ prompt: `design ${index}
   }
 }, 30_000);
 
-test("a duplicate name with distinct registrations uses the registration when outcomes swap", () => {
+processTest("a duplicate name with distinct registrations uses the registration when outcomes swap", () => {
   const base = `import { test, expect } from "bun:test";
 test("endpoint ready", () => expect("offline base port").toBe("ready"));
 test("endpoint ready", () => expect("ready").toBe("ready"));`;
@@ -163,7 +163,7 @@ test("endpoint ready", () => expect("offline head port").toBe("ready"));`;
   expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
 
-test("a named assertion cannot match a failure moved by reordering its input data", () => {
+processTest("a named assertion cannot match a failure moved by reordering its input data", () => {
   const code = (values: string[], failing: string) => `import { test, expect } from "bun:test";
 const endpoints = ${JSON.stringify(values)};
 const failing = ${JSON.stringify(failing)};
@@ -177,7 +177,7 @@ test("endpoint ready", () => expect(endpoints[1]).not.toBe(failing));`;
   expect(result.stdout).not.toContain("paired whole-file confirmation");
 });
 
-test.each([
+processTest.each([
   "owned runner guardian exceeded cleanup deadline",
   "owned test child survived the final identity check",
   "[owned runner: portable cleanup failed: teardown refused]",
@@ -192,7 +192,7 @@ describe("contract", () => test("endpoint ready", () => { throw new Error(${JSON
   expect(result.stdout).not.toContain("PRE-EXISTING");
 });
 
-test("a skipped duplicate registration cannot hide the head-only failing case", () => {
+processTest("a skipped duplicate registration cannot hide the head-only failing case", () => {
   const code = `import { test, expect } from "bun:test";
 import { basename } from "node:path";
 const base = basename(process.cwd()) === "baseline";
@@ -205,7 +205,7 @@ test.skipIf(!base)("same identity", () => expect(false).toBe(true));`;
   expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: same identity");
 });
 
-test("a mixed duplicate failure matches across diagnostic changes when registration is unchanged", () => {
+processTest("a mixed duplicate failure matches across diagnostic changes when registration is unchanged", () => {
   const code = `import { test, expect } from "bun:test";
 import { basename } from "node:path";
 test("same identity", () => { throw new Error(basename(process.cwd())); });
@@ -217,7 +217,7 @@ test("same identity", () => expect(true).toBe(true));`;
   expect(result.stdout).not.toContain("NEW example.test.ts: same identity");
 });
 
-test("duplicate failures with different diagnostics preserve their failure multiplicity", () => {
+processTest("duplicate failures with different diagnostics preserve their failure multiplicity", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 import { basename } from "node:path";
 const side = basename(process.cwd());
@@ -228,7 +228,7 @@ test("endpoint ready", () => expect(side + " port two").toBe("ready"));`);
   expect(result.stdout.match(/^PRE-EXISTING example.test.ts: endpoint ready/gm)).toHaveLength(2);
 });
 
-test("an appended comment preserves matching for distinct same-named registrations", () => {
+processTest("an appended comment preserves matching for distinct same-named registrations", () => {
   const code = `import { test, expect } from "bun:test";
 test("same identity", () => expect(false).toBe(true));
 test("same identity", () => expect(true).toBe(false));`;
@@ -240,7 +240,7 @@ test("same identity", () => expect(true).toBe(false));`;
   expect(result.stdout).not.toContain("NEW example.test.ts: same identity");
 });
 
-test("newlines in a registered failure cannot create comparator verdict lines", () => {
+processTest("newlines in a registered failure cannot create comparator verdict lines", () => {
   const f = fixture(assertion("ready"));
   const name = "endpoint ready\nNEW forged.test.ts: forged result";
   writeFileSync(path.join(f.dir, "example.test.ts"),

@@ -1,6 +1,6 @@
-import { betweenTests, cliAt, expect, fixture, path, readFileSync, root, SAME_WAY, scheduledFixture, scheduledSource, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { betweenTests, cliAt, expect, fixture, path, readFileSync, root, SAME_WAY, scheduledFixture, scheduledSource, source, spawnSync, processTest, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
-test("a scheduled base reproduction matches and runs the complete file on both sides", async () => {
+processTest("a scheduled base reproduction matches and runs the complete file on both sides", async () => {
   const f = scheduledFixture([3], [1, 2, 3, 4]);
   const result = await f.run();
   expect(result.introduced).toHaveLength(0); expect(result.preexisting).toHaveLength(1);
@@ -8,7 +8,7 @@ test("a scheduled base reproduction matches and runs the complete file on both s
   expect(readFileSync(f.marker + "-unrelated", "utf8").trim().split("\n").sort()).toEqual(["base", "base", "base", "head", "head", "head"]);
 });
 
-test("a base that failed its first sample needs no reruns even when later samples would differ", async () => {
+processTest("a base that failed its first sample needs no reruns even when later samples would differ", async () => {
   const f = scheduledFixture([1], [1, 2, 3, 4]);
   const accepted = f.cli();
   expect(accepted.status).toBe(0);
@@ -18,7 +18,7 @@ test("a base that failed its first sample needs no reruns even when later sample
   expect(readFileSync(f.marker + "-head", "utf8")).toBe("1");
 });
 
-test.each([
+processTest.each([
   ["between-tests", "shared"], ["hook", "shared"],
   ["between-tests", "head-only"], ["hook", "head-only"],
   ["between-tests", "no diagnostic"],
@@ -65,7 +65,7 @@ if (run === 2 && (mode === "shared" || (mode === "head-only" && side === "head")
   if (mode === "shared") expect(outcome.stdout).toContain(`Base diagnostic example.test.ts: ${expected}`);
 });
 
-test("paired full-file confirmation can reproduce an initially head-only diagnostic on base", () => {
+processTest("paired full-file confirmation can reproduce an initially head-only diagnostic on base", () => {
   const f = fixture(source(true));
   const counter = path.join(f.scratch, "full-diagnostics");
   const schedule = `import { describe, test } from "bun:test";
@@ -85,7 +85,7 @@ if (!base || repeated) describe("diagnostic", () => { throw new Error("repeated 
   expect(outcome.stdout).toContain("Base diagnostic example.test.ts: <between-tests error> error: repeated full diagnostic");
 });
 
-test.each(["recovers", "changes", "repeats"] as const)("a head-only between-tests error gets one isolated full-file retry: %s", mode => {
+processTest.each(["recovers", "changes", "repeats"] as const)("a head-only between-tests error gets one isolated full-file retry: %s", mode => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "diagnostic-runs");
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, describe } from "bun:test";
@@ -111,7 +111,7 @@ describe("diagnostic", () => {
   expect(readFileSync(marker, "utf8")).toBe("2");
 });
 
-test("diagnostic retry preserves extra occurrences beyond the base across comparator restarts", () => {
+processTest("diagnostic retry preserves extra occurrences beyond the base across comparator restarts", () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "diagnostic-multiplicity");
   const scheduled = `import { test, describe } from "bun:test";
@@ -140,7 +140,7 @@ for (const [index, message] of errors.entries()) describe("diagnostic " + index,
   }
 });
 
-test.each(["head-only", "shared"] as const)("confirmation rounds retain candidate hook diagnostics from the earlier selection: %s", mode => {
+processTest.each(["head-only", "shared"] as const)("confirmation rounds retain candidate hook diagnostics from the earlier selection: %s", mode => {
   const f = fixture(`import { test, expect } from "bun:test"; test("alpha", () => expect(true).toBe(true)); test("beta", () => expect(true).toBe(true));`);
   const counter = path.join(f.scratch, "round-hook");
   const scheduled = `import { afterAll, test, expect } from "bun:test";
@@ -169,7 +169,7 @@ if (run === 2 && (side === "head" || ${JSON.stringify(mode)} === "shared")) afte
   expect(headRuns).toBeGreaterThanOrEqual(3);
 });
 
-test.each(["distinct", "shared"] as const)("same-status runner aborts require matching concrete cause: %s", mode => {
+processTest.each(["distinct", "shared"] as const)("same-status runner aborts require matching concrete cause: %s", mode => {
   const abort = (cause: string) => `throw new TypeError(${JSON.stringify(cause)});`;
   const f = fixture(abort("module import cause"));
   writeFileSync(path.join(f.dir, "example.test.ts"), abort(mode === "shared" ? "module import cause" : "new test cause"));
@@ -178,7 +178,7 @@ test.each(["distinct", "shared"] as const)("same-status runner aborts require ma
   expect(outcome.stdout).toContain(`${mode === "distinct" ? "NEW" : "PRE-EXISTING"} example.test.ts: <runner error> runner did not finish (1):`);
 });
 
-test("a between-tests error present on both sides is PRE-EXISTING from the CLI and never blocks", async () => {
+processTest("a between-tests error present on both sides is PRE-EXISTING from the CLI and never blocks", async () => {
   const f = fixture(betweenTests("describe boom"));
   const accepted = cliAt(f, f.base);
   expect(accepted.status).toBe(0);
@@ -188,7 +188,7 @@ test("a between-tests error present on both sides is PRE-EXISTING from the CLI a
   expect(accepted.stdout).not.toContain("gate error"); expect(accepted.stderr).not.toContain("gate error");
 });
 
-test("same diagnostic text from different throw sites remains NEW in the CLI", () => {
+processTest("same diagnostic text from different throw sites remains NEW in the CLI", () => {
   const f = fixture(`import { describe, test } from "bun:test";
 function baseFault() { throw new TypeError("shared diagnostic"); }
 test("anchor", () => {});
@@ -204,7 +204,7 @@ describe("source", () => candidateFault());`);
   expect(refused.stdout).toContain("NEW example.test.ts: <between-tests error> TypeError: shared diagnostic");
 });
 
-test.each([
+processTest.each([
   ["TypeError", "RangeError", "shared diagnostic", "shared diagnostic"],
   ["TypeError", "TypeError", "shared diagnostic\nbase detail", "shared diagnostic\nhead detail"],
 ] as const)("exception type and complete multiline details distinguish CLI diagnostics", (baseType, headType, baseMessage, headMessage) => {
@@ -220,7 +220,7 @@ test.each([
   expect(refused.stdout).toContain("NEW example.test.ts: <between-tests error>");
 });
 
-test("a retry in a file whose base is broken the same way still confirms its candidates", async () => {
+processTest("a retry in a file whose base is broken the same way still confirms its candidates", async () => {
   const f = fixture(source(true));
   const counter = path.join(f.scratch, "between-schedule");
   const recovering = `import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -242,7 +242,7 @@ test("stays red", () => expect(side === "base").toBe(true));`;
   expect(refused.status).toBe(1);
 });
 
-test("a file with the same concrete startup error is PRE-EXISTING from the CLI and is never cached", async () => {
+processTest("a file with the same concrete startup error is PRE-EXISTING from the CLI and is never cached", async () => {
   const f = fixture('throw new TypeError("shared startup abort");');
   const accepted = cliAt(f, f.base);
   expect(accepted.status).toBe(0);
@@ -252,7 +252,7 @@ test("a file with the same concrete startup error is PRE-EXISTING from the CLI a
   expect(f.logs.join("\n")).toContain("baseline run");
 });
 
-test("a between-tests error only on the head, or a different one, is NEW from the CLI and blocks", async () => {
+processTest("a between-tests error only on the head, or a different one, is NEW from the CLI and blocks", async () => {
   const f = fixture(betweenTests(null));
   writeFileSync(path.join(f.dir, "example.test.ts"), betweenTests("describe boom"));
   const headOnly = cliAt(f, f.base);
@@ -268,7 +268,7 @@ test("a between-tests error only on the head, or a different one, is NEW from th
   expect(different.stdout).toContain("1 new failures, 1 pre-existing failures, 1 fixed");
 });
 
-test("a non-retryable head abort in a file the base finished blocks", () => {
+processTest("a non-retryable head abort in a file the base finished blocks", () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(2);");
   const refused = cliAt(f, f.base);
@@ -277,7 +277,7 @@ test("a non-retryable head abort in a file the base finished blocks", () => {
   expect(refused.stdout).not.toContain(SAME_WAY);
 });
 
-test("a single failure clears after three complete paired passes of the original case", () => {
+processTest("a single failure clears after three complete paired passes of the original case", () => {
   const f = scheduledFixture([], [1]);
   const accepted = f.cli();
   expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
@@ -290,7 +290,7 @@ test("a single failure clears after three complete paired passes of the original
   expect(refused.stdout).toContain("NEW example.test.ts: inner > outer > target [Ω]");
 });
 
-test("the stable regression control fails every head sample and refuses CLI", async () => {
+processTest("the stable regression control fails every head sample and refuses CLI", async () => {
   const f = scheduledFixture([], [1, 2, 3, 4]);
   const refused = f.cli();
   expect(refused.status).toBe(1); expect(refused.stdout).toContain("NEW example.test.ts: inner > outer > target [Ω]");
@@ -299,7 +299,7 @@ test("the stable regression control fails every head sample and refuses CLI", as
   expect(readFileSync(f.marker + "-head", "utf8")).toBe("4");
 });
 
-test("a matching base signature leaves later confirmation budget unused across comparator restarts", () => {
+processTest("a matching base signature leaves later confirmation budget unused across comparator restarts", () => {
   const f = scheduledFixture([2], [1]);
   writeFileSync(path.join(f.dir, "example.test.ts"), `${scheduledSource(f.marker, [2], [1])}
 if (run > 2) throw new Error("settled retry consumed another round");`);
@@ -314,7 +314,7 @@ if (run > 2) throw new Error("settled retry consumed another round");`);
   }
 });
 
-test("later rounds resample the complete file and retain both head-only failures", () => {
+processTest("later rounds resample the complete file and retain both head-only failures", () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "selective-confirmation");
   const trace = path.join(f.scratch, "confirmation-trace");
@@ -349,7 +349,7 @@ test("stable", () => { record("stable"); expect(side === "base").toBe(true); });
   }
 });
 
-test("recovering a distinct second test leaves the first head failure NEW", async () => {
+processTest("recovering a distinct second test leaves the first head failure NEW", async () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "duplicate-schedule");
   const trace = path.join(f.scratch, "duplicate-trace");
@@ -376,7 +376,7 @@ test("secondary endpoint", check);`;
   expect(readFileSync(trace, "utf8").trim().split("\n").filter(line => line.startsWith("head:")).length).toBe(8);
 });
 
-test("overlapping base and head retry evidence belongs to distinct test identities", async () => {
+processTest("overlapping base and head retry evidence belongs to distinct test identities", async () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "overlapping-duplicate-schedule");
   const duplicate = `import { test, expect } from "bun:test";
@@ -400,14 +400,14 @@ test("secondary endpoint", check);`;
   expect(cli.stdout).toContain("1 new failures, 1 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
 });
 
-test("an intervening head pass leaves the unmatched failure blocking", async () => {
+processTest("an intervening head pass leaves the unmatched failure blocking", async () => {
   const f = scheduledFixture([], [1, 2, 4]);
   const accepted = f.cli();
   expect(accepted.status).toBe(1);
   expect(accepted.stdout).toContain("NEW example.test.ts: inner > outer > target [Ω]");
 });
 
-test("whole-file confirmation preserves literal describe separators in suite ancestry", async () => {
+processTest("whole-file confirmation preserves literal describe separators in suite ancestry", async () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "literal-separator");
   const literal = `import { test, expect, describe } from "bun:test";
@@ -432,7 +432,7 @@ describe("outer", () => describe("one > two", () => {
   expect(observed).toEqual(["base", "base", "base", "base", "head", "head", "head", "head"]);
 });
 
-test.each(["repeats", "skips"] as const)("an unmatched assertion stays blocking when head %s before the final pass", mode => {
+processTest.each(["repeats", "skips"] as const)("an unmatched assertion stays blocking when head %s before the final pass", mode => {
   const f = fixture('import { test } from "bun:test"; test("original assertion", () => {});');
   f.env.TEST_ATTEMPT_FILE = path.join(f.env.HOME!, "attempt");
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -447,7 +447,7 @@ const skips = ${JSON.stringify(mode)} === "skips";
   expect(result.stdout).toContain("NEW example.test.ts: original assertion");
 });
 
-test("a head sample that rewrites tracked configuration cannot certify a rerun", () => {
+processTest("a head sample that rewrites tracked configuration cannot certify a rerun", () => {
   const f = fixture(`import { readFileSync, writeFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 test("required configuration", () => {

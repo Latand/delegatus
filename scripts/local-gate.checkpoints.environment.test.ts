@@ -1,11 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { checkpointFixtures, serviceTest } from "./local-gate.checkpoints.fixture";
+import { checkpointFixtures, processTest, serviceTest } from "./local-gate.checkpoints.fixture";
 
 const fixture = checkpointFixtures();
 
-test("portable file samples remain fresh even when their assertions pass", () => {
+processTest("portable file samples remain fresh even when their assertions pass", () => {
   const f = fixture();
   writeFileSync(path.join(f.repo, "b.test.ts"), f.source("b"));
   f.git("add", "b.test.ts"); f.git("commit", "-m", "Portable check fixture");
@@ -17,7 +17,7 @@ test("portable file samples remain fresh even when their assertions pass", () =>
   expect(f.samples()).toEqual({ a: 2, b: 2 });
 }, 60_000);
 
-test("Cloud portable cleanup receipt preserves green files across an incomplete retry", () => {
+processTest("Cloud portable cleanup receipt preserves green files across an incomplete retry", () => {
   const f = fixture();
   const noManager = { LLV_GATE_CHECKPOINT_CLEANUP: "cloud-owned-runner", XDG_RUNTIME_DIR: path.join(f.root, "no-manager"),
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(f.root, "no-manager", "bus")}` };
