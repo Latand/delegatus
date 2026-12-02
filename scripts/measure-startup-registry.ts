@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
 
 // Run "seed" once, then "run" with a fresh state directory for each sample.
 // The writer and both revisions use the same private temp root and seed.
@@ -45,11 +46,22 @@ if (action === "seed") {
   const hash = createHash("sha256");
   for await (const chunk of fs.createReadStream(filename)) hash.update(chunk);
   const digest = hash.digest("hex");
-  const [{ AgentRegistry }, { adoptStructuredHostsAtStartup }, { savePipelines }] = await Promise.all([
+  const [{ AgentRegistry }, { adoptStructuredHostsAtStartup }, { savePipelines }, { RuntimeJournal }, { bindStructuredDeliveryQueue }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/runtime/startup"), import("@/lib/pipelines/store"),
+    import("@/runtime-host/journal"), import("@/lib/runtime/structuredDeliveryController"),
   ]);
   savePipelines([]);
   const registry = new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(state, "runtime.sqlite"), { structuredHosts: true });
+  const client = {
+    readSession: async identity => journal.readSession(identity),
+    snapshot: async () => journal.snapshot(),
+    append: async event => journal.append(event),
+    command: async command => journal.executeOperation(command),
+    operationStatus: async id => journal.operationResult(id),
+    effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
+    transitionOperation: async (id, status, details) => journal.transitionOperation(id, status, details),
+  } as RuntimeHostClient;
   try {
     await registry.prepareReadOnlySnapshot();
     const writer = Bun.spawn([process.execPath, import.meta.path, "write"], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
@@ -71,7 +83,7 @@ if (action === "seed") {
       try {
         // Exercise the real startup pass and transcript reader, with engine
         // launches disabled and no external runtime endpoint.
-        await adoptStructuredHostsAtStartup({ registry, client: null, orchestratorSeats: () => [],
+        await adoptStructuredHostsAtStartup({ registry, client, orchestratorSeats: () => [],
           adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}) });
         sample();
         const wallMs = performance.now() - start;
@@ -84,5 +96,9 @@ if (action === "seed") {
         console.log(JSON.stringify({ runtime: Bun.version, sha256: digest, writes: 9, wallMs, maxGapMs: maxGap }));
       } finally { clearInterval(timer); }
     } finally { if (writer.exitCode === null) writer.kill(); await writer.exited; }
-  } finally { registry.close(); }
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+  }
 } else throw new Error("choose seed or run");
