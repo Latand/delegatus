@@ -109,7 +109,12 @@ function claimLease(root: string, checkout: string, claim: string, create: boole
     }
   } catch (error) { fs.closeSync(fd); throw error; }
   const held = lock;
-  const close = () => { held.release(); fs.closeSync(fd); };
+  const close = () => {
+    // POSIX releases on the last close, including an installer that inherited
+    // this descriptor. An explicit unlock would also unlock its copy.
+    if (process.platform === "win32") held.release();
+    fs.closeSync(fd);
+  };
   const owns = (directory: string) => {
     const dir = stat(directory);
     if (!dir?.isDirectory() || fs.readFileSync(filename, "utf8") !== ownerRule(dir)) return false;

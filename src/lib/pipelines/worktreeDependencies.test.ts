@@ -1,5 +1,7 @@
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, spyOn, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import type { BigIntStats, StatOptions, Stats } from "node:fs";
 import os from "node:os";
@@ -58,6 +60,28 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin").each(
     expect(scratchNames(cwd)).toEqual([foreign]);
     expect(fs.readFileSync(path.join(cwd, foreign, "keep"), "utf8")).toBe("foreign");
   } finally { f.close(); }
+});
+
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("recovery waits for the installer that inherited a revoked worker's scratch lease", async () => {
+  const f = fixture();
+  const { createDependencyScratch } = await import("./dependencyScratch");
+  const lease = await createDependencyScratch(f.pipeline.worktreeDir, "held-install");
+  const child = spawn(process.execPath, ["-e", "await Bun.stdin.text()"], { stdio: ["pipe", "ignore", "ignore", lease.fd] });
+  const exited = once(child, "close");
+  try {
+    await expect(lease.dispose(async () => { throw new Error("permit revoked"); })).rejects.toThrow("permit revoked");
+    fs.mkdirSync(f.local);
+    expect(await prepareWorktreeDependencies(f.pipeline)).toBe("unchanged");
+    expect(fs.existsSync(lease.scratch)).toBe(true);
+    child.stdin!.end();
+    expect((await exited)[0]).toBe(0);
+    expect(await prepareWorktreeDependencies(f.pipeline)).toBe("unchanged");
+    expect(fs.existsSync(lease.scratch)).toBe(false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    f.close();
+  }
 });
 
 test.each(["symlink", "hardlink"])("a %s at the repository exclude path preserves its target and refuses scratch creation", async kind => {

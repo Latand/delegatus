@@ -615,7 +615,7 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
   };
 
   try {
-    if (!await usesLockedDependencies(cwd)) {
+    if (!await usesLockedDependencies(cwd) || !(await stat(path.join(cwd, ".git")))?.isFile()) {
       // The provisioning worker performs private recovery after its installer
       // census, holding any prior install intent for adoption.
       if (!options.privatePreparationFollows) await recoverDependencyScratch(cwd, () => {
@@ -624,7 +624,6 @@ async function prepareLockedDependenciesOnce(cwd: string, options: PreparationOp
       });
       return false;
     }
-    if (!(await stat(path.join(cwd, ".git")))?.isFile()) return false;
     await options.onStep?.("checkingDependencies");
     cwd = await fs.realpath(cwd);
     const common = await fs.realpath(await run("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
