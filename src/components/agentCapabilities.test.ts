@@ -133,7 +133,7 @@ test("an unhosted axis is treated as dead recovery", () => {
 
 test("a superseded round wins over dead and structured, hides everything but the terminal escape hatch", () => {
   const supersededBy = { conversationId: "conversation_next", path: "/next.jsonl", at: "2026-07-18T13:37:51.000Z", reason: "recovery-spawn" };
-  // Wins over the dead-host banner: navigation replaces recovery.
+  // Wins over the dead surface: navigation replaces recovery.
   expect(surfaceFor(file({ supersededBy }), rv("claude-broker", "dead"))).toBe<StripSurface>("superseded");
   // Durable registry evidence needs no runtime resolution — flag-off and
   // unresolved sessions classify identically.
