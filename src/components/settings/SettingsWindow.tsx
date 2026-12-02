@@ -150,7 +150,7 @@ function RolesSection({ phone, project, sub, go }: { phone: boolean; project: st
       <LinkRow
         sub="mapping:"
         buttonAttrs={phone ? { "data-mobile2-menu-row": "agent-mapping", "data-testid": "menu-agent-mapping" } : { "data-rail-menu-agent-mapping": "" }}
-        label={t("headerMenu.mapping")}
+        label={t("onboarding.mappingTitle")}
         onOpen={() => go({ id: "mapping", title: t("onboarding.mappingTitle") })}
       />
       <div data-settings-unit=""><WorkerLimitSettingsRow project={project} phone={phone} /></div>

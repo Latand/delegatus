@@ -184,9 +184,10 @@ const KEYS = () => ({ staging: planScene === "staging", owner: planScene !== "me
 /** The window's routes for this scene; null leaves a route to the fixture. */
 /* ---- Agent mapping (Roles and workers): the account read as each scene leaves it ----
    `mapping-loading`: the read never answers; `mapping-failed`: it is refused; `mapping-connected`: Claude and the four
-   Codex accounts of the operator's case are signed in, their limits stale and used up; `mapping-codex-absent`: the read
-   answered and no Codex account is signed in. Antigravity's `agy` is missing in every scene but the first, where its
-   read is out too. */
+   Codex accounts of the operator's case are signed in, their limits stale and used up; `mapping-arrive`: the reads wait
+   for the page's `mapping-answer` event, then find the same Codex accounts and a current Claude reading;
+   `mapping-codex-absent`: the read answered and no Codex account is signed in. Antigravity's `agy` is missing in every
+   scene but `mapping-loading`, where its read is out too. */
 const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_DEFAULTS.map((role) => {
   const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
   return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
@@ -194,24 +195,28 @@ const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_D
 const stale = (used: number) => ({ state: "stale", session: { usedPercent: used, resetsAt: Math.floor(NOW / 1000) + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 99, resetsAt: Math.floor(NOW / 1000) + 86_400, windowMinutes: 10_080 }, tiers: [], checkedAt: iso(640) });
 const signedIn = (id: string, label: string, loginState: string, used: number) => ({ id, label, kind: "managed", authPresent: true, loginPending: false, loginState, attemptState: null, deviceAuth: null,
   auth: { state: "unknown", method: null, email: null, plan: "pro", checkedAt: iso(640) }, limits: stale(used), resetCredits: null, effective: null });
-const CLAUDE_SIGNED_IN = { active: "main", cli: "found", accounts: [{ ...signedIn("main", "Main", "authenticated", 40), limits: { ...stale(40), state: "fresh", checkedAt: iso(3) } }], hidden: [], migration: null, autoBalance: null };
+const CLAUDE_SIGNED_IN = { active: "main", cli: "found", accounts: [signedIn("main", "Main", "authenticated", 40)], hidden: [], migration: null, autoBalance: null };
+const CLAUDE_CURRENT = { ...CLAUDE_SIGNED_IN, accounts: [{ ...signedIn("main", "Main", "authenticated", 40), limits: { ...stale(40), state: "fresh", checkedAt: iso(3) } }] };
 const CODEX_SIGNED_IN = { active: "main", cli: "found", hidden: [], migration: null, autoBalance: null,
   accounts: [signedIn("main", "Main", "authenticated", 100), signedIn("backup", "Backup", "idle", 100), signedIn("team", "Team", "idle", 99), signedIn("spare", "Spare", "idle", 100)] };
 const CODEX_SIGNED_OUT = { active: "main", cli: "found", hidden: [], migration: null, autoBalance: null,
   accounts: [{ id: "main", label: "Main", kind: "managed", authPresent: false, loginPending: false, loginState: "idle", attemptState: null, deviceAuth: null, auth: { state: "signed_out", method: null, email: null, plan: null, checkedAt: iso(5) }, limits: null }] };
 const AGY_MISSING = { cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] };
 const never = () => new Promise<Response>(() => {});
+const answered = SETTINGS_SCENE === "mapping-arrive" ? new Promise<void>((resolve) => window.addEventListener("mapping-answer", () => resolve(), { once: true })) : null;
+const onAnswer = (response: Response) => answered!.then(() => response.clone());
 function mappingRoute(url: URL, method: string): Promise<Response> | Response | null {
   if (!SETTINGS_SCENE?.startsWith("mapping-")) return null;
   if (url.pathname === "/api/roles") return json(MAPPING_ROLES);
   /* The section's Legatus row, on: the operator turned it on an hour and a half ago. */
   if (url.pathname === "/api/operator/settings" && method === "GET") return json({ ok: true, locale: null, timeZone: null, commitAttribution: null, legatus: { enabled: true, changedAt: iso(90), changedBy: { kind: "operator" } } });
-  const accounts = () => SETTINGS_SCENE === "mapping-loading" ? never()
+  const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
+    : SETTINGS_SCENE === "mapping-loading" ? never()
     : SETTINGS_SCENE === "mapping-failed" ? json({ error: "accounts unavailable" }, 503)
       : json({ claude: CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
   if (url.pathname === "/api/accounts" && method === "GET") return accounts();
   if (url.pathname === "/api/accounts/cli") return SETTINGS_SCENE === "mapping-loading" ? never() : json({ claude: "found", codex: "found", antigravity: "missing", cliInstalls: {} });
-  if (url.pathname === "/api/accounts/antigravity" && method === "GET") return SETTINGS_SCENE === "mapping-loading" ? never() : SETTINGS_SCENE === "mapping-failed" ? json({}, 503) : json(AGY_MISSING);
+  if (url.pathname === "/api/accounts/antigravity" && method === "GET") return SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json(AGY_MISSING)) : SETTINGS_SCENE === "mapping-loading" ? never() : SETTINGS_SCENE === "mapping-failed" ? json({}, 503) : json(AGY_MISSING);
   if (url.pathname === "/api/accounts/copilot") return json({ cli: { present: false, reason: null }, active: "", accounts: [] });
   /* Dictation as its own section: ChatGPT through the Codex sign-in, the local model installed, no ElevenLabs or Soniox key. */
   if (url.pathname === "/api/transcribe/backend") return json({ backend: "chatgpt", requested: "chatgpt", held: false, lockedByEnv: false, options: [

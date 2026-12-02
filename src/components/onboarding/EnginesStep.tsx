@@ -224,7 +224,7 @@ function ProgramRow({ program, kind, words, action, wrap = false, children }: {
   children?: ReactNode;
 }) {
   return (
-    <li data-onboarding-engine={program} data-engine-state={kind} className="flex min-w-0 flex-col gap-2 px-4 py-3">
+    <li data-onboarding-engine={program} data-engine-state={kind} data-settings-unit="" className="flex min-w-0 flex-col gap-2 px-4 py-3">
       <div className={`flex min-w-0 items-center gap-x-3 ${wrap ? "flex-wrap gap-y-2" : ""}`}>
         <ProgramHead program={program} state={words} />
         {action ? <span data-settings-row-value="" className="flex shrink-0 items-center">{action}</span> : null}
@@ -349,7 +349,7 @@ function AccountLine({ state, account, now, signIn }: { state: EngineAccountsSta
   const loginBusy = engine === "claude" && state.accounts.some((candidate) => candidate.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(candidate.login.phase));
   const canSignIn = !connected && phase === null && accountSignInAvailable(engine, account);
   return (
-    <li data-onboarding-account={account.id} data-account-state={connected ? (low ? "low" : "ready") : phase === "running" ? "signing-in" : "needs-sign-in"} className="flex min-w-0 flex-col gap-1.5 py-1">
+    <li data-onboarding-account={account.id} data-account-state={connected ? (low ? "low" : "ready") : phase === "running" ? "signing-in" : "needs-sign-in"} data-settings-unit="" className="flex min-w-0 flex-col gap-1.5 py-1">
       <div data-program-dot-row="" className="flex min-h-8 min-w-0 items-center gap-3 max-sm:min-h-11">
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center">
@@ -592,9 +592,9 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
             <h2 className="text-title font-bold text-primary">{t("onboarding.engines.heading")}</h2>
             {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
           </div>
-        ) : offersRecheck ? <div className="flex min-w-0 justify-end"><RecheckAll onClick={recheckAll} /></div> : null}
-        <p data-onboarding-accounts-lead="" className={`${heading || offersRecheck ? "mt-2" : ""} text-pretty text-body leading-[1.45] text-secondary`}>{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
-        {pasteHint ? <p data-onboarding-recheck-hint="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
+        ) : offersRecheck ? <div data-settings-unit="" className="flex min-w-0 justify-end"><RecheckAll onClick={recheckAll} /></div> : null}
+        <p data-onboarding-accounts-lead="" data-settings-unit="" className={`${heading || offersRecheck ? "mt-2" : ""} text-pretty text-body leading-[1.45] text-secondary`}>{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
+        {pasteHint ? <p data-onboarding-recheck-hint="" data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className={`flex flex-col divide-y divide-border ${framed ? "rounded-[12px] border border-border bg-card" : "-mx-4"}`}>
         <AccountsRow state={claude} cli={cli.claude} install={installs.claude} installer={installer.claude} now={now} platform={platform} primary={next === "claude"} lead={lead && !installing} stacked={stacked} />

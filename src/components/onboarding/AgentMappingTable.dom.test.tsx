@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 
@@ -418,4 +418,73 @@ test("a table that returns draws its kept view at once, and an edit outlives a s
   await act(async () => { effort().value = next; effort().dispatchEvent(new Event("change", { bubbles: true })); await settle(); });
   await act(async () => { land(); await settle(); });
   expect(effort().value).toBe(next);
+});
+
+/* An answer that finds every engine signed in must move nothing: the line's place stays once the table has drawn it. */
+test("the accounts line keeps its place once the answer ends it; a table that never waited has none", async () => {
+  routeRoles();
+  const host = await mount({ claude: ready, codex: loading });
+  const line = host.querySelector("[data-mapping-accounts-line]")!;
+  expect(line.getAttribute("data-mapping-accounts")).toBe("loading");
+  await rerender({ claude: ready, codex: ready, antigravity: ready });
+  expect(host.querySelector("[data-mapping-accounts-line]")).toBe(line);
+  expect(line.getAttribute("data-mapping-accounts")).toBeNull();
+  expect(line.textContent!.trim()).toBe("");
+  /* A warning that arrives stands in the line's place. */
+  await rerender({ claude: ready, codex: absent, antigravity: ready });
+  expect(host.querySelector("[data-mapping-banner]")).not.toBeNull();
+  expect(host.querySelector("[data-mapping-accounts-line]")).toBeNull();
+  await act(async () => mounted!.root.unmount());
+  mounted!.host.remove();
+  const settled = await mount({ claude: ready, codex: ready, antigravity: ready });
+  expect(settled.querySelector("[data-mapping-accounts-line]")).toBeNull();
+});
+
+test("a table that returns keeps the accounts line's place it left with", async () => {
+  routeRoles();
+  const memory = createMappingMemory();
+  const host = document.createElement("div");
+  document.body.append(host);
+  let root = createRoot(host);
+  mounted = { root, host };
+  const draw = async (codex: EngineStatus) => { await act(async () => root.render(<AgentMappingTable statuses={{ claude: ready, codex }} layout="table" onConnect={() => {}} memory={memory} />)); await act(async () => { await settle(); }); };
+  await draw(loading);
+  await draw(ready);
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  mounted = { root, host };
+  await draw(ready);
+  expect(host.querySelector("[data-mapping-accounts-line]")).not.toBeNull();
+  expect(host.querySelector("[data-mapping-accounts]")).toBeNull();
+});
+
+/* The operator's case: signed-in accounts whose limits are a stale reading at 99–100 % used. A reading that may be
+   from before a reset draws nothing on the rows; a current one does. */
+test("a stale or aged limits reading draws no headroom on any row; a current one stands beside the cost chip", async () => {
+  routeRoles();
+  const clock = Date.parse("2026-12-02T09:00:00Z");
+  setSystemTime(new Date(clock));
+  try {
+    const reading = (freshness: "fresh" | "stale", minutesAgo: number): EngineStatus => ({ connected: true, account: {
+      id: "main", label: "Main", authPresent: true, loginPending: false, loginState: "idle", deviceAuth: null,
+      limits: { freshness, checkedAt: new Date(clock - minutesAgo * 60_000).toISOString(),
+        session: { usedPercent: 100, resetsAt: clock / 1000 + 3_600, windowMinutes: 300 },
+        weekly: { usedPercent: 99, resetsAt: clock / 1000 + 86_400, windowMinutes: 10_080 } },
+    } });
+    for (const layout of ["table", "card"] as const) {
+      for (const [name, status, shown] of [["stale", reading("stale", 3), false], ["aged", reading("fresh", 21), false], ["current", reading("fresh", 3), true]] as const) {
+        const host = await mount({ claude: status, codex: status }, layout);
+        const lines = host.querySelectorAll("[data-mapping-headroom]");
+        expect(`${layout} ${name}: ${lines.length > 0}`).toBe(`${layout} ${name}: ${shown}`);
+        if (shown) {
+          expect(lines).toHaveLength(host.querySelectorAll("[data-mapping-row]").length);
+          /* A card holds it on the chip's own line, so it adds no height when it lands. */
+          if (layout === "card") expect(host.querySelectorAll("[data-mapping-cost-line] [data-mapping-headroom]")).toHaveLength(lines.length);
+        } else expect(host.querySelectorAll("[data-mapping-row] .text-danger")).toHaveLength(host.querySelectorAll("[data-cost-class='very-heavy']").length);
+        await act(async () => mounted!.root.unmount());
+        mounted!.host.remove();
+        mounted = null;
+      }
+    }
+  } finally { setSystemTime(); }
 });

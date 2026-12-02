@@ -180,7 +180,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: Settings closes the men
   expect(inWindow("[data-keys-state]")!.textContent).toBe(translate(lang, "keys.rowState", { set: 2, total: 6 }));
 
   await click(section("roles"));
-  expect(inWindow("[data-rail-menu-agent-mapping]")!.textContent).toBe(translate(lang, "headerMenu.mapping"));
+  expect(inWindow("[data-rail-menu-agent-mapping]")!.textContent).toBe(translate(lang, "onboarding.mappingTitle"));
   expect(inWindow("[data-header-menu-workers]")!.textContent).toContain(translate(lang, "workers.hereRunning", { here: 7, machine: 19 }));
   expect(section("relay")!.textContent).toBe(translate(lang, "headerMenu.relay"));
 });

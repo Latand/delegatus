@@ -143,7 +143,6 @@ export const en = {
   "headerMenu.help": "Help and learning",
   "headerMenu.back": "Back",
   "headerMenu.memory": "Shared memory",
-  "headerMenu.mapping": "Roles: engine and model",
   "headerMenu.relay": "Chat relay",
   "headerMenu.create": "Create",
   "headerMenu.rules": "Project rules",

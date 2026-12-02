@@ -45499,8 +45499,8 @@ describe("the Settings window", () => {
   }, 3_000_000);
 });
 
-/* «Agent mapping» inside Settings (2026-12-02): each account state of the table and the way back to «Roles and workers»,
-   at 1440, 900 and 1000 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+/* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the desktop", async () => {

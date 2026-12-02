@@ -143,7 +143,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "headerMenu.help": "Довідка й навчання",
   "headerMenu.back": "Назад",
   "headerMenu.memory": "Спільна пам’ять",
-  "headerMenu.mapping": "Ролі: рушій і модель",
   "headerMenu.relay": "Ретранслятор чатів",
   "headerMenu.create": "Створити",
   "headerMenu.rules": "Правила проєкту",
