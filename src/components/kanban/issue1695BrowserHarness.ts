@@ -1162,10 +1162,11 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       };
       const target = (id: string) => id === first ? "report-token.txt" : "REPORT_SERVICE_TOKEN → .env";
       const t = (key: Parameters<typeof translate>[1], values?: Record<string, string>) => translate(language, key, values);
-      const nbsp = (text: string) => text.replace(" → ", "\u00a0→\u00a0");
-      await outcome("c02-saved", "value", 200, t("secretRequest.saved", { target: nbsp(target(first)) }));
-      await outcome("c03-expired", "value", 409, t("secretRequest.closed.secret_expired", { target: nbsp(target(first)) }), "secret_expired");
-      await outcome("c06-declined", "decline", 200, t("secretRequest.declined", { target: nbsp(target(first)) }));
+      /* The words a surface reads as: a line may break before the arrow, never between it and the file. */
+      const arrow = (text: string) => text.replace(" → ", " →\u00a0");
+      await outcome("c02-saved", "value", 200, t("secretRequest.saved", { target: arrow(target(first)) }));
+      await outcome("c03-expired", "value", 409, t("secretRequest.closed.secret_expired", { target: arrow(target(first)) }), "secret_expired");
+      await outcome("c06-declined", "decline", 200, t("secretRequest.declined", { target: arrow(target(first)) }));
 
       /* The ordinary decision beside the request: one open-card treatment. */
       {
@@ -1191,8 +1192,9 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
             return tops.size;
           });
           expect(together, `${tag}: "KEY → file" shares one line`).toBe(1);
-          expect(await title.textContent()).toBe(nbsp(target(second)));
-          expect(await scope.locator(`[data-secret-request="${second}"] [data-decision-collapse]`).getAttribute("aria-label")).toContain(t("secretRequest.titleFor", { target: nbsp(target(second)) }));
+          /* The open title is one line of two spans, so both its spaces are unbreakable. */
+          expect(await title.textContent()).toBe(target(second).replace(" → ", "\u00a0→\u00a0"));
+          expect(await scope.locator(`[data-secret-request="${second}"] [data-decision-collapse]`).getAttribute("aria-label")).toContain(t("secretRequest.titleFor", { target: arrow(target(second)) }));
           const requester = (await scope.locator("[data-secret-request] dl dd").first().textContent()) ?? "";
           expect(requester, `${tag}: requester line`).not.toMatch(/codex|configure|\bintegration\b/);
           const ordinary = scope.locator("[data-decision-row]:not([data-decision-row^='sr_'])").first();
@@ -1273,8 +1275,8 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
 
 /** The secret request cards with long names (`&decisions=secrets-long`): a 54-character file and a 57-character variable
  *  written to `.env`. Read from rendered boxes and text ranges: the title ends left of the time, the short file name
- *  stays whole, a folded row keeps room above and below its wrapped title, the saved status stays inside the list,
- *  and the last line of the open Details has room under it. */
+ *  stays whole in the card, the folded row and the saved status, a folded row keeps room above and below its wrapped
+ *  title, the saved status stays inside the list, and the last line of the open Details has room under it. */
 export async function captureSecretRequestLongNames(browser: Browser, out: string, phone: boolean) {
   fs.mkdirSync(out, { recursive: true });
   const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-long-"));
@@ -1305,6 +1307,19 @@ export async function captureSecretRequestLongNames(browser: Browser, out: strin
         const scope = page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
         await scope.locator("[data-secret-request]").waitFor();
         const settle = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        /* How many lines «→ .env» takes, read from its own characters: 1 when the arrow and the file stay together. */
+        const arrowLines = (selector: string) => scope.locator(selector).evaluate(node => {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const at = text.textContent!.indexOf("→");
+            if (at < 0) continue;
+            const range = document.createRange();
+            range.setStart(text, at);
+            range.setEnd(text, text.textContent!.indexOf(".env", at) + 4);
+            return new Set([...range.getClientRects()].filter(r => r.width > 0.5).map(r => Math.round(r.top))).size;
+          }
+          return 0;
+        });
         /* A wrapped folded row keeps at least 8 px between its text and each border, and a one-line row stays 44 px. */
         const row = await scope.locator(`[data-decision-row="${file}"]`).evaluate(node => {
           const box = node.getBoundingClientRect();
@@ -1327,6 +1342,7 @@ export async function captureSecretRequestLongNames(browser: Browser, out: strin
             await scope.locator(`[data-secret-request="${id}"]`).waitFor();
           }
           await settle();
+          if (state === "file") expect(await arrowLines(`[data-decision-row="${env}"]`), `${tag}: «→ .env» on one line in the folded row`).toBe(1);
           const card = scope.locator(`[data-secret-request="${id}"]`);
           const head = await card.evaluate(node => {
             const box = node.getBoundingClientRect();
@@ -1392,7 +1408,7 @@ export async function captureSecretRequestLongNames(browser: Browser, out: strin
         });
         readings.push({ tag, state: "saved-long", ...status });
         expect(status.outside, `${tag}: every line of the status is inside the list`).toBe(0);
-        expect(status.text).toContain(".env");
+        expect(await arrowLines("[data-decision-feedback]"), `${tag}: «→ .env» on one line in the status`).toBe(1);
         await frame("03-saved");
         expect(pageErrors).toEqual([]);
       } catch (error) {
