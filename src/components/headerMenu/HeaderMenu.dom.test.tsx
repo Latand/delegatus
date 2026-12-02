@@ -688,6 +688,8 @@ test("desktop: back from the sign-in lands on the row that was left, at its scro
   /* Back, read before any answer lands: the rows are already there, the rare group still open. */
   await act(async () => { (inWindow("[data-settings-back]") as HTMLElement).click(); });
   expect(inWindow("[data-agent-mapping='loading']")).toBeNull();
+  /* Antigravity is read anew, and what was known of it stays meanwhile: no line comes and goes above the rows. */
+  expect(inWindow("[data-mapping-accounts]")).toBeNull();
   expect(connectOf(surface, row)).not.toBeNull();
   expect(inWindow("[data-settings-scroller]")!.scrollTop).toBe(310);
   expect(document.activeElement === connectOf(surface, row)).toBe(true);

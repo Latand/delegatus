@@ -592,10 +592,24 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
 /** The table as it was last drawn, for a surface that leaves it and comes back: the rows are there on the first paint,
     with the open group, the banner and the receipt as they were, so the scroll it was left at still names the same row. */
 export type MappingView = { roles: MappingCatalogItem[]; resets: RoleMappingReset[]; rareOpen: boolean; bannerLeft: boolean; receipt: MoveReceipt | null; width: number | null };
-export type MappingMemory = { read: () => MappingView | null; keep: (view: MappingView) => void; forget: () => void };
+export type MappingMemory = {
+  read: () => MappingView | null;
+  keep: (view: MappingView) => void;
+  /** What the surface last knew of Antigravity, whose record is read anew by every page that mounts. */
+  readAntigravity: () => EngineStatus | null;
+  keepAntigravity: (status: EngineStatus) => void;
+  forget: () => void;
+};
 export function createMappingMemory(): MappingMemory {
   let held: MappingView | null = null;
-  return { read: () => held, keep: (view) => { held = view; }, forget: () => { held = null; } };
+  let antigravity: EngineStatus | null = null;
+  return {
+    read: () => held,
+    keep: (view) => { held = view; },
+    readAntigravity: () => antigravity,
+    keepAntigravity: (status) => { antigravity = status; },
+    forget: () => { held = null; antigravity = null; },
+  };
 }
 
 export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true, memory }: {

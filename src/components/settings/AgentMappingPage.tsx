@@ -30,13 +30,18 @@ export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConne
   const memory = useContext(MappingMemoryContext);
   const claude = useEngineAccounts("claude");
   const codex = useEngineAccounts("codex");
-  /* An installed `agy` with no sign-in recorded gets the guide's one automatic check. */
-  const antigravity = useAntigravityAccount({ autoProbe: true });
+  /* What was known of Antigravity when the page was left. It stays until the read made on return answers, so the page
+     comes back as it stood, at the height its scroll was taken at. */
+  const [known] = useState(() => memory?.readAntigravity() ?? null);
+  /* An installed `agy` with no sign-in recorded gets the guide's one automatic check, once per opening of the mapping. */
+  const antigravity = useAntigravityAccount({ autoProbe: !known });
+  const read = antigravityEngineStatus(antigravity, antigravity.cli);
+  useEffect(() => { if (antigravity.loaded && !antigravity.probing) memory?.keepAntigravity(read); });
   /* The command's presence rides on the same accounts read the stores make; Antigravity's on its own record. */
   const statuses = {
     claude: engineStatus(claude, claude.cli ?? null),
     codex: engineStatus(codex, codex.cli ?? null),
-    antigravity: antigravityEngineStatus(antigravity, antigravity.cli),
+    antigravity: known && !antigravity.loaded ? known : read,
   };
   const retry = () => Promise.all([claude.refresh(), codex.refresh(), antigravity.reload()]);
   return (
