@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Фабрика ПЗ, що вчиться · Короткий фільм · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="round.css">
+  <script defer src="../assets/uk/captions.js"></script>
+  <script defer src="player.js"></script>
+</head>
+<body class="film">
+  <a class="skip" href="#main">Перейти до вмісту</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Навігація"><a href="#board">Інтерфейс</a><a href="#install">Встановлення</a>
+      <span class="langs"><a lang="en" hreflang="en" href="film.html">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html" aria-current="page">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>Фабрика ПЗ, <span>що вчиться</span></h1><p>Ваші агенти розробки застосовують уроки попередніх помилок у наступній задачі.</p></div>
+      <figure class="cinema">
+            <video playsinline preload="none" poster="../../../../../public/brand/schemes/uk/06-orchestrator-map.svg" aria-label="Короткий фільм" src="media/Delegatus-Arc-UA.mp4"></video>
+            <figcaption><button class="watch" data-watch type="button"><span aria-hidden="true">▶</span> Дивитися фільм</button><span>Українською · 1:21</span></figcaption>
+            <label class="pick" hidden>Виберіть український файл фільму <input type="file" accept="video/mp4"></label>
+          </figure>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>Дошка проєкту</h2><p>Оркестратор веде кожен запит до незалежного рев’ю. На Дошці видно, як просувається робота й де потрібне ваше рішення.</p></div>
+        <img class="board" width="1200" height="590" src="board-uk.svg" alt="Дошка із задачами про повернення платежів у колонках «Вхідні», «У роботі» й «Очікують». На картці видно етапи розробки та перевірки.">
+      </div>
+    </section>
+    <section class="lesson wrap" id="learning">
+      <div class="lesson-intro"><h2>Як агенти вчаться на рев’ю</h2><p>Після звіту Розробник зберігає урок. Куратор об’єднує дублікати й архівує застарілі правила. Кожен новий Розробник починає роботу з чинними правилами.</p></div>
+      <ol class="record">
+        <li><h3>Знахідка Рев’юера</h3><p>За запитом «Лампа» пошук пропустив лампу через велику літеру.</p></li>
+        <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
+        <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник отримує це правило й перевіряє, що «Чернетка» і «чернетка» знаходять ті самі звіти.</p></li>
+      </ol>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Встановити Delegatus</h2><p>Встановіть CLI за допомогою Bun і запустіть Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+</body>
+</html>
