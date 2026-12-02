@@ -1,7 +1,8 @@
-import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
+import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, canRunProcessFixtures, processTest, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
 import { BudgetExhausted, comparatorEnding, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
 test("comparison phase allowance scales from 15 minutes up to 40", () => {
   expect([1, 30, 31, 51, 102, 130, 1_000].map(comparisonPhaseBudgetMs))
@@ -31,7 +32,7 @@ test("Cloud file checkpoints require the owned runner's matching cleanup receipt
 });
 
 
-test("review evidence names the exact base and head without changing repository refs", async () => {
+processTest("review evidence names the exact base and head without changing repository refs", async () => {
   const f = fixture(source(false));
   // The fixture's private run environment may acquire Bun cache files.
   mkdirSync(path.join(f.dir, ".git/info"), { recursive: true });
@@ -53,7 +54,7 @@ test("review evidence names the exact base and head without changing repository 
   expect(f.git("status", "--porcelain")).toBe("");
 });
 
-test("a new failure blocks by file and full test identity", async () => {
+processTest("a new failure blocks by file and full test identity", async () => {
   const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), source(false));
   const result = await f.run();
   expect(result.introduced).toHaveLength(1); expect(result.preexisting).toHaveLength(0);
@@ -95,7 +96,7 @@ test("runner abort identity retains status and diagnostic values while ignoring 
   expect(same.name).toContain("40 ms");
 });
 
-test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+test.skipIf(!canRunProcessFixtures || process.platform !== "linux" || process.getuid?.() === 0)(
   "the comparator judges a file that leaves a sealed dependency cache", async () => {
     const f = fixture(source(true));
     const marker = path.join(f.scratch, "sealed-cache");
@@ -130,7 +131,7 @@ test("leaves sealed directories", () => {
     }
   });
 
-test("a failure on both first samples is PRE-EXISTING and its first observation cannot be reused", async () => {
+processTest("a failure on both first samples is PRE-EXISTING and its first observation cannot be reused", async () => {
   const marker = path.join(gateTemporaryRoot(), `gate-marker-${process.pid}-${Math.random()}`); roots.push(marker);
   const f = fixture(`import { test, expect } from "bun:test"; import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify("run\n")}); test("old red", () => expect(false).toBe(true));`);
   const samples = () => readFileSync(marker, "utf8").trim().split("\n").length;
@@ -146,13 +147,13 @@ test("a failure on both first samples is PRE-EXISTING and its first observation 
   expect(samples()).toBe(4);
   expect(f.logs.join("\n")).toContain("baseline run");
 });
-test("a green head needs no main-side evidence, including fixed or skipped assertions", async () => {
+processTest("a green head needs no main-side evidence, including fixed or skipped assertions", async () => {
   const f = fixture(source(false)); writeFileSync(path.join(f.dir, "example.test.ts"), source(true));
   expect((await f.run()).fixed).toHaveLength(0); expect(f.logs.join("\n")).toContain("green head; no baseline");
   writeFileSync(path.join(f.dir, "example.test.ts"), source(false).replace('test("same', 'test.skip("same'));
   const skipped = await f.run(); expect(skipped.fixed).toHaveLength(0); expect(skipped.absent).toHaveLength(0);
 });
-test("a fresh main sample uses the current origin before classifying a regression", async () => {
+processTest("a fresh main sample uses the current origin before classifying a regression", async () => {
   const check = (extra = "true") => `import { test, expect } from "bun:test"; import { execFileSync } from "node:child_process"; const origin = execFileSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).trim(); test("origin contract", () => expect(origin.endsWith("green.git") && ${extra}).toBe(true));`;
   const f = fixture(check());
   f.git("remote", "set-url", "origin", "https://example.invalid/red.git");
@@ -168,19 +169,19 @@ test("a fresh main sample uses the current origin before classifying a regressio
   expect(cold.introduced).toEqual(warm.introduced);
   expect(cold.preexisting).toHaveLength(0);
 });
-test("a new test file is judged alone, even if an existing test with the same name failed", async () => {
+processTest("a new test file is judged alone, even if an existing test with the same name failed", async () => {
   const f = fixture(source(false)); writeFileSync(path.join(f.dir, "new.test.ts"), source(false));
   f.git("remote", "remove", "origin");
   const result = await f.run(["./new.test.ts"]);
   expect(result.introduced).toHaveLength(1); expect(result.introduced[0]!.file).toBe("new.test.ts");
   expect(f.logs.join("\n")).toContain("1 new file(s), judged on head alone");
 });
-test("a broken baseline cannot block a green head", async () => {
+processTest("a broken baseline cannot block a green head", async () => {
   const f = fixture('process.exit(0);'); writeFileSync(path.join(f.dir, "example.test.ts"), source(true));
   expect((await f.run()).introduced).toHaveLength(0);
   expect(f.logs.join("\n")).not.toContain("baseline run");
 });
-test("a head crash is named and blocks without hiding results from other files", async () => {
+processTest("a head crash is named and blocks without hiding results from other files", async () => {
   const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(2);");
   writeFileSync(path.join(f.dir, "z.test.ts"), source(false));
   const result = await f.run(["./example.test.ts", "./z.test.ts"]);
@@ -188,7 +189,7 @@ test("a head crash is named and blocks without hiding results from other files",
   expect(result.introduced.some(site => site.name.startsWith("<runner error>"))).toBe(true);
   expect(f.logs.at(-1)).toContain("2 new failures, 0 pre-existing failures");
 });
-test("same-status runner aborts compare their reported causes", async () => {
+processTest("same-status runner aborts compare their reported causes", async () => {
   const f = fixture('throw new TypeError("module import abort");');
   writeFileSync(path.join(f.dir, "example.test.ts"), 'throw new TypeError("test startup abort");');
   const distinct = await f.run();
@@ -212,13 +213,13 @@ function expectTaskPeak(output: string, denied: boolean) {
   expect(Number(match![1])).toBeGreaterThan(0);
   expect(Number(match![1])).toBeLessThanOrEqual(GATE_TASKS_MAX);
 }
-test.skipIf(!taskControl)("per-file summaries retain the owning unit's task peak", async () => {
+test.skipIf(!canRunProcessFixtures || !taskControl)("per-file summaries retain the owning unit's task peak", async () => {
   const f = fixture(source(true));
   expect((await f.run()).introduced).toHaveLength(0);
   const line = f.logs.find(line => line.startsWith("touched-tests: head file "))!;
   expectTaskPeak(line, false);
 });
-test.skipIf(!taskControl)("a real bounded task-limit refusal keeps its name and unit through the comparator", async () => {
+test.skipIf(!canRunProcessFixtures || !taskControl)("a real bounded task-limit refusal keeps its name and unit through the comparator", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "storm.test.ts"), `import { test } from "bun:test";
     import { spawnSync } from "node:child_process";
@@ -230,7 +231,7 @@ test.skipIf(!taskControl)("a real bounded task-limit refusal keeps its name and 
   expect(f.logs.join("\n")).toMatch(new RegExp(`GATE_TASK_LIMIT_REACHED: task limit reached in delegatus-gate-[a-f0-9-]+\\.service \\(pids\\.max=${GATE_TASKS_MAX}, pids\\.events:max=[1-9]\\d*\\)`));
   expect(f.logs.join("\n")).not.toContain("runner did not finish (70)");
 }, 30_000);
-test("per-file processes isolate globals and distinct state/HOME/TMPDIR before imports", async () => {
+processTest("per-file processes isolate globals and distinct state/HOME/TMPDIR before imports", async () => {
   const f = fixture('import { test } from "bun:test"; globalThis.sharedFixture = 1; test("first", () => {});');
   const second = `import { expect, test } from "bun:test"; import { stateDir } from ${JSON.stringify(path.join(root, "src/lib/configDir.ts"))}; test("isolated", () => { expect(globalThis.sharedFixture).toBeUndefined(); for (const key of ["LLV_STATE_DIR", "HOME", "TMPDIR"]) expect(process.env[key]).toStartWith(${JSON.stringify(path.join(gateTemporaryRoot(), "delegatus-test-comparison-"))}); expect(stateDir()).toBe(process.env.LLV_STATE_DIR); });`;
   writeFileSync(path.join(f.dir, "second.test.ts"), second);
@@ -238,7 +239,7 @@ test("per-file processes isolate globals and distinct state/HOME/TMPDIR before i
   expect(result.introduced).toHaveLength(0);
 });
 
-test("gate samples allow tests beyond five seconds and retain explicit timeouts", async () => {
+processTest("gate samples allow tests beyond five seconds and retain explicit timeouts", async () => {
   const f = fixture(`import { test } from "bun:test";
     test("default exceeds five seconds", async () => { await Bun.sleep(6_000); });
     test("explicit deadline still refuses", async () => { await new Promise(() => {}); }, 50);
@@ -249,7 +250,7 @@ test("gate samples allow tests beyond five seconds and retain explicit timeouts"
   expect(f.logs.join("\n")).toContain("0 new failures, 1 pre-existing failures");
 });
 
-test.each([150_000, 150_001])("head file growth hint uses half the file budget: %i ms", async elapsedMs => {
+processTest.each([150_000, 150_001])("head file growth hint uses half the file budget: %i ms", async elapsedMs => {
   const f = fixture(source(true));
   let now = 0;
   const clock = spyOn(performance, "now").mockImplementation(() => now);
@@ -388,7 +389,7 @@ test("distinct scope identities and unrelated hook failures remain blocking", as
   const empty: TestRun = { failures: [], passed: [], completed: [file], elapsedMs: 0 };
   expect(compareTests(empty, { ...empty, failures }).introduced).toHaveLength(3);
 });
-test("swapped outcomes for duplicate names remain a blocking regression", () => {
+processTest("swapped outcomes for duplicate names remain a blocking regression", () => {
   const f = fixture(source(true));
   const duplicateSource = (firstFails: boolean, secondFails: boolean) => `import { test, expect } from "bun:test";
 test("same name", () => expect(${!firstFails}).toBe(true));
@@ -402,7 +403,7 @@ test("same name", () => expect(${!secondFails}).toBe(true));`;
   expect(cli.stdout).toContain("NEW example.test.ts: same name");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: same name");
 });
-test("an unchanged parameterized table uses its row ordinal to catch a changed failing row", () => {
+processTest("an unchanged parameterized table uses its row ordinal to catch a changed failing row", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 import cases from "./cases";
 test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`);
@@ -416,7 +417,7 @@ test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`)
   expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
-test.each(["inline callback", "nested local rows", "path alias rows"] as const)("reordered %s refuse a row-level allowance", variant => {
+processTest.each(["inline callback", "nested local rows", "path alias rows"] as const)("reordered %s refuse a row-level allowance", variant => {
   const alias = variant === "path alias rows";
   const nested = variant === "nested local rows";
   const sourceFor = (rows: string[]) => `import { test, expect, describe } from "bun:test";
@@ -443,7 +444,7 @@ describe("outer", () => {
   expect(cli.stdout).toContain("NEW example.test.ts: outer > endpoint ready");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
 });
-test("an unchanged nested row registration still matches after a harmless edit", () => {
+processTest("an unchanged nested row registration still matches after a harmless edit", () => {
   const f = fixture(`import { test, expect, describe } from "bun:test";
 describe("outer", () => {
   const rows = ["broken", "healthy"];
@@ -463,7 +464,7 @@ describe("outer", () => {
   expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
   expect(cli.stdout).not.toContain("NEW example.test.ts: outer > endpoint ready");
 });
-test("a changed parameterized callback cannot inherit the old row failure", () => {
+processTest("a changed parameterized callback cannot inherit the old row failure", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 const rows = ["broken", "healthy"];
 test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });`);
@@ -476,7 +477,7 @@ test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error
   expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
-test("a new unrelated relative import does not alter duplicate registration matching", () => {
+processTest("a new unrelated relative import does not alter duplicate registration matching", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 test("shared", () => expect(false).toBe(true));
 test("shared", () => expect(true).toBe(true));`);
@@ -492,7 +493,7 @@ test("new passing case", () => expect(value).toBe(true));`);
   expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: shared");
   expect(cli.stdout).not.toContain("NEW example.test.ts: shared");
 });
-test("duplicate registrations keep their match across comments and an unrelated passing test", () => {
+processTest("duplicate registrations keep their match across comments and an unrelated passing test", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 import cases from "./cases";
 test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`);
@@ -511,7 +512,7 @@ test("unrelated passing test", () => expect(true).toBe(true));`);
   expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: endpoint ready");
   expect(cli.stdout).not.toContain("NEW example.test.ts: endpoint ready");
 });
-test("comment-shaped template contents stay in the row mapping when reordered", () => {
+processTest("comment-shaped template contents stay in the row mapping when reordered", () => {
   const sourceFor = (rows: string[]) => `import { test, expect } from "bun:test";
 const cases = \`${rows.join("\\n")}\`.split("\\n");
 test.each(cases)("template row", row => expect(row).toBe("// secondary"));`;
@@ -538,14 +539,14 @@ function rowComparison(f: ReturnType<typeof fixture>, base: string, added: numbe
   expect(result.stdout).not.toContain("paired whole-file confirmation");
 }
 
-test("registration evidence: all-failing table needs stable inputs", () => {
+processTest("registration evidence: all-failing table needs stable inputs", () => {
   const f = fixture(rowRegistration('const rows = ["broken", "offline"];'));
   rowComparison(f, f.base, 0, 2);
   writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const rows = ["replaced", "offline"];'));
   rowComparison(f, f.base, 2, 0);
 });
 
-test("registration evidence: retargeted named row import", () => {
+processTest("registration evidence: retargeted named row import", () => {
   const f = fixture(rowRegistration('import { oldRows as rows } from "./rows";'));
   writeFileSync(path.join(f.dir, "rows.ts"), 'export const oldRows = ["broken", "healthy"], nextRows = ["replaced", "healthy"];');
   f.git("add", "rows.ts"); f.git("commit", "-m", "Add named row tables");
@@ -555,7 +556,7 @@ test("registration evidence: retargeted named row import", () => {
   rowComparison(f, base, 1, 0);
 });
 
-test("registration evidence: transitive TypeScript alias", () => {
+processTest("registration evidence: transitive TypeScript alias", () => {
   const f = fixture(rowRegistration('import { rows } from "./barrel";'));
   writeFileSync(path.join(f.dir, "barrel.ts"), 'export { cases as rows } from "@/cases";');
   writeFileSync(path.join(f.dir, "cases.ts"), 'export const cases = ["broken", "healthy"];');
@@ -567,14 +568,14 @@ test("registration evidence: transitive TypeScript alias", () => {
   rowComparison(f, base, 1, 0);
 });
 
-test("registration evidence: destructured local row binding", () => {
+processTest("registration evidence: destructured local row binding", () => {
   const f = fixture(rowRegistration('const input = { rows: ["broken", "healthy"] }; const { rows } = input;'));
   rowComparison(f, f.base, 0, 1);
   writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const input = { rows: ["replaced", "healthy"] }; const { rows } = input;'));
   rowComparison(f, f.base, 1, 0);
 });
 
-test("registration evidence: standalone and trailing comments", () => {
+processTest("registration evidence: standalone and trailing comments", () => {
   const source = rowRegistration('const rows = ["broken", "healthy"];');
   const f = fixture(source);
   for (const edited of [source.replace("test.each", "// fixture note\ntest.each"), `${source} // fixture note`]) {
@@ -583,7 +584,7 @@ test("registration evidence: standalone and trailing comments", () => {
   }
 });
 
-test("registration evidence: callback parameter shadows an unrelated import", () => {
+processTest("registration evidence: callback parameter shadows an unrelated import", () => {
   for (const [parameter, imported] of [["value", "value"], ["row", "value"]] as const) {
     const source = rowRegistration(`import { ${imported} } from "./unrelated";\nconst rows = ["broken", "healthy"];`,
       `${parameter} => expect(${parameter}).toBe('healthy')`);
@@ -597,7 +598,7 @@ test("registration evidence: callback parameter shadows an unrelated import", ()
   }
 });
 
-test("registration evidence: selected row export excludes unused exports", () => {
+processTest("registration evidence: selected row export excludes unused exports", () => {
   const f = fixture(rowRegistration('import { rows } from "./rows";'));
   const rows = path.join(f.dir, "rows.ts");
   writeFileSync(rows, 'const first = "broken"; export const rows = [first, "healthy"], unused = 1;');
@@ -666,7 +667,7 @@ test("diagnostic classification requires the same per-file selector and complete
   expect(compareTests(run([alphaBeta]), run([diagnostic(alphaBeta.selection!, alphaBeta.provenance!.replace("second detail", "different second detail"))])).introduced).toHaveLength(1);
 });
 
-test("an unnamed teardown failure remains a named blocking diagnostic without a filtered retry", async () => {
+processTest("an unnamed teardown failure remains a named blocking diagnostic without a filtered retry", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), source(true) + '\nimport { afterAll } from "bun:test"; afterAll(() => { throw new Error("synthetic owned child survived teardown"); });');
   const result = await f.run();
@@ -676,7 +677,7 @@ test("an unnamed teardown failure remains a named blocking diagnostic without a 
   expect(f.logs.join("\n")).not.toContain("flaky confirmation");
 });
 
-test.skipIf(process.platform !== "linux")("a green JUnit report cannot hide the owned runner's survivor diagnostic", async () => {
+test.skipIf(!canRunProcessFixtures || process.platform !== "linux")("a green JUnit report cannot hide the owned runner's survivor diagnostic", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test } from "bun:test";
 test("detached worker", async () => {
@@ -685,7 +686,7 @@ test("detached worker", async () => {
 });`);
   await expect(f.run()).rejects.toThrow(/owned runner: surviving owned processes: \d+ \(\d+:\d+\)/);
 });
-test.skipIf(process.platform !== "linux")("a green head skips an old surviving-helper baseline", async () => {
+test.skipIf(!canRunProcessFixtures || process.platform !== "linux")("a green head skips an old surviving-helper baseline", async () => {
   const f = fixture(source(true) + `\nimport { spawn } from "node:child_process";
 spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }).unref();`);
   writeFileSync(path.join(f.dir, "example.test.ts"), source(true));
@@ -694,7 +695,7 @@ spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore"
   expect(result.fixed).toHaveLength(0);
   expect(f.logs.join("\n")).toContain("green head; no baseline");
 });
-test.skipIf(process.platform === "win32")("a surviving test helper fails the run and cannot keep the slot alive", async () => {
+test.skipIf(!canRunProcessFixtures || process.platform === "win32")("a surviving test helper fails the run and cannot keep the slot alive", async () => {
   const marker = path.join(gateTemporaryRoot(), `gate-helper-${process.pid}-${Math.random()}`); roots.push(marker);
   const helper = `const { appendFileSync } = require("node:fs");
 appendFileSync(${JSON.stringify(marker)}, process.pid + "\\n"); setInterval(() => {}, 1000);`;
@@ -722,7 +723,7 @@ test("helper", async () => {
     expect(probe.status !== 0 || probe.stdout.trim().startsWith("Z")).toBeTrue();
   }
 });
-test("real pre-push entry permits PRE-EXISTING and refuses NEW after privacy/types/lint", async () => {
+processTest("real pre-push entry permits PRE-EXISTING and refuses NEW after privacy/types/lint", async () => {
   const f = fixture(source(false));
   for (const leaf of [".githooks", ".github/workflows", "shims"]) mkdirSync(path.join(f.dir, leaf), { recursive: true });
   mkdirSync(path.join(f.dir, "scripts"));
@@ -776,7 +777,7 @@ test("recovers", () => expect(run).toBeGreaterThan(1));`);
 }, 60000);
 
 
-test("between-test errors match across private roots without hiding a changed path", async () => {
+processTest("between-test errors match across private roots without hiding a changed path", async () => {
   const xml = '<testsuites tests="1" failures="0"><testcase file="f.test.ts" name="passing" /></testsuites>';
   const run = (suffix: string, file = "missing") => {
     const home = path.join(gateTemporaryRoot(), `delegatus-test-comparison-${suffix}`, `test-${suffix}`, "home", file);
@@ -808,14 +809,15 @@ test("gate harness selections limit nested workers while ordinary head and basel
   expect(comparisonFileWorkers([...nested, ...regular], 3)).toBe(3);
   expect(comparisonFileWorkers([...nested, ...regular], 8, true)).toBe(1);
   expect(comparisonFileWorkers([...nested, ...regular], 1)).toBe(1);
+  expect(comparisonFileWorkers([...nested, regular[0]!], 4)).toBe(2);
 });
 
-test.skipIf(process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0)(
-  "ordinary files make progress while the two nested file workers are busy",
+test.skipIf(effectiveTestRunnerCap(process.env) < 4 || process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0)(
+  "an ordinary file uses the slot left by a nested reservation",
   async () => {
     const f = fixture(source(true));
     mkdirSync(path.join(f.dir, "scripts"));
-    const files = ["scripts/privacy-a.test.ts", "scripts/privacy-b.test.ts", "scripts/privacy-c.test.ts", "source.test.ts"];
+    const files = ["scripts/privacy-a.test.ts", "scripts/privacy-b.test.ts", "source.test.ts"];
     const coordination = `import { existsSync, writeFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 const mark = (name: string) => writeFileSync(${JSON.stringify(f.dir)} + "/" + name, "");
@@ -826,18 +828,18 @@ async function waitFor(marks: string[]) {
   expect(marks.filter(marked)).toEqual(marks);
 }`;
     for (const [index, file] of files.entries()) {
-      const body = index === 3
-        ? 'await waitFor(["a", "b"]); expect(marked("c")).toBe(false); mark("source");'
-        : index === 2
-          ? 'mark("c"); expect(marked("a-done") || marked("b-done")).toBe(true);'
-          : `mark(${JSON.stringify(index === 0 ? "a" : "b")}); await waitFor(["source"]); mark(${JSON.stringify(index === 0 ? "a-done" : "b-done")});`;
+      const body = [
+        'mark("a"); await waitFor(["source"]); mark("a-done");',
+        'expect(marked("a-done")).toBe(true);',
+        'await waitFor(["a"]); expect(marked("a-done")).toBe(false); mark("source");',
+      ][index];
       writeFileSync(path.join(f.dir, file), `${coordination}\ntest("worker coordination", async () => { ${body} });`);
     }
     f.git("add", ...files);
     f.git("commit", "-m", "Mixed worker fixtures");
     const result = await f.run(files);
     expect(result.introduced).toEqual([]);
-    expect(f.logs).toContain("touched-tests: head selected 4 files with 3 file workers");
+    expect(f.logs).toContain("touched-tests: head selected 3 files with 2 file workers");
     expect(f.logs).toContain("touched-tests: green head; no baseline checkout or sample needed");
   },
 );
