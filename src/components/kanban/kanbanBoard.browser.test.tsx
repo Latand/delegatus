@@ -53282,3 +53282,300 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+describe("#4599 #3460 a card opens its current decision form, and a long form scrolls to its answer on the phone", () => {
+  /*
+   * `?decisions=form-from-card`: the seat's first question is a five-question
+   * form, and three blocked cards carry an operator hold. The first names that
+   * form; the second names a form already closed; the third names an action
+   * with no form. On the desktop at 1440 and 1000 and on touch phones at
+   * 390×844, 375×812 and 360×740, uk and en, light and dark:
+   *
+   *  - the first card says whose answer it waits for and its «Answer» opens
+   *    that form; the second no longer reads as waiting for the operator and
+   *    offers no «Answer»; the third says there is no form to answer;
+   *  - the long form scrolls (a wheel on the desktop, real touch swipes on the
+   *    phone) until the last option of its last question and the send button
+   *    are whole on screen and are what a tap there hits, without any
+   *    `scrollIntoView` from the driver;
+   *  - a tap on send records one answer, the form leaves the sheet, and the
+   *    card stops asking.
+   *
+   * The first case drives the phone sheet from the seat's decision strip, the
+   * path #3460 was reported on, so it runs unchanged on a revision without the
+   * card's link.
+   *
+   *   CHROME_BIN=/usr/bin/google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 LLV_EVIDENCE_DIR=… \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "#4599 #3460"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/form-from-card/` (or `.artifacts/form-from-card/`), never committed.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR ? path.resolve(process.env.LLV_EVIDENCE_DIR) : path.resolve(".artifacts"), "form-from-card");
+  const SEAT_ASK = `pr_${"d".repeat(32)}`;
+  const FORM = `[data-decision-card="open"][data-decision-review="${SEAT_ASK}"]`;
+  const PHONES = [{ width: 390, height: 844 }, { width: 375, height: 812 }, { width: 360, height: 740 }] as const;
+  const DESKTOPS = [{ width: 1440, height: 900 }, { width: 1000, height: 800 }] as const;
+  type Box = { top: number; bottom: number; left: number; right: number };
+  type Reach = { found: boolean; box: Box | null; onScreen: boolean; hit: boolean };
+  /* What the open long form shows now: its last option, its last skip row and its send button, each whole on screen and hit by a tap at its centre. */
+  const READ_REACH = (form: string) => {
+    const root = document.querySelector<HTMLElement>(form);
+    const reach = (element: HTMLElement | null | undefined): Reach => {
+      if (!element) return { found: false, box: null, onScreen: false, hit: false };
+      const rect = element.getBoundingClientRect();
+      const box = { top: Math.round(rect.top), bottom: Math.round(rect.bottom), left: Math.round(rect.left), right: Math.round(rect.right) };
+      const onScreen = rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth;
+      const at = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return { found: true, box, onScreen, hit: Boolean(at && (at === element || element.contains(at))) };
+    };
+    const last = root?.querySelector<HTMLElement>('[data-prototype-question="deploy"]');
+    const options = last ? [...last.querySelectorAll<HTMLElement>("[data-prototype-option]")] : [];
+    const scrollers = [...document.querySelectorAll<HTMLElement>("*")].filter((node) => {
+      const style = getComputedStyle(node);
+      return root && node.contains(root) && /(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 1;
+    }).map((node) => ({ scrollTop: Math.round(node.scrollTop), max: node.scrollHeight - node.clientHeight, name: node.getAttribute("data-mobile2-sheet-body") !== null ? "sheet-body" : node.hasAttribute("data-decision-list") ? "decision-list" : node.tagName.toLowerCase() }));
+    return {
+      found: Boolean(root),
+      questions: root?.querySelectorAll("[data-prototype-question]").length ?? 0,
+      lastOption: reach(options.at(-1)),
+      lastSkip: reach(root?.querySelector<HTMLElement>('[data-prototype-question-skip="deploy"]')),
+      send: reach(root?.querySelector<HTMLElement>("[data-decision-send]")),
+      scrollers,
+      sideways: document.documentElement.scrollWidth - innerWidth,
+    };
+  };
+  type FormReading = ReturnType<typeof READ_REACH>;
+  const reached = (got: FormReading) => got.lastOption.onScreen && got.lastOption.hit && got.send.onScreen && got.send.hit;
+  /* A real finger: CDP touch events, so the page's touch-action meets Chromium's gesture recognizer. */
+  const swipe = async (page: Page, x: number, fromY: number, toY: number) => {
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      const steps = 14;
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: fromY }] });
+      for (let step = 1; step <= steps; step += 1) {
+        await page.waitForTimeout(16);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: fromY + ((toY - fromY) * step) / steps }] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    } finally { await cdp.detach(); }
+    await page.waitForTimeout(450);
+  };
+  /* Swipes up on the form until its foot is reached or nothing moves any more; answers the readings after each. */
+  const swipeToFoot = async (page: Page, phone: { width: number; height: number }) => {
+    const trail: FormReading[] = [];
+    for (let round = 0; round < 10; round += 1) {
+      const got = await page.evaluate(READ_REACH, FORM);
+      trail.push(got);
+      if (reached(got)) break;
+      const previous = trail.at(-2);
+      if (previous && JSON.stringify(previous.scrollers) === JSON.stringify(got.scrollers) && round > 1) break;
+      await swipe(page, Math.round(phone.width / 2), Math.round(phone.height * 0.72), Math.round(phone.height * 0.38));
+    }
+    return trail;
+  };
+  const wheelToFoot = async (page: Page) => {
+    const box = await page.locator(FORM).boundingBox();
+    await page.mouse.move(box!.x + box!.width / 2, Math.min(box!.y + 200, 600));
+    for (let round = 0; round < 12; round += 1) {
+      const got = await page.evaluate(READ_REACH, FORM);
+      if (reached(got)) return got;
+      await page.mouse.wheel(0, 400);
+      await page.waitForTimeout(200);
+    }
+    return page.evaluate(READ_REACH, FORM);
+  };
+  const tapCentre = async (page: Page, selector: string, touch: boolean) => {
+    const box = (await page.locator(selector).boundingBox())!;
+    if (touch) await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    else await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  const expectReached = (label: string, got: FormReading, failures: string[]) => {
+    if (!got.found) { failures.push(`${label}: the long form is not open`); return; }
+    if (got.questions !== 5) failures.push(`${label}: ${got.questions} questions drawn`);
+    if (!got.lastOption.onScreen || !got.lastOption.hit) failures.push(`${label}: the last option is not reachable ${JSON.stringify(got.lastOption)}`);
+    if (!got.send.onScreen || !got.send.hit) failures.push(`${label}: the send button is not reachable ${JSON.stringify(got.send)}`);
+    if (got.sideways > 0) failures.push(`${label}: the page scrolls sideways by ${got.sideways}px`);
+  };
+
+  /* After the send: the status line names the saved form, whole on screen. */
+  const expectSaved = async (page: Page, label: string, lang: "en" | "uk", failures: string[]) => {
+    const want = translate(lang, "decisions.answerSaved" as never, { title: lang === "uk" ? "План випуску сторінки звітів" : "Release plan for the reports page" } as never);
+    const line = await page.evaluate(() => {
+      const node = document.querySelector<HTMLElement>("[data-decision-feedback]");
+      const rect = node?.getBoundingClientRect();
+      return node ? { text: (node.textContent ?? "").trim(), role: node.getAttribute("role"), onScreen: rect!.top >= 0 && rect!.bottom <= innerHeight } : null;
+    });
+    if (!line || line.text !== want || line.role !== "status" || !line.onScreen) failures.push(`${label}: after the send the status line reads ${JSON.stringify(line)}`);
+    return line;
+  };
+
+  browserTest("#3460 the phone sheet opened from the seat's strip scrolls a long form by touch to its last option and send, and answers", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(OUT, "bundle-strip"));
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const phone of PHONES) {
+        const label = `strip-${phone.width}x${phone.height}-${lang}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=form-from-card`, phone, "light", lang, "reduce", true);
+        try {
+          await page.locator("[data-mobile2-seat-open]").click({ timeout: 30_000 });
+          await page.locator("[data-decision-strip]").click({ timeout: 15_000 });
+          const sheet = page.locator('[data-mobile2-sheet="decisions"]');
+          await sheet.waitFor({ timeout: 15_000 });
+          if (!await page.locator(FORM).count()) await page.locator(`[data-mobile2-sheet="decisions"] [data-decision-row="${SEAT_ASK}"]`).click();
+          await page.locator(FORM).waitFor({ timeout: 15_000 });
+          await page.waitForTimeout(400);
+          await page.screenshot({ path: path.join(OUT, `01-strip-sheet-top-${label}.png`) });
+          const trail = await swipeToFoot(page, phone);
+          const foot = trail.at(-1)!;
+          expectReached(label, foot, failures);
+          await page.screenshot({ path: path.join(OUT, `02-strip-sheet-bottom-${label}.png`) });
+          let after: unknown = null;
+          if (reached(foot)) {
+            await tapCentre(page, `${FORM} [data-decision-send]`, true);
+            await page.waitForFunction((form) => !document.querySelector(form), FORM, { timeout: 15_000 }).catch(() => {});
+            await page.waitForTimeout(500);
+            const posts = await page.evaluate(() => (window as unknown as { decisionPosts: Array<{ reviewId: string }> }).decisionPosts);
+            if (posts.length !== 1 || posts[0]!.reviewId !== SEAT_ASK) failures.push(`${label}: posted ${JSON.stringify(posts)}`);
+            after = await page.evaluate((form) => ({ formLeft: !document.querySelector(form), count: document.querySelector("[data-decision-tab-count]")?.getAttribute("data-decision-tab-count") ?? null,
+              expanded: document.querySelector("[data-decision-list]")?.getAttribute("data-decision-expanded") ?? null }), FORM);
+            if (!(after as { formLeft: boolean }).formLeft) failures.push(`${label}: the answered form stays open`);
+            (after as Record<string, unknown>).status = await expectSaved(page, label, lang, failures);
+            await page.screenshot({ path: path.join(OUT, `03-strip-sheet-after-answer-${label}.png`) });
+          }
+          if (pageErrors.length) failures.push(`${label}: page errors ${JSON.stringify(pageErrors)}`);
+          readings.push({ label, swipes: trail.length - 1, foot, after });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "strip-readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  const HELD = ["t-hold-form", "t-hold-closed", "t-hold-action"] as const;
+  /* The three held cards as drawn: who has each, its words, its «Answer», and whether a word leaves the card. */
+  const READ_HELD = ({ ids, phone }: { ids: readonly string[]; phone: boolean }) => ids.map((id) => {
+    const element = document.querySelector<HTMLElement>(phone ? `[data-phone-card="task:${id}"]` : `[data-kanban-board] .card[data-id="task:${id}"]`);
+    const frame = phone ? element?.closest<HTMLElement>("[data-phone-card-frame]") ?? element : element;
+    const state = element?.querySelector<HTMLElement>("[data-card-state]");
+    const words = state?.querySelector<HTMLElement>("[data-card-state-text]");
+    const answer = frame?.querySelector<HTMLElement>(phone ? "[data-phone-card-answer]" : "[data-card-answer]");
+    const box = frame?.getBoundingClientRect();
+    let cut = false;
+    if (words && box) {
+      const range = document.createRange();
+      range.selectNodeContents(words);
+      cut = [...range.getClientRects()].some((rect) => rect.width > 0.5 && (rect.right > box.right + 1 || rect.left < box.left - 1 || rect.bottom > box.bottom + 1));
+    }
+    const answerBox = answer?.getBoundingClientRect();
+    return {
+      id, found: Boolean(element), owner: state?.getAttribute("data-card-state") ?? null, subject: state?.getAttribute("data-card-state-subject") ?? null,
+      text: (words?.textContent ?? "").replace(/\s+/g, " ").trim(), operatorHold: element?.querySelector("[data-operator-hold]")?.getAttribute("data-operator-hold") ?? null,
+      answer: answer ? { text: (answer.textContent ?? "").trim(), height: Math.round(answerBox!.height), inside: Boolean(box && answerBox!.left >= box.left - 1 && answerBox!.right <= box.right + 1) } : null,
+      attention: frame?.getAttribute("data-attention") ?? element?.getAttribute("data-attention") ?? null, cut,
+    };
+  });
+  type HeldReading = ReturnType<typeof READ_HELD>[number];
+  const expectHeld = (label: string, cards: HeldReading[], t: (key: string, vars?: Record<string, string | number>) => string, lang: "en" | "uk", phone: boolean, answeredForm: boolean, failures: string[]) => {
+    const byId = new Map(cards.map((card) => [card.id, card]));
+    const form = byId.get("t-hold-form")!, closed = byId.get("t-hold-closed")!, action = byId.get("t-hold-action")!;
+    for (const card of cards) {
+      if (!card.found) failures.push(`${label} ${card.id}: no card`);
+      if (card.cut) failures.push(`${label} ${card.id}: its state words leave the card`);
+    }
+    const closedWords = (note: string) => t("kanban.hold.operatorClosed", { note });
+    if (!answeredForm) {
+      if (form.owner !== "you" || form.subject !== "form") failures.push(`${label} t-hold-form: owner ${form.owner} subject ${form.subject}`);
+      if (!form.text.startsWith(t("cardState.you.form", { title: lang === "uk" ? "План випуску сторінки звітів" : "Release plan for the reports page" }))) failures.push(`${label} t-hold-form: text ${JSON.stringify(form.text)}`);
+      if (!form.answer || form.answer.text !== t("cardState.answer") || !form.answer.inside || form.answer.height < (phone ? 44 : 28)) failures.push(`${label} t-hold-form: «Answer» ${JSON.stringify(form.answer)}`);
+    } else {
+      if (form.owner === "you" || form.answer) failures.push(`${label} t-hold-form after the answer: owner ${form.owner}, answer ${JSON.stringify(form.answer)}`);
+      if (form.operatorHold !== "closed" || !form.text.startsWith(closedWords(lang === "uk" ? "Дайте відповідь у формі «План випуску сторінки звітів»" : "Answer «Release plan for the reports page»"))) failures.push(`${label} t-hold-form after the answer: ${form.operatorHold} ${JSON.stringify(form.text)}`);
+    }
+    if (closed.owner === "you" || closed.answer || closed.operatorHold !== "closed") failures.push(`${label} t-hold-closed: owner ${closed.owner}, hold ${closed.operatorHold}, answer ${JSON.stringify(closed.answer)}`);
+    if (!closed.text.startsWith(closedWords(lang === "uk" ? "Дайте відповідь у формі про назви файлів" : "Answer the file-name form"))) failures.push(`${label} t-hold-closed: text ${JSON.stringify(closed.text)}`);
+    if (closed.attention === "needs") failures.push(`${label} t-hold-closed: drawn as needing the operator`);
+    if (action.owner !== "you" || action.answer || action.operatorHold !== "action") failures.push(`${label} t-hold-action: owner ${action.owner}, hold ${action.operatorHold}, answer ${JSON.stringify(action.answer)}`);
+    if (!action.text.includes(t("kanban.hold.noForm"))) failures.push(`${label} t-hold-action: text ${JSON.stringify(action.text)}`);
+  };
+
+  browserTest("#4599 the held card opens its form from the board at 1440 and 1000 and on touch phones; the closed form's card stops asking", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(OUT, "bundle-card"));
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const scheme of ["light", "dark"] as const) for (const viewport of [...DESKTOPS, ...PHONES]) {
+        const phone = viewport.width < 700;
+        const label = `${viewport.width}x${viewport.height}-${lang}-${scheme}`;
+        const t = (key: string, vars?: Record<string, string | number>) => translate(lang, key as never, vars);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=form-from-card`, viewport, scheme, lang, "reduce", phone);
+        const cardSelector = (id: string) => phone ? `[data-phone-card="task:${id}"]` : `[data-kanban-board] .card[data-id="task:${id}"]`;
+        const answerSelector = phone ? `[data-phone-card-frame]:has([data-phone-card="task:t-hold-form"]) [data-phone-card-answer]` : `${cardSelector("t-hold-form")} [data-card-answer]`;
+        try {
+          if (phone) await page.locator('[data-phone-kanban-tab="blocked"]').click({ timeout: 30_000 });
+          else {
+            await page.locator("[data-kanban-board]").waitFor({ timeout: 30_000 });
+            const tab = page.locator('.tabs-nav [data-tab="blocked"]');
+            if (await tab.isVisible()) await tab.click();
+            await page.locator("[data-attention-toast-dismiss]").click({ timeout: 3_000 }).catch(() => {});
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click({ timeout: 3_000 }).catch(() => {});
+            await page.mouse.move(2, 2);
+          }
+          await page.waitForSelector(`${cardSelector("t-hold-form")} [data-card-state]`, { timeout: 30_000 });
+          await page.locator(answerSelector).waitFor({ timeout: 15_000 }).catch(() => {});
+          await page.locator(cardSelector("t-hold-form")).scrollIntoViewIfNeeded();
+          await page.waitForTimeout(400);
+          const before = await page.evaluate(READ_HELD, { ids: HELD, phone });
+          expectHeld(label, before, t, lang, phone, false, failures);
+          await page.screenshot({ path: path.join(OUT, `10-card-board-${label}.png`) });
+          for (const id of HELD) {
+            await page.locator(cardSelector(id)).scrollIntoViewIfNeeded();
+            await (phone ? page.locator(`[data-phone-card-shell]:has(${cardSelector(id)})`) : page.locator(cardSelector(id))).screenshot({ path: path.join(OUT, `11-card-${id.slice(7)}-${label}.png`) });
+          }
+          const reading: Record<string, unknown> = { label, before };
+          if (before.find((card) => card.id === "t-hold-form")?.answer) {
+            await page.locator(cardSelector("t-hold-form")).scrollIntoViewIfNeeded();
+            await tapCentre(page, answerSelector, phone);
+            await page.locator(FORM).waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(OUT, `12-card-to-form-${label}.png`) });
+            const foot = phone ? (await swipeToFoot(page, viewport)).at(-1)! : await wheelToFoot(page);
+            expectReached(label, foot, failures);
+            reading.foot = foot;
+            await page.screenshot({ path: path.join(OUT, `13-form-bottom-${label}.png`) });
+            if (reached(foot)) {
+              await tapCentre(page, `${FORM} [data-decision-send]`, phone);
+              await page.waitForFunction((form) => !document.querySelector(form), FORM, { timeout: 15_000 }).catch(() => {});
+              await page.waitForTimeout(500);
+              const posts = await page.evaluate(() => (window as unknown as { decisionPosts: Array<{ reviewId: string }> }).decisionPosts);
+              if (posts.length !== 1 || posts[0]!.reviewId !== SEAT_ASK) failures.push(`${label}: posted ${JSON.stringify(posts)}`);
+              if (await page.locator(FORM).count()) failures.push(`${label}: the answered form stays open`);
+              reading.status = await expectSaved(page, label, lang, failures);
+              await page.screenshot({ path: path.join(OUT, `14-after-answer-${label}.png`) });
+              if (phone) await page.locator('[data-mobile2-sheet="decisions"] [data-mobile2-close]').click();
+              else if (await page.locator('[data-decision-sheet] [role="dialog"]').count()) await page.keyboard.press("Escape");
+              await page.waitForFunction((selector) => !document.querySelector(selector), answerSelector, { timeout: 20_000 }).catch(() => {});
+              await page.waitForTimeout(400);
+              const after = await page.evaluate(READ_HELD, { ids: HELD, phone });
+              expectHeld(`${label} after`, after, t, lang, phone, true, failures);
+              reading.after = after;
+              await page.locator(cardSelector("t-hold-form")).scrollIntoViewIfNeeded();
+              await (phone ? page.locator(`[data-phone-card-shell]:has(${cardSelector("t-hold-form")})`) : page.locator(cardSelector("t-hold-form"))).screenshot({ path: path.join(OUT, `15-card-after-answer-${label}.png`) });
+            }
+          }
+          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          if (sideways > 0) failures.push(`${label}: the page scrolls sideways by ${sideways}px`);
+          if (pageErrors.length) failures.push(`${label}: page errors ${JSON.stringify(pageErrors)}`);
+          readings.push(reading);
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "card-readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
+});

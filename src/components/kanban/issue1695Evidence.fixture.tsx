@@ -4049,6 +4049,34 @@ if (DECISIONS) {
     held.title = L("Where to pin the «Done» list and when to deploy it after the merge, for every instance of the project", "Де закріпити список «Готово» і коли деплоїти його після мержу, на кожній інстанції проєкту");
     held.questions![1]!.options[0] = { label: L("Right after the merge, once main is green and the checks on the merged commit have passed", "Одразу після мержу, щойно main зелений і перевірки на змерженому коміті пройшли"), recommended: true };
   }
+  /* `&decisions=form-from-card` (#4599, #3460): the seat's first question is a long five-question
+     form, and three cards carry an operator hold: one names that form, one names a form already
+     closed, and one names an action with no form at all. */
+  if (DECISIONS === "form-from-card") {
+    const held = seatRounds[0]!;
+    held.title = L("Release plan for the reports page", "План випуску сторінки звітів");
+    const option = (en: string, uk: string, recommended = false) => ({ label: L(en, uk), ...(recommended ? { recommended: true } : {}) });
+    held.questions = [
+      { id: "scope", text: L("Which reports ship in the first release?", "Які звіти виходять у першому випуску?"), options: [
+        option("Daily and weekly only", "Лише щоденні й щотижневі", true), option("Daily, weekly and monthly", "Щоденні, щотижневі й щомісячні"), option("Every report type at once", "Усі типи звітів одразу"), option("Weekly only, as a pilot", "Лише щотижневі, як пілот")] },
+      { id: "audience", text: L("Who sees the page first?", "Хто першим бачить сторінку?"), other: true, options: [
+        option("The project's owners", "Власники проєкту", true), option("Every member of the project", "Усі учасники проєкту"), option("Only the operator", "Лише оператор")] },
+      { id: "format", text: L("Which export format do we offer?", "Який формат експорту пропонуємо?"), options: [
+        option("CSV and PDF", "CSV і PDF", true), option("CSV only", "Лише CSV"), option("PDF only", "Лише PDF"), option("No export yet", "Поки без експорту")] },
+      { id: "schedule", text: L("When do scheduled reports go out?", "Коли надсилати планові звіти?"), options: [
+        option("Every morning at nine", "Щоранку о дев’ятій", true), option("Every evening at six", "Щовечора о шостій"), option("Only on demand", "Лише на запит")] },
+      { id: "deploy", text: L("When to deploy after the merge?", "Коли деплоїти після мержу?"), options: [
+        option("At once, as soon as main is green", "Одразу, щойно main зелений", true), option("In the evening, in one deploy", "Увечері, одним деплоєм"), option("After the weekly review", "Після щотижневого рев’ю")] },
+    ];
+    tasks.push(
+      task("t-hold-form", "blocked", L("Choose the release plan for reports", "Обрати план випуску звітів"), "", 9 * MIN, [], {
+        hold: { kind: "operator", ref: SEAT_ASK_ID, note: L("Answer «Release plan for the reports page»", "Дайте відповідь у формі «План випуску сторінки звітів»"), since: iso(9 * MIN), by: "agent" } }),
+      task("t-hold-closed", "blocked", L("Pick the export file names", "Обрати назви файлів експорту"), "", 3 * 60 * MIN, [], {
+        hold: { kind: "operator", ref: `pr_${"f".repeat(32)}`, note: L("Answer the file-name form", "Дайте відповідь у формі про назви файлів"), since: iso(3 * 60 * MIN), by: "agent" } }),
+      task("t-hold-action", "blocked", L("Connect the payment provider", "Під’єднати платіжного провайдера"), "", 50 * MIN, [], {
+        hold: { kind: "operator", note: L("Add the provider key in Settings", "Додайте ключ провайдера в Налаштуваннях"), since: iso(50 * MIN), by: "agent" } }),
+    );
+  }
   if (DECISIONS === "native-association") {
     const form = nativeAssociationForm({ home: "/fixture/claude", pid: 4201, processIdentity: "4201:100", domain: "fixture",
       sessionId: "fixture-session", transcript: "/fixture/claude/projects/external-session/transcript.jsonl", recordIdentity: { pid: 4201, sessionId: "fixture-session", procStart: "100", pidDomain: "fixture", startedAt: 1, kind: "interactive" },

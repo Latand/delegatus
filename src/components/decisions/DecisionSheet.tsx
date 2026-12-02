@@ -35,8 +35,9 @@ function OpenDecisionSheet({ request }: { request: DecisionRequest }) {
   const focus = request.reviewId ? { reviewId: request.reviewId, nonce: 1 } : null;
   if (phone) {
     return (
-      <MobileSheet name="decisions" title={t("decisions.listAria")} titleHidden onClose={closeDecisionSheet}>
-        <div data-decision-sheet={request.project} className="flex min-h-0 flex-col">
+      <MobileSheet name="decisions" title={t("decisions.listAria")} titleHidden bounded onClose={closeDecisionSheet}>
+        {/* The sheet's height reaches the list (or the reports), which scrolls itself (#3460). */}
+        <div data-decision-sheet={request.project} className="flex min-h-0 flex-1 flex-col">
           <DecisionTabs tab={tab} onTab={setTab} count={count} touch />
           {tab === "decisions"
             ? <DecisionList project={request.project} focus={focus} touch />

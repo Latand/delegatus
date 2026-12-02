@@ -23,6 +23,8 @@ const SEEN_MAX = 200;
 const EMPTY: readonly PrototypeReviewNotice[] = [];
 
 let notices: readonly PrototypeReviewNotice[] = EMPTY;
+/** Whether the page's task poll has published its notices at least once. */
+let published = false;
 let secretNotices: readonly SecretRequestNotice[] = [];
 let seen: ReadonlySet<string> | null = null;
 const listeners = new Set<() => void>();
@@ -35,12 +37,27 @@ function subscribe(listener: () => void): () => void {
   return () => { listeners.delete(listener); };
 }
 
-export function publishPrototypeNotices(next: readonly PrototypeReviewNotice[]): void {
+/** The host's notices; null when the host leaves, so the page knows no forms again. */
+export function publishPrototypeNotices(next: readonly PrototypeReviewNotice[] | null): void {
+  if (next === null) {
+    if (!published) return;
+    published = false;
+    notices = EMPTY;
+    emit();
+    return;
+  }
   const same = next.length === notices.length && next.every((notice, at) => notice.id === notices[at]!.id && notice.title === notices[at]!.title && notice.roundTitle === notices[at]!.roundTitle
     && notice.project === notices[at]!.project && notice.undelivered === notices[at]!.undelivered);
-  if (same) return;
+  if (same && published) return;
+  published = true;
   notices = next.length ? next : EMPTY;
   emit();
+}
+
+/** Every waiting notice of the page, or null before the page's poll published any:
+    the board resolves an operator hold to its form only once it knows the forms (#4599). */
+export function usePrototypeNoticesAll(): readonly PrototypeReviewNotice[] | null {
+  return useSyncExternalStore(subscribe, () => published ? notices : null, () => null);
 }
 
 export function publishSecretRequestNotices(next: readonly SecretRequestNotice[]): void {

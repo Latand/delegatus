@@ -107,7 +107,7 @@ export interface CardState {
   sinceMs: number | null;
 }
 
-type CardInput = Pick<KanbanCard, "needsYou" | "reasons" | "pipelines" | "members" | "task" | "motion">;
+type CardInput = Pick<KanbanCard, "needsYou" | "reasons" | "pipelines" | "members" | "task" | "motion"> & Partial<Pick<KanbanCard, "holdForm">>;
 
 /**
  * The card's one owner (§5.1): the operator when they owe an answer, else the
@@ -134,6 +134,11 @@ export function cardState(card: CardInput, nowSeconds: number): CardState | null
     }
     if (waitingRound && card.task) {
       return { owner: "you", subject: { kind: "form", taskId: card.task.id, reviewId: waitingRound.waitingReviewId!, title: waitingRound.title }, lanes, sinceMs: parseMs(waitingRound.createdAt) };
+    }
+    /* The form an operator hold names: another task's round or the seat's own question (#4599). */
+    if (card.holdForm?.state === "form") {
+      const { taskId, reviewId, title } = card.holdForm;
+      return { owner: "you", subject: { kind: "form", taskId, reviewId, title }, lanes, sinceMs: parseMs(card.task?.hold?.since) };
     }
   }
   /* A stuck delivery or a failed launch is named as what it is, and owes no answer. */

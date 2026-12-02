@@ -8,6 +8,8 @@ export interface TaskMotion {
   /** Work resumed while its declared hold remains set. */
   holdStillSet: boolean;
   due: boolean;
+  /** An operator hold's form, where the board resolved it (#4599): `closed` reads as no longer waiting on the operator, `action` as a wait with no form to answer. */
+  operatorHold?: "form" | "closed" | "action";
 }
 export interface TaskMotionFacts {
   status: TaskStatus;
@@ -17,6 +19,8 @@ export interface TaskMotionFacts {
   inFlight: boolean;
   pipelines: readonly { state: string; pausedAt?: string | null }[];
   steps?: readonly { motion: "needs-you" | "working" | "waiting" | "stopped" | "done"; open: boolean; hold?: TaskHold; since?: string }[];
+  /** Where the task's operator hold sends the operator (`operatorHoldForm`); absent where nobody resolved it. */
+  operatorHold?: "form" | "closed" | "action";
 }
 
 /** First live evidence, then declared intent. All surfaces use this projection;
@@ -26,10 +30,13 @@ export function taskMotion(facts: TaskMotionFacts, nowMs: number): TaskMotion {
   const result = (key: TaskMotionKey, reason: TaskMotion["reason"] = null, due = false): TaskMotion => ({
     key, reason, since: typeof reason === "object" ? reason?.since ?? null : null,
     holdStillSet: key === "working" && Boolean(hold), due,
+    ...(hold?.kind === "operator" && facts.operatorHold && reason === hold ? { operatorHold: facts.operatorHold } : {}),
   });
+  /* An operator hold whose form is closed waits on nobody it can name: it no longer asks the operator. */
+  const operatorWaits = hold?.kind === "operator" && facts.operatorHold !== "closed";
   const needsYouSteps = facts.steps?.filter(step => step.open && step.motion === "needs-you") ?? [];
   const stepOperatorHold = needsYouSteps.find(step => step.hold?.kind === "operator")?.hold;
-  if (facts.needsYou || hold?.kind === "operator" || needsYouSteps.length) return result("needs-you", hold?.kind === "operator" ? hold : stepOperatorHold ?? null);
+  if (facts.needsYou || operatorWaits || needsYouSteps.length) return result("needs-you", operatorWaits ? hold : stepOperatorHold ?? null);
   if (facts.working > 0 || facts.inFlight || facts.pipelines.some(p => p.state === "provisioning") || facts.steps?.some(step => step.open && step.motion === "working")) return result("working");
   if (facts.status === "done") return result("done");
   const openStep = facts.steps?.find(step => step.open && step.hold);

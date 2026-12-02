@@ -8,6 +8,8 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { groupHideState, isSeatConversation, seatAssignment, seatOnlyTask, type GroupHideState, type GroupResurfaceReason, type SeatRefs } from "@/lib/tasks/groupHide";
 import { LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
 import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
+import { operatorHoldForm, type OperatorHoldForm } from "@/lib/tasks/operatorHoldForm";
+import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
 import { priorityRank } from "@/lib/tasks/priority";
 import type { FileEntry } from "@/lib/types";
@@ -120,6 +122,8 @@ export interface KanbanCard {
   pipelines: KanbanPipeline[];
   creations?: readonly import("@/hooks/useFiles").CreationCard[];
   holdTarget?: { title: string; done: boolean };
+  /** Where the task's operator hold sends the operator (#4599): the form it waits on, a closed form, or an action with no form. */
+  holdForm?: OperatorHoldForm;
   motion: TaskMotion;
   stepSummary: TaskStepsSummary | null;
   /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`). */
@@ -303,6 +307,10 @@ export interface KanbanModelInput {
       reader open on another card in Assigned, the launched card stands under
       that card, where the draft stood, and does not push it out of the window. */
   launched?: (file: FileEntry) => boolean;
+  /** The page's waiting decision forms (task rounds and the seat's own
+      questions), which resolve an operator hold to the form it names; null or
+      absent while the page has not read them. */
+  decisionNotices?: readonly PrototypeReviewNotice[] | null;
   /** Epoch seconds. */
   now: number;
 }
@@ -754,6 +762,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       if (!visibility.visible) return [];
     }
     const holdTarget = task?.hold?.kind === "task" ? tasksById.get(task.hold.ref ?? "") : undefined;
+    const holdForm = task ? operatorHoldForm(task, input.decisionNotices ?? null) ?? undefined : undefined;
     let clockKey: unknown = memberClock ? staticMembers ? null : nodes.map(member => {
       const row = memberOf(member.key, withFinishedAttention(member.file!, now, finished), stageByPath, now);
       return [row.state, row.activity, row.needsYou, row.need, row.working, row.latest, conversationNeed(member.file!, now)];
@@ -761,7 +770,8 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const previousClock = cache?.previous.get(band.id)?.dependencies[2];
     if (memberClock && structurallyEqual(previousClock, clockKey)) clockKey = previousClock;
     const cacheable = Boolean(task) || memberClock;
-    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget];
+    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget,
+      holdForm?.state, holdForm?.state === "form" ? `${holdForm.taskId ?? ""}\n${holdForm.reviewId}\n${holdForm.title ?? ""}` : null];
     if (cache && cacheable) {
       // Resolve the external facts the card reads, including work by historical
       // reviewers outside its visible members and a competing stage owner.
@@ -957,7 +967,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       : null;
     /* A stuck delivery or a failed launch stays among the reasons, named on
        the state line, and makes no card wait on the operator. */
-    const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
+    const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task) || holdForm?.state === "form";
     const hide: GroupHideState = task
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };
@@ -1018,10 +1028,12 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       ...(band.creations ? { creations: band.creations } : {}),
       stepSummary: stepProjection.summary,
       ...(holdTarget ? { holdTarget: { title: holdTarget.text.split("\n")[0]!, done: holdTarget.status === "done" } } : {}),
+      ...(holdForm ? { holdForm } : {}),
       /* A card holding only unsent drafts has started nothing, so nothing stopped: it reads as not started in any column. */
       motion: taskMotion({ status: !task && !members.length && !mirrors.length && drafts.length > 0 ? "inbox" : status, hold: overridden && overridden !== "blocked" ? undefined : task?.hold, needsYou, working,
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
-        steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
+        steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })),
+        ...(holdForm ? { operatorHold: holdForm.state } : {}) }, now * 1000),
       working,
       needsYou,
       reasons,

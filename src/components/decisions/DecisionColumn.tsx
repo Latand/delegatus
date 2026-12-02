@@ -168,7 +168,12 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
           onRevoke={() => read.answer(decision.id, { chosen: [], comment: "",
           answers: (decision.questions ?? []).map(question => ({ questionId: question.id, options: [0] })) }, decision)}
           revokeError={read.error?.reviewId === decision.id && read.error.kind !== "retry" ? read.error.message : null} />
-        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} />}
+        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={async (reviewId, answer) => {
+            /* The saved form leaves the list: the status line says where the answer went (#3460). */
+            const saved = await read.answer(reviewId, answer, decision);
+            if (saved) setFeedback({ text: t("decisions.answerSaved", { title: decision.title }) });
+            return saved;
+          }} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} />}
       <div className="flex shrink-0 flex-col gap-2 px-3 pb-3">
         <button type="button" data-decision-withdraw="" disabled={read.withdrawing === decision.id}
           className="min-h-11 self-start text-ui font-semibold text-muted hover:text-primary"

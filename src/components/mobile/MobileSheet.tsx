@@ -107,6 +107,7 @@ export function MobileSheet({
   pinned,
   expandable = false,
   full = false,
+  bounded = false,
   titleHidden = false,
   onClose,
   children,
@@ -123,6 +124,12 @@ export function MobileSheet({
   expandable?: boolean;
   /** Fullscreen (the prototype review): no handle, no rounded top, the footer at the screen's foot. */
   full?: boolean;
+  /** The body hands the sheet's height to its child, which scrolls itself
+      (a column of tabs whose panels each own a scroller). The body is then no
+      scroller of its own: a scroller nested in another that never overflows,
+      under `overscroll-behavior: contain`, stops a touch swipe from reaching
+      the one that does (#3460). */
+  bounded?: boolean;
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
   onClose: () => void;
@@ -314,7 +321,7 @@ export function MobileSheet({
         {pinned}
         {/* A full sheet's body takes the height the header and the footer leave,
             so the footer stands at the foot of the screen whatever the body holds. */}
-        <div className={`min-h-0 overflow-y-auto overflow-x-hidden pb-1 ${full || detent === "expanded" ? "flex-1" : ""}`} data-mobile2-sheet-body>
+        <div className={`min-h-0 overflow-x-hidden pb-1 ${bounded ? "flex flex-col overflow-y-hidden" : "overflow-y-auto"} ${full || detent === "expanded" ? "flex-1" : ""}`} data-mobile2-sheet-body>
           {children}
         </div>
         <MobileReceipt store={receiptStore} placement="sheet" />

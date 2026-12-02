@@ -16,7 +16,13 @@ export function TaskMotionLine({ laneShown = false, motion, working, nowMs, plai
   if (quiet && !recurred) return null;
   const hold = typeof motion.reason === "object" ? motion.reason : null;
   const date = hold?.until ? new Date(hold.until).toLocaleString(locale === "uk" ? "uk-UA" : "en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
-  const label = motion.key === "not-started" || motion.key === "done" || (cpuWaiting && motion.key === "working") ? "" : hold ? t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
+  /* An operator hold says whether its form is closed or whether it has none (#4599). */
+  const operatorClosed = hold?.kind === "operator" && motion.operatorHold === "closed";
+  const holdLabel = !hold ? "" : operatorClosed
+    ? hold.note.trim() ? t("kanban.hold.operatorClosed", { note: hold.note }) : t("kanban.hold.operatorClosedPlain")
+    : t(`kanban.hold.${hold.kind}`, { note: hold.note, ref: taskTitle ?? hold.ref?.match(/\/(?:pull|issues)\/(\d+)/)?.[1] ?? hold.ref ?? "?", date })
+      + (hold.kind === "operator" && motion.operatorHold === "action" ? ` · ${t("kanban.hold.noForm")}` : "");
+  const label = motion.key === "not-started" || motion.key === "done" || (cpuWaiting && motion.key === "working") ? "" : hold ? holdLabel
     : motion.reason === "paused" ? t("kanban.motion.paused")
       : motion.key === "working" && working ? t("kanban.motion.workingN", { count: working }) : t(`kanban.motion.${motion.key}`);
   const note = hold && !["operator", "external", "postponed", "unstated"].includes(hold.kind) ? hold.note : "";
@@ -34,7 +40,7 @@ export function TaskMotionLine({ laneShown = false, motion, working, nowMs, plai
     {age ? <span className="motion-age"> · {age}</span> : null}
     {motion.holdStillSet ? <span className="motion-age"> · {t("kanban.motion.holdStillSet")}</span> : null}
   </>;
-  return <span className="motion-line block text-label leading-snug text-muted [overflow-wrap:anywhere]" data-motion={motion.key} data-motion-full={full || undefined} title={hold ? `${fullText}\n${t(`kanban.hold.by.${hold.by}`)}` : undefined}>
+  return <span className="motion-line block text-label leading-snug text-muted [overflow-wrap:anywhere]" data-motion={motion.key} data-operator-hold={hold?.kind === "operator" ? motion.operatorHold : undefined} data-motion-full={full || undefined} title={hold ? `${fullText}\n${t(`kanban.hold.by.${hold.by}`)}` : undefined}>
     {!plain && onOpenTask ? <button type="button" onClick={onOpenTask}>{content}</button> : !plain && refUrl ? <a href={refUrl} target="_blank" rel="noreferrer">{content}</a> : content}
   </span>;
 }

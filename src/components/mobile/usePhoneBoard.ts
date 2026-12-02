@@ -8,6 +8,7 @@ import { drawnTasks, type useTaskMutations } from "@/components/kanban/useTaskMu
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
+import { usePrototypeNoticesAll } from "@/components/prototypeReview/prototypeReviewStore";
 
 /*
  * The phone's board model, read by the status columns (#2072 slice 4) and the
@@ -46,9 +47,11 @@ export function usePhoneBoardModel(input: PhoneBoardInput, mutations: Pick<TaskM
   const modelNow = Math.floor(input.now / 15) * 15;
   const { pipelines, files, flows, seatRefs, cardFilter } = input;
   const buildKanbanModel = useMemo(() => createKanbanModel(), []);
+  /* The page's waiting forms: an operator hold opens the one it names (#4599). */
+  const decisionNotices = usePrototypeNoticesAll();
   const model = useMemo(
-    () => buildKanbanModel({ bands, tasks: allTasks, pipelines, projection, files, flows, statusOverrides: statuses, seat: seatRefs, cardFilter, now: modelNow }),
-    [buildKanbanModel, bands, allTasks, pipelines, projection, files, flows, statuses, seatRefs, cardFilter, modelNow],
+    () => buildKanbanModel({ bands, tasks: allTasks, pipelines, projection, files, flows, statusOverrides: statuses, seat: seatRefs, cardFilter, decisionNotices, now: modelNow }),
+    [buildKanbanModel, bands, allTasks, pipelines, projection, files, flows, statuses, seatRefs, cardFilter, decisionNotices, modelNow],
   );
   return { model, projection, allTasks, modelNow };
 }

@@ -489,7 +489,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const dismissable = card.reasons.length > 0 || (!card.needsYou && card.cleared.length > 0);
   /* Who has the card now (§5): the state line, the dot and «Answer» read it. */
   const state = cardState(card, nowMs / 1000);
-  const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
+  /* An open card keeps «Answer» for a form its own review button does not open: the one an operator hold names (#4599). */
+  const foreignForm = state?.subject.kind === "form" && state.subject.taskId !== card.task?.id;
+  const answers = (collapsed || foreignForm) && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
      Why it needs the operator, and who cleared it, the state line and the

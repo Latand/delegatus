@@ -29,7 +29,7 @@ export function PrototypeReviewHost({ tasks, seatDecisions, secretRequestNotices
   const [target, setTarget] = useState<(PrototypeReviewTarget & { kind: "prototype-review" }) | null>(null);
   const { notices } = usePrototypeReviewNotices(tasks, undefined, seatDecisions);
   useEffect(() => { publishPrototypeNotices(notices); }, [notices]);
-  useEffect(() => () => publishPrototypeNotices([]), []);
+  useEffect(() => () => publishPrototypeNotices(null), []);
   useEffect(() => { publishSecretRequestNotices(secretRequestNotices ?? []); }, [secretRequestNotices]);
   useEffect(() => () => publishSecretRequestNotices([]), []);
   usePrototypeReviewJump(useCallback((next: PrototypeReviewTarget) => {
