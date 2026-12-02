@@ -134,7 +134,7 @@ Connect an agent account, open your code folder, and create an orchestrator for
 the project. The orchestrator is the agent you talk to about that project. It
 plans the work, coordinates other agents, and keeps you up to date.
 
-<img src="docs/assets/how-it-works/01-project.svg" width="896" alt="Setup checklist for connecting an account, opening the shop project, and creating its orchestrator">
+<img src="docs/assets/how-it-works/01-project.svg" width="896" alt="Getting started checklist for connecting your account, opening your code folder, and creating an orchestrator">
 
 ### Tasks and the board
 
@@ -142,26 +142,26 @@ Say you ask the orchestrator to add search to a shop. It splits the request
 into two tasks, one for the search field and one for finding products in the
 catalog. Both appear on the board, where you can follow their progress.
 
-<img src="docs/assets/how-it-works/02-tasks.svg" width="896" alt="The shop project board turns a request for search into two cards, Search field and Catalog search">
+<img src="docs/assets/how-it-works/02-tasks.svg" width="896" alt="The shop project board shows two tasks, Add a search field and Teach the catalog to find products">
 
 ### Decisions and Legatus
 
-Should the shop search product titles only or include descriptions too? The
+Should the shop search product names only or include descriptions too? The
 orchestrator puts the question in **Needs you**, where you can answer it yourself.
 If you allow Legatus to answer for you, it can use past decisions to answer
-questions across your projects. In this example, Legatus chooses titles only.
+questions across your projects. In this example, Legatus chooses **Names only**.
 
-<img src="docs/assets/how-it-works/03-legat.svg" width="896" alt="A decision form asks which fields to search, and Legatus chooses Titles only based on a past decision and the owner's permission">
+<img src="docs/assets/how-it-works/03-legat.svg" width="896" alt="A decision form shows that you can answer directly or let Legatus choose Names only based on a past decision and your permission">
 
 ### Pipelines and review loops
 
 The developer adds search in the pipeline's Git worktree, a separate copy of the
 code. An independent reviewer tries it as a shopper and finds that typing
-`Lamp` returns no results even though the catalog has a desk lamp. The
+`Lamp` returns no results even though the catalog has a table lamp. The
 developer fixes the case-sensitive search. A fresh reviewer repeats the search
 and confirms that the lamp appears.
 
-<img src="docs/assets/how-it-works/04-review.svg" width="896" alt="A fresh reviewer searches for Lamp and finds a desk lamp after the developer fixes the case-sensitive search">
+<img src="docs/assets/how-it-works/04-review.svg" width="896" alt="A fresh reviewer searches for Lamp and finds a table lamp after the developer fixes the case-sensitive search">
 
 ### The ticker
 
@@ -176,6 +176,9 @@ The orchestrator reports back with a link to the pull request so you can see the
 reviewed changes. By default, you decide when to merge them into your main
 branch. Turn on **Merge when the review passes** for the project if you want
 Delegatus to merge after review and the required checks pass.
+
+The map traces the work from request to report through the orchestrator, task
+board, development and review, with help from Legatus and the ticker.
 
 <img src="docs/assets/how-it-works/06-orchestrator-map.svg" width="896" alt="Workflow map from your request through the orchestrator, task board, development, and review, with Legatus and the ticker helping the orchestrator report back">
 
