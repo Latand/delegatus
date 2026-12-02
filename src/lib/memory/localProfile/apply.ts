@@ -1,5 +1,5 @@
 import { yieldToRuntime } from "@/lib/cooperative";
-import { archivedRule } from "../roleConsolidate";
+import { archivedRule, mergedDecisionProvenance } from "../roleConsolidate";
 import { scopeRowWithEntry } from "../roleHistoryRows";
 import { scopeProject, scopeRole } from "../roleScopes";
 import { canonicalScope, roleMemoryCollection, rulePrivacyHints, versionedRule } from "../roleStore";
@@ -68,8 +68,8 @@ export async function profileWrites(changes: readonly Change[], pass: string, at
         const target = tx.get("r:" + change.into);
         if (target?.kind !== "rule" || target.state !== "active") throw new ProfileError("memory_changed", 409);
         if (!scope(membership(target)).entry.created!.includes(target.id)) prior(target, null);
-        tx.put({ ...target, mergedFrom: [...new Set([...(target.mergedFrom ?? []), id])],
-          ...(current.operatorCorrection ? { operatorCorrection: true } : {}), changedAt: at });
+        tx.put({ ...target, ...mergedDecisionProvenance(target, [current]), mergedFrom: [...new Set([...(target.mergedFrom ?? []), id])],
+          ...(current.operatorCorrection ? { operatorCorrection: true, correctionAt: at } : {}), changedAt: at });
         tx.put({ ...current, state: "merged", reason: "duplicate", mergedInto: target.id, mergedAt: at, changedAt: at });
         entry.merged.push({ from: id, into: target.id });
       }
@@ -82,7 +82,8 @@ export async function profileWrites(changes: readonly Change[], pass: string, at
     if (!current) {
       const copy = change.copyOf ? store.get("r:" + change.copyOf) : null;
       const original = copy?.kind === "rule" ? copy : null;
-      tx.put({ ...input, ...(original ? { operatorCorrection: original.operatorCorrection, keptByOperatorAt: original.keptByOperatorAt,
+      tx.put({ ...input, ...(original ? { ...mergedDecisionProvenance(original, [original]), operatorCorrection: original.operatorCorrection,
+        correctionAt: original.correctionAt, keptByOperatorAt: original.keptByOperatorAt,
         revisedBy: original.revisedBy, wordingRevision: original.wordingRevision } : {}), kind: "rule", state: "active", createdAt: at, changedAt: at, hints,
         source: original?.source ?? { origin: "profile", project: scopeProject(input.scope) ?? "*", roleId: scopeRole(input.scope), fixRound: false } });
       dest.active.unshift(id);

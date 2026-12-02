@@ -269,7 +269,7 @@ test("sync history preserves placement, known values and the first launch block"
 
 test("duplicate lineage, level conflicts and rejected stale reviews", () => inProfileInstall(async () => {
   const base = await start();
-  const duplicate = { ...example(2, "machine"), rule: localText };
+  const duplicate = { ...example(2, "machine"), rule: localText, acceptedDecisionIds: [example(9, "machine").id] };
   const level = { ...example(3, "machine"), rule: remoteText };
   roleMemoryCollection()!.boundedPatch(3, tx => {
     tx.put(duplicate); tx.put(level); tx.put({ ...scope(), active: [original.id, duplicate.id, level.id], revision: 2 });
@@ -285,6 +285,7 @@ test("duplicate lineage, level conflicts and rejected stale reviews", () => inPr
   expect(result.tree).toEqual(remote.rules);
   expect(stored(duplicate.id)).toMatchObject({ state: "merged", mergedInto: winner.id });
   expect(stored(winner.id).mergedFrom).toEqual([duplicate.id]);
+  expect(stored(winner.id).acceptedDecisionIds).toEqual(duplicate.acceptedDecisionIds);
   const [open] = await profileConflicts();
   expect(open).toMatchObject({ reason: "level", localId: level.id, id: other.id });
   await resolveProfileConflict(open.id, "local", open.review);
@@ -378,6 +379,31 @@ test.each([false, true])("a deferred move compares with the last imported rule, 
   expect(roleMemoryCollection()!.revision()).toBe(revision);
 }));
 
+test.each([false, true])("a legacy deferred move stays reviewable when mapped before upgrade %p", mapped => inProfileInstall(async () => {
+  const base = await start();
+  const moved = { ...original, scope: "project:" + waitingFolder, rule: remoteText };
+  const remote = snapshot(ref(2), moved);
+  // The older writer advanced Base and omitted this existing ID from deferredImports.
+  const binding = await getBinding();
+  (await bindings())!.boundedPatch(1, tx => tx.put({ ...binding, base: remote.ref, parent: base.ref,
+    lastMerge: "tile-merge", deferredImports: [], folderMap: mapped ? { [waitingFolder]: mappedProject } : {} }));
+  const upgraded = await reviewed(remote, remote);
+  expect(upgraded.tree).toEqual(remote.rules);
+  expect(upgraded.record.conflicts).toEqual([original.id]);
+  expect(stored()).toEqual(original);
+  if (!mapped) await mapWaitingFolder();
+  const pending = await applyProfileMerge({ base: remote, remote });
+  expect(pending.tree).toEqual(remote.rules);
+  const [open] = await profileConflicts();
+  expect(open).toMatchObject({ id: original.id, local: { rule: original.rule }, remote: { rule: remoteText, scope: moved.scope } });
+  await resolveProfileConflict(open.id, "remote", open.review);
+  const idle = await applyProfileMerge({ base: remote, remote });
+  expect(idle.tree).toEqual(remote.rules);
+  expect(idle.record.conflicts).toEqual([]);
+  expect(stored()).toMatchObject({ rule: remoteText, scope: "project:" + mappedProject });
+  expect(await getBinding()).toMatchObject({ pendingPush: false, deferredImports: [] });
+}));
+
 test.each(["machine", "role:*:builder"])("a remote addition matches a local rewrite at %s", level => inProfileInstall(async () => {
   const base = await start();
   roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, rule: localText }));
@@ -402,7 +428,7 @@ test.each(["machine", "role:*:builder"])("a remote addition matches a local rewr
   }
 }));
 
-test("a second fetched ID invalidates a level choice and survives the next export", () => inProfileInstall(async () => {
+test.each(["remote", "both"] as const)("a second fetched ID survives a refreshed %s choice and the next export", choice => inProfileInstall(async () => {
   const base = await start();
   const left = example(2, "machine");
   seed([original, left]);
@@ -413,18 +439,33 @@ test("a second fetched ID invalidates a level choice and survives the next expor
   const independent = { ...left, rule: remoteText };
   const next = snapshot(ref(3), original, right, independent);
   expect((await applyProfileMerge({ base: remote, remote: next })).tree).toEqual(next.rules);
-  await expect(resolveProfileConflict(old.id, "remote", old.review)).rejects.toThrow("review_changed");
+  await expect(resolveProfileConflict(old.id, choice, old.review)).rejects.toThrow("review_changed");
   expect(stored(left.id)).toEqual(left);
   expect(roleMemoryCollection()!.get("r:" + right.id)).toBeNull();
   expect((await applyProfileMerge({ base: next, remote: next })).tree).toEqual(next.rules);
   const [open] = await profileConflicts();
   expect(open).toMatchObject({ localId: left.id, remoteAtLocalId: { rule: remoteText }, remote: { id: right.id } });
   expect(open.review).not.toBe(old.review);
-  await resolveProfileConflict(open.id, "remote", open.review);
+  await resolveProfileConflict(open.id, choice, open.review);
   expect(stored(left.id)).toMatchObject({ rule: remoteText, state: "active" });
   expect(stored(right.id)).toMatchObject({ rule: right.rule, state: "active" });
   expect(await profileConflicts()).toEqual([]);
-  expect((await applyProfileMerge({ base: next, remote: next })).tree).toEqual(next.rules);
+  const exported = await applyProfileMerge({ base: next, remote: next });
+  const expected = new Map(next.rules);
+  if (choice === "both") {
+    const fresh = [...exported.tree.keys()].filter(id => !next.rules.has(id));
+    expect(fresh).toHaveLength(1);
+    const copy = { ...tree(left).get(left.id)!, id: fresh[0] };
+    expected.set(copy.id, copy);
+    expect(stored(copy.id)).toMatchObject({ ...copy, state: "active" });
+  }
+  expect(exported.tree).toEqual(expected);
+  const agreed = { ref: ref(4), rules: exported.tree };
+  await confirmProfilePush(exported.record.id, agreed.ref);
+  const revision = roleMemoryCollection()!.revision();
+  expect((await applyProfileMerge({ base: agreed, remote: agreed })).tree).toEqual(expected);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  expect(await profileConflicts()).toEqual([]);
 }));
 
 test("a wording choice waits for folder mapping before it can change the export", () => inProfileInstall(async () => {

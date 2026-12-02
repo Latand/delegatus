@@ -31,6 +31,7 @@ export interface MergeOptions {
   afterFirstMerge?: boolean;
   deferredImports?: readonly string[]; // Legacy incoming additions have an absent base.
   deferredBases?: ReadonlyMap<string, ProfileRule | null>;
+  recoverDeferredMoves?: boolean;
   folderMap?: Readonly<Record<string, string>>;
   localFolders?: ReadonlySet<string>;
   canonicalProject?: (key: string) => string;
@@ -110,6 +111,14 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   for (const id of [...new Set([...base.keys(), ...here.keys(), ...remote.keys()])].sort()) {
     const left = here.get(id), right = remote.get(id);
     const before = comparisonBase(id);
+    // Older bindings advanced Base even for an existing rule whose folder
+    // move was never imported. Its former scope and wording are unknown.
+    if (options.recoverDeferredMoves && !deferredBases.has(id) && !pinned.has(id)
+      && before && left && scopeProject(before.scope)?.startsWith("dir-")
+      && before.scope !== left.scope && !identical(left, right)) {
+      conflict(id, id);
+      continue;
+    }
     const waiting = mapping.waiting(right) || mapping.waiting(before);
     // An exclusion or privacy hold may outlast the missing mapping. An
     // open conflict already keeps both sides and owns their resolution.

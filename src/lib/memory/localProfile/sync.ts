@@ -88,7 +88,7 @@ async function prepare(input: MergeInput) {
     const rule = active(entry.id);
     if (!rule) throw stale();
     local.set(rule.id, { ...ruleFields(rule), scope: scopeDirectory(rule.scope) ? rule.scope : canonicalScope(rule.scope) });
-    if (rule.wordingRevision?.by === "curator" && !rule.operatorCorrection) curatorWording.add(rule.id);
+    if (rule.wordingRevision?.by === "curator" && !rule.operatorCorrection && !rule.revisedBy?.revertedTo) curatorWording.add(rule.id);
   }
   const heldBack = new Set([...Object.keys(delta.projection.holds),
     ...binding.heldBack.filter(id => !Object.hasOwn(binding.projection.holds, id))]);
@@ -107,7 +107,8 @@ async function prepare(input: MergeInput) {
   const deferredBases = new Map(deferredImports.map(id => [id, previousDeferred.get(id)?.before ?? null]));
   const options = { folderMap: binding.folderMap, localFolders: folders, canonicalProject: projectAliasResolver(aliases),
     excluded: binding.excluded, heldBack: [...pinned], conflicts, keptBoth: binding.keptBoth, curatorWording,
-    deferredBases, afterFirstMerge: binding.autoApply || binding.converged };
+    deferredBases, recoverDeferredMoves: !!binding.lastMerge && !binding.deferredMovesTracked,
+    afterFirstMerge: binding.autoApply || binding.converged };
   const plan = planProfileMerge(base, local, remote, options);
   if (memoryRevision() !== delta.projection.revision) throw stale();
   const incoming = plan.changes.length > 0 || plan.conflicts.length > 0;
@@ -165,7 +166,7 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
   const next: Binding = { ...binding, keptBoth, base: input.remote.ref, parent: binding.base === input.remote.ref ? binding.parent : binding.base,
     generation: id, lastMerge: id, conflictCount: plan.conflicts.length, sharedRuleCount: plan.tree.size,
     pendingPush, converged: binding.converged || (!pendingPush && !plan.deferredImports.length && !plan.conflicts.length),
-    deferredImports: plan.deferredImports, baseDatabase: database, projection: delta.projection, pendingIds: [],
+    deferredImports: plan.deferredImports, deferredMovesTracked: true, baseDatabase: database, projection: delta.projection, pendingIds: [],
     acknowledgements: delta.reviewed, heldBack, autoApply: binding.autoApply || needsReview,
     lastSync: { at, outcome: plan.conflicts.length ? "conflicts" : "synced" } };
   await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, [...changedConflicts, ...changedDeferred], removedDeferred, delta);
@@ -234,12 +235,15 @@ export async function resolveProfileConflict(id: string, choice: Resolution, rev
   if (protectedId) throw new ProfileError("rule_pinned", 409);
   const keptBoth = { ...binding.keptBoth };
   if (choice === "both" && local && remote) {
-    const survivor = localId === id ? newRuleId(roleMemoryCollection(true)!) : localId;
+    const memory = roleMemoryCollection(true)!;
+    const survivor = localId === id || row.remoteAtLocalId
+      ? newRuleId({ get: key => memory.get(key), reservedIds: new Set(ids) }) : localId;
     if (survivor !== localId) put(local, survivor, localId);
     // The new id and the accepted level stay paired until a fetched tree
     // contains them. A rejected push can require several exports of the pair.
     keptBoth[survivor] = id;
     put(remote);
+    if (row.remoteAtLocalId) put(row.remoteAtLocalId, localId);
   } else if (choice === "remote" || choice === "keep" && !local) {
     if (remote) put(remote);
     if (row.remoteAtLocalId) put(row.remoteAtLocalId, localId);

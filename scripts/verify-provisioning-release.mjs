@@ -4,12 +4,31 @@ import { createServer } from "node:net";
 import { createServer as serveHttp } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { processIdentityStatus } from "../src/lib/processIdentity.ts";
 
 const run = promisify(execFile);
 const workerPath = ".next/server/provision-toolchain-worker.js";
+
+/** The private Viewer serves three fixture lanes. Keep their ready receipts
+ * as they arrive, since later lanes can fill an entire diagnostic log tail. */
+export function provisioningReadyFrames(child) {
+  const lanes = new Set();
+  const prefix = "[flow pipeline provisioning] ";
+  for (const output of [child.stdout, child.stderr]) {
+    createInterface({ input: output }).on("line", line => {
+      const start = line.indexOf(prefix);
+      if (start < 0) return;
+      try {
+        const frame = JSON.parse(line.slice(start + prefix.length));
+        if (frame.phase === "toolchain-ready" && typeof frame.pipelineId === "string") lanes.add(frame.pipelineId);
+      } catch { /* Only a complete diagnostic frame is evidence. */ }
+    });
+  }
+  return lanes;
+}
 
 /** The fixture itself owns this tree, including immutable cache directories. */
 export async function removeProvisioningFixture(root) {
@@ -310,8 +329,7 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     child.once("close", resolve);
     child.once("error", resolve);
   });
-  let log = "";
-  for (const output of [child.stdout, child.stderr]) output.on("data", chunk => { log = (log + String(chunk)).slice(-128_000); });
+  const readyFrames = provisioningReadyFrames(child);
   try {
     const deadline = Date.now() + 25_000;
     let ready = false;
@@ -325,7 +343,7 @@ export async function serveProvisioningFixture({ root, bun, standalone = false, 
     }
     if (!ready) throw new Error("the disposable Viewer did not become ready");
     const evidence = await verifyProvisioningRelease(origin, sandbox, env);
-    if (!log.split("\n").some(line => line.includes(`"pipelineId":"${evidence.lane}"`) && line.includes('"phase":"toolchain-ready"'))) {
+    if (!readyFrames.has(evidence.lane)) {
       throw new Error("the release did not record the provisioning worker ready frame");
     }
     return { ...evidence, runtime: path.basename(bun), readyFrame: true };
