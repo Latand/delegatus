@@ -81,7 +81,9 @@ cover removal and updates.
    is missing holds **Install**, which installs Claude Code, Codex or
    Antigravity into your home folder. Agent commits need a signed-in
    GitHub account, even in a local project with no remote: until the account
-   resolves, creating a commit stops with sign-in instructions.
+   resolves, creating a commit stops with sign-in instructions. The
+   Orchestrator step also carries the **Legatus answers forms** switch, off
+   until you turn it on.
    Using a service that speaks the Anthropic Messages API? See
    [Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
 6. Tell the orchestrator what you want done.
