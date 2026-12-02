@@ -11,6 +11,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { defaultStageFailEdge } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { deliveryWasTakenOver } from "./publication";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { controllerPipelineKeys, controllerReferences, inheritControllerGuards } from "./controllerScope";
@@ -1127,8 +1128,11 @@ function releaseTerminalDelivery(pipeline: Pipeline): void {
 /** A completed comparison can resume delivery at its passed terminal stage,
  * without repeating the work or inventing a review verdict. */
 export function completedComparisonPass(pipeline: Pipeline): string | null {
-  if (pipeline.state !== "completed" || pipeline.delivery?.disposition !== "comparison"
-    || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
+  return pipeline.delivery?.disposition === "comparison" ? completedDeliveryPass(pipeline) : null;
+}
+
+function completedDeliveryPass(pipeline: Pipeline): string | null {
+  if (pipeline.state !== "completed" || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
   const terminal = pipeline.stages.filter(stage => {
     const attempt = pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1);
     return stage.next === null && attempt?.state === "passed" && attempt.verdict?.status === "pass"
@@ -1136,6 +1140,40 @@ export function completedComparisonPass(pipeline: Pipeline): string | null {
   });
   return terminal.length === 1 ? terminal[0]!.id : null;
 }
+
+export function completedOwnerPass(pipeline: Pipeline, lookup: typeof pipelineDeliveryLookup): string | null {
+  const delivery = pipeline.delivery;
+  if (pipeline.state !== "completed" || !delivery?.target.remote || delivery.disposition !== "owner"
+    || delivery.ownerId !== pipeline.id || pipeline.lastPassedCommit === pipeline.baseRef
+    || pipeline.publishedCommit === pipeline.lastPassedCommit || pipeline.publication === "internal"
+    || (pipeline.publication !== "remote-branch" && !deliveryWasTakenOver(pipeline))) return null;
+  const owner = lookup({ ...delivery.target, active: true }) ?? lookup(delivery.target);
+  if (owner?.delivery?.ownerId !== pipeline.id || owner.delivery.epoch !== delivery.epoch) return null;
+  return completedDeliveryPass(pipeline);
+}
+
+export function reopenCompletedDeliveryPass(pipeline: Pipeline, stageId: string): void {
+  pipeline.state = "running";
+  pipeline.closedAt = null;
+  pipeline.pausedState = null;
+  pipeline.cursor = { stageId, state: "committing", input: null, activatedBy: null };
+  pipeline.stateDetail = null;
+}
+
+export const TAKEOVER_PENDING = "delivery takeover accepted; remote reconciliation pending";
+export const TAKEOVER_FAILURE = "delivery takeover failed: ";
+
+export function isDeliveryTakeoverPark(pipeline: Pipeline): boolean {
+  return pipeline.state === "needs_decision" && (pipeline.stateDetail?.startsWith(TAKEOVER_FAILURE) === true
+    || pipeline.stateDetail?.startsWith(`publishing the passed stage: ${TAKEOVER_FAILURE}`) === true);
+}
+
+export function takeoverWaitsForProvisioning(pipeline: Pipeline): boolean {
+  return pipeline.state === "provisioning" || (pipeline.state === "needs_decision" && (!!pipeline.provisioningJob
+    || (isDeliveryTakeoverPark(pipeline) && !pipeline.runs.some(run => run.attempts.some(attempt => !attempt.historical)))));
+}
+
+export const TAKEOVER_PROVISIONING_REFUSAL = "delivery takeover must wait for checkout provisioning to finish; retry takeover once the lane is running";
 
 export function pipelineDeliveryLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): Pipeline | null {
   return pipelineStore().pipelineLookup(query);
@@ -1271,6 +1309,9 @@ export function deliveryOwnerError(pipeline: Pipeline, owner: Pipeline | null): 
   if (delivery?.active && delivery.publish === "enabled" && delivery.disposition === "owner"
     && owner?.id === pipeline.id && owner.delivery?.epoch === delivery.epoch
     && pipeline.state !== "closed" && pipeline.state !== "completed") return null;
+  if (pipeline.state === "completed" && delivery?.ownerId === pipeline.id && (!owner || owner.id === pipeline.id)) {
+    return "Viewer publication denied: the completed lane has no recoverable unpublished pass at the current delivery epoch";
+  }
   return `Viewer publication denied: target owner is ${owner?.id ?? delivery?.ownerId ?? "unclaimed"} at epoch ${owner?.delivery?.epoch ?? delivery?.epoch ?? 0}; this lane must request explicit takeover`;
 }
 
@@ -1279,6 +1320,7 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     const pipeline = tx.get(id);
     if (!pipeline?.delivery) return { error: "pipeline has no delivery target", status: 409 };
     if (admitted && !admitted(pipeline)) return { error: "takeover admission superseded", status: 409 };
+    if (takeoverWaitsForProvisioning(pipeline)) return { error: TAKEOVER_PROVISIONING_REFUSAL, status: 409 };
     const target = pipeline.delivery.target;
     const owner = tx.pipelineLookup({ ...target, active: true });
     const previous = owner ?? tx.pipelineLookup(target);
@@ -1291,8 +1333,11 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     // exact owner record and its epoch fence after that move.
     const old = activeOld ?? tx.pipelineGet(expectedOwner);
     if (old?.delivery?.operation?.state === "running") return { error: `publisher ${expectedOwner} at epoch ${expectedEpoch} is in flight or its outcome is uncertain; reconcile it before takeover`, status: 409 };
-    const completedStage = old?.state === "closed" ? completedComparisonPass(pipeline) : null;
-    if (pipeline.state === "closed" || (pipeline.state === "completed" && !completedStage)) return { error: "a terminal lane cannot take ownership without a passed comparison and a closed owner", status: 409 };
+    const completedStage = expectedOwner === pipeline.id ? completedOwnerPass(pipeline, tx.pipelineLookup)
+      : old?.state === "closed" ? completedComparisonPass(pipeline) : null;
+    if (pipeline.state === "closed" || pipeline.hiddenAt || (pipeline.state === "completed" && !completedStage)) {
+      return { error: "a terminal lane can take over only to deliver an unpublished owner pass or a passed comparison from a closed owner", status: 409 };
+    }
     const refused = old?.delivery?.operation;
     if (old && refused?.state === "settled" && refused.result?.ok === false) {
       const attempt = old.runs.find(run => run.stageId === old.cursor?.stageId)?.attempts.at(-1);
@@ -1313,13 +1358,13 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     }
     pipeline.delivery = { target, disposition: "owner", publish: "enabled", active: true,
       ownerId: pipeline.id, epoch: expectedEpoch + 1, journal: pipeline.delivery.journal };
-    delete pipeline.publication;
+    if (target.remote) pipeline.publication = "remote-branch";
+    else delete pipeline.publication;
     pipeline.publishedCommit = null;
-    if (completedStage) {
+    if (completedStage) reopenCompletedDeliveryPass(pipeline, completedStage);
+    else if (isDeliveryTakeoverPark(pipeline)) {
       pipeline.state = "running";
-      pipeline.closedAt = null;
       pipeline.pausedState = null;
-      pipeline.cursor = { stageId: completedStage, state: "committing", input: null, activatedBy: null };
       pipeline.stateDetail = null;
     }
     deliveryJournal(pipeline, "takeover", reason, conversationId);
@@ -1331,7 +1376,7 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
       // Ownership and its admitted outcome are one durable mutation. There
       // is no restart window in which the new epoch still has an old fence.
       pipeline.remoteAction = { ...action, state: "settled", settledAt: new Date().toISOString() };
-      if (pipeline.stateDetail === "delivery takeover accepted; remote reconciliation pending") pipeline.stateDetail = null;
+      if (pipeline.stateDetail === TAKEOVER_PENDING) pipeline.stateDetail = null;
       deliveryJournal(pipeline, "recovery", "takeover remote verification settled", conversationId);
     }
     tx.put(pipeline);

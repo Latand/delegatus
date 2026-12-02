@@ -48,6 +48,11 @@ export function pipelinePublishesRemoteBranch(pipeline: Pick<Pipeline, "publicat
     || (pipeline.publication === undefined && pipeline.delivery?.disposition === "owner" && !!pipeline.delivery.target.remote);
 }
 
+export function deliveryWasTakenOver({ delivery }: Pick<Pipeline, "delivery">): boolean {
+  return delivery?.disposition === "owner" && delivery.journal.some(entry =>
+    entry.kind === "takeover" && entry.epoch === delivery.epoch && entry.ownerId === delivery.ownerId);
+}
+
 export const MISSING_DELIVERY_REMOTE = "this lane publishes its branch (publication remote-branch), but its delivery target has no remote. Add a remote to the repository and run pipeline_action set-delivery-remote, or close the lane.";
 export const LOCAL_DELIVERY_PUBLISH_REFUSAL = "this lane's delivery target has no remote, so there is nothing to publish to; add a remote and run set-delivery-remote";
 

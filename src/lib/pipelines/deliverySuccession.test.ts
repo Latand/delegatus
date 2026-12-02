@@ -1,11 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { createPipelineFromRequest, rawPatchPipeline, loadPipelines, savePipelines, tickPipelines,
-  projectPipelineEvents, fs, path } from "./engine.fixture";
+  finishReported, projectPipelineEvents, fs, path } from "./engine.fixture";
 import { fixture, isolatePublicationGit, stages } from "./publicationRecovery.fixture";
 import { archiveSettledPipelines, buildPipeline, createPipelineWithDelivery, findPipelineRecord, loadArchivedPipelines, pipelineArtifactsDir, takeoverPipelineDelivery, withPipelineMutation } from "./store";
-import { settlePendingRemoteActions } from "./engine";
+import { reportStageCompletion, settlePendingRemoteActions } from "./engine";
 import { acquirePublicationFileLock, releasePublicationFileLock } from "./git";
+import { recordWorktreeProvenance } from "./worktreeProvenance";
 
 isolatePublicationGit();
 const CLOCK = "2026-11-01T10:00:00.000Z";
@@ -17,6 +18,244 @@ function pinIds(label: string) {
   restoreIds = () => mocked.mockRestore();
 }
 afterEach(() => { restoreIds?.(); restoreIds = undefined; });
+
+async function successor(f: Awaited<ReturnType<typeof fixture>>, stageList = stages, diverged = false) {
+  const owner = loadPipelines()[0]!;
+  const target = { ...owner.delivery!.target, pr: 17 };
+  owner.delivery!.target = target;
+  savePipelines([owner]);
+  const prHead = diverged
+    ? await f.git(f.repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "existing PR work")
+    : owner.lastPassedCommit;
+  await f.git(f.repo, "push", "origin", `${prHead}:${target.branch}`);
+  if (diverged) {
+    await f.git(f.repo, "commit", "--allow-empty", "-m", "integration branch advances");
+    await f.git(f.repo, "push", "origin", "main");
+  }
+  const base = await f.git(f.repo, "rev-parse", "HEAD");
+  const created = await createPipelineFromRequest({ task: "Continue the existing PR", repoDir: f.repo, baseRef: base,
+    delivery: { branch: target.branch, remote: "origin", pr: target.pr }, stages: stageList as never }, f.h.ports);
+  expect(created.error).toBeUndefined();
+  const lane = created.pipeline!;
+  expect(lane.delivery).toMatchObject({ disposition: "comparison", ownerId: owner.id, epoch: 1, target });
+  expect(lane.branch).not.toBe(target.branch.replace(/^refs\/heads\//, ""));
+  const take = { action: "takeover", expectedOwner: owner.id, expectedEpoch: 1, reason: "Continue delivery" } as const;
+  return { owner, lane, target, base, prHead, take, read: () => findPipelineRecord(lane.id)! };
+}
+
+test.each(["pass", "skip"] as const)("a read-only first stage takes its %s edge without pushing the integration base", async outcome => {
+  pinIds(`read-only-delivery-${outcome}`);
+  const f = await fixture();
+  try {
+    const { lane, target, base, prHead, take, read } = await successor(f, [
+      { id: "design", kind: "run", role: { roleId: "architect" }, access: "read-only", prompt: "Design", next: "build" },
+      { ...stages[0]!, next: null },
+    ], true);
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    expect((await rawPatchPipeline(lane.id, take, f.h.ports)).error).toBeUndefined();
+    await settlePendingRemoteActions(f.h.ports);
+    expect(read().delivery).toMatchObject({ ownerId: lane.id, epoch: 2, target });
+    if (outcome === "skip") {
+      // This is the durable pass and refusal left by a pre-fix controller.
+      await withPipelineMutation(async (rows, persist) => {
+        const current = rows.find(row => row.id === lane.id)!;
+        current.state = "needs_decision";
+        current.stateDetail = "publishing the passed stage: the local and remote pipeline branches diverged";
+        current.cursor!.state = "committing";
+        Object.assign(current.runs[0]!.attempts[0]!, { state: "passed", verdict: { status: "pass" }, completedAt: CLOCK });
+        current.delivery!.operation = { id: "old-base-publication", epoch: 2, sha: base, state: "settled",
+          passedStage: true, requestKey: "pass:design:1", result: { ok: false, error: current.stateDetail } };
+        await persist([current]);
+      });
+      expect((await rawPatchPipeline(lane.id, { action: "skip-stage" }, f.h.ports)).error).toBeUndefined();
+      await settlePendingRemoteActions(f.h.ports);
+      expect(read().delivery!.operation?.id).toBe("old-base-publication");
+    } else {
+      await f.finish(2);
+      expect(read().delivery!.operation).toBeUndefined();
+    }
+    expect(read()).toMatchObject({ state: "running", stateDetail: null, cursor: { stageId: "build", state: "pending" },
+      lastPassedCommit: base, publishedCommit: null });
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+    await tickPipelines([], f.h.ports);
+    await f.agentGit(lane.worktreeDir, "merge", "--no-edit", prHead);
+    const accepted = await f.commit("writer integrates the PR");
+    await f.finish(3);
+    expect(read()).toMatchObject({ state: "completed", lastPassedCommit: accepted, publishedCommit: accepted, delivery: { target } });
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(accepted);
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/main")).toBe(base);
+  } finally { f.close(); }
+}, 20_000);
+
+test("a successful takeover resumes an idle passing attempt after a superseded claim", async () => {
+  pinIds("superseded-successor");
+  const f = await fixture();
+  let descriptor: number | null = null;
+  try {
+    const { lane, target, base, prHead, take, read } = await successor(f);
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    expect((await rawPatchPipeline(lane.id, take, f.h.ports)).error).toBeUndefined();
+    await withPipelineMutation(async (rows, persist) => {
+      const current = rows.find(row => row.id === lane.id)!;
+      current.lastPassedCommit = "b".repeat(40);
+      await persist([current]);
+    });
+    await settlePendingRemoteActions(f.h.ports);
+    expect(read()).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("delivery takeover failed"),
+      remoteAction: { state: "settled", error: "remote action superseded" } });
+    await withPipelineMutation(async (rows, persist) => {
+      const current = rows.find(row => row.id === lane.id)!;
+      current.lastPassedCommit = base;
+      await persist([current]);
+    });
+    const accepted = await f.commit("passed successor work");
+    expect((await rawPatchPipeline(lane.id, { ...take, reason: "Retry delivery with current evidence" }, f.h.ports)).error).toBeUndefined();
+    const attempt = read().runs[0]!.attempts[0]!;
+    const report = await reportStageCompletion({ verdict: "pass", summary: "Successor work is ready" },
+      { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, f.h.ports);
+    expect(report.error).toBeUndefined();
+    await settlePendingRemoteActions(f.h.ports);
+    expect(read()).toMatchObject({ state: "running", stateDetail: null, cursor: { stageId: "build", state: "running" },
+      delivery: { target, ownerId: lane.id, epoch: 2 }, remoteAction: { state: "settled" } });
+    expect(read().remoteAction!.error).toBeUndefined();
+    expect(await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("no accepted revision") });
+    expect(read().delivery!.operation).toBeUndefined();
+    const lock = path.join(pipelineArtifactsDir(lane.id), "publication.lock");
+    descriptor = await acquirePublicationFileLock(lock);
+    expect(descriptor).not.toBeNull();
+    await tickPipelines([finishReported(f.h, attempt.agentPath!, "pass", "implemented")], f.h.ports);
+    expect(read()).toMatchObject({ lastPassedCommit: accepted, cursor: { stageId: "build", state: "committing" },
+      runs: [{ stageId: "build", attempts: [expect.objectContaining({ state: "passed" })] }, { stageId: "review", attempts: [] }] });
+    expect((await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).error).toBeUndefined();
+    expect(read().delivery!.operation).toMatchObject({ sha: accepted, state: "pending" });
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+    releasePublicationFileLock(descriptor!); descriptor = null;
+    await tickPipelines([], f.h.ports);
+    expect(read()).toMatchObject({ state: "running", publishedCommit: accepted,
+      cursor: { stageId: "review", state: "pending" }, delivery: { target } });
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(accepted);
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/main")).toBe(base);
+  } finally {
+    if (descriptor !== null) releasePublicationFileLock(descriptor);
+    f.close();
+  }
+}, 20_000);
+
+test.each(["automatic", "publish", "self-takeover", "newer-owner"] as const)("terminal delivery handles %s", async recovery => {
+  pinIds(`terminal-delivery-${recovery}`);
+  const f = await fixture();
+  try {
+    const finalStage = { id: "design", kind: "run", role: { roleId: "architect" },
+      access: "read-only", prompt: "Write the design", next: null, outputs: ["design.md"] };
+    const { owner, lane, target, base, prHead, take, read } = await successor(f, [finalStage]);
+    expect((await rawPatchPipeline(owner.id, { action: "close" }, f.h.ports)).error).toBeUndefined();
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    if (recovery === "automatic") {
+      expect((await rawPatchPipeline(lane.id, take, f.h.ports)).error).toBeUndefined();
+      await settlePendingRemoteActions(f.h.ports);
+    }
+    fs.writeFileSync(path.join(lane.worktreeDir, "design.md"), "Accepted design\n");
+    await f.finish(2);
+    const accepted = await f.git(lane.worktreeDir, "rev-parse", "HEAD");
+    expect(accepted).not.toBe(base);
+    if (recovery !== "automatic") {
+      // Start recovery with the completed owner row an older controller wrote.
+      expect(read()).toMatchObject({ state: "completed", publishedCommit: null, lastPassedCommit: accepted });
+      expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+      await withPipelineMutation(async (rows, persist) => {
+        const current = rows.find(row => row.id === lane.id)!;
+        delete current.publication;
+        Object.assign(current.delivery!, { disposition: "owner", ownerId: lane.id, active: false, publish: "disabled", epoch: 2 });
+        current.delivery!.journal.push({ at: CLOCK, kind: "takeover", ownerId: lane.id, epoch: 2,
+          reason: "Continue delivery", conversationId: null });
+        await persist([current]);
+      });
+      expect(await rawPatchPipeline(lane.id, { action: "takeover", expectedOwner: lane.id,
+        expectedEpoch: 1, reason: "Try stale delivery" }, f.h.ports)).toMatchObject({ status: 409 });
+      if (recovery === "newer-owner") {
+        const newer = await createPipelineFromRequest({ task: "Take the released PR", repoDir: f.repo, autoStart: false,
+          baseRef: base, delivery: { branch: target.branch, remote: "origin", pr: target.pr }, stages: stages as never }, f.h.ports);
+        expect(newer.pipeline?.delivery).toMatchObject({ active: true, epoch: 3, target });
+        expect(await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).toMatchObject({ status: 409 });
+        expect(await rawPatchPipeline(lane.id, { action: "takeover", expectedOwner: lane.id,
+          expectedEpoch: 2, reason: "Try a superseded owner claim" }, f.h.ports)).toMatchObject({ status: 409 });
+        expect(read()).toMatchObject({ state: "completed", lastPassedCommit: accepted, publishedCommit: null });
+        expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+        return;
+      }
+      if (recovery === "publish") {
+        expect(await rawPatchPipeline(lane.id, { action: "publish", acceptedSha: base }, f.h.ports)).toMatchObject({ status: 409 });
+        expect((await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).error).toBeUndefined();
+      } else {
+        expect((await rawPatchPipeline(lane.id, { action: "takeover", expectedOwner: lane.id,
+          expectedEpoch: 2, reason: "Recover the unpublished pass" }, f.h.ports)).error).toBeUndefined();
+        await settlePendingRemoteActions(f.h.ports);
+      }
+      expect(read()).toMatchObject({ state: "running", cursor: { stageId: "design", state: "committing" }, lastPassedCommit: accepted });
+      await tickPipelines([], f.h.ports);
+    }
+    expect(read()).toMatchObject({ state: "completed", lastPassedCommit: accepted, publishedCommit: accepted,
+      delivery: { active: false, publish: "disabled", target, operation: { sha: accepted, state: "settled" } } });
+    expect(read().runs[0]!.attempts).toHaveLength(1);
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(accepted);
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/main")).toBe(base);
+  } finally { f.close(); }
+}, 20_000);
+
+test.each(["own", "foreign"] as const)("takeover waits during checkout creation and provisioning retry checks %s custody", async custody => {
+  pinIds(`takeover-during-provisioning-${custody}`);
+  const f = await fixture();
+  try {
+    const { lane, target, base, prHead, take, read } = await successor(f, [{ ...stages[0]!, next: null }]);
+    const provision = f.h.ports.provisionExec!;
+    let admitted: Awaited<ReturnType<typeof rawPatchPipeline>> | undefined;
+    let interrupt = false;
+    f.h.ports.provisionExec = async (...args) => {
+      const [, argv, cwd] = args;
+      if (interrupt && cwd === lane.worktreeDir && argv[0] === "rev-parse" && argv[1] === "HEAD") {
+        interrupt = false;
+        return { code: 128, stdout: "", stderr: "fixture stopped before recording checkout provenance" };
+      }
+      const result = await provision(...args);
+      if (argv[0] === "worktree" && argv[1] === "add" && argv.includes(lane.worktreeDir)) {
+        admitted = await rawPatchPipeline(lane.id, take, f.h.ports);
+        await settlePendingRemoteActions(f.h.ports);
+        interrupt = true;
+      }
+      return result;
+    };
+    await tickPipelines([], f.h.ports);
+    expect(admitted).toMatchObject({ status: 409, error: expect.stringContaining("wait for checkout provisioning") });
+    expect(read()).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("fixture stopped"),
+      provisioningJob: { status: "parked", admittedAdd: expect.any(Object) } });
+    expect(read().remoteAction).toBeUndefined();
+    expect(read().runs[0]!.attempts).toHaveLength(0);
+    expect(await f.git(lane.worktreeDir, "branch", "--show-current")).toBe(lane.branch);
+    expect(await f.git(lane.worktreeDir, "rev-parse", "HEAD")).toBe(base);
+    expect(await f.git(lane.worktreeDir, "status", "--porcelain")).toBe("");
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+    if (custody === "foreign") expect(recordWorktreeProvenance(lane.worktreeDir,
+      { creator: "pipeline", id: "foreign-fixture-lane" }, new Date(CLOCK))).toBe(true);
+    f.h.ports.provisionExec = provision;
+    expect((await rawPatchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 0 }, f.h.ports)).error).toBeUndefined();
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    if (custody === "foreign") {
+      expect(read()).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("no matching creation evidence") });
+      expect(read().runs[0]!.attempts).toHaveLength(0);
+      expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(prHead);
+      return;
+    }
+    expect(read()).toMatchObject({ state: "running", stateDetail: null, checkoutVerified: true, cursor: { stageId: "build", state: "running" } });
+    expect((await rawPatchPipeline(lane.id, take, f.h.ports)).error).toBeUndefined();
+    await settlePendingRemoteActions(f.h.ports);
+    const accepted = await f.commit("deliver after provisioning retry");
+    await f.finish(2);
+    expect(read()).toMatchObject({ state: "completed", lastPassedCommit: accepted, publishedCommit: accepted, delivery: { target } });
+    expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(accepted);
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/main")).toBe(base);
+  } finally { f.close(); }
+}, 20_000);
 
 test("close owner, create successor on its PR, and publish the successor head", async () => {
   pinIds("closed-owner-successor");
