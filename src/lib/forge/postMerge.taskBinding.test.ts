@@ -54,7 +54,7 @@ async function fixture(project = "viewer") {
     run: async args => {
       const route = args[1] ?? "";
       if (route.includes("/rules/")) return "[]";
-      if (route.includes("/branches/")) return JSON.stringify(["ci"]);
+      if (route.includes("/branches/")) return '[{"context":"ci","app_id":null}]';
       if (route.includes("check-runs")) return JSON.stringify({ name: "ci", status: "completed", conclusion: route.includes("parent") ? "success" : "failure", completed_at: at });
       if (route.includes("/status")) return "";
       if (route.includes("/commits/")) return JSON.stringify({ sha: route.endsWith("parent") ? "parent" : "a".repeat(40), parents: [{ sha: "parent" }] });
