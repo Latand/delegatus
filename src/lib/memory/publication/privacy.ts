@@ -1,0 +1,155 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
+import { compactSensitiveText } from "@/lib/privacy/staticDetectors";
+import { projectAliasSnapshot, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { projectCurationSnapshot } from "@/lib/projects/curation";
+import { projectPresentationSnapshot } from "@/lib/projects/presentation";
+import { readSelf } from "@/lib/links/self";
+import { readProjectCatalog } from "@/lib/scanner/projectCatalogStore";
+import { lastScannedProjectCatalog } from "@/lib/scanner/scanCache";
+import { projectKeysIn } from "@/lib/transfer/projectKeys";
+import { roleRowsWithPrefix } from "../roleViewSource";
+import { rulePrivacyHints } from "../roleStore";
+import { ProfileError, type parseProfileTree } from "../localProfile/format";
+
+export type PrivateTree = ReturnType<typeof parseProfileTree>;
+export type Files = Map<string, string>;
+export const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export function publicationPrivacy(tree: PrivateTree, privateRemotes: string[] = []) {
+  const labels = new Set<string>();
+  const add = (...values: (string | null | undefined)[]) => {
+    for (const value of values) if (value?.trim()) labels.add(value.trim());
+  };
+  const repository = (remote?: string | null) => {
+    if (remote) add(remote, remote.replace(/\.git\/?$/iu, "").split(/[/:\\]/u).filter(Boolean).at(-1));
+  };
+  add(tree.profile.name, readSelf()?.label, os.hostname());
+  for (const remote of privateRemotes) repository(remote);
+  for (const entry of readProjectCatalog().files.values()) {
+    add(entry.project, entry.projectName);
+    repository(entry.projectRoot);
+  }
+  for (const [key, entry] of Object.entries(tree.profile.projects)) add(key, entry.name);
+  for (const [key, remote] of Object.entries(recordedProjectRemotes({ strict: true }))) { add(key); repository(remote); }
+  for (const [key, label] of Object.entries(projectAliasSnapshot({ strict: true }).displayNames)) add(key, label);
+  for (const entry of projectCurationSnapshot().manualProjects) { add(entry.project, entry.displayName); repository(entry.root); }
+  for (const [key, entry] of Object.entries(projectPresentationSnapshot())) add(key, entry.name?.value, entry.name?.folderName);
+  for (const entry of lastScannedProjectCatalog() ?? []) {
+    add(entry.project, entry.displayName);
+    repository(entry.projectRoot);
+    repository(entry.repository);
+  }
+
+  const why = new Set<string>();
+  const rules = new Map<string, Set<string>>();
+  const hinted = new Set<string>();
+  const remember = (text: string, id: string, reason: string) => {
+    const owners = rules.get(text) ?? new Set<string>();
+    owners.add(id);
+    rules.set(text, owners);
+    if (reason) why.add(reason);
+  };
+  for (const row of tree.rules.values()) remember(row.rule, row.id, row.why);
+  for (const row of roleRowsWithPrefix("r:")) {
+    if (row.kind !== "rule" || typeof row.why !== "string") throw new ProfileError("privacy_unavailable", 503);
+    remember(row.rule, row.id, row.why);
+    if (row.hints?.length) hinted.add(row.id);
+  }
+  const fingerprint = sha256(JSON.stringify([[...labels].sort(), [...why].sort(), [...rules].map(([s, ids]) => [s, [...ids].sort()]).sort(), [...hinted].sort()]));
+  return { labels, why, rules, hinted, fingerprint };
+}
+export type Privacy = ReturnType<typeof publicationPrivacy>;
+
+export function privateReason(text: string, source: { id: string; rule: string }, privacy: Privacy) {
+  const canonical = canonicalSensitiveText(text, true);
+  if (canonical.error) return "invalid_text";
+  const normalized = canonical.text.normalize("NFKC");
+  const compact = compactSensitiveText(normalized);
+  const contains = (term: string) => {
+    const needle = compactSensitiveText(term);
+    return needle ? compact.includes(needle) : normalized.includes(term);
+  };
+  const [hint] = rulePrivacyHints(normalized);
+  if (hint) return hint;
+  if (/\b\S+@\S+\b/u.test(normalized)) return "email_address";
+  if (/(?:\/(?:home|Users)\/|[A-Z]:\\Users\\)/iu.test(normalized)) return "home_path";
+  if (projectKeysIn(normalized.toLowerCase()).length) return "project_key";
+  for (const name of privacy.labels) if (contains(name)) return "project_identity";
+  for (const reason of privacy.why) if (contains(reason)) return "private_reason";
+  for (const [rule, ids] of privacy.rules) {
+    if (text === source.rule && text === rule && ids.size === 1 && ids.has(source.id)) continue;
+    if (contains(rule)) return "stored_rule";
+  }
+  return null;
+}
+
+export function gateValues(privacy: Privacy, originals: Set<string>) {
+  return [...new Set([...privacy.labels, ...privacy.why, ...[...privacy.rules.keys()].filter(rule => !originals.has(rule))])];
+}
+
+/** Inputs are server-generated relative paths. Check the serialized bytes, retaining only
+ * the gate's finding classes and digests. Infrastructure refusals abort the whole run. */
+export function fingerprintFile() {
+  const file = process.env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE ?? path.resolve("scripts/privacy-known-value-fingerprints.json");
+  if (!file) throw new ProfileError("privacy_gate_unavailable", 503);
+  return path.resolve(file);
+}
+
+export async function writtenGate(files: Files, known: string[]) {
+  const rejected = new Map<string, string>();
+  if (!files.size) return rejected;
+  const scratch = await mkdtemp(path.join(await realpath(os.tmpdir()), "profile-gate-"));
+  try {
+    // Supplemental rule texts also count as known values to the CLI. Require
+    // the machine catalog independently so they cannot mask an empty catalog.
+    const fingerprints = fingerprintFile();
+    const catalog = JSON.parse(await readFile(fingerprints, "utf8"));
+    if (!Array.isArray(catalog?.fingerprints) || !catalog.fingerprints.length) throw new ProfileError("privacy_gate_unavailable", 503);
+    const tree = path.join(scratch, "tree");
+    const values = path.join(scratch, "values.jsonl");
+    await writeFile(values, known.map(value => JSON.stringify({ value })).join("\n"), { mode: 0o600 });
+    for (const [file, bytes] of files) {
+      const absolute = path.join(tree, file);
+      await mkdir(path.dirname(absolute), { recursive: true, mode: 0o700 });
+      await writeFile(absolute, bytes, { mode: 0o600 });
+    }
+    const paths = [...files.keys()];
+    for (let offset = 0; offset < paths.length; offset += 128) {
+      const batch = paths.slice(offset, offset + 128);
+      try {
+        const gate = path.resolve("scripts/privacy-publication-gate.ts");
+        const bun = process.versions.bun ? process.execPath : process.env.LLV_BUN_EXECUTABLE || "bun";
+        const { stdout } = await promisify(execFile)(bun,
+          [gate, "--require-known-values", "--repository", tree, "--paths", ...batch], {
+            cwd: scratch, timeout: 45_000, maxBuffer: 1024 * 1024, encoding: "utf8",
+            env: { NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TMPDIR: scratch, HOME: scratch,
+              LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: fingerprints,
+              LLV_PRIVACY_KNOWN_VALUES_FORMAT: "jsonl", LLV_PRIVACY_KNOWN_VALUES_FILE: values },
+          });
+        if (stdout.trim() !== "PRIVACY GATE: PASS") throw new Error();
+      } catch (error) {
+        const result = error as { code?: number; stdout?: string };
+        const report = result.stdout ?? "";
+        if (result.code !== 1 || !report.startsWith("PRIVACY GATE: FAIL\n") ||
+          /^(?:configuration_error|inspection_error|unsafe_path|tool_unavailable):/mu.test(report))
+          throw new ProfileError("privacy_gate_unavailable", 503);
+        const byDigest = new Map(batch.map(file => [sha256(file), file]));
+        let matched = false;
+        for (const match of report.matchAll(/^file-sha256:([0-9a-f]{64})(?::\d+)? ([a-z_]+)$/gmu)) {
+          const file = byDigest.get(match[1]);
+          if (!file) throw new ProfileError("privacy_gate_unavailable", 503);
+          rejected.set(file, match[2]);
+          matched = true;
+        }
+        if (!matched) throw new ProfileError("privacy_gate_unavailable", 503);
+      }
+    }
+    return rejected;
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
