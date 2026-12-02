@@ -551,8 +551,8 @@ test("watchdog cannot acquire an unknown PID without a spawned child handle", ()
     expect(killed).toEqual([]);
   } finally { cell.close(); }
 });
-for (const unit of ["delegatus@review.service", "delegatus@review\\x2dcase.service", "delegatus\\x20viewer.service"]) test(`user service ${unit} retains scope lifetime binding`, () => {
-  const viewerUnit = viewerUnitFromCgroup(`0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}`);
+for (const unit of ["_viewer.service", "delegatus@review.service", "delegatus@review\\x2dcase.service", "delegatus\\x20viewer.service"]) test(`user service ${unit} retains scope lifetime binding`, () => {
+  const viewerUnit = viewerUnitFromCgroup(`0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit === "_viewer.service" ? "__viewer.service" : unit}`);
   expect(viewerUnit).toBe(unit);
   const wrapped = wrapAgentCommand({ ...basePlan, viewerUnit }, "agent", []);
   expect(wrapped.args).toContain(`BindsTo=${unit}`);
