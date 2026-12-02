@@ -36,10 +36,10 @@ export type ScopeKind = "role" | "swarm" | "project" | "machine";
 
 export type RuleState = "active" | "merged" | "archived";
 export type CuratorReason = "task-specific" | "stale" | "in-code" | "in-instructions" | "no-reader" | "contradicted" | "duplicate" | "problem";
-export type RuleLeftReason = CuratorReason | "budget" | "deleted" | "rewritten" | "undone";
+export type RuleLeftReason = CuratorReason | "budget" | "deleted" | "rewritten" | "undone" | "profile";
 
 export interface RuleRevision {
-  by: "agent" | "curator" | "operator";
+  by: "agent" | "curator" | "operator" | "profile";
   at: string;
   source?: RuleSource;
   revertedTo?: string;
@@ -113,7 +113,9 @@ export type DecisionRuleSource = {
   fixRound: false;
 } & ({ reviewId: string; messageRef?: never } | { messageRef: string; reviewId?: never });
 
-export type RuleSource = StageRuleSource | SeatRuleSource | ImportRuleSource | OperatorRuleSource | ConversationRuleSource | DecisionRuleSource;
+export interface ProfileRuleSource { origin: "profile"; project: string; roleId: string | null; fixRound: false }
+
+export type RuleSource = ProfileRuleSource | StageRuleSource | SeatRuleSource | ImportRuleSource | OperatorRuleSource | ConversationRuleSource | DecisionRuleSource;
 
 /** One time a rule left the injected text, as it was then. Appended, never
     rewritten or removed, so a later restore, curation or re-archive leaves
@@ -188,7 +190,7 @@ export interface ScopeHistoryEntry {
   /** Who changed the scope: a stage agent's lesson, the operator in the rules
       window, a curator, the join of a scope stored under a project key that
       moved, or an install transfer that brought rules from another install. */
-  by: "agent" | "operator" | "succession" | "curator" | "transfer";
+  by: "agent" | "operator" | "succession" | "curator" | "transfer" | "profile";
   pass?: string;
   counts?: CuratorPassView["counts"];
   before?: string[];

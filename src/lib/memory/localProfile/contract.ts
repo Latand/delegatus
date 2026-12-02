@@ -8,7 +8,7 @@ export type ProfileAction =
   | { action: "acknowledge"; id: string; review: string }
   | { action: "exclude"; id: string; excluded: boolean };
 
-export interface SyncOutcome { at: string; outcome: "synced" | "failed"; detail?: string }
+export interface SyncOutcome { at: string; outcome: "synced" | "conflicts" | "failed"; detail?: string }
 export interface LocalProfile {
   profileId: string;
   name: string;
@@ -17,6 +17,7 @@ export interface LocalProfile {
   storage: { kind: "local" };
   base: string | null;
   commitCount: number;
+  conflictCount?: number;
   ruleCount: number | null;
   heldBackCount: number | null;
   excluded: string[];

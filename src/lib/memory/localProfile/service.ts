@@ -11,9 +11,20 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
+import { decodeBinding, decodeSyncRecord, readBinding, decodeReviewRow } from "./syncRecords";
 import { blobId, ProfileRepository } from "./repository";
 
-interface Binding {
+interface MergeState {
+  lastMerge: string;
+  converged: boolean;
+  deferredCount: number;
+  conflictCount: number;
+  keptBoth: Record<string, string>;
+  sharedRuleCount: number;
+  pendingPush: boolean;
+}
+export type MergedBinding = Binding & MergeState;
+export interface Binding extends Partial<MergeState> {
   kind: "binding";
   profileId: string;
   name: string;
@@ -30,18 +41,50 @@ interface Binding {
   acknowledgements?: Record<string, string>;
   excluded: string[];
   heldBack: string[];
-  autoApply: false;
+  autoApply: boolean;
   folderMap: Record<string, string>;
   lastSync: SyncOutcome | null;
   projection: Projection;
 }
 // Keep the most recent accepted delta under its own key. Panel polls never load it.
 interface AcceptedPack { kind: "pack"; base: string; data: string }
-type ProfileRow = Binding | IndexRow | AcceptedPack;
-const key = (row: ProfileRow) => row.kind === "entry" ? "r:" + row.id : row.kind === "membership" ? "s:" + row.scope : row.kind;
+export interface SyncRecord {
+  kind: "sync";
+  id: string;
+  at: string;
+  operation: "apply" | "resolve";
+  base: string | null;
+  fetched: string;
+  pushed?: string;
+  scopes: string[];
+  conflicts: string[];
+  automatic: string[];
+  resolution?: { id: string; choice: import("./sync").Resolution };
+}
+type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict | import("./merge").DeferredImport;
+function key(row: ProfileRow) {
+  switch (row.kind) {
+    case "sync": case "conflict": case "deferred": return row.kind + ":" + row.id;
+    case "entry": return "r:" + row.id;
+    case "membership": return "s:" + row.scope;
+    default: return row.kind;
+  }
+}
+function decodeProfileRow(raw: unknown): ProfileRow {
+  const row = raw as ProfileRow | null;
+  switch (row?.kind) {
+    case "binding": return decodeBinding(raw);
+    case "sync": return decodeSyncRecord(raw);
+    case "conflict": case "deferred": return decodeReviewRow(raw);
+    case "pack": if (typeof row.base === "string" && typeof row.data === "string") return row; break;
+    case "entry": if (typeof row.id === "string" && typeof row.scope === "string") return row; break;
+    case "membership": if (typeof row.scope === "string" && Array.isArray(row.active)) return row; break;
+  }
+  throw new ProfileError("corrupt_profile_record", 500);
+}
 const seed = { collection, schemaVersion: 1, migrationId: "local-memory-profile-v2", key, loadRecords: () => [] };
 let handle: { file: string; store: SqliteStateCollection<ProfileRow> } | undefined;
-async function bindings(create = false) {
+export async function bindings(create = false) {
   const file = statePath("state.sqlite");
   if (handle?.file === file) return handle.store;
   if (!stateCollectionsInitialized(file, [seed])) {
@@ -52,20 +95,15 @@ async function bindings(create = false) {
   handle?.store.close();
   const store = new SqliteStateCollection<ProfileRow>(file, {
     collection, schemaVersion: 1, key, strictDecode: true, busyMessage: "profile is busy", clone: structuredClone,
-    decode: raw => {
-      const row = raw as ProfileRow;
-      if (row?.kind === "pack") return typeof row.base === "string" && typeof row.data === "string" ? row : null;
-      if (row?.kind === "entry") return typeof row.id === "string" && typeof row.scope === "string" ? row : null;
-      if (row?.kind === "membership") return typeof row.scope === "string" && Array.isArray(row.active) ? row : null;
-      return row?.kind === "binding" && row.storage?.kind === "local" && typeof row.generation === "string" && row.projection?.holds ? row : null;
-    },
+    validate: decodeProfileRow, decode: decodeProfileRow,
+    decodeError: error => error instanceof ProfileError ? error : new ProfileError("corrupt_profile_record", 500),
   });
   handle = { file, store };
   return store;
 }
 function bindingRow(store: SqliteStateCollection<ProfileRow> | null) {
   const row = store?.get("binding");
-  if (row && row.kind !== "binding") throw new ProfileError("invalid_binding", 500);
+  if (row && row.kind !== "binding") throw new ProfileError("corrupt_profile_merge_binding", 500);
   return row ?? null;
 }
 async function save(prior: Binding | null, next: Binding, options: {
@@ -82,13 +120,13 @@ async function save(prior: Binding | null, next: Binding, options: {
   } }), { subject: collection });
   return next;
 }
-async function getBinding() {
+export async function getBinding() {
   const row = bindingRow(await bindings());
   if (!row) throw new ProfileError("no_profile", 404);
   return row;
 }
 function dirty(row: Binding) {
-  return Boolean(row.pendingIds?.length) || row.projection.revision !== memoryRevision()
+  return Boolean(row.pendingPush || row.pendingIds?.length) || row.projection.revision !== memoryRevision()
     || row.projection.manifestBlob !== blobId(manifestText(row.name, row.language, row.projection.projectCounts));
 }
 function machineLabel() {
@@ -104,7 +142,7 @@ async function restoredBinding(row: Binding, identity: string) {
   if (!incident?.backup || path.basename(incident.backup) !== incident.backup) return false;
   const saved = readStateCollectionSelection(statePath(BACKUP_DIRECTORY, incident.backup), collection, { keys: ["binding"] })?.rows[0];
   if (!saved) return false;
-  const backup = JSON.parse(saved.valueJson) as Binding;
+  const backup = readBinding(saved.valueJson);
   return backup.profileId === row.profileId && backup.base === row.base;
 }
 async function settle(repo: ProfileRepository, row: Binding): Promise<Binding> {
@@ -143,7 +181,7 @@ function panel(row: Binding | null): ProfilePanel {
   return {
     state: row.base ? "local" : creating(row) ? "creating" : "retryable", pausedBy,
     profile: { profileId: row.profileId, name: row.name, language: row.language, visibility: "private" as const,
-      storage: row.storage, base: row.base, commitCount: row.commitCount, ruleCount: counts?.ruleCount ?? null,
+      storage: row.storage, base: row.base, commitCount: row.commitCount, ruleCount: row.sharedRuleCount ?? counts?.ruleCount ?? null, conflictCount: row.conflictCount ?? 0,
       heldBackCount: counts ? heldBack.length : null,
       excluded: row.excluded, heldBack,
       lastSync: row.lastSync, dirty: dirty(row) },
@@ -175,6 +213,7 @@ async function record(row: Binding) {
     // After SQLite commits, every operation that uses the ref can replay this CAS.
     return panel(await settle(repo, row));
   } catch (error) {
+    if (error instanceof ProfileError && error.code.startsWith("corrupt_profile_")) throw error;
     if (!row.base || !(error instanceof ProfileError && error.status === 409)) {
       const detail = error instanceof ProfileError ? error.code : "profile_unavailable";
       try { await save(row, { ...row, generation: randomUUID(), creator: undefined, lastSync: { at: new Date().toISOString(), outcome: "failed", detail } }, { database }); }
@@ -192,6 +231,7 @@ export async function createProfile(name: string, language: ProfileLanguage, exc
 }
 export async function recordChanges() {
   const row = await getBinding();
+  if (row.lastMerge) throw new ProfileError("shared_sync_required", 409);
   if (row.base) return record(row);
   if (creating(row)) throw new ProfileError("profile_changed", 409);
   return record(await save(row, { ...row, generation: randomUUID(), creator: creatorClaim(), plan: undefined, lastSync: null }));

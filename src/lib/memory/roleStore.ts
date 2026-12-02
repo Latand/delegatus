@@ -26,7 +26,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts } from "./roleViewSource";
+import { roleRowsWithPrefix, scopeMembershipRows, storedProfileReviewTexts, storedRuleTexts } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -422,9 +422,9 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   delete prior.versions;
   delete prior.mergedInto;
   tx.put(prior);
-  const wordingRevision = revisedBy.revertedTo
+  const wordingRevision = revisedBy.revertedTo && current.source.origin === "decision"
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
-    : revisedBy;
+    : text.rule === current.rule ? current.wordingRevision : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
@@ -763,7 +763,7 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
     ...(operatorAccepted(withDecisionAncestry(row, id => byId.get(id))) ? { operatorAccepted: true } : {}),
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
-    roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === "seat" ? "seat" : row.source.origin === "operator" ? "operator" : row.source.origin === "import" ? "import" : row.source.origin === "conversation" ? "conversation" : row.source.origin === "decision" ? "decision" : row.source.stageId,
+    roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === undefined || row.source.origin === "stage" ? row.source.stageId : row.source.origin,
     ...(row.source.origin === "decision" && !row.wordingRevision && row.revisedBy?.by !== "agent" ? { decisionAuthor: row.source.author } : {}),
     ...(row.source.origin === "import" ? { importSource: { candidate: row.source.candidate, occurrences: row.source.occurrences, engine: row.source.engine, sha256: row.source.sha256, importId: row.source.importId } } : {}),
     fresh: now - Date.parse(row.createdAt) < DAY_MS, createdAt: row.createdAt, changedAt: row.changedAt,
@@ -1178,7 +1178,7 @@ export function refreshLessonKnownValues(): string {
   const directory = path.dirname(file);
   try {
     roleMemoryCollection(true)!.patchSync(() => {
-      const texts = lessonTextsOf(readableRuleTexts());
+      const texts = lessonTextsOf([...readableRuleTexts(), ...storedProfileReviewTexts()]);
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
       const temporary = path.join(directory, `.${crypto.randomUUID()}.tmp`);
       try {
