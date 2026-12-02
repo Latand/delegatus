@@ -85,7 +85,7 @@ export function refusalMessage(repository, reason) {
    the path; or the scp form. */
 const REPOSITORY_URL = /^(?:(?:https?|ssh|git|git\+ssh|ssh\+git|git\+https):\/\/(?:[^@/]*@)?([^/:?#]+)(?::\d*)?\/|[^@/:]+@([^/:]+):)(.*)$/i;
 /** github.com under every name `gh` reduces to it: the host or a subdomain of it. */
-const isGitHubHost = (host) => /^(?:[a-z0-9-]+\.)*github\.com$/i.test(host);
+export const isGitHubHost = (host) => /^(?:[a-z0-9-]+\.)*github\.com$/i.test(host);
 
 /** `owner/name` out of a slug, a GitHub URL of any scheme, or `host/owner/name`,
     read the way `gh` reads a repository: a user name and a port are dropped, a

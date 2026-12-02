@@ -11,7 +11,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
-import { ProfileTransport, remoteAddress } from "./remote";
+import { ProfileTransport, remoteAddress, storedRemoteUrl } from "./remote";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { blobId, objectId, ProfileRepository } from "./repository";
@@ -71,7 +71,7 @@ async function bindings(create = false) {
       if (row?.kind !== "binding" || typeof row.generation !== "string" || !row.projection?.holds) return null;
       if (row.storage?.kind === "local") return { ...row, localHead: row.base };
       if (row.storage?.kind !== "remote" || typeof row.storage.url !== "string"
-        || remoteAddress(row.storage.url).url !== row.storage.url
+        || storedRemoteUrl(row.storage.url) !== row.storage.url
         || !["unchecked", "private-verified", "owner-confirmed"].includes(row.storage.visibility)
         || (row.storage.confirmedAt !== undefined && !Number.isFinite(Date.parse(row.storage.confirmedAt)))
         || !row.localHead || !objectId.test(row.localHead) || (row.base !== null && !objectId.test(row.base))
@@ -327,11 +327,11 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
     if (!viewerReleaseOwnsTraffic() || (await getBinding()).generation !== row.generation) throw new ProfileError("profile_changed", 409);
   };
   try {
-    return await withViewerOperation("memory.profile.sync", async () => {
+    return await withViewerOperation("memory.profile.sync", () => transport.withRemote(storage, async endpoint => {
       await guard();
-      let visibility = await transport.visibility(storage);
+      let visibility = await transport.visibility(endpoint);
       const retained = await transport.retainedHead();
-      let remote = await transport.fetchHead(storage.url, retained);
+      let remote = await transport.fetchHead(endpoint, retained);
       await guard();
       // A stopped child or Viewer can lose the response after the server
       // accepted the lease. Recover only a candidate the remote actually has.
@@ -356,7 +356,7 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
         const candidate = await transport.candidate(local, remote, machineLabel());
         const outgoing = candidate !== remote;
         if (outgoing) {
-          visibility = await transport.visibility(storage);
+          visibility = await transport.visibility(endpoint);
           const beforePush = async () => {
             await guard();
             if (dirty(row)) throw new ProfileError("memory_changed", 409);
@@ -364,8 +364,8 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
               { revision: row.projection.revision });
             await guard();
           };
-          if (!await transport.push(storage.url, candidate, remote, beforePush)) {
-            const fetched = await transport.fetchHead(storage.url, retained);
+          if (!await transport.push(endpoint, candidate, remote, beforePush)) {
+            const fetched = await transport.fetchHead(endpoint, retained);
             if (fetched !== candidate) {
               if (fetched === remote) throw new ProfileError("remote_push_refused", 503);
               remote = fetched;
@@ -384,7 +384,7 @@ async function startSync(prior: Binding, origin: SyncOrigin, next = prior, budge
           lastSync: { at: new Date().toISOString(), outcome: "synced", origin } }, { deadline: attempt.deadline }));
       }
       throw new ProfileError("remote_changed", 409);
-    });
+    }));
   } catch (error) {
     const latest = await getBinding();
     if (latest.attempt?.id !== attempt.id) throw new ProfileError("profile_changed", 409);

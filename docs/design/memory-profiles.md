@@ -736,8 +736,12 @@ The visibility check has two parts, and either one stops pushing with
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
    HTTPS form of the remote with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
-   repository. The probe and transfer share their CA settings. An HTTPS
-   binding snapshots its proxy and bypass list for the entire sync. The proxy
+   repository. Probe, fetch and push share one Git directory and transport
+   environment for the entire sync, including TLS trust, proxy bypass and DNS
+   search settings. The anonymous read removes credential variables and Git
+   credential settings. The Git children share a temporary home so the anonymous
+   read cannot pick up implicit HTTP credentials. Configured Git helpers run
+   with their original credential home. The proxy
    must be a plain HTTP or HTTPS endpoint without embedded credentials.
    Other proxy settings stop sync with `visibility_unknown`.
    SSH bindings use their checked direct route. A TLS or unrecognized
@@ -749,9 +753,13 @@ The visibility check has two parts, and either one stops pushing with
    host, where no such answer exists, the owner confirms once that they
    control who reads it; the confirmation is recorded with its time.
 
-Before a push, Delegatus resolves Git's destination and the Git wrapper's
-App rewrite. A rewrite to a different repository stops sync with
-`remote_rewritten` before the transfer starts.
+Before contacting the remote, Delegatus resolves Git's fetch and push URLs
+and the wrapper's App rewrite. A rewrite to a different repository stops sync
+with `remote_rewritten`. HTTPS probes use the final transfer URL, including
+the App repository path. SSH transfers use the HTTPS visibility check on the
+same host and repository. Binding a forge alias or single-label host returns
+`remote_host_alias` or `remote_host_requires_domain`. Previously saved
+bindings report the same reason on sync and the owner can replace them.
 
 Observed read-only on 2026-12-01 at 12:48 UTC from this machine's existing
 GitHub credential: the authenticated repository read answered

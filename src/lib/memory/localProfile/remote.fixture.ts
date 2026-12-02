@@ -53,7 +53,8 @@ export function addFixtureRule(letter: string, scope: string) {
 
 export interface FixturePorts {
   directory: string;
-  anonymous?: () => boolean;
+  anonymous?: (directory: string) => boolean;
+  route?: (destination: string, env: NodeJS.ProcessEnv) => string;
   forge?: () => Promise<{ code: number; text: string }>;
   beforePush?: () => Promise<void>;
   afterPush?: (ok: boolean) => void;
@@ -81,16 +82,16 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     if (!network) return command.call(this, native, args, env, cwd);
     const destination = args.at(args.indexOf("--") + 1);
     const appUrl = FORGE_PUSH_BASE + "/trays/profile.git";
-    if (!destination || ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint", fixture.forgeRouting?.alias, appUrl].includes(destination))
+    if (!destination || (!fixture.route && ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint", fixture.forgeRouting?.alias, appUrl].includes(destination)))
       throw Error("Unexpected fixture destination");
-    const probe = env.GIT_ALLOW_PROTOCOL === "https";
+    const probe = args.includes("credential.helper=");
     if (probe) {
       if (!cwd || cwd === this.directory || env.HOME !== cwd || env.XDG_CONFIG_HOME !== cwd
         || env.GIT_CONFIG_GLOBAL !== os.devNull || env.GIT_CONFIG_NOSYSTEM !== "1" || env.GIT_TERMINAL_PROMPT !== "0"
         || !args.includes("credential.helper=") || !args.includes(PROFILE_REF)
         || ["GIT_ASKPASS", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT", "GIT_DIR", "GH_TOKEN"].some(key => key in env))
         throw Error("Anonymous read carried ambient credentials");
-      if (!fixture.anonymous?.()) return { code: 128, text: "", accessDenied: true };
+      if (!fixture.anonymous?.(fixture.route?.(destination, env) ?? fixture.directory)) return { code: 128, text: "", accessDenied: true };
     }
     if (!probe && fixture.hang) {
       fixture.hang.started(this.deadline);
@@ -115,11 +116,11 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
         } });
       return { code: status, text: "" };
     }
-    const target = fixture.directory;
+    const transferTarget = fixture.route?.(destination, env) ?? fixture.directory;
     // Let Git resolve its destination, including any configuration visible
     // at send time. Only file transport is available in this fixture.
     const url = destination === "profile-endpoint" ? customUrl : destination;
-    const result = await command.call(this, native, ["-c", "url." + target + ".insteadOf=" + url, ...args],
+    const result = await command.call(this, native, ["-c", "url." + transferTarget + ".insteadOf=" + url, ...args],
       { ...env, GIT_ALLOW_PROTOCOL: "file" }, cwd);
     if (push) fixture.afterPush?.(result.code === 0);
     return result;

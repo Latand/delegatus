@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
@@ -14,7 +14,7 @@ import { createProfile, bindRemote, syncProfile, profilePanel, profileSyncTick }
 import { ProfileTransport, remoteAddress } from "./remote";
 import { addFixtureRule, fixtureCommands, fixtureProxy, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
 import { PROFILE_REF } from "./format";
-import { FORGE_REPOSITORIES_ENV } from "../../../../bin/forge-app-token.mjs";
+import { FORGE_PUSH_BASE, FORGE_REPOSITORIES_ENV } from "../../../../bin/forge-app-token.mjs";
 
 const git = (dir: string, ...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trimEnd();
 const explicit = promisify(execFile);
@@ -27,13 +27,13 @@ function commands(ports: FixturePorts) {
   const method = fixtureCommands(ProfileTransport.prototype.command, ports);
   return spyOn(ProfileTransport.prototype, "command").mockImplementation(method);
 }
-async function api(body?: object) {
+async function api(body?: object, status = 200) {
   const origin = "http://127.0.0.1";
   const req = new NextRequest(origin + "/api/memory-profile", { method: body ? "POST" : "GET",
     headers: { origin, host: "127.0.0.1", cookie: "llv_operator=" + soloBrowserSession(), "sec-fetch-site": "same-origin" },
     ...(body ? { body: JSON.stringify(body) } : {}) });
   const res = await (body ? postAction(req) : getPanel(req));
-  expect(res.status).toBe(200);
+  expect(res.status).toBe(status);
   return res.json();
 }
 
@@ -194,8 +194,10 @@ test("invalid transport and credential-bearing addresses cannot reach a child", 
   for (const url of ["file:///fixture", "ext::fixture", "--upload-pack", withUser.href,
     "https://tiles.invalid/../other", "https://tiles.invalid/tray?key=x", "https://github.com/only"])
     expect(() => remoteAddress(url)).toThrow("invalid_remote");
+  for (const url of ["https://tiles/trays/profile", "ssh://tiles./trays/profile", "https://2130706433/profile",
+    ["git", "tiles:trays/profile"].join("@")]) expect(() => remoteAddress(url)).toThrow("remote_host_requires_domain");
   expect(remoteAddress(["git", "tiles.invalid:group/repo"].join("@")).https).toBe("https://tiles.invalid/group/repo");
-  expect(remoteAddress("ssh://ssh.github.com:443/trays/profile")).toMatchObject({ github: true, https: forgeUrl });
+  expect(() => remoteAddress("ssh://ssh.github.com:443/trays/profile")).toThrow("remote_host_alias");
 });
 
 test("unreachable and hung children leave rules and the agreed commit intact", () => inProfileInstall(async root => {
@@ -385,28 +387,117 @@ test("a configured push rewrite receives no profile objects", () => inProfileIns
   } finally { mock.mockRestore(); }
 }), 20_000);
 
-test("a declared App rewrite from an owner-confirmed alias stops before transfer", () => inProfileInstall(async root => {
-  const alias = "https://tiles.github.com/trays/profile";
-  const checked = remote(root), canonical = remote(root, "canonical.git");
-  const before = git(canonical, "count-objects", "-v");
-  const previous = process.env[FORGE_REPOSITORIES_ENV];
-  const mock = commands({ directory: checked, forgeRouting: { alias, canonicalDirectory: canonical } });
+test("forge aliases and search-domain names are refused before a network call", () => inProfileInstall(async root => {
+  const checked = remote(root), unchecked = remote(root, "other.git");
+  const before = [checked, unchecked].map(dir => git(dir, "count-objects", "-v"));
+  const vars = [FORGE_REPOSITORIES_ENV, "LOCALDOMAIN", "RES_OPTIONS", "no_proxy"];
+  const original = vars.map(key => process.env[key]);
+  const mock = commands({
+    directory: unchecked,
+    route: (url, env) => {
+      const host = new URL(url).hostname;
+      // Model different system and process search domains at the Git boundary.
+      if (host === "tiles") return env.LOCALDOMAIN === "process.invalid" ? unchecked : checked;
+      return host === "github.com" ? checked : unchecked;
+    },
+    anonymous: dir => dir === unchecked,
+    forge: async () => ({ code: 0, text: JSON.stringify({ private: true, full_name: "trays/profile" }) }),
+  });
   try {
-    delete process.env[FORGE_REPOSITORIES_ENV];
-    const profile = (await createProfile("Trays", "en", [])).profile!;
-    expect(await api({ action: "bind", url: alias, confirmAccess: true })).toMatchObject({ state: "remote" });
-    expect(git(checked, "rev-parse", PROFILE_REF)).toBe(profile.base!);
-    process.env[FORGE_REPOSITORIES_ENV] = "trays/profile";
-    addFixtureRule("a", "machine");
-    expect(await api({ action: "sync" })).toMatchObject({ state: "stopped", profile: { base: profile.base,
-      lastSync: { detail: "remote_rewritten" } } });
-    expect(git(checked, "rev-parse", PROFILE_REF)).toBe(profile.base!);
-    expect(git(canonical, "for-each-ref")).toBe("");
-    expect(git(canonical, "count-objects", "-v")).toBe(before);
+    await createProfile("Trays", "en", []);
+    process.env.LOCALDOMAIN = "process.invalid";
+    process.env.RES_OPTIONS = "ndots:5";
+    for (const declaration of ["", "trays/profile"]) {
+      process.env[FORGE_REPOSITORIES_ENV] = declaration;
+      for (const host of ["www.github.com", "ssh.github.com", "tiles.github.com", "tiles"]) {
+        process.env.no_proxy = host;
+        const code = host === "tiles" ? "remote_host_requires_domain" : "remote_host_alias";
+        expect(await api({ action: "bind", url: "https://" + host + "/trays/profile", confirmAccess: true }, 400)).toEqual({ code });
+      }
+    }
+    expect(mock.mock.calls).toHaveLength(0);
+    expect([checked, unchecked].map(dir => git(dir, "count-objects", "-v"))).toEqual(before);
   } finally {
     mock.mockRestore();
-    if (previous === undefined) delete process.env[FORGE_REPOSITORIES_ENV];
-    else process.env[FORGE_REPOSITORIES_ENV] = previous;
+    vars.forEach((key, i) => { if (original[i] === undefined) delete process.env[key]; else process.env[key] = original[i]; });
+  }
+}), 20_000);
+
+test("a saved single-label binding stays readable and can be replaced after sync refuses it", () => inProfileInstall(async root => {
+  const directory = remote(root);
+  const mock = commands({ directory });
+  try {
+    await createProfile("Trays", "en", []);
+    const accepted = await bindRemote(customUrl, true);
+    const legacy = "https://tiles/trays/profile";
+    const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+    try {
+      db.query("UPDATE state_rows SET value_json=json_set(value_json,'$.storage.url',?) WHERE collection=? AND row_key=?")
+        .run(legacy, "memory_profile_sync", "binding");
+    } finally { db.close(); }
+    mock.mockClear();
+    expect(await api({ action: "sync" })).toMatchObject({ state: "stopped", profile: { base: accepted.profile!.base,
+      storage: { url: legacy }, lastSync: { detail: "remote_host_requires_domain" } } });
+    expect(mock.mock.calls).toHaveLength(0);
+    expect(await api({ action: "unbind" })).toMatchObject({ state: "local" });
+  } finally { mock.mockRestore(); }
+}), 20_000);
+
+test("the probe and transfer share the final App URL and every noncredential environment entry", () => inProfileInstall(async root => {
+  const unchecked = remote(root), checked = remote(root, "canonical.git");
+  const before = git(unchecked, "count-objects", "-v");
+  const destination = FORGE_PUSH_BASE + "/trays/profile.git";
+  const vars = [FORGE_REPOSITORIES_ENV, "LOCALDOMAIN", "RES_OPTIONS", "GIT_ASKPASS", "GH_TOKEN"];
+  const original = vars.map(key => process.env[key]);
+  const mock = commands({ directory: unchecked, forgeRouting: { alias: forgeUrl, canonicalDirectory: checked },
+    route: url => url === destination ? checked : unchecked,
+    anonymous: dir => {
+      process.env.LOCALDOMAIN = "changed.invalid";
+      process.env.RES_OPTIONS = "ndots:1";
+      return dir === unchecked;
+    },
+    forge: async () => ({ code: 0, text: JSON.stringify({ private: true, full_name: "trays/profile" }) }),
+  });
+  try {
+    const profile = (await createProfile("Trays", "en", [])).profile!;
+    Object.assign(process.env, { [FORGE_REPOSITORIES_ENV]: "trays/profile", LOCALDOMAIN: "process.invalid",
+      RES_OPTIONS: "ndots:5", GIT_ASKPASS: "fixture-ask", GH_TOKEN: "fixture-value" });
+    const helperKey = "credential.https://tiles.invalid.helper";
+    git(root, "config", "--global", "--add", helperKey, "");
+    git(root, "config", "--global", "--add", helperKey, '!f() { echo "$1" > "$HOME/helper-operation"; }; f');
+    expect(await api({ action: "bind", url: forgeUrl })).toMatchObject({ state: "remote" });
+    const calls = mock.mock.calls.filter(([file, args]) => file === "git" && args.some(arg => ["ls-remote", "fetch", "push"].includes(arg)));
+    const push = calls.find(([, args]) => args.includes("push"))!;
+    expect(push).toBeDefined();
+    const env = push[2], anonymous = { ...env };
+    expect(env.GIT_ASKPASS === "fixture-ask" && env.GH_TOKEN === "fixture-value").toBe(true);
+    // Git itself expands the configured helper. Its private home survives
+    // even though the network children share a disposable home.
+    execFileSync("git", ["credential", "reject"], { cwd: root, env,
+      input: "protocol=https\nhost=tiles.invalid\n\n", stdio: ["pipe", "ignore", "pipe"] });
+    expect(fs.readFileSync(path.join(process.env.HOME!, "helper-operation"), "utf8").trim()).toBe("erase");
+    expect(env.LOCALDOMAIN).toBe("process.invalid");
+    expect(env.RES_OPTIONS).toBe("ndots:5");
+    for (const key of ["GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN",
+      "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "KRB5CCNAME", "NETRC"]) delete anonymous[key];
+    expect(Number(env.GIT_CONFIG_COUNT)).toBeGreaterThan(0);
+    for (let i = 0; i < Number(env.GIT_CONFIG_COUNT); i++) {
+      expect(env["GIT_CONFIG_KEY_" + i]?.startsWith("credential.")).toBe(true);
+      delete anonymous["GIT_CONFIG_KEY_" + i];
+      delete anonymous["GIT_CONFIG_VALUE_" + i];
+    }
+    delete anonymous.GIT_CONFIG_COUNT;
+    expect(calls.filter(([, args]) => args.includes("credential.helper="))).toHaveLength(2);
+    for (const [, args, actual, cwd] of calls) {
+      expect(args[args.indexOf("--") + 1]).toBe(destination);
+      expect(cwd).toBe(push[3]);
+      expect(isDeepStrictEqual(actual, args.includes("credential.helper=") ? anonymous : env)).toBe(true);
+    }
+    expect(git(checked, "rev-parse", PROFILE_REF)).toBe(profile.base!);
+    expect(git(unchecked, "count-objects", "-v")).toBe(before);
+  } finally {
+    mock.mockRestore();
+    vars.forEach((key, i) => { if (original[i] === undefined) delete process.env[key]; else process.env[key] = original[i]; });
   }
 }), 30_000);
 
