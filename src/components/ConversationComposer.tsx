@@ -2320,6 +2320,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     boxHeight: composerBoxHeight,
     boxBudget: composerBoxBudget,
     innerRows: statusLineHeight ? statusLineHeight + 6 : 0,
+    /* The phone's box grows by the staged pictures' row (the form's maxHeight
+       below), so the draft keeps its height and the transcript gives it up. */
+    stripGrowsBox: true,
     viewActive,
   });
   /* Pulls the bridge inbox once, at the start of a turn, and only for the voice
@@ -3089,8 +3092,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The undelivered list is a surface of the region only while it is open:
      at rest it is the chip in the composer's own row. */
   const receiptsInRegion = displayedRuntimeReceipts.length > 0 && receiptsDrawn;
+  /* The desktop's staged tray is a surface of the same box, under the
+     controls. The phone's strip is not counted here: its box grows by the
+     strip's row instead (`MOBILE_STAGED_STRIP_PX`), so neither the strip nor
+     the draft is squeezed (2026-12-01: a 1 px sliver of three staged
+     screenshots, and then a five-line draft cut to two lines). */
+  const attachmentsStaged = attachments.attachments.length > 0 && !isMobile;
   const renderedAccessorySurfaces = (callPanelDocked ? 1 : 0) + (queuePanelRendered ? 1 : 0)
-    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
+    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0)
+    + (attachmentsStaged ? 1 : 0);
   useEffect(() => {
     setAccessorySurfaces(renderedAccessorySurfaces);
   }, [renderedAccessorySurfaces]);
@@ -6329,7 +6339,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       /* The measured bound (2026-10-11): what the transcript's floor leaves
          this form beside the rows that never yield. The class is the bound
          until the box is measured. */
-      style={composerBoxBudget === null ? undefined : { maxHeight: isMobile ? `min(${composerBoxBudget}px, 38dvh, 20rem)` : composerBoxBudget }}
+      style={composerBoxBudget === null
+        ? (composer.stripRoom ? { maxHeight: `calc(min(38dvh, 20rem) + ${composer.stripRoom}px)` } : undefined)
+        : { maxHeight: isMobile ? `calc(min(${composerBoxBudget}px, 38dvh, 20rem) + ${composer.stripRoom}px)` : composerBoxBudget }}
       aria-label={composerAriaLabel}
     >
       {/* Unmounts exactly when the textarea does (a key-churn remount, an

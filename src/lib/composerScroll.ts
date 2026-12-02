@@ -123,6 +123,16 @@ const COMPOSER_ACCESSORY_GAP_PX = 6;
    rest is reached by scrolling rather than by taking the draft's room. */
 const COMPOSER_ACCESSORY_MAX_SHARE = 0.5;
 
+/* THE PHONE'S STAGED PICTURES (operator report, 2026-12-01). Their strip is
+   one row of 48 px tiles with a 12 px band above them for the remove badge on
+   each tile's corner and 4 px below (`ImagePreviewStrip`), and the 6 px gap to
+   the field. It is not a surface that shares the box with the draft: counted
+   as one, it took a 96 px window from a five-line draft and left two lines of
+   it, one cut in half, above a mostly empty transcript. So the phone's box
+   grows by exactly this row while pictures are staged, the transcript gives
+   it up, and the field keeps the height it had without them. */
+export const MOBILE_STAGED_STRIP_PX = 70;
+
 /** The room the accessory region keeps inside a composer box of `boxHeight`,
     for the number of surfaces actually rendered in it. Zero surfaces reserve
     zero: a queue that empties, a call that ends and a receipt that is answered
@@ -277,13 +287,20 @@ export function wholeLineCeiling(ceiling: number, lineHeight: number, chrome: nu
     the region — the own-message navigator and the undelivered chip — which
     comes off both bounds the same way.
 
+    `strip` is the staged pictures' row (`MOBILE_STAGED_STRIP_PX`) when the
+    caller grows its box by that row: the transcript gives it up, so the field
+    keeps the height it had before a picture was attached, and only the
+    keyboard's edge, which the row sits above too, takes it off the field.
+
     Below the one-row floor neither bound can be honored, and a usable field
     outranks them: the ceiling stops there. */
-export function mobileComposerCeiling(visibleHeight: number, layoutHeight: number, surfaces = 0, budget: number | null = null, rows = 0): number {
+export function mobileComposerCeiling(visibleHeight: number, layoutHeight: number, surfaces = 0, budget: number | null = null, rows = 0, strip = 0): number {
   const grown = Math.max(COMPOSER_MAX_PX, Math.round(visibleHeight * COMPOSER_MAX_VH));
   const box = budget === null ? mobileComposerUnitMax(layoutHeight) : Math.min(mobileComposerUnitMax(layoutHeight), budget);
   const reserved = accessoryReserve(surfaces, box) + Math.max(0, rows);
+  /* The staged strip is added to the box (`MOBILE_STAGED_STRIP_PX`), so inside
+     the box it costs the field nothing; above the keyboard it is one more row. */
   const insideTheBox = box - MOBILE_COMPOSER_UNIT_CHROME_PX - reserved;
-  const aboveTheKeyboard = visibleHeight - MOBILE_COMPOSER_CHROME_PX - reserved;
+  const aboveTheKeyboard = visibleHeight - MOBILE_COMPOSER_CHROME_PX - reserved - Math.max(0, strip);
   return Math.max(COMPOSER_CEILING_FLOOR_PX, Math.min(grown, insideTheBox, aboveTheKeyboard));
 }
