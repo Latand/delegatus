@@ -1690,7 +1690,6 @@ export const en = {
   // Agent control strip (issue #241)
   "strip.live": "live",
   "strip.resume": "resume",
-  "strip.deadMode": "dead host",
   "strip.moreActions": "More actions",
   "strip.stopSubagent": "interrupts the root agent",
   "strip.compactSubagent": "not available for subagents",
@@ -1700,16 +1699,11 @@ export const en = {
   "strip.compactBusyTurn": "not while a turn is running",
   "strip.resolving": "resolving the agent host…",
 
-  // Dead-host banner (issue #247)
-  "deadHost.title": "Agent inactive · {since} — sending brings it back",
-  "deadHost.body": "Write and send as usual. Your message is saved first, text and images together, then the agent is started again and the message is delivered. Pending approvals expired. The controls below are optional.",
-  "deadHost.respawn": "Respawn conversation",
-  "deadHost.attach": "Open in terminal",
+  // Finished agent host (issue #247)
   "deadHost.recheck": "Re-check",
   "deadHost.recheckFailed": "Couldn't reach the runtime — try again.",
   "strip.recheckHint": "Re-check the runtime host",
-  "deadHost.respawnFailed": "Respawn failed — try again.",
-  "deadHost.sendBlocked": "host is dead — respawn to continue",
+  "deadHost.sendBlocked": "the agent finished — re-check, then send",
   "deadHost.notResumable": "This conversation has no session of its own to resume. Continue in its root conversation, or open it in your terminal.",
   "deadHost.rootRemoved": "The root conversation this one belongs to is gone, so there is nothing left to resume. Start a new conversation — your text and attachments are kept.",
   "deadHost.expiredCard": "expired — the host died before this was answered",
@@ -5383,9 +5377,6 @@ export const en = {
   "mobile2.composer.stop": "Stop the agent",
   "mobile2.composer.queue": "Queue",
   "mobile2.composer.queueAria": "Queue — delivers when the runtime reconnects",
-  "mobile2.composer.respawn": "Respawn",
-  "mobile2.composer.respawnAria": "Respawn the agent",
-  "mobile2.composer.placeholderKilled": "stopped · text queues until a respawn",
   "mobile2.composer.placeholderHeld": "held · text you send queues",
   "mobile2.composer.placeholderOffline": "offline · text you send is delivered on reconnect",
   /* Mobile v2 accounts & limits screen (#1439, lane 9): per engine, the
@@ -5481,7 +5472,6 @@ export const en = {
   "mobile2.board.started": "started {age} ago",
   "mobile2.chat.stateKilledAge": "stopped · {age}",
   "mobile2.chat.stateHeldQueued": { one: "held · {count} message queued", other: "held · {count} messages queued" },
-  "mobile2.composer.placeholderStopped": "the host stopped · text queues until a respawn",
   /* Mobile v2 lane 10: the pipeline screen takes over what the retired dock
      sheet could reach — a never-run stage's configuration, and the earlier
      attempts and review transcripts of a stage. */
