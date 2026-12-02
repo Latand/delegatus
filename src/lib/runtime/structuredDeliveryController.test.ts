@@ -64,7 +64,7 @@ test.each(["dead", "silent since launch", "working", "settled projection"] as co
         capabilities: { steer: true, structuredAttention: true }, activeTurnId: turnId,
       } });
       f.journal.append({ scope, kind: "attention", payload: {
-        id: attentionId, conversationId: f.conversation.id, kind: "question", state: "open", unowned: false,
+        id: attentionId, requestBinding: "a".repeat(64), conversationId: f.conversation.id, kind: "question", state: "open", unowned: false,
         createdAt: new Date(now).toISOString(), request: { question: { prompt: "Proceed?" } }, turnId,
       } });
       const answer = f.journal.executeOperation({ kind: "answer", operationId: "answer", idempotencyKey: "answer",

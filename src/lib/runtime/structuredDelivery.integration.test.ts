@@ -1365,6 +1365,7 @@ test("a failed route kick retries queued controls and messages without a host-st
       hostCalls.push(`send:${entry.id}`);
       return { outcome: "turn-started" as const, turnId: `turn:${entry.id}` };
     },
+    agentAttentionBinding: () => "a".repeat(64),
     answer: async (attentionId: string) => { hostCalls.push(`answer:${attentionId}`); },
     interrupt: async (turnId: string) => {
       hostCalls.push(`interrupt:${turnId}`);
@@ -1388,6 +1389,7 @@ test("a failed route kick retries queued controls and messages without a host-st
       kind: "attention",
       payload: {
         id: "attention-route-kick",
+        requestBinding: "a".repeat(64),
         conversationId,
         kind: "question",
         state: "open",

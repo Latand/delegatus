@@ -35,6 +35,7 @@ const TOOL_CHARS = 120;
 
 /** One pending permission request, bounded. */
 export interface PendingPermissionRequest {
+  requestBinding?: string;
   /** The control request id; the answer names it. */
   id: string;
   tool: string;
@@ -104,12 +105,13 @@ export function permissionCommandExcerpt(input: unknown): string | null {
 
 /** The bounded record of one `can_use_tool` permission request, or null when
     the attention is not one (a question tool, another control). */
-export function pendingPermissionFrom(id: string, attention: unknown, since: string): PendingPermissionRequest | null {
+export function pendingPermissionFrom(id: string, attention: unknown, since: string, requestBinding?: string): PendingPermissionRequest | null {
   if (!isPermissionRequest(attention)) return null;
   const source = record(attention)!;
   const reason = text(source.decision_reason);
   return {
     id,
+    ...(requestBinding ? { requestBinding } : {}),
     tool: bounded(toolRequestName(attention)!, TOOL_CHARS),
     command: permissionCommandExcerpt(source.input),
     reason: reason ? bounded(reason, REASON_CHARS) : null,
@@ -193,6 +195,7 @@ export function normalizePendingPermissions(value: unknown): PendingPermissionRe
     if (!source || !text(source.id) || !text(source.tool) || !text(source.since)) continue;
     requests.push({
       id: source.id as string,
+      ...(typeof source.requestBinding === "string" && /^[a-f0-9]{64}$/.test(source.requestBinding) ? { requestBinding: source.requestBinding } : {}),
       tool: source.tool as string,
       command: text(source.command),
       reason: text(source.reason),

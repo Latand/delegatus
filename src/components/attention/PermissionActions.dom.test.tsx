@@ -39,7 +39,7 @@ afterEach(() => {
 
 const file = (): FileEntry => ({
   path: "/projects/atlas/conversation.jsonl", conversationId: "conversation-1", mtime: 1_700_000_000,
-  pendingPermission: { id: "request-1", tool: "Bash", command: "rm -rf .next", reason: null, reasonType: "safetyCheck", since: "2026-10-16T10:00:00.000Z" },
+  pendingPermission: { id: "request-1", requestBinding: "a".repeat(64), tool: "Bash", command: "rm -rf .next", reason: null, reasonType: "safetyCheck", since: "2026-10-16T10:00:00.000Z" },
 } as unknown as FileEntry);
 
 /** The polled list as the Viewer reads it, a count beside the rows, and each row's controls. */
@@ -80,7 +80,7 @@ test("Allow once leaves the row and the count at once, while the request is stil
   expect(count()).toBe("0");
   expect(document.querySelector("[data-permission-actions]")).toBeNull();
   expect(calls).toHaveLength(1);
-  expect(calls[0]!.body).toMatchObject({ action: "permission", decision: "allow", requestId: "request-1", operationId: "permission:request-1:allow" });
+  expect(calls[0]!.body).toMatchObject({ action: "permission", decision: "allow", requestId: "request-1", requestBinding: "a".repeat(64), operationId: `permission_${"a".repeat(64)}_allow` });
   await act(async () => { held[0]!.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 })); });
   await settle();
   expect(count()).toBe("0");

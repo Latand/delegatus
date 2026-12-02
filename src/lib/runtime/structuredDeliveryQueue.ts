@@ -1,3 +1,4 @@
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNPROVEN } from "./answerBinding";
 import { createHash } from "node:crypto";
 import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts } from "@/lib/agentState/control";
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
@@ -348,6 +349,7 @@ interface ControlEffect {
   operationId: string;
   conversationId: string;
   kind: "answer" | "interrupt" | "kill";
+  requestBinding?: string;
   binding?: { engine?: import("./contracts").RuntimeSession["sessionKey"]["engine"]; sessionId: string; writerClaim: string };
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
   providerRecovery?: import("./contracts").RuntimeProviderRecoveryRef;
@@ -583,7 +585,8 @@ function controlEffect(effect: StructuredDeliveryEffect): ControlEffect | null {
   if (effect.kind === "runtime.answer") {
     const attentionId = typeof effect.payload.attentionId === "string" ? effect.payload.attentionId : "";
     if (!attentionId || !("resolution" in effect.payload)) return null;
-    return { operationId, conversationId, kind: "answer", attentionId, resolution: effect.payload.resolution, ...(binding ? { binding } : {}), eventSeq: effect.eventSeq };
+    const requestBinding = typeof effect.payload.requestBinding === "string" ? effect.payload.requestBinding : undefined;
+    return { operationId, conversationId, kind: "answer", attentionId, requestBinding, resolution: effect.payload.resolution, ...(binding ? { binding } : {}), eventSeq: effect.eventSeq };
   }
   if (effect.kind === "runtime.kill") {
     if (effect.payload.providerRecovery !== undefined && effect.payload.onlyIfIdle === undefined) return null;
@@ -4151,6 +4154,11 @@ export class StructuredDeliveryQueue {
       if (status === "queued") this.retrySoon();
       return { blocked: status === "queued", terminated: false };
     };
+    if (effect.kind === "answer" && !effect.requestBinding && !recovering) {
+      if (!ownsLane()) return { blocked: true, terminated: false };
+      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: ANSWER_REQUEST_UNPROVEN }, { fromStatuses: ["pending", "queued"] });
+      return { blocked: false, terminated: false };
+    }
     const host = this.resolveHost(effect.conversationId);
     if (!host) {
       /* Holding the control was right while a host might still come back to
@@ -4178,7 +4186,7 @@ export class StructuredDeliveryQueue {
        rule holds one step earlier: a state that could not be read authorises
        neither the control nor the `dead-host` requeue that would reissue it. */
     const assertOwner = this.captureHostOwner(effect.conversationId, host);
-    const request = effect.kind === "answer" ? host.agentAttentionRequest?.(effect.attentionId!) : undefined;
+    const sameRequest = () => !!effect.requestBinding && host.agentAttentionBinding?.(effect.attentionId!) === effect.requestBinding;
     const state = await this.readHealth(host);
     if (!state.readable) {
       this.retrySoon();
@@ -4213,10 +4221,9 @@ export class StructuredDeliveryQueue {
     }
     const verifyPendingTarget = recovering || writerChanged;
     const turnId = effect.turnId ?? (verifyPendingTarget ? durable?.turnId : health.turnId);
-    const pendingTarget = (facts: HostControlFacts) => effect.kind === "answer" ? !!request
+    const pendingTarget = (facts: HostControlFacts) => effect.kind === "answer" ? sameRequest()
       : !!turnId && facts.turnId === turnId && (facts.status === "active" || facts.status === "attention");
-    // Legacy effects may carry only their request or turn ID. Retain the host
-    // session and writer that proved the target pending across the requeue.
+    // Keep the session and writer that proved the original target pending across the requeue.
     const recoveryFence = recovering && writer.readable && writer.value
       ? CONTROL_RECOVERY_PREFIX + createHash("sha256").update(JSON.stringify([health.sessionKey, writer.value])).digest("hex")
       : null;
@@ -4238,7 +4245,7 @@ export class StructuredDeliveryQueue {
       return { blocked: true, terminated: false };
     }
     const deferControl = async (reason: string): Promise<ControlDrainResult> => {
-      // This executor committed the fence and has made no host call.
+      // This executor owns the fence and the pre-write check deferred dispatch.
       await this.transitionUnlessSettled(effect.operationId, "queued", { reason: recoveryFence ?? reason },
         { fromStatuses: ["delivering"] });
       this.retrySoon();
@@ -4261,13 +4268,15 @@ export class StructuredDeliveryQueue {
           || (effect.kind === "interrupt" && !pendingTarget(current)))))) {
         throw new StructuredSendRefusedError("stale-turn");
       }
-      if (effect.kind === "answer" && (writerChanged || host.agentAttentionRequest)
-        && (!request || request !== host.agentAttentionRequest?.(effect.attentionId!))) {
-        throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
-      }
       if (effect.kind === "answer") {
+        const beforeWrite = () => {
+          assertOwner();
+          if (!ownsLane()) throw new StructuredDispatchDeferredError("automatic-update-handoff");
+          if (!sameRequest()) throw new StructuredAnswerError(ANSWER_REQUEST_CHANGED, "unavailable");
+        };
+        beforeWrite();
         hostCallStarted = true;
-        await host.answer(effect.attentionId!, effect.resolution);
+        await host.answer(effect.attentionId!, effect.resolution, { operationId: effect.operationId, eventSeq: effect.eventSeq, beforeWrite });
         await this.transitionUnlessSettled(effect.operationId, "answered");
       } else {
         if (!turnId || (health.turnId && health.turnId !== turnId)) {
@@ -4281,7 +4290,7 @@ export class StructuredDeliveryQueue {
       return { blocked: false, terminated: false };
     } catch (error) {
       const reason = failureReason(error);
-      if (!hostCallStarted && error instanceof StructuredDispatchDeferredError) return deferControl(reason);
+      if (error instanceof StructuredDispatchDeferredError && (!hostCallStarted || effect.kind === "answer")) return deferControl(reason);
       if (recovering) {
         await this.transitionUnlessSettled(effect.operationId, "uncertain", { reason: unverified }, { fromStatuses: ["delivering"] });
         return { blocked: false, terminated: false };

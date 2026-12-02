@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { Database } from "bun:sqlite";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import { projectEngineHostEvent } from "./engineHostEvents";
+import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { afterAll, expect, test } from "bun:test";
 
 import { FIXTURE_SESSION } from "@/lib/agentState/testFixture";
@@ -88,6 +92,153 @@ async function waitFor(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+for (const tool of ["Bash", "AskUserQuestion", "ExitPlanMode"]) {
+  test.each(["unchanged", "before drain", "before write", "withdrawn", "restarted", "restarted with replacement", "restarted after dispatch", "legacy", "unidentified"])(
+    `queued ${tool} answer belongs to its provider tool use (%s)`, async scenario => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "queued-answer-"));
+      const filename = path.join(root, "runtime.sqlite");
+      const log = path.join(root, "responses");
+      const sessionId = FIXTURE_SESSION;
+      const conversationId = "answer-conversation";
+      const attentionId = "control-one";
+      const command = { kind: "answer" as const, conversationId, attentionId, operationId: "answer",
+        idempotencyKey: "answer", resolution: { behavior: "allow" } };
+      let journal = new RuntimeJournal(filename, { structuredHosts: true });
+      let child: ChildProcessWithoutNullStreams;
+      let host: ClaudeStreamBrokerHost | null = null;
+      let events: AsyncIterator<RuntimeEvent>;
+      // Drive the child's native output independently of the answer channel.
+      // It records which tool use owned the routing id when a response arrived.
+      const program = `
+        const fs = require("node:fs");
+        let current;
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const frame = JSON.parse(line);
+          if (frame.type === "control_response") {
+            fs.appendFileSync(process.argv.at(-1), JSON.stringify([current, frame.response]) + "\\n");
+            if (process.argv.includes("lose-confirmation")) process.exit(0);
+            console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: frame.response.request_id } }));
+          } else if (frame.emit) {
+            current = frame.emit.request?.tool_use_id;
+            console.log(JSON.stringify(frame.emit));
+          }
+        });`;
+      const start = async (resume: boolean) => {
+        const mode = scenario === "restarted after dispatch" && !resume ? "lose-confirmation" : "confirm";
+        const options = { cwd: root, sessionId, permissionMode: "default", readTranscript: () => [], requestTimeoutMs: 2000,
+          readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+          deliveryLedger: new FileClaudeDeliveryLedger(path.join(root, "deliveries")),
+          eventStore: new FileRuntimeEventStore(path.join(root, "events")),
+          spawnProcess: (_cmd: string, _args: string[], opts: SpawnOptionsWithoutStdio) => {
+            child = spawn(process.execPath, ["-e", program, mode, log], { ...opts, stdio: ["pipe", "pipe", "pipe"], detached: true });
+            return child;
+          } };
+        const opened = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+        events = opened.attach((await opened.health()).eventCursor)[Symbol.asyncIterator]();
+        journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+          conversationId, sessionKey: { engine: "claude", sessionId }, host: "hosted", hostKind: "claude-broker",
+          writerClaim: resume ? "writer:2" : "writer:1",
+        } });
+        return opened;
+      };
+      const raise = async (toolUseId?: string) => {
+        child.stdin.write(JSON.stringify({ emit: { type: "control_request", request_id: attentionId,
+          request: { subtype: "can_use_tool", tool_name: tool, input: {}, tool_use_id: toolUseId } } }) + "\n");
+        const event = await waitFor(events, event => event.kind === "attention", 2000);
+        journal.append(projectEngineHostEvent(conversationId, `claude:${sessionId}`, event)!);
+      };
+      const withdraw = async () => {
+        child.stdin.write(JSON.stringify({ emit: { type: "control_cancel_request", request_id: attentionId } }) + "\n");
+        const event = await waitFor(events, event => event.kind === "attention-resolved", 2000);
+        journal.append(projectEngineHostEvent(conversationId, `claude:${sessionId}`, event)!);
+      };
+      let writer = "writer:1";
+      const queue = new StructuredDeliveryQueue({
+        effects: async (kinds, afterEventSeq) => journal.effectBatch(100, kinds, afterEventSeq),
+        status: async id => journal.operationResult(id)?.receipt ?? null,
+        hostClaim: async () => writer,
+        currentHostClaim: () => writer,
+        currentHostSessionKey: () => ({ engine: "claude", sessionId }),
+        transition: async (id, status, details, options) => {
+          journal.transitionOperation(id, status, details, options);
+          if (status === "delivering" && scenario === "before write") { await withdraw(); await raise("tool-second"); }
+        },
+      }, () => host);
+      try {
+        host = await start(false);
+        await raise(scenario === "unidentified" ? undefined : "tool-first");
+        const admitted = journal.executeOperation(command);
+        if (scenario === "unidentified") {
+          expect(admitted.receipt).toMatchObject({ status: "rejected", reason: expect.stringContaining("identity") });
+        } else {
+          expect(admitted.receipt.status).toBe("pending");
+          expect(admitted.receipt.requestBinding).toMatch(/^[a-f0-9]{64}$/);
+          expect(journal.effectBatch(100, ["runtime.answer"])[0]?.payload.requestBinding).toBe(admitted.receipt.requestBinding);
+        }
+        if (scenario === "before drain" || scenario === "withdrawn") {
+          await withdraw();
+          const late = journal.executeOperation({ ...command, requestBinding: admitted.receipt.requestBinding,
+            operationId: "withdrawn-card", idempotencyKey: "withdrawn-card" });
+          expect(late.receipt.status).toBe("rejected");
+        }
+        if (scenario === "before drain") {
+          await raise("tool-second");
+          const stale = journal.executeOperation({ ...command, requestBinding: admitted.receipt.requestBinding,
+            operationId: "stale-card", idempotencyKey: "stale-card" });
+          expect(stale.receipt).toMatchObject({ status: "rejected", reason: expect.stringContaining("replaced") });
+        }
+        if (scenario === "restarted after dispatch") {
+          // The executor lost its confirmation and never settled the delivering receipt.
+          const effect = journal.effectBatch(100, ["runtime.answer"])[0]!;
+          journal.transitionOperation("answer", "delivering", { reason: "delivering-owner:previous@writer:1" });
+          await expect(host.answer(attentionId, command.resolution, {
+            operationId: command.operationId, eventSeq: effect.eventSeq,
+            beforeWrite: () => expect(host!.agentAttentionBinding(attentionId)).toBe(effect.payload.requestBinding),
+          })).rejects.toThrow();
+        }
+        if (scenario.startsWith("restarted")) {
+          await host.release();
+          journal.close();
+          journal = new RuntimeJournal(filename, { structuredHosts: true });
+          writer = "writer:2";
+          host = await start(true);
+          await raise(scenario === "restarted with replacement" ? "tool-second" : "tool-first");
+        }
+        if (scenario === "legacy") {
+          const db = new Database(filename);
+          try {
+            db.query("UPDATE outbox SET payload_json = json_remove(payload_json, '$.requestBinding') WHERE id = ?").run("effect:answer");
+            db.query("UPDATE operations SET receipt_json = json_remove(receipt_json, '$.requestBinding') WHERE operation_id = ?").run("answer");
+          } finally { db.close(); }
+        }
+        expect(journal.executeOperation(command).replayed).toBe(true);
+        await queue.drain();
+        const lost = scenario === "restarted after dispatch";
+        if (lost) await queue.drain(); // Revalidate the successor's claim after recovery requeues the control.
+        const delivered = scenario === "unchanged" || scenario === "restarted";
+        const receipt = journal.operationResult("answer")!.receipt;
+        expect(receipt.status).toBe(delivered ? "answered" : lost ? "uncertain" : scenario === "unidentified" ? "rejected" : "failed");
+        if (lost) expect(receipt.reason).toContain("unverified");
+        if (!delivered && !lost) expect(receipt.reason).toContain("Answer was not delivered");
+        expect(journal.executeOperation(command)).toMatchObject({ replayed: true, receipt });
+        await queue.drain();
+        expect(journal.effectBatch(100, ["runtime.answer"])).toEqual([]);
+        const writes = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+        expect(writes).toEqual(delivered || lost ? [["tool-first", { subtype: "success", request_id: attentionId,
+          response: { behavior: "allow", updatedInput: {} } }]] : []);
+        if (scenario.includes("replacement") || scenario.startsWith("before")) {
+          expect(journal.snapshot().attentions.find(row => row.id === attentionId)?.state).toBe("open");
+        }
+      } finally {
+        queue.retire();
+        await host?.release();
+        journal.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }, 15_000,
+  );
 }
 
 function containsText(event: RuntimeEvent, expected: string): boolean {

@@ -554,6 +554,6 @@ export function refreshRuntime(): Promise<boolean> {
   return getRuntimeBus().refresh();
 }
 
-export function answerRuntime(conversationId: string, attentionId: string, resolution: unknown, operationId: string): Promise<CommandResult> {
-  return postCommand("/api/runtime/answer", { conversationId, attentionId, resolution, operationId });
+export function answerRuntime(conversationId: string, attentionId: string, resolution: unknown, operationId: string, requestBinding?: string | null): Promise<CommandResult> {
+  return postCommand("/api/runtime/answer", { conversationId, attentionId, resolution, operationId, requestBinding });
 }

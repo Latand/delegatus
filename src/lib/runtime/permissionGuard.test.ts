@@ -346,6 +346,26 @@ test("a request the host already holds when the guard attaches is answered from 
   expect(answered).toEqual([["held", { behavior: "deny", message: `flagged\n${NO_APPROVER_LINE}` }]]);
 });
 
+test("a delayed permission event and adoption checkpoint cannot deny a replacement", async () => {
+  const calls: string[] = [];
+  const current = { tool_use_id: "second" };
+  const host = { agentAttentionBinding: () => "second", agentAttentionRequest: () => current,
+    answer: async (id: string) => { calls.push(id); } };
+  const guard = new PermissionRequestGuard({ attendance: () => "unattended", record: () => {}, now: () => NOW });
+  const event = { kind: "attention" as const, id: "route", method: "can_use_tool", seq: 1,
+    attention: { tool_name: "Bash", tool_use_id: "first" }, requestBinding: "first" };
+  guard.observe("claude:fixture", host, "conversation_fixture", event);
+  guard.adopt("claude:fixture", host, "conversation_fixture", { pendingPermissions: [{
+    id: event.id, tool: "Bash", command: null, reason: null, reasonType: null, since: new Date(NOW).toISOString(),
+    requestBinding: "first",
+  }] });
+  expect(calls).toEqual([]);
+  guard.observe("claude:fixture", host, "conversation_fixture", { ...event, seq: 2,
+    attention: { tool_name: "Bash", tool_use_id: "second" }, requestBinding: "second" });
+  await Promise.resolve();
+  expect(calls).toEqual(["route"]);
+});
+
 test("an attended timeout cannot deny a replacement request with the same id", async () => {
   const callbacks: Array<() => void> = [];
   const denied: string[] = [];

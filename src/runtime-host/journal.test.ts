@@ -2049,6 +2049,7 @@ test("answer and interrupt operations update projected attention and turn axes",
     kind: "attention",
     payload: {
       id: "attention-one",
+      requestBinding: "a".repeat(64),
       conversationId: "conv-one",
       kind: "question",
       state: "open",

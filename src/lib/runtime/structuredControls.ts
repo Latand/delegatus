@@ -1,3 +1,4 @@
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNPROVEN, claudeAnswerBinding } from "./answerBinding";
 import { checkpointControlFacts } from "@/lib/agentState/control";
 import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { fencePendingSends } from "./sendSettlement";
@@ -81,6 +82,7 @@ export interface StructuredControlRequest {
   /** `permission`: the request to answer; the oldest pending one when absent.
       `answer`: the transcript tool use of the question or plan answered. */
   requestId?: string;
+  requestBinding?: string | null;
   /** `answer` only: the resolution of the conversation's one pending native
       question or plan, built from the exact request the caller read
       (`nativeAnswerResolution`). */
@@ -176,10 +178,11 @@ async function answerPermissionRequest(
   }
   const attention = checkpointControlFacts(host);
   const pending = attention.attentionVerified ? host.pendingPermissions ?? [] : [];
-  const requestId = request.requestId
-    ? (pending.some((candidate) => candidate.id === request.requestId) ? request.requestId : null)
-    : pending[0]?.id ?? null;
-  if (!requestId) {
+  const selected = request.requestId ? pending.find(candidate => candidate.id === request.requestId) : pending[0];
+  if (selected && request.requestBinding !== undefined && request.requestBinding !== selected.requestBinding) {
+    return { status: 409, body: { error: request.requestBinding && selected.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
+  }
+  if (!selected) {
     return {
       status: 409,
       body: {
@@ -200,9 +203,13 @@ async function answerPermissionRequest(
       operationId,
       idempotencyKey: operationId,
       conversationId,
-      attentionId: requestId,
+      attentionId: selected.id,
+      requestBinding: selected.requestBinding ?? null,
       resolution: decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: OPERATOR_DENY_MESSAGE },
     });
+    if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {
+      return { status: 409, body: { error: result.receipt.reason ?? "Answer delivery could not be confirmed." } };
+    }
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {
       status: result.receipt.status === "delivered" || result.receipt.status === "answered" ? 200 : 202,
@@ -225,6 +232,7 @@ async function answerPermissionRequest(
 async function answerNativeRequest(
   request: StructuredControlRequest,
   conversationId: `conversation_${string}`,
+  sessionId: string,
   host: StructuredHostColumns,
   dependencies: { client?: RuntimeHostClient | null; operationId?: () => string; kick?: () => void },
 ): Promise<StructuredControlResult> {
@@ -252,8 +260,12 @@ async function answerNativeRequest(
       idempotencyKey: operationId,
       conversationId,
       attentionId: bound.id,
+      requestBinding: claudeAnswerBinding(sessionId, bound.id, bound.toolUseId) ?? null,
       resolution: request.resolution,
     });
+    if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {
+      return { status: 409, body: { error: result.receipt.reason ?? "Answer delivery could not be confirmed." } };
+    }
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {
       status: result.receipt.status === "delivered" || result.receipt.status === "answered" ? 200 : 202,
@@ -354,7 +366,7 @@ export async function dispatchStructuredControl(
     return await answerPermissionRequest(request, conversation.id, entry!.structuredHost!, dependencies);
   }
   if (request.action === "answer") {
-    return await answerNativeRequest(request, conversation.id, entry!.structuredHost!, dependencies);
+    return await answerNativeRequest(request, conversation.id, generation.id, entry!.structuredHost!, dependencies);
   }
 
   if (!STRUCTURED_CONTROL_ACTIONS.has(request.action)) {

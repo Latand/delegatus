@@ -2,6 +2,7 @@ import { createMediaTextStream } from "@/lib/externalRelay/mediaTextStream";
 import { redactMediaProjection, redactMediaText } from "@/lib/externalRelay/mediaPrivacy";
 import { isNonblockingCodexQuestion } from "./codexAttention";
 import { projectCodexAttentionActions } from "./codexAttentionActions";
+import { claudeAnswerBinding, codexAnswerBinding } from "./answerBinding";
 import { codexRequestDigest } from "./codexRequestReceipt";
 import { codexServerRequestKind } from "./codexServerRequests";
 import { RUNTIME_EVENT_PAYLOAD_LIMIT_BYTES, runtimeHostKindForEngine, type RuntimeAttentionKind, type RuntimeAttentionRequest, type RuntimeEngine, type RuntimeEventInput } from "./contracts";
@@ -531,8 +532,13 @@ export function projectEngineHostEvent(
      which would hold the session's attention set and block idle work. */
   if ((event.kind === "attention" || event.kind === "attention-resolved") && event.codexReceipt?.gateWait) return null;
   if (event.kind === "attention") {
+    if (event.answerDispatch) return null;
     const projected = attentionProjection(engine, event);
+    const requestBinding = engine === "codex" ? codexAnswerBinding(event.codexReceipt)
+      : engine === "claude" ? claudeAnswerBinding(hostKey.slice("claude:".length), event.id, record(event.attention).tool_use_id)
+      : event.requestBinding;
     const payload = {
+      ...(requestBinding ? { requestBinding } : {}),
       id: event.id,
       conversationId,
       kind: projected.kind,

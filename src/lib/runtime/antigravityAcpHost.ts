@@ -1,3 +1,5 @@
+import type { AnswerDispatch } from "./engineHost";
+import { acpAnswerBinding } from "./answerBinding";
 import type { Database } from "bun:sqlite";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
@@ -1019,7 +1021,7 @@ export class AntigravityAcpHost implements EngineHost {
   }
 
   private readonly pending = new Map<number, PendingRequest>();
-  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject }>();
+  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject; requestBinding: string }>();
   private readonly cancelledTurns = new Set<string>();
   private readonly failedInterrupts = new Map<string, number>();
   private readonly sentEntries = new Map<string, string>();
@@ -1942,7 +1944,7 @@ export class AntigravityAcpHost implements EngineHost {
     this.failedInterrupts.delete(running.turnId);
   }
 
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     const open = this.attentions.get(attentionRef);
     if (!open) throw new Error("Antigravity attention is not open");
     const optionId = typeof value === "string"
@@ -1962,6 +1964,7 @@ export class AntigravityAcpHost implements EngineHost {
     if (options.length > 0 && !options.some((option) => stringField(option, "optionId") === chosen)) {
       throw new Error("Antigravity permission answer names an option the request did not offer");
     }
+    dispatch?.beforeWrite();
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
@@ -2094,6 +2097,10 @@ export class AntigravityAcpHost implements EngineHost {
       this.running?.turnId ?? null, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity, endpoint: `stdio:${pid}` } : null };
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    return this.attentions.get(id)?.requestBinding;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -2434,12 +2441,14 @@ export class AntigravityAcpHost implements EngineHost {
         return;
       }
       const attentionId = `antigravity-permission:${String(id)}`;
-      this.attentions.set(attentionId, { rpcId: id, request: params });
       const toolCall = record(params.toolCall);
+      const requestBinding = acpAnswerBinding("antigravity", this.identity.sessionId, id, this.running.turnId, stringField(toolCall, "toolCallId"), this.cursor + 1);
+      this.attentions.set(attentionId, { rpcId: id, request: params, requestBinding });
       this.emit({
         kind: "attention",
         id: attentionId,
         method: "session/request_permission",
+        requestBinding,
         attention: {
           ...(stringField(toolCall, "title") ? { title: stringField(toolCall, "title") } : {}),
           ...(stringField(toolCall, "kind") ? { tool: stringField(toolCall, "kind") } : {}),

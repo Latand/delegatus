@@ -15,6 +15,8 @@ export interface CodexRequestIdentity {
 export interface CodexRequestReceipt {
   identity: CodexRequestIdentity;
   receivedAt: string;
+  /** First host event for this callback, retained across native replay. */
+  requestSeq?: number;
   requestDigest: string;
   protocolError?: string;
   /** Read-only recorded wait, bound to this callback's native generation/turn.
@@ -64,6 +66,7 @@ export function validCodexRequestReceipt(value: unknown): value is CodexRequestR
     && (typeof identity.requestId === "string" || Number.isSafeInteger(identity.requestId))
     && [identity.threadId, identity.turnId, identity.itemId, identity.approvalId].every(optionalId)
     && timestamp(receipt.receivedAt) && digest(receipt.requestDigest)
+    && (receipt.requestSeq === undefined || Number.isSafeInteger(receipt.requestSeq) && receipt.requestSeq > 0)
     && (receipt.protocolError === undefined || typeof receipt.protocolError === "string")
     && (receipt.gateWait === undefined || typeof receipt.gateWait === "object" && !!receipt.gateWait && !Array.isArray(receipt.gateWait) && (receipt.gateWait.runId === undefined || digest(receipt.gateWait.runId)) && identity.method === "item/tool/call"
       && (receipt.gateWait.result === undefined || !!receipt.dispatch && !!receipt.gateWait.result

@@ -332,6 +332,8 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
         ? { operationId: body.operationId.trim() }
         : {}),
       ...(explicitAction === "speed" ? { serviceTier: body.serviceTier } : {}),
+      ...(explicitAction === "permission" && body.requestBinding !== undefined
+        ? { requestBinding: typeof body.requestBinding === "string" ? body.requestBinding : null } : {}),
       ...(typeof body.decision === "string" ? { decision: body.decision } : {}),
       ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
       ...(explicitAction === "answer" && body.answer && typeof body.answer === "object" && !Array.isArray(body.answer)
