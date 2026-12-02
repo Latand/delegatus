@@ -66,8 +66,8 @@ if(resolveService('rules').effective!=='openrouter') throw Error('explicit provi
   } finally { if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; } }
   await chooseService("rules", "openai");
   delete process.env.OPENAI_API_KEY;
-  expect(resolveService("rules")).toMatchObject({ requested: "openai", effective: "openai", available: false, held: true });
-  expect(await selectRoleMemory(scopes, "receipt recovery")).toMatchObject({ selector: "bm25", reason: "jev-no-key,bm25" });
+  expect(resolveService("rules")).toMatchObject({ requested: "openai", effective: "openrouter", available: true, held: true });
+  expect(configuredRoleSelectionProvider().id).toBe("openrouter");
 });
 
 for (const provider of ["openai", "openrouter"] as const) test.each(["http", "shape", "timeout", "revoked"])(`${provider} %s falls back through its real endpoint`, async kind => {

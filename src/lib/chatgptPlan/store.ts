@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, lstatSync, openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -85,8 +85,32 @@ export class PlanStore {
     writeTextDurably(join(this.directory(), `${name}.json`), body);
   }
 
+  /** Small regular-file snapshot for the synchronous service settings API.
+   * Atomic replacement by the writer means readers never acquire its lock. */
+  credentialsSnapshot(): Credentials | undefined {
+    const directory = this.directory();
+    try {
+      const dir = lstatSync(directory);
+      if (!dir.isDirectory() || !hasOwner(dir.uid) || (dir.mode & 0o077)) throw new PlanError("credential_file");
+      const fd = openSync(join(directory, "credentials.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.nlink !== 1 || !hasOwner(stat.uid) || stat.size > MAX_BYTES || (stat.mode & 0o077)) throw new PlanError("credential_file");
+        const bytes = Buffer.alloc(stat.size + 1);
+        if (readSync(fd, bytes) !== stat.size) throw new PlanError("credential_file");
+        return this.decodeCredentials(JSON.parse(bytes.subarray(0, stat.size).toString("utf8")));
+      } finally { closeSync(fd); }
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw new PlanError("credential_file");
+    }
+  }
+
   async credentials(): Promise<Credentials | undefined> {
-    const value = await this.read("credentials");
+    return this.decodeCredentials(await this.read("credentials"));
+  }
+
+  private decodeCredentials(value: unknown): Credentials | undefined {
     if (value === undefined) return undefined;
     const row = object(value);
     const tokens = object(row?.tokens);

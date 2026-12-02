@@ -11,7 +11,7 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
  * installation and off until the operator turns it on: while it is on, the
  * last message of an agent's turn leaves the machine for the classifier.
  *
- * The OpenRouter key is read the way the Viewer reads its other provider keys
+ * The dedicated OpenRouter key editor uses the same lookup as the other provider keys
  * (`readElevenLabsApiKey`): the environment first, then a file in the config
  * directory, at the moment of the call. It is never logged, never returned by
  * a route. The operator can replace the file through Settings.

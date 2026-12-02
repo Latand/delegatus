@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { decideMemories, injectMemory } from "./injection";
 const entry = { id: "m_fixture", title: "Widget", summary: "Widget sockets need bounded retries.", body: "Use three attempts.", engine: "claude", kind: "project_fact", scope: "project", writtenAt: "2026-10-01" };
 const input = { prompt: "Fix widget sockets", origin: "operator", engine: "codex", project: "project-widget", conversation: "conversation-fixture", requestId: "turn-fixture", context: [] };
@@ -115,4 +115,19 @@ test("last-turn reasons distinguish every stop without exposing errors", async (
     expect(await injectMemory(input, { ...row.ports, reason: value => { reason = value; } })).toBe("");
     expect(reason).toBe(row.reason);
   }
+});
+
+test.each(["candidates", "decision"] as const)("hook cancellation at the deadline records a timeout during %s", async step => {
+  const clock = spyOn(performance, "now").mockReturnValue(0);
+  const controller = new AbortController();
+  const observations: string[] = [];
+  const expire = () => { clock.mockReturnValue(1500); controller.abort(); };
+  try {
+    expect(await injectMemory(input, { ...ports(), timeoutMs: 1500, signal: controller.signal,
+      candidates: () => { if (step === "candidates") expire(); return [entry]; },
+      decide: async () => { expire(); return { scores: {}, cost: 0 }; },
+      reason: (reason, phase) => observations.push(reason, phase),
+    })).toBe("");
+    expect(observations).toEqual(["timeout", step]);
+  } finally { clock.mockRestore(); }
 });

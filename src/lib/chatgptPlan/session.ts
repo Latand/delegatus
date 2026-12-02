@@ -57,6 +57,15 @@ export class PlanSession {
     }
   }
 
+  classifierModel(preferred: string): string | null {
+    if (isStagingMode() || this.signingOut || this.oauth.pending || !planConfigured() || !credentialStorageSupported()) return null;
+    try {
+      const row = this.store.credentialsSnapshot();
+      if (!row || row.pendingRotation || this.unavailable(row)) return null;
+      return !row.models || row.models.includes(preferred) ? preferred : row.models[0] ?? null;
+    } catch { return null; }
+  }
+
   async eligible(model: string): Promise<boolean> {
     if (isStagingMode() || this.signingOut || !planConfigured() || !credentialStorageSupported()) return false;
     try {
