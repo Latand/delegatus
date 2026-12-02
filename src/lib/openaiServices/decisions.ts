@@ -74,7 +74,7 @@ export async function decideWithPlan(body: Questions, signal: AbortSignal, autho
   const cancel = () => interrupted.reject(new JevError("timeout", "plan deadline expired"));
   signal.addEventListener("abort", cancel, { once: true });
   let reply;
-  try { reply = await Promise.race([chatgptPlan().respond(request, signal, authorize), interrupted.promise]); }
+  try { reply = await Promise.race([chatgptPlan().respond(request, signal, authorize, { scope: "classifier" }), interrupted.promise]); }
   catch (error) {
     if (signal.aborted) throw new JevError("timeout", "plan deadline expired");
     if (error instanceof PlanError && (error.rejected || !["interrupted", "stream_interrupted"].includes(error.reason))) {

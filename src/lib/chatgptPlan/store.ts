@@ -26,6 +26,8 @@ export type Credentials = {
   pendingGrantClientId?: string;
   pendingClientId?: string;
   planRestriction?: "not_eligible" | "request_invalid" | "policy_denied";
+  /** A classifier body the plan refused. Voice and other callers keep the plan. */
+  classifierRestriction?: "request_invalid";
 };
 
 const hasOwner = (uid: number) => !process.getuid || process.getuid() === uid;
@@ -124,6 +126,7 @@ export class PlanStore {
       || (row.pendingClientId !== undefined && !clientIdValid(row.pendingClientId))
       || (row.grantId !== undefined && !textField(row.grantId))
       || (row.planRestriction !== undefined && row.planRestriction !== "not_eligible" && row.planRestriction !== "request_invalid" && row.planRestriction !== "policy_denied")
+      || (row.classifierRestriction !== undefined && row.classifierRestriction !== "request_invalid")
       || (row.registrationMode !== undefined && row.registrationMode !== "dynamic")
       || (row.models !== undefined && (!Array.isArray(row.models) || row.models.length > 200 || !row.models.every(modelSlug)))
       || ["pendingRotation", "pendingRegistration", "signedOut"].some(key => row[key] !== undefined && row[key] !== true)

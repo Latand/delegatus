@@ -726,7 +726,7 @@ export class MemoryIndex {
   }
 
   /** Numeric installation-wide activity only; no prompt, key or memory text. */
-  recordInjectionActivity(event: "candidateBudget" | `timeout-${"preparation" | "candidates" | "decision"}` | "decisions" | "skipped" | "failed" | "noCandidates" | "noMatches" | "prepared", now = new Date()) {
+  recordInjectionActivity(event: "candidateBudget" | `timeout-${"arrival" | "preparation" | "candidates" | "decision"}` | "decisions" | "skipped" | "failed" | "noCandidates" | "noMatches" | "prepared", now = new Date()) {
     const month = now.toISOString().slice(0, 7), key = `${month}:${event}`;
     const pending = this.pendingActivity.get(key);
     this.pendingActivity.set(key, { month, event, count: (pending?.count ?? 0) + 1 });

@@ -226,7 +226,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a refresh that fails af
   expect(host.querySelector("[data-memory-numbers]")).not.toBeNull();
 });
 
-const TOLD = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
+const TOLD = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
 for (const lang of ["en", "uk"] as const) test(`${lang}: the status row says what happened to the last message, in words of its own for each outcome`, async () => {
   setLocale(lang);
   const said: string[] = [];

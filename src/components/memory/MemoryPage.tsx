@@ -153,7 +153,7 @@ const LINE = { menu: "text-ui leading-snug", sheet: "text-label leading-snug" } 
 const LAST_TURN: Partial<Record<MemoryTurnReason, MessageKey>> = {
   delivered: "memory.last.delivered", prepared: "memory.last.prepared", unconfirmed: "memory.last.unconfirmed",
   noCandidates: "memory.last.noCandidates", noMatches: "memory.last.noMatches",
-  timeout: "memory.last.timeout", candidateTimeout: "memory.last.candidateTimeout",
+  late: "memory.last.late", timeout: "memory.last.timeout", candidateTimeout: "memory.last.candidateTimeout",
   failed: "memory.last.failed", cancelled: "memory.last.cancelled", invalidTurn: "memory.last.invalidTurn",
   unprovenOrigin: "memory.last.unprovenOrigin", ledgerPending: "memory.last.ledgerPending", memorySource: "memory.last.memorySource",
 };

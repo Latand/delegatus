@@ -111,6 +111,7 @@ export const en = {
   "memory.last.unprovenOrigin": "Your last message went without memory: it could not be confirmed as yours.",
   "memory.last.invalidTurn": "Your last message went without memory: Delegatus could not read it.",
   "memory.last.cancelled": "Your last message went without memory: the check was cancelled.",
+  "memory.last.late": "Your last message went without memory: the memory check reached Delegatus too late, most likely because the machine was busy. The message itself was sent as usual.",
   "memory.last.timeout": "Your last message went without memory: picking it took too long.",
   "memory.last.candidateTimeout": "Your last message went without memory: searching for it took too long.",
   "memory.last.ledgerPending": "Your last message went without memory: an earlier delivery is still being confirmed.",

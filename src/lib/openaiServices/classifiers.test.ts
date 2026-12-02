@@ -8,6 +8,7 @@ import { loadOperatorAsks, mutateOperatorAsks } from "@/lib/asks/store";
 import { asksYouSettingView } from "@/lib/asks/view";
 import { PlanSession } from "@/lib/chatgptPlan/session";
 import { complete, now, planFixture, stream } from "@/lib/chatgptPlan/plan.fixture";
+import { LIVE_BACKEND_MODEL } from "@/lib/voiceCompanion/sessionConfig";
 import { validatePlanRequest } from "@/lib/chatgptPlan/responses";
 import { decideMemories, injectMemory } from "@/lib/memory/injection";
 import { memoryIndex } from "@/lib/memory/service";
@@ -27,7 +28,7 @@ let saved: Record<string, string | undefined>;
 let root: string;
 let prior: PlanSession | undefined;
 let plan: ReturnType<typeof planFixture>;
-let mode: "valid" | "limited" | "malformed" | "interrupted";
+let mode: "valid" | "limited" | "unsupported" | "malformed" | "interrupted";
 let bodies: Record<string, unknown>[];
 beforeEach(() => {
   saved = Object.fromEntries(variables.map(key => [key, process.env[key]]));
@@ -47,6 +48,7 @@ beforeEach(() => {
     validatePlanRequest(body);
     expect(body).toMatchObject({ store: false, stream: true, text: { format: { strict: true, type: "json_schema" } } });
     if (mode === "limited") return stream({ type: "response.failed", response: { error: { code: "subscription_sharing_usage_limit_exceeded" } } });
+    if (mode === "unsupported") return stream({ type: "response.failed", response: { error: { code: "subscription_sharing_unsupported_capability" } } });
     if (mode === "interrupted") return stream({ type: "response.output_text.delta", delta: "{}" });
     const scores = Object.fromEntries(body.text.format.schema.required.map((name: string) => [name, .91]));
     const text = JSON.stringify(mode === "valid" ? scores : { unexpected: 2 });
@@ -239,8 +241,36 @@ test("a paid memory refusal can use the plan on the same redacted candidates", a
   expect(costs).toEqual([.01, 0, 0, 0]);
 });
 
-test("a connected plan can use its visible model when the default is absent", async () => {
+test("a plan whose catalog lacks the classifier model is skipped and never receives a message", async () => {
   plan.seed({ models: ["catalog-fixture"] });
-  expect((await sweep(0)).result.classified).toBe(1);
-  expect(bodies[0].model).toBe("catalog-fixture");
+  expect(features.map(feature => classifierTarget(feature))).toEqual([null, null, null]);
+  const { calls, result } = await sweep(1);
+  expect(calls).toEqual([]);
+  expect(result.classified).toBe(0);
+  process.env.OPENROUTER_API_KEY = "4";
+  expect(classifierTarget("memory")).toEqual({ provider: "openrouter", apiKey: "4" });
+  expect((await sweep(1)).calls).toEqual(["openrouter"]);
+  expect(bodies).toHaveLength(0);
+  const memory = servicesView().features.find(row => row.feature === "memory")!;
+  expect(memory.options.find(row => row.id === "chatgpt-plan")).toEqual({ id: "chatgpt-plan", available: false });
+});
+
+test("a classifier body the plan refuses as unsupported leaves the plan to Voice", async () => {
+  availability(7); await chooseService("asks", "chatgpt-plan"); mode = "unsupported";
+  const { calls, result } = await sweep(1);
+  expect(calls).toEqual(["chatgpt-plan", "openai"]);
+  expect(result.classified).toBe(1);
+  expect(bodies).toHaveLength(1);
+  const stored = JSON.parse(fs.readFileSync(path.join(plan.directory, "credentials.json"), "utf8"));
+  expect(stored.planRestriction).toBeUndefined();
+  expect(stored.classifierRestriction).toBe("request_invalid");
+  // Voice reads the same record and keeps the plan, also after a restart.
+  for (const session of [globals.__delegatusChatGPTPlan!, new PlanSession(plan.store, plan.oidc, () => now)]) {
+    expect(await session.eligible(LIVE_BACKEND_MODEL)).toBe(true);
+    expect(await session.voiceBilling(LIVE_BACKEND_MODEL)).toBe("plan");
+    expect(session.classifierModel(CLASSIFIER_MODEL)).toBeNull();
+  }
+  // The classifiers stop sending that body to the plan and keep the saved choice.
+  expect(resolveService("asks")).toMatchObject({ requested: "chatgpt-plan", effective: "openai", held: true });
+  expect(features.map(feature => classifierTarget(feature)?.provider)).toEqual(["openai", "openai", "openai"]);
 });

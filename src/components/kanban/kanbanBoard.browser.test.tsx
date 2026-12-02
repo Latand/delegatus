@@ -53068,7 +53068,7 @@ describe("any key or sign-in", () => {
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
     const failures: string[] = [];
     const readings: { key: string; text: string }[] = [];
-    const LAST = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
+    const LAST = ["delivered", "prepared", "unconfirmed", "noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "cancelled", "invalidTurn", "unprovenOrigin", "ledgerPending", "memorySource"] as const;
     try {
       for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 820, 390] as const) {
         const phone = width === 390;

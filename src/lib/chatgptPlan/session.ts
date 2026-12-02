@@ -61,8 +61,9 @@ export class PlanSession {
     if (isStagingMode() || this.signingOut || this.oauth.pending || !planConfigured() || !credentialStorageSupported()) return null;
     try {
       const row = this.store.credentialsSnapshot();
-      if (!row || row.pendingRotation || this.unavailable(row)) return null;
-      return !row.models || row.models.includes(preferred) ? preferred : row.models[0] ?? null;
+      // Classifier thresholds and budgets belong to one model; another catalog model is never substituted.
+      if (!row || row.pendingRotation || row.classifierRestriction || this.unavailable(row, preferred)) return null;
+      return preferred;
     } catch { return null; }
   }
 
@@ -155,7 +156,9 @@ export class PlanSession {
     }
   }
 
-  async respond(body: Record<string, unknown> & { model: string }, signal: AbortSignal, owner: () => boolean) {
+  /** `scope: "classifier"` keeps a refused request body from disabling the plan for Voice. */
+  async respond(body: Record<string, unknown> & { model: string }, signal: AbortSignal, owner: () => boolean,
+    options: { scope?: "voice" | "classifier" } = {}) {
     if (!planConfigured() || !credentialStorageSupported()) throw new PlanError("plan_disabled");
     validatePlanRequest(body);
     if (!owner()) throw new PlanError("plan_disabled");
@@ -174,6 +177,10 @@ export class PlanSession {
           const current = await this.store.credentials();
           const currentIdentity = current?.grantId ?? (current && `${current.clientId}\0${current.subject ?? ""}`);
           if (current?.tokens && !current.signedOut && currentIdentity === grantIdentity) {
+            if (reason === "request_invalid" && options.scope === "classifier") {
+              this.store.write("credentials", { ...current, classifierRestriction: reason });
+              return;
+            }
             if (reason === "not_eligible" || reason === "request_invalid" || reason === "policy_denied") {
               this.store.write("credentials", { ...current, planRestriction: reason });
               return;

@@ -155,7 +155,11 @@ export async function offerForHook(request: Request, input: Record<string, unkno
     }
     if (origin !== "operator") { possibleOperator = false; return ""; }
     lastTurn.request = requestId;
-    if (!Number.isFinite(remaining) || performance.now() >= deadline) { reason = "timeout"; return ""; }
+    // The hook's 1.5 s window starts in the hook process. A request that reaches
+    // the Viewer after it ends was late on arrival; no memory work has started.
+    if (!Number.isFinite(remaining)) { reason = "invalidTurn"; return ""; }
+    if (remaining <= 0) { reason = "late"; return ""; }
+    if (performance.now() >= deadline) { reason = "timeout"; return ""; }
     if (request.signal.aborted) { reason = "cancelled"; return ""; }
     if (!viewerReleaseOwnsTraffic()) { reason = "notOwner"; return ""; }
     if (engineMemoryOff()) { reason = "memorySource"; return ""; }
@@ -199,8 +203,8 @@ export async function offerForHook(request: Request, input: Record<string, unkno
   } catch { outcome = "failed"; reason = "failed"; return ""; }
   finally {
     const recordedReason = reason as MemoryTurnReason;
-    if (possibleOperator && (recordedReason === "timeout" || recordedReason === "candidateTimeout")) {
-      try { memoryIndex().recordInjectionActivity(recordedReason === "candidateTimeout" ? "candidateBudget" : `timeout-${timeoutPhase}`); } catch { /* optional status */ }
+    if (possibleOperator && (recordedReason === "timeout" || recordedReason === "candidateTimeout" || recordedReason === "late")) {
+      try { memoryIndex().recordInjectionActivity(recordedReason === "candidateTimeout" ? "candidateBudget" : recordedReason === "late" ? "timeout-arrival" : `timeout-${timeoutPhase}`); } catch { /* optional status */ }
     }
     if (possibleOperator && recordedReason === "capped") {
       try { mutateOperatorAsks(file => { file.spend.capped++; }); } catch { /* optional accounting */ }

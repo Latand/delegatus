@@ -436,6 +436,14 @@ for (const mode of ["unproven authorship", "expired deadline", "agent delivery",
   globalThis.fetch = (() => { throw Error("No provider call expected"); }) as unknown as typeof fetch;
   expect(await prepareForHook(request, input)).toBe("");
   expect(memoryIndex().injectionActivity().skipped).toBe(mode === "agent delivery" || mode === "no capability" ? 0 : 1);
+  // A request that reaches the Viewer after the hook's own window is a late
+  // arrival: it has its own reason and step, and no preparation was charged.
+  const db = new Database(path.join(process.env.LLV_STATE_DIR!, "memory-index.sqlite"), { readonly: true });
+  try {
+    const steps = db.query<{ event: string; count: number }, []>("SELECT event, count FROM memory_injection_activity WHERE event LIKE 'timeout-%'").all();
+    expect(steps).toEqual(mode === "expired deadline" ? [{ event: "timeout-arrival", count: 1 }] : []);
+  } finally { db.close(); }
+  if (mode === "expired deadline") expect(memoryIndex().lastTurn(projectInfoFromCwd(root)!.project)).toBe("late");
 });
 
 for (const oldKey of ["directory", "local repository", "path", "alias", "unlinked deleted directory", "unlinked deleted path", "aliased deleted directory", "aliased deleted path"] as const) for (const sourceEngine of ["claude", "codex"] as const) test(`Claude seat operator hook selects ${sourceEngine} (${oldKey}) memories after a relay with old folder keys and no asks store`, async () => {
