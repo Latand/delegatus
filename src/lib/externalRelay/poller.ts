@@ -24,6 +24,7 @@ import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
 import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { cloneDirectory } from "./cloneDirectory";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
@@ -541,8 +542,11 @@ export function refreshRelayDescriptorFeatures(id: string, minIntervalMs = 0, op
 async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: boolean }): Promise<TargetRefreshOutcome> {
   const relay = readRelayStore().relays.find((item) => item.id === id);
   if (!relay) { descriptorRefreshes.delete(id); forcedDescriptorRefreshes.delete(id); return "gone"; }
+  const startedAt = Date.now();
+  let observed: Awaited<ReturnType<typeof discoverRelay>>["descriptor"] | undefined;
   try {
     const { descriptor } = await discoverRelay(relay.origin);
+    observed = descriptor;
     const features = descriptor.features ?? [];
     let changed = false;
     await updateRelayStoreAsync((store) => ({ ...store, relays: store.relays.map((item) => {
@@ -554,6 +558,9 @@ async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: 
   } catch {
     if (!options.quiet) noteRelayOutcome(id, "descriptor:unreachable");
     return "failed";
+  } finally {
+    try { await cloneDirectory().recordPublicationDescriptor(relay, startedAt, observed); }
+    catch { console.info('[relay clone-capabilities] {"outcome":"publication_cache_unavailable"}'); }
   }
 }
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;

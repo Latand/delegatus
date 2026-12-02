@@ -9,9 +9,11 @@ import type { ChatRow, TelegramBotStore } from "./store";
 import type { BotCallResult, BotTransport } from "./transport";
 import { cloneChatView, cloneSupportRefusal, cloneTransport, type ClonePostingPort } from "./clone";
 import { cloneSenderIdentity, type CloneRoute } from "@/lib/externalRelay/cloneDirectory";
+import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 
 export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
+  publicationKind?: ClonePublicationKind;
   beforeBot?: (bot: PostingBot) => Promise<void>;
   file?: (bot?: PostingBot) => void;
   senderId?: string;
@@ -333,6 +335,7 @@ export class BotSelector {
       const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id);
       const candidates: Array<{ bot: PostingBot; checked?: boolean; membership?: Membership | null }> = bots.map(bot => ({ bot }));
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
+        const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
         const route = authority?.cloneRoute === undefined
           ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage" }) : authority.cloneRoute;
         authorize(undefined, chat.chatId);
@@ -360,7 +363,7 @@ export class BotSelector {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }) };
+            }, publicationKind) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;
