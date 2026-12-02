@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
-import { LEGATUS_LOG_MAX_AGE_MS, legatusTaskForReviewSql } from "./legatusDecisionSchema";
+import { legatusTaskForReviewSql } from "./legatusDecisionSchema";
 import type { PrototypeDecision, PrototypeReviewRound } from "./types";
+import { legatusDecisionExtras, legatusLogCutoff } from "./legatusDecisionMarks";
 
 function database() {
   const file = statePath("state.sqlite");
@@ -46,7 +47,7 @@ export function readLegatusDecisions(limit: number, before?: { at: string; revie
   if (!db?.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_decision_log'").get()) return { decisions: [], nextBefore: null };
   const rows = db.query<LogRow, [string, string, string, number]>(`SELECT * FROM legatus_decision_log
     WHERE at >= ? AND (at, review_id) < (?, ?) ORDER BY at DESC, review_id DESC LIMIT ?`)
-    .all(new Date(now - LEGATUS_LOG_MAX_AGE_MS).toISOString(), before?.at ?? "\uffff", before?.reviewId ?? "", limit + 1);
+    .all(legatusLogCutoff(now), before?.at ?? "\uffff", before?.reviewId ?? "", limit + 1);
   const last = rows.length > limit ? rows[limit - 1] : null;
   const decisions = rows.slice(0, limit).map(row => {
     const author = JSON.parse(row.author) as Extract<PrototypeDecision["decidedBy"], { kind: "legatus" }>;
@@ -57,7 +58,7 @@ export function readLegatusDecisions(limit: number, before?: { at: string; revie
       return { questionId: question.id, question: question.text, labels: answer.options.map(index => question.options[index]!.label) };
     });
     return { id: row.review_id, reviewId: row.review_id, at: row.at, project: row.project, taskId: row.task_id, subject: row.subject,
-      decidedBy: author, chosen };
+      decidedBy: author, chosen, ...legatusDecisionExtras(row.review_id, author) };
   });
   return { decisions, nextBefore: last ? `${last.at}/${last.review_id}` : null };
 }

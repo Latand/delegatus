@@ -9,8 +9,10 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadTasksForList } from "@/lib/tasks/store";
-import { loadSeatRounds } from "./seatRounds";
-import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
+import { findSeatRound, loadSeatRounds } from "./seatRounds";
+import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
+import { formTimerView } from "./formDeadlines";
+import { legatusTimerSwitchOn, localLegatusSeat } from "./legatusSwitch";
 import { currentPrototypeSummary, prototypeDeliveryPhase, prototypeReviewSummary, prototypeRoundMetadata, prototypeRoundsSuperseded, prototypeWaitsOnOperator, seatRoundNotice } from "./model";
 export { prototypeReviewSummary, prototypeReviewNotices } from "./model";
 export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): PrototypeReviewSummary | undefined {
@@ -97,7 +99,7 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
   return stored.map(round => {
     const metadata = prototypeRoundMetadata(round);
     const publicRound = metadata.decision && round.decision
-      ? { ...metadata, decision: { ...metadata.decision, decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
+      ? { ...metadata, decision: { ...metadata.decision, author: decisionAuthor(round.decision.decidedBy), decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
         delivery: { ...metadata.decision.delivery, phase: prototypeDeliveryPhase(round.decision.delivery, now), ...(round.decision.delivery.settlement ? { settlement: round.decision.delivery.settlement } : {}), ...(round.decision.delivery.acknowledgement ? { acknowledgement: round.decision.delivery.acknowledgement } : {}) } } } : metadata;
     const mediaView = (media: PrototypeMediaView) => {
       const image = media.mime.startsWith("image/");
@@ -110,6 +112,24 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
     return { ...publicRound, variants: publicRound.variants.map(v => ({ ...v, frames: v.frames.map(({ image,original,...frame }) => ({ ...frame, image: mediaView(image), ...(original ? { original: mediaView(original) } : {}) })),
       videos: v.videos.map(video => ({ ...video, media: mediaView(video.media) })) })) };
   });
+}
+
+/** Who decided, as the column draws it; a record from before authors existed is the operator's. */
+export function decisionAuthor(decidedBy: PrototypeDecision["decidedBy"]): PrototypeDecisionAuthor {
+  return decidedBy?.kind === "legatus" ? "legatus" : decidedBy?.kind === "agent" ? "seat" : "operator";
+}
+
+/** Timer views use the same dismissals as the round list and the selected round. */
+function timerEnvironment(index = prototypeDismissals()) {
+  const switchOn = legatusTimerSwitchOn();
+  return { switchOn, legatus: switchOn && !!localLegatusSeat(),
+    hidden: (reviewId: string, taskId: string | null) => index.get(`prototype:${reviewId}`)?.taskId === taskId };
+}
+function withTimer<T extends PrototypeRoundRead>(view: T, round: PrototypeReviewRound | undefined, task: BoardTask | null,
+  environment: ReturnType<typeof timerEnvironment>): T & { timer?: OperatorDecisionView["timer"] } {
+  if (!round || round.decision || view.decision) return view;
+  const timer = formTimerView(round, task, undefined, environment);
+  return timer ? { ...view, timer } : view;
 }
 
 /** The seat's own rounds of a project, read as a task's review is read. Every
@@ -149,6 +169,7 @@ export function operatorDecisionsAcross(allows: (project: string) => boolean, ta
 
 function decisionsWhere(allows: (project: string) => boolean, tasks: readonly BoardTask[], seatRounds: readonly PrototypeReviewRound[],
   index: ReturnType<typeof prototypeDismissals>): OperatorDecisionView[] {
+  const environment = timerEnvironment(index);
   const now = Date.now();
   const fromTasks = tasks.filter(task => allows(canonicalProject(task.project)) && !runsElsewhere(task)).flatMap(task => {
     const rounds = task.prototypeReviews ?? [];
@@ -157,25 +178,28 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
     const read = readPrototypeReviews(task, index);
     const project = canonicalProject(task.project);
     return read.rounds.filter(round => !round.hidden && (round.id === read.waitingReviewId && prototypeWaitsOnOperator(read.summary, task) || round.decision?.delivery.phase === "attention"))
-      .map(round => ({ ...round, project, taskTitle: firstLineTitle(task.text) }));
+      .map(round => withTimer({ ...round, project, taskTitle: firstLineTitle(task.text) }, rounds.find(held => held.id === round.id), task, environment));
   });
-  const fromSeat = localRoundViews(seatRounds.filter(round => {
+  const visibleSeatRounds = seatRounds.filter(round => {
     if (!allows(canonicalProject(round.project))) return false;
     const activeNativeApproval = isActiveNativeApproval(round);
     return (!index.has(`prototype:${round.id}`) || activeNativeApproval) && (!round.decision
       || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention" || activeNativeApproval);
-  }), null).map(round => ({ ...round, project: canonicalProject(round.project) }));
+  });
+  const fromSeat = localRoundViews(visibleSeatRounds, null).map((round, i) =>
+    withTimer({ ...round, project: canonicalProject(round.project) }, visibleSeatRounds[i], null, environment));
   return [...fromTasks, ...fromSeat].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 /** One round of a project by its id, open or answered: a seat's own or a task's. */
-export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index?: ReadonlyMap<string, AttentionDismissalV1>): OperatorDecisionView | null {
+export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
   const key = canonicalProject(project);
   const seat = loadSeatRounds(key).find(round => round.id === reviewId);
-  if (seat) return localRoundViews([seat], null)[0]!;
+  if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));
   const task = tasks.find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(round => round.id === reviewId));
   const round = task ? readPrototypeReviews(task, index).rounds.find(entry => entry.id === reviewId) : undefined;
-  return round && task ? { ...round, taskTitle: firstLineTitle(task.text) } : null;
+  return round && task ? withTimer({ ...round, taskTitle: firstLineTitle(task.text) },
+    round.supersededBy || round.hidden ? undefined : task.prototypeReviews?.find(held => held.id === reviewId), task, timerEnvironment(index)) : null;
 }
 
 /** The seat's waiting forms and undelivered answers, beside the tasks' rounds. */
@@ -187,6 +211,22 @@ export function seatDecisionNotices(project?: string): PrototypeReviewNotice[] {
       return { ...seatRoundNotice({ ...round, project }), ...(round.decision ? { undelivered: true as const } : {}) };
     }); }
   catch { return []; /* The board read never fails on the seat's questions; the column says so on its own read. */ }
+}
+
+/** Waiting notices with their timer's state and deadline, for counts and
+    order. Rounds held by another installation carry none. */
+export function withNoticeTimers(notices: readonly PrototypeReviewNotice[], tasks: readonly BoardTask[] = []): PrototypeReviewNotice[] {
+  if (!notices.some(notice => !notice.undelivered && !notice.timer)) return [...notices];
+  const environment = timerEnvironment();
+  const byTask = new Map(tasks.map(task => [task.id, task]));
+  return notices.map(notice => {
+    if (notice.undelivered || notice.timer) return notice;
+    const task = notice.taskId === null ? null : byTask.get(notice.taskId) ?? null;
+    const round = notice.taskId === null ? findSeatRound(notice.reviewId) : task?.prototypeReviews?.find(held => held.id === notice.reviewId);
+    const view = round ? formTimerView(round, task, undefined, environment) : undefined;
+    if (!view) return notice;
+    return { ...notice, timer: view.state === "operator-only" ? { state: "operator-only" as const } : { state: view.state, at: view.at } };
+  });
 }
 
 /** A withdrawn form cannot hide an access grant whose explicit revocation
