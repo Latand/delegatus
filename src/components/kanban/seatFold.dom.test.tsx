@@ -406,6 +406,57 @@ test("a height dragged before the taller default is dropped; one dragged since i
   expect(section(kept).style.getPropertyValue("--seat-h")).toBe("420px");
 });
 
+test("the height grip announces its floor, the window's stop and the height it sets, and its arrows reach past the window", async () => {
+  /* Never dragged: the default, three quarters of the 900 px window; the stop is one and a half windows. */
+  const fresh = mountSeat();
+  await settle();
+  const grip = fresh.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip.getAttribute("aria-valuemin")).toBe("160");
+  expect(grip.getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip.getAttribute("aria-valuenow")).toBe("675");
+  expect(section(fresh).style.getPropertyValue("--seat-h")).toBe("");
+
+  /* A height near the stop steps over the old 75% stop and ends at the new one. */
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1320, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const tall = mountSeat();
+  await settle();
+  const tallGrip = tall.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1320");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  expect(section(tall).style.getPropertyValue("--seat-h")).toBe("1350px");
+  expect(tallGrip.getAttribute("aria-valuenow")).toBe("1350");
+  keyOn(tallGrip, "ArrowDown");
+  await settle();
+  expect(stored().height).toBe(1350);
+  keyOn(tallGrip, "ArrowUp");
+  await settle();
+  expect(stored().height).toBe(1310);
+});
+
+test("a tall height kept from a larger window announces this window's stop and stays stored for when the window grows", async () => {
+  dom.localStorage.setItem(SEAT_STORAGE_KEY, JSON.stringify({ height: 1300, collapsed: {}, placement: "top", width: null, heightV: SEAT_HEIGHT_VERSION }));
+  const host = mountSeat();
+  await settle();
+  const grip = () => host.querySelector('[data-seat-grip=""]') as HTMLElement;
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+  try {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 820 }));
+    await settle();
+    expect(grip().getAttribute("aria-valuemax")).toBe("1230");
+    expect(grip().getAttribute("aria-valuenow")).toBe("1230");
+    /* The stored height is untouched; the stylesheet draws it at this window's stop. */
+    expect(stored().height).toBe(1300);
+    expect(section(host).style.getPropertyValue("--seat-h")).toBe("1300px");
+  } finally {
+    flushSync(() => dom.happyDOM.setViewport({ width: 1440, height: 900 }));
+  }
+  await settle();
+  expect(grip().getAttribute("aria-valuemax")).toBe("1350");
+  expect(grip().getAttribute("aria-valuenow")).toBe("1300");
+});
+
 /* `currentTask` is the answer's own account of the live seat's notes task: its
    id, its title and whether it holds notes. Null stands for a seat whose launch
    minted no task at all. */

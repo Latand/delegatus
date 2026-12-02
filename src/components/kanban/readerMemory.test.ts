@@ -4,7 +4,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import { assignmentRefFor } from "./kanbanAssignments";
-import { clampSeatHeight, seatCollapsed, SEAT_MIN_HEIGHT } from "./kanbanSeatStore";
+import { clampSeatHeight, seatCollapsed, seatMaxHeight, SEAT_MIN_HEIGHT } from "./kanbanSeatStore";
 import { closeReader, foldReader, followPaths, openReader, parseReaders, READER_STORAGE_PREFIX, ReaderMemory } from "./readerMemory";
 
 /* Pure pieces of the K3 slice (#1695): what a device remembers about its open
@@ -61,11 +61,16 @@ test("the remembered list survives a reload, keeps every identity it holds, and 
   expect(parseReaders(JSON.stringify([{ key: 7 }, { key: "conversation_a", path: "/a.jsonl" }, { key: "conversation_a", path: "/again.jsonl" }]))).toEqual([{ key: "conversation_a", path: "/a.jsonl", folded: false }]);
 });
 
-test("the seat is dragged between its floor and three quarters of the window, and starts collapsed only in a short window the operator never set", () => {
+test("the seat is dragged between its floor and one and a half windows, and starts collapsed only in a short window the operator never set", () => {
   expect(SEAT_MIN_HEIGHT).toBe(160);
   expect(clampSeatHeight(40, 900)).toBe(160);
-  expect(clampSeatHeight(2000, 900)).toBe(675);
+  /* Twice the stop of 75% the grip had before 2026-12-02. */
+  expect(seatMaxHeight(900)).toBe(1350);
+  expect(clampSeatHeight(2000, 900)).toBe(1350);
+  expect(clampSeatHeight(1000, 900)).toBe(1000);
+  expect(clampSeatHeight(1000, 600)).toBe(900);
   expect(clampSeatHeight(333.4, 900)).toBe(333);
+  expect(seatMaxHeight(80)).toBe(160);
   const record = { height: null, collapsed: { chosen: false } };
   expect(seatCollapsed(record, "fresh", 760)).toBe(true);
   expect(seatCollapsed(record, "fresh", 900)).toBe(false);

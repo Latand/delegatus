@@ -11552,6 +11552,313 @@ describe("#1731 the seat anchors the board", () => {
   }, 600_000);
 });
 
+describe("the seat dragged past the window's lower edge", () => {
+  /*
+   * The operator (2026-12-02) asked for the orchestrator's and Legatus's seat
+   * to open about twice as tall, «раза в 2», past the window's lower edge.
+   * The grip's stop is one and a half windows (`seatMaxHeight`), and one drag
+   * carries the page: while the pointer stands at the page's lower or upper
+   * edge the page scrolls and the seat keeps growing or shrinking.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "past the window's lower edge"
+   *
+   * At 1440×900, uk, light and dark, on the project's board
+   * (`issue1695Evidence.fixture.tsx?scenario=agent-report`, a long report in
+   * the seat) and on Legatus's screen (`needsYouPanel.fixture.tsx?legatus=normal&scenario=forms&forms=2&chat=long`).
+   * Each run reads the seat and its conversation's scrollport at the default,
+   * which was the grip's old stop, then drags the grip to the window's lower
+   * edge with the mouse and holds it there; reads where the grip is against
+   * the pointer while the page scrolls; reloads; draws the seat in an 820 px
+   * window and again at 900; wheels from beside the conversation down to what
+   * is under the seat and takes the return strip back; and drags the grip up
+   * against the page's upper edge. Frames and `readings.json` go to
+   * `$LLV_EVIDENCE_DIR/seat-height/` (else `.artifacts/seat-height/`).
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-height");
+  const VIEWPORT = { width: 1440, height: 900 } as const;
+  /* The pointer at the window's lower edge: inside the window, in the page's edge band. */
+  const LOWER = VIEWPORT.height - 4;
+  const STOP = Math.round(VIEWPORT.height * 1.5);
+  const DEFAULT = Math.round(VIEWPORT.height * 0.75);
+
+  type Surface = { name: "board" | "legatus"; seat: string; below: string };
+  const SURFACES: Surface[] = [
+    { name: "board", seat: "[data-kanban-seat]:not([data-legatus-seat])", below: ".kb .board-frame" },
+    { name: "legatus", seat: "[data-legatus-seat]", below: "[data-legatus-grid-column]" },
+  ];
+
+  const read = (page: Page, surface: Surface) => page.evaluate(({ seatSelector, belowSelector }) => {
+    const seat = document.querySelector<HTMLElement>(seatSelector);
+    if (!seat?.parentElement) throw new Error(`no seat at ${seatSelector}`);
+    const scroller = seat.parentElement;
+    const feed = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] [data-log-feed-scroller]");
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]');
+    const head = seat.querySelector<HTMLElement>(".seat-head");
+    const form = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] form");
+    const below = document.querySelector<HTMLElement>(belowSelector);
+    const missing = Object.entries({ feed, grip, head, form, below }).filter(([, element]) => !element).map(([name]) => name);
+    if (!feed || !grip || !head || !form || !below) throw new Error(`missing from the seat or its page: ${missing.join(", ")} (seat ${seat.className}, collapsed ${seat.getAttribute("data-collapsed")}, stored ${localStorage.getItem("llv:kanban-seat:v2")}, window ${innerHeight})`);
+    const box = seat.getBoundingClientRect();
+    const view = scroller.getBoundingClientRect();
+    const feedBox = feed.getBoundingClientRect();
+    const gripBox = grip.getBoundingClientRect();
+    const number = (value: string | null) => (value === null ? null : Number(value));
+    return {
+      height: Math.round(box.height),
+      top: Math.round(box.top),
+      setHeight: parseFloat(seat.style.getPropertyValue("--seat-h")) || null,
+      stored: (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as { height?: number | null }).height ?? null,
+      scrollTop: Math.round(scroller.scrollTop),
+      maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight),
+      pageTop: Math.round(view.top),
+      pageBottom: Math.round(view.bottom),
+      /* The conversation's scrollport: what it shows at once. */
+      feedHeight: Math.round(feed.clientHeight),
+      feedInWindow: Math.round(Math.max(0, Math.min(feedBox.bottom, view.bottom) - Math.max(feedBox.top, view.top))),
+      gripY: Math.round(gripBox.top + gripBox.height / 2),
+      aria: { min: number(grip.getAttribute("aria-valuemin")), max: number(grip.getAttribute("aria-valuemax")), now: number(grip.getAttribute("aria-valuenow")) },
+      headInView: head.getBoundingClientRect().bottom > view.top + 32 && head.getBoundingClientRect().top < view.bottom,
+      formInView: form.getBoundingClientRect().top >= view.top && form.getBoundingClientRect().bottom <= view.bottom,
+      belowTop: Math.round(below.getBoundingClientRect().top),
+      returnShown: Boolean(scroller.querySelector(":scope > [data-seat-return][data-shown]")),
+      seatLeft: Math.round(box.left),
+      pageLeft: Math.round(view.left),
+      feedCentre: { x: Math.round(feedBox.left + feedBox.width / 2), y: Math.round(Math.max(feedBox.top, view.top) + 120) },
+    };
+  }, { seatSelector: surface.seat, belowSelector: surface.below });
+
+  const settled = async (page: Page, surface: Surface) => {
+    await page.waitForFunction((selector) => !(document.querySelector(selector)?.getAnimations() ?? []).some((animation) => animation instanceof CSSTransition), surface.seat, { timeout: 10_000 });
+    await page.waitForTimeout(150);
+    return read(page, surface);
+  };
+
+  async function open(page: Page, surface: Surface) {
+    if (surface.name === "board") {
+      await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
+    } else {
+      await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+      await page.waitForTimeout(400);
+      const toast = page.locator("[data-attention-toast-dismiss]");
+      if (await toast.count()) await toast.first().click();
+      await page.click("[data-attention-count]");
+    }
+    await page.waitForSelector(surface.seat, { timeout: 20_000 });
+    /* The board's fixture starts its seat folded: it is opened as a person opens it. */
+    if (await page.locator(`${surface.seat}[data-collapsed="1"]`).count()) await page.click(`${surface.seat} [data-seat-collapse]`);
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] textarea`, { state: "attached", timeout: 20_000 });
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] [data-log-feed-scroller]`, { state: "attached", timeout: 20_000 });
+    await page.waitForTimeout(800);
+    const toast = page.locator("[data-attention-toast-dismiss]");
+    if (await toast.count()) await toast.first().click();
+    await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+    return settled(page, surface);
+  }
+
+  type Frame = { height: number; scrollTop: number; maxScroll: number; gripY: number; pointer: number };
+  /** Records the seat on every frame from now until `stopTrace`. */
+  const startTrace = (page: Page, surface: Surface) => page.evaluate((selector) => {
+    const seat = document.querySelector<HTMLElement>(selector)!;
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]')!;
+    const trace: Frame[] = [];
+    let pointer = Number.NaN;
+    document.addEventListener("pointermove", (event) => { pointer = event.clientY; }, { capture: true });
+    const record = () => {
+      const box = grip.getBoundingClientRect();
+      const scroller = seat.parentElement!;
+      trace.push({ height: Math.round(seat.getBoundingClientRect().height), scrollTop: Math.round(scroller.scrollTop), maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight), gripY: Math.round(box.top + box.height / 2), pointer: Math.round(pointer) });
+      (window as unknown as { seatTraceFrame: number }).seatTraceFrame = requestAnimationFrame(record);
+    };
+    (window as unknown as { seatTrace: Frame[] }).seatTrace = trace;
+    record();
+  }, surface.seat);
+  const stopTrace = (page: Page) => page.evaluate(() => {
+    const scope = window as unknown as { seatTrace: Frame[]; seatTraceFrame: number };
+    cancelAnimationFrame(scope.seatTraceFrame);
+    return scope.seatTrace;
+  });
+
+  /** Holds the pointer where it is until the seat and the page have stood still for half a second. */
+  async function hold(page: Page, surface: Surface) {
+    let still = 0;
+    let last: { height: number; scrollTop: number } | null = null;
+    for (let tick = 0; tick < 150 && still < 6; tick++) {
+      await page.waitForTimeout(80);
+      const now = await read(page, surface);
+      still = last && last.height === now.height && last.scrollTop === now.scrollTop ? still + 1 : 0;
+      last = { height: now.height, scrollTop: now.scrollTop };
+    }
+  }
+
+  /**
+   * The frames in which the page scrolled while the grip was held, and the ones
+   * among them where the grip was not where the page allows it: under the
+   * pointer, or, with the page at its end and the pointer above what the page
+   * can show of the seat, as close under the pointer as the page's end puts it.
+   * A seat at either stop is where it may be.
+   */
+  const scrolledFrames = (trace: Frame[], direction: 1 | -1) => {
+    const moving = trace.filter((frame, index) => index > 0 && direction * (frame.scrollTop - trace[index - 1]!.scrollTop) > 0 && Number.isFinite(frame.pointer));
+    const astray = moving.filter((frame) => frame.height > 161 && frame.height < STOP - 1 && Math.abs(frame.gripY - frame.pointer) > 4
+      && !(direction === -1 && frame.scrollTop >= frame.maxScroll - 1 && frame.gripY > frame.pointer));
+    return { frames: moving.length, drift: Math.max(0, ...moving.map((frame) => Math.abs(frame.gripY - frame.pointer))), astray, first: trace[0], last: trace[trace.length - 1] };
+  };
+
+  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(OUT, `${name}.png`) });
+
+  browserTest("one drag takes the seat past the window's lower edge and back, on the project's board and on Legatus's screen", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const work = path.resolve(".artifacts/seat-height-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    const boardServer = await serveEvidenceFixture(path.join(work, "board"));
+    const legatusServer = await serveEvidenceFixture(path.join(work, "legatus"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}`;
+        /* `LLV_SEAT_HEIGHT_ONLY` narrows a run to the labels holding one of its comma-separated terms. */
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, VIEWPORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          /* 1. Never dragged: the default, which was the grip's stop until now. */
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-default`);
+          if (before.setHeight !== null || before.height < DEFAULT - 1) fail(`the seat nobody dragged is set to ${before.setHeight}, drawn ${before.height}, not the default ${DEFAULT}`);
+          if (before.aria.min !== 160 || before.aria.max !== STOP || before.aria.now !== DEFAULT) fail(`the grip announces ${JSON.stringify(before.aria)}`);
+
+          /* 2. One drag down to the window's lower edge, held there. */
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, LOWER, { steps: 12 });
+          await hold(page, surface);
+          const down = scrolledFrames(await stopTrace(page), 1);
+          /* Past the edge, out of the window: the seat stays at its stop. */
+          await page.mouse.move(x, VIEWPORT.height + 40, { steps: 4 });
+          await hold(page, surface);
+          const past = await read(page, surface);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          if (down.frames < 5) fail(`the page did not scroll along with the grip (${JSON.stringify(down)})`);
+          if (down.astray.length) fail(`while the page scrolled the grip left the pointer: ${JSON.stringify(down.astray.slice(0, 4))}`);
+          if (past.height !== dragged.height || past.setHeight !== STOP) fail(`past the window's edge the seat left its stop: ${past.setHeight}`);
+          if (dragged.setHeight !== STOP || dragged.stored !== STOP || Math.abs(dragged.height - STOP) > 1) fail(`dragged to the edge the seat is set ${dragged.setHeight}, stored ${dragged.stored}, drawn ${dragged.height}, not the stop ${STOP}`);
+          if (dragged.aria.now !== STOP) fail(`the grip announces ${dragged.aria.now} at the stop`);
+          if (Math.abs(dragged.gripY - LOWER) > 10) fail(`after the drag the grip is at ${dragged.gripY}, the pointer was at ${LOWER}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`the conversation shows ${dragged.feedHeight}px, not twice the ${before.feedHeight}px it showed at the old stop`);
+          if (!dragged.formInView) fail("after the drag the composer is not in view");
+          if (!dragged.returnShown) fail("the head is out of view and the return strip is not shown");
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const top = await settled(page, surface);
+          await shot(page, `${label}-3-tall-from-top`);
+
+          /* 3. Reload: the height, the grip's values and where the page starts.
+             The Viewer rewrites the address once Legatus's screen opens, which
+             drops the fixture's own query, so that page is loaded again from
+             its fixture address: the same storage, a new document. */
+          const address = page.url();
+          if (surface.name === "board") await page.reload();
+          else await page.goto(url);
+          const reloaded = await open(page, surface);
+          await shot(page, `${label}-4-reloaded`);
+          if (reloaded.setHeight !== STOP || Math.abs(reloaded.height - STOP) > 1) fail(`after a reload the seat is set ${reloaded.setHeight}, drawn ${reloaded.height}`);
+          if (reloaded.aria.now !== STOP) fail(`after a reload the grip announces ${reloaded.aria.now}`);
+
+          /* 4. A smaller window draws its own stop; the larger height returns with the window.
+             820 px stays above the 800 px under which a seat nobody folded or opened starts folded. */
+          await page.setViewportSize({ width: VIEWPORT.width, height: 820 });
+          const small = await settled(page, surface);
+          await shot(page, `${label}-5-window-820`);
+          await page.setViewportSize(VIEWPORT);
+          const grown = await settled(page, surface);
+          if (Math.abs(small.height - 1230) > 1 || small.aria.max !== 1230 || small.aria.now !== 1230 || small.stored !== STOP) fail(`in an 820 px window the seat is ${small.height}, announced ${JSON.stringify(small.aria)}, stored ${small.stored}`);
+          if (Math.abs(grown.height - STOP) > 1 || grown.aria.now !== STOP) fail(`back at 900 px the seat is ${grown.height}, announced ${grown.aria.now}`);
+
+          /* 5. The wheel: over the conversation it stays in the conversation, as
+             it did; beside it, it takes the page down to what is under the seat;
+             the return strip brings the page back. */
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const atTop = await settled(page, surface);
+          await page.mouse.move(atTop.feedCentre.x, atTop.feedCentre.y);
+          for (let notch = 0; notch < 3; notch++) { await page.mouse.wheel(0, 240); await page.waitForTimeout(120); }
+          const overFeed = await read(page, surface);
+          if (overFeed.scrollTop !== atTop.scrollTop) fail(`the wheel over the conversation moved the page ${atTop.scrollTop} → ${overFeed.scrollTop}`);
+          const gapX = Math.round((atTop.pageLeft + atTop.seatLeft) / 2);
+          const beside = await page.evaluate(({ x, y, selector }) => !document.querySelector(selector)!.contains(document.elementFromPoint(x, y)), { x: gapX, y: 500, selector: surface.seat });
+          if (!beside) fail(`x ${gapX} is over the seat, not beside it`);
+          await page.mouse.move(gapX, 500);
+          let wheels = 0;
+          for (; wheels < 20; wheels++) {
+            const now = await read(page, surface);
+            if (now.belowTop < VIEWPORT.height - 200 || now.scrollTop >= now.maxScroll - 1) break;
+            await page.mouse.wheel(0, 240);
+            await page.waitForTimeout(120);
+          }
+          const atBelow = await read(page, surface);
+          await shot(page, `${label}-6-wheel-to-below`);
+          /* Under Legatus's seat the orchestrators are a short list: the page's end shows it whole. */
+          if (atBelow.belowTop >= VIEWPORT.height - 200 && atBelow.scrollTop < atBelow.maxScroll - 1) fail(`the wheel beside the seat did not reach what is under it (top ${atBelow.belowTop}, page ${atBelow.scrollTop} of ${atBelow.maxScroll})`);
+          if (!atBelow.returnShown) fail("scrolled below the seat, the return strip is not shown");
+          await page.click(".kb-page > [data-seat-return][data-shown] > button");
+          await page.waitForFunction((selector) => document.querySelector(selector)!.parentElement!.scrollTop === 0, surface.seat, { timeout: 5_000 });
+          const returned = await settled(page, surface);
+          if (!returned.headInView) fail("the return strip did not bring the seat's head back");
+
+          /* 6. One drag back up against the page's upper edge, then down to a middle height. */
+          await page.evaluate((selector) => {
+            const seat = document.querySelector<HTMLElement>(selector)!;
+            seat.parentElement!.scrollTop = seat.offsetTop + seat.offsetHeight - seat.parentElement!.clientHeight + 120;
+          }, surface.seat);
+          const low = await settled(page, surface);
+          const gripUp = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!gripUp) throw new Error("no grip to drag up");
+          const upper = low.pageTop + 4;
+          await page.mouse.move(x, gripUp.y + gripUp.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, upper, { steps: 12 });
+          await hold(page, surface);
+          const upTrace = await stopTrace(page);
+          const up = scrolledFrames(upTrace, -1);
+          await page.mouse.move(x, 620, { steps: 8 });
+          await page.mouse.up();
+          const back = await settled(page, surface);
+          await shot(page, `${label}-7-dragged-back-up`);
+          /* Held at the upper edge the page scrolls up until the seat is at its floor or the page at its top. */
+          const end = upTrace[upTrace.length - 1]!;
+          if (up.frames < 3) fail(`dragged up to the edge the page did not scroll up (${JSON.stringify(up)})`);
+          if (up.astray.length) fail(`while the page scrolled up the grip left the pointer: ${JSON.stringify(up.astray.slice(0, 4))}`);
+          if (end.height > 161 && end.scrollTop > 0) fail(`held at the upper edge the seat stopped at ${end.height}px with the page at ${end.scrollTop}`);
+          if (Math.abs(back.gripY - 620) > 4 || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
+
+          readings[label] = { address, before, dragged, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+      boardServer.stop();
+      legatusServer.stop();
+      fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify({ viewport: VIEWPORT, stop: STOP, default: DEFAULT, readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});
+
 describe("#1765 pipelines named on the card", () => {
   /*
    * Rendered evidence for #1765: the real Viewer over
@@ -23870,7 +24177,7 @@ describe("an empty column folds to a strip; an open agent leaves the columns as 
               if (strips.length || Math.abs(x - before) > 1) failures.push(`${label}: after «${typed}» ${strips.join(", ") || "no column"} folded and Assigned moved ${before} -> ${x}`);
             }
             await page.screenshot({ path: path.join(pngDir, `${label}-Rest.png`) });
-            readings[label] = { before, steps, pageErrors };
+            readings[label] = { address, before, steps, pageErrors };
             if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
           } finally {
             await context.close();
