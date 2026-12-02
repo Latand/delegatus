@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Who builds the search? · Delegatus</title>
+  <link rel="icon" href="assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="assets/en/captions.js"></script>
+  <script defer src="prototype.js"></script>
+</head>
+<body id="top" class="chapters">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast wrap">
+    <a class="brand" href="#top"><img src="assets/delegatus-mark.svg" alt="" width="32" height="32">Delegatus</a>
+    <nav aria-label="Main navigation"><a href="#film">Film</a><a href="#install">Install</a>
+      <div class="languages" aria-label="Language"><a href="chapters.html" lang="en" hreflang="en" aria-current="page">EN</a><a href="chapters-uk.html" lang="uk" hreflang="uk">UK</a></div></nav>
+  </header>
+  <main id="main">
+  <div class="wrap reader">
+    <h1>Who builds the search?</h1>
+    <div class="reader-grid">
+      <nav class="contents" aria-label="Film chapters"><a href="#scene-project" data-chapter><span class="stamp">0:00</span>Project</a>
+        <a href="#scene-tasks" data-chapter><span class="stamp">0:11</span>Board</a>
+        <a href="#scene-legat" data-chapter><span class="stamp">0:21</span>Decision</a>
+        <a href="#scene-review" data-chapter><span class="stamp">0:37</span>Review</a>
+        <a href="#scene-ticker" data-chapter><span class="stamp">0:57</span>Ticker</a>
+        <a href="#scene-orchestrator-map" data-chapter><span class="stamp">1:09</span>Report</a></nav>
+      <div class="panels">
+        <section id="scene-project" class="chapter">
+        <img class="diagram" src="assets/en/01-project.svg" alt="Setup checklist beside a shop project folder with an online orchestrator." width="1440" height="660">
+        <div class="chapter-copy"><h2>Give the project an orchestrator.</h2><p>Connect your account and open the shop’s code folder. Create an orchestrator there. It will coordinate the agents working on this project.</p></div>
+      </section>
+      <section id="scene-tasks" class="chapter">
+        <img class="diagram" src="assets/en/02-tasks.svg" alt="The two task cards beside a storefront selling a lamp and a chair." width="1440" height="660">
+        <div class="chapter-copy"><h2>One request becomes two tasks.</h2><p>The shop needs a search field. The catalog needs to find matching products. The orchestrator puts both tasks on the board.</p></div>
+      </section>
+      <section id="scene-legat" class="chapter">
+        <img class="diagram" src="assets/en/03-legat.svg" alt="The question branches to you and Legatus. An earlier choice points to product names." width="1440" height="660">
+        <div class="chapter-copy"><h2>Which fields should search cover?</h2><p>You can answer the orchestrator yourself. With your permission, Legatus, your assistant across projects, recalls an earlier decision and answers “names only.”</p></div>
+      </section>
+      <section id="scene-review" class="chapter">
+        <img class="diagram" src="assets/en/04-review.svg" alt="The fix converts both names to lowercase. The new reviewer sees one lamp." width="1440" height="660">
+        <div class="chapter-copy"><h2>A shopper types “Lamp”.</h2><p>The developer builds search in a separate copy of the code. An independent reviewer tries a capital L and gets zero matches. The developer fixes the comparison. A fresh reviewer repeats the search and finds the lamp.</p></div>
+      </section>
+      <section id="scene-ticker" class="chapter">
+        <img class="diagram" src="assets/en/05-ticker.svg" alt="A clock beside a project log with review passed and report pending." width="1440" height="660">
+        <div class="chapter-copy"><h2>Who notices the report is due?</h2><p>The ticker checks the project periodically. It sees that review has passed and the report is still pending, then wakes the orchestrator.</p></div>
+      </section>
+      <section id="scene-orchestrator-map" class="chapter">
+        <img class="diagram" src="assets/en/06-orchestrator-map.svg" alt="The request travels from you to the orchestrator, board, developer and reviewer. The report returns to you." width="1440" height="660">
+        <div class="chapter-copy"><h2>The merge is yours.</h2><p>The orchestrator sends a report linking to the reviewed, open pull request. You decide when to merge. You can enable automatic merging separately.</p></div>
+      </section>
+      </div>
+    </div>
+  </div>
+  <section class="screening"><div class="wrap hero-grid">
+    <div><h2>See the whole request unfold.</h2>
+    <p class="lede">Follow the shop’s search feature through the project in one short film.</p></div>
+    <figure class="player" id="film">
+        <video aria-label="Shop search" poster="assets/en/poster.svg" preload="none" playsinline></video>
+        <figcaption>
+          <label class="file-action"><span aria-hidden="true">▶</span> Open local film<input type="file" accept="video/mp4" aria-label="Open local film in English"></label>
+          <span class="runtime">English · 1:21</span>
+        </figcaption>
+      </figure>
+  </div></section>
+  <section id="install" class="wrap install">
+    <div><h2>Install Delegatus</h2><p>Install the CLI with Bun, then run <code>delegatus</code>.</p></div>
+    <pre><code>bun add -g delegatus-cli</code></pre>
+  </section>
+  </main>
+</body>
+</html>

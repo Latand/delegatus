@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Додайте пошук у магазині. · Delegatus</title>
+  <link rel="icon" href="assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="assets/uk/captions.js"></script>
+  <script defer src="prototype.js"></script>
+</head>
+<body id="top" class="film">
+  <a class="skip" href="#main">До вмісту</a>
+  <header class="mast wrap">
+    <a class="brand" href="#top"><img src="assets/delegatus-mark.svg" alt="" width="32" height="32">Delegatus</a>
+    <nav aria-label="Головна навігація"><a href="#story">Історія</a>
+      <div class="languages" aria-label="Мова"><a href="index.html" lang="en" hreflang="en">EN</a><a href="index-uk.html" lang="uk" hreflang="uk" aria-current="page">UK</a></div></nav>
+  </header>
+  <main id="main">
+  <section class="premiere">
+    <div class="wrap hero-grid">
+      <div><h1>Додайте пошук у магазині.</h1>
+        <p class="lede">Скажіть оркестратору, чого бракує магазину. Він координує агентів, які пишуть і перевіряють код, а потім надсилає вам посилання на pull request.</p>
+        <a class="action" href="#install">Встановити Delegatus <span aria-hidden="true">↓</span></a>
+      </div>
+      <figure class="player" id="film">
+        <video aria-label="Пошук у магазині" poster="assets/uk/poster.svg" preload="none" playsinline></video>
+        <figcaption>
+          <label class="file-action"><span aria-hidden="true">▶</span> Відкрити файл відео<input type="file" accept="video/mp4" aria-label="Відкрити файл відео українською"></label>
+          <span class="runtime">Українською · 1:21</span>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+  <div id="story" class="reel wrap">
+    <section id="scene-project" class="chapter">
+        <div class="chapter-copy"><p class="stamp">0:00 <span>Проєкт</span></p><h2>Створіть оркестратора проєкту.</h2><p>Під’єднайте свій обліковий запис і відкрийте папку з кодом магазину. Створіть у ній оркестратора. Він координуватиме агентів цього проєкту.</p></div>
+        <img class="diagram" src="assets/uk/01-project.svg" alt="Кроки налаштування поруч із папкою магазину й активним оркестратором." width="1440" height="660">
+      </section>
+      <section id="scene-tasks" class="chapter">
+        <div class="chapter-copy"><p class="stamp">0:11 <span>Дошка</span></p><h2>Одне прохання — два завдання.</h2><p>Магазину потрібне поле пошуку, а каталогу — спосіб знаходити товари за запитом. Оркестратор додає обидва завдання на дошку.</p></div>
+        <img class="diagram" src="assets/uk/02-tasks.svg" alt="Дві картки завдань поруч із вітриною, на якій є лампа та стілець." width="1440" height="660">
+      </section>
+      <section id="scene-legat" class="chapter">
+        <div class="chapter-copy"><p class="stamp">0:21 <span>Рішення</span></p><h2>Де саме шукати товари?</h2><p>Ви можете відповісти оркестратору самі. З вашого дозволу Легат, помічник для всіх проєктів, згадає попереднє рішення й відповість «лише в назвах».</p></div>
+        <img class="diagram" src="assets/uk/03-legat.svg" alt="На запитання можете відповісти ви або Легат. Попередній вибір підказує шукати в назвах." width="1440" height="660">
+      </section>
+      <section id="scene-review" class="chapter">
+        <div class="chapter-copy"><p class="stamp">0:37 <span>Перевірка</span></p><h2>Покупець вводить «Лампа».</h2><p>Розробник додає пошук в окремій копії коду. Незалежний рецензент вводить слово з великої літери й нічого не знаходить. Розробник виправляє код. Новий рецензент повторює запит і бачить лампу.</p></div>
+        <img class="diagram" src="assets/uk/04-review.svg" alt="Після виправлення пошук ігнорує регістр. У результатах з’явилася одна лампа." width="1440" height="660">
+      </section>
+      <section id="scene-ticker" class="chapter">
+        <div class="chapter-copy"><p class="stamp">0:57 <span>Тікер</span></p><h2>Хто нагадає про звіт?</h2><p>Тікер періодично перевіряє стан проєкту. Він бачить, що перевірку пройдено, а звіт ще чекає на відправлення, і будить оркестратора.</p></div>
+        <img class="diagram" src="assets/uk/05-ticker.svg" alt="Годинник і журнал проєкту. Перевірку пройдено, звіт ще не надіслано." width="1440" height="660">
+      </section>
+      <section id="scene-orchestrator-map" class="chapter">
+        <div class="chapter-copy"><p class="stamp">1:08 <span>Звіт</span></p><h2>Ви обираєте, коли зливати зміни.</h2><p>Оркестратор надсилає звіт із посиланням на перевірений, відкритий pull request. Ви вирішуєте, коли додати зміни до основної гілки. Автоматичне злиття можна ввімкнути окремо.</p></div>
+        <img class="diagram" src="assets/uk/06-orchestrator-map.svg" alt="Від вас запит іде до оркестратора, дошки, розробника й рецензента. Звіт повертається до вас." width="1440" height="660">
+      </section>
+  </div>
+  <section id="install" class="wrap install">
+    <div><h2>Встановити Delegatus</h2><p>Встановіть CLI через Bun і запустіть <code>delegatus</code>.</p></div>
+    <pre><code>bun add -g delegatus-cli</code></pre>
+  </section>
+  </main>
+</body>
+</html>
