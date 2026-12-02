@@ -45,10 +45,11 @@ export async function readBranchRequiredChecks(repository: string, branch: strin
   }
   // Validate every rule before accepting the combined requirements.
   for (const rule of rules) {
-    if (!rule || typeof rule !== "object" || typeof (rule as { type?: unknown }).type !== "string") {
+    const type = (rule as { type?: unknown } | null)?.type;
+    if (typeof type !== "string" || !type.trim()) {
       throw new Error("GitHub returned an invalid branch rule");
     }
-    if ((rule as { type: string }).type !== "required_status_checks") continue;
+    if (type.trim() !== "required_status_checks") continue;
     const configuredByRule = (rule as { parameters?: { required_status_checks?: unknown } }).parameters?.required_status_checks;
     if (!Array.isArray(configuredByRule) || !configuredByRule.every((check) =>
       check && typeof check === "object" && typeof check.context === "string" && check.context

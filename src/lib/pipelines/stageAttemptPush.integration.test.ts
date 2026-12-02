@@ -62,7 +62,12 @@ async function foreignIntegration(local: boolean) {
       }
       if (args[0] === "api" && args[1] === "repos/example/project/rules/branches/main?per_page=100") {
         const pages = args.includes("--paginate") ? rulePages : rulePages.slice(0, 1);
-        return { code: checksCode, stdout: pages.map(page => JSON.stringify(page)).join("\n"), stderr: "" };
+        const stdout = pages.map((page, index) => {
+          const link = index + 1 < rulePages.length ? 'Link: <?page=2>; rel="next"\r\n' : "";
+          const headers = args.includes("--include") ? `HTTP/2.0 200 OK\n${link}\r\n` : "";
+          return headers + JSON.stringify(page) + "\n";
+        }).join("\n");
+        return { code: checksCode, stdout, stderr: "" };
       }
       return { code: checksCode, stdout: JSON.stringify(args[0] === "api" ? required : checks), stderr: "" };
     }
@@ -108,7 +113,7 @@ test.each([false, true])("published clean main integration is adopted without cr
             && args[2] === "https://github.com/example/project.git") {
             return realExec(command, [args[0], args[1], pipeline.delivery.target.remote, ...args.slice(3)], cwd, env, options);
           }
-          if (command === "gh" && args[1]?.includes("/rules/branches/")) return { code: 0, stdout: "[]", stderr: "" };
+          if (command === "gh" && args[1]?.includes("/rules/branches/")) return { code: 0, stdout: "HTTP/2.0 200 OK\\n\\r\\n[]", stderr: "" };
           if (command === "gh") return { code: 0, stdout: JSON.stringify(args[0] === "api"
             ? args.includes("graphql") ? { nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" }], pageInfo: { hasNextPage: false, endCursor: null } }
               : { protected: true, protection: { required_status_checks: { contexts: ["ci"] } } } : checks), stderr: "" };
@@ -233,6 +238,49 @@ test("a malformed later rules page keeps the required checks unknown", async () 
   try {
     f.setRulePages([[], {}]);
     expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toMatchObject({ ok: false, deferred: true });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+  } finally { await f.close(); }
+});
+
+test.skipIf(!Bun.which("gh"))("a linked rules page returning HTTP 204 defers adoption until it supplies an array", async () => {
+  const f = await foreignIntegration(false);
+  const requests: string[] = [];
+  let secondPageAvailable = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const page = url.searchParams.get("page") ?? "1";
+      requests.push(page);
+      if (page === "1") return Response.json([], { headers: { Link: `<${url.origin}/rules?page=2>; rel="next"` } });
+      return secondPageAvailable ? Response.json([]) : new Response(null, { status: 204 });
+    },
+  });
+  try {
+    const exec: typeof realExec = (command, args, cwd, env, options) => {
+      if (command !== "gh" || !args[1]?.includes("/rules/branches/")) return f.exec(command, args, cwd, env, options);
+      return realExec(command, ["api", new URL("rules", server.url).href, ...args.slice(2)], cwd, {
+        ...f.env, GH_TOKEN: "offline", GH_ENTERPRISE_TOKEN: "offline", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
+      }, options);
+    };
+    const settle = () => settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW);
+    expect(await settle()).toMatchObject({ ok: false, deferred: true, error: "the published integration's required checks are unavailable" });
+    expect(requests).toEqual(["1", "2"]);
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    secondPageAvailable = true;
+    expect(await settle()).toEqual({ ok: true, sha: f.head });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.head);
+  } finally { await server.stop(true); await f.close(); }
+});
+
+test.each(["", " \t "])("a blank ruleset type (%j) keeps the reviewed head in place", async type => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRequired({ protected: true, protection: {} });
+    f.setRulePages([[{ type, parameters: { required_status_checks: [{ context: "ruleset-ci" }] } }]]);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toMatchObject({
+      ok: false, deferred: true, error: "the published integration's required checks are unavailable",
+    });
     expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
   } finally { await f.close(); }
 });

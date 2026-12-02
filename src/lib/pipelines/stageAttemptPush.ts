@@ -108,10 +108,17 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
   const required = await readBranchRequiredChecks(repository, pipeline.baseBranch,
     path => read(["api", path]),
     async path => {
-      // gh emits one compact JSON array per page, including empty pages.
-      const raw = await readText(["api", path, "--paginate", "--jq", "@json"]);
-      return raw.trim().split("\n").flatMap(line => {
-        const page: unknown = JSON.parse(line);
+      // gh skips the body of a 204, so retain each response's status and headers.
+      const raw = await readText(["api", path, "--paginate", "--include", "--jq", "@json"]);
+      const responses = raw.replace(/\r\n/g, "\n").split(/\n(?=HTTP\/)/);
+      return responses.flatMap((response, index) => {
+        const end = response.indexOf("\n\n");
+        const headers = response.slice(0, end);
+        const hasNext = /^link:[^\n]*;\s*rel="next"/im.test(headers);
+        if (end < 0 || !/^HTTP\/[\d.]+ 200\b/.test(headers) || hasNext !== (index + 1 < responses.length)) {
+          throw new Error("GitHub returned an incomplete branch rules response");
+        }
+        const page: unknown = JSON.parse(response.slice(end + 2));
         if (!Array.isArray(page)) throw new Error("GitHub returned an invalid branch rules page");
         return page;
       });
