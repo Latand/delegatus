@@ -36,9 +36,14 @@ async function admissionFailureOutput(): Promise<string> {
 }
 
 test("a bounded slot wait defers until admission and preserves an admitted refusal", () => {
-  const output = "pre-push: CPU admission for publication checks\ngate-slot: publication CPU admission expired before checks started";
+  const output = ["pre-push: Cloud checks", "pre-push: Cloud unavailable after confirmation; running the same checks locally once",
+    "pre-push: CPU admission for publication checks", "gate-slot: publication CPU admission expired before checks started",
+    "admitted checks exited 76"].join("\n");
   expect(publicationDeadlineKind(output)).toBe("admission");
-  for (const refusal of ["pre-push: types", "PRIVACY GATE: FAIL", "owned test child guardian: surviving owned processes: 42"]) {
+  for (const refusal of ["pre-push: types", "PRIVACY GATE: FAIL", "pre-push: touched tests: failed (1)",
+    "pre-push: Cloud checks refused [test failure]: admitted checks exited 1",
+    "pre-push: Cloud checks refused [timeout]: Cloud session deadline expired; remote cleanup unresolved",
+    "owned runner: portable cleanup failed: worker remains", "owned test child guardian: surviving owned processes: 42"]) {
     expect(publicationDeadlineKind(output + "\n" + refusal)).toBeNull();
   }
 });

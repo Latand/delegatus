@@ -172,6 +172,23 @@ test("publication policy defaults to full, records the operator and rejects agen
   expect((await policy()).enabled).toBe(false);
 });
 
+test("publication lanes and settings GET share the audited choice across a repository rename", async () => {
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const { githubCiDecidesSetting, setGithubCiDecides } = await import("@/lib/projects/settings");
+  const previous = "repo-publication-before", current = "repo-publication-after";
+  const original = { enabled: true, changedBy: "operator", changedAt: "2026-10-01T00:00:00Z" };
+  const override = { enabled: false, changedBy: "operator", changedAt: "2026-10-02T00:00:00Z" };
+  expect(setGithubCiDecides(previous, true, original.changedBy, original.changedAt)).toEqual(original);
+  expect(persistProjectAliases([{ source: previous, target: current, displayName: "Fixture" }])).toBe(true);
+  for (const choice of [original, override]) {
+    if (choice === override) expect(setGithubCiDecides(current, false, choice.changedBy, choice.changedAt)).toEqual(choice);
+    for (const project of [current, previous]) {
+      expect(githubCiDecidesSetting(project)).toEqual(choice);
+      expect((await (await get(project)).json()).githubCiDecides).toEqual(choice);
+    }
+  }
+});
+
 test("pipeline stage runtime defaults to local and only an operator can change it", async () => {
   const project = "repo-cloud-runtime";
   expect((await (await get(project)).json()).pipelineStageRuntime).toBe("local");

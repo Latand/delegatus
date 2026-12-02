@@ -14,10 +14,10 @@ import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from
 import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
-import { publicationDeadlineOnly, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
+import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
-import { gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { ciPublicationPlan, gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
@@ -845,12 +845,6 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
-function ciPublicationSteps(planned: readonly Step[], base: string): Step[] {
-  const privacy = planned.find(step => step.name === "privacy");
-  if (!privacy) throw new Error("publication requires a privacy check");
-  return [privacy, { name: "publication whitespace", command: ["git", "diff", "--check", base, "HEAD", "--"] }];
-}
-
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
@@ -904,11 +898,11 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const handoff = admitted || process.env.LLV_GATE_SANDBOX_RECORD
     ? readGatePlanHandoff(process.env.LLV_GATE_PLAN_HANDOFF) : undefined;
   const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
-  const graph = gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
-  const { base, changedPaths: files } = graph;
   const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
-  const planned = graph.checks.map(check => check.step);
-  const steps = ciDecides ? ciPublicationSteps(planned, base) : planned;
+  const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
+    : gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
+  const { base, changedPaths: files } = graph;
+  const steps = graph.checks.map(check => check.step);
   const workerSteps = requestedStep ? [requestedStep] : steps.filter(step => step.name !== "privacy").map(step => step.name);
   if (handoff && (handoff.steps.length !== workerSteps.length || handoff.steps.some((name, index) => name !== workerSteps[index]))) {
     throw new Error("admitted selection is outside the current publication plan; retry from the parent");
@@ -922,6 +916,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const selected = requestedStep && steps.find(step => step.name === requestedStep);
   if (requestedStep && !selected) throw new Error(`the publication plan has no independent "${requestedStep}" step for these changes`);
   const canonicalTools = process.env.LLV_GATE_CANONICAL_TOOLS === "1";
+  const slotScript = canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh";
   const gateScript = canonicalTools ? import.meta.path : "scripts/local-gate.ts";
   if (requestedStep && !admitted) {
     await runAdmittedChecks(["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "check-step", requestedStep, "--admitted"],
@@ -1020,7 +1015,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         env.LLV_OWNED_RUN_COMPLETION_RECEIPT = completionReceipt.path;
         env.LLV_OWNED_RUN_COMPLETION_TOKEN = completionReceipt.token;
       }
-      const effectiveCommand = step.capped ? ["bash", "scripts/gate-slot.sh", ...command] : command;
+      const effectiveCommand = step.capped ? ["bash", slotScript, ...command] : command;
       return { command: runtimeConsumer ? [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...effectiveCommand] : effectiveCommand,
         env, ...(completionReceipt ? { completionReceipt, requireCompletionReceipt: true as const } : {}), ...(usesBuild ? { root: runtimeTree } : {}),
         // This is the last consumer of the shared build. Release its source
@@ -1120,7 +1115,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
       const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-          ["bash", canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh", process.execPath, gateScript, "pre-push", "--admitted"], root,
+          ["bash", slotScript, process.execPath, gateScript, "pre-push", "--admitted"], root,
           { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
             LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
           deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
@@ -1148,7 +1143,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
           timeoutMs: Math.max(1, cloudDeadline - Date.now()) },
           new AppServerCloudTransport(config, undefined, () => {}), async () => {
-            console.error("pre-push: Cloud unavailable after confirmation; running the same checks locally once");
+            console.error(PUBLICATION_CLOUD_FALLBACK);
             await localChecks(cancel); return 0;
           }, cancel, line => {
             const warning = /^pre-push: Cloud checks warning: (.+) remained incomplete after whole-file retry$/.exec(line);

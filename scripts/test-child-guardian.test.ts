@@ -6,6 +6,9 @@ import { spawn } from "node:child_process";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { checkEnvironment } from "./gate-cache";
+import { isolatedEnvironment } from "./local-gate";
+import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 
 const guardian = path.join(import.meta.dir, "test-child-guardian.ts");
 async function until(check: () => boolean) {
@@ -41,6 +44,61 @@ test.each([true, false])("a portable guardian credits its runner's queue ledger 
     expect(await finished).toBe(queued ? 0 : 1);
   } finally { await stopFixtureProcess(monitor); fs.rmSync(dir, { recursive: true, force: true }); }
 }, 15_000);
+
+test.each([false, true])("an isolated portable check passes minute fifteen and enforces its own budget (expire: %s)", async expire => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nested-guardian-"));
+  const clock = path.join(dir, "clock"), preload = path.join(dir, "clock.ts");
+  const start = Date.UTC(2030, 0, 1), minute = 60_000;
+  const advance = (minutes: number) => {
+    fs.writeFileSync(clock + ".next", String(start + minutes * minute));
+    fs.renameSync(clock + ".next", clock);
+  };
+  advance(0);
+  // Observe each process after it accounts for this tick. The guardian and
+  // supervisor write the same confirmation file but have independent timers.
+  fs.writeFileSync(preload, `import fs from "node:fs"; import path from "node:path";
+    Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));
+    const entry = path.basename(process.argv[1] ?? "");
+    const rename = fs.renameSync;
+    fs.renameSync = (src, dst) => {
+      const observed = String(dst).endsWith(".confirmed") ? JSON.parse(fs.readFileSync(src, "utf8")).observedAt : undefined;
+      rename(src, dst);
+      if (observed !== undefined) fs.writeFileSync(entry + "." + observed, "");
+    };`);
+  const env = isolatedEnvironment(dir, checkEnvironment(withoutInheritedGate({ ...process.env,
+    LLV_GATE_PUBLICATION_RECEIPT: "parent-only", LLV_GATE_PUSH_DEADLINE: String(start + 25 * minute),
+    LLV_OWNED_RUN_TIMEOUT_MS: String(25 * minute),
+    LLV_GATE_LOCK_DIR: path.join(dir, "pool"), LLV_CHECK_ADMISSION_FILE: path.join(dir, "checks.sqlite"),
+    BUN_OPTIONS: "--preload=./clock.ts",
+  })));
+  const worker = `import fs from "node:fs";
+    if (process.env.LLV_GATE_PUBLICATION_RECEIPT) throw new Error("unexpected publication custody");
+    fs.writeFileSync("worker-budget", JSON.parse(process.env.LLV_CPU_WAIT_ROOTS).at(-1));
+    while (!fs.existsSync("finish")) await Bun.sleep(10);`;
+  const runner = path.join(import.meta.dir, "owned-runner.ts");
+  const child = spawn(process.execPath, [runner, "--portable", process.execPath, "-e", worker], {
+    cwd: dir, env, stdio: ["ignore", "ignore", "pipe"],
+  });
+  let diagnostic = "";
+  child.stderr!.on("data", data => { diagnostic += String(data); });
+  const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+  const accounted = (minutes: number) => until(() => [runner, guardian].every(entry =>
+    fs.existsSync(path.join(dir, path.basename(entry) + "." + (start + minutes * minute)))));
+  try {
+    await until(() => fs.existsSync(path.join(dir, "worker-budget")));
+    await accounted(0);
+    advance(16);
+    await accounted(16);
+    const budget = fs.readFileSync(path.join(dir, "worker-budget"), "utf8");
+    fs.writeFileSync(path.join(budget, "queue.json"), JSON.stringify({ start: start + 16 * minute, end: start + 26 * minute }));
+    advance(26);
+    await accounted(26);
+    if (expire) advance(35);
+    else fs.writeFileSync(path.join(dir, "finish"), "");
+    await until(() => child.exitCode !== null);
+    expect(await closed, diagnostic).toBe(expire ? 124 : 0);
+  } finally { await stopFixtureProcess(child); fs.rmSync(dir, { recursive: true, force: true }); }
+}, 30_000);
 
 test.skipIf(process.platform !== "linux")("a restarted guardian replays the same ledger and owns its newly appended worker", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-replay-"));

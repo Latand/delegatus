@@ -185,7 +185,13 @@ function switchSetting(project: string, name: ProjectSwitchName): ProjectSwitchS
 }
 
 export function githubCiDecidesSetting(project: string): ProjectSwitchSetting {
-  return switchSetting(project, "githubCiDecides");
+  const projects = readProjects();
+  const [current, ...predecessors] = projectAliasKeys(project.trim());
+  for (const key of [current!, ...predecessors.sort()]) {
+    const setting = projects[key]?.githubCiDecides;
+    if (setting) return { ...setting };
+  }
+  return { enabled: DEFAULTS.githubCiDecides, changedAt: null, changedBy: null };
 }
 
 export function setGithubCiDecides(project: string, enabled: boolean, actor: string, now = new Date().toISOString()) {

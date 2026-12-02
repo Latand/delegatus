@@ -26,8 +26,11 @@ const { fixture, nativeFixture, touchedChecks, commitFixtureInputs, httpFixture 
 
 test.each(["pass", "whitespace", "privacy", "policy change"] as const)("GitHub CI publication prepares and consumes its required local checks (%s)", scenario => {
   const f = fixture();
-  if (scenario === "whitespace") {
-    fs.appendFileSync(f.writablePath("example.ts"), "// changed line" + " ".repeat(2) + "\n");
+  if (scenario !== "policy change") {
+    // The hosted job can change names independently of the local full-plan selector.
+    fs.writeFileSync(f.writablePath(".github/workflows/bun-runtime.yml"),
+      "on: push\njobs:\n  runtime-check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun --version\n");
+    if (scenario === "whitespace") fs.appendFileSync(f.writablePath("example.ts"), "// changed line" + " ".repeat(2) + "\n");
     commitFixtureInputs(f);
   }
   const env = { LLV_GATE_PUBLICATION_POLICY: "github-ci", ...(scenario === "privacy" ? { HOOK_FAIL: "scripts/privacy-publication-gate.ts" } : {}) };
@@ -37,6 +40,7 @@ test.each(["pass", "whitespace", "privacy", "policy change"] as const)("GitHub C
   if (scenario === "privacy" || scenario === "whitespace") {
     expect(prepared.status).not.toBe(0);
     expect(fs.existsSync(f.receipt)).toBe(false);
+    expect(f.run(false, env).status).not.toBe(0);
     if (scenario === "whitespace") expect(prepared.stderr).toContain("trailing whitespace");
     return;
   }

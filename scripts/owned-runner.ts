@@ -144,9 +144,11 @@ if (args[0] === "--namespace-guardian") {
   fs.writeFileSync(ledger, "", { mode: 0o600 });
   const guardianOwner = captureProcessIdentity(process.pid);
   const budget = cpuWaitBudget(process.env);
-  const publicationAllowance = process.env.LLV_GATE_PUBLICATION_RECEIPT ? [String(timeoutMs + 30_000)] : [];
+  // The push deadline survives check isolation. The supervisor has already
+  // converted its remaining execution time to timeoutMs for this invocation.
+  const guardianBudget = process.env.LLV_GATE_PUSH_DEADLINE ? [String(timeoutMs + 30_000)] : [];
   const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"),
-    ledger, JSON.stringify(guardianOwner), ...publicationAllowance], {
+    ledger, JSON.stringify(guardianOwner), ...guardianBudget], {
     env: budget.env, stdin: "ignore", stdout: "ignore", stderr: "inherit",
   });
   guardian.unref();

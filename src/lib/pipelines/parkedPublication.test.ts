@@ -2141,12 +2141,17 @@ test("a signal-ended publisher keeps its signal and tail through remote reconcil
     expect(h.current().delivery!.operation!.result).toMatchObject({ outcome: "not-landed", failure: { code: null, signal: "SIGTERM" } });
   } finally { h.cleanup(); }
 });
-async function capacityRefusalHook(kind: "execution" | "admission"): Promise<string> {
+async function capacityRefusalHook(kind: "execution" | "admission", cloudFallback = false): Promise<string> {
   const lines = kind === "execution"
     ? ["pre-push: touched tests: failed (124)", "owned runner: deadline expired"]
     : ["pre-push: privacy", "pre-push: CPU admission for publication checks",
       "gate-slot: Waiting for the CPU queue · 8th · waited 7 min · high priority"];
-  if (kind === "admission") {
+  if (cloudFallback) {
+    const unavailable = "pre-push: Cloud checks refused [connect/transport]: Cloud checks returned no valid verdict";
+    lines.splice(1, 0, "PRIVACY GATE: PASS", "pre-push: Cloud checks", unavailable, unavailable,
+      "pre-push: Cloud unavailable after confirmation; running the same checks locally once");
+    lines.push("gate-slot: publication CPU admission expired before checks started", "admitted checks exited 76");
+  } else if (kind === "admission") {
     const { admissionLockWait } = await import("../../../scripts/cpu-admission-lock");
     let now = 0;
     const wait = admissionLockWait(undefined, line => lines.push(line), {
@@ -2155,7 +2160,7 @@ async function capacityRefusalHook(kind: "execution" | "admission"): Promise<str
     try { await wait(() => { throw Object.assign(new Error("queue busy"), { code: "SQLITE_BUSY" }); }); }
     catch (error) { lines.push(`gate-slot: ${(error as Error).message}`); }
   }
-  return `#!/bin/sh\ncat >&2 <<'CAPACITY_REFUSAL'\n${lines.join("\n")}\nCAPACITY_REFUSAL\nexit 1\n`;
+  return `#!/bin/sh\ncat >&2 <<'CAPACITY_REFUSAL'\n${lines.join("\n")}\nCAPACITY_REFUSAL\nexit ${cloudFallback ? 76 : 1}\n`;
 }
 
 for (const stop of ["execution", "admission"] as const)
@@ -2164,7 +2169,7 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
   try {
     const head = trailingLane(h, 2, { "src/work.ts": "export const work = 1;\n" });
     if (failsAfterWait) exhaustProducerRepairs(h);
-    fs.writeFileSync(h.hook, await capacityRefusalHook(stop), { mode: 0o700 });
+    fs.writeFileSync(h.hook, await capacityRefusalHook(stop, stop === "admission" && !failsAfterWait), { mode: 0o700 });
     let clock = Date.parse("2026-10-16T10:00:00.000Z");
     const ports = { ...h.ports, now: () => new Date(clock).toISOString(), scheduleTick: () => {} };
     expect((await patchPipeline(h.lane.id, { action: "publish" }, ports)).error).toBeUndefined();
