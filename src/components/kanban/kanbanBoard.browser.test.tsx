@@ -11571,8 +11571,14 @@ describe("the seat dragged past the window's lower edge", () => {
    * the pointer while the page scrolls; reloads; draws the seat in an 820 px
    * window and again at 900; wheels from beside the conversation down to what
    * is under the seat and takes the return strip back; and drags the grip up
-   * against the page's upper edge. Frames and `readings.json` go to
-   * `$LLV_EVIDENCE_DIR/seat-height/` (else `.artifacts/seat-height/`).
+   * against the page's upper edge. It then drags the grip up in 10 px steps
+   * with the page at its end, where the browser takes scroll back as the seat
+   * shrinks, and reads the height at every step. A 60-line draft is typed into
+   * the seat nobody dragged, the seat at its stop and a seat dragged to 300 px.
+   * A second pass at 1440×700 opens the board's seat by hand (it starts folded
+   * under 800 px), drags it to that window's stop and types the same draft.
+   * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/seat-height/` (else
+   * `.artifacts/seat-height/`).
    */
   const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-height");
   const VIEWPORT = { width: 1440, height: 900 } as const;
@@ -11706,6 +11712,76 @@ describe("the seat dragged past the window's lower edge", () => {
 
   const shot = (page: Page, name: string) => page.screenshot({ path: path.join(OUT, `${name}.png`) });
 
+  /* Sixty lines, longer than the field's own ceiling. */
+  const LONG_DRAFT = Array.from({ length: 60 }, (_, index) => `Рядок ${index + 1}: довга чернетка, щоб перевірити, як картка росте разом із полем.`).join("\n");
+
+  /**
+   * Types the long draft into the seat's composer, brings the field into view
+   * as typing does, reads the seat and the form, and clears the draft again.
+   */
+  async function draft(page: Page, surface: Surface, frame: string) {
+    const field = page.locator(`${surface.seat} [data-orchestrator-conversation] textarea`).first();
+    await field.fill(LONG_DRAFT);
+    await field.evaluate((element) => element.scrollIntoView({ block: "nearest" }));
+    await page.waitForTimeout(400);
+    const seat = await settled(page, surface);
+    const form = await page.evaluate((selector) => {
+      const section = document.querySelector<HTMLElement>(selector)!;
+      const view = section.parentElement!.getBoundingClientRect();
+      const element = section.querySelector<HTMLElement>("[data-orchestrator-conversation] form")!;
+      const textarea = element.querySelector<HTMLTextAreaElement>("textarea")!;
+      const box = textarea.getBoundingClientRect();
+      return {
+        maxHeight: Math.round(parseFloat(getComputedStyle(section).maxHeight)),
+        grow: parseFloat(section.style.getPropertyValue("--seat-grow")) || 0,
+        formScrolls: element.scrollHeight - element.clientHeight > 1,
+        fieldHeight: Math.round(box.height),
+        fieldInView: box.top >= view.top && box.bottom <= view.bottom,
+        fieldLines: textarea.value.split("\n").length,
+      };
+    }, surface.seat);
+    await shot(page, frame);
+    await field.fill("");
+    await page.waitForTimeout(300);
+    return { height: seat.height, setHeight: seat.setHeight, feedHeight: seat.feedHeight, ...form };
+  }
+
+  /** Stores a seat height on this device and loads the page again from `url`, as a reload does. */
+  async function reopenAt(page: Page, surface: Surface, url: string, height: number) {
+    await page.evaluate((value) => {
+      const record = JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as Record<string, unknown>;
+      localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ ...record, height: value }));
+    }, height);
+    if (surface.name === "board") await page.reload();
+    else await page.goto(url);
+    return open(page, surface);
+  }
+
+  /**
+   * With the page scrolled to its end, the grip is dragged up in 10 px steps,
+   * mid-window, away from the page's upper edge. Each step reads the seat:
+   * its height falls by the pointer's travel, however the page's end moves it.
+   */
+  async function dragUpAtPageEnd(page: Page, surface: Surface, x: number) {
+    await page.evaluate((selector) => { const scroller = document.querySelector(selector)!.parentElement!; scroller.scrollTop = scroller.scrollHeight; }, surface.seat);
+    const start = await settled(page, surface);
+    const steps: { pointer: number; height: number; scrollTop: number; maxScroll: number; gripY: number }[] = [];
+    let pointer = start.gripY;
+    if (pointer - 150 < start.pageTop + 32 + 8 || pointer > start.pageBottom - 40) return { start, steps, falls: [] as number[], reachable: false };
+    await page.mouse.move(x, pointer);
+    await page.mouse.down();
+    for (let step = 0; step < 15; step++) {
+      pointer -= 10;
+      await page.mouse.move(x, pointer);
+      await page.waitForTimeout(60);
+      const now = await read(page, surface);
+      steps.push({ pointer, height: now.height, scrollTop: now.scrollTop, maxScroll: now.maxScroll, gripY: now.gripY });
+    }
+    await page.mouse.up();
+    const falls = steps.map((now, index) => (index === 0 ? start.height : steps[index - 1]!.height) - now.height);
+    return { start, steps, falls, reachable: true };
+  }
+
   browserTest("one drag takes the seat past the window's lower edge and back, on the project's board and on Legatus's screen", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     const work = path.resolve(".artifacts/seat-height-bundle");
@@ -11730,6 +11806,12 @@ describe("the seat dragged past the window's lower edge", () => {
           await shot(page, `${label}-1-default`);
           if (before.setHeight !== null || before.height < DEFAULT - 1) fail(`the seat nobody dragged is set to ${before.setHeight}, drawn ${before.height}, not the default ${DEFAULT}`);
           if (before.aria.min !== 160 || before.aria.max !== STOP || before.aria.now !== DEFAULT) fail(`the grip announces ${JSON.stringify(before.aria)}`);
+          /* The long draft in a seat nobody dragged: it grows no further than its default, as before. */
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== DEFAULT || draftDefault.height > DEFAULT + 1) fail(`with a long draft the seat nobody dragged is ${draftDefault.height}px, its growth stop ${draftDefault.maxHeight}, not ${DEFAULT}`);
+          if (draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft in the seat nobody dragged the form scrolls ${draftDefault.formScrolls}, the field in view ${draftDefault.fieldInView}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
 
           /* 2. One drag down to the window's lower edge, held there. */
           const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
@@ -11757,6 +11839,10 @@ describe("the seat dragged past the window's lower edge", () => {
           if (dragged.feedHeight < 2 * before.feedHeight) fail(`the conversation shows ${dragged.feedHeight}px, not twice the ${before.feedHeight}px it showed at the old stop`);
           if (!dragged.formInView) fail("after the drag the composer is not in view");
           if (!dragged.returnShown) fail("the head is out of view and the return strip is not shown");
+          /* The long draft at the stop: the seat's growth reaches the grip's stop, and the seat stays there. */
+          const draftStop = await draft(page, surface, `${label}-2b-draft-at-stop`);
+          if (draftStop.maxHeight !== STOP || Math.abs(draftStop.height - STOP) > 1) fail(`with a long draft at the stop the seat is ${draftStop.height}px, its growth stop ${draftStop.maxHeight}`);
+          if (draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the stop the form scrolls ${draftStop.formScrolls}, the field in view ${draftStop.fieldInView}`);
           await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
           const top = await settled(page, surface);
           await shot(page, `${label}-3-tall-from-top`);
@@ -11840,7 +11926,77 @@ describe("the seat dragged past the window's lower edge", () => {
           if (end.height > 161 && end.scrollTop > 0) fail(`held at the upper edge the seat stopped at ${end.height}px with the page at ${end.scrollTop}`);
           if (Math.abs(back.gripY - 620) > 4 || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
 
-          readings[label] = { address, before, dragged, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back };
+          /* 7. At the stop with the page at its end, the grip dragged up in 10 px
+             steps: the browser takes back the page's scroll as the seat shrinks,
+             and the seat falls by the pointer's travel all the same. */
+          await reopenAt(page, surface, url, STOP);
+          const pageEnd = await dragUpAtPageEnd(page, surface, x);
+          await shot(page, `${label}-8-dragged-up-at-page-end`);
+          if (pageEnd.reachable) {
+            const jumps = pageEnd.falls.filter((fall) => Math.abs(fall - 10) > 4);
+            if (jumps.length) fail(`dragged up 10 px at a time with the page at its end the seat fell by ${JSON.stringify(pageEnd.falls)}`);
+            if (!pageEnd.steps.some((step, index) => index > 0 && step.scrollTop < pageEnd.steps[index - 1]!.scrollTop)) fail(`the page at its end never took scroll back: ${JSON.stringify(pageEnd.steps)}`);
+          }
+
+          /* 8. A seat dragged small, 300 px, with the long draft: it grows as far as the draft needs, past its set height. */
+          await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-9-draft-dragged-300`);
+          if (draftSmall.maxHeight !== STOP || draftSmall.height <= 300 || draftSmall.height > STOP) fail(`with a long draft the seat dragged to 300 px is ${draftSmall.height}px, its growth stop ${draftSmall.maxHeight}`);
+          if (draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px the form scrolls ${draftSmall.formScrolls}, the field in view ${draftSmall.fieldInView}`);
+
+          readings[label] = { address, before, draftDefault, dragged, draftStop, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back, pageEnd, draftSmall };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+
+      /* A 700 px window: the stop is 1050 and the default 525. The board's
+         seat starts folded under 800 px and is opened by hand (`open`). */
+      const SHORT = { width: VIEWPORT.width, height: 700 } as const;
+      const shortStop = Math.round(SHORT.height * 1.5);
+      const shortDefault = Math.round(SHORT.height * 0.75);
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}-700`;
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, SHORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-opened`);
+          if (before.aria.max !== shortStop || before.aria.now !== shortDefault || Math.abs(before.height - shortDefault) > 1) fail(`opened at 700 px the seat is ${before.height}px, announced ${JSON.stringify(before.aria)}`);
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== shortDefault || draftDefault.height > shortDefault + 1 || draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft the seat nobody dragged is ${JSON.stringify(draftDefault)}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
+
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, SHORT.height - 4, { steps: 12 });
+          await hold(page, surface);
+          const trace = await stopTrace(page);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          const drift = Math.max(0, ...trace.filter((frame, index) => index > 0 && frame.scrollTop > trace[index - 1]!.scrollTop && frame.height < shortStop - 1).map((frame) => Math.abs(frame.gripY - frame.pointer)));
+          if (dragged.setHeight !== shortStop || Math.abs(dragged.height - shortStop) > 1 || dragged.aria.now !== shortStop) fail(`dragged at 700 px the seat is set ${dragged.setHeight}, drawn ${dragged.height}, announced ${dragged.aria.now}, not ${shortStop}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`at 700 px the conversation shows ${dragged.feedHeight}px, not twice ${before.feedHeight}px`);
+          if (drift > 4) fail(`at 700 px the grip left the pointer by ${drift}px while the page scrolled`);
+          const draftStop = await draft(page, surface, `${label}-3-draft-at-stop`);
+          if (draftStop.maxHeight !== shortStop || Math.abs(draftStop.height - shortStop) > 1 || draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the 700 px stop: ${JSON.stringify(draftStop)}`);
+          const reopened = await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-4-draft-dragged-300`);
+          if (draftSmall.maxHeight !== shortStop || draftSmall.height <= 300 || draftSmall.height > shortStop || draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px at 700: ${JSON.stringify(draftSmall)}`);
+          readings[label] = { before, draftDefault, dragged, drift, draftStop, reopened: { height: reopened.height, setHeight: reopened.setHeight }, draftSmall };
           if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
           fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
@@ -11856,7 +12012,7 @@ describe("the seat dragged past the window's lower edge", () => {
       fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify({ viewport: VIEWPORT, stop: STOP, default: DEFAULT, readings, failures }, null, 2)}\n`);
     }
     expect(failures).toEqual([]);
-  }, 600_000);
+  }, 1_200_000);
 });
 
 describe("#1765 pipelines named on the card", () => {

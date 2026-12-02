@@ -81,6 +81,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   const openInWindow = useContext(AgentWindowOpener);
   const sectionRef = useRef<HTMLElement>(null);
   const [dragHeight, setDragHeight] = useState<number | null>(null);
+  /* Ends the wait for the seat's height after an arrow key on its grip (`onGripKey`). */
+  const stopGripKeep = useRef<(() => void) | null>(null);
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [dragTopWidth, setDragTopWidth] = useState<number | null>(null);
   const height = dragHeight ?? seat.height;
@@ -259,9 +261,15 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   /* The grip's stop is past the window's lower edge, so one drag has to carry
      the page with it: the seat's lower edge follows the pointer, and while the
      pointer is at the page's lower or upper edge the page scrolls and the seat
-     keeps growing or shrinking, until it reaches a stop. The height is read
-     from where the seat's top is now, so the grip stays under the pointer as
-     the page moves. While it is dragged the seat does not ease its height
+     keeps growing or shrinking, until it reaches a stop. The seat's top is
+     taken as where it was when the drag began, moved only by the scroll this
+     drag's edge loop added, so the grip stays under the pointer as the page
+     moves. With the page at its end, the browser takes scroll back as the
+     seat shrinks and the seat's top moves down; read from the screen, each
+     step then shrank the seat by that move too, down to its floor. Here the
+     seat follows the pointer's travel, and its grip sits below the pointer
+     by what the page's end took back. While it is dragged the seat does not
+     ease its height
      (`data-seat-resizing`), and the page does not anchor its scroll to the
      board below, which would move the page by every px the seat grew. */
   const onGripPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
@@ -274,6 +282,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     const initial = box.height;
     /* Where on the grip it was taken: the seat's lower edge keeps that distance from the pointer. */
     const offset = box.bottom - event.clientY;
+    /* What the edge loop has scrolled the page so far, as the page took it. */
+    let carried = 0;
     let pointer = event.clientY;
     let latest = initial;
     let frame = 0;
@@ -286,7 +296,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
        commits it a frame or two later, and a page scrolling 24 px a frame
        would leave the edge that far from the pointer meanwhile. */
     const follow = () => {
-      latest = clampSeatHeight(pointer + offset - section.getBoundingClientRect().top, window.innerHeight);
+      latest = clampSeatHeight(pointer + offset - (box.top - carried), window.innerHeight);
       section.style.setProperty("--seat-h", `${latest}px`);
       setDragHeight(latest);
     };
@@ -304,7 +314,9 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
       frame = 0;
       const by = edgeSpeed();
       if (!page || by === 0) return;
+      const was = page.scrollTop;
       page.scrollTop += by;
+      carried += page.scrollTop - was;
       follow();
       frame = requestAnimationFrame(scroll);
     };
@@ -338,16 +350,36 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     event.preventDefault();
     /* Step from the height the seat is going to. The seat's height eases,
        so a held arrow that read the drawn height mid-transition stepped from
-       a passing height and went nowhere, or back. */
-    const current = height ?? sectionRef.current?.getBoundingClientRect().height ?? 0;
+       a passing height and went nowhere, or back. A height kept from a taller
+       window steps from this window's stop, where it is drawn and announced. */
+    const current = Math.min(height ?? sectionRef.current?.getBoundingClientRect().height ?? 0, seatMaxHeight(window.innerHeight));
     seat.setHeight(current + (event.key === "ArrowDown" ? SEAT_KEY_STEP : -SEAT_KEY_STEP));
     /* A seat taller than the window takes its grip past the window's edge:
-       the page follows the focused grip once the seat has its new height. */
+       the page follows the focused grip once the seat has its new height,
+       after two frames and again when the seat's own height transition ends.
+       One such wait at a time: the next key or the grip losing focus ends it,
+       since at a stop or under reduced motion that transition never comes. */
+    stopGripKeep.current?.();
     const grip = event.currentTarget;
+    const section = sectionRef.current;
     const keep = () => { if (document.activeElement === grip) grip.scrollIntoView({ block: "nearest" }); };
     requestAnimationFrame(() => requestAnimationFrame(keep));
-    sectionRef.current?.addEventListener("transitionend", keep, { once: true });
+    if (!section) return;
+    const arrived = (transition: TransitionEvent) => {
+      if (transition.target !== section || transition.propertyName !== "height") return;
+      stop();
+      keep();
+    };
+    const stop = () => {
+      section.removeEventListener("transitionend", arrived);
+      grip.removeEventListener("blur", stop);
+      if (stopGripKeep.current === stop) stopGripKeep.current = null;
+    };
+    section.addEventListener("transitionend", arrived);
+    grip.addEventListener("blur", stop);
+    stopGripKeep.current = stop;
   }, [height, seat]);
+  useEffect(() => () => stopGripKeep.current?.(), []);
 
   /* What the height grip announces: the height it sets now, between its floor
      and the stop the window allows (a height kept from a taller window draws
@@ -408,7 +440,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   const style = side
     ? (seat.collapsed ? undefined : ({ "--seat-w": `${width}px` } as CSSProperties))
     : seat.collapsed ? undefined : ({
-      ...(height !== null ? { "--seat-h": `${height}px` } : {}),
+      ...(height !== null ? { "--seat-h": `${height}px`, "--seat-grow-to": "var(--seat-stop-h)" } : {}),
       ...(topWidth !== null ? { "--seat-top-w": `${topWidth}px` } : {}),
     } as CSSProperties);
   return (
