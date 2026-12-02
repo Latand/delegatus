@@ -202,7 +202,8 @@ async function main(): Promise<number> {
     { mirrorDir, remote: canonicalRemote },
     {
       run: (argv, options) => command(argv, options),
-      ensureMirror: () => ensureCanonicalMirror({ deploymentDir, mirrorDir, remote: canonicalRemote }, { run: (argv, options) => command(argv, options) }),
+      ensureMirror: requireCompleteHistory => ensureCanonicalMirror({ deploymentDir, mirrorDir, remote: canonicalRemote },
+        { run: (argv, options) => command(argv, options) }, requireCompleteHistory),
     },
   );
   const image = `${DOCKER_NAMES.imageRepository}:hostboot-${revision}`;

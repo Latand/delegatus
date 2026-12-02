@@ -6,14 +6,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
 import { MCP_TOOL_NAMES, MCP_UPDATE_BRIDGE_TOOL_NAMES } from "../src/lib/mcp/server";
 import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
-import { viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
+import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
+import { ViewerDeploymentCoordinator } from "../src/runtime-host/deployment";
+import { writeCollidingCommits } from "../src/lib/testing/collidingCommits.fixture";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -43,8 +46,10 @@ import { initializeStateCollections, readStateImport } from "../src/lib/state/sq
 import { pipelineEvidenceSchemaReady } from "../src/lib/state/pipelineEvidenceIndex";
 import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
-import { candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
+import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
+import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
+import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
 const root = path.resolve(import.meta.dir, "..");
 const adapter = path.join(root, "scripts", "runtime-host-viewer-adapter.ts");
@@ -53,7 +58,7 @@ afterEach(() => {
   for (const sandbox of mirrorSandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function canonicalAdapterFixture() {
+function canonicalAdapterFixture(trackedBranch = "main") {
   const sandbox = createGateSandbox();
   mirrorSandboxes.push(sandbox);
   const env = isolatedEnvironment(sandbox, checkEnvironment(process.env));
@@ -94,7 +99,7 @@ if [ "$1" = compose ]; then
 fi
 exit 0
 `, { mode: 0o700 });
-  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false) => {
+  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false, tracked = false) => {
     fs.writeFileSync(log, "");
     fs.rmSync(checkout, { force: true });
     const child = Bun.spawn([process.execPath, adapter, action], {
@@ -103,11 +108,12 @@ exit 0
         ...env, PATH: `${bin}:${env.PATH}`, GIT_ALLOW_PROTOCOL: allowTransport ? "file" : "",
         MIRROR_GIT_LOG: log, MIRROR_CHECKOUT: checkout,
         LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_CANONICAL_REMOTE: source,
+        LLV_SELF_UPDATE_BRANCH: trackedBranch,
         LLV_VIEWER_PORT: "1", LLV_MCP_RUNTIME_ROOT: path.join(sandbox, "mcp-runtime"),
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
-    child.stdin.write(`${JSON.stringify({ revision: requested, deploymentId: "mirror-fixture" })}\n`);
+    child.stdin.write(`${JSON.stringify({ [tracked ? "trackedRevision" : "revision"]: requested, deploymentId: "mirror-fixture" })}\n`);
     child.stdin.end();
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr, calls: fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
@@ -156,11 +162,83 @@ test("canonical mirror candidate fetches an absent commit before exact checkout"
   expect(result.calls.some(call => call.includes(" fetch "))).toBe(true);
 });
 
+test("tracked admission covers a full SHA while canonical rollback can still resolve the side branch", async () => {
+  const fixture = canonicalAdapterFixture();
+  fixture.git(fixture.source, "checkout", "-b", "side");
+  fixture.commit("side only");
+  const side = fixture.git(fixture.source, "rev-parse", "HEAD");
+  for (const length of [39, 40]) {
+    const refused = await fixture.invoke("resolve-revision", side.slice(0, length), true, true);
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found on the tracked branch") });
+  }
+  const tracked = await fixture.invoke("resolve-revision", fixture.revision, true, true);
+  expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
+  const rollback = await fixture.invoke("resolve-revision", side);
+  expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
+});
+
+test("adapter resolves prefixes only on the configured literal branch", async () => {
+  const branch = "release/canary+1";
+  const fixture = canonicalAdapterFixture(branch);
+  fixture.git(fixture.source, "branch", branch);
+  fixture.commit("main only");
+  const main = fixture.git(fixture.source, "rev-parse", "HEAD");
+  const onBranch = await fixture.invoke("resolve-revision", fixture.revision.slice(0, 9), true, true);
+  expect(onBranch.code, onBranch.stderr).toBe(0);
+  expect(JSON.parse(onBranch.stdout)).toEqual({ revision: fixture.revision });
+  const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
+  expect(offBranch.code, offBranch.stderr).toBe(0);
+  expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
+});
+
+test("managed admission resolves the hidden parent and refuses its collision in a depth-one mirror", async () => {
+  const { git, source, sandbox, mirror, invoke } = canonicalAdapterFixture();
+  const { parent, tip } = await writeCollidingCommits(path.join(sandbox, "objects"), (...args) => git(source, ...args));
+  const resetMirror = () => {
+    fs.rmSync(mirror, { recursive: true });
+    git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+    expect(git(mirror, "rev-list", "HEAD")).toBe(tip);
+  };
+  const commands = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+    if (action !== "resolve-revision" || typeof input.trackedRevision !== "string") throw new Error(`unexpected action ${action}`);
+    const result = await invoke(action, input.trackedRevision, true, true);
+    if (result.code !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout);
+  });
+  resetMirror();
+  const journal = new RuntimeJournal(path.join(sandbox, "runtime.sqlite"));
+  try {
+    const coordinator = new ViewerDeploymentCoordinator(journal, commands, { pid: 10, startIdentity: "10:1" });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: parent.slice(0, 7), idempotencyKey: "mirror-collision" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("several commits") });
+    expect(journal.listViewerDeployments().deployments).toEqual([]);
+    resetMirror();
+    expect(await commands.resolveRevision(parent.slice(0, 9), true)).toBe(parent);
+  } finally { journal.close(); }
+});
+
+test("an incomplete canonical upstream causes an operational prefix lookup failure", async () => {
+  const { git, source, sandbox, mirror, revision, invoke, commit } = canonicalAdapterFixture();
+  commit("next release");
+  const complete = path.join(sandbox, "complete");
+  fs.renameSync(source, complete);
+  git(sandbox, "clone", "--depth=1", pathToFileURL(complete).href, source);
+  fs.rmSync(mirror, { recursive: true });
+  git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+  const result = await invoke("resolve-revision", revision.slice(0, 9), true, true);
+  expect(result.code).toBe(1);
+  expect(result.calls.some(call => call.includes(" fetch ") && call.includes("--unshallow"))).toBe(true);
+  expect(result.stderr.trim()).not.toBe("");
+  expect(result.stdout.trim()).toBe("");
+  expect(result.calls.some(call => call.includes(" rev-list "))).toBe(false);
+});
+
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {
   const fixture = canonicalAdapterFixture();
   fixture.commit("next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
-  for (const requested of [next, "origin/main", "refs/heads/main"]) {
+  for (const requested of [next, next.slice(0, 9), "origin/main", "refs/heads/main"]) {
     fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "update-ref", "refs/heads/main", fixture.revision);
     const result = await fixture.invoke("resolve-revision", requested, true);
     expect(result.code, result.stderr).toBe(0);
@@ -170,6 +248,9 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "fetch", "origin", "refs/tags/release:refs/tags/release");
   const tag = fixture.git(fixture.source, "rev-parse", "refs/tags/release");
+  const unknown = await fixture.invoke("resolve-revision", "d".repeat(9), true);
+  expect(unknown.code, unknown.stderr).toBe(0);
+  expect(JSON.parse(unknown.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
   const peeled = await fixture.invoke("resolve-revision", tag, true);
   expect(peeled.code, peeled.stderr).toBe(0);
   expect(JSON.parse(peeled.stdout)).toEqual({ revision: next });
@@ -179,7 +260,10 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   for (const action of ["resolve-revision", "build-candidate"] as const) {
     for (const requested of [fixture.tree, blob, absent, ...(action === "resolve-revision" ? ["HEAD", "--upload-pack=touch"] : [])]) {
       const result = await fixture.invoke(action, requested, true);
-      expect(result.code).toBe(1);
+      if (action === "resolve-revision" && [fixture.tree, blob, absent].includes(requested)) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found in the canonical repository") });
+      } else expect(result.code).toBe(1);
       expect(result.checkedOut).toBeNull();
       if (action === "resolve-revision" && (requested === "HEAD" || requested.startsWith("--"))) expect(result.calls).toEqual([]);
     }
@@ -395,6 +479,14 @@ const release = {
   image: "viewer:test",
   revision: "a".repeat(40),
 };
+
+test("a serving rehearsal baseline read error stays inconclusive and distinguishable from confirmed absence", async () => {
+  expect(await candidateRehearsalBaseline(null, async () => { throw new Error("unexpected read"); })).toEqual({ state: "none" });
+  expect(await candidateRehearsalBaseline(release, async () => false)).toEqual({ state: "read", previous: null });
+  expect(await candidateRehearsalBaseline(release, async () => true)).toEqual({ state: "read", previous: release });
+  expect(await candidateRehearsalBaseline(release, async () => { throw new Error("mirror unavailable"); }))
+    .toEqual({ state: "unavailable", detail: "mirror unavailable" });
+});
 
 async function currentRelease(options: { target: string; containerState?: "running" | "exited"; timeoutMs?: number }) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-current-release-adapter-"));
@@ -654,6 +746,7 @@ test("issue 2220: a recovered DNS warning does not retry a permanent final Docke
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -731,6 +824,7 @@ test("issue 2220: a final Docker DNS verdict starts the bounded build retry", as
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -959,6 +1053,36 @@ test("promotion atomically publishes the matching MCP runtime with durable evide
     publishedAt: expect.any(String),
     durable: true,
   });
+});
+
+test.each(["missing-envelope", "container-image-mismatch"] as const)("artifact promotion refuses %s before switching", async fault => {
+  const candidate = { ...release, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "candidate-release",
+    artifactDigest: "e".repeat(64), stagedAt: "2026-01-01T00:00:00.000Z",
+  } };
+  const containerId = "a".repeat(64);
+  const imageId = `sha256:${"b".repeat(64)}`;
+  const dockerScript = `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' '${imageId}' '${candidate.revision}' '${"c".repeat(40)}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then printf '{"Id":"${containerId}","Image":"%s"}\\n' '${fault === "container-image-mismatch" ? `sha256:${"d".repeat(64)}` : imageId}'; exit 0; fi
+exit 1
+`;
+  const result = await runAction({
+    action: "promote", input: { candidate }, dockerScript,
+    setupState: state => {
+      if (fault === "missing-envelope") return;
+      const directory = path.join(state, "deployments", "artifact-evidence");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, `${artifactKey(candidate.container)}.json`), JSON.stringify({
+        candidateImage: imageId, evidence: passingArtifact(),
+      }));
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain(fault === "missing-envelope" ? "ENOENT" : "candidate container image does not match");
+  expect(result.target).toBeNull();
+  expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
 });
 
 test("SQLite promotion waits for completed runtime activation", async () => {
@@ -1629,7 +1753,7 @@ test("a failed first-boot MCP probe restores the old release target and retires 
   }
 }, 20_000);
 
-test("candidate build stages the matching MCP package and stable dispatcher", async () => {
+test.each(["legacy", "verified", "missing", "mismatch"] as const)("candidate build uses the established artifact policy (%s)", async (mode) => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-build-adapter-"));
   const state = path.join(sandbox, "state");
   const bin = path.join(sandbox, "bin");
@@ -1638,6 +1762,11 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   const runtimeHome = path.join(sandbox, "runtime-home");
   const dockerLog = path.join(sandbox, "docker.log");
   const revision = "7".repeat(40);
+  const tree = "8".repeat(40);
+  const artifact = passingArtifact();
+  artifact.artifact.revision = artifact.artifact.image.revisionLabel = revision;
+  artifact.artifact.tree = mode === "mismatch" ? "9".repeat(40) : tree;
+  const preload = path.join(sandbox, "fetch.ts");
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(template, "bin"), { recursive: true });
   fs.writeFileSync(path.join(template, "bin", "mcp-server.mjs"), "process.stdout.write('dispatcher\\n');\n");
@@ -1667,10 +1796,31 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   if (fixtureInstall.exitCode !== 0) {
     throw new Error(new TextDecoder().decode(fixtureInstall.stderr));
   }
+  fs.writeFileSync(preload, `
+    globalThis.fetch = async (input) => {
+      const url = new URL(input);
+      if (url.host !== "api.github.com" || !url.pathname.startsWith("/repos/example/project/")) throw new Error("unexpected fixture URL");
+      if (url.pathname.endsWith("/check-runs")) return Response.json(${JSON.stringify({ check_runs: mode === "missing" ? [] : [{
+        id: 4, name: CANDIDATE_ARTIFACT_CHECK, app: { id: 15368 }, status: "completed", conclusion: "success", head_sha: revision,
+        external_id: candidateArtifactExternalId(artifact.producer), output: { text: JSON.stringify(artifact) },
+      }] })});
+      if (url.pathname.endsWith("/candidate-performance.yml/runs")) return Response.json({ workflow_runs: [] });
+      if (url.pathname.endsWith("/attempts/2")) return Response.json(${JSON.stringify({
+        id: artifact.producer.runId, run_attempt: artifact.producer.runAttempt, head_branch: "main", head_sha: revision,
+        path: artifact.producer.path, event: "push", status: "completed", conclusion: "success",
+      })});
+      throw new Error("unexpected fixture API route");
+    };
+  `);
   const git = path.join(bin, "git");
   fs.writeFileSync(git, `#!/bin/sh
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then
+  if [ "$FAKE_ARTIFACT_MODE" != "legacy" ]; then printf 'present\\n'; fi
+  exit 0
+fi
+if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ] && [ "\${5:-}" = "$FAKE_REVISION^{tree}" ]; then printf '%s\\n' "$FAKE_ARTIFACT_TREE"; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; cp -R "$FAKE_SOURCE_TEMPLATE/." "$6/"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
@@ -1688,15 +1838,21 @@ if [ "$1 $2" = "build --pull" ]; then exit 0; fi
 if [ "$1 $2" = "build --target" ]; then exit 0; fi
 if [ "$1 $2" = "container ls" ]; then exit 0; fi
 if [ "$1 $2" = "image rm" ]; then exit 0; fi
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' "$FAKE_IMAGE_ID" "$FAKE_REVISION" "$FAKE_ARTIFACT_TREE"; exit 0; fi
 exit 1
 `, { mode: 0o755 });
-  const child = Bun.spawn([process.execPath, adapter, "build-candidate"], {
+  const child = Bun.spawn([process.execPath, "--preload", preload, adapter, "build-candidate"], {
     cwd: root,
     env: {
       ...process.env,
       HOME: runtimeHome,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       FAKE_COMPOSE: composeSnapshot(),
+      FAKE_ARTIFACT_MODE: mode,
+      FAKE_REVISION: revision,
+      FAKE_ARTIFACT_TREE: tree,
+      FAKE_IMAGE_ID: `sha256:${"a".repeat(64)}`,
+      LLV_VIEWER_CANONICAL_REMOTE: "https://github.com/example/project.git",
       FAKE_DOCKER_LOG: dockerLog,
       FAKE_SOURCE_TEMPLATE: template,
       LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1",
@@ -1716,9 +1872,16 @@ exit 1
   const stderr = await new Response(child.stderr).text();
   try {
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    if (mode === "missing" || mode === "mismatch") {
+      expect(fs.existsSync(dockerLog)).toBeFalse();
+      expect(JSON.parse(stdout)).toMatchObject({ buildRefused: expect.stringContaining(mode === "missing" ? "no artifact evidence" : "the candidate is") });
+      return;
+    }
     const candidate = JSON.parse(stdout) as {
+      artifactEvidence: boolean;
       mcpRuntime: { revision: string; releaseId: string; artifactDigest: string };
     };
+    expect(candidate.artifactEvidence).toBe(mode === "verified");
     const candidateReleaseId = candidate.mcpRuntime.releaseId;
     expect(typeof candidateReleaseId).toBe("string");
     expect(candidate.mcpRuntime).toMatchObject({
@@ -1735,7 +1898,11 @@ exit 1
       .find((line) => line.startsWith("build --pull"));
     expect(buildCall).toContain(`--build-arg LLV_RUNTIME_HOME=${runtimeHome}`);
     const gateCall = fs.readFileSync(dockerLog, "utf8").split("\n").find((line) => line.startsWith("build --target candidate-gate"));
-    expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    if (mode === "legacy") expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    else {
+      expect(gateCall).toBeUndefined();
+      expect(buildCall).toContain(`--label dev.live-log-viewer.tree=${tree}`);
+    }
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -1753,6 +1920,7 @@ test("issue 1045: a Compose key the running deployer cannot apply is refused bef
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "remote" ] || [ "\${3:-}" = "fetch" ] || [ "\${3:-}" = "cat-file" ]; then exit 0; fi

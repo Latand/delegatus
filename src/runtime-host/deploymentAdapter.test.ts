@@ -11,6 +11,9 @@ import type {
 } from "@/lib/runtime/contracts";
 
 import { CANDIDATE_PERFORMANCE_BOUNDS, candidatePerformanceBreaches, type CandidatePerformanceEvidence, type CandidatePerformanceMeasurements } from "./candidatePerformance";
+import { FakeDeploymentAdapter } from "./fixtures/fakeDeploymentAdapter";
+import { ViewerDeploymentCoordinator } from "./deployment";
+import { RuntimeJournal } from "./journal";
 import { HostCommandViewerDeploymentAdapter } from "./deploymentAdapter";
 import { PASSING_RG2, passingCandidatePerformanceMeasurements } from "./fixtures/candidatePerformanceMeasurements";
 import { promotedViewerReadinessPhase } from "./deploymentHealth";
@@ -19,6 +22,41 @@ import type { RuntimeHostHandoffIntent } from "./hostRelease";
 import { completeRuntimeHostHandoff, runtimeHostSuccessorName } from "./hostSuccessor";
 
 const sandboxes: string[] = [];
+
+test("artifact candidates need matching evidence and every local pass, including handoff after publication", async () => {
+  const revision = "a".repeat(40);
+  const candidate = { revision, artifactEvidence: true, image: "viewer:test", container: "viewer-test", endpoint: "http://127.0.0.1:19312" };
+  const probes = {
+    checkedAt: "2026-01-01T00:00:00.000Z", endpoint: candidate.endpoint, processReady: true, rootStatus: 200,
+    authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: true,
+  };
+  const ready = { ok: true };
+  const artifactPerformance = {
+    expected: true, revision, tree: "b".repeat(40), measuredImage: `sha256:${"a".repeat(64)}`,
+    candidateImage: `sha256:${"b".repeat(64)}`, scenarioVersion: 1, producerRunId: 3,
+  };
+  const localChecks = { readiness: ready, storage: ready, board: ready, timing: ready, rollback: ready };
+  const runtimeHost = {
+    checkedAt: probes.checkedAt, runtime: "bun", ok: true,
+    succession: { predecessorReadyMs: 1, successorTookOverMs: 1, completed: true },
+    listener: { windowMs: 1, polls: 1, answered: 1, abandoned: 1 },
+    socket: { polls: 1, answered: 1, abandoned: 1 },
+  };
+  const adapter = (value: object) => new HostCommandViewerDeploymentAdapter(async () => value);
+  for (const missing of [undefined, { ...artifactPerformance, revision: "c".repeat(40) }]) {
+    expect(await adapter({ ...probes, artifactPerformance: missing, localChecks, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
+      ok: false, detail: expect.stringContaining("matching artifact performance evidence"),
+    });
+  }
+  expect(await adapter({ ...probes, artifactPerformance, localChecks: { ...localChecks, board: undefined }, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
+    ok: false, detail: expect.stringContaining("all required local checks"),
+  });
+  expect((await adapter({ ...probes, artifactPerformance, localChecks, runtimeHost }).verifyCandidate(candidate)).ok).toBeTrue();
+  expect(await adapter(probes).verifyPromoted(candidate)).toMatchObject({ ok: false, detail: expect.stringContaining("live-work handoff") });
+  expect(await adapter({ ...probes, localChecks: { handoff: { ok: false, completed: 1, total: 2, detail: "live-work handoff incomplete" } } }).verifyPromoted(candidate)).toMatchObject({
+    ok: false, detail: "live-work handoff incomplete",
+  });
+});
 afterEach(() => {
   for (const dir of sandboxes.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -635,6 +673,53 @@ test("a boot whose MCP runtime is already published carries no reconciliation", 
   expect(await adapter.reconcileMcpRuntime("a".repeat(40))).toBeNull();
 });
 
+test("prefix lookups join and refuse while the original command adapter build finishes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-prefix-build-"));
+  sandboxes.push(dir);
+  const stateFile = path.join(dir, "adapter.json");
+  const gate = path.join(dir, "release-build");
+  const executable = path.join(dir, "adapter.ts");
+  const revision = "a".repeat(40);
+  const adapter = new FakeDeploymentAdapter();
+  const candidate = await adapter.buildCandidate("fixture", revision);
+  fs.writeFileSync(executable, `#!${process.execPath}
+const input = JSON.parse(await Bun.stdin.text());
+if (process.argv[2] === "build-candidate") {
+  while (!await Bun.file(${JSON.stringify(gate)}).exists()) await Bun.sleep(10);
+  console.log(JSON.stringify({ ...${JSON.stringify(candidate)}, container: input.deploymentId }));
+} else {
+  const sha = ${JSON.stringify(revision)};
+  console.log(JSON.stringify(sha.startsWith(input.trackedRevision ?? input.revision)
+    ? { revision: sha } : { revisionRefused: "Unknown commit on the tracked branch" }));
+}
+`, { mode: 0o700 });
+  const commands = HostCommandViewerDeploymentAdapter.fromExecutable(executable, { stateFile });
+  adapter.resolveRevision = commands.resolveRevision.bind(commands);
+  adapter.buildCandidate = commands.buildCandidate.bind(commands);
+  const journal = new RuntimeJournal(path.join(dir, "runtime.sqlite"));
+  const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 10, startIdentity: "10:1" });
+  try {
+    const first = await coordinator.requestViewerDeployment({ revision, idempotencyKey: "original" });
+    await waitForFile(stateFile);
+    const owner = fs.readFileSync(stateFile, "utf8");
+    expect(JSON.parse(owner).action).toBe("build-candidate");
+    const join = await coordinator.requestViewerDeployment({ trackedRevision: revision.slice(0, 9), idempotencyKey: "join" });
+    expect(join).toMatchObject({ state: "accepted", deploymentId: first.deploymentId, revision });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: "bbbbbbb", idempotencyKey: "unknown" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused" });
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(owner);
+    fs.writeFileSync(gate, "");
+    expect(await coordinator.waitForDeployment(first.deploymentId)).toMatchObject({
+      deploymentId: first.deploymentId, phase: "succeeded", candidate: { container: first.deploymentId },
+    });
+  } finally {
+    fs.writeFileSync(gate, "");
+    const first = journal.viewerDeploymentByIdempotencyKey("original");
+    if (first) await coordinator.waitForDeployment(first.deploymentId);
+    journal.close();
+  }
+}, 15_000);
+
 test("replacement host reconciles an orphaned adapter process before replay", async () => {
   const fixture = sleepingAdapter();
   const first = HostCommandViewerDeploymentAdapter.fromExecutable(fixture.executable, { stateFile: fixture.stateFile, timeouts: { "resolve-revision": 60_000 } });
@@ -643,32 +728,32 @@ test("replacement host reconciles an orphaned adapter process before replay", as
     .then(() => null)
     .catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
   await Promise.race([
-    waitForFile(fixture.stateFile),
+    waitForFile(`${fixture.stateFile}.resolve`),
     outcome.then((error) => {
       if (error) throw error;
       throw new Error("orphaned adapter exited before publishing ownership");
     }),
   ]);
-  const orphanedPid = recordedPid(fixture.stateFile);
+  const orphanedPid = recordedPid(`${fixture.stateFile}.resolve`);
 
   const replacement = HostCommandViewerDeploymentAdapter.fromExecutable(fixture.executable, { stateFile: fixture.stateFile });
   await replacement.reconcile();
 
   expect(await outcome).toBeInstanceOf(Error);
   expect(processGroupAlive(orphanedPid)).toBe(false);
-  expect(fs.existsSync(fixture.stateFile)).toBe(false);
+  expect(fs.existsSync(`${fixture.stateFile}.resolve`)).toBe(false);
 });
 
 test("adapter action deadline terminates the process tree and clears durable ownership", async () => {
   const fixture = sleepingAdapter();
   const adapter = HostCommandViewerDeploymentAdapter.fromExecutable(fixture.executable, { stateFile: fixture.stateFile, timeouts: { "resolve-revision": 20 } });
   const pending = adapter.resolveRevision("origin/main");
-  await waitForFile(fixture.stateFile);
-  const timedOutPid = recordedPid(fixture.stateFile);
+  await waitForFile(`${fixture.stateFile}.resolve`);
+  const timedOutPid = recordedPid(`${fixture.stateFile}.resolve`);
 
   await expect(pending).rejects.toThrow("timed out");
   expect(processGroupAlive(timedOutPid)).toBe(false);
-  expect(fs.existsSync(fixture.stateFile)).toBe(false);
+  expect(fs.existsSync(`${fixture.stateFile}.resolve`)).toBe(false);
 });
 
 /* #1216: the runtime-host log carried nothing about a running deployment, so a

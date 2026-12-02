@@ -40,7 +40,9 @@ export interface AutoState {
   lastBlockers: QuietBlockers | null;
   quietSince: string | null;
   noticeAt: string | null;
-  deferred?: { at: string; until: string; reason: "launch-hold-expired" } | null;
+  deferred?: { at: string; until: string; reason: "launch-hold-expired" | "candidate-retry" } | null;
+  artifactGreen?: { target: string; verdict: GreenVerdict } | null;
+  candidateRetries?: { target: string; count: number } | null;
   drain: { id: string; target: Revision; since: string; overranAt: string | null; blockers: QuietBlockers | null; admitted?: boolean; acknowledgedAt?: string; force?: boolean;
     holdSince?: string;
     /** Keep the no-start age across completion; version fences the last stable probe. */

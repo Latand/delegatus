@@ -9,6 +9,7 @@ import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
+import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
@@ -38,6 +39,7 @@ const PROJECT_TOOLS = new Set([
   "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "list_tasks", "get_task",
   "conversation_action", "conversation_migration", "agent_fleet", "agent_activity", "lifecycle_events", "bridge_report", "bridge_directive",
   "get_orchestrator", "create_orchestrator", "send_message_to_orchestrator", "ask_orchestrator_in_parallel", "rotate_orchestrator", "seat_tick_settings",
+  "legatus_decide",
 ]);
 // A project's seat keeps the Telegram grant on its record under member reach
 // (`seatHoldsTelegramGrant`), with the chats the agent route serves any caller.
@@ -103,7 +105,10 @@ export function withWorkspaceMcpFence(
         return Object.hasOwn(current.conversations, id) ? current.conversations[id]!
           : Object.values(current.conversations).find(row => row.generations.some(generation => generation.path === id) || row.continuityPaths?.includes(id)) ?? null;
       });
-      const principal = conversationWorkspacePrincipal(lookup, callerId, store);
+      const legatus = currentLegatusSeat(callerId);
+      const resolvePrincipal = (team = existingTeamStore()) => conversationWorkspacePrincipal(lookup, callerId, team)
+        ?? currentLegatusSeat(callerId)?.workspace ?? null;
+      const principal = resolvePrincipal(store);
       const principalIdentity = JSON.stringify(principal);
       const conversationProject = (id: string): string | null => {
         if (dependencies.workspaceProject) return dependencies.workspaceProject(id);
@@ -111,6 +116,22 @@ export function withWorkspaceMcpFence(
         return conversationProjectKey(record?.projectOwnership, record?.generations.at(-1)?.launchProfile, { project: conversationCatalogEntry(id)?.project });
       };
       const project = principal || boardRead ? conversationProject(callerId ?? "") : null;
+      const assertLegatusCaller = () => {
+        if (!legatus) return;
+        const current = currentLegatusSeat(callerId);
+        const team = existingTeamStore();
+        if (current?.seatEpoch !== legatus.seatEpoch || current.project !== legatus.project
+          || JSON.stringify(current.workspace) !== JSON.stringify(legatus.workspace)
+          || JSON.stringify(resolvePrincipal(team)) !== principalIdentity
+          || (current.workspace && team?.member(current.workspace.memberId)?.status !== "active")
+          || (principal && team?.member(principal.memberId)?.status !== "active")) denied("legatus-caller");
+      };
+      const liveAccess = (bound: NonNullable<typeof principal>) => {
+        const access = workspacePrincipalAccess(bound);
+        if (!legatus?.workspace || JSON.stringify(legatus.workspace) === principalIdentity) return access;
+        const seatAccess = workspacePrincipalAccess(legatus.workspace);
+        return (target: string | null | undefined) => access(target) && seatAccess(target);
+      };
       const responseProjects: string[] = [];
       const boardCaller = boardRead ? captureBoardCaller(dependencies, { ...context, responseAuthority: undefined }) : undefined;
       const assertBoardCaller = () => runWithMcpCallerResolution(() => {
@@ -119,10 +140,11 @@ export function withWorkspaceMcpFence(
         const currentId = current.kind === "worker" || current.kind === "root" ? current.conversationId : null;
         if (current.kind !== authority.kind || currentId !== callerId
           || conversationProject(callerId ?? "") !== project
-          || JSON.stringify(conversationWorkspacePrincipal(lookup, callerId)) !== principalIdentity) denied("board-caller");
+          || JSON.stringify(resolvePrincipal()) !== principalIdentity) denied("board-caller");
+        assertLegatusCaller();
         if (principal) {
-          const currentAccess = workspacePrincipalAccess(principal);
-          if (!currentAccess(project) || !responseProjects.every(currentAccess)) denied("board-project");
+          const currentAccess = liveAccess(principal);
+          if ((!legatus && !currentAccess(project)) || !responseProjects.every(currentAccess)) denied("board-project");
         }
         boardCaller?.assert();
       });
@@ -143,13 +165,15 @@ export function withWorkspaceMcpFence(
       const recordedRead = tool === "recorded_check" && input.action === "read";
       if (!recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
-      let allowed = workspacePrincipalAccess(principal);
+      let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
       // so the identity pass skips them. The result scan below still runs.
       const delegated = !PROJECT_TOOLS.has(tool);
       const granted = () => { if (seatTelegram && !seatHoldsTelegramGrant(callerId, store, lookup)) denied("telegram-grant"); };
       granted();
-      const allowedProjects = workspaceDirectory(store).workspaces.find(workspace => workspace.id === principal.workspaceId)?.projects ?? [];
+      const workspaces = workspaceDirectory(store).workspaces;
+      const allowedProjects = legatus ? [...new Set(workspaces.flatMap(workspace => workspace.projects))].filter(allowed)
+        : workspaces.find(workspace => workspace.id === principal.workspaceId)?.projects ?? [];
       const args = { ...input };
       const named = typeof input.project === "string" ? input.project.trim() : "";
       const aliasSnapshot = boardRead ? projectAliasSnapshot({ strict: true }) : { aliases: {}, displayNames: {} };
@@ -184,7 +208,9 @@ export function withWorkspaceMcpFence(
       if (boardRead && typeof args.project === "string" && !args.project.trim()) args.project = project;
       if (COLLECTIONS.has(tool) && !args.project) args.project = project;
       const aliasesUnchanged = boardRead ? captureBoardAliasProof(named, typeof args.project === "string" ? args.project : "", aliases, aliasSnapshot.displayNames, dependencies, accepted) : undefined;
-      const checks: { name: string; project: () => string | null | undefined }[] = [{ name: "caller-project", project: () => project }];
+      const ownSettings = tool === "seat_tick_settings" && legatus ? legatus.project : null;
+      const allowsTarget = (target: string | null | undefined) => Boolean(ownSettings && target === ownSettings) || allowed(target);
+      const checks: { name: string; project: () => string | null | undefined }[] = legatus ? [] : [{ name: "caller-project", project: () => project }];
       const add = (name: string, project: () => string | null | undefined) => checks.push({ name, project });
       const task = (id: string) => {
         const source = dependencies.taskSelectionSource?.();
@@ -245,12 +271,16 @@ export function withWorkspaceMcpFence(
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const assert = () => {
+        assertLegatusCaller();
         if (boardRead) {
           assertBoardCaller();
           if (!aliasesUnchanged?.()) denied("board-alias");
         }
-        allowed = workspacePrincipalAccess(principal);
-        for (const check of checks) if (!allowed(check.project())) denied(check.name);
+        allowed = liveAccess(principal);
+        for (const check of checks) {
+          const target = check.project();
+          if (!(check.name === "argument:project" ? allowsTarget(target) : allowed(target))) denied(check.name);
+        }
         const targetEngine = typeof args.conversationId === "string" ? lookup(args.conversationId)?.engine : null;
         const engine = targetEngine ?? args.engine;
         for (const key of ["account", "accountId", "targetAccountId"]) if (typeof args[key] === "string" && (engine === "claude" || engine === "codex")) {
@@ -260,9 +290,10 @@ export function withWorkspaceMcpFence(
         }
       };
       assert();
+      if (legatus) retainResponseAuthority(context ?? {}, assert);
       let answerProjects: string[] = [];
       const answerProject = (value: string): boolean => {
-        if (allowed(value)) return true;
+        if (allowsTarget(value)) return true;
         const resolution = resolveShortId(answerProjects, value);
         return resolution.kind === "match" && allowed(resolution.value);
       };
@@ -285,7 +316,7 @@ export function withWorkspaceMcpFence(
          reaches, and its own uploads under the name its capability gets on the
          upload routes. */
       const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
-      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, images, async () => {
+      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowsTarget(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
           ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
             assertCaller() { context?.assertCaller?.(); assert(); } } : {}),
@@ -312,7 +343,7 @@ export function withWorkspaceMcpFence(
           const visit = (value: unknown): void => {
             if (!value || typeof value !== "object" || seen.has(value)) return;
             seen.add(value);
-            if (typeof (value as { project?: unknown }).project === "string" && !allowed((value as { project: string }).project)) denied("response-project");
+            if (typeof (value as { project?: unknown }).project === "string" && !allowsTarget((value as { project: string }).project)) denied("response-project");
             // A record's agent author names the sender's project as a label. It
             // is no row of that project; the compact answer withholds it below.
             for (const [key, item] of Object.entries(value)) if (key !== "author") visit(item);

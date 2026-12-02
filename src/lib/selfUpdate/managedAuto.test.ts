@@ -289,13 +289,62 @@ function scenario(enabled = true) {
     setGreen: (value: typeof green) => { green = value; }, greenReads: () => greenReads,
     setRemote: (value: string) => { remote = value; }, setRelease: (value: string | null) => { release = value; },
     setModeReadHook: (hook: ((read: number) => Promise<void>) | null) => { modeReadHook = hook; },
-    finish: (phase: "succeeded" | "rolled-back" | "failed", error: string | null = null) => {
+    finish: (phase: "succeeded" | "rolled-back" | "failed", error: string | null = null, retry?: Pick<ViewerDeploymentStatus, "retryReason" | "retryAfter">) => {
       if (!status) throw new Error("deployment was not requested");
-      status = { ...status, phase, terminal: true, error, updatedAt: new Date(now).toISOString(), revisionNumber: status.revisionNumber + 1 };
+      status = { ...status, phase, terminal: true, error, ...retry, updatedAt: new Date(now).toISOString(), revisionNumber: status.revisionNumber + 1 };
       if (phase === "succeeded") release = TARGET;
     },
   };
 }
+
+test("waiting for artifact evidence leaves launches and builds open", async () => {
+  const h = scenario();
+  let pending = true;
+  h.deps.green!.readArtifact = async () => pending ? { state: "pending", detail: "waiting for evidence" } : { state: "green" };
+  const service = h.service();
+  try {
+    await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+    expect(h.requests).toHaveLength(0);
+    pending = false;
+    h.advance(15 * 60_000);
+    await service.autoTick();
+    expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())?.target).toBe(TARGET);
+    h.advance(60_000);
+    await service.autoTick();
+    expect(h.requests).toHaveLength(1);
+  } finally { service.stop(); }
+});
+
+test("retryable candidate failure defers three times across service reconstruction", async () => {
+  const h = scenario();
+  let service = h.service();
+  try {
+    for (let index = 0; index < 4; index++) {
+      await service.autoTick();
+      h.advance(60_000);
+      await service.autoTick();
+      expect(h.requests).toHaveLength(index + 1);
+      h.finish("failed", "outside CPU did not clear", {
+        retryReason: "candidate-rehearsal", retryAfter: new Date(h.deps.now() + 30 * 60_000).toISOString(),
+      });
+      await service.snapshot();
+      const saved = readAuto(join(h.dir, "auto.json"));
+      expect(saved.managedPending).toBeNull();
+      expect(activeDrain(join(h.dir, "auto-drain.json"), h.deps.now())).toBeNull();
+      if (index === 3) {
+        expect(saved).toMatchObject({ enabled: false, off: { reason: "outside CPU did not clear" } });
+        break;
+      }
+      expect(saved).toMatchObject({ enabled: true, deferred: { reason: "candidate-retry" }, candidateRetries: { target: TARGET, count: index + 1 } });
+      service.stop();
+      service = h.service();
+      await service.autoTick();
+      expect(h.requests).toHaveLength(index + 1);
+      h.advance(30 * 60_000);
+    }
+  } finally { service.stop(); }
+});
 
 test.each(["succeeded", "rolled-back", "failed"] as const)("accepted receipt persistence failure retains custody through reconstruction and healthy %s", async (phase) => {
   const h = scenario();

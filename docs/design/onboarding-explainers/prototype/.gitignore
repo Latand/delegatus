@@ -1,0 +1,5 @@
+# Rendered frames and videos stay out of the tree: they go to $LLV_EVIDENCE_DIR (README.md, "Rendering").
+*.png
+*.webm
+*.mp4
+frames/

@@ -357,6 +357,8 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  /** A reservation becomes wakeable when its structured launch payload commits. */
+  operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
   proactiveTaskIds?: string[];
   /** Terminal native evidence retained with this launch, including an open
@@ -629,6 +631,8 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
+  /** Project of a direct operator launch, attested by the Viewer. */
+  operatorLaunchWakeProject?: string;
   engine: AgentEngine;
   cwd: string;
   transport?: "tmux" | "structured" | null;
@@ -5163,6 +5167,9 @@ function normalizePendingOrchestratorSeatIdentity(value: unknown): IdentityWaveS
 }
 
 function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnReceipt {
+  const wake = value.operatorLaunchWake;
+  if (wake !== undefined && (!wake || typeof wake.project !== "string" || !wake.project
+    || !["reserved", "pending", "recorded"].includes(wake.state))) throw new Error("operator launch wake is malformed");
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
     || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
@@ -8904,6 +8911,8 @@ export class AgentRegistry {
         .flatMap(id => registryReceiptsForConversation(file, id).flatMap(row => row.failureReporting?.taskIds ?? [])))];
       const receipt: SpawnReceipt = {
         launchId: crypto.randomUUID(),
+        ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
+          ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
@@ -9062,9 +9071,30 @@ export class AgentRegistry {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
       }
       receipt.queuedPinnedSpawn = normalized;
+      if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
       receipt.launchProfile = emptyLaunchProfile({ ...receipt.launchProfile, title: queuedTitle }, this.mcpGrantPolicy);
       return clone(receipt);
     });
+  }
+
+  pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return this.sqliteStore.pendingOperatorLaunchWakes(limit);
+    }
+    // The deprecated JSON backends already read the snapshot into memory.
+    return this.readKeyed(file => Object.values(file.receipts)
+      .filter(receipt => receipt.operatorLaunchWake?.state === "pending")
+      .slice(0, limit)
+      .map(receipt => ({ launchId: receipt.launchId, conversationId: receipt.conversationId, project: receipt.operatorLaunchWake!.project })));
+  }
+
+  async recordOperatorLaunchWakes(launchIds: readonly string[], waitDeadlineAt?: number): Promise<void> {
+    await this.deliveryWriteOrBusy({ label: "registry.recordOperatorLaunchWakes", waitDeadlineAt }, () => this.mutate(file => {
+      for (const id of launchIds) {
+        const wake = file.receipts[id]?.operatorLaunchWake;
+        if (wake?.state === "pending") wake.state = "recorded";
+      }
+    }));
   }
 
   /** Defer unbound work and release its lease atomically. A later owner wins. */

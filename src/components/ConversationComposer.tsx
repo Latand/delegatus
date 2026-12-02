@@ -317,6 +317,15 @@ const retryParentOperationId = (receipt: RuntimeReceipt): string | null =>
     it can name an operation an earlier attempt already owns. */
 const PRE_ADMISSION_REFUSALS: ReadonlySet<number> = new Set([400, 403, 413, 415]);
 
+function attachmentSendFailure(t: TFunction, status: number | undefined, uncertain: boolean, reason?: string): string {
+  if (uncertain) return t("composer.deliveryUnconfirmed");
+  if (status === 401) return t("attach.sendSignIn");
+  if (status === 403) return t("attach.sendAccessDenied");
+  if (status === 413) return t("attach.sendTooLarge");
+  if (status === 415) return t("attach.sendUnsupported");
+  return t(failureReasonKey(reason) ?? "attach.sendFailed");
+}
+
 /** Journal receipts that speak for one retained message, oldest first, in the
     journal's presentation identity: the operation admitted under the original
     key, whose revisions keep rising across every retry leaf. A local retry
@@ -4455,8 +4464,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          uncertain never carries it. Read only alongside the absence of an
          operation and a receipt: an identity the server named is evidence of
          admission, and evidence outranks a word. */
-      const refusedBeforeDispatch = json.delivery === "refused" && !json.operationId && !json.receipt
-        && json.error !== "receipt-identity-mismatch";
+      const hasSentAttachments = sentImages.length > 0 || sentFiles.length > 0;
+      const refusedBeforeDispatch = !json.operationId && !json.receipt && json.error !== "receipt-identity-mismatch"
+        && (json.delivery === "refused" || (hasSentAttachments && json.structured
+          && json.status !== undefined && PRE_ADMISSION_REFUSALS.has(json.status)));
       if (durable && json.receipt) {
         if (!await composerSubmissionPayloads.observe(durable.ref, json.receipt)) {
           json = { ...json, ok: false, receipt: undefined, operationId: undefined, error: "receipt-identity-mismatch" };
@@ -4570,16 +4581,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         // same bounded recovery as a request that throws or never answers.
         else if (possiblyAccepted && outboxId) reconcileUnconfirmedAdmission();
         else settleOutbox("failed", failure);
-        /* The message's own row says this now, in the operator's language,
-           with the runtime's English sentence one tap behind it (slice 3 §5).
-           Repeating the raw sentence under the composer is both the second
-           status surface this slice removes and the exact thing the operator
-           photographed: provider prose in an interface that is not in English.
-           Only a submission with no row of its own still announces here, and
-           it announces the human reason when one is known. */
-        const owned = Boolean(outboxId) && readOutbox(cardId).some((entry) => entry.id === outboxId);
-        const humanReason = failureReasonKey(failure);
-        setStatus(owned ? null : { kind: "err", text: humanReason ? t(humanReason) : failure });
+        if (hasSentAttachments) {
+          setStatus({ kind: "err", text: attachmentSendFailure(t, json.status, possiblyAccepted, failure) });
+        } else {
+          const owned = Boolean(outboxId) && readOutbox(cardId).some((entry) => entry.id === outboxId);
+          const humanReason = failureReasonKey(failure);
+          setStatus(owned ? null : { kind: "err", text: humanReason ? t(humanReason) : failure });
+        }
         return;
       }
       if (json.structured && json.receipt) {
@@ -5199,7 +5207,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        copy stays on the panel until it is discarded or queued again. An
        UNKNOWN outcome gives it back too, and the operation stays recoverable
        from the panel. */
-    setStatus({ kind: "err", text: answer.error ?? t("queue.refused") });
+    setStatus({ kind: "err", text: snapshot.images.length || snapshot.files.length
+      ? attachmentSendFailure(t, answer.status, answer.outcome === "unknown", answer.error)
+      : answer.error ?? t("queue.refused") });
     if (textRef.current.trim() || attachments.attachmentsRef.current.length || (snapshot.chipProject && readTaskChips(snapshot.chipProject).length)) return;
     if (snapshot.chipProject) restoreTaskChips(snapshot.chipProject, snapshot.chips);
     setText(snapshot.text);
@@ -5231,7 +5241,11 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       const answer = await nativeQueue.submit({ ...envelope.mutation, binding: envelope.binding }, envelope.key);
       settleHandOff(envelope.key, answer);
       setUnresolvedAdmissions(unresolvedHandoffs(cardId));
-      if (!answer.ok) setStatus({ kind: "err", text: answer.error ?? t("queue.refused") });
+      if (!answer.ok) {
+        setStatus({ kind: "err", text: envelope.mutation.images?.length || envelope.mutation.files?.length
+          ? attachmentSendFailure(t, answer.status, answer.outcome === "unknown", answer.error)
+          : answer.error ?? t("queue.refused") });
+      }
     })();
   };
 

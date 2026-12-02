@@ -82,6 +82,7 @@ beforeEach(async () => {
     return answer();
   });
   relay = clonePairing(server.origin); relay.features = ["clone_send_methods"];
+  relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
@@ -473,27 +474,41 @@ test("a cold directory with multiple possible clone senders requires coverage be
     .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   expect(sends).toHaveLength(1);
 });
-test("an approved file waits for a clone when a cold directory has multiple senders", async () => {
-  const id = "700000105";
-  store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
-  service.setChat(id, "ambiguous-private", true);
-  relay.targets.push({ ...relay.targets[0]!, id: "second-clone" });
-  targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second-clone", name: "Second clone" });
-  directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR!, "cold-clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
-  const outside = path.join(path.dirname(path.dirname(pdf)), "ambiguous.pdf"); fs.copyFileSync(pdf, outside);
-  const input = { ...common("ambiguous-confirmation"), chat: "ambiguous-private", topicId: undefined, document: { path: outside } };
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", message: expect.stringContaining("Refresh the chat's sender") });
-  expect(confirmationSequence).toBe(0);
-  expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  expect(sends).toHaveLength(0);
-  await service.discoverCloneChats();
+test.each([false, true])("cold private file approval follows active install coverage, active=%s", async active => {
+  const owner = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(owner), type: "private" }, null, new Date(now));
+  service.setChat(owner, "owner-inbox", true);
+  const install = targetCatalog.targets[0]!;
+  install.active = active;
+  const serviceClone = { ...install, target_id: "service-clone", name: "Service clone", active: true, chats: [] };
+  const binding = relay.targets[0]!;
+  relay.targets.unshift({ ...binding, id: serviceClone.target_id, answered_by: "service" });
+  targetCatalog.targets.unshift(serviceClone);
+  if (active) {
+    relay.targets.splice(1, 0, { ...binding, id: "second-clone" });
+    targetCatalog.targets.splice(1, 0, { ...install, target_id: "second-clone", name: "Second clone", chats: [] });
+  }
+  const outside = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, outside);
+  const input = { ...common("private-confirmation"), chat: "owner-inbox", topicId: undefined, document: { path: outside } };
   const confirmationId = "clone-methods-confirmation-1";
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ extra: { confirmation: { id: confirmationId } } });
-  const confirmation = service.fileConfirmation(confirmationId);
-  expect(await service.decideFileConfirmation(confirmationId, confirmation.digest, true, () => {}))
-    .toMatchObject({ sentBy: { name: "Report clone" } });
+  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots",
+    ...(active ? { extra: { confirmation: { id: confirmationId } } } : { message: expect.stringContaining("Refresh the chat's sender") }),
+  });
+  expect(relayRequests).toContain("/api/relay/v1/targets?include=chats");
+  expect(sends).toHaveLength(0);
+  if (active) {
+    expect(await directory.route(owner)).toMatchObject({ targetId: install.target_id });
+    const confirmation = service.fileConfirmation(confirmationId);
+    expect(await service.decideFileConfirmation(confirmationId, confirmation.digest, true, () => {}))
+      .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
+    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([`/api/relay/v1/targets/${install.target_id}/send`]);
+    expect(sends).toHaveLength(1);
+  } else {
+    expect(await directory.route(owner)).toBeNull();
+    expect(confirmationSequence).toBe(0);
+    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([]);
+  }
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  expect(sends).toHaveLength(1);
 });
 
 test("a rate-limited review resumes only the original clone and exact part plan", async () => {

@@ -655,6 +655,9 @@ test("lane churn during every PR refresh still wakes the seat in one check", asy
 });
 
 const localGitWatchdogMode = process.env.LLV_LOCAL_GIT_WATCHDOG_MODE;
+const localGitStartupMs = 60_000;
+const localGitBlockedMs = 2_000;
+const localGitAdapters = ["hung", "failed"] as const;
 
 test.skipIf(!localGitWatchdogMode)("local Git wake watchdog child", async () => {
   const repo = process.env.LLV_LOCAL_GIT_WATCHDOG_REPO!;
@@ -703,7 +706,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
   git(["update-ref", "-d", "refs/heads/main"]);
   expect(git(["remote"])).toBe("");
 
-  for (const adapter of ["hung", "failed"] as const) {
+  for (const adapter of localGitAdapters) {
     const child = spawn(process.execPath, ["test", import.meta.path, "--test-name-pattern", "local Git wake watchdog child"], {
       env: { ...process.env, LLV_LOCAL_GIT_WATCHDOG_MODE: adapter, LLV_LOCAL_GIT_WATCHDOG_REPO: repo, LLV_LOCAL_GIT_WATCHDOG_TIP: tip },
       stdio: ["ignore", "pipe", "pipe"],
@@ -714,7 +717,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
     let timedOut = false;
     // The child keeps its own two-second check budget; allow interpreter
     // startup and fixture imports before that check starts.
-    const watchdog = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 15_000);
+    const watchdog = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, localGitStartupMs);
     try {
       const result = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
         child.once("error", reject);
@@ -733,7 +736,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
   blocked.stdout.on("data", chunk => { blockedOutput += chunk.toString(); });
   blocked.stderr.on("data", chunk => { blockedOutput += chunk.toString(); });
   let blockedByWatchdog = false;
-  const watchdog = setTimeout(() => { blockedByWatchdog = true; blocked.kill("SIGKILL"); }, 2_000);
+  const watchdog = setTimeout(() => { blockedByWatchdog = true; blocked.kill("SIGKILL"); }, localGitBlockedMs);
   try {
     const result = await new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
       blocked.once("error", reject);
@@ -815,7 +818,7 @@ test.skipIf(!!localGitWatchdogMode)("local commits from a finished lane wake und
     await gatherSeatTickInput(PROJECT, diagnosticRig.deps.readState!(PROJECT), DEFAULT_SEAT_TICK_POLICY, diagnosticRig.deps.sources!);
     expect(errors.mock.calls.flat().join(" ")).toContain("local Git ancestry unavailable");
   } finally { errors.mockRestore(); }
-});
+}, localGitAdapters.length * localGitStartupMs + localGitBlockedMs + 30_000);
 
 test("a churn wake delivered before process exit is settled once after restart and credits only named lanes", async () => {
   const directory = fs.mkdtempSync(path.join(SANDBOX, "churn-restart-"));
