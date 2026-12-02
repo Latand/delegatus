@@ -14,6 +14,35 @@ import type { Pipeline, PipelineStageAttempt } from "./types";
 class StagePushRemoteUnavailable extends Error {}
 class StageIntegrationChecksPending extends Error {}
 
+function hasNextLink(value: string): boolean {
+  // Consume targets and quoted parameter values whole: both can contain delimiters.
+  const target = /<[^>]*>[ \t]*/y;
+  const parameter = /;[ \t]*([!#$%&'*+.^_\x60|~\w-]+)[ \t]*(?:=[ \t]*(?:"((?:\\.|[^"\\])*)"|([!#$%&'*+.^_\x60|~\w-]+))[ \t]*)?/y;
+  let offset = 0;
+  while (offset < value.length) {
+    if (/[,\t ]/.test(value[offset])) {
+      offset++;
+      continue;
+    }
+    target.lastIndex = offset;
+    if (!target.test(value)) throw new Error("GitHub returned an invalid Link header");
+    offset = target.lastIndex;
+    let seenRel = false;
+    while (value[offset] === ";") {
+      parameter.lastIndex = offset;
+      const match = parameter.exec(value);
+      if (!match) throw new Error("GitHub returned an invalid link parameter");
+      offset = parameter.lastIndex;
+      if (match[1].toLowerCase() !== "rel" || seenRel) continue;
+      seenRel = true;
+      const relations = match[2]?.replace(/\\(.)/g, "$1") ?? match[3] ?? "";
+      if (relations.toLowerCase().split(/ +/).includes("next")) return true;
+    }
+    if (offset < value.length && value[offset] !== ",") throw new Error("GitHub returned an invalid link separator");
+  }
+  return false;
+}
+
 /** A missing creation receipt is excused only for a published, tested clean
  * integration. Read the forge for this exact head and origin's default branch;
  * an unverified tracking ref, a report or an old green PR cannot authorize it. */
@@ -114,7 +143,7 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
       return responses.flatMap((response, index) => {
         const end = response.indexOf("\n\n");
         const headers = response.slice(0, end);
-        const hasNext = /^link:[^\n]*;\s*rel="next"/im.test(headers);
+        const hasNext = headers.split("\n").some(line => /^link:/i.test(line) && hasNextLink(line.slice(5)));
         if (end < 0 || !/^HTTP\/[\d.]+ 200\b/.test(headers) || hasNext !== (index + 1 < responses.length)) {
           throw new Error("GitHub returned an incomplete branch rules response");
         }

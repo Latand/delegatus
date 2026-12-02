@@ -242,18 +242,22 @@ test("a malformed later rules page keeps the required checks unknown", async () 
   } finally { await f.close(); }
 });
 
-test.skipIf(!Bun.which("gh"))("a linked rules page returning HTTP 204 defers adoption until it supplies an array", async () => {
+test.skipIf(!Bun.which("gh"))("adoption waits for the linked rules page and its required check", async () => {
   const f = await foreignIntegration(false);
+  f.setRequired({ protected: true, protection: {} });
   const requests: string[] = [];
   let secondPageAvailable = false;
+  let relation = 'rel="next"';
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
       const url = new URL(request.url);
       const page = url.searchParams.get("page") ?? "1";
       requests.push(page);
-      if (page === "1") return Response.json([], { headers: { Link: `<${url.origin}/rules?page=2>; rel="next"` } });
-      return secondPageAvailable ? Response.json([]) : new Response(null, { status: 204 });
+      if (page === "1") return Response.json([], { headers: { Link: `<${url.origin}/rules?page=2>; ${relation}` } });
+      if (!secondPageAvailable) return new Response(null, { status: 204 });
+      return Response.json([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "ruleset-ci" }] } }],
+        { headers: { Link: '<?page=1>; rel=prev; title="previous, page; rel=next"' } });
     },
   });
   try {
@@ -268,6 +272,21 @@ test.skipIf(!Bun.which("gh"))("a linked rules page returning HTTP 204 defers ado
     expect(requests).toEqual(["1", "2"]);
     expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
     secondPageAvailable = true;
+    for (const advertised of ["rel=next", 'REL = "last NeXt"']) {
+      relation = advertised;
+      requests.length = 0;
+      const result = await settle();
+      // CLI versions can differ in which next links they follow.
+      const readPageTwo = requests.includes("2");
+      expect(requests).toEqual(readPageTwo ? ["1", "2"] : ["1"]);
+      expect(result).toMatchObject({ ok: false, deferred: true, error: readPageTwo
+        ? "the published integration is waiting for green checks" : "the published integration's required checks are unavailable" });
+      expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    }
+    relation = 'rel="next"';
+    expect(await settle()).toMatchObject({ ok: false, deferred: true, error: "the published integration is waiting for green checks" });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    f.setCheckRuns([{ __typename: "StatusContext", context: "ruleset-ci", state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" }]);
     expect(await settle()).toEqual({ ok: true, sha: f.head });
     expect(await f.own("rev-parse", "HEAD")).toBe(f.head);
   } finally { await server.stop(true); await f.close(); }
