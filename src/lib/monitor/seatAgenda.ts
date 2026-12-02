@@ -169,28 +169,39 @@ export async function reconcileLegatusFormAgenda(): Promise<void> {
   }));
 }
 
-function messageId(conversationId: string, clientMessageId: string): string {
-  return "agenda_" + createHash("sha256").update(JSON.stringify([conversationId, clientMessageId])).digest("hex");
+function messageKey(conversationId: string, clientMessageId: string): string {
+  return createHash("sha256").update(JSON.stringify([conversationId, clientMessageId])).digest("hex");
+}
+
+export function legatusSeatOperationId(conversationId: string, clientMessageId: string): string {
+  return "legatus_" + messageKey(conversationId, clientMessageId);
 }
 
 export function legatusMessageReceipt(operationId: string, sender?: string | null) {
-  const row = readableAgenda()?.query<Pick<SeatAgendaEntry, "target" | "pending" | "sender">, [string]>(
-    "SELECT target, pending, sender FROM seat_agenda WHERE id = ? AND kind = 'legatus-message'",
+  const row = readableAgenda()?.query<Pick<SeatAgendaEntry, "target" | "pending" | "sender" | "urgent">, [string]>(
+    "SELECT target, pending, sender, urgent FROM seat_agenda WHERE id = ? AND kind = 'legatus-message'",
   ).get(operationId);
   if (!row || (sender !== undefined && row.sender !== sender)) return null;
-  return { operationId, project: row.target, state: row.pending ? "queued" as const : "delivered" as const };
+  return { operationId, project: row.target, state: row.pending ? "queued" as const : "delivered" as const,
+    ...(row.pending ? { reason: row.urgent ? "Awaiting the seat tick and confirmation of its urgent wake." : "Awaiting the recipient seat’s next ordinary wake." } : {}) };
 }
 
 export class SeatAgendaRefusal extends Error {}
 
-export async function queueLegatusMessage(input: {
+export interface LegatusSeatMessage {
   conversationId: string; project: string; recipient?: string; clientMessageId: string; text: string; urgent: boolean;
-}) {
+}
+
+export function validateLegatusSeatMessage(input: LegatusSeatMessage) {
   if (isLegatusProject(input.project)) throw new SeatAgendaRefusal("choose a project seat to receive the message");
   if (!input.text.trim() || input.text.length > 1_200 || JSON.stringify(input.text).length > 1_400 || /<!--\s*llv:|\[bridge\b/i.test(input.text)) {
     throw new SeatAgendaRefusal("seat agenda messages require 1–1200 characters without Delegatus metadata");
   }
-  const id = messageId(input.conversationId, input.clientMessageId);
+}
+
+export async function queueLegatusMessage(input: LegatusSeatMessage) {
+  validateLegatusSeatMessage(input);
+  const id = "agenda_" + messageKey(input.conversationId, input.clientMessageId);
   const digest = createHash("sha256").update(JSON.stringify([input.text, input.urgent])).digest("hex");
   const dbPath = filename();
   if (!readableAgenda()) await initializeStateCollectionsAsync(dbPath, []);
@@ -215,5 +226,5 @@ export async function queueLegatusMessage(input: {
 }
 
 export function recoverLegatusMessage(conversationId: string, clientMessageId: string) {
-  return legatusMessageReceipt(messageId(conversationId, clientMessageId), conversationId);
+  return legatusMessageReceipt("agenda_" + messageKey(conversationId, clientMessageId), conversationId);
 }

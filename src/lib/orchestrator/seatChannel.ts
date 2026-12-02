@@ -7,7 +7,7 @@ import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollection
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { canonicalOrchestratorProject, orchestratorRevocations, type OrchestratorRevocation } from "./seats";
-import { deliveryMayHaveArrived, type AgentRegistry } from "@/lib/agent/registry";
+import { compareDeliveryAdmission, deliveryMayHaveArrived, type AgentRegistry } from "@/lib/agent/registry";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { isInterruptionObligationId } from "@/lib/runtime/interruptionObligations";
@@ -15,6 +15,7 @@ import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices"
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
 import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
+import { currentLegatusSeat, legatusSeatProjectAccess } from "./legatusSeat";
 import { onSeatChannelChange } from "./seatChannelSignal";
 
 
@@ -39,7 +40,8 @@ export async function seatRecipientVerdictAsync(ids: readonly string[], resolveA
 
 export type SeatDeliveryClass = "owner" | "epoch" | "channel";
 /** Producers own these namespaces. Unknown producers preserve the operator's words. */
-export function seatDeliveryDisposition(operation: { clientMessageId: string | null }): SeatDeliveryClass {
+export function seatDeliveryDisposition(operation: { clientMessageId: string | null; command?: { operationId: string; origin?: StructuredMessageRequest["origin"] } }): SeatDeliveryClass {
+  if (operation.command?.operationId.startsWith("legatus_") && operation.command.origin?.role === "legatus") return "channel";
   const key = operation.clientMessageId ?? "";
   if (key.startsWith(keys.recordedCheck)) return "channel";
   if (key.startsWith(keys.decision) || key.startsWith(keys.telegram)
@@ -174,7 +176,12 @@ export interface SeatChannelPorts {
   withdrawNative?(conversationId: string, operationId: string): Promise<boolean>;
 }
 /** One rotation's narrow registry projection, also used at boot after a missed write. */
-export async function reconcileSeatChannel(revocation: OrchestratorRevocation, ports: SeatChannelPorts): Promise<boolean> {
+export function reconcileSeatChannel(revocation: OrchestratorRevocation, ports: SeatChannelPorts): Promise<boolean> {
+  return reconcileRevocation(revocation, ports);
+}
+
+async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Omit<SeatChannelPorts, "client"> & { client: RuntimeHostClient | null },
+  legatusSender?: string): Promise<boolean> {
   return withViewerOperation("orchestrator.seat-channel", async () => {
     if (!ports.ownsTraffic()) return false;
     const { registry, client } = ports;
@@ -227,10 +234,33 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
         if (Number.isFinite(createdAt) && createdAt >= reactivatedAt) candidates.delete(operationId);
       }
     }
+    const ownerByOperation = new Map(owners.map(owner => [owner.command.operationId, owner]));
+    const deliveryByOperation = new Map(held.map(delivery => [delivery.command.operationId, delivery]));
+    const originOf = (row: SeatChannelRecord) => row.payload?.origin ?? ownerByOperation.get(row.fromOperationId)?.command.origin;
+    const legatusRows = [...candidates.values()].filter(row => row.class === "channel" && originOf(row)?.role === "legatus");
+    const sequence = (row: SeatChannelRecord) => {
+      const source = ownerByOperation.get(row.fromOperationId) ?? deliveryByOperation.get(row.fromOperationId);
+      return { id: row.fromOperationId, admissionSeq: source?.admissionSeq, createdAt: source?.createdAt ?? row.sentAt ?? row.at };
+    };
+    legatusRows.sort((left, right) => compareDeliveryAdmission(sequence(left), sequence(right)));
+    for (const row of legatusRows) candidates.delete(row.fromOperationId);
+    const ordered = legatusSender ? legatusRows.filter(row => originOf(row)?.conversationId === legatusSender)
+      : [...candidates.values(), ...legatusRows];
+    const previousBySender = new Map<string, string>();
     let complete = true;
-    for (let row of candidates.values()) {
-      if (!ports.ownsTraffic()) return false;
-      const sourceOwner = owners.find(item => item.command.operationId === row.fromOperationId);
+    for (let row of ordered) {
+      if (!client || !ports.ownsTraffic()) return false;
+      const origin = originOf(row);
+      const sender = row.class === "channel" && origin?.role === "legatus" ? origin.conversationId : undefined;
+      if (sender) {
+        const previous = previousBySender.get(sender);
+        if (previous) {
+          const record = records.get(previous);
+          if (!record || active(record)) { complete = false; continue; }
+        }
+        previousBySender.set(sender, row.fromOperationId);
+      }
+      const sourceOwner = ownerByOperation.get(row.fromOperationId);
       const mayOwnNativeEntry = sourceOwner?.directAdmission === "native-queue-add"
         || sourceOwner?.command.kind === "send" && sourceOwner.command.policy === "queue";
       const nativeEntry = mayOwnNativeEntry && client.nativeQueueRead
@@ -254,7 +284,7 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
         && !await client.operationStatus(row.fromOperationId)) {
         const evidence = readDelivery();
         const current = records.get(row.fromOperationId);
-        if (current && evidence?.state !== "held" && !(evidence?.state === "failed" && evidence.error === SEND_SEAT_REVOKED_REASON)
+        if (current && evidence?.state !== "held" && !(sender && evidence?.state === "assigned" && evidence.attempts === 0) && !(evidence?.state === "failed" && evidence.error === SEND_SEAT_REVOKED_REASON)
           && current.revision === row.revision) {
           complete = false;
           continue;
@@ -272,7 +302,7 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
           row = await save({ ...row, outcome: "dropped", payload: undefined }, registry); continue;
         }
         withdrawal = await withdrawRuntimeWake(row.fromOperationId, SEND_SEAT_REVOKED_REASON, client);
-      } else if (delivery?.state === "held") withdrawal = "withdrawn";
+      } else if (delivery?.state === "held" || (sender && delivery?.state === "assigned" && delivery.attempts === 0)) withdrawal = "withdrawn";
       else if (delivery?.state === "failed" && delivery.error === SEND_SEAT_REVOKED_REASON) withdrawal = "withdrawn";
       else { complete = false; continue; }
       if (withdrawal !== "withdrawn") {
@@ -287,7 +317,7 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
           ? await registry.deliveryWrite({ label: "delivery.seat-channel", operationId: row.fromOperationId },
             () => registry.recordDeliveryOutcome(delivery.id, "failed", SEND_SEAT_REVOKED_REASON, "lost"))
           : await registry.deliveryWrite({ label: "delivery.seat-channel", operationId: row.fromOperationId },
-            () => registry.withdrawHeldDelivery(delivery.id, row.fromOperationId, SEND_SEAT_REVOKED_REASON));
+            () => registry.withdrawHeldDelivery(delivery.id, row.fromOperationId, SEND_SEAT_REVOKED_REASON, !!sender));
         if (!ended.acquired) { complete = false; continue; }
         if (original) {
           const settled = ended.value;
@@ -348,16 +378,24 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
       row = await save(row, registry);
       if (!active(row) || row.toConversationId !== seat.conversationId) { complete = false; continue; }
       const text = `${seatRedirectNote(row.sentAt ?? row.at, row.revokedAt)}\n${row.payload!.text}`;
-      if (!admitRedirectMember(row)) {
+      const senderCanReach = () => {
+        if (!sender) return true;
+        const legatus = currentLegatusSeat(sender);
+        return !!legatus && legatusSeatProjectAccess(legatus)(row.project);
+      };
+      if (!senderCanReach() || !admitRedirectMember(row)) {
         await save({ ...row, outcome: "dropped", payload: undefined }, registry);
         continue;
       }
+      const guard = () => {
+        if (!ports.ownsTraffic()) throw new Error("seat channel release no longer owns traffic");
+        if (sender && (!senderCanReach() || currentSeat(row.project)?.seatEpoch !== seat.seatEpoch))
+          throw new Error("Legatus access or the recipient changed before redirection");
+        if (!admitRedirectMember(row)) throw new Error("redirecting member is no longer active");
+      };
       const result = await ports.enqueue({ ...row.payload!, text, path: seat.path ?? "", conversationId: seat.conversationId!,
-        clientMessageId, operationId: row.toOperationId, policy: "steer-or-queue",
-        admissionGuard: () => {
-          if (!ports.ownsTraffic()) throw new Error("seat channel release no longer owns traffic");
-          if (!admitRedirectMember(row)) throw new Error("redirecting member is no longer active");
-        } });
+        clientMessageId, operationId: row.toOperationId, policy: sender ? "queue" : "steer-or-queue",
+        admissionGuard: guard, ...(sender ? { recoveryAuthorityGuard: guard } : {}) });
       if (result?.ok && result.operationId) {
         stampRedirectAuthor(row);
         row = { ...row, outcome: "redirected", toOperationId: result.operationId, toConversationId: seat.conversationId!, payload: undefined };
@@ -367,6 +405,22 @@ export async function reconcileSeatChannel(revocation: OrchestratorRevocation, p
     return complete;
   });
 }
+/** Admit this sender’s earlier redirects to the successor before a fresh send.
+ * On the serving Viewer the channel already tracks the outstanding rotations. */
+export async function settleEarlierLegatusRedirects(project: string, sender: string, ports: Pick<SeatChannelPorts, "enqueue">): Promise<boolean> {
+  const rotations = state().started ? [...state().pending.values()] : orchestratorRevocations();
+  const earlier = rotations.filter(row => canonicalOrchestratorProject(row.project) === project)
+    .sort((left, right) => left.seatEpoch - right.seatEpoch);
+  if (!earlier.length) return true;
+  const [{ agentRegistry }, { runtimeHostClient }] = await Promise.all([import("@/lib/agent/registry"), import("@/lib/runtime/client")]);
+  const client = runtimeHostClient();
+  for (const revocation of earlier) {
+    if (!await reconcileRevocation(revocation, { registry: agentRegistry(), client, ...ports,
+      ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative }, sender)) return false;
+  }
+  return true;
+}
+
 export function setSeatChannelNativeWithdrawal(next: ChannelState["withdrawNative"]): void { state().withdrawNative = next; }
 function schedule(): void {
   const shared = state();

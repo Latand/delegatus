@@ -1,4 +1,4 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
@@ -15,6 +15,13 @@ import { boardReportMessageId } from "./boardReportRun";
 import { deputyNoteKey } from "./deputySweep";
 import { bridgeDirectiveId } from "@/lib/bridge/directive";
 import { spawnNoticeMessageId } from "@/lib/spawnNotice/sweep";
+import { legatusSend, sender as legatusSender } from "./legatusSeatMessage.fixture";
+import { ensureLegatusProject } from "./legatusSeat";
+import { DEFAULT_SEAT_TICK_POLICY } from "@/lib/monitor/seatTick";
+import { startSeatTick, stopSeatTick, seatTickIdle } from "@/lib/monitor/seatTickController";
+import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
+import { waitFor } from "@/lib/runtime/startupRecipient.fixture";
+import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { onSeatChannelChange } from "./seatChannelSignal";
 
 const environment = { ...process.env };
@@ -57,6 +64,107 @@ async function fixture(run: (runtime: ComposerPayloadRuntime, ports: SeatChannel
   try { if (!options.sourceInitiallyUnavailable) await runtime.hostUp(); await run(runtime, ports); }
   finally { await runtime.close(); fs.rmSync(root, { recursive: true, force: true }); }
 }
+function designateLegatus() {
+  const project = ensureLegatusProject();
+  const intent = { project, clientRequestId: "legatus-channel-seat", now: AT };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Coordinate", mode: "existing" });
+  completeOrchestratorSeatIntent({ ...intent, conversationId: legatusSender, path: null });
+}
+
+test("urgent and direct sends reach an idle engine during an unfinished seat sweep", async () => fixture(async runtime => {
+  designateLegatus();
+  designate(runtime);
+  await runtime.holdTurn!(false);
+  let finish!: () => void;
+  expect(startSeatTick({ policy: DEFAULT_SEAT_TICK_POLICY, recordSuccessions: () => [], drainHeld: () => false,
+    handoffHeld: () => false, scheduleInterval: () => ({ unref() {} }) as never,
+    sweep: () => new Promise<void>(resolve => { finish = resolve; }) })).toBe(true);
+  try {
+    expect(seatTickIdle()).toBe(false);
+    const ordinary = await legatusSend(runtime.conversationId, "ordinary", "For the next wake", "ordinary");
+    const receipt = viewerMcpBindings().message_receipt!;
+    expect(await receipt({ operationId: ordinary })).toMatchObject({ state: "queued", reason: expect.stringContaining("ordinary wake") });
+    await legatusSend(runtime.conversationId, "first", "First instruction", "urgent");
+    await legatusSend(runtime.conversationId, "second", "Second instruction", "direct");
+    await runtime.waitForDelivery(runtime.conversationId, 2);
+    expect(runtime.delivered.map(entry => entry.text)).toEqual(["First instruction", "Second instruction"]);
+    await runtime.holdTurn!(true);
+    const busy = await legatusSend(runtime.conversationId, "third", "At the turn boundary", "urgent");
+    await waitFor(() => readDeliveryProgress([busy]).get(busy)?.waitReason === "awaiting-turn", 2000);
+    expect(await receipt({ operationId: busy })).toMatchObject({ state: "in-flight", progress: { waitReason: "awaiting-turn" } });
+    expect(runtime.delivered).toHaveLength(2);
+    await runtime.holdTurn!(false);
+    await runtime.waitForDelivery(runtime.conversationId, 3);
+    expect(runtime.delivered[2]?.text).toBe("At the turn boundary");
+    expect(seatTickIdle()).toBe(false);
+  } finally { finish(); stopSeatTick(); }
+}), 15_000);
+
+test("a fresh Viewer admits earlier Legatus redirects before a later send to the successor", async () => fixture(async (runtime, ports) => {
+  designateLegatus();
+  designate(runtime);
+  const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
+  await bindStructuredDeliveryQueue([], { registry: runtime.registry, client: null });
+  // Only the child admits these sends. Its Viewer exits after the second reservation
+  // commits, before its claim or journal write. Neither engine has run.
+  const child = Bun.spawn([process.execPath, "-e", `
+    import path from "node:path";
+    import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
+    import { legatusSend } from "./src/lib/orchestrator/legatusSeatMessage.fixture";
+    setTimeout(() => { console.error("admission deadline expired"); process.exit(1); }, 12_000).unref();
+    const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
+    setAgentRegistryForTests(registry);
+    const recipient = process.argv[1];
+    const instant = Date.parse(process.argv[2]);
+    globalThis.Date = new Proxy(Date, {
+      construct(target, args) { return Reflect.construct(target, args.length ? args : [instant]); },
+      get(target, key, receiver) { return key === "now" ? () => instant : Reflect.get(target, key, receiver); },
+    });
+    const first = await legatusSend(recipient, "first", "First instruction", "urgent");
+    registry.beginDeliveryAttemptOffLoop = async operationId => {
+      process.stdout.write(JSON.stringify([first, operationId]), () => process.exit(0));
+      return new Promise(() => {});
+    };
+    await legatusSend(recipient, "second", "Second instruction", "direct");
+    throw new Error("second send missed the crash boundary");
+  `, runtime.conversationId, AT], { env: { ...process.env }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  let originals: string[];
+  try {
+    const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (exit !== 0) throw new Error(err);
+    originals = JSON.parse(out.trim().split("\n").at(-1)!);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
+
+  expect(originals).toHaveLength(2);
+  expect(originals.map(id => runtime.journal.operationResult(id)?.receipt.status)).toEqual(["queued", undefined]);
+  expect(runtime.delivered).toEqual([]);
+  designate(runtime, true);
+  const target = runtime.successor!.conversationId;
+  expect(await legatusSend(target, "first", "First instruction", "urgent")).toBe(originals[0]);
+  await expect(legatusSend(target, "first", "Changed instruction", "urgent")).rejects.toThrow("original send");
+  const status = spyOn(ports.client, "operationStatus").mockResolvedValueOnce(null);
+  try {
+    expect(await reconcileSeatChannel(orchestratorRevocations().at(-1)!, ports)).toBe(false);
+    expect(seatChannelRecord(originals[1]!)).toBeNull();
+    expect(runtime.successor!.delivered).toEqual([]);
+  } finally { status.mockRestore(); }
+  const third = await legatusSend(target, "third", "Third instruction", "direct");
+  await runtime.holdTurn!(false);
+  await runtime.waitForDelivery(target, 3);
+  expect(runtime.delivered).toEqual([]);
+  expect(runtime.successor!.delivered.map(entry => entry.text.split("\n").at(-1)))
+    .toEqual(["First instruction", "Second instruction", "Third instruction"]);
+  expect(new Set([...originals, third]).size).toBe(3);
+  expect(await legatusSend(runtime.conversationId, "second", "Second instruction", "direct")).toBe(originals[1]);
+  for (const id of originals) {
+    expect(await resolveSendReceipt(id, { registry: runtime.registry, client: ports.client }))
+      .toMatchObject({ state: "delivered", redirectedTo: { conversationId: target } });
+  }
+}, { sourceInitiallyUnavailable: true, pauseDeliveryQueue: true }), 20_000);
+
 for (const [key, origin] of [
   ["composer-fixture", { kind: "operator" as const }],
   ["worker-fixture", { kind: "agent" as const, role: "worker", conversationId: "conversation_worker" }],
