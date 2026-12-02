@@ -665,6 +665,12 @@ const stateSchema = [
     FOREIGN KEY(collection) REFERENCES state_collections(collection) ON DELETE CASCADE
   )`,
   ...legatusTimerSchema,
+  `CREATE INDEX IF NOT EXISTS role_memory_merge_target ON state_rows(json_extract(value_json,'$.mergedInto'), row_key)
+    WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
+      AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL`,
+  `CREATE INDEX IF NOT EXISTS role_memory_snapshot_wording ON state_rows(json_extract(value_json,'$.versionOf'), json_extract(value_json,'$.snapshotHash'))
+    WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
+      AND json_extract(value_json,'$.versionOf') IS NOT NULL`,
   // Keep the privacy clock outside the pruned change journal and surviving
   // rows. All writers, including imports and physical deletes, advance it in
   // their own transaction; request and scope bookkeeping leave it untouched.
@@ -918,6 +924,24 @@ function backfillPipelineRequestReceipts(db: Database): void {
   checkBudget();
 }
 
+/** Older snapshots carry their text and owner but predate the digest index. */
+function backfillRuleSnapshotHashes(db: Database): void {
+  const page = db.query<{ row_key: string; wording: string }, [string]>(`SELECT row_key, json_extract(value_json,'$.rule') AS wording
+    FROM state_rows WHERE collection='role_memory' AND row_key > ? AND row_key < 'r;'
+      AND json_valid(value_json) AND json_extract(value_json,'$.versionOf') IS NOT NULL AND json_type(value_json,'$.rule')='text'
+      AND json_extract(value_json,'$.snapshotHash') IS NULL ORDER BY row_key LIMIT 128`);
+  const update = db.query("UPDATE state_rows SET value_json=json_set(value_json,'$.snapshotHash',?) WHERE collection='role_memory' AND row_key=?");
+  let after = "r:";
+  for (;;) {
+    const rows = page.all(after);
+    for (const row of rows) {
+      update.run(crypto.createHash("sha256").update(row.wording).digest("hex"), row.row_key);
+      after = row.row_key;
+    }
+    if (rows.length < 128) return;
+  }
+}
+
 function openRawDatabase(filename: string): Database {
   const db = connectRawDatabase(filename);
   try {
@@ -967,6 +991,7 @@ function openRawDatabase(filename: string): Database {
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
         installTaskTimes(db);
+        if (!names.has("role_memory_snapshot_wording")) backfillRuleSnapshotHashes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
         const collectionColumns = db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all();
         if (!collectionColumns.some((column) => column.name === "change_floor")) {

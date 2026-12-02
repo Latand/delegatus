@@ -59,7 +59,9 @@ function displayPath(filename: string): string {
   return filename.startsWith(home + path.sep) ? "$HOME/" + path.relative(home, filename) : filename;
 }
 
+const legatusOpen = `channel='search' AND outcome='opened' AND substr(request_id,1,8)='legatus:' AND substr(request_id,73,1)=':'`;
 const memoryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS memory_legatus_open ON memory_offers(conversation_id, memory_id, substr(request_id,9,64)) WHERE ${legatusOpen}`,
   `CREATE INDEX IF NOT EXISTS memory_entries_source ON memory_entries(engine, sourceKind, sourcePath)`,
   `CREATE INDEX IF NOT EXISTS memory_entries_kind ON memory_entries(engine, kind)`,
   `CREATE INDEX IF NOT EXISTS memory_terminal_pending ON memory_terminal_deliveries(conversation, request, digest)`,
@@ -303,22 +305,11 @@ export class MemoryIndex {
     return page;
   }
 
-  openedLegatusRuleVersions(conversationId: string, limit: number, versions?: ReadonlyArray<{ id: string; hash: string }>) {
-    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return [];
-    // The primary key starts with memory_id. Drive exact proof lookups from
-    // the candidate versions and keep the original authenticated-open prefix.
-    if (versions) return this.database().query<{ id: string; hash: string }, [string, string, number]>(`SELECT
-      o.memory_id AS id, json_extract(v.value,'$.hash') AS hash FROM json_each(?) v CROSS JOIN memory_offers o
-      WHERE o.memory_id=json_extract(v.value,'$.id') AND o.conversation_id=? AND o.channel='search' AND o.outcome='opened'
-        AND o.request_id GLOB ('legatus:' || json_extract(v.value,'$.hash') || ':*') LIMIT ?`).all(JSON.stringify(versions), conversationId, limit);
-    return this.database().query<{ id: string; hash: string }, [string, string, number]>(`SELECT
-      memory_id AS id, substr(request_id, 9, 64) AS hash FROM memory_offers
-      WHERE memory_id GLOB 'r_*' AND conversation_id=? AND channel='search' AND outcome='opened' AND request_id GLOB ?
-      GROUP BY 1, 2 ORDER BY MAX(at) DESC, 1, 2 LIMIT ?`).all(conversationId, `legatus:${"?".repeat(64)}:*`, limit);
-  }
-
-  openedLegatusRule(id: string, conversationId: string, hash: string): boolean {
-    return this.openedLegatusRuleVersions(conversationId, 1, [{ id, hash }]).length > 0;
+  *openedLegatusRuleVersions(conversationId: string, ids: string[]) {
+    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return;
+    yield* this.database().query<{ id: string; hash: string }, [string, string]>(`SELECT DISTINCT memory_id AS id, substr(request_id,9,64) AS hash
+      FROM memory_offers INDEXED BY memory_legatus_open WHERE ${legatusOpen} AND conversation_id=? AND memory_id IN (SELECT value FROM json_each(?))`)
+      .iterate(conversationId, JSON.stringify(ids));
   }
 
   async open(id: string, requestId: string, conversationId: string | null, project?: string, maxBytes = MEMORY_RESPONSE_BYTES, reader?: "legatus") {

@@ -269,7 +269,7 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     });
     expect(adopted.map(item => item.key)).toEqual([key]);
     expect(opened).toEqual([left.id]);
-    expect(legatusDecisionRule(project, conversation.id, left.id)).toBe(left.id);
+    expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();
