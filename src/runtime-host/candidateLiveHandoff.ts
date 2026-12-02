@@ -7,23 +7,17 @@ import type { ProcessIdentity, ProcessIdentityStatus } from "@/lib/processIdenti
 type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess">;
 export type CandidateHandoffCensus = Record<string, number>;
 
-interface HandoffRowSelection {
-  /** A previous census can move to cold storage between fence observations. */
-  includeCold?: readonly string[];
-  /** Only a row in the active registry can establish adoption. */
-  adoptedKeys?: readonly string[];
-}
+type HandoffRowSelection =
+  | { purpose: "adoption" }
+  | { purpose: "census"; includeCold?: readonly string[] };
 
-export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection: HandoffRowSelection = {}): Map<string, HostRow> {
+export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection: HandoffRowSelection): Map<string, HostRow> {
   if (!sqlite) {
     const file = path.join(directory, "agent-registry.json");
     if (!fs.statSync(file, { throwIfNoEntry: false })) return new Map();
     const registry = JSON.parse(fs.readFileSync(file, "utf8")) as { entries?: Record<string, HostRow> };
     if (!registry.entries || typeof registry.entries !== "object" || Array.isArray(registry.entries)) throw new Error("the registry's host rows are unreadable");
-    const entries = registry.entries;
-    return new Map(selection.adoptedKeys
-      ? selection.adoptedKeys.flatMap(key => Object.hasOwn(entries, key) ? [[key, entries[key]!] as const] : [])
-      : Object.entries(entries));
+    return new Map(Object.entries(registry.entries));
   }
   const file = path.join(directory, "agent-registry.sqlite");
   if (!fs.statSync(file, { throwIfNoEntry: false })) {
@@ -35,14 +29,21 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
     return db.transaction(() => {
       const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get();
       const table = hot ? "registry_hot_rows" : "registry_rows";
-      const keyFilter = selection.adoptedKeys ? "AND row_key IN (SELECT value FROM json_each(?))" : "";
-      const rows = db.query<{ row_key: string; value_json: string }, string[]>(`
+      // Decode every eligible hot row during verification. Only fence observations
+      // may add obligations from other processes, handoff markers or cold rows.
+      const additionalCensusRows = selection.purpose === "census" ? `OR json_type(value_json, '$.structuredHost.process')='object'
+          OR json_extract(value_json, '$.pendingAction')='handoff'` : "";
+      const rows = db.query<{ row_key: string; value_json: string }, []>(`
         SELECT row_key, value_json FROM ${table}
-        WHERE collection='entries' ${keyFilter}
-          AND (json_type(value_json, '$.structuredHost.process')='object'
-            OR json_extract(value_json, '$.pendingAction')='handoff')
-      `).all(...(selection.adoptedKeys ? [JSON.stringify(selection.adoptedKeys)] : []));
+        WHERE collection='entries' AND (
+          (json_type(value_json, '$.structuredHost')='object'
+            AND (json_extract(value_json, '$.status') IN ('live', 'idle', 'starting', 'handoff')
+              OR json_extract(value_json, '$.pendingAction')='handoff'))
+          ${additionalCensusRows}
+        )
+      `).all();
       const result = new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
+      if (selection.purpose === "adoption") return result;
       const missing = selection.includeCold?.filter(key => !result.has(key));
       if (missing?.length && db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_records'").get()) {
         const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM registry_records WHERE collection='entries' AND row_key=?");

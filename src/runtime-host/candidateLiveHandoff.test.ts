@@ -26,7 +26,7 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     };
     put("first", 3, "previous", 10);
     put("ended", 7, "previous", 11);
-    const read = () => readCandidateHandoffRows(directory, sqlite);
+    const read = () => readCandidateHandoffRows(directory, sqlite, { purpose: "census" });
     const initial = candidateHandoffCensus(read(), row => row.pid === 10 ? "alive" : "dead");
     expect(initial).toEqual({ first: 3 });
     expect(() => candidateHandoffCensus(read(), () => "unverified")).toThrow("could not be verified");
@@ -35,7 +35,7 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     put("ended", 7, null, 11, 7);
     const census = candidateHandoffAtFence(initial, read(), row => row.pid === 11 ? "dead" : "alive");
     expect(census).toEqual({ first: 4, joined: 1, ended: 7 });
-    const verifyRows = () => readCandidateHandoffRows(directory, sqlite, { adoptedKeys: Object.keys(census) });
+    const verifyRows = () => readCandidateHandoffRows(directory, sqlite, { purpose: "adoption" });
     const owns = (owner: string, process: { pid: number }) => owner === "successor" && process.pid !== 11;
     const report = () => candidateHandoffAdopted(census, verifyRows(), owns);
     expect(report()).toEqual({ total: 3, completed: 0 });
@@ -55,6 +55,41 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
   } finally { db?.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test.each(["registry_hot_rows", "registry_rows"])("adoption decodes all SQL-eligible rows in %s", table => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-adoption-"));
+  const db = new Database(path.join(directory, "agent-registry.sqlite"));
+  try {
+    db.exec(`CREATE TABLE ${table} (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)`);
+    const put = db.query(`INSERT OR REPLACE INTO ${table} VALUES ('entries', ?, ?)`);
+    const successor = JSON.stringify({
+      status: "idle", claimEpoch: 4, claimOwner: "successor", pendingAction: null,
+      structuredHost: { writerClaimEpoch: 4, process: { pid: 17, startIdentity: "fixture-start", bootEpoch: "fixture-boot" } },
+    });
+    const report = () => candidateHandoffAdopted(
+      { fenced: 3 }, readCandidateHandoffRows(directory, true, { purpose: "adoption" }),
+      (owner, process) => owner === "successor" && process.pid === 17,
+    );
+    // SQLite checks the first status member. JSON.parse keeps the last one.
+    put.run("fenced", '{"status":"dead",' + successor.slice(1));
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    put.run("fenced", successor);
+    expect(report()).toEqual({ total: 1, completed: 1 });
+
+    // SQLite versions accepting a trailing comma still select this unfenced row.
+    put.run("other", successor.slice(0, -1) + ",}");
+    expect(report).toThrow();
+    put.run("other", successor);
+    expect(report()).toEqual({ total: 1, completed: 1 });
+
+    // The broader fence census also decodes status-eligible rows without a PID.
+    put.run("other", '{"status":"starting","structuredHost":{},}');
+    const census = () => candidateHandoffCensus(readCandidateHandoffRows(directory, true, { purpose: "census" }), () => "alive");
+    expect(census).toThrow();
+    put.run("other", '{"status":"starting","structuredHost":{}}');
+    expect(census()).toEqual({ fenced: 4 });
+  } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("cold rows can raise the fence epoch and only hot claims can complete adoption", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-cold-"));
   const db = new Database(path.join(directory, "agent-registry.sqlite"));
@@ -67,9 +102,9 @@ test("cold rows can raise the fence epoch and only hot claims can complete adopt
       status: "idle", claimOwner: "successor", claimEpoch: 7, pendingAction: null,
       structuredHost: { writerClaimEpoch: 7, process: { pid: 17, startIdentity: "fixture-start", bootEpoch: "fixture-boot" } },
     }));
-    const expected = candidateHandoffAtFence({ [key]: 3 }, readCandidateHandoffRows(directory, true, { includeCold: [key] }), () => "alive");
+    const expected = candidateHandoffAtFence({ [key]: 3 }, readCandidateHandoffRows(directory, true, { purpose: "census", includeCold: [key] }), () => "alive");
     expect(expected[key]).toBe(7);
-    const report = () => candidateHandoffAdopted({ [key]: 3 }, readCandidateHandoffRows(directory, true, { adoptedKeys: [key] }), () => true);
+    const report = () => candidateHandoffAdopted({ [key]: 3 }, readCandidateHandoffRows(directory, true, { purpose: "adoption" }), () => true);
     expect(report()).toEqual({ total: 1, completed: 0 });
     db.exec("INSERT INTO registry_hot_rows SELECT * FROM cold_rows");
     expect(report()).toEqual({ total: 1, completed: 1 });
