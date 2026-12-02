@@ -522,7 +522,8 @@ if (ORDER_STATE) {
 function legatusRead() {
   const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
     project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null,
-    tick: { view: "summary", ...tickAnswer(project) } }));
+    /* Only the owner's read carries a seat's tick. */
+    ...(LEGATUS_STATE === "member" ? {} : { tick: { view: "summary", ...tickAnswer(project) } }) }));
   const remote = ORDER_STATE ? [remoteCard("repo-mobile", "work", "working", "codex", 75 * MIN)]
     : LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [remoteCard(D, "work", "working"), remoteCard(S, "work", "waiting"), remoteCard(B, "work", "working", "claude"), remoteCard(D, "staging", "done"),
@@ -774,7 +775,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       return [String(index), { offset: 0, start: 0, size: 0, data: "" }];
     })) });
   }
-  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") return json(tickAnswer(url.searchParams.get("project") ?? D));
+  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") {
+    /* The settings route is the owner's: a member's card asks and is refused. */
+    if (LEGATUS_STATE === "member") return json({ error: "workspace access denied (route-target)", code: "workspace_forbidden", check: "route-target" }, 403);
+    return json(tickAnswer(url.searchParams.get("project") ?? D));
+  }
   if (url.pathname === "/api/accounts") return json({ claude: { active: "main", accounts: [{ id: "main", label: "main", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }], migration: null, autoBalance: null }, codex: { active: "", accounts: [], migration: null, autoBalance: null } });
   if (url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (url.pathname === "/api/telegram/bot") return json({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });

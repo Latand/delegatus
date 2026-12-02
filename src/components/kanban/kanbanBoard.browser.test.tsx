@@ -23133,8 +23133,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
     try {
-      for (const width of [1440, 1000, 768] as const) for (const theme of ["light", "dark"] as const) {
-        const lang = "uk" as const;
+      for (const width of [1440, 1000, 768] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const name = `${width}-${lang}-${theme}`;
         const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=order&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
         try {
@@ -23193,6 +23192,22 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
             await page.waitForTimeout(300);
             await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all.png`) });
+            /* A card's menu opened in the full grid holds it, and «Fewer» stays under the cards. */
+            await page.locator("[data-legatus-grid-all]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+            await page.locator("[data-legatus-card] [data-legatus-card-menu]").last().click();
+            await page.waitForSelector('[role="menu"]', { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const held = await read();
+            readings[`${name}-all-menu`] = held;
+            if (JSON.stringify(held.names) !== JSON.stringify(ORDER_NAMES)) fail(`order under an open menu ${JSON.stringify(held.names)}`);
+            if (held.button !== translate(lang, "legatus.grid.fewer")) fail(`button under an open menu «${held.button}»`);
+            const reached = await page.locator("[data-legatus-grid-all]").evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              return box.bottom <= innerHeight + 0.5 && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+            }).catch(() => false);
+            if (!reached) fail("«Fewer» is not on screen under an open menu");
+            await page.screenshot({ path: path.join(ORDER_OUT, `${name}-all-menu.png`) });
+            await page.keyboard.press("Escape");
           }
           /* Opening the screen and waiting makes no settings request for any card. */
           await page.waitForTimeout(1_500);

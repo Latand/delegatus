@@ -120,6 +120,21 @@ test("the settings file is read once per request, however many seats the screen 
   expect(remote.every((card) => card.tick === undefined && card.at === 1)).toBe(true);
 });
 
+test("only the owner's cards carry a tick: a member's read opens no tick source and holds none of its facts", () => {
+  let opened = 0;
+  const file = { "repo-ledger": settings("repo-ledger", { wakeIntervalMinutes: 10, reason: "owner's private note" }) };
+  const ticks = () => { opened += 1; return seatTickSummaries(() => file, ports); };
+  const reach = (project: string) => project === "repo-ledger" || project === "repo-shared";
+  const member = legatusScreenRead(reach, false, sources({ ticks }));
+  expect(member.orchestrators.map((card) => `${card.project}@${card.machine ?? "here"}`)).toEqual(["repo-ledger@here", "repo-shared@PC", "repo-shared@staging"]);
+  expect(member.orchestrators.every((card) => !("tick" in card))).toBe(true);
+  expect(JSON.stringify(member)).not.toContain("owner's private note");
+  expect(opened).toBe(0);
+  const owner = legatusScreenRead(reach, true, sources({ ticks }));
+  expect(owner.orchestrators.find((card) => card.project === "repo-ledger" && !card.remote)?.tick?.settings.reason).toBe("owner's private note");
+  expect(opened).toBe(1);
+});
+
 test("no local seat, no read: a screen of remote cards never opens the settings", () => {
   let opened = 0;
   legatusScreenRead(() => true, true, sources({ seats: () => [], ticks: () => { opened += 1; return () => null; } }));

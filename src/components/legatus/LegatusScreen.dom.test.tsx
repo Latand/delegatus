@@ -27,6 +27,7 @@ const { LegatusLoad, loadPercents, loadPlace } = await import("./LegatusSeatLine
 const { OrchestratorGrid, cardActivity, cardTickMinutes, orchestratorCardState, remoteBoardUrl, sortGridCards } = await import("./OrchestratorGrid");
 const { LegatusScreen } = await import("./LegatusScreen");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
+const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("@/components/orchestrator/openSeatTick");
 type LegatusOrchestratorCard = import("@/lib/orchestrator/legatusScreen").LegatusOrchestratorCard;
 type LegatusScreenRead = import("@/lib/orchestrator/legatusScreen").LegatusScreenRead;
 type FileEntry = import("@/lib/types").FileEntry;
@@ -40,6 +41,7 @@ let screenRead: LegatusScreenRead = { project: null, seat: null, pending: false,
 beforeEach(() => {
   calls.length = 0;
   resetDecisionSurfacesForTests();
+  resetPendingSeatTickPanel();
   startAnswer = () => Response.json({ project: "legatus:install-1" });
   screenRead = { project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] };
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -233,6 +235,30 @@ test("a card does not jump while its menu is open: the order is held, the cards 
   expect(names(host)).toEqual(["a", "b", "c"]);
   await click(host.querySelector('[data-legatus-card="b"] [data-legatus-card-menu]'));
   expect(names(host)).toEqual(["b", "a", "c"]);
+});
+
+test("«Fewer» stays while a card's menu or tick popover is open in the expanded grid", async () => {
+  const off = Array.from({ length: 6 }, (_, index) => seatOf(`off-${index}`, null, index + 1));
+  const host = await render(gridOf(off, [], { phone: true }));
+  await click(allButton(host));
+  const menu = () => host.querySelector('[data-legatus-card="off-1"] [data-legatus-card-menu]')!;
+  await click(menu());
+  expect(menu().getAttribute("aria-expanded")).toBe("true");
+  expect(names(host)).toHaveLength(6);
+  expect(allButton(host)?.textContent).toBe("Fewer");
+  await click(menu());
+  await act(async () => { requestSeatTickPanel("off-1"); });
+  expect(document.querySelector('[data-seat-tick-popover="off-1"]')).not.toBeNull();
+  expect(names(host)).toHaveLength(6);
+  expect(allButton(host)?.textContent).toBe("Fewer");
+});
+
+test("a tick popover asked for before the grid mounts opens over a grid that keeps its cards", async () => {
+  requestSeatTickPanel("off-1");
+  const host = await render(gridOf(Array.from({ length: 6 }, (_, index) => seatOf(`off-${index}`, null, index + 1)), [], { phone: true }));
+  expect(document.querySelector('[data-seat-tick-popover="off-1"]')).not.toBeNull();
+  expect(names(host)).toEqual(["off-0", "off-1"]);
+  expect(allButton(host)!.textContent).toBe("All 6 (4 more)");
 });
 
 test("a screen of thirty seats makes one read on opening and one per poll, and no settings request per card", async () => {

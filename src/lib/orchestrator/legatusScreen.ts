@@ -40,7 +40,8 @@ export interface LegatusOrchestratorCard {
       linked machine publishes no tick, so this is all the order has for it. */
   at?: number;
   /** A local seat's tick as the seat tick itself reads it (the settings route's
-      summary answer, expiry applied): the card's order and its control's face. */
+      summary answer, expiry applied): the card's order and its control's face.
+      Only the owner's read carries it, as only the owner reads the tick settings. */
   tick?: SeatTickSettingsAnswer;
   /** A remote row older than the feed's freshness window. */
   stale?: boolean;
@@ -134,8 +135,8 @@ function seatView(seat: OrchestratorSeat): LegatusSeatView {
 
 /**
  * `allows` is the caller's workspace reach; a project it refuses yields no
- * card, local or remote. `owner` adds the peers' addresses, which only the
- * operator opens.
+ * card, local or remote. `owner` adds what only the operator opens: the peers'
+ * addresses and each local seat's tick summary, whose route is the owner's.
  */
 export function legatusScreenRead(
   allows: (project: string) => boolean,
@@ -145,7 +146,7 @@ export function legatusScreenRead(
   const project = sources.legatusProject();
   const held = project && (owner || allows(project)) ? sources.seatFor(project) : null;
   const seats = sources.seats().filter((seat) => !isLegatusProject(seat.project) && allows(canonicalProject(seat.project)));
-  const tickOf = seats.length > 0 ? sources.ticks() : () => null;
+  const tickOf = owner && seats.length > 0 ? sources.ticks() : () => null;
   const local: LegatusOrchestratorCard[] = seats.map((seat) => {
     const key = canonicalProject(seat.project);
     const tick = tickOf(key);

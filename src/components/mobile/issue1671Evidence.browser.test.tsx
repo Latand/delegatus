@@ -8576,10 +8576,9 @@ describe("Legatus screen on the phone", () => {
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
     try {
-      for (const width of [390, 560] as const) for (const theme of ["light", "dark"] as const) {
-        const lang = "uk" as const;
+      for (const width of [390, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const base = `${width}-${lang}-${theme}`;
-        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: "uk-UA" });
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
         try {
           const page = await context.newPage();
           const settingsReads: string[] = [];
@@ -8628,6 +8627,22 @@ describe("Legatus screen on the phone", () => {
           await page.locator("[data-legatus-grid]").evaluate((node) => node.scrollIntoView({ block: "start" }));
           await page.waitForTimeout(300);
           await page.screenshot({ path: path.join(out, `${base}-all.png`) });
+          /* A card's menu opened in the full grid holds it, and «Fewer» stays under the cards. */
+          await page.locator("[data-legatus-grid-all]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+          await page.locator("[data-legatus-card] [data-legatus-card-menu]").last().tap();
+          await page.waitForSelector('[role="menu"]', { timeout: 5_000 });
+          await page.waitForTimeout(300);
+          const held = await read();
+          readings[`${base}-all-menu`] = held;
+          if (JSON.stringify(held.names) !== JSON.stringify(names)) fail(`order under an open menu ${JSON.stringify(held.names)}`);
+          if (held.button !== translate(lang, "legatus.grid.fewer")) fail(`button under an open menu «${held.button}»`);
+          const reached = await page.locator("[data-legatus-grid-all]").evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            return box.bottom <= innerHeight + 0.5 && node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+          }).catch(() => false);
+          if (!reached) fail("«Fewer» is not on screen under an open menu");
+          await page.screenshot({ path: path.join(out, `${base}-all-menu.png`) });
+          await page.keyboard.press("Escape");
           await page.waitForTimeout(1_500);
           const perCard = settingsReads.filter((project) => names.includes(project));
           readings[`${base}-requests`] = { settingsReads };

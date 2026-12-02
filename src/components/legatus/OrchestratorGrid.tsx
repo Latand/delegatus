@@ -231,8 +231,8 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
      the order and the number of cards shown are held as they were when it opened,
      the cards themselves staying live. */
   const open = useRef(new Set<string>());
-  const layout = useRef<{ order: string[]; visible: number }>({ order: [], visible: 0 });
-  const [held, setHeld] = useState<{ order: string[]; visible: number } | null>(null);
+  const layout = useRef<{ order: string[]; base: number }>({ order: [], base: 0 });
+  const [held, setHeld] = useState<{ order: string[]; base: number } | null>(null);
   const onHold = useCallback((id: string, isHeld: boolean) => {
     const before = open.current.size;
     if (isHeld) open.current.add(id); else open.current.delete(id);
@@ -259,12 +259,13 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
     return () => observer.disconnect();
   }, [phone, hasCards]);
   const ticking = useMemo(() => entries.reduce((count, entry) => count + (entry.every === null ? 0 : 1), 0), [entries]);
-  const base = held ? held.visible : Math.max(ticking, perRow);
+  /* The cards shown while «All N» is closed; it also decides whether the button is there. */
+  const base = held ? held.base : Math.max(ticking, perRow);
   const shown = all ? ordered : ordered.slice(0, base);
   const more = ordered.length - shown.length;
   useEffect(() => {
-    layout.current = { order: ordered.map(cardKey), visible: shown.length };
-  }, [ordered, shown.length]);
+    layout.current = { order: ordered.map(cardKey), base };
+  }, [ordered, base]);
   return (
     <section data-legatus-grid={entries.length} aria-label={t("legatus.grid.title")} className="flex min-w-0 flex-col gap-2">
       <h2 className="m-0 flex items-baseline gap-1.5 text-ui font-bold text-secondary">
