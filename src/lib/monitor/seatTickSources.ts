@@ -1,4 +1,5 @@
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
+import { collectInstallationIncidents, collectSeatIncident } from "./legatusDetectorSweep";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -546,6 +547,8 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
 }
 
 export interface SeatTickSources {
+  installationIncidents?: typeof collectInstallationIncidents;
+  seatIncident?: typeof collectSeatIncident;
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -820,6 +823,8 @@ export function defaultSeatTickSources(): SeatTickSources {
   const prepareMemoryProblems = () => preparingMemoryProblems ??= prepareMemoryProblemRead().finally(() => { preparingMemoryProblems = undefined; });
   return {
     ...admission,
+    installationIncidents: collectInstallationIncidents,
+    seatIncident: collectSeatIncident,
     seatAgenda: pendingSeatAgenda,
     reconcileOperatorLaunchAgenda: async limit => {
       await reconcileLegatusFormAgenda();

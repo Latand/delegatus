@@ -393,6 +393,11 @@ function readReport(file: string): DiskPressure | null {
   catch { return null; }
 }
 
+/** Last published volume observation, without starting a pressure probe. */
+export function recordedDiskPressure(): DiskPressure | null {
+  return readReport(statePath("disk-pressure-report.json"));
+}
+
 /** All readers join the same episode under the shared state-file lock. The
     caller's in-memory observation cannot overwrite another process's episode.
     Probe inside the lock so a delayed observation cannot close a newer one. */

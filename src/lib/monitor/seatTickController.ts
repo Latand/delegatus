@@ -2609,6 +2609,10 @@ async function check(
      unread again at the next check. */
   let input = priorityInput ?? await refreshSeatTickEvidence(gathered, sources);
   input = { ...input, state: seatTickStateForEpoch(input.state, input.seat?.seatEpoch ?? null) };
+  if (!priorityInput && sources.seatIncident) {
+    try { await sources.seatIncident(canonical, input.seat, input.now, () => sources.seatFor(canonical).active?.seatEpoch === input.seat?.seatEpoch); }
+    catch (error) { console.warn("[Legatus] seat observation deferred", error instanceof Error ? error.name : "unknown"); }
+  }
   // Outcomes are visible even when the seat needs no wake or operator answer.
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
@@ -3184,6 +3188,11 @@ export async function reconcileSeatTick(dependencies: SeatTickControllerDependen
   const journal = dependencies.appendRecord ? null : new SeatTickPendingJournal();
   if (journal) await journal.ready();
   if (generation !== tickHost.__llvSeatTickGeneration) return [];
+  if (!requestedProjects && sources.installationIncidents) {
+    try { await sources.installationIncidents(() => generation === tickHost.__llvSeatTickGeneration); }
+    catch (error) { console.warn("[Legatus] installation observation deferred", error instanceof Error ? error.name : "unknown"); }
+    if (generation !== tickHost.__llvSeatTickGeneration) return [];
+  }
   followProjectSuccessions(dependencies.recordSuccessions);
   const records: SeatTickRunRecord[] = [];
   const projects = new Set(requestedProjects?.map(canonicalOrchestratorProject) ?? seatTickProjects(sources));

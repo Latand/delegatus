@@ -1,3 +1,4 @@
+import { legatusIncidentSchema } from "@/lib/monitor/legatusIncidentSchema";
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
@@ -835,7 +836,7 @@ const stateSchema = [
     reconciled_sha256 TEXT
   )`,
 ];
-stateSchema.push(...seatAgendaSchema);
+stateSchema.push(...seatAgendaSchema, ...legatusIncidentSchema);
 stateSchema.push(...legatusDecisionSchema);
 
 const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)];

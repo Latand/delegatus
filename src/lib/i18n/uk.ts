@@ -6531,6 +6531,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatTick.reason.deploySettled": "деплой оркестратора завершився",
   "seatTick.reason.permissionRequest": "чекає запит дозволу",
   "seatTick.reason.workerAsk": "запитання воркера чекає на оркестратора",
+  "seatTick.reason.legatusIncident": "Delegatus потребує уваги",
   "seatTick.reason.legatusQuestion": "форма чекає на відповідь",
   "seatTick.reason.operatorLaunch": "оператор запустив агента",
   "seatTick.reason.legatusMessage": "Легат надіслав повідомлення",

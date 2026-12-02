@@ -279,6 +279,9 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       return { count: active.size, byName: [...byName.values()], oldest: oldest.slice(0, 32),
         dropped: pendingDropped, limit: 128 };
     },
+    gapMeasurements() {
+      return samples.map(({ utcMs, gaps }) => ({ utcMs, gaps: { maxMs: gaps.maxMs } }));
+    },
     memorySamples() {
       const cutoff = now() - LOOP_MEMORY_RETENTION.samples * LOOP_MEMORY_RETENTION.intervalMs;
       // Return detached scalar records; a diagnostic reader cannot edit history.

@@ -398,6 +398,15 @@ const screenProps = {
   onOpenProject: () => {},
 };
 
+test("the incident line links the measured problem to its investigation", async () => {
+  const incident = { detail: "The state volume has 1 GiB free. Review disk usage.", lane: "fixture-lane" };
+  screenRead = { ...screenRead, incident };
+  const host = await render(<LegatusScreen {...screenProps} initial={screenRead} initialSystem={null} />);
+  const link = host.querySelector("[data-legatus-incident] a");
+  expect(link?.textContent).toBe(incident.detail);
+  expect(link?.getAttribute("href")).toBe("#pipeline=fixture-lane");
+});
+
 test("not started: the screen says so, «Start Legatus» sends one key per press until it is answered, and the forms still wait in the column", async () => {
   startAnswer = () => Response.json({ error: "the host has not answered yet" }, { status: 503 });
   const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);

@@ -67,6 +67,7 @@ export interface FlowPipelineControllerPorts {
   /** Fire-and-forget completion notices to spawn launchers
       (docs/design/spawn-completion-notice.md §3); one pass at a time. */
   sweepSpawnNotices?: () => void;
+  sweepIncidents?: () => void;
   sweepProviderRecovery?: () => void;
   log?: (message: string, error?: unknown) => void;
 }
@@ -125,6 +126,10 @@ function productionPorts(): FlowPipelineControllerPorts {
     // cache starts stale revalidation in the background for the next pass.
     scan: controllerFileScan,
     tickPipelines: tickPipelinesController,
+    sweepIncidents: () => {
+      void import("@/lib/monitor/legatusIncidentLane").then(({ sweepIncidentLanes }) => sweepIncidentLanes())
+        .catch(error => console.error("[Legatus] incident lane deferred", error));
+    },
     sweepProviderRecovery: () => {
       void import("./providerRecovery").then(({ scheduleProviderRecovery }) => scheduleProviderRecovery())
         .catch(error => console.error("[pipelines] provider recovery sweep could not start", error));
@@ -175,6 +180,7 @@ export class FlowPipelineController {
       sweepForgeLinks: ports.sweepForgeLinks ?? (() => undefined),
       sweepAutoMerge: ports.sweepAutoMerge ?? (() => undefined),
       sweepSpawnNotices: ports.sweepSpawnNotices ?? (() => undefined),
+      sweepIncidents: ports.sweepIncidents ?? (() => undefined),
       sweepProviderRecovery: ports.sweepProviderRecovery ?? (() => undefined),
       log: ports.log ?? ((message, error) => {
         if (error === undefined) console.error(message);
@@ -308,6 +314,7 @@ export class FlowPipelineController {
        `turn-ended`, which is the moment a spawned child's notice is owed. */
     try {
       this.ports.sweepSpawnNotices();
+      this.ports.sweepIncidents();
     } catch (error) {
       this.ports.log("[flow pipeline controller] spawn notice sweep failed to start", error);
     }

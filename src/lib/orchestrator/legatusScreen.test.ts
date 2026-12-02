@@ -81,6 +81,17 @@ test("a member reads only the projects in reach, local and remote, without the p
   expect(read.owner).toBe(false);
 });
 
+test("the incident line carries the measurement and lane only in the owner's read", () => {
+  const finding = { detail: "The state volume has 1 GiB free. Review disk usage.", lane: "fixture-lane" };
+  let reads = 0;
+  const ports = sources({ incident: () => { reads++; return finding; } });
+  expect(legatusScreenRead(() => true, false, ports).incident).toBeUndefined();
+  expect(reads).toBe(0);
+  expect(legatusScreenRead(() => true, true, ports).incident).toEqual(finding);
+  expect(reads).toBe(1);
+  expect(legatusScreenRead(() => true, true, sources({ incident: () => null })).incident).toBeUndefined();
+});
+
 test("not started: no seat, no designation under way; a pending designation reads as starting", () => {
   const none = legatusScreenRead(() => true, true, sources({ seatFor: () => ({ active: null, pending: null }) }));
   expect(none).toMatchObject({ project: LEGATUS, seat: null, pending: false });
