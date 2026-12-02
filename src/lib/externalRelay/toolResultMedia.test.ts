@@ -44,6 +44,33 @@ async function harness(input = request(), response?: Parameters<typeof startTest
     close: async () => { await media.dispose(); await server.close(); await fs.rm(directory, { recursive: true, force: true }); } };
 }
 
+test("get_media explains how to request frames when transcription returns only a video document", async () => {
+  const f = await harness();
+  try {
+    const document = { ...photo(), kind: "document", filename: "clip.mp4", mime_type: "video/mp4" };
+    const output = { action_taken: "document_retrieved", media: [document] };
+    const args = { frame_percentages: [0.5], transcribe: true };
+    const result: ToolProjection = { round: 1, tool: "get_media", arguments: args, status: "ok",
+      truncated: false, output: JSON.stringify(output) };
+    const emptyFrames = { ...result, output: JSON.stringify({ ...output, selected_frames: [] }) };
+    const withoutTranscribe = { ...result, arguments: { frame_percentages: [0.5] } };
+    const otherTool = { ...result, tool: "get_profile_photo" };
+    const imageDocument = { ...result, output: JSON.stringify({ media: [{ ...photo(), kind: "document" }] }) };
+    const withFrames = { ...result, output: JSON.stringify({ ...output,
+      selected_frames: [{ requested_percentage: 0.5, file: photo("frame", f.png.length) }] }) };
+
+    await f.media.collect([result, emptyFrames, withoutTranscribe, otherTool, imageDocument]);
+    expect(result.media_notes).toEqual(["Only the file was returned. To request frames, call get_media again with frame_percentages and without transcribe."]);
+    expect(emptyFrames.media_notes).toEqual(result.media_notes);
+    for (const other of [withoutTranscribe, otherTool, imageDocument])
+      expect(other.media_notes).toEqual(["Image unavailable: unsupported_media_type."]);
+    expect(f.downloads).toEqual([]);
+
+    await f.media.collect([withFrames]);
+    expect(withFrames.media_notes).toEqual(["Image unavailable: unsupported_media_type.", "Image attached."]);
+  } finally { await f.close(); }
+});
+
 test("downloads once in this request, reuses results, and removes owned files", async () => {
   const f = await harness();
   try {
