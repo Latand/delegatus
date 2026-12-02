@@ -190,6 +190,9 @@ export interface ComposerBarProps {
   onAttachFiles?: (files: File[]) => void;
   imageDisabled?: boolean;
   imageDisabledReason?: string;
+  /** The microphone and the file button are off: what was typed has been sent
+      and nothing more can join it. */
+  toolsDisabled?: boolean;
   /** When set, Send is disabled with this tooltip and no submit is attempted.
       Reserved for a surface with nowhere to send at all — never for a host that
       is only stopped, which the send path raises on its way to delivering.
@@ -400,6 +403,7 @@ export function ComposerBar({
   onAttachFiles,
   imageDisabled = false,
   imageDisabledReason,
+  toolsDisabled = false,
   sendDisabledReason,
   onSendBlockedRecover,
   sendBlockedRecoverLabel,
@@ -618,7 +622,7 @@ export function ComposerBar({
   );
 
   const micControl = (
-    <MicButtonView {...dictation} busy={voiceSending || sendBlocked} onText={insertSpoken} anchored />
+    <MicButtonView {...dictation} busy={voiceSending || sendBlocked || toolsDisabled} onText={insertSpoken} anchored />
   );
   const picker = showImage ? (
     <Hint label={imageAriaLabel}>
@@ -630,7 +634,7 @@ export function ComposerBar({
         /* An unavailable image capability no longer closes the picker
            outright where files are deliverable (#1224) — a document
            needs no such capability; a picked image is refused by name. */
-        disabled={imageDisabled && !attachments.acceptsFiles}
+        disabled={toolsDisabled || (imageDisabled && !attachments.acceptsFiles)}
         disabledReason={imageDisabledReason}
       />
     </Hint>

@@ -5,7 +5,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { assignmentRefFor } from "./kanbanAssignments";
 import { clampSeatHeight, seatCollapsed, SEAT_MIN_HEIGHT } from "./kanbanSeatStore";
-import { closeReader, foldReader, followPaths, openReader, parseReaders, READER_STORAGE_PREFIX, ReaderMemory } from "./readerMemory";
+import { closeReader, foldReader, followPaths, openReader, parseReaders, READER_STORAGE_PREFIX, ReaderMemory, rememberOpenReader } from "./readerMemory";
 
 /* Pure pieces of the K3 slice (#1695): what a device remembers about its open
    readers and its orchestrator seat, and which handle Unlink sends. */
@@ -59,6 +59,27 @@ test("the remembered list survives a reload, keeps every identity it holds, and 
   expect(parsed[0]?.key).toBe("conversation_0");
   expect(parseReaders("not json")).toEqual([]);
   expect(parseReaders(JSON.stringify([{ key: 7 }, { key: "conversation_a", path: "/a.jsonl" }, { key: "conversation_a", path: "/again.jsonl" }]))).toEqual([{ key: "conversation_a", path: "/a.jsonl", folded: false }]);
+});
+
+test("a conversation left outside its board joins the board on screen at once, and a board not on screen when it opens", () => {
+  const storage = memoryStorage();
+  const board = new ReaderMemory("shown", storage);
+  board.update((readers) => openReader(readers, "conversation_a", "/a.jsonl"));
+  let told = 0;
+  const leave = board.subscribe(() => { told += 1; });
+  rememberOpenReader("shown", "conversation_b", "/b.jsonl", storage);
+  rememberOpenReader("elsewhere", "conversation_c", "/c.jsonl", storage);
+  expect(board.snapshot().map((reader) => reader.key)).toEqual(["conversation_a", "conversation_b"]);
+  expect(told).toBe(1);
+  /* The board's next change keeps what it was handed. */
+  board.update((readers) => closeReader(readers, "conversation_a"));
+  expect(new ReaderMemory("shown", storage).snapshot().map((reader) => reader.key)).toEqual(["conversation_b"]);
+  expect(new ReaderMemory("elsewhere", storage).snapshot()).toEqual([{ key: "conversation_c", path: "/c.jsonl", folded: false }]);
+  /* A board that left the screen is written for, never told. */
+  leave();
+  rememberOpenReader("shown", "conversation_d", "/d.jsonl", storage);
+  expect(told).toBe(2);
+  expect(new ReaderMemory("shown", storage).snapshot().map((reader) => reader.key)).toEqual(["conversation_b", "conversation_d"]);
 });
 
 test("the seat is dragged between its floor and three quarters of the window, and starts collapsed only in a short window the operator never set", () => {

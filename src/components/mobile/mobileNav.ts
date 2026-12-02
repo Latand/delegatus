@@ -40,7 +40,10 @@ export type MobileScreen =
   | { kind: "pipeline"; id: string }
   | { kind: "accounts" }
   /* The orchestrator's report log (#2146), one tap from its conversation. */
-  | { kind: "reports" };
+  | { kind: "reports" }
+  /* «New agent» from the project sheet: the question before its agent exists.
+     The launched conversation takes the entry over. */
+  | { kind: "new-agent" };
 export type MobileScreenKind = MobileScreen["kind"];
 const SHEET_NAMES = ["projects", "attention", "menu", "host", "search", "seat", "rotate", "tick", "reports", "switch", "model", "stage", "row", "links", "card", "status", "lane", "hidden", "tasks", "pinned", "background", "prototype-review", "decisions", "changes", "settings"] as const;
 export type MobileSheetName = (typeof SHEET_NAMES)[number];
@@ -84,7 +87,7 @@ export interface MobileClosedChat {
   at: number;
 }
 
-const SCREEN_KINDS: ReadonlySet<string> = new Set(["board", "chat", "task", "pipelines", "pipeline", "accounts", "reports"]);
+const SCREEN_KINDS: ReadonlySet<string> = new Set(["board", "chat", "task", "pipelines", "pipeline", "accounts", "reports", "new-agent"]);
 const WITH_ID: ReadonlySet<string> = new Set(["chat", "task", "pipeline"]);
 const SHEETS: ReadonlySet<string> = new Set(SHEET_NAMES);
 /** Sheets that stay under a screen pushed from them, so Back from that screen

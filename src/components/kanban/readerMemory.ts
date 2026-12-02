@@ -77,6 +77,19 @@ export function followPaths(readers: readonly OpenReader[], pathOf: (key: string
   return changed ? next : (readers as OpenReader[]);
 }
 
+/* The memories a board on this page is drawn from, by project. */
+const mounted = new Map<string, Set<ReaderMemory>>();
+
+/**
+ * A conversation that was open outside its project's board joins that board's
+ * open agents: the board on screen takes it at once, any other finds it in
+ * this browser's storage when it opens.
+ */
+export function rememberOpenReader(project: string, key: string, path: string, storage: Pick<Storage, "getItem" | "setItem"> | null): void {
+  const boards = [...(mounted.get(project) ?? [])];
+  for (const memory of boards.length ? boards : [new ReaderMemory(project, storage)]) memory.update((readers) => openReader(readers, key, path));
+}
+
 export class ReaderMemory {
   private readers: OpenReader[];
   private readonly listeners = new Set<() => void>();
@@ -101,7 +114,13 @@ export class ReaderMemory {
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    const peers = mounted.get(this.project) ?? new Set<ReaderMemory>();
+    mounted.set(this.project, peers.add(this));
+    return () => {
+      this.listeners.delete(listener);
+      if (!this.listeners.size) peers.delete(this);
+      if (!peers.size && mounted.get(this.project) === peers) mounted.delete(this.project);
+    };
   };
 
   update(change: (readers: readonly OpenReader[]) => OpenReader[]): void {

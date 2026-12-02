@@ -840,6 +840,25 @@ describe("history entries", () => {
     expect(screenFromFragment("#task=")).toBeNull();
   });
 
+  test("the question of «New agent» is one entry on the board's own URL, and the launched conversation takes it over", () => {
+    const { nav, b } = phone();
+    nav.openSheet("projects");
+    const url = b.host.href();
+    nav.push({ kind: "new-agent" });
+    const length = b.length();
+    expect(kinds(nav)).toEqual(["board", "new-agent"]);
+    expect(b.host.href()).toBe(url);
+    expect(readMobileNavEntry(b.state())).toEqual({ stack: [BOARD, { kind: "new-agent" }], sheet: null, project: "atlas" });
+    /* The ‹ the question owes frees its entry for the conversation pushed in the same gesture. */
+    nav.back();
+    nav.push({ kind: "chat", id: "spawn:launch-1" });
+    expect(kinds(nav)).toEqual(["board", "chat"]);
+    expect(b.length()).toBe(length);
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD, { kind: "chat", id: "spawn:launch-1" }]);
+    nav.back();
+    expect(kinds(nav)).toEqual(["board"]);
+  });
+
   test("a screen's scroll is kept while it stays in the stack, and a new visit starts at the top", () => {
     const { nav } = phone();
     nav.push({ kind: "task", id: "t1" });

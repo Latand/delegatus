@@ -1083,7 +1083,9 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
  * the project's name and opened the project switcher, which is a different
  * screen's cell on this one's bar.
  */
-export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; offline: boolean; bump: "left" | "right" | null }) {
+export function EntryBarTitle({ entry, offline, bump, starting = false }: { entry: Pick<SwitchEntry, "file" | "label" | "meta" | "section">; offline: boolean; bump: "left" | "right" | null;
+  /** The entry's agent is on its way: the dot and the word take the colour of one at work. */
+  starting?: boolean }) {
   const { t } = useLocale();
   const bits = entry.file ? chatStateBits(t, entry.file, { offline }) : null;
   return (
@@ -1102,11 +1104,11 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bits ? CHAT_TONE_DOT[bits.tone] : "bg-strong"}`} aria-hidden />
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bits ? CHAT_TONE_DOT[bits.tone] : starting ? CHAT_TONE_DOT.accent : "bg-strong"}`} aria-hidden />
           {bits ? (
             <span data-mobile2-chat-state title={bits.phrase} className={`${BAR_META_STATE} ${CHAT_TONE_TEXT[bits.tone]}`}>{bits.phrase}</span>
           ) : (
-            <span data-mobile2-chat-state className={BAR_META_STATE}>{entry.meta}</span>
+            <span data-mobile2-chat-state className={starting ? `${BAR_META_STATE} ${CHAT_TONE_TEXT.accent}` : BAR_META_STATE}>{entry.meta}</span>
           )}
           {/* The round on screen is a conversation like any other: it says which
               model, tier and account the sheet on this surface would change. */}

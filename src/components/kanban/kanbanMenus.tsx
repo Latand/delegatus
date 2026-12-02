@@ -88,18 +88,20 @@ export interface KanbanMenuProps {
   label: string;
   items: readonly KanbanMenuItem[];
   onClose: (refocus: boolean) => void;
+  /** The surface the anchor sits in; the menu does not hang past its left edge. */
+  within?: HTMLElement | null;
   /** Which menu of the board this is (`card`, `column`, `reader`, …); `BoardMenu` lays some of them out compactly. */
   kind?: string;
 }
 
-export function KanbanMenu({ anchor, label, items, onClose }: KanbanMenuProps) {
+export function KanbanMenu({ anchor, label, items, onClose, within }: KanbanMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   useMenuDismiss(ref, anchor, onClose);
   useLayoutEffect(() => {
     if (!ref.current) return;
-    place(ref.current, anchor);
+    place(ref.current, anchor, within);
     ref.current.querySelector<HTMLElement>('[role^="menuitem"]:not([aria-disabled="true"])')?.focus();
-  }, [anchor]);
+  }, [anchor, within]);
   const focusables = () => [...(ref.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])]
     .filter((item) => item.getAttribute("aria-disabled") !== "true");
   const onKeyDown = (event: React.KeyboardEvent) => {
