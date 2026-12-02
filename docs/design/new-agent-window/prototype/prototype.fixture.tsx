@@ -14,7 +14,7 @@
  *
  *   ?variant=1|2|3   1 the project opened last, named and changeable
  *                    2 a project picker to fill in first
- *                    3 no project
+ *                    3 no choice: the agent starts in the home folder
  *   &launch=hold     the launch never answers (the frame «starting»)
  *   &launch=refused  the launch is refused
  *   &theme=light|dark
@@ -23,7 +23,7 @@
  * type, send, close.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Check, ChevronDown } from "lucide-react";
@@ -35,6 +35,7 @@ import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import type { LogTailState } from "@/hooks/useLogTail";
+import { useKeyboardInset } from "@/hooks/useComposer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { BranchPane } from "@/components/BranchPane";
 import { clearDraftStorage, DraftAgentPane, resolveSystemDraftCwd, setDraftCwd } from "@/components/DraftAgentPane";
@@ -58,7 +59,7 @@ import type { RailSystemRows } from "@/components/legatus/railSystem";
 import { ChatBarTitle, EntryBarTitle } from "@/components/mobile/MobileFocusView";
 import { MobileProjectSheet } from "@/components/mobile/MobileProjectSheet";
 import { MobileSheet, MobileSheetRow } from "@/components/mobile/MobileSheet";
-import { MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
+import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
 
 /* ---------- what is drawn ---------- */
 
@@ -85,19 +86,18 @@ const iso = (secondsAgo: number) => new Date(NOW_MS - secondsAgo * 1000).toISOSt
 const WORDS = {
   placeholder: "Напишіть питання або завдання…",
   project: "Проєкт",
-  lastOpened: "останній відкритий",
-  notChosen: "не обрано",
-  chooseFirst: "Оберіть проєкт, і агента можна запускати.",
+  choose: "Оберіть проєкт",
   pickerTitle: "Проєкт агента",
   starting: "запускається",
   refused: "Агент не запустився: жоден акаунт Claude зараз не приймає роботу. Увійдіть в акаунт знову й надішліть ще раз.",
 };
 /* The form's own two strings the window says differently. The product form
-   reads them from the dictionary, so the prototype changes them there. */
-Object.assign(uk as Record<string, unknown>, {
-  "draft.placeholderStructured": WORDS.placeholder,
-  ...(VARIANT === 2 ? { "draft.folderUnknown": WORDS.chooseFirst } : {}),
-});
+   reads them from the dictionary, so the prototype changes them there. From
+   Send on the field invites what the conversation's field invites. With no
+   project chosen the control above the field asks for it, so the form's own
+   line about the missing folder is empty. */
+Object.defineProperty(uk, "draft.placeholderStructured", { get: () => (launch.prompt ? t("composer.placeholderSend") : WORDS.placeholder) });
+if (VARIANT === 2) Object.assign(uk as Record<string, unknown>, { "draft.folderUnknown": "" });
 
 /* ---------- invented projects and work ---------- */
 
@@ -268,7 +268,7 @@ function ProjectLine({ project, onPick, phone }: { project: string; onPick: (pro
   const lineRef = useRef<HTMLDivElement>(null);
   const face = (
     <>
-      <span className="min-w-0 truncate">{project || WORDS.notChosen}</span>
+      <span className="min-w-0 truncate">{project || WORDS.choose}</span>
       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
     </>
   );
@@ -276,13 +276,14 @@ function ProjectLine({ project, onPick, phone }: { project: string; onPick: (pro
   return (
     /* As wide as what it holds and never narrower than the menu, which opens right-aligned to it and so stays over the form. */
     <div ref={lineRef} data-new-agent-project={project || "none"} className="flex w-fit min-w-[200px] max-w-full items-center gap-2 text-ui">
-      <span className="shrink-0 text-secondary">{WORDS.project}</span>
+      {/* With nothing chosen the control asks by itself, and the label would say the project twice. */}
+      {project ? <span className="shrink-0 text-secondary">{WORDS.project}</span> : null}
       <button
         type="button"
         data-new-agent-project-open=""
         aria-haspopup={phone ? "dialog" : "menu"}
         aria-expanded={Boolean(anchor)}
-        aria-label={`${WORDS.pickerTitle}: ${project || WORDS.notChosen}`}
+        aria-label={project ? `${WORDS.pickerTitle}: ${project}` : WORDS.choose}
         onClick={() => setAnchor(anchor ? null : lineRef.current)}
         className={phone
           ? "group inline-flex h-11 min-w-11 items-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
@@ -291,7 +292,6 @@ function ProjectLine({ project, onPick, phone }: { project: string; onPick: (pro
         {/* A 44 px target around the 32 px face, as the composer's own recovery button has it on the phone. */}
         {phone ? <span className={`${SELECT_RECIPE_ROOMY} inline-flex items-center gap-1 ${weight}`}>{face}</span> : face}
       </button>
-      {VARIANT === 1 && project === LAST_OPENED ? <span className="min-w-0 truncate text-label text-muted">{WORDS.lastOpened}</span> : null}
       {anchor && !phone ? createPortal(
         <KanbanMenu
           anchor={anchor}
@@ -319,6 +319,25 @@ function useFormLead(): HTMLElement {
   return host;
 }
 
+/** Keeps controls of the launch form switched off while `off` holds, whatever
+    the form itself says. The product form has no property for it, so the
+    prototype writes the attribute and gives it back to the form afterwards. */
+function useSwitchedOff(selector: string, off: boolean) {
+  useEffect(() => {
+    const form = document.querySelector("[data-new-agent-window] [data-draft-form]");
+    if (!off || !form) return;
+    const controls = () => [...form.querySelectorAll<HTMLButtonElement>(selector)];
+    const apply = () => { for (const control of controls()) if (!control.disabled) control.disabled = true; };
+    apply();
+    const observer = new MutationObserver(apply);
+    observer.observe(form, { subtree: true, childList: true, attributes: true, attributeFilter: ["disabled"] });
+    return () => {
+      observer.disconnect();
+      for (const control of controls()) control.disabled = control.getAttribute("aria-disabled") === "true";
+    };
+  }, [selector, off]);
+}
+
 /* ---------- the window ---------- */
 
 const DRAFT_ID = "new-agent-draft";
@@ -328,6 +347,10 @@ function QuestionForm({ project, setProject, files, sent, phone, onLeave, onSpaw
   project: string; setProject: (project: string) => void; files: FileEntry[]; sent: boolean; phone: boolean; onLeave: () => void; onSpawned: (file: FileEntry) => void;
 }) {
   const lead = useFormLead();
+  /* No project, no launch. Typing and dictation work all the same. */
+  useSwitchedOff("[data-composer-send]", !sent && !project);
+  /* The question is sent: nothing in the form works until the conversation takes over. */
+  useSwitchedOff(".composer-ghost", sent);
   /* A refused launch gives the field back with its text; the cursor returns with it. */
   const wasSent = useRef(false);
   useEffect(() => {
@@ -340,7 +363,8 @@ function QuestionForm({ project, setProject, files, sent, phone, onLeave, onSpaw
   const pick = (next: string) => {
     if (!resolveSystemDraftCwd(DRAFT_ID, rootOf(next))) setDraftCwd(DRAFT_ID, rootOf(next));
     setProject(next);
-    document.querySelector<HTMLTextAreaElement>("[data-new-agent-window] textarea")?.focus();
+    /* After the list has closed: the phone's sheet gives the focus back to the control that opened it. */
+    setTimeout(() => document.querySelector<HTMLTextAreaElement>("[data-new-agent-window] textarea")?.focus(), 60);
   };
   return (
     <>
@@ -372,10 +396,15 @@ function DesktopWindow({ agent, project, setProject, files, onSpawned, onLeave, 
      list's second line says where the agent runs. */
   const views: ReaderView[] = agent ? [{ readerKey: key, file: agent, owner: { cardId: "new-agent", cardTitle: agent.project, stage: null }, composerPrimary: true }] : [];
   const title = prompt ? firstLine(prompt) : t("legatus.rail.newAgent");
-  const state = prompt ? WORDS.starting : t("mobile2.chat.draftMeta");
+  /* Until Send there is no agent, so there is no list of agents beside the form (prototype.css) and the window is named by its title. */
+  const unsent = !agent && !prompt;
   const agents: OpenAgent[] = agent
     ? openAgents(tr, views, [{ key }], NOW)
-    : [{ key, name: title, card: prompt && project ? project : null, role: "neutral", tone: prompt ? "accent" : "neutral", live: Boolean(prompt), state: "waiting", stateWord: state }];
+    : unsent ? [] : [{ key, name: title, card: project || null, role: "neutral", tone: "accent", live: true, state: "waiting", stateWord: WORDS.starting }];
+  useLayoutEffect(() => {
+    const frame = document.querySelector("[data-new-agent-window] [data-agent-window-frame]");
+    frame?.setAttribute("aria-label", unsent ? title : tr("kanban.openAgents.aria", { count: 1 }));
+  }, [unsent, title, tr]);
   /* The cursor stays in the field: the conversation's composer takes it over from the form's. */
   const agentPath = agent?.path;
   useEffect(() => {
@@ -393,7 +422,7 @@ function DesktopWindow({ agent, project, setProject, files, onSpawned, onLeave, 
     return () => document.removeEventListener("keydown", onKey);
   }, [onLeave]);
   return (
-    <>
+    <div className="contents" data-new-agent-unsent={unsent ? "" : undefined}>
       <AgentWindow agents={agents} current={key} pending={false} onJump={() => {}} onStep={() => {}} onClose={onCloseAgent} onCloseAll={onCloseAgent} onLeave={onLeave}>
         {agent ? <ReaderSlot key={key} placement={placement} readerKey={key} /> : (
           <div className="reader-slot" data-reader-slot={key}>
@@ -402,12 +431,12 @@ function DesktopWindow({ agent, project, setProject, files, onSpawned, onLeave, 
                 <div className="ch-row">
                   <RoleFrameMark role="neutral" />
                   <RoleAvatar role="neutral" size={26} />
-                  <span className={`ch-dot ${prompt ? "tone-accent live" : "tone-neutral"}`} aria-hidden="true" />
+                  {prompt ? <span className="ch-dot tone-accent live" aria-hidden="true" /> : null}
                   <span className="ch-title" title={title}>{title}</span>
                   <span className="spacer" />
                   <button type="button" className="icon-btn sm" data-reader-close={key} aria-label={t("common.close")} title={t("common.close")} onClick={onLeave}><CloseGlyph /></button>
                 </div>
-                <div className="ch-meta"><span className={`ch-state ${prompt ? "tone-accent" : "tone-neutral"}`} data-new-agent-state="">{state}</span></div>
+                {prompt ? <div className="ch-meta"><span className="ch-state tone-accent" data-new-agent-state="">{WORDS.starting}</span></div> : null}
               </div>
               {prompt ? null : <div className="min-h-0 flex-1" />}
               <QuestionForm project={project} setProject={setProject} files={files} sent={Boolean(prompt)} phone={false} onLeave={onLeave} onSpawned={onSpawned} />
@@ -416,17 +445,21 @@ function DesktopWindow({ agent, project, setProject, files, onSpawned, onLeave, 
         )}
       </AgentWindow>
       <ReaderPortals placement={placement} readers={views} now={NOW} onClose={onCloseAgent} onLeave={onLeave} onMenu={() => {}} />
-    </>
+    </div>
   );
 }
 
 /** Phone: the conversation screen, the phone's form of the same window. */
 function PhoneWindow({ agent, project, setProject, files, onSpawned, onLeave }: WindowProps) {
   const { prompt } = useLaunch();
-  const entry = { key: DRAFT_ID, file: null, label: prompt ? firstLine(prompt) : t("mobile2.chat.draft"), meta: prompt ? WORDS.starting : t("mobile2.chat.draftMeta"), section: "drafts" as const };
+  const entry = { key: DRAFT_ID, file: null, label: firstLine(prompt ?? ""), meta: WORDS.starting, section: "drafts" as const };
+  /* The padding `MobileFocusView` keeps under its column, for a browser whose keyboard covers the page. */
+  const keyboard = useKeyboardInset();
   return (
     <div
       data-new-agent-window=""
+      data-new-agent-starting={prompt && !agent ? "" : undefined}
+      style={keyboard > 0 ? { paddingBottom: keyboard } : undefined}
       className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden bg-canvas text-primary"
       /* ‹ leaves the screen; the prototype keeps no navigation stack under it. */
       onClickCapture={(event) => { if ((event.target as HTMLElement).closest("[data-mobile2-back]")) { event.stopPropagation(); onLeave(); } }}
@@ -434,7 +467,9 @@ function PhoneWindow({ agent, project, setProject, files, onSpawned, onLeave }: 
       <MobileShell
         screen="chat"
         screenId={agent ? conversationIdentity(agent) : DRAFT_ID}
-        title={agent ? <ChatBarTitle file={agent} offline={false} stage={null} bump={null} /> : <EntryBarTitle entry={entry as never} offline={false} bump={null} />}
+        title={agent
+          ? <ChatBarTitle file={agent} offline={false} stage={null} bump={null} />
+          : prompt ? <EntryBarTitle entry={entry as never} offline={false} bump={null} /> : <MobileBarTitle>{t("mobile2.chat.draft")}</MobileBarTitle>}
         back
         menu={Boolean(agent)}
         renderSheet={() => null}

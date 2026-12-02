@@ -9,9 +9,12 @@ The three variants differ in one thing: where the agent runs.
 
 | Variant | In the window before Send |
 |---|---|
-| 1 | `Проєкт [clinic-site ⌄] останній відкритий`: the project opened last, named, changed with one touch |
-| 2 | `Проєкт [не обрано ⌄]`: the same control, empty; Send waits for a choice |
-| 3 | no project line |
+| 1 | `Проєкт [clinic-site ⌄]`: the project opened last, named, changed with one touch |
+| 2 | `[Оберіть проєкт ⌄]`: the same control, asking; the question can be typed or dictated first, Send waits for a choice |
+| 3 | no project line; the agent starts in the home folder |
+
+Before Send the window holds its title, its close button and the form. The list
+of agents beside it and the status line come with the agent, from Send on.
 
 ## What the press does today
 
@@ -31,7 +34,7 @@ A launch always has a folder, and the folder decides the rest: `POST
 /api/spawn` refuses a request without one
 (`src/lib/agent/spawnCommand.ts:644`), and the project is read from it.
 
-| | 1. Opened last | 2. Picker | 3. No project |
+| | 1. Opened last | 2. Picker | 3. No choice, home folder |
 |---|---|---|---|
 | Folder | the project's root, as a board draft has it (`projectDraftWorkingDirectory`, `src/components/projectModel.ts:151`) | the chosen project's root, the same way | some folder still has to be sent. The frames send the home folder, `~`, which the route accepts (`spawnCommand.ts:17`) |
 | Sidebar | under that project | under that project | «No project» does not exist: a folder outside any repository is its own project (`src/lib/scanner/describe.ts:912`), and the home folder's is named `home-<folder>` (`src/lib/projects/identity.ts:45`). Every such question lands in that one row, `home-demo` in the frames |
@@ -56,7 +59,7 @@ its first step is to find where the site's code is.
 
 **Recommendation: variant 1.** It is the only one where the press, the question
 and Enter are enough and the agent still starts in the right code most of the
-time; the line says which project it took and why, and one touch changes it.
+time; the line says which project it took, and one touch changes it.
 
 ## The states
 
@@ -65,12 +68,19 @@ time; the line says which project it took and why, and one touch changes it.
 | `0-press` | before the press (variant 1 only; the same for all) |
 | `1-opened` | just opened, the cursor in the question field |
 | `1b-projects` | the project list open (variants 1 and 2) |
+| `1c-typed-first` | the question typed before a project is chosen: Send is off (variant 2) |
 | `2-typed` | the question typed |
 | `3-starting` | sent; the question is the first message, the agent is starting |
 | `4-answer` | the first answer, in the same window, while the agent works on |
 | `5-closed` | the window closed on the Overview: the conversation is a card in «У роботі» with its project's name, and that project's row in the sidebar (on the phone, in the project sheet) counts one agent at work |
 | `5b-project-board` | that project's board (desktop): the same card, and «1 агент ⤢» in the header, which brings the window back |
 | `6-failed` | the launch was refused: the text and the project are still there, the reason is under the field, the cursor is back in it |
+
+On the phone `1-opened`, `1b-projects`, `1c-typed-first`, `2-typed` and
+`6-failed` have a second frame, `<state>-keyboard`, with the keyboard open: the
+page is 390×500 and the keyboard is drawn under it. Those are the frames in the
+phone strips. Opening the project list takes the focus out of the field, so a
+phone closes the keyboard there; the frame with it is the tightest case.
 
 The Overview draws only cards with live work (`cardHasLiveWork`,
 `src/components/kanban/kanbanModel.ts:490`), and its header has no «N агентів»
@@ -95,7 +105,8 @@ Drawn by the product's own components over invented data:
 
 New: the project line; the words in `WORDS` (the field's placeholder, the line,
 the refusal); the draft's header in the window, in the reader header's own
-classes. The answers, projects and files are invented.
+classes; the window without its list before Send. The answers, projects and
+files are invented.
 
 ## What a build lane would change
 
@@ -106,16 +117,20 @@ classes. The answers, projects and files are invented.
    first occupant and the launched conversation takes its place under the same
    list. One unsent draft at a time: closing the window keeps typed text, and
    the next press brings it back. (The prototype starts empty each time.)
+   `AgentWindow` gets a state without its list, named by its title.
 3. `DraftAgentPane`: a slot above the field, a variant without the board card's
-   rows and box (`prototype.css` shows which), the placeholder and the
-   blocked-send reason from its host, and the cursor back in the field after a
-   refusal (today it is lost when the field is disabled).
+   rows and box (`prototype.css` shows which), the placeholder from its host
+   and the conversation's own placeholder from Send on, the microphone and the
+   picture button switched off with the field, and the cursor back in the field
+   after a refusal (today it is lost when the field is disabled). Variant 2
+   also needs Send held back without the line under the form and without the
+   microphone going off with it (`ComposerBar.tsx:622` ties the two).
 4. Variant 1 needs a record that does not exist. `llvProject` holds the page on
    screen, and opening the Overview or Legatus overwrites it
    (`Viewer.tsx:707`, `:720`), so «the project opened last» needs its own key,
    written when a project's board opens. A project that is archived or out of
-   the chosen workspace is skipped; with none left the line reads «не обрано»,
-   as in variant 2.
+   the chosen workspace is skipped; with none left the control reads «Оберіть
+   проєкт», as in variant 2.
 5. Closing hands the conversation to that project board's list of open agents
    (`src/components/kanban/readerMemory.ts`), which is what the «1 агент» in
    `5b-project-board` reads.
@@ -155,5 +170,6 @@ dark, time zone Europe/Kyiv, reduced motion, one browser at a time through
 controls. Names: `variant-<n>-<desktop|phone>-<light|dark>-<state>.png` in
 `$LLV_EVIDENCE_DIR/new-agent-window/`, with `readings.json` beside them (focus,
 the folder each launch sent, text outside the viewport or cut by a clipping
-ancestor, targets under 24 px and 44 px) and one strip per variant, size and
+ancestor, targets under 24 px and 44 px, the titles, close buttons and status
+text in the window, the form's controls and whether each is on) and one strip per variant, size and
 theme. `checks-820/` holds the same walk at 820 px, light.
