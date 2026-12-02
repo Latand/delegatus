@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -43,7 +44,8 @@ beforeEach(() => {
   completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "seed", conversationId: SEAT, path: null });
   posted = [];
 });
-afterEach(() => {
+afterEach(async () => {
+  await shutdownTaskPageWorker();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(sandbox, { recursive: true, force: true });

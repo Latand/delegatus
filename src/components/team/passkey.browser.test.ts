@@ -9,12 +9,12 @@ import path from "node:path";
 
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 
+import { ownFixtureTree, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { translate, type Locale } from "@/lib/i18n";
 
 const enabled = process.env.LLV_TEAM_PASSKEY_BROWSER_TEST === "1";
 const browserTest = enabled ? test : test.skip;
 const HOST = "passkey.review.test";
-const SHOTS = process.env.PASSKEY_SCREENSHOT_DIR ?? path.join(os.homedir(), "Pictures/delegatus-review/passkey-errors");
 const BUN = process.env.LLV_BUN_BIN ?? "bun";
 const CHROME = process.env.CHROME_BIN ?? "/usr/bin/google-chrome-stable";
 
@@ -92,7 +92,8 @@ browserTest("production team pages register, sign out, sign in, and explain pass
   const config = path.join(root, "config");
   fs.mkdirSync(state);
   fs.mkdirSync(config);
-  fs.mkdirSync(SHOTS, { recursive: true });
+  const shots = process.env.PASSKEY_SCREENSHOT_DIR ?? path.join(process.env.LLV_EVIDENCE_DIR ?? root, "passkey-errors");
+  fs.mkdirSync(shots, { recursive: true });
   const key = path.join(root, "tls.key");
   const cert = path.join(root, "tls.crt");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", `/CN=${HOST}`, "-keyout", key, "-out", cert], { stdio: "ignore" });
@@ -109,12 +110,13 @@ browserTest("production team pages register, sign out, sign in, and explain pass
   const tlsPort = await listen(proxy);
   const origin = `https://${HOST}:${tlsPort}`;
   const ipOrigin = `https://127.0.0.1:${tlsPort}`;
-  const child = spawn(BUN, ["--bun", "node_modules/.bin/next", "start", "--hostname", "127.0.0.1", "--port", String(backendPort)], {
+  const child = ownFixtureTree(spawn(BUN, ["--bun", "node_modules/.bin/next", "start", "--hostname", "127.0.0.1", "--port", String(backendPort)], {
     cwd: process.cwd(), stdio: "ignore", env: {
       ...process.env, LLV_STATE_OWNER: "viewer", LLV_STATE_DIR: state, XDG_CONFIG_HOME: config,
-      TMPDIR: "/var/tmp", LLV_TS_URL: `${origin}/?k=synthetic`, LLV_TS_HOST: HOST,
+      TMPDIR: root, LLV_TS_URL: `${origin}/?k=synthetic`, LLV_TS_HOST: HOST,
     },
-  });
+  }));
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
   let browser: Browser | undefined;
   try {
     await waitForServer(`http://127.0.0.1:${backendPort}/api/team/public`, child);
@@ -137,7 +139,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await owner.page.locator("[data-team-add-passkey]").click();
     await waitForText(owner.page.getByRole("alert"), translate("en", "team.passkey.alreadyRegistered"));
     await waitForEnabled(owner.page.locator("[data-team-add-passkey]"));
-    await owner.page.screenshot({ path: path.join(SHOTS, "profile-already-registered-1440-en.png") });
+    await owner.page.screenshot({ path: path.join(shots, "profile-already-registered-1440-en.png") });
 
     await owner.page.getByRole("button", { name: translate("en", "common.close") }).click();
     await owner.page.locator("[data-team-sign-out]").click();
@@ -154,7 +156,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await waitForText(empty.page.locator("[data-passkey-note]"), translate("en", "team.passkey.noCredentialOrCancelled"));
     expect(await empty.page.locator('[data-team-auth="sign-in"] [role="alert"]').count()).toBe(0);
     await waitForEnabled(empty.page.locator('[data-sign-in-method="passkey"]'));
-    await empty.page.screenshot({ path: path.join(SHOTS, "sign-in-no-credential-1440-en.png") });
+    await empty.page.screenshot({ path: path.join(shots, "sign-in-no-credential-1440-en.png") });
     await empty.context.close();
 
     const cancelled = await pageFor(browser, "en", 390);
@@ -166,7 +168,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await waitForText(cancelled.page.locator("[data-passkey-note]"), translate("en", "team.passkey.cancelled"));
     expect(await cancelled.page.locator('[data-team-auth="sign-in"] [role="alert"]').allTextContents()).toEqual([]);
     await waitForEnabled(cancelled.page.locator('[data-sign-in-method="passkey"]'));
-    await cancelled.page.screenshot({ path: path.join(SHOTS, "sign-in-cancelled-390-en.png") });
+    await cancelled.page.screenshot({ path: path.join(shots, "sign-in-cancelled-390-en.png") });
     await cancelled.context.close();
 
     const registrationCancelled = await pageFor(browser, "uk", 390);
@@ -180,7 +182,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await waitForText(registrationCancelled.page.locator("[data-team-dialog=member] [data-passkey-note]"), translate("uk", "team.passkey.cancelled"));
     expect(await registrationCancelled.page.locator('[data-team-dialog="member"] [role="alert"]').allTextContents()).toEqual([]);
     await waitForEnabled(registrationCancelled.page.locator("[data-team-add-passkey]"));
-    await registrationCancelled.page.screenshot({ path: path.join(SHOTS, "profile-cancelled-390-uk.png") });
+    await registrationCancelled.page.screenshot({ path: path.join(shots, "profile-cancelled-390-uk.png") });
     await registrationCancelled.context.close();
 
     const wrongAddress = await pageFor(browser, "en", 1440);
@@ -193,7 +195,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await wrongAddress.page.locator("[data-team-add-passkey]").click();
     await waitForText(wrongAddress.page.locator('[data-team-dialog="member"] [role="alert"]'), translate("en", "team.passkey.wrongAddress"));
     await waitForEnabled(wrongAddress.page.locator("[data-team-add-passkey]"));
-    await wrongAddress.page.screenshot({ path: path.join(SHOTS, "profile-wrong-address-1440-en.png") });
+    await wrongAddress.page.screenshot({ path: path.join(shots, "profile-wrong-address-1440-en.png") });
     await wrongAddress.context.close();
 
     const timedOut = await pageFor(browser, "uk", 390);
@@ -204,7 +206,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     await timedOut.page.locator('[data-sign-in-method="passkey"]').click();
     await waitForText(timedOut.page.locator('[data-team-auth="sign-in"] [role="alert"]'), translate("uk", "team.passkey.timeout"));
     await waitForEnabled(timedOut.page.locator('[data-sign-in-method="passkey"]'));
-    await timedOut.page.screenshot({ path: path.join(SHOTS, "sign-in-timeout-390-uk.png") });
+    await timedOut.page.screenshot({ path: path.join(shots, "sign-in-timeout-390-uk.png") });
     await timedOut.context.close();
 
     for (const locale of ["en", "uk"] as const) {
@@ -213,13 +215,13 @@ browserTest("production team pages register, sign out, sign in, and explain pass
         await unavailable.page.goto(`${ipOrigin}/sign-in`);
         await waitForText(unavailable.page.locator("[data-passkey-unavailable]"), translate(locale, "team.passkey.unavailableAt", { address: origin }));
         expect(await unavailable.page.locator('[data-sign-in-method="passkey"]').count()).toBe(0);
-        await unavailable.page.screenshot({ path: path.join(SHOTS, `sign-in-unavailable-${width}-${locale}.png`) });
+        await unavailable.page.screenshot({ path: path.join(shots, `sign-in-unavailable-${width}-${locale}.png`) });
         await unavailable.context.addCookies([{ name: signedInCookie.name, value: signedInCookie.value, url: ipOrigin, secure: true, sameSite: "Lax" }]);
         await unavailable.page.goto(`${ipOrigin}/team`);
         await unavailable.page.locator("[data-team-member-open]").first().click();
         await waitForText(unavailable.page.locator("[data-team-dialog=member] [data-passkey-unavailable]"), translate(locale, "team.passkey.unavailableAt", { address: origin }));
         expect(await unavailable.page.locator("[data-team-add-passkey]").count()).toBe(0);
-        await unavailable.page.screenshot({ path: path.join(SHOTS, `profile-unavailable-${width}-${locale}.png`) });
+        await unavailable.page.screenshot({ path: path.join(shots, `profile-unavailable-${width}-${locale}.png`) });
         await unavailable.context.close();
       }
     }
@@ -238,7 +240,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
         await loopback.page.goto(`${loopbackOrigin}/sign-in`);
         await waitForText(loopback.page.locator("[data-passkey-unavailable]"), translate(locale, "team.passkey.unavailableAt", { address: origin }));
         expect(await loopback.page.locator('[data-sign-in-method="passkey"]').count()).toBe(0);
-        await loopback.page.screenshot({ path: path.join(SHOTS, `sign-in-localhost-${scheme}-${width}-${locale}.png`) });
+        await loopback.page.screenshot({ path: path.join(shots, `sign-in-localhost-${scheme}-${width}-${locale}.png`) });
         await loopback.context.addCookies([{
           name: signedInCookie.name, value: signedInCookie.value, url: loopbackOrigin,
           secure: scheme === "https", sameSite: "Lax",
@@ -247,7 +249,7 @@ browserTest("production team pages register, sign out, sign in, and explain pass
         await loopback.page.locator("[data-team-member-open]").first().click();
         await waitForText(loopback.page.locator("[data-team-dialog=member] [data-passkey-unavailable]"), translate(locale, "team.passkey.unavailableAt", { address: origin }));
         expect(await loopback.page.locator("[data-team-add-passkey]").count()).toBe(0);
-        await loopback.page.screenshot({ path: path.join(SHOTS, `profile-localhost-${scheme}-${width}-${locale}.png`) });
+        await loopback.page.screenshot({ path: path.join(shots, `profile-localhost-${scheme}-${width}-${locale}.png`) });
         await loopback.context.close();
       }
     }
@@ -264,9 +266,16 @@ browserTest("production team pages register, sign out, sign in, and explain pass
     expect(await unsupported.page.locator("[data-team-add-passkey]").count()).toBe(0);
     await unsupported.context.close();
   } finally {
-    await browser?.close();
-    if (child.pid && child.exitCode === null) child.kill("SIGTERM");
-    await new Promise<void>((resolve) => proxy.close(() => resolve()));
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      await browser?.close();
+    } finally {
+      try {
+        await stopFixtureProcess(child);
+        await closed;
+      } finally {
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
   }
 }, 180_000);

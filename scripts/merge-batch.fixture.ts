@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, copyFileSync, symlinkSync } from "node:fs";
+import { appendFileSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, copyFileSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -215,6 +215,9 @@ export function seedRealTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void
     copyFileSync(join(import.meta.dir, "..", file), join(f.repo, file));
   }
   f.seed("scripts/privacy-publication-gate.ts", readFileSync(join(f.repo, "scripts/privacy-publication-gate.ts"), "utf8"));
+  // Keep the installed scanner dependencies across the synthetic branch checkouts.
+  mkdirSync(join(f.repo, ".git/info"), { recursive: true });
+  appendFileSync(join(f.repo, ".git/info/exclude"), "\n/node_modules\n");
   symlinkSync(join(import.meta.dir, "../node_modules"), join(f.repo, "node_modules"), "dir");
 }
 

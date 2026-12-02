@@ -1761,13 +1761,18 @@ function expectPipelineLeaseFree() {
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
   await create(h.ports, stages);
-  await tickPipelines([], h.ports);
+  const previousDrain = process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
   process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
-  let checks = 0;
-  h.ports.structuredDeliveryPublication = () => ++checks <= 2 ? "ready" : "unbound";
+  // Provision and reserve can share a tick. Hold dispatch at the durable reservation.
+  h.ports.structuredDeliveryPublication = () =>
+    loadPipelines()[0]?.runs[0]?.attempts[0]?.activation?.phase === "reserved" ? "unbound" : "ready";
   try { await tickPipelines([], h.ports); }
-  finally { delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; }
-  h.ports.structuredDeliveryPublication = () => "ready";
+  finally {
+    if (previousDrain === undefined) delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
+    else process.env.LLV_PIPELINE_ACTIVATION_DRAIN = previousDrain;
+    h.ports.structuredDeliveryPublication = () => "ready";
+  }
+  expect(h.spawnInputs).toHaveLength(0);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.activation?.phase).toBe("reserved");
   return h;
 }

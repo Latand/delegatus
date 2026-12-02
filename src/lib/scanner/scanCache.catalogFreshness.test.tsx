@@ -7,14 +7,18 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-catalog-freshness-"));
+const tmp = path.join(sandbox, "tmp");
+fs.mkdirSync(tmp);
 const originalEnv = { ...process.env };
 Object.assign(process.env, {
   LLV_STATE_DIR: path.join(sandbox, "state"),
   LLV_CODEX_HOME: path.join(sandbox, "codex"),
   LLV_CLAUDE_HOME: path.join(sandbox, "claude"),
+  DELEGATUS_CODEX_HOME: path.join(sandbox, "codex"),
+  DELEGATUS_CLAUDE_HOME: path.join(sandbox, "claude"),
   COPILOT_HOME: path.join(sandbox, "copilot"),
   OPENCLAW_STATE_DIR: path.join(sandbox, "openclaw"),
-  TMPDIR: path.join(sandbox, "tmp"),
+  TMPDIR: tmp,
   LLV_FILE_SCANNER_WORKER_DISABLED: "1",
   LLV_FILES_RESPONSE_WORKER_DISABLED: "1",
 });

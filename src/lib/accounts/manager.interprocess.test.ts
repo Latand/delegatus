@@ -1,3 +1,4 @@
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { seedAccountSource } from "./accountsStoreFixture";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { afterAll, beforeEach, expect, test } from "bun:test";
@@ -43,9 +44,9 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-async function childResult(child: { exited: Promise<number>; stderr: ReadableStream<Uint8Array> }): Promise<{ exit: number; error: string }> {
-  const exit = await child.exited;
-  return { exit, error: await new Response(child.stderr).text() };
+async function assertChildrenSucceeded(...children: { exited: Promise<number>; stderr: ReadableStream<Uint8Array> }[]) {
+  const results = await Promise.all(children.map(child => Promise.all([child.exited, new Response(child.stderr).text()])));
+  for (const [exit, error] of results) assertStateChildSuccess(exit, error);
 }
 
 async function selectionRemovalRace(engine: "claude" | "codex"): Promise<void> {
@@ -116,11 +117,7 @@ async function selectionRemovalRace(engine: "claude" | "codex"): Promise<void> {
   await waitForFile(removedPath, 500);
   fs.writeFileSync(releasePath, "release");
 
-  const [selectorResult, removerResult] = await Promise.all([childResult(selector), childResult(remover)]);
-  expect({ selectorResult, removerResult }).toEqual({
-    selectorResult: { exit: 0, error: "" },
-    removerResult: { exit: 0, error: "" },
-  });
+  await assertChildrenSucceeded(selector, remover);
   expect(JSON.parse(fs.readFileSync(removedPath, "utf8"))).toMatchObject({ status: 200 });
   expect(registry.engineRouting(engine).activeAccountId).toBe("default");
   if (engine === "codex") expect(activeCodexAccountId()).toBe("default");
@@ -214,8 +211,7 @@ test("simultaneous stale-lock recovery admits one account mutation at a time", a
   await waitForFile(aLivePath, 300);
   fs.writeFileSync(allowBRemovalPath, "remove");
 
-  const results = await Promise.all([childResult(contenderA), childResult(contenderB)]);
-  expect(results).toEqual([{ exit: 0, error: "" }, { exit: 0, error: "" }]);
+  await assertChildrenSucceeded(contenderA, contenderB);
   expect(fs.existsSync(overlapPath)).toBeFalse();
 });
 
@@ -280,9 +276,7 @@ test("overlapping selections keep catalog and launch routing aligned across proc
   await waitForFile(cRoutedPath, 500);
   fs.writeFileSync(releasePath, "release");
 
-  const [exitB, exitC] = await Promise.all([processB.exited, processC.exited]);
-  const errors = [await new Response(processB.stderr).text(), await new Response(processC.stderr).text()];
-  expect({ exitB, exitC, errors }).toEqual({ exitB: 0, exitC: 0, errors: ["", ""] });
+  await assertChildrenSucceeded(processB, processC);
   expect(activeCodexAccountId()).toBe(accountC.id);
   expect(JSON.parse(fs.readFileSync(routingPath, "utf8")).activeAccountId).toBe(accountC.id);
 });
@@ -341,8 +335,7 @@ async function controllerSelectionRace(): Promise<void> {
   await waitForFile(selectorDonePath, 500);
   fs.writeFileSync(releasePath, "release");
 
-  const results = await Promise.all([childResult(controller), childResult(selector)]);
-  expect(results).toEqual([{ exit: 0, error: "" }, { exit: 0, error: "" }]);
+  await assertChildrenSucceeded(controller, selector);
   expect(activeCodexAccountId()).toBe(account.id);
   expect(registry.engineRouting("codex").activeAccountId).toBe(account.id);
 }
@@ -411,7 +404,7 @@ async function persistedLoginFence(engine: "claude" | "codex"): Promise<void> {
     }
   });
   fs.writeFileSync(releasePath, "release");
-  expect(await childResult(selector)).toEqual({ exit: 0, error: "" });
+  await assertChildrenSucceeded(selector);
   expect(fs.readFileSync(resultPath, "utf8")).toBe("AccountLoginPendingError");
 }
 

@@ -18,11 +18,13 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
+const previousPublicCodexHome = process.env.DELEGATUS_CODEX_HOME;
 const previousCodexHome = process.env.LLV_CODEX_HOME;
 const previousLockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-busy-mcp-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME;
 fs.mkdirSync(path.join(process.env.LLV_CODEX_HOME, "sessions"), { recursive: true });
 
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
@@ -44,6 +46,8 @@ const { SqliteMcpReceiptStore, createMcpToolService } = await import("./server")
 afterAll(() => {
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
+  if (previousPublicCodexHome === undefined) delete process.env.DELEGATUS_CODEX_HOME;
+  else process.env.DELEGATUS_CODEX_HOME = previousPublicCodexHome;
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousLockWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;

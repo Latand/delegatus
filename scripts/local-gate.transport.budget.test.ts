@@ -1,7 +1,8 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { seedForgeCommitAccount } from "../src/test-helpers/forgeCommitAccount";
 import { createPublicationFixtures } from "./publicationHook.fixture";
 import { publishPipelineBranch } from "../src/lib/pipelines/git";
 import { pipelineCorpus } from "../src/lib/pipelines/fixtures/corpus";
@@ -11,6 +12,7 @@ import { DEFAULT_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TR
 
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
+beforeAll(() => seedForgeCommitAccount());
 afterEach(() => { for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 const { fixture, httpFixture, commitFixtureInputs } = createPublicationFixtures(root, roots);
 

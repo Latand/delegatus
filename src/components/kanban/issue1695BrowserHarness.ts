@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
 import { chromium, type Locator, type Browser, type ConnectOptions, type Page } from "playwright-core";
@@ -13,7 +14,6 @@ import { translate } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
 import { stubVoiceDevices as stubVoiceDevicesForSettings } from "@/test-helpers/voiceDevicesStub";
-import { createGateSandbox } from "../../../scripts/local-gate";
 
 /** Native transport evidence projected through the production composer in
  * both canonical browser drivers. Operation IDs are preserved from capture. */
@@ -103,11 +103,14 @@ export async function captureNativeReceiptFrames(browser: Browser, out: string, 
 
 /** Chrome's singleton socket must fit the platform's short Unix socket path. */
 export async function withAppConnectBrowserTemp<T>(run: () => Promise<T>): Promise<T> {
-  const previous = process.env.TMPDIR, root = createGateSandbox();
-  process.env.TMPDIR = root;
+  const previous = process.env.TMPDIR;
+  const root = fs.mkdtempSync(path.join(tmpdir(), "app-connect-"));
+  const fd = process.platform === "linux" ? fs.openSync(root, "r") : null;
+  process.env.TMPDIR = fd === null ? root : `/proc/${process.pid}/fd/${fd}`;
   try { return await run(); }
   finally {
     if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+    if (fd !== null) fs.closeSync(fd);
     fs.rmSync(root, { recursive: true, force: true });
   }
 }

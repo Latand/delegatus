@@ -28,6 +28,7 @@ fs.writeFileSync(MCP_STUB, `#!/bin/sh\nprintf '[{"name":"viewer"}]'\n`);
 fs.chmodSync(MCP_STUB, 0o755);
 /* spawnSync chdir's into the launch cwd to enumerate MCP servers, so it must be a
    real directory. */
+const accountHome = path.join(MCP_STUB_DIR, "codex-home");
 const WORKTREE = path.join(MCP_STUB_DIR, "worktree");
 fs.mkdirSync(WORKTREE, { recursive: true });
 const OLD_CODEX_BINARY = process.env.LLV_CODEX_BINARY;
@@ -181,7 +182,7 @@ function launchDeps(over: Partial<LaunchAttachDeps> = {}): LaunchAttachDeps {
     materializedPath: null,
     resolveByPath: () => ({ ok: false, error: "not scanned yet", status: 404 }),
     resumeSpecForSession,
-    homeForAccount: () => "/repo/.codex-home",
+    homeForAccount: () => accountHome,
     accountLabelFor: (_engine, accountId) => `${accountId} · codex`,
     ...over,
   };
@@ -212,7 +213,7 @@ test("a finalized launch composes from its durable receipt while the scanner cat
   if (res.ok) {
     expect(res.value.cwd).toBe(WORKTREE);
     expect(res.value.command).toContain(`resume ${SESSION_ID}`);
-    expect(res.value.command).toContain("CODEX_HOME='/repo/.codex-home'");
+    expect(res.value.command).toContain(`CODEX_HOME='${accountHome}'`);
     expect(res.value.command).toContain("'mcp_servers.viewer.enabled=true'");
     expect(res.value.fullCommand.startsWith(`cd '${WORKTREE}' && `)).toBe(true);
     expect(res.value.accountLabel).toBe("work · codex");
@@ -250,7 +251,7 @@ for (const serviceTier of ["ultrafast", undefined]) {
     const res = resolveAttachCommand(entry.path, deps([entry], {
       launchProfileForPath: () => ({ model: "gpt-6-astra", effort: "high", serviceTier }),
       resumeSpecFor: (_root, _path, options) => resumeSpecForSession(
-        "codex", SESSION_ID, options?.cwd ?? WORKTREE, "/repo/.codex-home", options,
+        "codex", SESSION_ID, options?.cwd ?? WORKTREE, accountHome, options,
       ),
     }));
     expect(res.ok).toBeTrue();
