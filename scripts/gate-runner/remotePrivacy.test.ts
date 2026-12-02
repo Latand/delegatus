@@ -15,7 +15,7 @@ afterEach(() => { for (const h of harnesses.splice(0)) h.cleanup(); });
 function harness(): Harness { const h = makeHarness(); harnesses.push(h); return h; }
 
 // T27
-test.if(linux)("an edit after capture neither hides a private value from the scan nor seeds a cached pass, in a checkout and in an export", () => {
+test.if(linux)("an edit after capture neither hides a private value from the scan nor seeds a cached pass, in a checkout and in an export", async () => {
   const h = harness();
   const known = path.join(h.root, "known-values.txt");
   const value = privateValue();
@@ -29,14 +29,14 @@ test.if(linux)("an edit after capture neither hides a private value from the sca
   fs.writeFileSync(leak, `text with ${value} inside\n`);
   const captured = ship(checkout, scratch(), h.base);
   fs.rmSync(leak);
-  expect(privacy(checkout, captured, env)).toMatchObject({ ok: false });
+  expect(await privacy(checkout, captured, env)).toMatchObject({ ok: false });
   // The same private tree captured again is scanned again and refused.
   fs.writeFileSync(leak, `text with ${value} inside\n`);
   const again = ship(checkout, scratch(), h.base);
   expect(again.tree).toBe(captured.tree);
-  expect(privacy(checkout, again, env)).toMatchObject({ ok: false });
+  expect(await privacy(checkout, again, env)).toMatchObject({ ok: false });
   fs.rmSync(leak);
-  expect(privacy(checkout, ship(checkout, scratch(), h.base), env)).toEqual({ ok: true });
+  expect(await privacy(checkout, ship(checkout, scratch(), h.base), env)).toEqual({ ok: true });
 
   fs.mkdirSync(path.join(h.root, "exports-dir"));
   const exported = reviewExport(h.fixture, h.head, path.join(h.root, "exports-dir"));
@@ -46,15 +46,15 @@ test.if(linux)("an edit after capture neither hides a private value from the sca
   fs.appendFileSync(readme, `\nnote ${value}\n`);
   const exportCapture = ship(exportTree, scratch(), h.base);
   fs.writeFileSync(readme, original);
-  expect(privacy(exportTree, exportCapture, env)).toMatchObject({ ok: false });
+  expect(await privacy(exportTree, exportCapture, env)).toMatchObject({ ok: false });
   fs.appendFileSync(readme, `\nnote ${value}\n`);
   const exportAgain = ship(exportTree, scratch(), h.base);
   expect(exportAgain.tree).toBe(exportCapture.tree);
-  expect(privacy(exportTree, exportAgain, env)).toMatchObject({ ok: false });
+  expect(await privacy(exportTree, exportAgain, env)).toMatchObject({ ok: false });
 }, TIMEOUT);
 
 // T30
-test.if(linux)("a scan that runs out of time is no refusal and leaves no cached answer, and the same capture is scanned again", () => {
+test.if(linux)("a scan that runs out of time is no refusal and leaves no cached answer, and the same capture is scanned again", async () => {
   const h = harness();
   // The captured tree's own gate is the one that runs, so a gate that holds
   // makes a slow scan. It records its pid and holds while the hold file
@@ -79,7 +79,7 @@ ${original}`);
   let scratches = 0;
   const scratch = () => { const dir = path.join(h.root, `ship-${scratches++}`); fs.mkdirSync(dir); return dir; };
   const captured = ship(checkout, scratch(), h.base);
-  expect(privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s", unfinished: true });
+  expect(await privacy(checkout, captured, h.env({ LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: "10000" }))).toEqual({ ok: false, line: "it did not finish within 10 s", unfinished: true });
   // The gate was stopped at its bound, never waited out: it started, it is
   // still held, and its process is gone.
   const started = fs.readFileSync(pids, "utf8").split("\n").filter(Boolean).map(Number);
@@ -91,6 +91,24 @@ ${original}`);
   expect(cached()).toEqual([]);
   // Released, the same capture is scanned again in full.
   fs.rmSync(hold);
-  expect(privacy(checkout, captured, h.env())).toEqual({ ok: true });
+  expect(await privacy(checkout, captured, h.env())).toEqual({ ok: true });
   expect(cached()).toHaveLength(1);
+}, TIMEOUT);
+
+test.if(linux)("the same shipment is scanned after privacy admission recovers", async () => {
+  const h = harness();
+  const scratch = path.join(h.root, "shipment");
+  fs.mkdirSync(scratch);
+  const checkout: Tree = { kind: "git", root: h.fixture };
+  const captured = ship(checkout, scratch, h.base);
+  const directory = path.join(h.root, "admission");
+  const env = h.env({ LLV_GATE_LOCK_DIR: directory });
+  delete env.CI;
+  fs.writeFileSync(directory, "");
+  expect(await privacy(checkout, captured, env)).toMatchObject({ ok: false, unfinished: true });
+  const cache = path.join(h.cache, "privacy-cache.json");
+  expect(fs.existsSync(cache)).toBe(false);
+  fs.rmSync(directory);
+  expect(await privacy(checkout, captured, env)).toEqual({ ok: true });
+  expect(Object.values(JSON.parse(fs.readFileSync(cache, "utf8")))).toMatchObject([{ ok: true }]);
 }, TIMEOUT);

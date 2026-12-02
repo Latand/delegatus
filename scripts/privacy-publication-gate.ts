@@ -3178,9 +3178,11 @@ async function runCli() {
   let release: (() => void) | undefined;
   if (localCommitGate) {
     try {
-      release = await (await import("./privacy-publication-slot")).acquirePrivacyPublicationSlot();
+      const slot = await (await import("./privacy-publication-slot")).acquirePrivacyPublicationSlot();
+      release = slot.release;
     } catch {
-      reportPrivacyFindings(new Map([["inspection_error", 1]]), ["privacy publication slot unavailable"]);
+      console.error("privacy publication slot unavailable");
+      process.exitCode = 75;
       return;
     }
   }

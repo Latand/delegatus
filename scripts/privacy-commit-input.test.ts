@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -113,6 +113,9 @@ test("copied text blobs share classification while retaining each path and hunk"
 test("a waiting local gate resumes after the holding process dies", async () => {
   const f = fixture();
   delete f.env.CI;
+  const ledger = join(f.root, "waits");
+  mkdirSync(ledger);
+  f.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
   const slot = join(import.meta.dir, "privacy-publication-slot.ts");
   const hold = `
     const { acquirePrivacyPublicationSlot } = await import(process.argv[1]);
@@ -144,6 +147,10 @@ test("a waiting local gate resumes after the holding process dies", async () => 
     try {
       expect(await waiter.exited).toBe(0);
       expect(waited).toBe(true);
+      const intervals = readdirSync(ledger).map(file => JSON.parse(readFileSync(join(ledger, file), "utf8")));
+      expect(intervals).toHaveLength(1);
+      expect(intervals[0].closed).toBe(true);
+      expect(intervals[0].end).toBeGreaterThan(intervals[0].start);
       expect(await new Response(waiter.stdout).text()).toBe("PRIVACY GATE: PASS\n");
     } finally {
       clearTimeout(timer);
@@ -158,15 +165,15 @@ test("a waiting local gate resumes after the holding process dies", async () => 
   }
 }, 20_000);
 
-test("an unavailable local slot refuses inspection and hosted scans run independently", async () => {
+test("an unavailable local slot returns a temporary failure and hosted scans run independently", async () => {
   const f = fixture();
   f.env.LLV_GATE_LOCK_DIR = join(f.root, "occupied");
   writeFileSync(f.env.LLV_GATE_LOCK_DIR, "");
   delete f.env.CI;
   const local = await f.scan();
-  refuses(local, "inspection_error");
-  expect(local.stdout.toString()).toContain("privacy publication slot unavailable");
-  expect(local.stderr.toString()).toBe("");
+  expect(local.exitCode).toBe(75);
+  expect(local.stdout.toString()).toBe("");
+  expect(local.stderr.toString().trim()).toBe("privacy publication slot unavailable");
   f.env.CI = "true";
   passes(await f.scan());
 });

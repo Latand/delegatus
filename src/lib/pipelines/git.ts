@@ -22,7 +22,8 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
+import { acquirePrivacyPublicationSlot, PRIVACY_SLOT_UNAVAILABLE } from "../../../scripts/privacy-publication-slot";
+import { PUBLICATION_TRANSPORT_MS, consumePublicationCheckReceipt, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
 import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -2458,7 +2459,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
     };
     let result: PipelinePublishResult;
     try {
-      result = (await executePipelinePublication(reservation.pipeline, fencedExec, { acceptedSha: request.acceptedSha,
+      result = (await executePipelinePublication(reservation.pipeline, fencedExec, abort.signal, { acceptedSha: request.acceptedSha,
         publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }));
       // A refusal of a head that changes nothing cannot be the stage's doing.
       if (failureEvidence && !result.ok) {
@@ -2671,7 +2672,7 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
   return null;
 }
 
-async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
+async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
@@ -2811,6 +2812,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ...installedGateAdmissionEnv({ ...process.env, ...forgeEnv }, gateRuntime === "bun" ? undefined : gateRuntime),
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
+    LLV_GATE_PUBLICATION_PRIVACY_ADMITTED: undefined,
     LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
     // On a cold checkout Bun can resolve the privacy scanner's imports
     // from the publisher's installed tools without installing the project.
@@ -2827,6 +2829,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ? path.join(pipelineArtifactsDir(pipeline.id), `publication-checks-${pipeline.delivery!.operation!.id}.json`) : undefined;
   let phaseTimings: NonNullable<PipelinePublishResult["phaseTimings"]> = { preparationMs: 0, checksMs: 0, transportMs: 0 };
   let push: ExecResult;
+  let privacySlot: Awaited<ReturnType<typeof acquirePrivacyPublicationSlot>> | undefined;
   try {
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
@@ -2861,19 +2864,40 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
           Math.ceil(2 * elapsed)) + PUBLICATION_PACK_MARGIN_MS);
       }
       // An older or failed gate cannot turn an exit code into a check receipt.
-      const checkReceipt = readPublicationCheckReceipt(receiptFile, publicationCheckBinding(pushEnv));
+      const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission");
+      const binding = publicationCheckBinding(pushEnv);
+      // Claim preparation's single-use result while fresh. Only an admitted
+      // operation issues a transport receipt, with its own 60-second lifetime.
+      const checkReceipt = reservePrivacy ? consumePublicationCheckReceipt(receiptFile, binding) : readPublicationCheckReceipt(receiptFile, binding);
+      if (reservePrivacy) {
+        const queued = performance.now();
+        try { privacySlot = await acquirePrivacyPublicationSlot(process.env, signal); }
+        catch {
+          signal.throwIfAborted();
+          return { ok: false, outcome: "not-landed", error: PRIVACY_SLOT_UNAVAILABLE,
+            failure: { step: "privacy admission before transport", code: 75, signal: null,
+              durationMs: Math.round(performance.now() - queued), outputTail: PRIVACY_SLOT_UNAVAILABLE, retryableDeadline: true } };
+        }
+      }
       phaseTimings = { preparationMs: Math.max(0, preparationElapsed - (checkReceipt.checksMs ?? preparationElapsed)),
         checksMs: checkReceipt.checksMs ?? preparationElapsed, transportMs: 0,
         ...(checkReceipt.peakRssBytes === undefined ? {} : { peakRssBytes: checkReceipt.peakRssBytes }) };
       const current = await currentPipelineBranchHead(pipeline, exec);
       if (!current.ok) return current;
       if (current.sha !== acceptedSha) return { ok: false, error: "the accepted revision changed after publication checks; nothing was published" };
+      if (privacySlot) {
+        writePublicationCheckReceipt(receiptFile, binding, checkReceipt.inputs, checkReceipt.components, checkReceipt.checksMs,
+          checkReceipt.peakRssBytes, checkReceipt.incompleteTestFiles);
+        pushEnv.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED = "1";
+      }
       pushEnv.LLV_GATE_PUSH_DEADLINE = String(publicationHookDeadline(transportBudgetMs, Date.now()));
     }
     const transportStarted = performance.now();
-    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms });
+    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms,
+      ...(privacySlot ? { additionalInheritedFds: [privacySlot.fd] } : {}) });
     phaseTimings.transportMs = Math.max(0, Math.round(performance.now() - transportStarted));
   } finally {
+    privacySlot?.release();
     if (receiptFile) {
       fs.rmSync(receiptFile, { force: true });
       fs.rmSync(`${receiptFile}.consuming`, { force: true });

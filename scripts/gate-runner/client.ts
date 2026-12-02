@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
+import { acquirePrivacyPublicationSlot, PRIVACY_SLOT_UNAVAILABLE } from "../privacy-publication-slot";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
 
@@ -361,6 +362,14 @@ function writePrivacyCache(env: Env, cache: Record<string, { ok: boolean; at: nu
   } catch { /* uncached */ }
 }
 
+function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
+  const knownValues = env.LLV_PRIVACY_KNOWN_VALUES_FILE;
+  let digest = "none";
+  try { if (knownValues) digest = createHash("sha256").update(fs.readFileSync(knownValues)).digest("hex"); } catch { digest = "unreadable"; }
+  const inline = createHash("sha256").update(`${env.LLV_PRIVACY_KNOWN_VALUES ?? ""}\0${env.LLV_PRIVACY_KNOWN_VALUES_FORMAT ?? ""}`).digest("hex");
+  return privacyKey([tree.kind, shipment.commit, shipment.head ?? "", shipment.base ?? shipment.parent ?? "", shipment.prerequisite, digest, inline]);
+}
+
 /** The tree's own privacy gate, here, before anything leaves this machine.
  *
  * Its subject is the shipment, never the live checkout: the captured tree is
@@ -370,21 +379,29 @@ function writePrivacyCache(env: Env, cache: Record<string, { ok: boolean; at: nu
  * earlier version a later commit replaced or deleted) and every path name it
  * carries are scanned as well. The cache key names only object ids, so an
  * edit made after capture can neither change the subject nor seed an entry. */
-export function privacy(tree: Tree, shipment: Shipment, env: Env): { ok: true } | { ok: false; line: string; unfinished?: true } {
-  const knownValues = env.LLV_PRIVACY_KNOWN_VALUES_FILE;
-  let digest = "none";
-  try { if (knownValues) digest = createHash("sha256").update(fs.readFileSync(knownValues)).digest("hex"); } catch { digest = "unreadable"; }
-  const inline = createHash("sha256").update(`${env.LLV_PRIVACY_KNOWN_VALUES ?? ""}\0${env.LLV_PRIVACY_KNOWN_VALUES_FORMAT ?? ""}`).digest("hex");
-  const key = privacyKey([tree.kind, shipment.commit, shipment.head ?? "", shipment.base ?? shipment.parent ?? "", shipment.prerequisite, digest, inline]);
-  const cache = readPrivacyCache(env);
-  const hit = cache[key];
-  if (hit) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
+export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
+  let key = shipmentPrivacyKey(tree, shipment, env);
+  const hit = readPrivacyCache(env)[key];
+  if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
   const budget = scanBudgetMs(env);
-  const verdict = scanShipment(tree, shipment, env, Date.now() + budget, budget);
+  let slot;
+  if (tree.kind === "git" && env.CI === undefined) {
+    try { slot = await acquirePrivacyPublicationSlot(asProcessEnv(env), signal); }
+    catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
+  }
+  let verdict: ScanVerdict;
+  try {
+    // Catalog files may have refreshed while waiting for machine admission.
+    if (slot) key = shipmentPrivacyKey(tree, shipment, env);
+    verdict = scanShipment(tree, shipment, env, Date.now() + budget, budget, slot?.fd);
+  } finally { slot?.release(); }
   // A configuration error, an unreadable capture or a scan that ran out of
   // time says nothing about the tree.
-  if (verdict.ok || verdict.cacheable) cache[key] = { ok: verdict.ok, at: Date.now(), ...(verdict.ok ? {} : { line: verdict.line }) };
-  writePrivacyCache(env, cache);
+  if (verdict.ok || verdict.cacheable) {
+    const cache = readPrivacyCache(env);
+    cache[key] = { ok: verdict.ok, at: Date.now(), ...(verdict.ok ? {} : { line: verdict.line }) };
+    writePrivacyCache(env, cache);
+  }
   return verdict.ok ? { ok: true } : { ok: false, line: verdict.line, ...(verdict.unfinished ? { unfinished: true as const } : {}) };
 }
 
@@ -402,7 +419,7 @@ export function scanBudgetMs(env: Env, now = Date.now()): number {
 
 type ScanVerdict = { ok: true } | { ok: false; line: string; cacheable: boolean; unfinished?: true };
 
-function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, budget: number): ScanVerdict {
+function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, budget: number, slotFd?: number): ScanVerdict {
   const scratch = fs.mkdtempSync(path.join(path.dirname(shipment.gitDir), "privacy-"));
   try {
     const base = gitEnvironment(process.env);
@@ -437,12 +454,15 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
       if (left <= 0) return unfinished();
       const result = spawnSync(process.execPath, [path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], {
         cwd: scan, encoding: "utf8", timeout: left, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
-        env: asProcessEnv({ ...gitEnvironment(env), LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }),
+        stdio: ["ignore", "pipe", "pipe", ...(slotFd === undefined ? [] : [slotFd])],
+        env: asProcessEnv({ ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
+          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }),
       });
       if (result.status === 0) return { ok: true };
       if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || Date.now() >= until) return unfinished();
       const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
       const line = output.split("\n").map(text => text.trim()).filter(Boolean).at(-1) ?? `exit ${result.status ?? result.signal}`;
+      if (result.status === 75 || line === PRIVACY_SLOT_UNAVAILABLE) return { ok: false, line: line.slice(0, 200), cacheable: false, unfinished: true };
       return { ok: false, line: line.slice(0, 200), cacheable: result.status === 1 && !/configuration_error/.test(output) };
     };
     if (gateArgs.length) {
@@ -820,9 +840,11 @@ async function main(argv: string[]): Promise<number> {
     say(`gate-runner: cleanup on the runner was not confirmed (${cause}); run ${id} stays there until the runner's sweep removes it`);
     return cause;
   };
+  const admission = new AbortController();
   const cancel = (signal: NodeJS.Signals) => {
     if (cancelled) return;
     cancelled = signal;
+    admission.abort();
     const code = signal === "SIGINT" ? 130 : 143;
     if (phase === "run" && session) {
       // The session's end makes `serve.ts run` stop both units; `remove`
@@ -853,9 +875,9 @@ async function main(argv: string[]): Promise<number> {
     try { shipment = ship(tree, scratch, status.main); }
     catch (error) { return here(`capturing the tree failed: ${(error as Error).message}`, "here"); }
     if (cancelled) return -1;
-    const verdict = privacy(tree, shipment, env);
-    if (!verdict.ok) return here(verdict.unfinished ? `the privacy scan did not finish: ${verdict.line}` : `the privacy scan refused the tree: ${verdict.line}`, "here");
+    const verdict = await privacy(tree, shipment, env, admission.signal);
     if (cancelled) return -1;
+    if (!verdict.ok) return here(verdict.unfinished ? `the privacy scan did not finish: ${verdict.line}` : `the privacy scan refused the tree: ${verdict.line}`, "here");
     const manifest = {
       version: 1, id, kind: tree.kind, tree: shipment.tree,
       ...(tree.kind === "git" ? { head: shipment.head, base: shipment.base } : { parent: shipment.parent }),
