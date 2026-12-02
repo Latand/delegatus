@@ -23218,7 +23218,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           await page.waitForTimeout(200);
           const detail = await limit.evaluate((card) => ({ text: (card as HTMLElement).innerText, wide: card.scrollWidth > card.clientWidth + 0.5, open: (card.querySelector("[data-wait-open]") as HTMLElement).getBoundingClientRect().height }));
           readings[`${name}-details`] = detail;
-          if (!/resetsAt=.*epoch 1/s.test(detail.text) || detail.wide || (phone && detail.open < 44)) fail(`«Details» reads ${JSON.stringify(detail)}`);
+          if (!/resetsAt=[\s\S]*epoch 1/.test(detail.text) || detail.wide || (phone && detail.open < 44)) fail(`«Details» reads ${JSON.stringify(detail)}`);
           await shot("3-details");
           await limit.locator("[data-wait-details]").click();
 
