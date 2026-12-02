@@ -891,13 +891,8 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     fs.writeFileSync(path.join(root, "docs/media/readme", asset), body);
     return { path: asset, sha256: createHash("sha256").update(body).digest("hex") };
   });
-  fs.writeFileSync(path.join(root, "docs/media/readme/provenance.json"), JSON.stringify({
-    schemaVersion: 1, classification: "synthetic", generator: "scripts/capture-readme-media.ts",
-    generatorSha256: createHash("sha256").update(fs.readFileSync(path.join(root, "scripts/capture-readme-media.ts"))).digest("hex"),
-    seed: "scripts/readme-demo-state.ts",
-    seedSha256: createHash("sha256").update(fs.readFileSync(path.join(root, "scripts/readme-demo-state.ts"))).digest("hex"),
-    assets,
-  }));
+  const { readmeCaptureInputs, writeReadmeCaptureRecord } = await import("../../../scripts/capture-readme-media");
+  writeReadmeCaptureRecord(directory, path.join(root, "docs/media/readme"), "llv-readme-sample", 0, readmeCaptureInputs(root), assets);
   git("add", "package.json", "scripts/capture-readme-media.ts", "scripts/readme-demo-state.ts", "docs/media/readme"); git("commit", "-m", "release version and capture fix");
   const reviewed = git("rev-parse", "HEAD");
   git("push", "origin", "release");
@@ -962,6 +957,7 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   // The publish checkout is the integrated main commit, reviewed separately.
   git("checkout", "--detach", merged!);
   expect(git("diff", "--name-only", cut, "HEAD").split("\n")).toEqual([
+    "docs/media/readme/capture-run.json",
     ...Array.from({ length: 8 }, (_, index) => `docs/media/readme/frame-${index}.svg`),
     "docs/media/readme/provenance.json", "existing.ts", "feature.ts", "package.json",
     "scripts/capture-readme-media.ts", "scripts/readme-demo-state.ts",

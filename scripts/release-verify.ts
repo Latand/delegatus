@@ -51,9 +51,13 @@ export function releaseCutFromTag(content: string): string | null {
 export function readmeProvenance(root: string, captureInputs?: { generatorSha256: string; seedSha256: string }): boolean {
   try {
     const base = path.join(root, "docs/media/readme");
-    const p = JSON.parse(fs.readFileSync(path.join(base, "provenance.json"), "utf8"));
+    const record = fs.readFileSync(path.join(base, "capture-run.json"));
+    if (!record.equals(fs.readFileSync(path.join(base, "provenance.json")))) return false;
+    const p = JSON.parse(record.toString("utf8"));
     const hash = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-    if (p.schemaVersion !== 1 || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
+    if (p.schemaVersion !== 2 || typeof p.runId !== "string" || !p.runId.trim()
+      || typeof p.capturedAt !== "string" || new Date(p.capturedAt).toISOString() !== p.capturedAt
+      || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
       || (captureInputs
         ? p.generatorSha256 !== captureInputs.generatorSha256 || p.seedSha256 !== captureInputs.seedSha256
         : hash(path.join(root, p.generator)) !== p.generatorSha256 || hash(path.join(root, p.seed)) !== p.seedSha256)) return false;

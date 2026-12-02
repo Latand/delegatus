@@ -215,8 +215,10 @@ chooses «Випустити й більше не питати» or turns the ch
    `package.json` and open the release PR with a `Release-Cut: <full-cut-sha>`
    line in its body.
 3. Build and run `scripts/capture-readme-media.ts` under isolated state through
-   `scripts/gate-slot.sh`. Commit the eight vectors and their provenance. Have
-   the pictures checked visually, then have the complete release reviewed.
+   `scripts/gate-slot.sh`. Commit the eight vectors together with the generated
+   `capture-run.json` and `provenance.json`. Regenerate the full set to correct
+   any capture metadata. Have the pictures checked visually, then have the
+   complete release reviewed.
 4. The ordinary merge queue refreshes and merges the reviewed PR. The review
    and publish stages in the successor lane use the clean checkout at that
    exact integrated commit. Both run

@@ -438,9 +438,10 @@ outside the repository, and a vector SVG, which is what the README uses and
 what the publication gate admits. It already refuses a shot whose required text
 is missing or whose forbidden text shows, runs the gate's text classifier and
 its raster inspection with OCR on every frame, and keeps a vector only when
-Chrome renders it back to what its PNG shows. It writes `provenance.json` with
-each file's hash and the hashes of the driver and the seed. Nothing new is
-needed to take the pictures.
+Chrome renders it back to what its PNG shows. The driver saves a record named
+for the run ID beside the review PNGs. It includes the ID, start time, driver
+and seed hashes, and each vector's hash. A full capture copies this record to
+`capture-run.json` and `provenance.json` in the README media directory.
 
 The driver builds the preparation checkout at the verified cut. The publication
 reviewer checks the evidence against the final integrated checkout.
@@ -460,8 +461,8 @@ reviewer checks the evidence against the final integrated checkout.
   capture again. Never loosen a privacy check, the render-back limit, or a
   required text the README caption still promises.
 - Read all eight review PNGs before committing. Commit the vectors,
-  `provenance.json` and any driver or seed change; push. Close every browser by
-  its recorded PID.
+  `capture-run.json`, `provenance.json` and any driver or seed change; push.
+  Close every browser by its recorded PID.
 - The set of shots stays as it is. A new or a dropped picture is the seat's
   task (Deferred).
 
