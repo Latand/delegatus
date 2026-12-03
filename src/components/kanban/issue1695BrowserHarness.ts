@@ -5,7 +5,7 @@ import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
-import { chromium, type Locator, type Browser, type ConnectOptions, type Page } from "playwright-core";
+import { chromium, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
 import postcss from "postcss";
 import sharp from "sharp";
 
@@ -1425,10 +1425,10 @@ export async function captureSecretRequestLongNames(browser: Browser, out: strin
   }
 }
 
-/** A finger that starts on a card of a «Needs you» sheet scrolls the sheet: on a short phone screen that is the only
- *  way to Save and to the end of Details. Only real touch events move anything inside the sheet here, with no
- *  `scrollIntoView` or `scrollTop`. The columns outside any sheet, on the Legatus screen and on the desktop,
- *  keep their containment. */
+/** A finger that starts on a card of a «Needs you» list scrolls what holds the list: the body of either phone
+ *  sheet, or the phone Legatus screen. On a short phone screen that is the only way to Save, to the end of Details
+ *  and to Answer. Only real touch events move anything here, with no `scrollIntoView` or `scrollTop`. The desktop
+ *  column and the desktop Legatus list scroll themselves and keep their containment. */
 export async function captureSecretRequestDrag(browser: Browser, out: string) {
   fs.mkdirSync(out, { recursive: true });
   const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-drag-"));
@@ -1449,6 +1449,76 @@ export async function captureSecretRequestDrag(browser: Browser, out: string) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   });
+  /* A finger on `root`, whose `scroller` holds the «Needs you» list. */
+  const finger = async (context: BrowserContext, page: Page, root: Locator, scroller: string, tag: string) => {
+    const cdp = await context.newCDPSession(page);
+    const touch = async (x: number, from: number, to: number) => {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: from }] });
+      for (let step = 1; step <= 10; step++) {
+        await Bun.sleep(16);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: from + ((to - from) * step) / 10 }] });
+      }
+      await Bun.sleep(120);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    /* The target inside what the scroller shows: whole when no edge cuts it, tappable when every point of it
+       answers a hit test with itself. A `line` target is read by the last line of its text. */
+    const read = (selector: string, line = false) => root.evaluate((element, wanted) => {
+      const body = element.querySelector(wanted.scroller)!;
+      const view = body.getBoundingClientRect();
+      const top = Math.max(view.top, 0), bottom = Math.min(view.bottom, innerHeight);
+      /* The next drag starts on the card or folded card that shows most of itself. */
+      const [card] = [...element.querySelectorAll("[data-decision-list] > *")].map(node => {
+        const box = node.getBoundingClientRect();
+        return { x: (box.left + box.right) / 2, top: Math.max(top, box.top), bottom: Math.min(bottom, box.bottom) };
+      }).sort((a, b) => (b.bottom - b.top) - (a.bottom - a.top));
+      const target = element.querySelector(wanted.selector)!;
+      let box: { top: number; bottom: number; left: number; right: number } = target.getBoundingClientRect();
+      if (wanted.line) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        box = [...range.getClientRects()].at(-1)!;
+      }
+      /* Inside the control's rounded corners, which answer no hit test. */
+      const dx = Math.min(8, (box.right - box.left) / 4), dy = Math.min(8, (box.bottom - box.top) / 4);
+      const points = [box.left + dx, (box.left + box.right) / 2, box.right - dx].flatMap(x => [box.top + dy, (box.top + box.bottom) / 2, box.bottom - dy].map(y => [x, y] as const));
+      return {
+        scrolled: Math.round(body.scrollTop),
+        whole: box.top >= top - 0.5 && box.bottom <= bottom + 0.5 && box.left >= -0.5 && box.right <= innerWidth + 0.5,
+        hit: points.every(([x, y]) => target.contains(document.elementFromPoint(x, y))),
+        height: Math.round(box.bottom - box.top), top: box.top, bottom: box.bottom,
+        x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2,
+        cardX: card!.x, cardTop: card!.top, cardBottom: card!.bottom, viewTop: top, viewBottom: bottom,
+      };
+    }, { scroller, selector, line });
+    const reach = async (what: string, selector: string, line = false) => {
+      let reading = await read(selector, line);
+      let drags = 0;
+      while (!(reading.whole && reading.hit) && drags < 20) {
+        expect(reading.cardBottom - reading.cardTop, `a card to start the drag on: ${JSON.stringify(reading)}`).toBeGreaterThan(12);
+        /* Toward the target: the finger goes up for what lies below, down after a drag that passed it. */
+        const up = reading.top >= reading.viewTop;
+        const travel = Math.min(90, 24 + Math.max(0, up ? reading.bottom - reading.viewBottom : reading.viewTop - reading.top));
+        const from = up ? reading.cardBottom - 6 : reading.cardTop + 6;
+        const before = reading.scrolled;
+        await touch(reading.cardX, from, up ? Math.max(reading.viewTop + 4, from - travel) : Math.min(reading.viewBottom - 4, from + travel));
+        drags++;
+        reading = await read(selector, line);
+        if (reading.scrolled === before) break;
+      }
+      readings.push({ tag, target: what, drags, ...reading });
+      expect(reading, `${what} whole and tappable after ${drags} drags`).toMatchObject({ whole: true, hit: true });
+      return reading;
+    };
+    const tap = async (what: string, selector: string) => {
+      const { x, y } = await reach(what, selector);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    return { touch, read, reach, tap };
+  };
   try {
     for (const surface of ["decisions", "attention"] as const) for (const goal of ["save", "details"] as const) for (const size of goals[goal]) {
       for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
@@ -1464,92 +1534,27 @@ export async function captureSecretRequestDrag(browser: Browser, out: string) {
           await sheet.locator("[data-secret-request]").waitFor();
           await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
           await settled(page);
-          const cdp = await context.newCDPSession(page);
-          const touch = async (x: number, from: number, to: number) => {
-            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: from }] });
-            for (let step = 1; step <= 10; step++) {
-              await Bun.sleep(16);
-              await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: from + ((to - from) * step) / 10 }] });
-            }
-            await Bun.sleep(120);
-            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-            await settled(page);
-          };
-          /* The target inside what the sheet's body shows: whole when no edge cuts it, tappable when every
-             point of it answers a hit test with itself. Details are read by the last line of their text. */
+          const { reach, tap } = await finger(context, page, sheet, "[data-mobile2-sheet-body]", tag);
+          /* Details are read by the last line of their text. */
           const targets = {
             /* The field is read with the eye that stands over its right edge. */
             row: `[data-decision-row="${envId}"]`, field: `[data-secret-request="${envId}"] form > div:first-child`,
             save: `[data-secret-request="${envId}"] [data-secret-save]`, summary: `[data-secret-request="${envId}"] summary`,
             line: `[data-secret-request="${envId}"] [data-secret-details] dl > div:last-child dd`,
           };
-          type Target = keyof typeof targets;
-          const read = (what: Target) => sheet.evaluate((element, wanted) => {
-            const body = element.querySelector("[data-mobile2-sheet-body]")!;
-            const view = body.getBoundingClientRect();
-            const top = Math.max(view.top, 0), bottom = Math.min(view.bottom, innerHeight);
-            /* The next drag starts on the card or folded card that shows most of itself. */
-            const [card] = [...element.querySelectorAll("[data-decision-list] > *")].map(node => {
-              const box = node.getBoundingClientRect();
-              return { x: (box.left + box.right) / 2, top: Math.max(top, box.top), bottom: Math.min(bottom, box.bottom) };
-            }).sort((a, b) => (b.bottom - b.top) - (a.bottom - a.top));
-            const target = element.querySelector(wanted.selector)!;
-            let box: { top: number; bottom: number; left: number; right: number } = target.getBoundingClientRect();
-            if (wanted.line) {
-              const range = document.createRange();
-              range.selectNodeContents(target);
-              box = [...range.getClientRects()].at(-1)!;
-            }
-            /* Inside the control's rounded corners, which answer no hit test. */
-            const dx = Math.min(8, (box.right - box.left) / 4), dy = Math.min(8, (box.bottom - box.top) / 4);
-            const points = [box.left + dx, (box.left + box.right) / 2, box.right - dx].flatMap(x => [box.top + dy, (box.top + box.bottom) / 2, box.bottom - dy].map(y => [x, y] as const));
-            return {
-              scrolled: Math.round(body.scrollTop),
-              whole: box.top >= top - 0.5 && box.bottom <= bottom + 0.5 && box.left >= -0.5 && box.right <= innerWidth + 0.5,
-              hit: points.every(([x, y]) => target.contains(document.elementFromPoint(x, y))),
-              height: Math.round(box.bottom - box.top), top: box.top, bottom: box.bottom,
-              x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2,
-              cardX: card!.x, cardTop: card!.top, cardBottom: card!.bottom, viewTop: top, viewBottom: bottom,
-            };
-          }, { selector: targets[what], line: what === "line" });
-          const reach = async (what: Target) => {
-            let reading = await read(what);
-            let drags = 0;
-            while (!(reading.whole && reading.hit) && drags < 20) {
-              expect(reading.cardBottom - reading.cardTop, `a card to start the drag on: ${JSON.stringify(reading)}`).toBeGreaterThan(12);
-              /* Toward the target: the finger goes up for what lies below, down after a drag that passed it. */
-              const up = reading.top >= reading.viewTop;
-              const travel = Math.min(90, 24 + Math.max(0, up ? reading.bottom - reading.viewBottom : reading.viewTop - reading.top));
-              const from = up ? reading.cardBottom - 6 : reading.cardTop + 6;
-              const before = reading.scrolled;
-              await touch(reading.cardX, from, up ? Math.max(reading.viewTop + 4, from - travel) : Math.min(reading.viewBottom - 4, from + travel));
-              drags++;
-              reading = await read(what);
-              if (reading.scrolled === before) break;
-            }
-            readings.push({ tag, target: what, drags, ...reading });
-            expect(reading, `${what} whole and tappable after ${drags} drags`).toMatchObject({ whole: true, hit: true });
-            return reading;
-          };
-          const tap = async (what: Target) => {
-            const { x, y } = await reach(what);
-            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-            await settled(page);
-          };
           await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
-          await tap("row");
+          await tap("row", targets.row);
           await sheet.locator(`[data-secret-request="${envId}"]`).waitFor();
           if (goal === "save") {
-            await tap("field");
+            await tap("field", targets.field);
             await page.keyboard.type("demo-value-only");
             await settled(page);
-            expect((await reach("save")).height).toBeGreaterThanOrEqual(44);
+            expect((await reach("save", targets.save)).height).toBeGreaterThanOrEqual(44);
             expect(await sheet.locator(targets.save).isEnabled()).toBe(true);
           } else {
-            await tap("summary");
+            await tap("summary", targets.summary);
             await sheet.locator("[data-secret-details][open]").waitFor();
-            await reach("line");
+            await reach("line", targets.line, true);
           }
           await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
           expect(pageErrors).toEqual([]);
@@ -1561,19 +1566,50 @@ export async function captureSecretRequestDrag(browser: Browser, out: string) {
     }
     const legatus = fs.mkdtempSync(path.join(bundle, "legatus-"));
     const screens = await serveEvidenceFixture(legatus, "src/components/attention/needsYouPanel.fixture.tsx");
+    const needs = (language: string) => `${screens.base}?lang=${language}&legatus=normal&scenario=forms&forms=2`;
+    const legatusList = "[data-legatus-column] [data-decision-list]";
     try {
+      for (const size of [{ width: 320, height: 568 }, { width: 390, height: 365 }, { width: 390, height: 664 }]) {
+        for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+          const tag = `legatus-${size.width}x${size.height}-${language}-${scheme}`;
+          const { context, page, pageErrors } = await openFixture(browser, needs(language), size, scheme, language, "reduce", true);
+          try {
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+            const answer = '[data-legatus-screen] [data-decision-card="open"] [data-decision-send]';
+            await page.locator(answer).waitFor();
+            await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+            await settled(page);
+            const { touch, read, reach } = await finger(context, page, page.locator("body"), "[data-legatus-screen]", tag);
+            await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
+            /* The shortest screen opens with Legatus's own card alone: a finger on it first brings a card up. */
+            let first = await read(answer);
+            for (let drags = 0; drags < 6 && first.cardBottom - first.cardTop <= 40; drags++) {
+              await touch(first.viewBottom / 2, first.viewBottom - 12, first.viewBottom - 102);
+              first = await read(answer);
+            }
+            expect((await reach("answer", answer)).height).toBeGreaterThanOrEqual(44);
+            expect(await page.locator(answer).isEnabled()).toBe(true);
+            await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await page.screenshot({ path: path.join(out, `${tag}-failed.png`) }).catch(() => {});
+            failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+          } finally { await context.close(); }
+        }
+      }
+      /* The desktop Legatus list scrolls itself and keeps containment. */
       for (const language of ["en", "uk"] as const) {
-        const { context, page } = await openFixture(browser, `${screens.base}?lang=${language}&legatus=normal&scenario=forms&forms=2`,
-          { width: 390, height: 664 }, "light", language, "reduce", true);
+        const { context, page } = await openFixture(browser, needs(language), { width: 1440, height: 900 }, "light", language, "reduce");
         try {
-          await page.locator('[data-mobile2-open="projects"]').click();
-          await page.locator("[data-mobile2-legatus]").click();
-          const list = page.locator("[data-legatus-screen] [data-legatus-column] [data-decision-list]");
+          const list = page.locator(legatusList);
+          await page.locator("[data-attention-count]").first().waitFor();
+          if (!await list.isVisible()) await page.locator("[data-attention-count]").first().click();
           await list.waitFor();
           expect(await list.evaluate(node => getComputedStyle(node).overscrollBehaviorY)).toBe("contain");
         } catch (error) {
-          await page.screenshot({ path: path.join(out, `legatus-${language}-failed.png`) }).catch(() => {});
-          failures.push(`legatus ${language}: ${error instanceof Error ? error.message : String(error)}`);
+          await page.screenshot({ path: path.join(out, `legatus-desktop-${language}-failed.png`) }).catch(() => {});
+          failures.push(`desktop legatus ${language}: ${error instanceof Error ? error.message : String(error)}`);
         } finally { await context.close(); }
       }
     } finally { screens.stop(); }

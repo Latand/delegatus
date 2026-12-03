@@ -16829,8 +16829,8 @@ describe("secure secret input slice 2", () => {
       expect(await captureSecretRequestCards(browser, out, true)).toBe(12);
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, true);
       /* Three readings per screen in both sheets: the row, the field and Save on the short ones; the row,
-         the summary and the last Details line on the tall ones. */
-      expect(await captureSecretRequestDrag(browser, `${out}-drag`)).toBe(144);
+         the summary and the last Details line on the tall ones. One more per Legatus screen: Answer. */
+      expect(await captureSecretRequestDrag(browser, `${out}-drag`)).toBe(156);
     } finally { await browser.close(); sockets.close(); }
   }, 900_000);
 });
