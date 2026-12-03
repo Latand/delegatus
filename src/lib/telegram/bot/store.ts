@@ -607,6 +607,10 @@ export class TelegramBotStore {
     return this.db.query<SqlChat, []>(`${CHAT_SELECT} ORDER BY COALESCE(c.last_message_at, c.last_post_at, c.first_seen_at) DESC, c.chat_id`).all().map(chatFromSql);
   }
 
+  assignedBot(chatId: string): string | null {
+    return this.db.query<{ assigned_bot: string | null }, [string]>("SELECT assigned_bot FROM chats WHERE chat_id=?").get(chatId)?.assigned_bot ?? null;
+  }
+
   chat(chatId: string): ChatRow | null {
     const row = this.db.query<SqlChat, [string]>(`${CHAT_SELECT} WHERE c.chat_id = ?1`).get(chatId);
     return row ? chatFromSql(row) : null;
