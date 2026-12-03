@@ -94,8 +94,8 @@ for (const engine of ["codex", "claude"] as const) test.each([false, true] as co
   if (native) expect(f.attempt().launchId).toBe(original);
 });
 
-for (const engine of ["codex", "claude"] as const) test.skipIf(process.platform === "win32").each([false, true] as const)(
-  `${engine} preserves a pending skip during parked retirement (remote failure=%s)`, async remoteFailure => {
+for (const engine of ["codex", "claude"] as const) for (const remoteFailure of [false, true]) test.skipIf(process.platform === "win32")(
+  `${engine} preserves a pending skip during parked retirement (remote failure=${remoteFailure})`, async () => {
   const f = await fixture(`${engine}-parked-skip-${remoteFailure}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
