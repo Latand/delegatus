@@ -16,6 +16,7 @@ import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
+import { dismissAttention } from "@/lib/attention/dismissals";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
@@ -65,11 +66,13 @@ async function isolated(run: (project: string) => Promise<void>) {
     saveTasks([]);
     clearSeatRoundsForTests();
     const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    try { db.exec("DELETE FROM seat_agenda"); }
+    try { db.exec("DELETE FROM seat_agenda; DELETE FROM legatus_agenda_reconciliation"); }
     finally { db.close(); }
+    updateOperatorSettings({ legatus: { enabled: true, changedBy: { kind: "operator" } } }, AT);
     await run(project);
   }
   finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: { kind: "operator" } } }, AT);
     resetTeamStoreForTests();
     setCallerConversationResolverForTests(null);
     if (settingsFile === undefined) delete process.env.LLV_SEAT_TICK_SETTINGS_FILE;
@@ -311,14 +314,20 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   const { seat: legatusSeat, revoke } = memberSeat(project);
   designate(DESTINATION, destinationWorker);
   designate("agenda-outside", "conversation_agenda_outside");
-  {
-    using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    const insert = db.query("INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'legatus-question', '', ?, ?, '')");
-    insert.run("allowed-form", DESTINATION, "allowed-form");
-    insert.run("outside-form", "agenda-outside", "outside-form");
-  }
-
-  expect(pendingSeatAgenda(project, 10).map(row => row.ref)).toEqual(["allowed-form"]);
+  const publish = (target: string) => publishPrototype({ clientRequestId: target, title: "Choose a layout", questions },
+    null, { conversationId: destinationWorker }, target);
+  const outside = await publish("agenda-outside");
+  const dismissed = await publish(DESTINATION);
+  const [selected] = pendingSeatAgenda(project, 1);
+  expect(selected?.ref).toBe(dismissed.id);
+  await dismissAttention({ kind: "prototype", taskId: null, reviewId: dismissed.id }, { kind: "operator", surface: "desktop" });
+  expect(seatAgendaAuthorized(project, LEGATUS, [agendaVersionFor(selected!)])).toBe(false);
+  const reserved = await publishPrototype({ clientRequestId: "operator-choice", title: "Operator choice", questions },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  mutatePrototypeRound(null, reserved.id, round => { round.questions![0]!.skippable = false; });
+  const allowed = await publishPrototype({ clientRequestId: "next-layout", title: "Choose the next layout", questions },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  expect(pendingSeatAgenda(project, 1).map(row => row.ref)).toEqual([allowed.id]);
   const stateFile = path.join(process.env.LLV_STATE_DIR!, "member-legatus-state.json");
   writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: legatusSeat.seatEpoch }, stateFile);
   const options: Parameters<typeof harness>[0] = { seat: legatusSeat, stateFile, turn: "idle", now: NOW + MINUTE,
@@ -330,6 +339,9 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   expect(rig.sent).toHaveLength(1);
   expect(rig.sent[0]!.text).toContain(DESTINATION);
   expect(rig.sent[0]!.text).not.toContain("agenda-outside");
+  expect(rig.sent[0]!.text).toContain(allowed.id);
+  expect(rig.sent[0]!.text).not.toContain(dismissed.id);
+  expect(rig.sent[0]!.text).not.toContain(reserved.id);
   await runSeatTickCheck(project, rig.deps);
   expect(rig.sent).toHaveLength(1);
 
@@ -373,8 +385,9 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   await expect(board(DESTINATION)).resolves.toMatchObject({ ok: false, code: "workspace_forbidden" });
   await expect(relay(DESTINATION, "revoked-relay")).resolves.toMatchObject({ ok: false, code: "workspace_forbidden" });
   using receipts = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-  expect(receipts.query<{ id: string; pending: number }, []>("SELECT id, pending FROM seat_agenda WHERE target = '' ORDER BY id").all())
-    .toEqual([{ id: "allowed-form", pending: 0 }, { id: "outside-form", pending: 1 }]);
+  const pending = receipts.query<{ pending: number }, [string]>("SELECT pending FROM seat_agenda WHERE ref = ?");
+  expect(pending.get(allowed.id)?.pending).toBe(0);
+  expect(pending.get(outside.id)?.pending).toBe(1);
   expect(receipts.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
 }));
 
@@ -745,18 +758,17 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     saveTasks(loadTasks().map(row => row.id === "closed-form" ? { ...row, status: "done", doneAt: AT } : row));
     const ownerFirst = await form("Operator answers first");
 
+    expect((await switchTo(false)).status).toBe(200);
     expect(await run(round.id, "off")).toMatchObject({ ok: false, code: "legatus_decision_refused", error: expect.stringContaining("off") });
     expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
     expect(await log()).toEqual({ decisions: [], nextBefore: null });
-    const oldWake = pendingSeatAgenda(project, 20).map(agendaVersionFor);
-    await acknowledgeSeatAgenda(project, oldWake);
     expect(pendingSeatAgenda(project, 20)).toEqual([]);
     expect((await switchTo(true)).status).toBe(200);
     await reconcileLegatusFormAgenda();
-    await acknowledgeSeatAgenda(project, oldWake);
     const waiting = pendingSeatAgenda(project, 20).map(row => row.ref);
     expect(waiting).toContain(round.id);
     expect(waiting).toContain(taskRound.id);
+    expect(waiting).not.toContain(foreign.id);
     expect(waiting).not.toContain(native.id);
     expect(waiting).not.toContain(closed.id);
 
@@ -797,6 +809,8 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
       expect(await log()).toEqual({ decisions: [], nextBefore: null });
     } finally { db.exec("DROP TRIGGER refuse_legatus_log_fixture"); }
 
+    const seatForm = await runAsMcpHttpCaller({}, () => service.callTool("read_prototype_review", { reviewId: round.id }));
+    expect(seatForm).toMatchObject({ ok: true, taskId: null, waitingReviewId: round.id, rounds: [{ id: round.id, questions }] });
     expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true });
     expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true, replayed: true });
     expect(await run(round.id, "legatus-already-decided")).toMatchObject({ ok: false, error: expect.stringContaining("already decided") });
@@ -852,47 +866,39 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
   }
 }));
 
-test("a successor receives waiting forms acknowledged by its predecessor, with settled forms retired", () => isolated(async project => {
+test("rotation preserves delivered episodes and delivers unacknowledged and new forms once", () => isolated(async project => {
   const firstSeat = designate(project, LEGATUS);
   const form = (title: string) => publishPrototype({ clientRequestId: title, title, questions }, null, { conversationId: WORKER }, DESTINATION);
-  const waiting = await form("Waiting at succession");
-  const settled = await form("Settled before succession");
-  const operator = { kind: "operator" as const };
-  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, AT)).toBeTruthy();
-  try {
-    await reconcileLegatusFormAgenda();
-    const first = pendingSeatAgenda(project, 20);
-    expect(first.map(row => row.ref).sort()).toEqual([waiting.id, settled.id].sort());
-    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
-    mutatePrototypeRound(null, settled.id, round => {
-      round.decision = { chosen: [], comment: "", at: AT, decidedBy: operator,
-        delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
-    });
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20)).toEqual([]);
-
-    const successor = designate(project, "conversation_legatus_successor_forms");
-    expect(successor.seatEpoch).toBeGreaterThan(firstSeat.seatEpoch);
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20).map(row => row.ref)).toEqual([waiting.id]);
-    const rig = withAgenda(harness({ seat: successor, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
-      stateFile: path.join(process.env.LLV_STATE_DIR!, "legatus-successor-tick.json"),
-      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-successor-wake" } }));
-    const wake = await runSeatTickCheck(project, rig.deps);
-    expect(wake?.reasons).toEqual(["legatus-question"]);
-    expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
-    expect(rig.sent[0]!.text).toContain(waiting.id);
-    expect(rig.sent[0]!.text).not.toContain(settled.id);
-    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
-    const next = pendingSeatAgenda(project, 20);
-    expect(next.map(row => row.ref)).toEqual([waiting.id]);
-    expect(next[0]!.id).not.toBe(first.find(row => row.ref === waiting.id)!.id);
-    await acknowledgeSeatAgenda(project, next.map(agendaVersionFor));
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20)).toEqual([]);
-  } finally {
-    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
-  }
+  const shown = await form("Already shown");
+  const settled = await form("Closed before rotation");
+  await reconcileLegatusFormAgenda();
+  const first = pendingSeatAgenda(project, 20);
+  expect(first.map(row => row.ref).sort()).toEqual([shown.id, settled.id].sort());
+  await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
+  mutatePrototypeRound(null, settled.id, round => {
+    round.decision = { chosen: [], comment: "", at: AT, decidedBy: { kind: "operator" },
+      delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
+  });
+  const queued = await form("Published before rotation");
+  // A predecessor running the previous release persisted this marker.
+  using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  db.query("UPDATE legatus_agenda_reconciliation SET generation = ? WHERE singleton = 1")
+    .run(JSON.stringify([AT, firstSeat.conversationId, firstSeat.seatEpoch]));
+  const successor = designate(project, "conversation_legatus_successor_forms");
+  expect(successor.seatEpoch).toBeGreaterThan(firstSeat.seatEpoch);
+  const fresh = await form("Published after rotation");
+  await reconcileLegatusFormAgenda();
+  await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
+  expect(pendingSeatAgenda(project, 20).map(row => row.ref)).toEqual([queued.id, fresh.id]);
+  const rig = withAgenda(harness({ seat: successor, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "legatus-successor-tick.json") }));
+  const wake = await runSeatTickCheck(project, rig.deps);
+  expect(wake?.reasons).toEqual(["legatus-question"]);
+  expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
+  for (const id of [queued.id, fresh.id]) expect(rig.sent[0]!.text).toContain(id);
+  for (const id of [shown.id, settled.id]) expect(rig.sent[0]!.text).not.toContain(id);
+  await reconcileLegatusFormAgenda();
+  expect(pendingSeatAgenda(project, 20)).toEqual([]);
 }));
 
 test("only the Legatus seat runs the capacity check, including a tick with no model wake due", () => isolated(async project => {
