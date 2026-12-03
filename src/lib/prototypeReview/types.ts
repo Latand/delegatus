@@ -80,7 +80,7 @@ export interface PrototypeDecision {
   comment: string;
   at: string;
   /** The person who decided; the background delivery sends in their name. Local only. */
-  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline" };
+  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; ruleHash?: string; via?: "deadline" };
   /** Bound to the local report preview and the operator policy in force at approval. */
   reportOperatorProof?: true;
   issueReportApproval?: import("@/lib/issueReports/policy").LegatusReportApproval;
