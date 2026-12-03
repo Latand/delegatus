@@ -94,8 +94,8 @@ a durable replay key. Hold, release/tick/merge switches, gap and change-count
 gates still apply. The integrated main tree receives a passing review before
 the Deployer's `mode=release` stage can publish. A moved checkout requires review.
 
-Run `bun scripts/release-verify.ts --preflight --cut <cut-sha> --tag vX.Y.Z --pr <number>`.
-An open PR stops publication. Preflight refreshes `origin/main` and requires the
+Run `bun scripts/release-verify.ts --preflight --cut <cut-sha> --tag vX.Y.Z --pr <number> --capture-seal <approved-seal>`.
+Use the capture seal from the controller’s publication brief and set `LLV_README_EVIDENCE_DIR` to the preparation’s retained `readme` directory. An open PR stops publication. Preflight refreshes `origin/main` and requires the
 reviewed checkout to be at the PR's exact integrated commit on main. It
 checks release-only changes against the merge's first parent so inherited main
 changes do not block an older cut. Create the annotated tag on its explicit

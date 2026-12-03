@@ -1,9 +1,166 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { releaseCutFromTag, releasePreflight, releasePublished, verifyRelease, type ReleasePreflight, type VerifyPorts } from "./release-verify";
+import { readmeCaptureInputs, sha256, writeReadmeCaptureRecord } from "./capture-readme-media";
+import { readmeCaptureSeal, readmeProvenance, releaseCutFromTag, releasePreflight, releasePublished, verifyRelease, type ReleasePreflight, type VerifyPorts } from "./release-verify";
+describe("README capture provenance", () => {
+  let scratch: string, evidenceDir: string, root: string, mediaDir: string, provenance: string, record: string;
+  const runId = "llv-readme-sample";
+  const time = "2026-01-01T00:00:00.000Z";
+  const save = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+  const readManifest = () => JSON.parse(fs.readFileSync(provenance, "utf8"));
+  let seal: string, captured: string;
+  function git(...args: string[]) {
+    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_CONFIG_COUNT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(scratch, "config"),
+        GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+        GIT_AUTHOR_DATE: time, GIT_COMMITTER_DATE: time } }).trim();
+  }
+  function commit() {
+    git("add", "-A");
+    git("commit", "--allow-empty", "-m", "capture fixture");
+    return git("rev-parse", "HEAD");
+  }
+  async function expectVerified(result: boolean) {
+    expect(await readmeProvenance(root, commit(), readmeCaptureInputs(root), seal, evidenceDir)).toBe(result);
+  }
+
+  beforeEach(async () => {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "readme-release-"));
+    root = path.join(scratch, "checkout");
+    evidenceDir = path.join(scratch, "retained");
+    fs.mkdirSync(evidenceDir);
+    mediaDir = path.join(root, "docs/media/readme");
+    provenance = path.join(mediaDir, "provenance.json");
+    record = path.join(mediaDir, "capture-run.json");
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.mkdirSync(path.join(root, "scripts"));
+    fs.writeFileSync(path.join(root, "scripts/capture-readme-media.ts"), "original driver");
+    fs.writeFileSync(path.join(root, "scripts/readme-demo-state.ts"), "original seed");
+    const assets = Array.from({ length: 8 }, (_, i) => {
+      const name = `frame-${i}.svg`;
+      const svg = `<svg><desc>${i}</desc></svg>`;
+      fs.writeFileSync(path.join(mediaDir, name), svg);
+      return { path: name, sha256: sha256(svg) };
+    });
+    writeReadmeCaptureRecord(evidenceDir, mediaDir, runId, Date.parse(time), readmeCaptureInputs(root), assets);
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "release-fixture", version: "1.2.0" }));
+    git("init", "--initial-branch=main");
+    captured = commit();
+    seal = await readmeCaptureSeal(root, captured);
+  });
+  afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  test("accepts the record emitted by a complete capture", async () => {
+    expect(readManifest()).toMatchObject({ runId, capturedAt: time });
+    expect(fs.readFileSync(record)).toEqual(fs.readFileSync(path.join(evidenceDir, `${runId}.json`)));
+    await expectVerified(true);
+    for (const invalid of [undefined, seal.replace(runId, "llv-readme-other"), seal.slice(0, -1)]) {
+      expect(await readmeProvenance(root, captured, readmeCaptureInputs(root), invalid, evidenceDir)).toBe(false);
+    }
+  });
+
+  test("refuses a hand-edited hash matching a replacement driver", async () => {
+    const manifest = readManifest();
+    fs.writeFileSync(path.join(root, manifest.generator), "changed driver");
+    manifest.generatorSha256 = readmeCaptureInputs(root).generatorSha256;
+    save(provenance, manifest);
+    await expectVerified(false);
+    save(record, manifest);
+    await expectVerified(false);
+  });
+
+  test("refuses a hand-edited hash matching a replacement SVG", async () => {
+    const manifest = readManifest();
+    const asset = manifest.assets[7];
+    const svg = "<svg><desc>changed frame</desc></svg>";
+    fs.writeFileSync(path.join(mediaDir, asset.path), svg);
+    asset.sha256 = sha256(svg);
+    save(provenance, manifest);
+    await expectVerified(false);
+    save(record, manifest);
+    await expectVerified(false);
+  });
+
+  test("editing every preparation copy in place cannot replace the successful capture", async () => {
+    const retained = path.join(evidenceDir, `${runId}.json`);
+    const inode = fs.statSync(retained).ino;
+    const manifest = readManifest();
+    const asset = manifest.assets[0];
+    const svg = "<svg><desc>replacement</desc></svg>";
+    fs.writeFileSync(path.join(mediaDir, asset.path), svg);
+    asset.sha256 = sha256(svg);
+    for (const file of [record, provenance, retained]) save(file, manifest);
+    expect(fs.statSync(retained).ino).toBe(inode);
+    await expectVerified(false);
+    expect(await readmeCaptureSeal(root, captured)).toBe(seal);
+  });
+
+  test.each(["provenance.json", "capture-run.json", "frame-0.svg"])("preflight reads the committed %s with a clean index", async file => {
+    const target = path.join(mediaDir, file);
+    const original = fs.readFileSync(target);
+    fs.appendFileSync(target, "\n");
+    const integrated = commit();
+    git("update-index", "--assume-unchanged", "--", path.relative(root, target));
+    fs.writeFileSync(target, original);
+    git("remote", "add", "origin", root);
+    expect(git("status", "--porcelain")).toBe("");
+    const result = await verifyRelease("v1.2.0", captured, {
+      command: async (tool, args) => tool === "git" ? git(...args)
+        : JSON.stringify({ state: "MERGED", baseRefName: "main", headRefOid: captured, mergeCommit: { oid: integrated } }),
+      readFileAt: async (rev, file) => execFileSync("git", ["show", `${rev}:${file}`], { cwd: root }),
+      provenance: (inputs, commit, approved) => readmeProvenance(root, commit, inputs, approved, evidenceDir),
+      registry: async () => null, now: () => 0, wait: async () => {},
+    }, "7", seal);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("README provenance");
+    expect(result.nextStep).toBeUndefined();
+  });
+
+  test("requires a capture record", async () => {
+    fs.unlinkSync(record);
+    await expectVerified(false);
+  });
+
+  test("requires the independently retained record even when the checkout agrees", async () => {
+    fs.unlinkSync(path.join(evidenceDir, `${runId}.json`));
+    await expectVerified(false);
+  });
+
+  test("refuses a checkout used as the evidence directory", async () => {
+    fs.copyFileSync(record, path.join(mediaDir, `${runId}.json`));
+    expect(await readmeProvenance(root, captured, readmeCaptureInputs(root), seal, mediaDir)).toBe(false);
+  });
+
+  test("refuses a retained filename linked to a checkout copy", async () => {
+    const original = path.join(evidenceDir, `${runId}.json`);
+    fs.unlinkSync(original);
+    fs.symlinkSync(record, original);
+    await expectVerified(false);
+    fs.unlinkSync(original);
+    fs.linkSync(record, original);
+    await expectVerified(false);
+  });
+
+  test("refuses a run id that points outside the evidence directory", async () => {
+    const manifest = { ...readManifest(), runId: "../checkout/docs/media/readme/capture-run" };
+    save(provenance, manifest);
+    save(record, manifest);
+    await expectVerified(false);
+  });
+
+  test.each(["runId", "capturedAt"])("requires %s even when both files agree", async field => {
+    const manifest = readManifest();
+    delete manifest[field];
+    save(record, manifest);
+    save(provenance, manifest);
+    await expectVerified(false);
+  });
+});
+
 const valid = (): ReleasePreflight => ({ tag: "v1.2.0", version: "1.2.0", localTag: "absent", remoteTag: "absent", npmVersion: false,
   files: ["CHANGELOG.md", "package.json", "docs/media/readme/board.svg"], provenance: true, clean: true });
 test("preflight refuses product changes, existing tags or packages, stale frames and dirty heads", () => {
