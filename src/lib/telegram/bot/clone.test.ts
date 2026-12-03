@@ -1,11 +1,19 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/clone.fixture";
-import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
+import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
+import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
+import { recordManagerReport } from "@/lib/bridge/service";
+import * as authority from "@/lib/orchestrator/authority";
+import { setReportTelegram } from "@/lib/projects/settings";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { refreshRelayDescriptorFeatures } from "@/lib/externalRelay/poller";
+import { updateRelayStore } from "@/lib/externalRelay/store";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { TelegramBotService, productionTelegramBotDependencies } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
 import { outboundState } from "./outbound";
@@ -28,17 +36,29 @@ let service: TelegramBotService, bot: FakeBotTransport, server: Awaited<ReturnTy
 let directory: CloneDirectory, port: ClonePostingPort, relay: ReturnType<typeof clonePairing>;
 let store: ReturnType<ReturnType<typeof productionTelegramBotDependencies>["openStore"]>;
 let sends: CloneSendInput[], discoveries: number, answer: (input: CloneSendInput) => ReturnType<Parameters<typeof startTestRelay>[0]>;
+let descriptorFeature: boolean | "unavailable" | "wrong-api", descriptorReads: number;
+let beforeDescriptor: (() => Promise<void>) | undefined;
 let now: number, sequence = 0;
 beforeEach(async () => {
   now = Date.parse("2026-10-20T12:00:00Z"); sends = []; discoveries = 0;
+  descriptorFeature = "unavailable"; descriptorReads = 0; beforeDescriptor = undefined;
   process.env.LLV_STATE_DIR = path.join(root, String(++sequence));
   answer = () => ({ body: cloneReceipt(100 + sends.length) });
-  server = await startTestRelay((req, body) => {
+  server = await startTestRelay(async (req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      descriptorReads++;
+      await beforeDescriptor?.();
+      if (descriptorFeature === "unavailable") return { status: 404 };
+      const descriptor = cloneMethodDescriptor(server.origin);
+      return { body: { ...descriptor, api_base: descriptorFeature === "wrong-api" ? `${server.origin}/other/v1` : descriptor.api_base,
+        features: descriptorFeature ? [...descriptor.features, "relay_publication_kind"] : descriptor.features } };
+    }
     if (req.url!.includes("include=chats")) { discoveries++; return { body: cloneTargets() }; }
     if (!req.url!.endsWith("/send")) throw new Error("unexpected relay route");
     sends.push(body as CloneSendInput); return answer(body as CloneSendInput);
   });
   relay = clonePairing(server.origin);
+  relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
@@ -57,6 +77,77 @@ beforeEach(async () => {
   store = productionTelegramBotDependencies().openStore();
   store.recordLookedUpChat(group, "member", new Date(now)); service.setChat(String(group.id), "reports", true);
   await directory.route(String(group.id));
+});
+
+test.each([
+  ["owner", "advertised"], ["owner", "absent"], ["owner", "unavailable"], ["owner", "wrong-api"],
+  ["owner", "held"],
+  ["other private chat", "advertised"], ["group", "advertised"],
+] as const)("stored bridge report in %s with descriptor feature %s", async (destination, feature) => {
+  descriptorFeature = feature === "advertised" ? true : feature === "absent" ? false : feature === "held" ? "unavailable" : feature;
+  const project = "repo-fixture-reports";
+  const conversationId = "conversation_fixture_seat";
+  const chatId = destination === "group" ? String(group.id) : destination === "owner" ? relay.owner.id : "700000102";
+  if (destination !== "group") {
+    store.recordLookedUpChat({ id: Number(chatId), type: "private" }, "member", new Date(now));
+    service.setChat(chatId, "private-reports", true);
+  }
+  const reportChat = destination === "group" ? "reports" : "private-reports";
+  const html = "<b>Stored report</b>";
+  setReportTelegram(project, { chat: reportChat, name: "Fixture" }, "operator");
+  const report = recordManagerReport({ key: "stored-report", project, class: "completed", at: new Date(now).toISOString(),
+    body: "Stored report", origin: { kind: "manager", role: "orchestrator", conversationId }, telegram: { chat: reportChat, html } })!;
+  const caller = spyOn(authority, "authorizedManagerSeats").mockReturnValue([{ project, path: null, conversationId }]);
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  port.supportsPublicationKind = route => cloneDirectory().supportsPublicationKind(route);
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  if (feature === "held") beforeDescriptor = async () => { entered.resolve(); await held.promise; };
+  const refresh = refreshRelayDescriptorFeatures(relay.id);
+  setTelegramBotServiceForTests(service);
+  setCallerConversationResolverForTests(() => conversationId);
+  const post = (body: Record<string, unknown>) => agentPost(new NextRequest("http://127.0.0.1/api/telegram/bot/agent", {
+    method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) },
+    body: JSON.stringify({ op: "send", ...body }),
+  }));
+  try {
+    if (feature === "held") await entered.promise;
+    else await refresh;
+    const request = { reportId: report.id, clientRequestId: `bridge-report:${report.id}` };
+    // The held descriptor stays at its barrier until the POST result is verified.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const posting = post(request);
+    const published = await (feature === "held" ? Promise.race([posting, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("report waited for the descriptor")), 2000);
+    })]).finally(() => clearTimeout(timer)) : posting).catch(async error => {
+      held.resolve();
+      await posting;
+      throw error;
+    });
+    expect(published.status, await published.clone().text()).toBe(200);
+    expect(await published.json()).toMatchObject({ messageIds: [101] });
+    expect((await post(request)).status).toBe(200);
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ chat_id: Number(chatId), text: html, parse_mode: "HTML", silent: true });
+    if (destination === "owner" && feature === "advertised") expect(sends[0]).toHaveProperty("publication_kind", "report");
+    else expect(sends[0]).not.toHaveProperty("publication_kind");
+
+    const ordinary = await post({ chat: reportChat, clientRequestId: "ordinary", text: "Ordinary message",
+      publication_kind: "report", publicationKind: "form" });
+    expect(ordinary.status).toBe(200);
+    expect(sends).toHaveLength(2);
+    expect(sends[1]).toMatchObject({ chat_id: Number(chatId), text: "Ordinary message" });
+    expect(sends[1]).not.toHaveProperty("publication_kind");
+    expect(descriptorReads).toBe(1);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  } finally {
+    held.resolve();
+    await refresh;
+    known.mockRestore();
+    caller.mockRestore();
+    setTelegramBotServiceForTests(null);
+    setCallerConversationResolverForTests(null);
+  }
 });
 test.each(["unused", "uncertain", "received"] as const)("the other private destination uses the clone, with fallback governed by %s", async mode => {
   const id = "700000102";
@@ -434,4 +525,27 @@ test("allowlist and authority changes during lookup or HTTP preparation prevent 
   port.send = (r, input, options) => { relay.paused = true; return originalSend(r, input, options); };
   await expect(send("paused-before-emission")).rejects.toMatchObject({ code: "chat_not_allowed" });
   expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a text-only clone receives escaped link HTML and a rejected mention retries as its label", async () => {
+  answer = () => sends.length === 1 ? { status: 422, body: { error: { code: "telegram_rejected", key_state: "unused" } } }
+    : { body: cloneReceipt(102) };
+  const source = '<b> [Person & Co](tg://user?id=7) [site](https://example.org/?x=1&y=2)';
+  await send("clone-links", source);
+  const link = '<a href="https://example.org/?x=1&amp;y=2">site</a>';
+  expect(sends.map(post => [post.parse_mode, post.text])).toEqual([
+    ["HTML", `&lt;b&gt; <a href="tg://user?id=7">Person &amp; Co</a> ${link}`],
+    ["HTML", `&lt;b&gt; Person &amp; Co ${link}`],
+  ]);
+  expect(sends[0]!.client_key).not.toBe(sends[1]!.client_key);
+  expect(await send("clone-links", source)).toMatchObject({ alreadySent: true, messageIds: [102] });
+  expect(sends).toHaveLength(2);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a plain message still fits a clone when its escaped HTML would exceed the wire limit", async () => {
+  const prefix = "&".repeat(4095);
+  await send("clone-label-only", prefix + "[P](tg://user?id=7)");
+  expect(sends).toHaveLength(1);
+  expect(sends[0]).toMatchObject({ text: prefix + "P", parse_mode: null });
 });

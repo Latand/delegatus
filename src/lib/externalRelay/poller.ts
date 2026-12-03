@@ -24,9 +24,11 @@ import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
 import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { cloneDirectory } from "./cloneDirectory";
+import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT } from "./mediaInputValidation";
+import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -70,6 +72,7 @@ type PollerController = {
   cloneSignal?: AbortController;
   clonePass?: Promise<void>;
   cloneIdleRevision?: string;
+  clonePreviewsSweptAt?: number;
   dmTaskRecovery?: DmTaskDeliveryRecovery;
   armed: boolean;
   targetRefreshes?: Map<string, TargetRefresh>;
@@ -491,6 +494,8 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
     ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
     ...(rich ? ["relay_rich_messages", ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : [])] : [])];
   return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
     features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)
@@ -537,8 +542,11 @@ export function refreshRelayDescriptorFeatures(id: string, minIntervalMs = 0, op
 async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: boolean }): Promise<TargetRefreshOutcome> {
   const relay = readRelayStore().relays.find((item) => item.id === id);
   if (!relay) { descriptorRefreshes.delete(id); forcedDescriptorRefreshes.delete(id); return "gone"; }
+  const startedAt = Date.now();
+  let observed: Awaited<ReturnType<typeof discoverRelay>>["descriptor"] | undefined;
   try {
     const { descriptor } = await discoverRelay(relay.origin);
+    observed = descriptor;
     const features = descriptor.features ?? [];
     let changed = false;
     await updateRelayStoreAsync((store) => ({ ...store, relays: store.relays.map((item) => {
@@ -550,6 +558,9 @@ async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: 
   } catch {
     if (!options.quiet) noteRelayOutcome(id, "descriptor:unreachable");
     return "failed";
+  } finally {
+    try { await cloneDirectory().recordPublicationDescriptor(relay, startedAt, observed); }
+    catch { console.info('[relay clone-capabilities] {"outcome":"publication_cache_unavailable"}'); }
   }
 }
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
@@ -669,6 +680,11 @@ export function ensureExternalRelayPollers(): void {
 
 export function runExternalRelayClonePass(signal?: AbortSignal): Promise<void> {
   return controller.clonePass ??= withViewerOperation("external-relay.clone-poll", async () => {
+    const now = Date.now();
+    if (now - (controller.clonePreviewsSweptAt ?? 0) >= 60_000) {
+      controller.clonePreviewsSweptAt = now;
+      await sweepCloneAvatarPreviews(now).catch(() => console.warn("Relay clone preview sweep deferred"));
+    }
     // The store is replaced atomically. Idle passes can skip decoding it until its revision changes.
     const filename = externalRelayFile("relays");
     const file = fs.statSync(filename, { throwIfNoEntry: false });

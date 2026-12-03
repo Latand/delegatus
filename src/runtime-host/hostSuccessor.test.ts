@@ -126,6 +126,7 @@ test("issue 521 review: successor cleanup converges when the predecessor is alre
 
 
 const predecessorInspect = JSON.stringify([{
+  Image: "original-image-id",
   Name: "/llv-runtime-host-704ff4636294-0123456789ab",
   State: { Pid: 3970 },
   Config: {
@@ -439,7 +440,7 @@ test("issue 518: staging creates a dockerd-owned successor from the candidate im
   expect(run).toBeDefined();
   expect(run).toContain(candidate.image);
   expect(run?.join(" ")).toContain("--restart unless-stopped");
-  expect(run?.join(" ")).toContain("--cpu-shares 51200 --blkio-weight 1000");
+  expect(run?.join(" ")).toContain("--cgroup-parent user.slice --cgroupns private --cpu-shares 51200 --blkio-weight 1000");
   expect(run?.join(" ")).toContain("--health-cmd bun-container run scripts/runtime-host-healthcheck.ts");
   expect(run?.join(" ")).toContain("--health-interval 10s --health-timeout 3s --health-retries 3");
   expect(run?.join(" ")).toContain(`-e ${RUNTIME_HOST_FENCE_WAIT_ENV}=`);
@@ -1041,6 +1042,9 @@ test("issue 1216: the fence owner is resolvable as a named predecessor container
     id: "abc123",
     name: "llv-runtime-host-704ff4636294-0123456789ab",
     image: "agent-log-viewer:deploy-704ff4636294",
+    imageId: "original-image-id",
+    env: JSON.parse(predecessorInspect)[0].Config.Env,
+    mounts: [], binds: JSON.parse(predecessorInspect)[0].HostConfig.Binds,
   });
 });
 

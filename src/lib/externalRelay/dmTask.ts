@@ -14,6 +14,7 @@ import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { namedProjectDirectory } from "@/lib/projects/nameResolution";
+import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { createTask, patchTask, TASK_DETAILS_LIMIT, TASK_TEXT_LIMIT } from "@/lib/tasks/commands";
@@ -248,10 +249,28 @@ function taskIdFor(identity: string): string {
     `8${identity.slice(17, 20)}`, identity.slice(20, 32)].join("-");
 }
 
-async function submitDirective(project: string, key: string, text: string, allowed: () => boolean): Promise<boolean> {
-  const origin = { kind: "operator" as const };
+/** Relay admissions that say nothing about an earlier send under the same key. */
+const UNPROVED_RELAY_REFUSALS: ReadonlySet<string> = new Set(["relay_evidence_unavailable", "idempotency_conflict"]);
+
+/** A failed send result proves nothing reached the seat only when admission
+ * refused it before any reservation, or the host's own receipt settled it as
+ * failed. A transport failure or an operation handle proves nothing. */
+function provedNotAdmitted(result: { ok: false; admission?: "refused"; transportUncertain?: boolean; actuation?: "started";
+  operationId?: string; receipt?: { status?: string } | null }): boolean {
+  if (result.admission === "refused") return true;
+  if (result.transportUncertain || result.actuation === "started") return false;
+  return result.receipt?.status === "failed" || result.receipt?.status === "rejected";
+}
+
+/** Deliver an owner directive to the project's designated seat once per key.
+ * A retry with the same key and payload recovers the original send.
+ * Answers true when admitted, false only when nothing was admitted under this
+ * key, and null when that is unknown. */
+export async function submitDirective(project: string, key: string, text: string, allowed: () => boolean,
+  origin: MessageOrigin = { kind: "operator" }): Promise<boolean | null> {
   const admitted = resolveOrchestratorRelay(project, undefined, { origin, text }, text, key);
-  if (!admitted.ok || admitted.terminalReceipt?.state === "failed") return false;
+  if (!admitted.ok) return UNPROVED_RELAY_REFUSALS.has(admitted.code) ? null : false;
+  if (admitted.terminalReceipt?.state === "failed") return false;
   if (admitted.operationId) return true;
   const { recipient } = admitted;
   const seat = seats().find(candidate => candidate.project === project && candidate.conversationId === recipient);
@@ -260,13 +279,15 @@ async function submitDirective(project: string, key: string, text: string, allow
     if (!allowed() || !seats().some(candidate => candidate.project === project && candidate.conversationId === recipient))
       throw new DeliveryAdmissionRefusedError("dm_task_authority_changed");
   };
-  admissionGuard();
+  try { admissionGuard(); }
+  catch { return false; }
   const message = { conversationId: recipient, path: seat.path ?? "", clientMessageId: key, text, origin,
     policy: "steer-or-queue" as const, images: [], admissionGuard, recoveryAuthorityGuard: admissionGuard };
   const selected = await dispatchConversationMessage(message, { ...message, pid: null }, {
     structured: enqueueStructuredMessage, legacy: deliverConversationMessage,
   });
-  return selected.result.ok;
+  if (selected.result.ok) return true;
+  return provedNotAdmitted(selected.result) ? false : null;
 }
 
 export async function answerDmTask(
@@ -419,7 +440,7 @@ export async function answerDmTask(
     // A durable receipt makes this safe to retry with the same operation
     // identity when admission fails transiently before the claim completes.
     for (let attempt = 0; !submitted && attempt < 2; attempt++)
-      submitted = await submitDirective(selected, key, instruction, () => projectAllowed(selected)).catch(() => false);
+      submitted = await submitDirective(selected, key, instruction, () => projectAllowed(selected)).catch(() => false) === true;
     if (submitted && prior.phase !== "submitted") {
       writeRelayFile(file, { ...next, phase: "submitted" });
       removePendingDelivery(identity);

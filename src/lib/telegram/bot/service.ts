@@ -1,16 +1,18 @@
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { BotSelector, botRows, publicBot, publicRefusals, type PostingAuthority, type PostingBot } from "./multiBot";
-import { productionClonePosting, type ClonePostingPort } from "./clone";
+import { cloneInput, productionClonePosting, type ClonePostingPort } from "./clone";
 import { TelegramBotError, sendFailure } from "./errors";
 export { TelegramBotError } from "./errors";
 import path from "node:path";
+import { plainTelegramText, telegramCaption, type MessageText } from "./plainText";
 import { decodeHTML } from "entities";
 import type { TelegramPublishReceipt } from "@/lib/externalRelay/publish";
-import { cloneSenderIdentity } from "@/lib/externalRelay/cloneDirectory";
+import { cloneSenderIdentity, isCloneOwnerChat } from "@/lib/externalRelay/cloneDirectory";
 import { ownerReviewDestination, publishDurableTelegramMessage, telegramPublicationTarget } from "@/lib/externalRelay/telegramPublication";
+import { effectiveReportTelegram } from "@/lib/projects/settings";
 import type { OwnerDestinationFailure } from "@/lib/externalRelay/ownerDestination";
-import type { CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
+import { cloneMethodPayload, cloneMultipartFits, type CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
 
 import { agentRegistry } from "@/lib/agent/registry";
 import { stateDir } from "@/lib/configDir";
@@ -77,6 +79,14 @@ export interface TelegramRichMessage {
   markdown: string;
   plainText?: string;
   images: Array<{ id: string; blob: Blob }>;
+}
+const PROTOTYPE_REVIEW_CALLER = "prototype-review";
+function richMessageParams({ markdown, images }: TelegramRichMessage, topicId: number | null = null): Record<string, unknown> {
+  return {
+    ...(topicId === null ? {} : { message_thread_id: topicId }),
+    rich_message: { markdown, ...(images.length ? { media: images.map(i => ({ id: i.id, media: { type: "photo", media: `attach://${i.id}` } })) } : {}) },
+    ...Object.fromEntries(images.map(i => [i.id, i.blob])),
+  };
 }
 
 export interface TelegramBotDependencies {
@@ -224,33 +234,46 @@ function telegramHtmlText(text: string): string {
  * Splits plain text into Telegram-sized parts at paragraph, then line, then
  * character boundaries. HTML is never split, because a split can cut a tag.
  */
-export function splitMessageText(text: string, format: "plain" | "html"): string[] {
+function messageParts(source: string, format: "plain" | "html"): MessageText[] {
   if (format === "html") {
-    // Telegram applies its limit after parsing entities. Markup and escaped
-    // characters do not consume that budget; Telegram still validates HTML.
-    const displayed = telegramHtmlText(text);
-    if (displayed.length <= BOT_TEXT_PART_CHARS) return [text];
+    if (telegramHtmlText(source).length <= BOT_TEXT_PART_CHARS) return [{ text: source, parse_mode: "HTML" }];
     throw new TelegramBotError("text_too_long", `HTML text is limited to ${BOT_TEXT_PART_CHARS} characters after entity parsing; send plain text or split it`);
   }
-  if (text.length <= BOT_TEXT_PART_CHARS) return [text];
-  if (text.length > BOT_TEXT_PART_CHARS * BOT_TEXT_MAX_PARTS) {
+  if (source.length > BOT_TEXT_PART_CHARS * BOT_TEXT_MAX_PARTS) {
     throw new TelegramBotError("text_too_long", `text is limited to ${BOT_TEXT_PART_CHARS * BOT_TEXT_MAX_PARTS} characters (${BOT_TEXT_MAX_PARTS} messages of ${BOT_TEXT_PART_CHARS}); shorten it`);
   }
-  const parts: string[] = [];
-  let rest = text;
-  while (rest.length > BOT_TEXT_PART_CHARS) {
-    const window = rest.slice(0, BOT_TEXT_PART_CHARS);
-    const paragraph = window.lastIndexOf("\n\n");
-    const line = window.lastIndexOf("\n");
-    const cut = paragraph > BOT_TEXT_PART_CHARS / 4 ? paragraph + 2 : line > BOT_TEXT_PART_CHARS / 4 ? line + 1 : BOT_TEXT_PART_CHARS;
-    parts.push(rest.slice(0, cut).replace(/\s+$/, ""));
-    rest = rest.slice(cut);
+  const message = plainTelegramText(source);
+  const { text, entities = [] } = message;
+  if (text.length <= BOT_TEXT_PART_CHARS) return [message];
+  const parts: MessageText[] = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + BOT_TEXT_PART_CHARS, text.length);
+    if (end < text.length) {
+      const window = text.slice(start, end);
+      const paragraph = window.lastIndexOf("\n\n"), line = window.lastIndexOf("\n");
+      if (paragraph > BOT_TEXT_PART_CHARS / 4) end = start + paragraph + 2;
+      else if (line > BOT_TEXT_PART_CHARS / 4) end = start + line + 1;
+      if (/[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+      const crossing = entities.find(entity => entity.offset < end && entity.offset + entity.length > end);
+      if (crossing) end = crossing.offset === start ? start + crossing.length : crossing.offset;
+    }
+    const spans = entities.filter(entity => entity.offset >= start && entity.offset < end)
+      .map(entity => ({ ...entity, offset: entity.offset - start }));
+    const last = spans.at(-1);
+    const part = text.slice(start, end);
+    // Keep trailing whitespace inside a linked label when trimming the separator.
+    const length = Math.max(part.trimEnd().length, last ? last.offset + last.length : 0);
+    if (length) parts.push({ text: part.slice(0, length), ...(spans.length ? { entities: spans } : {}) });
+    start = end;
   }
-  if (rest.trim() !== "") parts.push(rest.replace(/\s+$/, ""));
   if (parts.length > BOT_TEXT_MAX_PARTS) {
     throw new TelegramBotError("text_too_long", `text does not fit in ${BOT_TEXT_MAX_PARTS} messages; shorten it`);
   }
   return parts;
+}
+
+export function splitMessageText(text: string, format: "plain" | "html"): string[] {
+  return messageParts(text, format).map(part => part.text);
 }
 
 const MEMBER_STATUSES: ReadonlySet<string> = new Set(["creator", "administrator", "member", "restricted", "left", "kicked"]);
@@ -335,7 +358,9 @@ export class TelegramBotService {
   }
   private async admitFileSend(kind: "document" | "media", chat: ChatRow, options: FileSendOptions, files: FileConfirmationView["files"], reasons: DocumentWarning[], approval?: FileSendApproval) {
     if (!approval && !reasons.length) return;
-    await this.deps.clones?.refreshAuthority?.();
+    const clones = this.deps.clones;
+    if (clones && chat.type === "private") await clones.route(chat.chatId);
+    else await clones?.refreshAuthority?.();
     const senders = this.fileSenderIdentities(chat);
     const snapshot = { kind, chatId: chat.chatId, chatTitle: chat.title, topicId: options.topicId, options, files, reasons };
     if (approval) {
@@ -863,7 +888,7 @@ export class TelegramBotService {
     const selection = this.selection(chat, caller, key, "canPost");
     const transport = selection.transport;
     let chatId = chat.chatId;
-    const params = { chat_id: Number(chatId), text, disable_notification: true };
+    const params = { chat_id: Number(chatId), ...plainTelegramText(text), disable_notification: true };
     let result = await transport.call<TgSent>("sendMessage", params);
     if (!result.ok && result.migrateToChatId) {
       store.migrateChat(chat.chatId, result.migrateToChatId);
@@ -878,7 +903,7 @@ export class TelegramBotService {
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
     const publication = { ...this.publicationMetadata(selection.botId, "operator", "test-post"), target: selection.target };
-    await this.publishConfirmed(selection.botId, result.result, chatId, null, result.result?.text ?? text, publication);
+    await this.publishConfirmed(selection.botId, result.result, chatId, null, result.result?.text ?? params.text, publication);
     await outboundState(store.filename, true, db => {
       db.query("UPDATE sends SET state='sent', message_ids=?, parts=1, sent_at=? WHERE caller_key=? AND client_request_id=?")
         .run(JSON.stringify([result.result.message_id]), this.deps.now().toISOString(), caller, key);
@@ -1046,12 +1071,13 @@ export class TelegramBotService {
         const selection = this.selection(chat, caller, key, "canPost", { owner: () => {
           if (signal.aborted || this.storedBotId() !== botId) throw new TelegramBotError("chat_not_allowed", "the sign-in source changed");
         } });
-        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, text: reply }, { signal });
+        const body = plainTelegramText(reply);
+        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, ...body }, { signal });
         if (!sent.ok) {
           if (sent.kind !== "network_failed" && sent.kind !== "timed_out") await store.failSendAsync(caller, key, sendFailure(sent, chat).code, []);
           continue;
         }
-        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? reply, { ...publication, target: selection.target });
+        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? body.text, { ...publication, target: selection.target });
         await outboundState(store.filename, true, db => {
           db.query("UPDATE sends SET state='sent', message_ids=?, parts=1, sent_at=? WHERE caller_key=? AND client_request_id=?")
             .run(JSON.stringify([sent.result.message_id]), this.deps.now().toISOString(), caller, key);
@@ -1232,6 +1258,7 @@ export class TelegramBotService {
     replyToMessageId?: unknown;
     topicId?: unknown;
     silent?: unknown;
+    publicationKind?: "report";
   }): Promise<TelegramBotSendAnswer> {
     const connected = this.storedBotId() !== null;
     const store = this.store();
@@ -1246,7 +1273,7 @@ export class TelegramBotService {
     }
     if (typeof input.text !== "string" || input.text.trim() === "") throw new TelegramBotError("text_empty", "text is empty");
     const format = input.format === "html" ? "html" : "plain";
-    const parts = splitMessageText(input.text, format);
+    const parts = messageParts(input.text, format);
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
@@ -1276,19 +1303,19 @@ export class TelegramBotService {
       throw new TelegramBotError("send_uncertain", "an earlier send under this clientRequestId may already be posted; keep the same send key", { refusals: publicRefusals(claim.row.attempts) });
     }
 
-    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost");
+    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind });
     const transport = selection.transport;
     let chatId = chat.chatId;
     let migrated = false;
     const publication = this.publicationMetadata(null, "agent", `${sendCallerKey}:${clientRequestId}`, input.conversationId, replyTo);
     const sent: Array<{ messageId: number; date: number; text: string; replyToMessageId: number | null; topicId: number | null }> = [];
     for (let index = 0; index < parts.length; index += 1) {
-      const text = parts[index]!;
+      const part = parts[index]!;
+      const { text } = part;
       const partReply = index === 0 ? replyTo : null;
       const params = {
         chat_id: Number(chatId),
-        text,
-        ...(format === "html" ? { parse_mode: "HTML" } : {}),
+        ...part,
         ...(partReply !== null ? { reply_parameters: { message_id: partReply, allow_sending_without_reply: true } } : {}),
         ...(topicId !== null ? { message_thread_id: topicId } : {}),
         ...(input.silent === true ? { disable_notification: true } : {}),
@@ -1347,9 +1374,22 @@ export class TelegramBotService {
    * recipient. This grants no general agent posting permission to that chat. */
   async sendOwnerReview(input: {
     clientRequestId: string; message: TelegramRichMessage;
+    publicationKind?: "form";
     fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage;
-    cloneParts?: (limits: CloneSendLimits) => Promise<TelegramRichMessage[]>;
+    cloneParts?: (limits: CloneSendLimits, fitsMarked?: (message: TelegramRichMessage) => boolean) => Promise<TelegramRichMessage[]>;
   }, onUnavailable?: (failure: OwnerDestinationFailure) => void): Promise<TelegramBotSendAnswer | null> {
+    return this.sendToOwner(input, false, onUnavailable);
+  }
+
+  /** Automatic notices need only the paired clone's text capability. */
+  async sendOwnerNotice(input: { project: string; clientRequestId: string; text: string }): Promise<TelegramBotSendAnswer | null> {
+    const text = input.text.length <= BOT_TEXT_PART_CHARS ? input.text : `${input.text.slice(0, BOT_TEXT_PART_CHARS - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
+    return this.sendToOwner({ project: input.project, clientRequestId: input.clientRequestId,
+      message: { markdown: text, plainText: text, images: [] } }, true);
+  }
+
+  private async sendToOwner(input: Parameters<TelegramBotService["sendOwnerReview"]>[0] & { project?: string }, notice: boolean,
+    onUnavailable?: (failure: OwnerDestinationFailure) => void): Promise<TelegramBotSendAnswer | null> {
     const selected = ownerReviewDestination();
     if (selected.reason) {
       // Capture the refusing selection. Reading again after the caller awaits
@@ -1357,12 +1397,20 @@ export class TelegramBotService {
       onUnavailable?.(selected);
       return null;
     }
-    const clone = await this.deps.clones?.route(selected.chatId, { discoverFileCapabilities: true,
+    const store = this.store();
+    const reportChatCollision = () => {
+      if (!notice) return false;
+      const report = input.project ? effectiveReportTelegram(input.project) : null;
+      const resolvedReport = report ? store.resolveChat(report.chat) : null;
+      return !!report && (report.chat === selected.chatId || resolvedReport?.chatId === selected.chatId);
+    };
+    if (reportChatCollision()) return null;
+    const clone = await this.deps.clones?.route(selected.chatId, { discoverFileCapabilities: !notice,
       preferred: { relayId: selected.relay.id, targetId: selected.targetId } });
     const route = clone?.relay.id === selected.relay.id && clone.targetId === selected.targetId
       && clone.relay.api_base === selected.relay.api_base && clone.relay.pairedAt === selected.relay.pairedAt
       && clone.relay.credential === selected.relay.credential ? clone : null;
-    const store = this.store();
+    if (notice && (!route?.privateChat || !this.deps.clones?.valid(route, selected.chatId))) return null;
     if (!route && !this.storedBotId()) throw new TelegramBotError("bot_not_connected", "no verified clone or receiving bot for the paired owner's private chat");
     const authorize = () => {
       const current = ownerReviewDestination();
@@ -1370,6 +1418,7 @@ export class TelegramBotService {
         || current.chatId !== selected.chatId || current.relay.api_base !== selected.relay.api_base
         || current.relay.pairedAt !== selected.relay.pairedAt || current.relay.credential !== selected.relay.credential)
         throw new TelegramBotError("chat_not_allowed", "review delivery is paused or its destination changed");
+      if (reportChatCollision()) throw new TelegramBotError("chat_not_allowed", "the paired owner's private chat is the project report destination");
     };
     const beforeBot = async (bot: PostingBot) => {
       const found = await bot.transport.call<TgChat>("getChat", { chat_id: Number(selected.chatId) });
@@ -1384,8 +1433,21 @@ export class TelegramBotService {
       username: null, isForum: null, botStatus: null, alias: null, postAllowed: false, firstSeenAt: this.deps.now().toISOString(),
       lastMessageAt: null, lastPostAt: null, lastPostConversationId: null, lastPostUnidentified: false, storedMessages: 0 };
     const limits = route?.send?.limits;
-    const parts = limits?.methods.includes("sendRichMessage") ? await input.cloneParts?.(limits) : undefined;
-    return this.sendRich({ ...input, chat: selected.chatId, parts }, { authorize, chat, cloneRoute: route, beforeBot });
+    const renderParts = limits?.methods.includes("sendRichMessage") ? input.cloneParts : undefined;
+    const kind = input.publicationKind;
+    const fitsMarked = route && limits && kind && isCloneOwnerChat(route) ? (message: TelegramRichMessage) => {
+      const params = { ...richMessageParams(message), chat_id: Number(selected.chatId) };
+      // The part only changes the contents of the fixed-width key and boundary.
+      const common = cloneInput(route, PROTOTYPE_REVIEW_CALLER, input.clientRequestId.trim(), params, 0, kind);
+      const payload = cloneMethodPayload("sendRichMessage", params, common, limits, route.send?.rights ?? null, route.privateChat);
+      return !!payload && cloneMultipartFits(payload, limits);
+    } : undefined;
+    const marked = route && fitsMarked && this.deps.clones?.supportsPublicationKind?.(route);
+    const parts = limits ? await renderParts?.(limits, marked ? fitsMarked : undefined) : undefined;
+    const alternateCloneParts = renderParts && limits && fitsMarked ? () => renderParts(limits, marked ? undefined : fitsMarked) : undefined;
+    const senderId = notice && route ? cloneSenderIdentity(route) : undefined;
+    return this.sendRich({ ...input, chat: selected.chatId, parts, alternateCloneParts }, { authorize, chat, cloneRoute: route, beforeBot, senderId, notice,
+      publicationKind: input.publicationKind });
   }
 
   /** One prototype message under a durable claim; ambiguous sends retain it. */
@@ -1399,33 +1461,54 @@ export class TelegramBotService {
   private async sendRich(input: {
     clientRequestId: string; chat: string; topicId?: number;
     message: TelegramRichMessage; fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage; parts?: TelegramRichMessage[];
-  }, owner?: PostingAuthority & { authorize: () => void; chat: ChatRow }): Promise<TelegramBotSendAnswer> {
+    alternateCloneParts?: () => Promise<TelegramRichMessage[]>;
+  }, owner?: PostingAuthority & { authorize: () => void; chat: ChatRow; notice: boolean }): Promise<TelegramBotSendAnswer> {
     const store = this.store();
     owner?.authorize();
     const chat = owner?.chat ?? this.resolveChat(store, input.chat);
     const refusal = owner ? null : postRefusal(chat);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
-    const parts = input.parts?.length ? input.parts : [input.message];
-    if (!input.clientRequestId.trim() || parts.some(message => !message.markdown
-      || message.images.length > 50 || message.images.some(i => !/^[A-Za-z0-9_-]{1,64}$/.test(i.id)
-        || !(i.blob instanceof Blob) || i.blob.size > 10 * 1024 * 1024)
-      || new Set(message.images.map(i => i.id)).size !== message.images.length)
+    let parts = input.parts?.length ? input.parts : [input.message];
+    const validParts = (messages: TelegramRichMessage[]) => messages.every(message => !!message.markdown
+      && message.images.length <= 50 && message.images.every(i => /^[A-Za-z0-9_-]{1,64}$/.test(i.id)
+        && i.blob instanceof Blob && i.blob.size <= 10 * 1024 * 1024)
+      && new Set(message.images.map(i => i.id)).size === message.images.length);
+    if (!input.clientRequestId.trim() || !validParts(parts)
       || (input.fallbackMarkdown !== undefined && !input.fallbackMarkdown)) {
       throw new TelegramBotError("bad_request", "invalid rich message");
     }
-    const callerKey = "prototype-review";
+    // Seat notices already used this receipt namespace before gaining a
+    // text-only path. Keep their settled and ambiguous receipts replayable.
+    const callerKey = PROTOTYPE_REVIEW_CALLER;
     const key = input.clientRequestId.trim();
     const attributedTo: TelegramBotAttribution = { unidentified: true };
     const topicId = Number.isSafeInteger(input.topicId) && input.topicId! > 0 ? input.topicId! : null;
     const imagePlan = async (message: TelegramRichMessage) => Promise.all(message.images.map(async image => ({ id: image.id,
       type: image.blob.type, size: image.blob.size,
       sha256: createHash("sha256").update(Buffer.from(await image.blob.arrayBuffer())).digest("hex") })));
-    const resumePlan = createHash("sha256").update(JSON.stringify({ chatId: chat.chatId, topicId,
-      parts: await Promise.all(parts.map(async part => ({ markdown: part.markdown, plainText: part.plainText, images: await imagePlan(part) }))),
+    const planDigest = async (messages: TelegramRichMessage[]) => createHash("sha256").update(JSON.stringify({ chatId: chat.chatId, topicId,
+      parts: await Promise.all(messages.map(async part => ({ markdown: part.markdown, plainText: part.plainText, images: await imagePlan(part) }))),
       fallbackMarkdown: input.fallbackMarkdown ?? null, fallbackPlainText: input.fallbackPlainText ?? null,
       limitFallback: input.limitFallback ? { markdown: input.limitFallback.markdown, plainText: input.limitFallback.plainText,
         images: await imagePlan(input.limitFallback) } : null })).digest("hex");
-    const claim = store.claimSend(callerKey, key, chat.chatId, this.deps.now(), resumePlan);
+    let resumePlan = await planDigest(parts);
+    if (input.alternateCloneParts) {
+      const previous = store.sendRow(callerKey, key);
+      if (previous?.state === "failed" && previous.errorCode === "rate_limited" && previous.cloneSenderId
+        && previous.resumePlan && previous.resumePlan !== resumePlan) {
+        // Capability can change during cooldown. Only the original partition
+        // may resume under this claim and its already confirmed prefix.
+        const alternate = await input.alternateCloneParts();
+        if (alternate.length && validParts(alternate) && await planDigest(alternate) === previous.resumePlan) {
+          parts = alternate;
+          resumePlan = previous.resumePlan;
+        }
+      }
+    }
+    owner?.authorize();
+    if (owner?.notice) store.retainSendForever(callerKey, key);
+    const claim = store.claimSend(callerKey, key, chat.chatId, this.deps.now(), resumePlan,
+      owner?.notice ? { retryUnsentPending: true, retainForever: true } : undefined);
     if (!claim.claimed) {
       if (claim.row.state !== "sent") throw new TelegramBotError("send_uncertain", "an earlier rich send may already be posted", { refusals: publicRefusals(claim.row.attempts) });
       return { chat: store.chat(claim.row.chatId)?.alias ?? claim.row.chatId, chatId: claim.row.chatId,
@@ -1434,10 +1517,12 @@ export class TelegramBotService {
     let resumeAuthority: PostingAuthority | undefined;
     if (claim.resume) {
       if (!claim.resume.botId) throw new TelegramBotError("send_uncertain", "the original review sender is missing; keep the same review key");
+      if (owner?.notice && claim.resume.cloneSenderId !== owner.senderId)
+        throw new TelegramBotError("send_uncertain", "the original notice sender changed; keep the same notice key");
       if (claim.resume.cloneSenderId) {
         const [, relayId, targetId] = claim.resume.botId.split(":");
-        const route = relayId && targetId ? await this.deps.clones?.route(claim.resume.chatId, { discoverFileCapabilities: true,
-          preferred: { relayId, targetId } }) : null;
+        const route = owner?.notice ? owner.cloneRoute
+          : relayId && targetId ? await this.deps.clones?.route(claim.resume.chatId, { discoverFileCapabilities: true, preferred: { relayId, targetId } }) : null;
         if (!route || route.id !== claim.resume.botId || route.chatId !== claim.resume.chatId
           || cloneSenderIdentity(route) !== claim.resume.cloneSenderId)
           throw new TelegramBotError("send_uncertain", "the original review clone or pairing changed; keep the same review key");
@@ -1450,11 +1535,6 @@ export class TelegramBotService {
     const transport = selection.transport;
     const publication = this.publicationMetadata(null, "review", `review:${input.clientRequestId}`);
     let chatId = chat.chatId;
-    const richParams = ({ markdown, images }: TelegramRichMessage): Record<string, unknown> => ({
-      ...(topicId === null ? {} : { message_thread_id: topicId }),
-      rich_message: { markdown, ...(images.length ? { media: images.map(i => ({ id: i.id, media: { type: "photo", media: `attach://${i.id}` } })) } : {}) },
-      ...Object.fromEntries(images.map(i => [i.id, i.blob])),
-    });
     const posted: Parameters<TelegramBotStore["completeSend"]>[0]["sent"] = claim.resume
       ? store.sentMessages(chat.chatId, claim.resume.messageIds).map(message => ({ ...message, kind: "text" as const })) : [];
     if (claim.resume && posted.length !== claim.resume.messageIds.length) {
@@ -1463,7 +1543,7 @@ export class TelegramBotService {
     }
     const call = async (body: Record<string, unknown>, partIndex = 0) => {
       owner?.authorize();
-      let result = await transport.call<TgSent>("sendRichMessage", { ...body, chat_id: Number(chatId) }, { partIndex });
+      let result = await transport.call<TgSent>(owner?.notice ? "sendMessage" : "sendRichMessage", { ...body, chat_id: Number(chatId) }, { partIndex });
       if (!owner && !result.ok && result.migrateToChatId) {
         store.migrateChat(chatId, result.migrateToChatId);
         chatId = result.migrateToChatId;
@@ -1473,7 +1553,10 @@ export class TelegramBotService {
       return result;
     };
     let { markdown, plainText } = parts[0]!;
-    let result: BotCallResult<TgSent> | null = posted.length ? null : await call(richParams(parts[0]!));
+    const noticeBody = owner?.notice ? plainTelegramText(plainText ?? markdown) : null;
+    if (noticeBody) plainText = noticeBody.text;
+    let result: BotCallResult<TgSent> | null = posted.length ? null
+      : await call(noticeBody ? { ...noticeBody } : richMessageParams(parts[0]!, topicId));
     let mediaRejected = false;
     // Only a definitive media refusal permits the text-only retry under this claim.
     if (result && parts.length === 1 && !result.ok && result.kind === "http" && result.status === 400 && input.message.images.length && input.fallbackMarkdown
@@ -1513,7 +1596,7 @@ export class TelegramBotService {
     for (const [index, part] of parts.entries()) {
       if (index < posted.length) continue;
       if (index > 0) {
-        try { result = await call(richParams(part), index); }
+        try { result = await call(richMessageParams(part, topicId), index); }
         catch { throw unfinished(); }
         if (!result.ok) {
           const error = sendFailure(result, chat);
@@ -1533,7 +1616,7 @@ export class TelegramBotService {
       const sent = result.result;
       if (!sent || !Number.isSafeInteger(sent.message_id) || sent.message_id <= 0 || !Number.isSafeInteger(sent.date))
         throw unfinished();
-      posted.push({ messageId: sent.message_id, date: sent.date, text: markdown, replyToMessageId: null, topicId, kind: "text" });
+      posted.push({ messageId: sent.message_id, date: sent.date, text: noticeBody?.text ?? markdown, replyToMessageId: null, topicId, kind: "text" });
       if (index === 0 && owner && !store.chat(chatId)) {
         try { store.recordLookedUpChat({ id: Number(chatId), type: "private", first_name: chat.title }, null, this.deps.now()); }
         catch { throw unfinished(); }
@@ -1608,13 +1691,14 @@ export class TelegramBotService {
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
       ...(input.silent === true ? { disable_notification: true } : {}),
     };
+    const captions = images.map(image => telegramCaption(image.caption, format === "html"));
     const single = images.length === 1;
     const method = single ? "sendPhoto" : "sendMediaGroup";
     const params: Record<string, unknown> = single
-      ? { ...common, photo: images[0]!.blob, caption: images[0]!.caption, ...(format === "html" ? { parse_mode: "HTML" } : {}) }
+      ? { ...common, photo: images[0]!.blob, ...captions[0] }
       : {
         ...common,
-        media: JSON.stringify(images.map((image, index) => ({ type: "photo", media: `attach://photo${index}`, caption: image.caption, ...(format === "html" ? { parse_mode: "HTML" } : {}) }))),
+        media: JSON.stringify(captions.map((caption, index) => ({ type: "photo", media: `attach://photo${index}`, ...caption }))),
         ...Object.fromEntries(images.map((image, index) => [`photo${index}`, image.blob])),
       };
     let chatId = chat.chatId;
@@ -1631,11 +1715,11 @@ export class TelegramBotService {
       const confirmedOriginals = result.confirmedMessages.filter((message): message is TgSent => !!message && typeof message === "object"
         && Number.isSafeInteger((message as TgSent).message_id) && Number.isSafeInteger((message as TgSent).date))
       const confirmed = confirmedOriginals.map((message, index) => ({ messageId: message.message_id, date: message.date,
-          text: images[index]?.caption ?? message.caption ?? "[Photo]", replyToMessageId: replyTo, topicId, kind: "photo" as const }));
+          text: captions[index]?.caption ?? message.caption ?? "[Photo]", replyToMessageId: replyTo, topicId, kind: "photo" as const }));
       if (confirmed.length) {
         for (const [index, message] of confirmed.entries()) {
           const original = confirmedOriginals[index]!;
-          const readable = (original.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : images[index]!.caption)) || "[Photo]";
+          const readable = (original.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : captions[index]!.caption)) || "[Photo]";
           await this.publishConfirmed(selection.botId, original, chatId, topicId, readable, { ...publication, target: selection.target });
         }
         store.recordConfirmedPrefix({ callerKey: sendCallerKey, clientRequestId: sendRequestId,
@@ -1652,9 +1736,9 @@ export class TelegramBotService {
     if (received.length !== images.length || received.some((message) => !message || typeof message !== "object" || !Number.isSafeInteger((message as TgSent).message_id) || !Number.isSafeInteger((message as TgSent).date))) {
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete media receipt, so the send may already be posted", { refusals: selection.fields().refusals });
     }
-    const sent = (received as TgSent[]).map((message, index) => ({ messageId: message.message_id, date: message.date, text: images[index]!.caption, replyToMessageId: replyTo, topicId, kind: "photo" as const }));
+    const sent = (received as TgSent[]).map((message, index) => ({ messageId: message.message_id, date: message.date, text: captions[index]!.caption, replyToMessageId: replyTo, topicId, kind: "photo" as const }));
     for (const [index, message] of (received as TgSent[]).entries()) {
-      const readable = (message.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : images[index]!.caption)) || "[Photo]";
+      const readable = (message.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : captions[index]!.caption)) || "[Photo]";
       await this.publishConfirmed(selection.botId, message, chatId, topicId, readable, { ...publication, target: selection.target });
     }
     const now = this.deps.now();
@@ -1711,10 +1795,11 @@ export class TelegramBotService {
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
+    const caption = document.caption === null ? null : telegramCaption(document.caption, input.format === "html");
     const params: Record<string, unknown> = {
       chat_id: Number(chat.chatId),
       document: document.file,
-      ...(document.caption !== null ? { caption: document.caption, ...(input.format === "html" ? { parse_mode: "HTML" } : {}) } : {}),
+      ...caption,
       ...(replyTo !== null ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
       ...(input.silent === true ? { disable_notification: true } : {}),
@@ -1739,8 +1824,8 @@ export class TelegramBotService {
     if (!message || typeof message !== "object" || !Number.isSafeInteger(message.message_id) || !Number.isSafeInteger(message.date)) {
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete document receipt, so the send may already be posted", { refusals: selection.fields().refusals });
     }
-    const sent = [{ messageId: message.message_id, date: message.date, text: document.caption, replyToMessageId: replyTo, topicId, kind: "document" as const, filename: document.filename }];
-    await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? document.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target });
+    const sent = [{ messageId: message.message_id, date: message.date, text: caption?.caption ?? null, replyToMessageId: replyTo, topicId, kind: "document" as const, filename: document.filename }];
+    await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? caption?.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target });
     const now = this.deps.now();
     store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });
     await selection.delivery("sent");

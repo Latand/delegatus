@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
 import { probeHeadersFrom } from "../bin/internalService.mjs";
-import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "../src/lib/processIdentity";
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
@@ -27,7 +27,9 @@ import type {
   ViewerMcpRuntimeReconciliation,
   ViewerReleaseIdentity,
   ViewerRuntimeHostHealthEvidence,
+  ViewerDeploymentRetry,
 } from "../src/lib/runtime/contracts";
+import { CandidateBuildRefusal } from "../src/lib/runtime/contracts";
 import { admittedMcpHealthProbe } from "../src/lib/mcp/healthProbeAdmission";
 import {
   acknowledgeHotStateFence,
@@ -47,12 +49,12 @@ import {
   viewerRegistryBackendMode,
 } from "../src/runtime-host/candidateContainer";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
-import { isExactRevision } from "../src/lib/runtime/canonicalRevision";
+import { DeploymentRevisionRefused, isExactRevision, isRevisionPrefix } from "../src/lib/runtime/canonicalRevision";
 import { connectionFailure, retryTransientNetwork } from "../src/lib/git/transientFailure";
 import { allocateBuiltCandidatePort, candidatePortsFromEnvironmentLists, isCandidatePortAvailable } from "../src/runtime-host/candidatePort";
 import { withBootstrapMcpHealthProbeAdmission } from "../src/runtime-host/bootstrapMcpHealthProbeAdmission";
 import { ensureReleaseBuilder, retainReleaseDockerData } from "../src/runtime-host/releaseDockerRetention";
-import { viewerCandidateContainerName, viewerCandidateImageName, viewerComposeSnapshotPath } from "../src/runtime-host/deploymentArtifacts";
+import { artifactKey, viewerCandidateContainerName, viewerCandidateImageName, viewerComposeSnapshotPath } from "../src/runtime-host/deploymentArtifacts";
 import { runtimeHostServiceImageTag } from "../src/runtime-host/dockerNames";
 import { bootstrapViewerRelease } from "../src/runtime-host/deploymentBootstrap";
 import {
@@ -69,6 +71,17 @@ import {
   parseCandidatePerformanceReport,
   type CandidatePerformanceEvidence,
 } from "../src/runtime-host/candidatePerformance";
+import {
+  CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactAttemptBreaches, candidateArtifactVerdict,
+  expectedCandidateArtifactRepository, parseCandidateArtifactEvidence, readCandidateArtifactEvidence,
+} from "../src/runtime-host/candidateArtifactEvidence";
+import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtime-host/candidateLoadSampler";
+import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
+import { measureLocalCandidateState } from "./candidate-state-rehearsal";
+import {
+  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, readCandidateHandoffRows,
+  type CandidateHandoffCensus,
+} from "../src/runtime-host/candidateLiveHandoff";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import type { McpHealthProbeAdmissionConsumer } from "../src/runtime-host/mcpHealthProbeAdmissionChannel";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
@@ -234,10 +247,11 @@ async function command(argv: string[], options: { cwd?: string; timeoutMs?: numb
   return stdout;
 }
 
-async function ensureMirror(): Promise<void> {
+async function ensureMirror(requireCompleteHistory = false): Promise<void> {
   await ensureCanonicalMirror(
     { deploymentDir, mirrorDir, remote: canonicalRemote },
     { run: command, onRetry: reportNetworkRetry },
+    requireCompleteHistory,
   );
 }
 
@@ -273,8 +287,47 @@ function retryBuildNetwork(argv: string[], options: { cwd?: string } = {}): Prom
   });
 }
 
-async function resolveRevision(requested: string): Promise<string> {
-  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote }, { run: command, ensureMirror });
+async function resolveRevision(requested: string, trackedBranch = false): Promise<string> {
+  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote,
+    trackedRef: trackedBranch || isRevisionPrefix(requested) ? `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` : undefined }, { run: command, ensureMirror });
+}
+
+async function mirrorEntry(revision: string, filename: string): Promise<boolean> {
+  return Boolean(await command(["git", "--git-dir", mirrorDir, "ls-tree", revision, "--", filename]));
+}
+
+export async function candidateRehearsalBaseline(
+  previous: ViewerReleaseIdentity | null,
+  readEntry: (revision: string, filename: string) => Promise<boolean>,
+): Promise<{ state: "none" } | { state: "read"; previous: ViewerReleaseIdentity | null } | { state: "unavailable"; detail: string }> {
+  if (!previous) return { state: "none" };
+  try {
+    return await readEntry(previous.revision, CANDIDATE_REHEARSAL_ENTRY)
+      ? { state: "read", previous }
+      : { state: "read", previous: null };
+  } catch (error) {
+    return { state: "unavailable", detail: error instanceof Error ? error.message : "mirror read failed" };
+  }
+}
+
+async function mirrorTree(revision: string): Promise<string> {
+  return command(["git", "--git-dir", mirrorDir, "rev-parse", "--verify", `${revision}^{tree}`]);
+}
+
+function artifactFile(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.json`);
+}
+
+function handoffFile(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.handoff.json`);
+}
+
+function candidateRehearsalDirectory(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.rehearsal`);
+}
+
+function retryCandidate(reason: ViewerDeploymentRetry["reason"], later?: string): ViewerDeploymentRetry {
+  return { reason, after: new Date(Math.max(Date.now() + 30 * 60_000, Date.parse(later ?? "") || 0)).toISOString() };
 }
 
 function composeConfigFile(container: string): string {
@@ -320,6 +373,7 @@ function release(value: unknown): ViewerReleaseIdentity {
     revision: item.revision,
     ...(item.hotStateBackend === HOT_STATE_BACKEND ? { hotStateBackend: item.hotStateBackend } : {}),
     ...(item.mcpRuntime === undefined ? {} : { mcpRuntime: mcpRuntime(item.mcpRuntime) }),
+    ...(typeof item.artifactEvidence === "boolean" ? { artifactEvidence: item.artifactEvidence } : {}),
   };
 }
 
@@ -357,6 +411,11 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
   if (isExactRevision(revision)) await resolveRevision(revision);
   else await ensureMirror();
   await command(["git", "--git-dir", mirrorDir, "cat-file", "-e", `${revision}^{commit}`]);
+  const repository = await expectedCandidateArtifactRepository(canonicalRemote, () => mirrorEntry(revision, CANDIDATE_ARTIFACT_WORKFLOW));
+  const binding = repository ? { revision, tree: await mirrorTree(revision) } : null;
+  const artifact = repository && binding ? await readCandidateArtifactEvidence(repository, binding) : null;
+  if (artifact && artifact.state !== "pass") throw new CandidateBuildRefusal(artifact.detail,
+    artifact.state === "refused" ? undefined : retryCandidate("artifact-evidence", artifact.retryAfter));
   const sourceDir = path.join(deploymentDir, deploymentId, "source");
   fs.rmSync(path.dirname(sourceDir), { recursive: true, force: true });
   fs.mkdirSync(path.dirname(sourceDir), { recursive: true, mode: 0o700 });
@@ -380,6 +439,7 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
       "docker", "build", "--pull", "--builder", builder, "--load",
       "--build-arg", `LLV_RUNTIME_HOME=${runtimeHome}`,
       "--label", `dev.live-log-viewer.revision=${revision}`,
+      ...(binding ? ["--label", `dev.live-log-viewer.tree=${binding.tree}`] : []),
       "-t", image, sourceDir,
     ]);
     /* #2761: the performance gate's image, the candidate plus a browser, from
@@ -387,13 +447,18 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
        it and removes it. */
     let dockerfile = "";
     try { dockerfile = fs.readFileSync(path.join(sourceDir, "Dockerfile"), "utf8"); } catch { /* the build above read its own */ }
-    if (dockerfileHasCandidateGate(dockerfile)) {
+    if (!artifact && dockerfileHasCandidateGate(dockerfile)) {
       await retryBuildNetwork([
         "docker", "build", "--target", CANDIDATE_GATE_TARGET, "--builder", builder, "--load",
         "--build-arg", `LLV_RUNTIME_HOME=${runtimeHome}`,
         "--label", `dev.live-log-viewer.revision=${revision}`,
         "-t", candidateGateImageName(image), sourceDir,
       ]);
+    }
+    if (artifact?.state === "pass") {
+      const candidateImage = await candidateImageBinding(image);
+      if (candidateImage.tree !== binding?.tree || candidateImage.revision !== revision) throw new Error("candidate image build identity disagrees with its artifact evidence");
+      writeDurableJson(artifactFile(container), { candidateImage: candidateImage.id, evidence: artifact.evidence });
     }
     await retryBuildNetwork([process.execPath, "install", "--frozen-lockfile", "--production"], { cwd: sourceDir });
     await command([process.execPath, "run", "build:mcp"], { cwd: sourceDir });
@@ -403,6 +468,7 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
     if (mcpRuntime) mcpRuntimeStore.retire(mcpRuntime);
     try { await command(["docker", "image", "rm", image]); } catch { /* image construction may have failed */ }
     await removeCandidateGateImage(image);
+    fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(composeConfigFile(container), { force: true });
     throw error;
   } finally {
@@ -426,6 +492,7 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
       endpoint: `http://127.0.0.1:${port}`,
       ...(hotStateBackend ? { hotStateBackend } : {}),
       mcpRuntime,
+      artifactEvidence: artifact !== null,
     };
   } catch (error) {
     if (mcpRuntime) mcpRuntimeStore.retire(mcpRuntime);
@@ -445,6 +512,7 @@ async function containerExists(container: string): Promise<boolean> {
 async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
+    await bindCandidateContainer(candidate, true);
     const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
     beforeStart?.();
@@ -452,6 +520,31 @@ async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: ()
     return;
   }
   await createCandidateContainer(candidate, beforeStart);
+  await bindCandidateContainer(candidate, true);
+}
+
+async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIfMissing = false): Promise<void> {
+  if (candidate.artifactEvidence !== true) return;
+  const filename = artifactFile(candidate.container);
+  const saved = JSON.parse(fs.readFileSync(filename, "utf8")) as { candidateImage?: unknown; containerId?: unknown; evidence?: unknown };
+  const built = await candidateImageBinding(candidate.image);
+  const actual = JSON.parse(await command(["docker", "container", "inspect", "--format", "{{json .}}", candidate.container])) as {
+    Id?: unknown; Image?: unknown;
+  };
+  if (built.revision !== candidate.revision || saved.candidateImage !== built.id || actual.Image !== built.id
+    || typeof actual.Id !== "string" || !/^[a-f0-9]{64}$/.test(actual.Id)) {
+    throw new Error("candidate container image does not match the artifact-bound build");
+  }
+  const tree = await mirrorTree(candidate.revision);
+  const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(saved.evidence)), { revision: candidate.revision, tree });
+  if (verdict.state !== "pass") throw new Error(`candidate container has no valid saved artifact envelope: ${verdict.detail}`);
+  if (typeof saved.containerId === "string" && saved.containerId !== actual.Id) {
+    throw new Error("candidate container ID differs from the artifact-bound container");
+  }
+  if (typeof saved.containerId !== "string") {
+    if (!recordIfMissing) throw new Error("artifact evidence has no bound candidate container ID");
+    writeDurableJson(filename, { ...saved, containerId: actual.Id });
+  }
 }
 
 async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
@@ -538,6 +631,9 @@ async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   if (await containerExists(candidate.container)) await command(["docker", "container", "rm", "-f", candidate.container]);
   try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
   await removeCandidateGateImage(candidate.image);
+  fs.rmSync(artifactFile(candidate.container), { force: true });
+  fs.rmSync(handoffFile(candidate.container), { force: true });
+  fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
   fs.rmSync(composeConfigFile(candidate.container), { force: true });
   if (candidate.mcpRuntime) mcpRuntimeStore.retire(candidate.mcpRuntime);
 }
@@ -551,6 +647,9 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", container]);
     await command(["docker", "container", "rm", "-f", container]);
     fs.rmSync(composeConfigFile(container), { force: true });
+    fs.rmSync(artifactFile(container), { force: true });
+    fs.rmSync(handoffFile(container), { force: true });
+    fs.rmSync(candidateRehearsalDirectory(container), { recursive: true, force: true });
     if (image && !retainedImages.has(image)) {
       try { await command(["docker", "image", "rm", image]); } catch { /* another container may use this image */ }
     }
@@ -742,12 +841,12 @@ async function probeRoutes(
     && registryBackendMatches
     && releaseReady
     && expectedAssetsMatch;
-  if (expectedAssetsEndpoint !== undefined) {
-    const startup = viewerDeploymentStructuredHostStartup(capability.status, capability.text);
+  const startup = expectedAssetsEndpoint === undefined ? null : viewerDeploymentStructuredHostStartup(capability.status, capability.text);
+  if (startup) {
     // Keep the last readable startup phase through transient probe failures.
     // The host's bounded phase reader accepts this fixed diagnostic vocabulary;
     // appending HTTP detail made it reject the entire timeout diagnostic.
-    if (startup) reportPhase?.(promotedViewerReadinessPhase(startup));
+    reportPhase?.(promotedViewerReadinessPhase(startup));
   }
   return {
     checkedAt: new Date().toISOString(), endpoint, processReady, rootStatus: root.status,
@@ -766,6 +865,52 @@ async function probeRoutes(
       }) ?? "Viewer health gate failed",
     }),
   };
+}
+
+function rehearsalRegistryMode(release: ViewerReleaseIdentity) {
+  return viewerRegistryBackendMode(viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(release.container), "utf8")));
+}
+
+function handoffRows(release: ViewerReleaseIdentity, selection: Parameters<typeof readCandidateHandoffRows>[2]) {
+  const mode = rehearsalRegistryMode(release);
+  return readCandidateHandoffRows(stateDir, mode === "read" || mode === "sqlite", selection);
+}
+
+interface LiveHandoffRecord {
+  revision: string;
+  census: CandidateHandoffCensus;
+  fenced: boolean;
+}
+
+function readHandoff(candidate: ViewerReleaseIdentity): LiveHandoffRecord | null {
+  const file = handoffFile(candidate.container);
+  if (!fs.existsSync(file)) return null;
+  const value = JSON.parse(fs.readFileSync(file, "utf8")) as LiveHandoffRecord;
+  if (value.revision !== candidate.revision || typeof value.fenced !== "boolean" || !value.census || Array.isArray(value.census)
+    || typeof value.census !== "object" || Object.values(value.census).some(epoch => !Number.isSafeInteger(epoch) || epoch < 0)) {
+    throw new Error("the saved host census does not match this release");
+  }
+  return value;
+}
+
+async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise<NonNullable<NonNullable<ViewerHealthEvidence["localChecks"]>["handoff"]>> {
+  try {
+    const record = readHandoff(candidate);
+    if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
+    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
+    const authority = readHotStateAuthority(stateDir);
+    const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
+    const rows = handoffRows(candidate, { purpose: "adoption" });
+    const report = candidateHandoffAdopted(record.census, rows, (claimOwner, process) => {
+      const claimant = structuredClaimIdentity(claimOwner);
+      return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
+        && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
+    });
+    const ok = report.completed === report.total;
+    return { ...report, ok, ...(ok ? {} : { detail: `live-work handoff incomplete: adopted ${report.completed} of ${report.total} live hosts` }) };
+  } catch (error) {
+    return { completed: null, total: null, ok: false, detail: `live-work handoff incomplete: ${error instanceof Error ? error.message : "census unavailable"}` };
+  }
 }
 
 async function verifyViewer(
@@ -880,6 +1025,15 @@ async function candidateGateImage(candidate: ViewerReleaseIdentity): Promise<str
   }
 }
 
+async function candidateImageBinding(image: string): Promise<{ id: string; revision: string; tree: string }> {
+  const output = await command(["docker", "image", "inspect", "--format",
+    '{{.Id}} {{index .Config.Labels "dev.live-log-viewer.revision"}} {{index .Config.Labels "dev.live-log-viewer.tree"}}', image],
+    { timeoutMs: PROBE_TIMEOUT_MS });
+  const [id, revision, tree] = output.split(/\s+/);
+  if (!id || !/^sha256:[a-f0-9]{64}$/.test(id) || !revision || !tree) throw new Error("candidate image identity is unreadable");
+  return { id, revision, tree };
+}
+
 /** The gate's image never outlives its candidate. */
 async function removeCandidateGateImage(image: string): Promise<void> {
   try { await command(["docker", "image", "rm", candidateGateImageName(image)]); } catch { /* never built, or already removed */ }
@@ -904,12 +1058,30 @@ export async function measureCandidatePerformance(
   let stdout = "";
   let stderr = "";
   try {
-    ({ stdout, stderr } = await commandResult(candidatePerformanceDockerArgs(gateImage), { timeoutMs: CANDIDATE_PERFORMANCE_TIMEOUT_MS }));
-  } finally {
-    await removeCandidateGateImage(candidate.image);
-  }
-  try {
-    return parseCandidatePerformanceReport(`${stdout}\n${stderr}`);
+    const deadline = performance.now() + CANDIDATE_PERFORMANCE_TIMEOUT_MS;
+    let last: CandidatePerformanceEvidence | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const left = () => Math.max(0, Math.floor(deadline - performance.now()));
+      if (left() <= 0) break;
+      if (candidate.artifactEvidence !== undefined && !await awaitCandidateLoadPreflight(Math.min(120_000, left()))) break;
+      const name = `delegatus-legacy-gate-${randomUUID()}`;
+      const options = candidate.artifactEvidence === undefined ? [] : ["--name", name];
+      const run = await commandResult(candidatePerformanceDockerArgs(gateImage, options), { timeoutMs: left() });
+      ({ stdout, stderr } = run);
+      if (run.code !== 0 && stderr.includes("timed out after") && options.length) {
+        await commandResult(["docker", "container", "rm", "--force", name], { timeoutMs: 2_000 }).catch(() => undefined);
+      }
+      last = parseCandidatePerformanceReport(`${stdout}\n${stderr}`);
+      // A pre-workflow image cannot report load. Its full correctness gate
+      // still applies when an operator explicitly deploys that old revision.
+      if (!last.load || !candidateLoadSignals(last.load, "local").length
+        || candidateArtifactAttemptBreaches(last).some(({ kind }) => kind === "state" || kind === "scenario")) return last;
+    }
+    return {
+      ...(last ?? { checkedAt: new Date().toISOString(), runtime: "unknown", bounds: CANDIDATE_PERFORMANCE_BOUNDS, measurements: null }),
+      breaches: [], ok: false,
+      detail: `local performance measurement inconclusive: ${last ? candidateLoadSignals(last.load, "local").join(", ") : "CPU pressure did not clear before measurement"}`,
+    };
   } catch (error) {
     return {
       checkedAt: new Date().toISOString(),
@@ -921,6 +1093,8 @@ export async function measureCandidatePerformance(
       detail: `the candidate performance gate did not report: ${error instanceof Error ? error.message : String(error)}`,
       log: stderr.split("\n").filter(Boolean).slice(-20),
     };
+  } finally {
+    await removeCandidateGateImage(candidate.image);
   }
 }
 
@@ -951,6 +1125,67 @@ async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): 
   } catch { return { ok: false }; }
 }
 
+async function verifyArtifactCandidate(
+  candidate: ViewerReleaseIdentity, bootstrap: boolean, reportPhase?: (phase: string) => void,
+): Promise<Pick<ViewerHealthEvidence, "artifactPerformance" | "localChecks" | "retry" | "ok" | "detail">> {
+  const localChecks: NonNullable<ViewerHealthEvidence["localChecks"]> = { readiness: { ok: true } };
+  let artifactPerformance: ViewerHealthEvidence["artifactPerformance"];
+  try {
+    const stored = JSON.parse(fs.readFileSync(artifactFile(candidate.container), "utf8")) as { candidateImage: string; evidence: unknown };
+    const image = await candidateImageBinding(candidate.image);
+    const tree = await mirrorTree(candidate.revision);
+    if (image.revision !== candidate.revision || image.tree !== tree || image.id !== stored.candidateImage) {
+      throw new Error("the candidate image no longer matches its recorded build identity");
+    }
+    const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(stored.evidence)), { revision: candidate.revision, tree });
+    if (verdict.state !== "pass") throw new Error(verdict.detail);
+    const envelope = verdict.evidence;
+    artifactPerformance = {
+      expected: true, revision: candidate.revision, tree, candidateImage: image.id,
+      measuredImage: envelope.artifact.image.id, scenarioVersion: envelope.scenario.version, producerRunId: envelope.producer.runId,
+      notes: verdict.notes,
+    };
+  } catch (error) {
+    const cause = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "the saved envelope is missing" : error instanceof Error ? error.message : "the saved envelope is invalid";
+    return { ok: false, detail: `artifact evidence could not be verified: ${cause}; retry the deployment to rebuild the candidate`, localChecks };
+  }
+  reportPhase?.("checking rollback availability");
+  let previous: ViewerReleaseIdentity | null = null;
+  try {
+    previous = bootstrap ? null : await preflightCandidateRollback();
+    localChecks.rollback = previous ? { ok: true } : { ok: true, detail: "bootstrap keeps the legacy release available until publication" };
+  } catch (error) {
+    const detail = `rollback unavailable: ${error instanceof Error ? error.message : "preflight failed"}`;
+    return { artifactPerformance, localChecks: { ...localChecks, rollback: { ok: false, detail } }, ok: false, detail };
+  }
+  reportPhase?.("rehearsing the candidate on a copy of local state");
+  const rehearsalRoot = candidateRehearsalDirectory(candidate.container);
+  fs.rmSync(rehearsalRoot, { recursive: true, force: true });
+  fs.mkdirSync(rehearsalRoot, { mode: 0o700 });
+  const baseline = await candidateRehearsalBaseline(previous, mirrorEntry);
+  if (baseline.state === "unavailable") {
+    const detail = `local performance measurement inconclusive: serving release baseline could not be read (${baseline.detail}); retry the deployment`;
+    return { artifactPerformance, localChecks, ok: false, detail, retry: retryCandidate("candidate-rehearsal") };
+  }
+  const rehearsal = await measureLocalCandidateState({
+    state: stateDir, directory: rehearsalRoot, candidate: { image: candidate.image, registryMode: rehearsalRegistryMode(candidate) },
+    previous: baseline.state === "read" && baseline.previous
+      ? { image: baseline.previous.image, registryMode: rehearsalRegistryMode(baseline.previous) } : null,
+    deadline: Math.min(performance.now() + 420_000, bootstrap ? Infinity : adapterActionStarted + hostActionDeadlineMs() - 5_000),
+    command: commandResult,
+  }).finally(() => fs.rmSync(rehearsalRoot, { recursive: true, force: true }));
+  localChecks.storage = rehearsal.storage;
+  localChecks.board = rehearsal.board;
+  localChecks.timing = rehearsal.timing;
+  localChecks.rehearsal = { attempts: rehearsal.attempts, copyCpuSeconds: rehearsal.copyCpuSeconds };
+  const failure = [rehearsal.storage, rehearsal.board, rehearsal.timing].find(check => check?.ok === false);
+  return {
+    artifactPerformance, localChecks, ok: !failure,
+    ...(failure ? { detail: failure.detail ?? "local candidate rehearsal failed" } : {}),
+    ...(rehearsal.retryable ? { retry: retryCandidate("candidate-rehearsal") } : {}),
+  };
+}
+
 async function verify(
   candidate: ViewerReleaseIdentity,
   endpoint: string,
@@ -959,12 +1194,14 @@ async function verify(
     healthProbeCapability?: string;
     healthProbeAdmissions?: McpHealthProbeAdmissionConsumer;
     reportPhase?: (phase: string) => void;
+    bootstrap?: boolean;
   } = {},
 ): Promise<ViewerHealthEvidence> {
   const viewer = await verifyViewer(candidate, endpoint, options.expectedAssetsEndpoint, options.reportPhase);
-  if (!viewer.ok) return viewer;
+  if (!viewer.ok) return { ...viewer, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail: viewer.detail } } };
   if (!candidate.mcpRuntime || candidate.mcpRuntime.source !== "managed") {
-    return { ...viewer, ok: false, detail: "candidate MCP runtime identity is missing" };
+    const detail = "candidate MCP runtime identity is missing";
+    return { ...viewer, ok: false, detail, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail } } };
   }
   const promoted = options.expectedAssetsEndpoint !== undefined;
   const probeTarget = promoted
@@ -987,16 +1224,29 @@ async function verify(
     try { fs.fsyncSync(state); } finally { fs.closeSync(state); }
   }
   if (!mcpRuntime.ok) {
-    return { ...viewer, mcpRuntime, ok: false, detail: mcpRuntime.detail ?? "MCP runtime health gate failed" };
+    const detail = mcpRuntime.detail ?? "MCP runtime health gate failed";
+    return { ...viewer, mcpRuntime, ok: false, detail, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail } } };
   }
   /* The promoted check reads the release that is already serving; the host
      rehearsal belongs to the candidate, before anything is switched. */
-  if (promoted) return { ...viewer, mcpRuntime, ok: true };
+  if (promoted) {
+    const handoff = candidate.artifactEvidence === true ? await verifyCandidateHandoff(candidate) : null;
+    return { ...viewer, mcpRuntime, ok: handoff?.ok !== false,
+      ...(handoff ? { localChecks: { handoff } } : {}),
+      ...(handoff?.ok === false ? { detail: handoff.detail } : {}),
+    };
+  }
   const runtimeHost = await rehearseCandidateRuntimeHost(candidate, options.reportPhase);
   if (runtimeHost.ok) options.reportPhase?.("rehearsing candidate pipeline provisioning");
   const provisioning = runtimeHost.ok ? await rehearseCandidateProvisioning(candidate).catch(() => ({ ok: false })) : null;
-  if (provisioning?.ok === false) return { ...viewer, mcpRuntime, runtimeHost, provisioning, ok: false,
-    detail: "candidate provisioning rehearsal did not verify a cold dependency receipt" };
+  if (provisioning?.ok === false) {
+    const detail = "candidate provisioning rehearsal did not verify a cold dependency receipt";
+    return { ...viewer, mcpRuntime, runtimeHost, provisioning, ok: false, detail, localChecks: { readiness: { ok: false, detail } } };
+  }
+  if (runtimeHost.ok && candidate.artifactEvidence === true) {
+    return { ...viewer, mcpRuntime, runtimeHost, ...(provisioning ? { provisioning } : {}),
+      ...await verifyArtifactCandidate(candidate, options.bootstrap ?? false, options.reportPhase) };
+  }
   const performance = runtimeHost.ok ? await measureCandidatePerformance(candidate, options.reportPhase) : null;
   const verdict = candidateRehearsalVerdict(runtimeHost, performance);
   return {
@@ -1005,6 +1255,9 @@ async function verify(
     runtimeHost,
     ...(provisioning ? { provisioning } : {}),
     ...(performance ? { performance } : {}),
+    ...(candidate.artifactEvidence === false ? { artifactPerformance: { expected: false } as const } : {}),
+    ...(performance?.detail?.startsWith("local performance measurement inconclusive:") ? { retry: retryCandidate("candidate-rehearsal") } : {}),
+    localChecks: { readiness: { ok: runtimeHost.ok, ...(runtimeHost.detail ? { detail: runtimeHost.detail } : {}) } },
     ok: verdict.ok,
     ...(verdict.detail ? { detail: verdict.detail } : {}),
   };
@@ -1339,6 +1592,27 @@ async function priorRollbackMirrorSizes() {
   return sizes;
 }
 
+async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
+  const previous = readCurrentRelease();
+  if (!previous) throw new Error("the serving release identity is missing");
+  const image = await command(["docker", "image", "inspect", "--format", "{{.Id}}", previous.image], { timeoutMs: PROBE_TIMEOUT_MS })
+    .catch(() => "");
+  if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error("the serving image is unavailable");
+  const incumbent = await inspectRollbackIncumbent(previous);
+  if (!incumbent || previous.artifactEvidence === true) {
+    const snapshot = fs.readFileSync(composeConfigFile(previous.container), "utf8");
+    viewerComposeServiceFromConfig(snapshot);
+  }
+  const mirrors = Object.values(await priorRollbackMirrorSizes());
+  const measured = mirrors.reduce((total, size) => total + size, 0);
+  const needed = mirrors.length === Object.keys(CORE_ROLLBACK_MIRRORS).length ? measured : Math.max(MISSING_MIRROR_BYTES, measured);
+  const disk = fs.statfsSync(stateDir);
+  if (disk.bavail * disk.bsize < needed) throw new Error("there is insufficient state volume space for the rollback mirrors");
+  const current = readCurrentRelease();
+  if (!current || !releasesEqual(current, previous)) throw new Error("the serving release changed during preflight");
+  return previous;
+}
+
 async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
@@ -1543,11 +1817,27 @@ async function promoteTarget(
   candidate: ViewerReleaseIdentity,
   phase: (value: string) => void = () => {},
 ): Promise<ViewerMcpRuntimePublicationEvidence> {
+  // This runs before the journal can fence or switch, including recovery from
+  // a journal already at "promoting".
+  await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
+  let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
+  if (candidate.artifactEvidence === true && !handoff) {
+    if (current && releasesEqual(current, candidate)) throw new Error("live-work handoff census is missing after publication");
+    const census = current ? candidateHandoffCensus(handoffRows(current, { purpose: "census" }), processIdentityStatus) : {};
+    handoff = { revision: candidate.revision, census, fenced: false };
+    writeDurableJson(handoffFile(candidate.container), handoff);
+  }
   phase("fencing the current SQLite release");
   const fence = current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
+  if (handoff && !handoff.fenced) {
+    const census = current ? candidateHandoffAtFence(
+      handoff.census, handoffRows(current, { purpose: "census", includeCold: Object.keys(handoff.census) }), processIdentityStatus,
+    ) : handoff.census;
+    writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
+  }
   const { publication } = switchTarget(candidate, "activate", undefined, fence, phase);
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
@@ -1670,7 +1960,7 @@ export async function runBootstrapRelease(
     buildCandidate,
     startCandidate,
     verifyCandidate: (candidate, healthProbeCapability, healthProbeAdmissions) =>
-      verify(candidate, candidate.endpoint, { healthProbeCapability, healthProbeAdmissions }),
+      verify(candidate, candidate.endpoint, { healthProbeCapability, healthProbeAdmissions, bootstrap: true }),
     publishTarget: async (candidate) => {
       await promoteTarget(candidate);
     },
@@ -1708,14 +1998,28 @@ async function main(): Promise<unknown> {
   adapterAction = String(action ?? "unknown");
   adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
-  reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
-  recoverInterruptedReleaseSwitch();
+  if (action !== "resolve-revision") {
+    reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
+    recoverInterruptedReleaseSwitch();
+  }
   if (action === "bootstrap-release") return runBootstrapRelease(input);
   const healthProbeCapability = typeof input.healthProbeCapability === "string"
     ? input.healthProbeCapability
     : undefined;
-  if (action === "resolve-revision") return { revision: await resolveRevision(String(input.revision ?? "")) };
-  if (action === "build-candidate") return buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? ""));
+  if (action === "resolve-revision") {
+    try { return { revision: await resolveRevision(String(input.trackedRevision ?? input.revision ?? ""), input.trackedRevision !== undefined) }; }
+    catch (error) {
+      if (error instanceof DeploymentRevisionRefused) return { revisionRefused: error.message };
+      throw error;
+    }
+  }
+  if (action === "build-candidate") {
+    try { return await buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? "")); }
+    catch (error) {
+      if (!(error instanceof CandidateBuildRefusal)) throw error;
+      return { buildRefused: error.message, retry: error.retry };
+    }
+  }
   if (action === "start-candidate") { await startCandidate(release(input.candidate)); return {}; }
   if (action === "current-release") {
     const current = readCurrentRelease();
@@ -1758,7 +2062,7 @@ async function main(): Promise<unknown> {
         reportPhase: (phase) => reportAdapterPhase(action, phase),
         ...(admissions ? { healthProbeCapability: admissions.issue(), healthProbeAdmissions: admissions } : {}),
       });
-      if (health.ok || !health.processReady) return health;
+      if (health.ok || !health.processReady || health.localChecks?.handoff?.ok === false) return health;
       reportAdapterPhase(action, "waiting for promoted MCP readiness");
       await Bun.sleep(1_000);
     }

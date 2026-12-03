@@ -5,6 +5,7 @@ import { CardStatusBadge } from "@/components/CardStatusBadge";
 
 import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { BoardTimeline } from "@/components/kanban/BoardTimeline";
+import { seatKey } from "@/lib/seatWords";
 import { resolvedTimelineMembers } from "@/lib/board/taskTimelineMembers";
 import { useBoardTimeline } from "@/components/kanban/boardTimelineStore";
 import { ArrowDown, ArrowLeftRight, ArrowRight, ArrowUp, Ban, Check, CircleCheck, EyeOff, Inbox, MessageSquare, Plus, TriangleAlert, UserRoundCheck } from "lucide-react";
@@ -88,8 +89,9 @@ import { usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./
  */
 
 const CARD = "flex w-full min-h-14 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-/* A card with a Dismiss or an Undo beside its body: the frame holds both, so
-   the card's own button and the control never overlap (#699). */
+/* A card with a Dismiss beside its body, or an Undo or review button under it:
+   the frame holds both, so the card's own button and the control never overlap
+   (#699). */
 const FRAME = "flex w-full min-w-0 items-stretch rounded-[12px] bg-card shadow-1";
 const BODY = "flex min-h-14 min-w-0 flex-1 flex-col gap-1.5 rounded-[12px] py-2.5 pl-3 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
 const QUIET = "bg-quiet shadow-none ring-1 ring-inset ring-border";
@@ -613,12 +615,15 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   );
   const quiet = item.kind === "task" && item.finished && !item.need;
   const tone = `${quiet ? QUIET : ""} ${item.edge ? EDGE[item.edge] : ""}${remote ? " remote-surface" : ""}`;
-  const aside = onDismiss || onUndo;
+  /* Dismiss is a narrow icon column beside the face. Undo is a word, so it
+     takes its own row under the face and never reserves width from the lines
+     above it. */
+  const undoRow = !onDismiss && onUndo ? onUndo : null;
   /* The task's prototype review has its own button under the face, so the
      card's one tap still opens the task and the review is one tap away. */
   const review = usePrototypeButton(item.kind === "task" ? card.task ?? null : null);
-  const framed = Boolean(aside || review || answerRow);
-  const className = framed ? `${BODY}${aside ? "" : " pr-3"}${review ? " pb-1" : ""}` : `${CARD} ${tone}`;
+  const framed = Boolean(onDismiss || undoRow || review || answerRow);
+  const className = framed ? `${BODY}${onDismiss ? "" : " pr-3"}${review || undoRow ? " pb-1" : ""}` : `${CARD} ${tone}`;
   /* The phone draws no borders, so the remote card's tinted line joins the
      shadows its colour edge and its lift already write. */
   const faceStyle = framed ? undefined : remote
@@ -647,8 +652,8 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
     <>
     <Pressable onLongPress={onLongPress} lift={lift} waits={item.reasons.length > 0 || item.waitsOnPrototype}>
       {framed ? (
-        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow ? "flex-col" : ""} ${tone}`} style={colour}>
-          {aside ? <div className="flex w-full min-w-0 items-stretch">{face}{onDismiss ? (
+        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow || undoRow ? "flex-col" : ""} ${tone}`} style={colour}>
+          {onDismiss ? <div className="flex w-full min-w-0 items-stretch">{face}
             <button
               type="button"
               data-phone-card-dismiss={item.key}
@@ -659,17 +664,20 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
             >
               <Check className="h-[18px] w-[18px]" aria-hidden />
             </button>
-          ) : (
-            <button
-              type="button"
-              data-phone-card-undo={item.key}
-              aria-label={t("needs.undoAria", { title })}
-              className="inline-flex h-11 shrink-0 items-center self-end rounded-[12px] px-3 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-              onClick={onUndo ?? undefined}
-            >
-              {t("needs.undo")}
-            </button>
-          )}</div> : face}
+          </div> : face}
+          {undoRow ? (
+            <div data-phone-card-undo-row="" className="flex justify-end px-1 pb-1">
+              <button
+                type="button"
+                data-phone-card-undo={item.key}
+                aria-label={t("needs.undoAria", { title })}
+                className="inline-flex h-11 shrink-0 items-center rounded-[12px] px-3 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
+                onClick={undoRow}
+              >
+                {t("needs.undo")}
+              </button>
+            </div>
+          ) : null}
           {review && card.task ? (
             <div data-phone-card-review-row="" className="flex justify-end px-1 pb-1">
               <PhoneCardPrototypeButton task={card.task} title={title} review={review} />
@@ -728,7 +736,8 @@ function tabName(t: TFunction, column: PhoneColumn): string {
   ].filter(Boolean).join(", ");
 }
 
-function EmptyColumn({ column, columns, copy, onJump, onNewTask, onTellOrchestrator }: {
+function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTellOrchestrator }: {
+  project: string;
   column: PhoneColumn;
   columns: Record<TaskStatus, PhoneColumn>;
   copy?: MobileKanbanProps["emptyCopy"];
@@ -747,7 +756,7 @@ function EmptyColumn({ column, columns, copy, onJump, onNewTask, onTellOrchestra
   const action = column.status === "inbox" && onNewTask
     ? { label: t("mobile2.kanban.newTask"), run: onNewTask, icon: <Plus className="h-4 w-4" aria-hidden />, filled: false }
     : column.status === "assigned" && onTellOrchestrator
-      ? { label: t("mobile2.kanban.tellOrchestrator"), run: onTellOrchestrator, icon: <MessageSquare className="h-4 w-4" aria-hidden />, filled: true }
+      ? { label: t(seatKey(project, "mobile2.kanban.tellOrchestrator")), run: onTellOrchestrator, icon: <MessageSquare className="h-4 w-4" aria-hidden />, filled: true }
       : null;
   return (
     <div data-phone-kanban-empty={column.status} className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center">
@@ -1402,7 +1411,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               onScroll={(event) => writePlace(project, { offsets: { [status]: event.currentTarget.scrollTop } })}
             >
               {columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
-                <EmptyColumn column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
+                <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
               ) : (
                 <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
                   {column.pinned.map(cardOf)}

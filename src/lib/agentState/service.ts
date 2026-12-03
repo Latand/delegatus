@@ -16,7 +16,7 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { AGENT_STATE_POLICY, evaluateAgentState, fact, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
+import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
 import { AgentTranscriptCache, fileSignature, transcriptVersionMatches } from "./transcript";
 import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
   readAgentProjection, readAgentStateMetrics, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
@@ -34,6 +34,9 @@ export interface AgentStatePorts {
   release: string;
   backgroundWork?: typeof verifiedBackgroundWork;
   settleMemory?: (entry: AgentRegistryEntry, conversationId: string | null, turn: NativeTurn) => boolean;
+}
+function nativeBoundaryId(turn: NativeTurn | null): string | null {
+  return turn?.nativeId ?? (turn?.promptOrdinal != null ? `ordinal:${turn.promptOrdinal}` : null);
 }
 function snapshotFacts(file: RegistryFile, entry: AgentRegistryEntry) {
   const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
@@ -245,8 +248,12 @@ export class AgentStateService {
     const previous = readAgentProjection(registry, subjectId(entry));
     if (previous?.facts.revision === revision) this.cache.seed({ engine: entry.key.engine, path: entry.artifactPath ?? "", revision: artifactRevision(entry), anchor: entry.structuredHost!.agentStateNativePromptAnchor },
       { turn: previous.facts.turn, transcript: previous.facts.transcript });
-    const native = await this.cache.acquire({ engine: entry.key.engine, path: entry.artifactPath ?? "", revision: artifactRevision(entry),
-      localRef: entry.structuredHost!.activeTurnRef, observedAt: now(), anchor: entry.structuredHost!.agentStateNativePromptAnchor });
+    const input = { engine: entry.key.engine, path: entry.artifactPath ?? "", revision: artifactRevision(entry),
+      localRef: entry.structuredHost!.activeTurnRef, observedAt: now(), anchor: entry.structuredHost!.agentStateNativePromptAnchor };
+    const legacyConflictSignature = previous?.divergence === "native-open-memory-idle" && previous.nativeConflicts === undefined
+      && previous.facts.transcript.determined ? previous.facts.transcript.value.signature : undefined;
+    const legacyOpen = legacyConflictSignature ? this.cache.cachedOpen(input, legacyConflictSignature) : null;
+    const native = await this.cache.acquire(input);
     if (!allowed()) return null;
     const tailTerminal = native.tailTerminal;
     const codexLedger = entry.key.engine === "codex" && entry.status === "idle" && entry.structuredHost!.activeTurnRef === null
@@ -256,8 +263,12 @@ export class AgentStateService {
     const codexTranscriptCurrent = Boolean(codexLedger && native.transcript.determined
       && await transcriptVersionMatches(entry.artifactPath!, native.transcript.value.signature));
     if (!allowed()) return null;
+    const priorBackground = previous?.retainedBackground === null ? null : previous?.retainedBackground
+      ?? (previous?.facts.obligations.determined ? previous.facts.obligations.value.filter(value => value.startsWith("background:"))
+        .map(value => value.slice("background:".length)) : []);
     const background = entry.key.engine === "claude" && native.transcript.determined && source.artifactBound
-      ? await (this.ports.backgroundWork ?? verifiedBackgroundWork)(entry.artifactPath!, now()) : null;
+      ? await (this.ports.backgroundWork ?? verifiedBackgroundWork)(entry.artifactPath!, now(),
+        previous && priorBackground?.length ? { names: priorBackground, observedAt: previous.facts.obligations.evidence.observedAt } : undefined) : null;
     if (!allowed()) return null;
     if (entry.key.engine === "claude" && native.transcript.determined) {
       try {
@@ -307,8 +318,7 @@ export class AgentStateService {
         ? native.turn.value.nativeId === memory.nativeTurnId
         : (entry.key.engine === "copilot" || entry.key.engine === "antigravity") ? native.turn.value.promptOrdinal === memory.promptOrdinal : true);
       const provisional = memory.activeTurnRef !== null && entry.key.engine !== "codex" && !nativeOpening;
-      turn = fact({ state: memory.activeTurnRef ? "open" : "closed", nativeId: entry.key.engine === "codex" ? memory.activeTurnRef : memory.nativeTurnId ?? null,
-        localRef: memory.activeTurnRef, opening: provisional ? "accepted" : nativeOpening && native.turn.determined ? native.turn.value.opening : null,
+      turn = fact({ ...hostMemoryTurn(memory.activeTurnRef), nativeId: entry.key.engine === "codex" ? memory.activeTurnRef : memory.nativeTurnId ?? null, opening: provisional ? "accepted" : nativeOpening && native.turn.determined ? native.turn.value.opening : null,
         closing: memory.activeTurnRef ? null : "host-terminal", at: memory.activeTurnRef ? startedAt : native.turn.determined ? native.turn.value.at : null, tools: 0 },
         { ...ev("host-memory", `seq:${memory.eventCursor}`), ...(provisional ? { validUntil: startedAt + AGENT_STATE_POLICY.startupGraceMs } : {}) });
     }
@@ -362,16 +372,18 @@ export class AgentStateService {
       && previous.facts.obligations.determined
       && previous.facts.obligations.evidence.ref === `background-ledger:${native.transcript.value.signature}`
       ? previous.facts.obligations.value.filter(value => value.startsWith("background:")) : null;
-    const backgroundKnown = entry.key.engine !== "claude" || background?.state === "read" || cachedBackground !== null;
+    const backgroundKnown = entry.key.engine !== "claude" || (priorBackground !== null && (background?.state === "read" || cachedBackground !== null));
     const backgroundObligations = background?.state === "read" ? background.names.map(name => `background:${name}`) : cachedBackground ?? [];
     const activityTurn = turn.evidence.source === "operation-ledger" ? turn : native.turn;
+    const transcript = source.artifactBound ? native.transcript : unknown("artifact-generation binding unverified", ev("registry-cache", "binding"));
     const facts: AgentFacts = { subject: subjectId(entry), engine: entry.key.engine, revision, process: processFact, owner, turn,
       attention: attentionUnverified || entry.structuredHost!.attentionVerified === false || attention.length > 16 || attention.some(ref => ref.length > 128) ? unknown("attention evidence missing", ev("registry-cache", "attention"))
         : fact(attention.slice(0, 32), ev(memory ? "host-memory" : "registry-cache", "attention", Boolean(memory))),
       activity: activityTurn.determined ? fact({ tools: activityTurn.value.tools,
         flags: blockingHostActivityFlags(entry.structuredHost!.activeFlags).slice(0, 16).map(flag => flag.slice(0, 64)),
         providerRetry: activityTurn.value.state === "open" && Boolean(entry.structuredHost!.providerRetry) }, ev(memory ? "host-memory" : "registry-cache", "activity"))
-      : unknown("native activity boundary unavailable", ev("native-transcript", "activity")), transcript: native.transcript, obligations: !backgroundKnown
+      : unknown("native activity boundary unavailable", ev("native-transcript", "activity")),
+      transcript, obligations: !backgroundKnown
         ? unknown("background work coverage unavailable", ev("operation-ledger", "background-work"))
         : !source.obligationsComplete || source.obligations.length + backgroundObligations.length > 32 ? unknown("obligation coverage truncated", ev("operation-ledger", "obligations"))
         : fact([...source.obligations, ...backgroundObligations], ev("operation-ledger",
@@ -384,8 +396,31 @@ export class AgentStateService {
     const rss = this.rssSamples.get(facts.subject);
     const measuredRss = rss && observedAt >= rss.at && observedAt - rss.at < AGENT_STATE_INTERVAL_MS ? rss : null;
     const projection: AgentProjection = { version: 1, subject: facts.subject, entryKey: sessionKeyId(entry.key), conversationId: source.conversationId,
+      ...(memory && { observedEventCursor: memory.eventCursor }),
       facts, verdict: evaluateAgentState(facts, observedAt), revision: 0, pendingPublication: false, publishable: source.conversationCurrent && facts.process.determined && facts.owner.determined && facts.turn.determined, divergence,
       divergenceKey: divergence ? digest([facts.subject, revision, source.conversationRevision, native.transcript.determined ? native.transcript.value.signature : "unknown"]) : previous?.divergenceKey ?? null, rssBytes: measuredRss?.bytes ?? null, ...(measuredRss ? { rssCapturedAt: measuredRss.at } : {}) };
+    if (previous?.nativeConflicts === null) projection.nativeConflicts = null;
+    else if (legacyConflictSignature || idleMemoryNativeOpen || previous?.nativeConflicts?.length) {
+      const conflicts = new Set(previous?.nativeConflicts);
+      const boundary = native.turn.determined ? native.turn.value : null;
+      const id = nativeBoundaryId(boundary);
+      // A legacy conflict did not store the open id. Recover it only from
+      // the same transcript version, even if a newer version is now closed.
+      const sameVersion = native.transcript.determined && native.transcript.value.signature === legacyConflictSignature;
+      const previousId = nativeBoundaryId(legacyOpen ?? (sameVersion && boundary?.state === "open" ? boundary : null));
+      if (previousId) conflicts.add(previousId);
+      if (source.artifactBound && boundary?.state === "closed" && id) conflicts.delete(id);
+      if (idleMemoryNativeOpen && id) conflicts.add(id);
+      if ((legacyConflictSignature && !previousId) || (idleMemoryNativeOpen && !id)
+        || Buffer.byteLength(JSON.stringify([...conflicts])) > 1024) projection.nativeConflicts = null;
+      else if (conflicts.size) projection.nativeConflicts = [...conflicts];
+    }
+    if (entry.key.engine === "claude" && !facts.obligations.determined) {
+      const names = priorBackground === null ? null : background?.state === "read" ? background.names : priorBackground;
+      if (names === null || names.length > 32 || names.some(name => name.length > 245)
+        || Buffer.byteLength(JSON.stringify(names)) > 2048) projection.retainedBackground = null;
+      else if (names.length) projection.retainedBackground = names;
+    }
     const eventId = `${String(observedAt).padStart(14, "0")}:${digest([facts.subject, revision, native.transcript.determined ? native.transcript.value.signature : "unknown", projection.verdict.state, divergence]).slice(0, 40)}`;
     const guard = () => {
       if (!allowed() || this.ports.process(process) !== processStatus) return false;
@@ -411,7 +446,7 @@ export class AgentStateService {
     };
     const committed = await registry.deliveryWriteOrBusy({ label: "agent-state.reconcile" }, () => {
       const committed = commitAgentObservation(registry,
-      { entry, conversationRevision: source.conversationRevision, projection, repair, repairConversation,
+      { entry, conversationRevision: source.conversationRevision, previousRevision: previous?.revision, projection, repair, repairConversation,
         journal: { version: 1, id: eventId, subject: facts.subject, at: observedAt, from: null, to: projection.verdict.state,
           reason: divergence ?? projection.verdict.reason, divergence, writer: this.writer, release: this.ports.release,
           evidence: [facts.process.evidence, facts.owner.evidence, facts.turn.evidence,

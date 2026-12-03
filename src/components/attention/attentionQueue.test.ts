@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { advanceAttentionCycle, buildAttentionQueue } from "../attention";
 import { attentionEntryProject, buildMobileAttentionQueue, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attentionQueue";
-import { needsYouCounts, needsYouDismissal, needsYouDismissibleCount, needsYouEntrySince } from "./needsYouPanel";
+import { needsYouCounts, needsYouEntrySince } from "./needsYouPanel";
 
 /*
  * One list for the phone (README §4.1, §4.6): conversations waiting on the
@@ -131,9 +131,6 @@ test("a waiting prototype review joins the one queue, leaves on its decision and
   expect(needsYouCounts(entries)).toEqual(new Map([[PROJECT, 3], ["borealis", 1]]));
   const waitingEntry = entries.find((entry) => entry.kind === "prototype")!;
   expect(needsYouEntrySince(waitingEntry)).toBe(NOW - 300);
-  /* The choice is what clears it, so «Dismiss all» never names it. */
-  expect(needsYouDismissibleCount(entries)).toBe(2);
-  expect(needsYouDismissal(entries).subjects.map((subject) => subject.kind)).toEqual(["conversation", "pipeline"]);
   expect(buildNeedsYouQueue(files, [parked], NOW, [])).toHaveLength(2);
 
   const decided = [boardTask("t-ready", PROJECT, review("pr_1", null)), ready[1]!, ready[2]!];

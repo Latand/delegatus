@@ -21,7 +21,11 @@ type Entry = z.infer<typeof entrySchema>;
 export interface CloneRoutePreference { relayId: string; targetId: string }
 export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
 export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
-  preferred?: CloneRoutePreference; privateChat?: boolean; methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+  preferred?: CloneRoutePreference; privateChat?: boolean;
+  methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+export function isCloneOwnerChat({ relay, chatId, privateChat }: CloneRoute): boolean {
+  return privateChat === true && relay.owner.namespace === "telegram" && relay.owner.id === chatId;
+}
 export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay" | "targetId">): string {
   return `clone:${targetId}:${clonePairingIdentity(relay)}`;
 }
@@ -66,6 +70,14 @@ export class CloneDirectory {
     return this.#authorityRelays.filter(relay => !relay.paused);
   }
   async refreshAuthoritySnapshot(): Promise<void> { await this.refreshAuthority(); }
+  async recordPublicationDescriptor(relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }): Promise<void> {
+    if (relay.origin !== this.ports.origin || relay.owner.namespace !== "telegram" || relay.paused) return;
+    await this.refreshAuthority();
+    await this.#capabilities.recordPublicationDescriptor(relay, startedAt, descriptor);
+  }
+  supportsPublicationKind(route: CloneRoute): boolean {
+    return isCloneOwnerChat(route) && this.#capabilities.supportsPublicationKind(route.relay);
+  }
   private persist() {
     const relays = this.relays();
     for (const [id, entry] of this.#entries) if (!relays.some(r => same(entry, r))) this.#entries.delete(id);
@@ -158,8 +170,15 @@ export class CloneDirectory {
     if (!chatId.startsWith("-")) {
       for (const relay of this.privateRelays(relays, chatId, preferred)) {
         const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
-        const target = snapshot?.supported ? snapshot.targets.find(t => t.active && (!preferred || preferred.targetId === t.target_id)
-          && relay.targets.some(s => s.id === t.target_id && s.enabled)) : undefined;
+        if (!snapshot?.supported) continue;
+        // Target refresh rewrites binding order. Use the lowest eligible ID.
+        let target: Snapshot["targets"][number] | undefined;
+        for (const binding of relay.targets) {
+          if (!binding.enabled || (preferred ? binding.id !== preferred.targetId : binding.answered_by !== "install")) continue;
+          if (!target || binding.id < target.target_id) {
+            target = snapshot.targets.find(t => t.target_id === binding.id && t.active) ?? target;
+          }
+        }
         if (target) return { relay, target, privateChat: true };
       }
       return null;
@@ -193,17 +212,19 @@ export class CloneDirectory {
       ...(preferred ? { preferred: { ...preferred } } : {}),
       ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
   }
-  confirmationSender(chatId: string): string | null {
-    const covered = this.coveredTarget(chatId, false);
+  confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
+    const covered = this.coveredTarget(chatId, false, preferred);
     if (covered) return cloneSenderIdentity({ relay: covered.relay, targetId: covered.target.target_id });
-    // A cold directory can bind an approval to the only configured sender.
+    if (!chatId.startsWith("-")) return null;
+    // A cold group lookup can bind an approval to the only configured sender.
     // The live route must still prove that sender covers the chat before dispatch.
     let sender: string | null = null;
-    const relays = this.relays();
-    for (const relay of chatId.startsWith("-") ? relays : this.privateRelays(relays, chatId)) for (const target of relay.targets) {
-      if (!target.enabled) continue;
-      if (sender) return null;
-      sender = cloneSenderIdentity({ relay, targetId: target.id });
+    for (const relay of this.relays()) {
+      for (const target of relay.targets) {
+        if (!target.enabled) continue;
+        if (sender) return null;
+        sender = cloneSenderIdentity({ relay, targetId: target.id });
+      }
     }
     return sender;
   }

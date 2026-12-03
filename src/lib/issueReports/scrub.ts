@@ -32,6 +32,37 @@ const REPORT_PATTERNS: readonly [IssueReportFindingClass, string, RegExp][] = [
   ["image", "an embedded image; review screenshot redaction", /!\[[^\]]*\]\(|<img\b/i],
 ];
 
+export type StoredReportHint = Pick<IssueReportFinding, "class" | "where" | "reading"> & { start: number; end: number };
+
+export function reportHintLocation(hint: IssueReportFinding | StoredReportHint): StoredReportHint {
+  const { start, end } = "span" in hint ? hint.span : hint;
+  return { class: hint.class, where: hint.where, reading: hint.reading, start, end };
+}
+
+export function restoreReportHints(report: { title: string; body: string }, hints: StoredReportHint[]): IssueReportFinding[] {
+  const readings = new Map<string, { text: string; line: Uint32Array }>();
+  return hints.map(hint => {
+    const key = hint.where + "/" + hint.reading;
+    let reading = readings.get(key);
+    if (!reading) {
+      const field = report[hint.where];
+      const text = hint.reading === "decoded" ? canonicalSensitiveText(field).text.normalize("NFKC") : field;
+      const line = new Uint32Array(text.length + 1);
+      line[0] = 1;
+      for (let i = 0; i < text.length; i++) line[i + 1] = line[i] + Number(text[i] === "\n");
+      reading = { text, line };
+      readings.set(key, reading);
+    }
+    const text = reading.text.slice(hint.start, hint.end);
+    const first = reading.line[hint.start], last = reading.line[hint.end];
+    const lines = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+    const label = hint.class === "quote" ? (text.trimStart().startsWith(">") ? "a quoted block" : "a quotation")
+      : hint.class === "image" ? "an embedded image; review screenshot redaction"
+      : STATIC_LABELS[hint.class as StaticFindingClass] ?? privateClassLabel(hint.class as PrivateClass);
+    return { class: hint.class, where: hint.where, reading: hint.reading, label, lines, span: { start: hint.start, end: hint.end, text } };
+  });
+}
+
 function findingsIn(where: "title" | "body", text: string, deny: PublicDenyList): IssueReportFinding[] {
   const canonical = canonicalSensitiveText(text).text.normalize("NFKC");
   const readings: [IssueReportFinding["reading"], string][] = [["written", text]];

@@ -105,6 +105,7 @@ const feedDependencies = {
 };
 
 const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH, UNBOUND_STATUS_RETRY_MS } = await import("./OrchestratorPanel");
+const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
 const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("./useSeatFile");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
@@ -2207,6 +2208,82 @@ test("the kanban seat's inline header draws the predecessor link as a glyph, wit
   const docked = dock.querySelector("[data-orchestrator-predecessor]") as HTMLAnchorElement;
   expect(docked.textContent).toBe(label);
   expect(docked.getAttribute("aria-label")).toBeNull();
+});
+
+test("the dock names and draws Legatus's own seat as Legatus, and a project's seat as its orchestrator", async () => {
+  const dock = mountDock([]);
+  const read = () => {
+    const header = dock.host.querySelector('[data-seat-head="dock"]')!;
+    return {
+      role: dock.host.querySelector('[data-role-host="dock"]')!.getAttribute("data-role"),
+      mark: header.querySelector("[data-role-mark]")!.getAttribute("data-role-mark"),
+      /* The frame mark's emblem: Legatus's own columns, never the role-less agent's Bot. */
+      emblem: [...header.querySelector("[data-role-mark] svg")!.classList].find((name) => name !== "lucide" && name.startsWith("lucide-")),
+      avatar: header.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar"),
+      title: header.querySelector(".font-semibold")!.textContent,
+      /* The line under the title: the project's name, which for Legatus is the title again. */
+      subtitle: header.querySelector(".font-semibold")!.parentElement!.querySelector(".text-caption")?.textContent ?? null,
+      /* The header keeps its fixed height whether it carries one line or two. */
+      height: header.classList.contains("h-11"),
+    };
+  };
+  dock.open("legatus:install-1");
+  await settle();
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-shield", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
+  dock.open("atlas");
+  await settle();
+  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", emblem: "lucide-waypoints", avatar: "orchestrator", title: "Orchestrator", subtitle: "atlas", height: true });
+});
+
+test("the Legatus seat wears its own title and mark, draws its lines under the header and its column, and «Needs you» pressed anywhere opens that column", async () => {
+  resetDecisionSurfacesForTests();
+  incumbentStatus = incumbent();
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const columns: string[] = [];
+  const legatus = {
+    belowHeader: <p data-test-legatus-lines="">state, gauge, disclosure</p>,
+    column: (tab: string) => { columns.push(tab); return <div data-test-legatus-column={tab} />; },
+    count: 4,
+    workersFact: <span data-test-legatus-workers="">workers 14 / 30</span>,
+  };
+  /* A press before the seat is drawn: the column opens when it is. */
+  requestLegatusNeeds();
+  const host = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.append(host as never);
+  const root = createRoot(host);
+  roots.add(root);
+  flushSync(() => root.render(
+    <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
+  ));
+  await settle();
+  flushSync(() => undefined);
+  const head = host.querySelector("[data-seat-head]")!;
+  expect(head.querySelector(".seat-title strong")!.textContent).toBe("Legatus");
+  expect(head.querySelector(".seat-title .proj")).toBeNull();
+  /* Its mark is Legatus's own costume and frame role, never the orchestrator's headset (slice 14a). */
+  expect(head.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+  expect(head.querySelector("[data-role-mark]")!.getAttribute("data-role-mark")).toBe("legatus");
+  expect(head.querySelector('[data-role-avatar="orchestrator"]')).toBeNull();
+  expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
+  /* The header's facts row counts the machine's workers in the project limit chip's place. */
+  expect(head.querySelector("[data-orchestrator-identity] [data-test-legatus-workers]")).not.toBeNull();
+  expect(head.querySelector("[data-worker-limit-chip]")).toBeNull();
+  /* Four forms wait across projects, and the seat's word is still its own turn's: the column counts the forms. */
+  expect(head.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("needs-you");
+  /* The pending press opened the column on «Needs you», once. Too narrow to stand
+     beside the chat, it takes the chat's whole place, and the composer goes with the chat. */
+  expect(host.querySelector('[data-legatus-column-alone] [data-test-legatus-column="decisions"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).toBeNull();
+  expect(host.querySelector("[data-decision-strip]")).toBeNull();
+
+  /* Closed again, the strip says the header's count; a new press reopens the column. */
+  await act(async () => { (host.querySelector("[data-report-log-toggle]") as HTMLButtonElement).click(); });
+  expect(host.querySelector("[data-test-legatus-column]")).toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).not.toBeNull();
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("4");
+  await act(async () => { requestLegatusNeeds(); await settle(); });
+  expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();
+  resetDecisionSurfacesForTests();
 });
 
 test("a panel handed its host's seat read shows that seat and never polls the seat route itself (#1695 kanban seat)", async () => {

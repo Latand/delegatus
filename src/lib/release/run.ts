@@ -4,7 +4,7 @@ import type { CreatePipelineRequest } from "@/lib/pipelines/types";
 import type { ReleaseInput } from "./policy";
 import { releaseGapStart, releaseState } from "./policy";
 import { releasePublishStages, releaseStages } from "./stages";
-import { mutateReleaseProject, readReleaseProject, type ReleaseRun, type ReleaseProject } from "./store";
+import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, RELEASE_VERSION_REVERTED, type ReleaseRun, type ReleaseProject } from "./store";
 import type { ReleaseSetting } from "./settings";
 
 export interface ReleasePorts {
@@ -27,6 +27,9 @@ export interface ReleaseController {
 export class ReleaseValidationRefusal extends Error {
   constructor(readonly digest: string, reason: string) { super(reason); }
 }
+export class ReleaseForgeUnavailable extends Error {
+  constructor(cause: unknown) { super("release: forge evidence unavailable", { cause }); }
+}
 const NOT_APPLICABLE = "release: not applicable (origin/main has no root package.json)";
 function retireInapplicableBlocker(project: string) {
   mutateReleaseProject(project, current => current.blocked ? { ...current, blocked: null } : current);
@@ -36,7 +39,10 @@ const globalLocks = globalThis as typeof globalThis & { [lockKey]?: Map<string, 
 function serialized(project: string, work: () => Promise<string | null>): Promise<string | null> {
   const locks = globalLocks[lockKey] ??= new Map();
   const held = locks.get(project); if (held) return held;
-  const next = work().finally(() => { if (locks.get(project) === next) locks.delete(project); });
+  const next = work().catch(error => {
+    if (error instanceof ReleaseForgeUnavailable) return error.message;
+    throw error;
+  }).finally(() => { if (locks.get(project) === next) locks.delete(project); });
   locks.set(project, next); return next;
 }
 /** Records the exact create payload before dispatch. The engine owns its durable replay key. */
@@ -61,8 +67,20 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
   const candidate = observed.recovery;
   const releasePrMerged = !!candidate && candidate.commit === run.request.baseRef
     && candidate.cut === run.cut
-    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(`PR ${candidate.pr}`));
-  if (run.trigger === "recovery" || run.phase === "publish" && !observed.policy.registryHasTag) {
+    // Older standalone recovery requests did not save a preparation ID.
+    && (!run.releasePipelineId || observed.recoveryForPipeline === run.releasePipelineId)
+    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(` for release PR ${candidate.pr}.`));
+  if (run.phase === "publish") {
+    // A tag may arrive between handoff and admission or while recovering a
+    // saved publisher request. Reconciliation owns settlement once npm agrees.
+    if (observed.policy.lastTag.name !== run.lastTag) {
+      return "release: release-in-flight";
+    }
+    if (observed.policy.mainVersion === observed.policy.lastTag.version) {
+      // Another controller may have admitted this request during observation.
+      if (ports.lookup?.(run.key)) return "release: release-in-flight";
+      return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
+    }
     if (!releasePrMerged) {
       return settle(project, ports, run, "failed", "release-recovery-evidence-changed") ? "release: recovery-candidate-changed" : null;
     }
@@ -113,8 +131,8 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
         || lookup(live.key)) return current;
       retired = true;
       // Keep the pending request; the next launch selects a current cut through all gates.
-      return { ...current, live: null, blocked: null,
-        history: [...current.history, { ...live, outcome: "refused" as const, at: ports.now(), reason: error.message }].slice(-10) };
+      return appendReleaseOutcome({ ...current, live: null, blocked: null },
+        { ...live, outcome: "refused", at: ports.now(), reason: error.message });
     });
     return retired ? "release: refused" : null;
   }
@@ -129,9 +147,9 @@ function settle(project: string, ports: ReleasePorts, run: ReleaseRun, outcome: 
     if (current.live?.key !== run.key || current.live.cut !== run.cut
       || current.live.taskId !== run.taskId || current.live.pipelineId !== run.pipelineId) return current;
     settled = true;
-    return { ...current, live: null, blocked: null,
-      request: current.request?.at === run.requestedAt ? null : current.request,
-      history: [...current.history, { ...current.live, outcome, at: ports.now(), ...(reason ? { reason } : {}) }].slice(-10) };
+    return appendReleaseOutcome({ ...current, live: null, blocked: null,
+      request: current.request?.at === run.requestedAt ? null : current.request },
+      { ...current.live, outcome, at: ports.now(), ...(reason ? { reason } : {}) });
   });
   return settled;
 }
@@ -160,49 +178,40 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
     }
   }
 
-  const lane = run.pipelineId ? ports.pipeline(run.pipelineId) : null;
+  const pipelineId = run.pipelineId;
+  let lane = pipelineId ? ports.pipeline(pipelineId) : null;
   if (lane?.state === "completed" && run.phase !== "publish" && !lane.mergeActive
     && (lane.mergeCancelled || lane.mergeStopReason)) {
     const reason = lane.mergeCancelled ? "release-merge-cancelled" : `release-merge-stopped: ${lane.mergeStopReason}`;
     return settle(project, ports, run, "failed", reason) ? `release: ${reason}` : null;
   }
-  // A watcher receipt only says GitHub merged something. It needs the
-  // observer's PR-content proof before publication can be admitted.
-  let landing = lane?.state === "completed" && lane.merged && lane.mergeBy !== "outside"
-    ? { commit: lane.mergeCommit, pr: lane.pr } : null;
-  if (!landing && lane?.state === "completed" && !lane.mergeActive && run.phase !== "publish"
+  // A separate publication can cover a completed preparation before its handoff.
+  if (pipelineId && lane?.state === "completed" && !lane.mergeActive && run.phase !== "publish" && ports.settings(project)?.enabled) {
+    const tag = await ports.supersedingTag(project, run);
+    lane = ports.pipeline(pipelineId);
+    if (lane?.state !== "completed" || lane.mergeActive || lane.mergeCancelled || lane.mergeStopReason) return null;
+    if (tag) return settle(project, ports, run, "superseded", `published-tag: ${tag}`) ? "release: superseded" : null;
+  }
+  // Every handoff needs fresh forge evidence for the preparation and cut.
+  if (lane?.state === "completed" && !lane.mergeActive && run.phase !== "publish"
     && run.request && ports.settings(project)?.enabled) {
     const observed = await ports.observe(project, run.cut);
     const proof = observed?.recovery;
-    if (observed?.recoveryForPipeline === run.pipelineId && proof?.cut === run.cut) {
+    if (observed && observed.recoveryForPipeline === run.pipelineId && proof?.cut === run.cut) {
       const current = ports.pipeline(run.pipelineId!);
       if (current?.state === "completed" && !current.mergeActive && !current.mergeCancelled && !current.mergeStopReason) {
-        landing = proof;
+        if (observed.policy.mainVersion === observed.policy.lastTag.version) {
+          if (observed.policy.lastTag.name !== run.lastTag || !ports.settings(project)?.enabled) return null;
+          return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
+        }
+        return handoff(project, ports, run, proof, current);
       }
     }
-  }
-  if (landing && run.phase !== "publish") {
-    const { commit, pr } = landing;
-    if (!commit || !/^[a-f0-9]{40}$/.test(commit) || !pr || !run.request) return "release: merge receipt incomplete";
-    const setting = ports.settings(project);
-    if (!setting?.enabled) return null;
-    const request: CreatePipelineRequest = { ...run.request, task: `${run.request.task}: публікація`, baseRef: commit, finishesTask: true,
-      stages: releasePublishStages({ cut: run.cut, lastTag: run.lastTag, changes: [], commit, pr,
-        askBeforePublish: setting.askBeforePublish,
-        approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
-    const claim = run;
-    const transitioned = mutateReleaseProject(project, current => current.live?.key === claim.key && current.live.cut === claim.cut
-      && current.live.taskId === claim.taskId && current.live.pipelineId === claim.pipelineId && current.live.phase !== "publish"
-      ? { ...current, live: { ...current.live, key: `${claim.key}:publish`, phase: "publish", releasePipelineId: claim.pipelineId!, pipelineId: null, request,
-          trigger: lane?.merged && lane.mergeBy !== "outside" ? claim.trigger : "recovery" } } : current);
-    if (transitioned.live?.key !== `${claim.key}:publish`) return null;
-    return admit(project, ports);
   }
   const outcome = lane?.state === "completed" && run.phase === "publish" ? "published"
     : lane?.state === "closed" ? lane.declined ? "declined" : "failed" : null;
   if (outcome) return settle(project, ports, run, outcome) ? `release: ${outcome}` : null;
-  // Once a creation receipt binds the run, only the pipeline lifecycle can settle it.
-  // A done task or a manually pushed tag may predate the pipeline's verification/merge.
+  // A bound run still needs its pipeline lifecycle. Task completion cannot prove it.
   if (run.pipelineId) return lane ? null : "release: pipeline unreadable";
   if (run.phase !== "publish" && run.taskId && ports.taskDone(project, run.taskId)) {
     return settle(project, ports, run, "completed", "task-done") ? "release: completed" : null;
@@ -217,6 +226,25 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   if (run.phase !== "publish" && run.taskId && ports.taskDone(project, run.taskId)) {
     return settle(project, ports, run, "completed", "task-done") ? "release: completed" : null;
   }
+  return admit(project, ports);
+}
+async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, proof: { commit: string; pr: number },
+  lane: NonNullable<ReturnType<ReleasePorts["pipeline"]>>): Promise<string | null> {
+  const { commit, pr } = proof;
+  if (!/^[a-f0-9]{40}$/.test(commit) || !Number.isSafeInteger(pr) || pr < 1 || !claim.request || !claim.pipelineId) return null;
+  const setting = ports.settings(project);
+  if (!setting?.enabled) return null;
+  const request: CreatePipelineRequest = { ...claim.request, task: `${claim.request.task}: публікація`, baseRef: commit, finishesTask: true,
+    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr,
+      askBeforePublish: setting.askBeforePublish,
+      approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
+  const fromEngine = lane.merged && lane.mergeBy === "auto-merge" && lane.mergeCommit === commit && lane.pr === pr;
+  const key = `${claim.key}:publish`;
+  const transitioned = mutateReleaseProject(project, current => current.live?.key === claim.key && current.live.cut === claim.cut
+    && current.live.taskId === claim.taskId && current.live.pipelineId === claim.pipelineId && current.live.phase !== "publish"
+    ? { ...current, live: { ...current.live, key, phase: "publish", releasePipelineId: claim.pipelineId!, pipelineId: null, request,
+        trigger: fromEngine ? claim.trigger : "recovery" } } : current);
+  if (transitioned.live?.key !== key) return null;
   return admit(project, ports);
 }
 export function productionReleaseController(ports: ReleasePorts): ReleaseController {
@@ -262,6 +290,7 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
             approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
         mutateReleaseProject(project, current => current.live ? current : { ...current, live: { key, cut: runCut,
           lastTag: observed.policy.lastTag.name, trigger: "recovery", phase: "publish", startedAt: now,
+          releasePipelineId: observed.recoveryForPipeline,
           requestedAt: row.request?.at ?? null, taskId: null, pipelineId: null, request } });
         return admit(project, ports);
       }

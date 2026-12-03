@@ -16,6 +16,8 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
+import { AuthorBadge, decisionAuthor } from "./AuthorBadge";
+import { useDecisionOrigin, type DecisionOrigin } from "./decisionOrigin";
 import type { DecisionAnswer } from "./useOperatorDecisions";
 
 /*
@@ -37,7 +39,23 @@ export const decisionClock = (at: string, locale: string) => new Intl.DateTimeFo
 
 function source(t: TFunction, decision: OperatorDecisionView): string {
   if (decision.nativeAssociationState) return t("decisions.fromNative");
+  if (decisionAuthor(decision) === "legatus") return t("decisions.fromLegatus");
   return decision.taskId === null ? t("decisions.fromSeat") : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+}
+
+/** The cross-project list's line above a form's title: its author badge and
+    where it comes from, «project · task». Absent outside that list. */
+function OriginLine({ decision, origin }: { decision: OperatorDecisionView; origin: DecisionOrigin }) {
+  const { t } = useLocale();
+  const author = decisionAuthor(decision);
+  const where = author === "legatus" ? null : origin.projectName(decision.project);
+  const task = decision.taskId === null ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+  return (
+    <span data-decision-origin={decision.project} className="flex min-w-0 items-center gap-1.5">
+      {author ? <AuthorBadge author={author} /> : null}
+      {where || task ? <span className="min-w-0 truncate text-label text-muted">{[where, task].filter(Boolean).join(" · ")}</span> : null}
+    </span>
+  );
 }
 
 /** The first frame of each variant, numbered; a press opens the review
@@ -102,14 +120,19 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
 /** A decision folded to its title: a press opens its form. */
 export function DecisionRow({ decision, onOpen }: { decision: OperatorDecisionView; onOpen: () => void }) {
   const { t } = useLocale();
+  const origin = useDecisionOrigin();
   const Mark = decision.questions?.length ? MessageCircleQuestionMark : GalleryHorizontalEnd;
-  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision)} onOpen={onOpen}>
+  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision)} onOpen={onOpen}
+    lead={origin ? <OriginLine decision={decision} origin={origin} /> : undefined}>
     {decision.decision ? <span data-decision-delivery={decision.decision.delivery.state} data-decision-delivery-phase={decision.decision.delivery.phase} className="shrink-0 text-caption font-semibold text-warning">{t(decision.decision.delivery.phase === "retired" ? "decisions.state.retired" : decision.decision.delivery.phase === "attention" && decision.decision.delivery.state === "pending" ? "decisions.state.failed" : `decisions.state.${decision.decision.delivery.state}`)}</span> : null}
   </FoldedDecisionRow>;
 }
 
-export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, children }: {
-  id: string; title: string; mark: LucideIcon; wrap?: boolean; onOpen: () => void; children?: ReactNode;
+export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, lead, children }: {
+  id: string; title: string; mark: LucideIcon; wrap?: boolean; onOpen: () => void;
+  /** A line above the title: the cross-project list's author and source. */
+  lead?: ReactNode;
+  children?: ReactNode;
 }) {
   const { t } = useLocale();
   return (
@@ -122,7 +145,12 @@ export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, childre
       onClick={onOpen}
     >
       <Mark className="h-4 w-4 shrink-0 text-accent" aria-hidden />
-      <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
+      {lead ? (
+        <span className="flex min-w-0 flex-1 flex-col gap-1 py-2">
+          {lead}
+          <span className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
+        </span>
+      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
       {children}
       <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
     </button>
@@ -173,6 +201,7 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
   onCollapse?: () => void;
 }) {
   const { t, locale } = useLocale();
+  const origin = useDecisionOrigin();
   const questions = decision.questions ?? [];
   const asks = questions.length > 0;
   /* The draft lives in the store as the operator types, so the form comes back
@@ -225,11 +254,12 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
       <FoldHeader title={decision.title} onCollapse={onCollapse} frame="border-b border-border bg-accent-soft/60" row={`flex min-w-0 items-start gap-1.5 px-3 py-2${onCollapse ? " hover:bg-accent-soft" : ""}`}>
         <Mark className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden />
         <span data-decision-title="" className="min-w-0 [overflow-wrap:anywhere] text-ui font-semibold text-primary" title={decision.title}>{decision.title}</span>
-        {narrow ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
+        {narrow || origin ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
         <span className="flex-1" />
         <time dateTime={decision.createdAt} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
       </FoldHeader>
-      {narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}
+      {origin ? <p className="m-0 flex px-3 pt-2"><OriginLine decision={decision} origin={origin} /></p>
+        : narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}
       {decision.variants.length ? <div className="px-3 pt-3"><Thumbs decision={decision} small={narrow} /></div> : null}
       {asks ? (
         <div className="flex flex-col gap-3 px-3 pt-3" data-prototype-questions="">

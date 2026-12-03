@@ -1,0 +1,236 @@
+# Background maintenance on the operator's machine
+
+Disk cleanup, the file scanner, the account-migration inventory and release
+retention run beside the Viewer and the operator's own work. These rules bound
+what they may cost. The code is in `src/lib/maintenance/`,
+`src/lib/pipelines/worktreeSweepWorker.ts` and `src/lib/worktreeSweep.worker.ts`.
+
+## One sweep worker
+
+Every cleanup walk and volume reading of a Viewer goes to one leased helper
+(`worktreeSweep.worker`), one request at a time: attempt scratch, the disk
+cleaner's slices, worktrees, temp folders, temporary evidence, consumer sizes,
+disk-pressure and memory readings. Queued readings go ahead of queued walks. A
+queued walk starts its time window when its turn comes, so a short tick behind a
+long walk runs after it.
+
+Two kernel locks control startup and succession for the sweep helper.
+
+- The Viewer takes `state/sweep-worker.owner.lock` before launch. On POSIX the
+  guardian and worker inherit the locked descriptor, so the slot stays held
+  while an orphaned worker is still alive.
+- The Viewer checks `state/sweep-worker.lock` before launch. The worker holds
+  this lock for its lifetime, including workers from earlier releases.
+
+On Windows the guardian opens a named job for the installation before it
+starts the worker. The job remains occupied through process teardown.
+
+A claimant that finds a lock taken leaves `state/sweep-worker.wanted`; the
+holder's helper reads it after each reply and exits, and the claimant's next
+request is admitted. Until then the claimant's walks are deferred and its
+readings answer from the last one.
+
+Release retention runs in its own helper. It takes the same walk lease as every
+cleanup walk (`state/cleanup-walk.lock`) and the same memory admission, so it
+never walks beside a sweep. A pass refused at admission waits for a later
+tick. A pass that encounters memory pressure during a walk settles the current
+mutation, records its cursor and progress, and defers before starting the
+next candidate. The rollback pointer stays protected. Inside a disk-cleaner
+pass the next attempt resumes at the release phase.
+
+A long walk re-reads the volumes while it runs and sends each reading to the
+Viewer, at most one every 30 s, so the disk-pressure watch and the cleaner see
+a volume fill during a walk. A memory reading older than a minute answers
+nothing.
+
+The parent sends each request's wall-clock deadline. Under Bun,
+`process.hrtime` starts at zero in every process, so a monotonic reading never
+crosses between processes.
+
+## Priority and placement
+
+Linux workers run under `ionice -t -c 2 -n 7 nice -n 10` where those commands
+are available. When systemd placement is enabled and a user manager is present,
+a short shell step first moves its own process into a transient scope of
+`delegatus_maintenance.slice` (`CPUWeight=10`, `IOWeight=10`). Each child is
+born in the scope. The scope has `MemoryMax` at the process's cap plus 128 MiB
+and no swap. A container with the nsenter shims requests the scope on the host
+and the helper leaves the Viewer's cgroup. `IOWeight` takes effect where the
+host delegates the IO controller.
+
+A capped launch that requests or inherits a scope requires the kernel to
+report membership in that scope, a finite `memory.max` at or below the launch
+limit and `memory.swap.max` of zero. A refused or unverifiable placement stops
+that launch. Standalone workers run in the starter's cgroup with low priority
+and the parent's RSS watchdog when `DELEGATUS_AGENT_CPU=off`, when the host
+launch cannot reach a systemd user manager on its session bus, or in Docker
+without host shims. macOS applies nice and Windows lowers the started process's
+priority class.
+
+## Memory and time caps
+
+| Process | Memory | Time |
+| --- | --- | --- |
+| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
+| File scanner | ended above 3 GiB | 5 min per scan |
+| Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
+| Release retention | ended above 768 MiB | 2 min per pass |
+
+The memory of a process includes its children (Git, the allocation worker). The
+parent samples the tree once a second and ends it above the cap. Where the
+worker has a verified scope, `MemoryMax` also bounds bursts between samples
+and includes descendants. A helper the kernel ends is recorded as a memory
+cap. Reference proofs have no size limit of their own. A checkout of any size
+is proved within these marks, and reuse of a proof between ticks is bounded
+at 16 MiB of kept reads.
+
+Walks are deferred while the machine is short of memory: less than the smaller
+of a quarter of RAM and 8 GiB available, or memory PSI at `some avg10 >= 10` or
+`full avg10 >= 5`. A walk already running yields at its next safe boundary. The
+temp sweep keeps no cursor, so it yields to the machine's pressure alone; what it
+removed before the pause stays recorded, and it runs again within a minute.
+
+## Back-off
+
+A pass that removed nothing and produced errors, or was ended by a crash, a
+memory cap, a time cap or unreadable process owners, waits 1 h, then 4 h, 16 h,
+and once a day from then on. A pass that removed something or ended cleanly
+resets the wait. Deferrals and a release handover leave it unchanged. The wait
+is stored per job in `state/maintenance/<job>.json`, with the volumes as the
+failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
+covers its project and mode, and switching the cleaner back on in Settings clears
+it.
+
+A disk that got worse ends a wait early, for every job: a volume that turned
+critical since the failed pass, at once; and, 15 minutes or more after that pass,
+a new pressure episode (the disk recovered in between) or a critical volume
+that lost at least 40% of the free space the pass left. A stable or slowly
+falling disk waits.
+
+A disk-cleaner pass that ends before the last scratch page hands its place to the
+next pass of the same project and mode, so every page gets its turn across capped
+passes. Evidence that stays backlogged or fails leaves the pass incomplete and
+scratch still gets its turn. Zero-removal passes compare the retained rows and
+a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
+unchanged work waits up to an hour. A moving cursor, a changed retained root
+or worsening pressure keeps cleanup eligible.
+
+## Process owners
+
+The disk cleaner reads the process inventory before each slice. When it cannot
+read every process that may hold a candidate, the pass stops there: no further
+candidate is walked, and the back-off applies.
+
+An archived pipeline owns its checkout under the same settlement rule as a live
+one. A compact archive row records whether its close, teardown and delivery had
+settled, and an unsettled one keeps requiring a verified backup.
+
+## The idle disk probe
+
+The pressure reading reads the pipeline registry's change journal and only the
+changed rows (the whole collection once, for a new database or a pruned
+journal). It keeps which volume each checkout lies on and probes one checkout per
+volume; a new checkout is probed once. The placement is rebuilt when the mount
+table changes and every 15 minutes.
+
+## Controls
+
+Settings → General holds the automatic disk cleaner's switch
+(`operator-settings.json`, `diskCleaner`). It applies to the running Viewer,
+including a pass in progress. A missing setting uses the legacy enabled
+default. An unreadable file or an invalid switch refuses automatic removal.
+The service environment can lower the mode with `LLV_CLEANER=off` or
+`dry-run`. Without `LLV_CLEANER`, the temp sweep's
+`LLV_TEMP_SWEEP` set to off or to a preview value. The row and the System panel
+show the effective mode and name the variable that forces it. The
+attempt-scratch, worktree and temp sweeps keep their own settings.
+
+The System panel lists the disk-cleanup worker, the file scanner, the
+account-migration inventory and release retention: whether each runs, its CPU
+and memory, what it is doing, and each job's last result and next retry.
+
+## Earlier measurements
+
+Main at `a7d643a59` against this change at `f66917a28` (later commits change
+documentation only), 2026-12-01, one Linux machine at load 9–15.
+
+**Passes.** Each revision's production sweep helper, driven through its own
+parent class, over one synthetic fixture built afresh for every run: 64 released
+attempt roots of 120 files, 8 open lanes whose checkouts hold 2,500 directories
+and 400 links each, 32 finished worktrees. Cleanup modes are dry-run, memory
+reads healthy, the process inventory is the real `/proc` scan narrowed to the
+fixture's processes, and the container engine is an empty stub. Two runs each,
+alternating; both values are shown.
+
+| Pass | Main | This change |
+| --- | --- | --- |
+| Attempt-scratch tick, CPU s (two ticks per run) | 62.1, 58.4; 61.6, 57.7 | 32.2, 32.0; 32.4, 33.2 |
+| Roots a tick finished | 0 of 7, all deferred | 9–11 of 9–11 |
+| Disk-cleaner pass, CPU s / wall s | 125.2 / 136; 128.3 / 141 | 111.8 / 187; 105.3 / 173 |
+| Worktree pass, cold; warm, CPU s | 4.8, 4.7; 3.1, 2.7 | 2.3, 1.9; 1.6, 1.5 |
+| Worktree discovery per slice, ms | 139–189 | 82–168 |
+| Temporary-evidence pass, CPU s | 3.0, 2.6 | 0.16, 0.13 |
+| First disk reading, CPU s | 1.49, 1.40 | 0.74, 0.74 |
+| Sweep helpers alive at once | 3 | 1 |
+| Peak resident, one helper, MiB | 385, 384 | 367, 348 |
+| Peak resident, all helpers together, MiB | 660, 651 | 372, 349 |
+| Held by idle helpers after the run, MiB | 412, 318 | 242, 234 |
+| All passes above, CPU s | 344, 349 | 274, 270 |
+
+Consumer sizes run inside main's disk-pressure helper, which used 119.6 and
+119.9 CPU s in those runs (included in main's total). Here they are a request of
+their own, bounded to 30 s and 250,000 entries: 17.9 and 15.1 CPU s, 12–19 s of
+wall time, outside the total above. Consumer accounting also reads the host's
+temp folders. The cleaner's wall time is longer here while its CPU is lower: the
+helper runs at nice 10 on a loaded machine.
+
+With one process owner the cleaner cannot read (injected into both revisions),
+a cleaner pass cost main 72.7 CPU s and 126 s, with 64 errors, walking 16
+evidence slices and 5 scratch pages. Here it cost 2.2 CPU s and 3.7 s, with one
+error, and stopped after the owners slice.
+
+**Idle disk probe**, over a read-only snapshot of one installation's state
+databases (53 active and 2,156 archived pipelines), real `statfs`, three runs
+each:
+
+| Per poll | Main | This change |
+| --- | --- | --- |
+| Paths probed | 451 | 17 |
+| CPU ms, idle (median of 12 polls, per run) | 21.6, 19.8, 20.2 | 15.7, 15.4, 17.7 |
+| CPU ms, after a registry write | 33.6, 36.9, 39.5 | 20.8, 18.9, 22.0 |
+| CPU ms, first poll | 524, 667, 775 | 191, 160, 205 |
+
+**Where the time goes** (one profiled run each; seconds of sampled JavaScript
+thread stacks, which omit asynchronous file work on the thread pool). Main's
+attempt-scratch and cleaner helper: process-table reads 238, checkout reference
+walk 104, registry and state 8. Main's pressure helper: size accounting 14. This
+change's single helper: process-table reads 336, reference walk 54, registry and
+state 10, other 13. Retained reference proofs stay within 16 MiB, and the helper
+was replaced after a reply at or above 320 MiB RSS.
+
+**When passes recur.** On main only a cooldown or an interval spaces them: the
+cleaner runs 15 min after it finishes whatever the result, attempt scratch 60 s
+after, worktrees and temp folders hourly. A replay of 24 virtual hours through
+each revision's own gates and timers, with every pass removing nothing and
+reporting errors; pass durations are inputs (cleaner 10 min, worktrees 20,
+temp 5, attempt scratch 29, temporary evidence 1):
+
+| Job | Main: passes (hours walking) | This change: starts, h:mm (hours walking) |
+| --- | --- | --- |
+| Disk cleaner | 58, every 25 min (9.7) | 0:00, 1:01, 5:02, 21:03 (0.1) |
+| Attempt scratch | 47 (22.7) | 0:01, 1:30, 5:59, 22:28 (1.9) |
+| Worktrees | 18 (6.0) | 0:10, 1:30, 5:50, 22:10 (1.3) |
+| Temp folders | 23 (1.9) | 0:05, 1:10, 5:15, 21:20 (0.3) |
+| Temporary evidence | 47 (0.8) | 0:30, 1:59, 6:28, 22:57 (0.1) |
+
+With the disk steadily filling, the cleaner here ran 7 times: the worsening
+disk ended its waits at 6:01, 7:01, 7:31 and 7:47. Main's cadence was the same
+as with a stable disk.
+
+**Limits.** The fixture is far smaller than a long-lived installation, and it
+did not reproduce the resident sizes of 1–2 GiB reported on one: main's helpers
+peaked at 385 MiB here. The caps above are what bound a larger tree, and they
+were tested by induced allocations. The replay feeds disk readings to the cleaner
+only. The profiled runs inflate resident memory, so memory figures come from
+unprofiled runs. The measuring machine does not delegate the io controller, so
+IO priority there is ionice's.

@@ -24,7 +24,8 @@ import { useOperatorDecisions } from "./useOperatorDecisions";
  * delivery leaves the column, and the seat's feed keeps its record.
  */
 
-export type DecisionTab = "decisions" | "reports";
+/** «Answered for you» exists only in the Legatus column (docs/design/legatus/build-plan.md, slice 4). */
+export type DecisionTab = "decisions" | "reports" | "answered";
 
 /** The column's tab when the operator has not picked one: decisions while any wait. */
 export function defaultDecisionTab(open: number): DecisionTab {
@@ -48,8 +49,10 @@ export function useOpenDecisionCount(project: string): number {
   return awaitingAnswers + useSecretRequestCount(project);
 }
 
-export function DecisionList({ project, active = true, focus, touch = false, initial }: {
+export function DecisionList({ project, active = true, focus, touch = false, initial, tail }: {
   project: string;
+  /** Rows after the forms, in the same scroll (the Legatus column's other waits). */
+  tail?: { count: number; node: ReactNode };
   active?: boolean;
   /** The decision a request asked to open; its nonce opens it again. */
   focus?: { reviewId?: string; nonce: number } | null;
@@ -145,7 +148,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   let body: ReactNode;
   if (!read.loaded) {
     body = <p role="status" data-decision-list-state={read.failed ? "failed" : "loading"} className="m-0 px-1 py-2 text-body text-muted">{t(read.failed ? "decisions.failed" : "decisions.loading")}</p>;
-  } else if (!rows.length) {
+  } else if (!rows.length && !tail?.count) {
     body = <p data-decision-list-empty="" className="m-0 px-1 py-2 text-body text-muted">{t("decisions.empty")}</p>;
   } else {
     body = rows.map(row => {
@@ -181,19 +184,35 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       ref={listRef}
       role="region"
       aria-label={t("decisions.listAria")}
-      data-decision-list={rows.length}
+      data-decision-list={rows.length + (tail?.count ?? 0)}
       data-decision-expanded={expandedId ?? ""}
       className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}
     >
-      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
+      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
+      {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
+      {tail?.count ? tail.node : null}
     </div>
   );
 }
 
 /** «Потрібні ви N» and «Звіти»: the column's two tabs. The first tab carries
     the header button's own name (docs/design/legatus/build-plan.md, slice 1). */
-export function DecisionTabs({ tab, onTab, count, touch = false }: { tab: DecisionTab; onTab: (tab: DecisionTab) => void; count: number; touch?: boolean }) {
+/** «Answered for you» before slice 8 fills it: Legatus has decided nothing for the operator yet. */
+export function AnsweredForYou({ touch = false }: { touch?: boolean }) {
+  const { t } = useLocale();
+  return (
+    <div role="region" aria-label={t("decisions.answeredTab")} data-decision-answered="" className={`flex min-h-0 flex-1 flex-col overflow-y-auto ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}>
+      <p data-decision-answered-empty="" className="m-0 px-1 py-2 text-body text-muted">{t("decisions.answeredEmpty")}</p>
+    </div>
+  );
+}
+
+export function DecisionTabs({ tab, onTab, count, touch = false, answered = false }: {
+  tab: DecisionTab; onTab: (tab: DecisionTab) => void; count: number; touch?: boolean;
+  /** The Legatus column's third tab, «Answered for you», with no count. */
+  answered?: boolean;
+}) {
   const { t } = useLocale();
   const button = (id: DecisionTab, label: string, badge?: number) => (
     <button
@@ -212,6 +231,7 @@ export function DecisionTabs({ tab, onTab, count, touch = false }: { tab: Decisi
     <div role="tablist" aria-label={t("decisions.tabsAria")} className="flex shrink-0 items-end gap-2 border-b border-border px-2">
       {button("decisions", t("decisions.tab"), count)}
       {button("reports", t("reportLog.title"))}
+      {answered ? button("answered", t("decisions.answeredTab")) : null}
     </div>
   );
 }

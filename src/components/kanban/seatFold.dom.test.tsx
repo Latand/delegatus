@@ -68,10 +68,12 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntimeFlow: () => null,
   refreshRuntime: () => Promise.resolve(false),
 }));
+/* The transcript lines the seat's feed reads; empty unless a case writes one. */
+let tailLines: string[] = [];
 mock.module("@/hooks/useLogTail", () => ({
   ...actualLogTail,
   useLogTail: () => ({
-    lines: [], linesStart: 0, size: 0, loading: false, error: null, tickTime: null,
+    lines: tailLines, linesStart: 0, size: 0, loading: false, error: null, tickTime: null,
     paused: false, setPaused: () => undefined, clear: () => undefined,
     hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
   }),
@@ -150,6 +152,7 @@ afterEach(() => {
   roots.clear();
   dom.document.body.replaceChildren();
   globalThis.fetch = realFetch;
+  tailLines = [];
   setLocale("en");
 });
 
@@ -531,20 +534,20 @@ function mountNode(node: ReactNode): HTMLElement {
 test("phone: the sheet row reads Seat notes with the live seat alone, and the list carries the live seat first", () => {
   const status = (read: never) => (read as unknown as { status: never }).status;
   /* No previous seats: the live seat's notes are still reachable. */
-  const alone = mountNode(<MobilePreviousSeatsRow status={status(withPrevious([]))} onOpen={() => {}} />);
+  const alone = mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([]))} onOpen={() => {}} />);
   const row = alone.querySelector("[data-mobile-previous-seats]") as HTMLElement;
   expect(row.getAttribute("data-mobile-previous-seats")).toBe("0");
   expect(row.textContent).toContain(translate("en", "orchPanel.seatNotesOnly"));
   expect(row.querySelector("svg.lucide-chevron-right")).not.toBeNull();
   /* Neither a task for the live seat nor a previous one: no row. */
-  expect(mountNode(<MobilePreviousSeatsRow status={status(withPrevious([], null))} onOpen={() => {}} />).querySelector("[data-mobile-previous-seats]")).toBeNull();
+  expect(mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([], null))} onOpen={() => {}} />).querySelector("[data-mobile-previous-seats]")).toBeNull();
 
   /* A live seat whose task holds no notes: no row on the sheet either, since
      the list would have nothing for it to open. */
-  expect(mountNode(<MobilePreviousSeatsRow status={status(withPrevious([], { taskId: "task-quiet", title: "Quiet seat", hasNotes: false }))} onOpen={() => {}} />)
+  expect(mountNode(<MobilePreviousSeatsRow project="atlas" status={status(withPrevious([], { taskId: "task-quiet", title: "Quiet seat", hasNotes: false }))} onOpen={() => {}} />)
     .querySelector("[data-mobile-previous-seats]")).toBeNull();
 
-  const list = mountNode(<MobilePreviousSeatsScreen status={status(withPrevious(PREVIOUS))} onBack={() => {}} />);
+  const list = mountNode(<MobilePreviousSeatsScreen project="atlas" status={status(withPrevious(PREVIOUS))} onBack={() => {}} />);
   const rows = [...list.querySelectorAll("[data-seat-row]")].map((node) => [node.getAttribute("data-seat-row"), node.getAttribute("data-seat-current")]);
   expect(rows).toEqual([[CONVERSATION, "1"], ["conversation_prev_new", "0"], ["conversation_prev_old", "0"]]);
   /* The phone carries no task list, so the live seat is named by the answer
@@ -557,7 +560,7 @@ test("phone: the sheet row reads Seat notes with the live seat alone, and the li
   expect(list.querySelector("[data-mobile-previous-back]")?.textContent?.trim()).toBe(translate("en", "orchPanel.title"));
 
   /* And a retired seat with no notes draws no button on the phone either. */
-  const quietPrevious = mountNode(<MobilePreviousSeatsScreen status={status(withPrevious([{ ...PREVIOUS[0], hasNotes: false }]))} onBack={() => {}} />);
+  const quietPrevious = mountNode(<MobilePreviousSeatsScreen project="atlas" status={status(withPrevious([{ ...PREVIOUS[0], hasNotes: false }]))} onBack={() => {}} />);
   expect(quietPrevious.querySelector('[data-seat-row="conversation_prev_new"] [data-seat-notes-toggle]')).toBeNull();
 });
 
@@ -736,3 +739,127 @@ test("the return strip is absent while the seat is folded or docked at the side,
   expect(section(host).getAttribute("data-placement")).toBe("side");
   expect(returnStrip(host)).toBeNull();
 });
+
+/* ── Slice 14a: the words on Legatus's own seat ──────────────────────────── */
+
+const LEGATUS = "legatus:install-1";
+/** Everything a person reads or hears from the page: text, accessible names, tooltips and placeholders. */
+const spoken = () => {
+  const body = dom.document.body as unknown as HTMLElement;
+  const named = [...body.querySelectorAll("[aria-label],[title],[placeholder]")]
+    .flatMap((node) => ["aria-label", "title", "placeholder"].map((name) => node.getAttribute(name) ?? ""));
+  return [body.textContent ?? "", ...named].join("\n");
+};
+const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+
+function mountRotated(project: string, projectName: string): HTMLElement {
+  const file = { ...seatFile, project, proc: "done", pid: null, activity: "idle", title: "Watch every seat" } as unknown as FileEntry;
+  const rotated = withPrevious([{ ...PREVIOUS[0], title: null, taskId: null, hasNotes: false }], null) as unknown as { status: { seat: object } };
+  const read = { ...(seatRead as unknown as object), status: { ...rotated.status, seat: { ...rotated.status.seat, project, predecessorConversationId: "conversation_prev_new" } } } as never;
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  flushSync(() => root.render(<KanbanSeat project={project} projectName={projectName} files={[file]} boardId="board" seatRead={read} />));
+  return host as unknown as HTMLElement;
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`a rotated, finished Legatus seat says Legatus in its header, its previous seats and its feed (${locale})`, async () => {
+    setLocale(locale);
+    tailLines = [JSON.stringify({ type: "assistant", timestamp: "2026-09-19T10:05:00.000Z", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } })];
+    const name = translate(locale, "legatus.title");
+    const host = mountRotated(LEGATUS, name);
+    await settle();
+    const control = host.querySelector("[data-previous-seats]") as HTMLButtonElement;
+    expect(control.querySelector(".word")!.textContent).toBe(locale === "uk" ? "Попередні легати" : "Previous Legatus seats");
+    expect(control.getAttribute("aria-label")).toBe(locale === "uk" ? "Попередні легати: 1" : "Previous Legatus seats, 1");
+    expect(host.textContent).toContain(translate(locale, "legatus.form.orchPanel.resumable"));
+    expect(host.querySelector('[data-orchestrator-conversation] [data-role-avatar]')!.getAttribute("data-role-avatar")).toBe("legatus");
+    click(control);
+    const popover = dom.document.querySelector("[data-previous-seats-popover]") as unknown as HTMLElement;
+    expect(popover.querySelector('[data-seat-row="conversation_prev_new"] .title')!.textContent).toBe(locale === "uk" ? "Легат" : "Legatus seat");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    flushSync(() => (document as Document).dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
+    /* The side rail draws the holder's own mark, and the replacement draft names it. */
+    click(host.querySelector("[data-seat-placement]") as HTMLElement);
+    click(host.querySelector("[data-seat-collapse]") as HTMLElement);
+    expect(host.querySelector("[data-seat-rail] [data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    click(host.querySelector("[data-seat-rail]") as HTMLElement);
+    click(host.querySelector("[data-orchestrator-rotate]") as HTMLElement);
+    await settle();
+    expect(host.querySelector('[data-orchestrator-draft="rotate"] h2')!.textContent).toBe(translate(locale, "legatus.form.orchPanel.rotateHeading"));
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  });
+
+  test(`a rotated project seat keeps the orchestrator's words and headset (${locale})`, async () => {
+    setLocale(locale);
+    tailLines = [JSON.stringify({ type: "assistant", timestamp: "2026-09-19T10:05:00.000Z", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } })];
+    const host = mountRotated(PROJECT, "Atlas");
+    await settle();
+    const control = host.querySelector("[data-previous-seats]") as HTMLButtonElement;
+    expect(control.querySelector(".word")!.textContent).toBe(translate(locale, "orchPanel.previousSeats"));
+    expect(host.textContent).toContain(translate(locale, "orchPanel.resumable"));
+    expect(host.querySelector('[data-orchestrator-conversation] [data-role-avatar]')!.getAttribute("data-role-avatar")).toBe("orchestrator");
+    click(control);
+    const popover = dom.document.querySelector("[data-previous-seats-popover]") as unknown as HTMLElement;
+    expect(popover.querySelector('[data-seat-row="conversation_prev_new"] .title')!.textContent).toBe(translate(locale, "orchPanel.seatUntitled"));
+    expect(host.querySelector("[data-orchestrator-panel]")!.getAttribute("aria-label")).toBe(translate(locale, "orchPanel.regionAria", { project: "Atlas" }));
+  });
+
+  test(`the phone's previous-seats list of a Legatus seat names Legatus (${locale})`, () => {
+    setLocale(locale);
+    const status = (withPrevious([{ ...PREVIOUS[0], title: null, taskId: null, hasNotes: false }], null) as unknown as { status: { seat: object } }).status;
+    const legatus = { ...status, seat: { ...status.seat, project: LEGATUS } } as never;
+    const list = mountNode(<MobilePreviousSeatsScreen project={LEGATUS} status={legatus} onBack={() => {}} />);
+    expect(list.querySelector("[data-mobile-previous-back]")!.textContent!.trim()).toBe(translate(locale, "legatus.title"));
+    expect(list.textContent).toContain(locale === "uk" ? "Попередні легати" : "Previous Legatus seats");
+    const row = mountNode(<MobilePreviousSeatsRow project={LEGATUS} status={legatus} onOpen={() => {}} />);
+    expect(row.querySelector("[data-mobile-previous-seats]")!.getAttribute("aria-label")).toBe(locale === "uk" ? "Попередні легати: 1" : "Previous Legatus seats, 1");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  });
+}
+
+test("the retired seat's banner and the feed's seat speaker follow whose seat it was", async () => {
+  const { RetiredOrchestratorBanner } = await import("@/components/orchestrator/RetiredOrchestratorBanner");
+  const { SeatSpeakerLine } = await import("@/components/conversation/DeputyBlock");
+  const { ConversationRoleScope } = await import("@/components/brand/RoleAvatar");
+  const retirement = { successorConversationId: "conversation_next", pending: false };
+  const legatus = mountNode(<><RetiredOrchestratorBanner project={LEGATUS} retirement={retirement} /><ConversationRoleScope value="legatus"><SeatSpeakerLine /></ConversationRoleScope></>);
+  expect(legatus.textContent).toContain("Previous Legatus");
+  expect(legatus.textContent).toContain("Open current Legatus");
+  expect(legatus.querySelector("[data-seat-speaker-name]")!.textContent).toBe("Legatus");
+  expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+  const project = mountNode(<><RetiredOrchestratorBanner project={PROJECT} retirement={retirement} /><ConversationRoleScope value="orchestrator"><SeatSpeakerLine /></ConversationRoleScope></>);
+  expect(project.textContent).toContain(translate("en", "retiredOrchestrator.title"));
+  expect(project.querySelector("[data-seat-speaker-name]")!.textContent).toBe(translate("en", "roleCopy.orchestrator.name"));
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the project bar's seat toggle carries the holder's name (${locale})`, async () => {
+    const { BarPanelToggles } = await import("@/components/ProjectBar");
+    setLocale(locale);
+    const toggle = { open: false, onToggle: () => {} };
+    const legatus = mountNode(<BarPanelToggles project={LEGATUS} orchestrator={toggle} />).querySelector("[data-orchestrator-toggle]")!;
+    expect(legatus.textContent).toBe(translate(locale, "legatus.title"));
+    expect(legatus.getAttribute("aria-label")).toBe(locale === "uk" ? "Панель Легата" : "Legatus panel");
+    const project = mountNode(<BarPanelToggles project={PROJECT} orchestrator={toggle} />).querySelector("[data-orchestrator-toggle]")!;
+    expect(project.textContent).toBe(translate(locale, "orchPanel.title"));
+    expect(project.getAttribute("aria-label")).toBe(translate(locale, "orchPanel.toggleAria"));
+  });
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the phone board of Legatus's project says Legatus in its footer and draws its helmet (${locale})`, async () => {
+    const { MobileBoardDock } = await import("@/components/mobile/MobileBoard");
+    setLocale(locale);
+    const legatus = mountNode(<MobileBoardDock project={LEGATUS} onTell={() => {}} />);
+    expect(legatus.querySelector("[data-mobile2-board-dock]")!.getAttribute("aria-label")).toBe(locale === "uk" ? "Скажіть Легатові, що треба зробити" : "Tell Legatus what should get done");
+    expect(legatus.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+    expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
+    const project = mountNode(<MobileBoardDock project={PROJECT} onTell={() => {}} />);
+    expect(project.querySelector("[data-mobile2-board-dock]")!.getAttribute("aria-label")).toBe(translate(locale, "mobile2.board.tellOrchestratorLabel"));
+    expect(project.querySelector("img[data-role-avatar]")).toBeNull();
+  });
+}

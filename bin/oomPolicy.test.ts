@@ -14,8 +14,8 @@ test("only a user service with stop/kill policy needs the drop-in notice", () =>
   expect(detectOomPolicyNotice("en", { platform: "linux", readCgroup: () => cgroup, policy: () => { throw new Error("unavailable"); } })).toBeNull();
 });
 
-for (const unit of ["delegatus@review.service", "delegatus@review\\x2dcase.service", "delegatus\\x20viewer.service"]) test(`user service ${unit} reads policy and emits the drop-in notice`, () => {
-  const cgroup = `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}`;
+for (const unit of ["_viewer.service", "delegatus@review.service", "delegatus@review\\x2dcase.service", "delegatus\\x20viewer.service"]) test(`user service ${unit} reads policy and emits the drop-in notice`, () => {
+  const cgroup = `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit === "_viewer.service" ? "__viewer.service" : unit}`;
   expect(viewerServiceUnit(cgroup)).toBe(unit);
   for (const language of ["en", "uk"]) for (const policy of ["stop", "kill"]) {
     const policyReads: string[] = [];

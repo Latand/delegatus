@@ -1,9 +1,11 @@
 "use client";
 
-import { LayoutGrid, User } from "lucide-react";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { LayoutGrid, MessageSquarePlus, User } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 
 import { DelegatusMark } from "@/components/brand/BrandMark";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
@@ -33,6 +35,8 @@ import { groupAll, workspaceScope } from "./team/workspaceFilter";
 import { overviewWorkingTotal, workingAgentCounts } from "./workingAgents";
 import { PushBell } from "./PushBell";
 import { ResourcesFooter } from "./ResourcesFooter";
+import type { RailSystemRows } from "./legatus/railSystem";
+import { SeatTickDot } from "./orchestrator/SeatTickBody";
 import { Z } from "@/components/layers";
 import { requestFilesRefresh } from "@/lib/filesEvents";
 
@@ -82,6 +86,8 @@ export interface ProjectRailProps {
   actions?: ProjectRowActions;
   /** Each project's folder, beside the catalog's own, for the rename dialog. */
   projectCwds?: Readonly<Record<string, string>>;
+  /** The system group after Overview: Legatus and New agent. */
+  system?: RailSystemRows;
 }
 
 const EMPTY_CROWNS: ReadonlySet<string> = new Set();
@@ -108,11 +114,11 @@ function shortAge(smt: number, now: number, t: Translate): string {
 }
 
 /** How many wait on the operator: the person mark the board's Waiting cards carry, and a number. */
-function NeedsMark({ count }: { count: number }) {
+export function NeedsMark({ count, label }: { count: number; label?: string }) {
   const { t } = useLocale();
   if (count <= 0) return null;
   return (
-    <span data-rail-needs="" title={t("rail.rowNeedsYou", { count })} className="inline-flex h-[18px] shrink-0 items-center gap-[3px] rounded-full bg-warning-soft px-1 text-[10.5px] font-bold tabular-nums text-warning">
+    <span data-rail-needs="" title={t("rail.rowNeedsYou", { count })} {...(label ? { role: "img", "aria-label": label } : {})} className="inline-flex h-[18px] shrink-0 items-center gap-[3px] rounded-full bg-warning-soft px-1 text-[10.5px] font-bold tabular-nums text-warning">
       <User className="h-2.5 w-2.5" strokeWidth={2.6} aria-hidden />
       {count > 99 ? "99+" : count}
     </span>
@@ -159,13 +165,14 @@ function SectionLabel({ children, count, icon, lead }: { children: ReactNode; co
   );
 }
 
-export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, pipelines, workflows, archivedProjects, crownedProjects = EMPTY_CROWNS, selected, loaded, catalogFailures = 0, now, needsYouCounts, onHide, onSelect, onToggleCrown, onCreateProject, workspace, actions, projectCwds }: ProjectRailProps) {
+export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, pipelines, workflows, archivedProjects, crownedProjects = EMPTY_CROWNS, selected, loaded, catalogFailures = 0, now, needsYouCounts, onHide, onSelect, onToggleCrown, onCreateProject, workspace, actions, projectCwds, system }: ProjectRailProps) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
   const [query, setQuery] = useState("");
   const [archiveOpen, setArchiveOpen] = useState(false);
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now)),
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now))
+      .filter(({ project }) => !isLegatusProject(project)),
     [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts],
   );
   /* A chosen workspace narrows the list before the pinned, projects and
@@ -279,7 +286,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
       }}
     />
   );
-  const overview = selected === OVERVIEW;
+  const overview = selected === OVERVIEW && !system?.legatusSelected;
 
   return (
     <aside data-project-rail="" className="flex w-[248px] shrink-0 flex-col border-r border-border bg-card">
@@ -419,6 +426,33 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
           <MarkColumns needs={totalAttention} live={totalLive} {...columns} />
           <span className={SLOT_AGE} />
         </button>
+        {system ? (
+          <div role="group" aria-label={t("legatus.rail.groupAria")} data-rail-system="" className="mb-1 flex flex-col gap-0.5">
+            <button
+              type="button"
+              data-rail-legatus=""
+              aria-current={system.legatusSelected ? "page" : undefined}
+              onClick={system.onOpenLegatus}
+              className={`flex w-full items-center gap-1.5 rounded-[10px] border px-2.5 py-1.5 text-left ${FOCUS} ${isMobile ? "min-h-11" : "min-h-[32px]"} ${system.legatusSelected ? "border-border bg-canvas" : "border-transparent hover:bg-canvas"}`}
+            >
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span data-rail-label="" className={`min-w-0 truncate text-[13px] ${system.legatusSelected ? "font-bold" : "font-semibold"}`}>{t("legatus.rail.row")}</span>
+                <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={14} /></span>
+              </span>
+              <MarkColumns needs={system.needs} live={system.working} anyNeeds={columns.anyNeeds || system.needs > 0} anyLive={columns.anyLive || system.working > 0} />
+              <span className={SLOT_AGE} data-rail-legatus-tick={system.tickTone ?? "none"}>{system.tickTone ? <SeatTickDot tone={system.tickTone} className="inline-block align-middle" /> : null}</span>
+            </button>
+            <button
+              type="button"
+              data-rail-new-agent=""
+              onClick={system.onNewAgent}
+              className={`flex w-full items-center gap-1.5 rounded-[10px] border border-transparent px-2.5 py-1.5 text-left hover:bg-canvas ${FOCUS} ${isMobile ? "min-h-11" : "min-h-[32px]"}`}
+            >
+              <span data-rail-label="" className="min-w-0 truncate text-[13px] font-semibold text-secondary">{t("legatus.rail.newAgent")}</span>
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden />
+            </button>
+          </div>
+        ) : null}
         {crownedRows.length && !sections ? (
           <SectionLabel count={crownedRows.length} icon={<Crown className="h-3 w-3 fill-crown text-crown" aria-hidden data-testid="crown-marker" />}>{t("rail.pinned")}</SectionLabel>
         ) : null}

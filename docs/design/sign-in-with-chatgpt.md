@@ -16,9 +16,10 @@ Claude accounts keep their existing authentication.
 ## 2. Verdict
 
 - **No client ID application is needed for the open-source path.** Delegatus is
-  an MIT-licensed app each user runs on their own machine. An owner explicitly
-  enables that flow with `LLV_CHATGPT_PLAN_CLIENT_ID=dynamic_agent_client`;
-  with the setting absent, sign-in, discovery and credential writes stay off.
+  an MIT-licensed app each user runs on their own machine. Sign-in works with
+  no setting: it starts from the documented registration entry point
+  `dynamic_agent_client` (§8.2). `LLV_CHATGPT_PLAN_CLIENT_ID` overrides it with
+  an issued client ID, and `off` turns the feature off.
   OpenAI issues each user a client ID at first sign-in through the documented
   bootstrap entry point with `agent_name_hint` "Delegatus". A read-only probe
   (§4.3) showed the authorize endpoint accepts it. The commercial interest
@@ -110,9 +111,12 @@ Claude accounts keep their existing authentication.
   client ID to save or use for token exchange. This direct flow needs neither a
   client secret nor a partner API key."
 
-So no application is needed for Delegatus's open-source flow. An owner may
-configure either the documented bootstrap value or an issued client ID with
-`LLV_CHATGPT_PLAN_CLIENT_ID`. The issued client ID (an `oaiapp_…` value in the
+So no application, form or secret is needed for Delegatus's open-source flow,
+and nobody has to configure anything before the first sign-in (rechecked
+against the sign-in page on 2026-12-02: "This direct flow needs neither a
+client secret nor a partner API key"). The built-in starting value is the
+documented entry point; `LLV_CHATGPT_PLAN_CLIENT_ID` can replace it with an
+issued client ID. The issued client ID (an `oaiapp_…` value in the
 docs' example) is per-user state returned by the sign-in callback and stored
 under the operator's state directory.
 
@@ -573,10 +577,19 @@ flow has none:
   enabled", "Reconnect needed", or "Not available on a staging Viewer". No
   feature changes its provider while off, so existing tests never enter the
   plan path: their state directories hold no credential file.
-- The owner explicitly opts in by setting `LLV_CHATGPT_PLAN_CLIENT_ID` to the
-  documented OSS registration value or to an issued client ID. With the value
-  absent, status is `off_unconfigured`; discovery, storage, sign-in and plan
-  billing remain disabled. OSS registration belongs to the installation owner.
+- **Sign-in works out of the box (2026-12-02).** The first revision of this
+  section kept the flow off until an owner set an environment variable, and
+  the Keys row then said so; the operator rejected that, since a person who
+  installs Delegatus should configure nothing. `configuredClientId()` in
+  `constants.ts` now answers:
+
+  | `LLV_CHATGPT_PLAN_CLIENT_ID` | Sign-in starts from | Status when signed out |
+  | --- | --- | --- |
+  | absent or empty | `dynamic_agent_client` with `agent_name_hint` "Delegatus" | `not_connected` |
+  | an issued client ID | that ID, without `agent_name_hint` | `not_connected` |
+  | `off` (any case) | nothing: no discovery, storage, sign-in or plan billing | `off`, and the Keys row is not drawn |
+
+  The row never mentions a client ID or an owner's setup.
 
 ### 8.3 Host ID
 
@@ -605,7 +618,8 @@ flow has none:
    `POST /api/chatgpt-plan { "action": "sign-in" }`. The gate is the existing
    `keysOwnerGate` (`src/lib/keys/access.ts:41-49`): same origin, no spawn
    capability, a Delegatus page session, and the team owner only. A staging
-   Viewer answers 409 `staging`.
+   Viewer answers 409 `staging`. The request's `Host` decides nothing: the
+   browser may be on this computer or another one (below).
 2. Only one attempt can be pending. A second start answers 409 `busy` with the
    existing attempt's state.
 3. The server reads or creates the host ID (§8.3). It reads discovery once per
@@ -632,7 +646,8 @@ flow has none:
    It carries no `id_token_hint` and no `login_hint`, so it carries no token or
    email. The owner sees the account selector, which the docs describe for
    that case.
-6. The listener answers only a `GET` whose `Host` equals
+6. The callback arrives either at the listener or as an address the owner
+   pastes (below). The listener answers only a `GET` whose `Host` equals
    `127.0.0.1:<port>`, whose path is `/auth/callback`, and that carries exactly
    one `state` equal to the attempt's, compared timing-safely. Anything else
    gets 404 or 400 and leaves the attempt pending. The `Host` check stops a
@@ -675,11 +690,53 @@ If the Viewer generation that owns an attempt is demoted during succession,
 the attempt is lost and the owner presses the button again. The issued client
 ID, if already saved, is reused.
 
-**The browser must run on the same machine as Delegatus.** A 127.0.0.1
-callback reaches the machine running the browser (§4.2). When the Keys page is
-served under a Host that is not loopback (a phone, a remote team URL), the row
-says "Sign in from a browser on the computer that runs Delegatus" and offers
-no button. Pasting the callback address back into the page is Deferred.
+**A browser on another computer finishes by pasting an address.** A
+127.0.0.1 callback reaches the machine running the browser (§4.2). An owner
+who opens Delegatus by its public HTTPS address from a laptop or a phone
+signs in as usual; OpenAI then redirects that browser to
+`http://127.0.0.1:<port>/auth/callback?…` on its own machine, where nothing
+listens, and it shows an error page whose address carries the `code`,
+`state` and `client_id` the listener would have received. The row says, in
+plain words, to copy that page's address and paste it into the field under
+the button, and sends it with
+`POST /api/chatgpt-plan { "action": "paste", "address": "…" }`.
+
+- **When the field is offered.** Whether the browser is local is not decided
+  from `Host`: a reverse proxy may rewrite it to 127.0.0.1. The status answer
+  carries `awaitingCallback: true` while an attempt is pending and its
+  callback has not been taken, and the row shows the field whenever it does,
+  for a local browser too. A local browser's callback reaches the listener
+  first and the field goes away on the next poll.
+- **The same protection as the callback** (`PlanOAuth.paste` in `oauth.ts`):
+  the owner gate of every write; the pending attempt of this Viewer
+  generation; `http`, host `127.0.0.1`, the attempt's exact port and
+  `/auth/callback`, with the text starting with the exact redirect URI so URL
+  normalisation cannot rewrite it (no user info, no `..` segments); exactly
+  one `state`, compared timing-safely; the attempt's expiry by its own clock.
+  The accepted address goes through the same `accept` step as the listener,
+  which marks the callback taken synchronously, so a paste and a listener
+  delivery cannot both exchange; the PKCE verifier, nonce and redirect URI
+  stay in the Viewer's memory and are used as for a listener callback.
+- **Refusals leave the attempt pending** and answer one of four reasons the
+  row puts in words: `paste_invalid` (not the sign-in page address),
+  `paste_other_attempt` (another port or `state`: an earlier or another
+  attempt), `paste_incomplete` (no `state`, no `code`, or no issued
+  `client_id` on a first registration: the address was cut short) and
+  `paste_no_attempt` (nothing waits: finished, cancelled, expired, or started
+  by a Viewer generation that has since been replaced). Only an address
+  carrying this attempt's `state` and either a `code` or an OAuth `error`
+  uses the attempt, as the listener would.
+- **Never logged, stored or echoed.** The route reads up to 5 KiB of body, the
+  address at most 4,096 characters. Neither the answer nor any log line
+  carries it; the audit lines are `address-pasted` and
+  `address-refused <reason>`. The field is a write-only input that empties
+  when sent.
+
+The documented procedure for a remote VM (§4.2) signs in on another computer
+and copies the credential file over. Pasting differs only in where the
+callback's query reaches Delegatus: the authorization request, its redirect
+URI, the exchange and the stored record are the ones the listener path makes
+on this host, with this host's ID.
 
 ### 8.5 Credential file
 
@@ -719,6 +776,7 @@ OS keychain, which a headless Linux host or the container usually lacks
 | A token reaches a browser | No route answer carries a token, code, verifier or ID token; the status answer is an allowlisted object (§8.10). The authorize URL carries none. |
 | A token or code reaches a log | No line includes a token, code, `state`, an authorize or callback URL, or an upstream message. Logs carry a fixed event name, the HTTP status, an allowlisted error code and a request ID matching `^[A-Za-z0-9_.:-]{1,160}$` (§8.11). Tests capture console output and assert that the synthetic tokens never appear. |
 | A local process forges the callback | 256-bit `state` compared timing-safely; the PKCE verifier exists only in the Viewer's memory; port 0; the listener binds 127.0.0.1 only and accepts only `Host: 127.0.0.1:<port>`. |
+| Someone other than the owner pastes an address, or pastes one from elsewhere | The paste is a write behind `keysOwnerGate`, so members, agents with a spawn capability and cross-origin pages are refused. An address must carry this attempt's port and `state`; a guessed or foreign one is refused and sends nothing. A code the owner pastes is exchanged with the verifier only this Viewer holds. |
 | The authorization code is intercepted (browser history, another local process) | PKCE S256, single-use code exchanged at once. |
 | Refresh-token race between processes (two Viewer generations during succession, a stray second instance) | Refresh runs under the file lock, re-reads inside it and reuses a newer token another process already saved (§8.6). A staging Viewer refuses to sign in, so it never shares the rotating token. |
 | Credentials leave the machine | Excluded from install transfer and from the Keys export («Copy all keys» covers `KEY_IDS` only). |
@@ -880,19 +938,26 @@ the key as today.
 
 - `GET` returns the status
   `{ state, reason?, account?: { email }, planModels?: { voiceBackend: boolean }, revocationConfirmed?, acknowledged, usageUrl }`.
-  The `state` values are `off_staging`, `not_connected`, `connecting`,
-  `connected`, `plan_disabled`, `reconnect_required`, `remote_browser` and
-  `error`.
+  The `state` values are `off`, `off_staging`, `off_unsupported_platform`,
+  `not_connected`, `connecting`, `connected`, `plan_disabled`, `plan_limit`,
+  `retry_later`, `reconnect_required` and `error`. `awaitingCallback` is added
+  to the owner's answer while a pending attempt can still take its callback
+  (§8.4).
   - `account` goes to the owner only. A team member gets `state` only. A
     caller with a spawn capability is refused, using the gates of
     `src/lib/keys/access.ts`.
   - The answer is built from an allowlist of fields, and the response is
     `no-store`.
-- `POST { action: "sign-in" | "enable-plan" | "cancel" | "acknowledge" }` and
-  `DELETE` (sign out) run behind `keysOwnerGate` and accept a bounded body
-  (`readBoundedJson`, 1 KiB). Each writes one audit line, in the style of
-  `auditKeyAction`: `[chatgpt-plan] sign-in-started|connected|declined|signed-out|revocation-unconfirmed`,
-  with no value.
+- `POST { action: "sign-in" | "enable-plan" | "cancel" | "acknowledge" | "replace-registration" }`,
+  `POST { action: "paste", address }` (§8.4) and
+  `DELETE` (sign out) run behind `keysOwnerGate`. A `POST` body is read
+  through `readBoundedJson` up to `PASTE_LIMIT` plus 1 KiB (5 KiB) for every
+  action, because the paste action carries an address of up to 4,096
+  characters; any other action is refused unless its body holds `action`
+  alone. Audit lines follow the style of `auditKeyAction` and carry no
+  value: `[chatgpt-plan] sign-in-started|connected|declined|signed-out|revocation-unconfirmed`,
+  and for a pasted address `address-pasted` or `address-refused <reason>`,
+  where the reason is one of the four in §8.4.
 
 **Keys section**: one row, **ChatGPT plan**, directly under the OpenAI key row.
 It uses the existing `KeyRow` layout and the row menu of
@@ -900,15 +965,20 @@ It uses the existing `KeyRow` layout and the row menu of
 
 | State | Row text | Action |
 | --- | --- | --- |
-| Not connected | "Use your ChatGPT plan for Voice Delegatus's text turns." | **Continue with ChatGPT** |
-| Connecting | "Finish signing in in the browser tab." | Cancel |
+| Not connected | What the sign-in is for: Voice Delegatus's text turns run on the ChatGPT plan instead of the OpenAI API key. It names no other feature while only Voice reaches `src/lib/chatgptPlan/session.ts`; memory and Asks you still need a key. The row says nothing about the agents' Codex accounts: the line under the OpenAI services list says it once, when a key is saved. | **Continue with ChatGPT** |
+| Connecting | "Finish sign-in in the browser tab." | Cancel |
+| Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field with **Finish sign-in** under it, at every size |
+| Pasted address refused | the reason in words, with what to do next | the same field |
+| Pasted address refused because no attempt waits (`paste_no_attempt`) | the status read that follows ends the attempt and the field goes; the reason stays in the row until the next action | **Continue with ChatGPT** |
 | Connected | email (owner only) and "Using ChatGPT plan" | Menu: Manage usage (opens `https://chatgpt.com/settings/usage`), Sign out |
 | Connected, model not offered | "Your plan does not offer the voice backend model; voice keeps the API key." | Manage usage, Sign out |
 | Plan use not enabled | "Signed in. ChatGPT plan use is not enabled." | **Enable ChatGPT plan use** (sends `prompt=consent`) |
 | Reconnect needed | "Sign in again to keep using your ChatGPT plan." | **Continue with ChatGPT** |
-| Remote browser | "Sign in from a browser on the computer that runs Delegatus." | none |
-| Staging | "Not available on a staging Viewer." | none |
-| Team member | "The ChatGPT plan is available to the owner." | none |
+| Reconnect needed, registration rejected (`client_rejected`) | "OpenAI no longer accepts this sign-in. Press “Sign in again”.", said once in the row's status line | one button, **Sign in again**: it sends `replace-registration`, then `sign-in`. An `invalid_request` answer to the first means no rejected registration is saved, and the sign-in still starts |
+| Staging | "Unavailable in a test installation of Delegatus. Sign in on your main installation." | none |
+| Windows | "Sign-in is off on Windows: Delegatus cannot yet keep the sign-in private there. Voice Delegatus can still run on the OpenAI API key." | none |
+| Turned off (`off`) | no row | none |
+| Team member | "The person who runs this Delegatus installation can connect the plan. Your Voice Delegatus calls do not use it." | none |
 
 - **First use.** After the first successful connection, the row shows once:
   "You're using your ChatGPT plan. Eligible requests in Delegatus use your
@@ -1020,8 +1090,18 @@ runs by path through `scripts/gate-slot.sh`.
     detail text never appears in the error;
   - incomplete, early end and the size bound are covered.
 - `route.test.ts`:
-  - with no credentials the status is `not_connected`; staging gives
-    `off_staging`;
+  - with no setting the status is `not_connected` and sign-in starts from
+    `dynamic_agent_client`; an issued ID in the setting replaces it; `off`
+    gives `off` and refuses every write before storage or network work;
+    staging gives `off_staging`;
+  - a remote Host and a Host rewritten to 127.0.0.1 both get
+    `awaitingCallback` while pending;
+  - the pasted address: success with one exchange, reuse, wrong scheme,
+    host, user info, path or port, another or a repeated `state`, a cut
+    address, an expired attempt, a member, a spawn-capability caller, and a
+    Viewer generation that took over during the attempt; every refusal sends
+    nothing and leaves the attempt pending, and no answer, log line or stored
+    record carries the address or the code;
   - an agent capability header or a member session is refused for write
     actions, and members see no `account`;
   - no answer body and no captured console line contains any synthetic token,
@@ -1043,16 +1123,14 @@ Checks the builder runs:
 
 **Production check** after merge and deploy. These steps need no account:
 
-- with no owner configuration, status is `off_unconfigured`, the Keys row
-  explains that setup is disabled, and it shows no sign-in action;
-- with explicit owner configuration, the Keys row starts `not_connected` and
-  offers sign-in;
+- with no configuration, the Keys row starts `not_connected` and offers
+  sign-in;
 - `POST sign-in` returns an authorize URL whose host is `auth.openai.com`, and
   that URL answers 302 to the login page (the §4.3 probe);
 - cancel closes the listener (its port refuses connections).
 
 The end-to-end check needs the owner, once, in a browser on the Delegatus
-machine:
+machine or on another computer through the pasted address:
 
 - sign in;
 - the row shows "Using ChatGPT plan";
@@ -1080,12 +1158,14 @@ model catalog and a tool-calling turn on the plan route (§4.3).
 
 ### 10.1 Open-source registration
 
-When `LLV_CHATGPT_PLAN_CLIENT_ID=dynamic_agent_client` is configured, the first
-authorize request carries that bootstrap value and `agent_name_hint=Delegatus`.
+Unless `LLV_CHATGPT_PLAN_CLIENT_ID` names an issued ID or `off`, the first
+authorize request carries the bootstrap value `dynamic_agent_client` and
+`agent_name_hint=Delegatus`.
 OpenAI shows the operator the agent name and permissions. The callback returns
-the issued client ID, which Delegatus retains for reauthorization. An owner can
-replace a rejected saved registration from Settings after configuring its
-replacement client ID; the stable installation host ID remains in place.
+the issued client ID, which Delegatus retains for reauthorization. When OpenAI
+rejects a saved registration, the owner's **Sign in again** in Settings replaces
+it with the configured client ID (the bootstrap value, or an issued override)
+and starts the sign-in; the stable installation host ID remains in place.
 
 ### 10.2 Commercial interest form reference
 
@@ -1110,8 +1190,8 @@ OpenAI's commercial interest form has the following fields as of
 - **Encrypting the credential file with an OS keychain** (the devkit's
   pattern). A headless host or the container has no keychain; the file keeps
   the existing API keys' protection.
-- **Pasting the callback address back** for a browser on another device, and
-  the self-hosted VM import procedure.
+- **The self-hosted VM import procedure.** A browser on another device
+  finishes by pasting the callback address (§8.4).
 - **Background keep-alive refresh** before the 30-day refresh-token expiry.
 - **Codex app-server with a plan token** (the `model_provider` setup): agent
   launching, excluded by the owner.

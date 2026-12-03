@@ -8,6 +8,36 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+- **The disk cleaner has a switch in Settings, and the System panel shows the
+  background work.** Settings → General turns the automatic disk cleaner off and
+  on while Delegatus runs (`LLV_CLEANER=off` still overrides it). The System
+  panel lists the disk cleanup worker, the file scanner, the account-migration
+  check and release cleanup with their CPU, memory and how each job last ended
+  ([#4558]).
+
+### Changed
+- **Disk cleanup stays out of your way.** One sweep worker per install does
+  every filesystem walk, at low CPU and disk priority, under memory and time
+  caps. A cleanup pass that removed nothing and failed waits 1 h, then 4 h,
+  instead of repeating at once, and a pass that cannot read the running
+  processes stops before walking anything ([#4558]).
+
+### Fixed
+- **Sweep helpers honour their deadlines.** The deadline sent to a helper was
+  read on the helper's own clock, which under Bun starts at zero, so on a
+  long-running Viewer a helper believed it had hours and was ended mid-walk
+  ([#4558]).
+- **Finished stage scratch is cleared beside large open checkouts.** The proof
+  that no open checkout links into a scratch folder resolves each shared link
+  target once, so it finishes within a folder's time window ([#4558]).
+
+### Maintainer notes
+
+- Measure synthetic candidate performance once per release artifact in CI
+  (#4286). Managed installs verify the evidence and rehearse their own state,
+  readiness, rollback and live-work handoff locally.
+
 ## [2.6.0] — 2026-11-30
 
 The `v2.5.0` tag already contains twenty-seven of the pull requests listed
@@ -7991,6 +8021,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#4553]: https://github.com/Latand/delegatus/pull/4553
 [#4555]: https://github.com/Latand/delegatus/pull/4555
 [#4556]: https://github.com/Latand/delegatus/pull/4556
+[#4558]: https://github.com/Latand/delegatus/pull/4558
 [#4557]: https://github.com/Latand/delegatus/pull/4557
 [#4563]: https://github.com/Latand/delegatus/pull/4563
 [#4564]: https://github.com/Latand/delegatus/pull/4564

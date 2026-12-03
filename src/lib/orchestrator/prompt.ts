@@ -122,7 +122,9 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v71 aligns the merge bar with branch protection's required checks.
 // v72 routes bounded operations directly and gives urgent work a supported speed.
 // v73 also records that the release switch pauses queued requests.
-export const ORCHESTRATOR_PROMPT_VERSION = 73;
+// v74 asks for secrets with request_secret and never in chat.
+// v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
+export const ORCHESTRATOR_PROMPT_VERSION = 75;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -325,7 +327,7 @@ Each time you are seated, Delegatus sends a read-only board pass after your firs
 export const ORCHESTRATOR_REPORTS_AND_PROJECTS_HEADING = "## Delegatus bug reports, and work for another project";
 
 /** Prepare automatically; ask once for approval of the exact public text. */
-const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
+const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
 
 /**
  * Two rules every seat carries (#2518), delivered like the sections above so
@@ -350,6 +352,8 @@ export const ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE = `${ORCHESTRATOR_REPOR
 ${ORCHESTRATOR_BUG_REPORT_RULE}
 Other projects: send_message_to_orchestrator; tasks, pipelines, spawns and worker messages need an explicit operator request quoted in crossProjectRequest.
 get_orchestrator lists linkedSeats. Coordinate production and shared locks via send_message_to_orchestrator with machine named.`;
+
+const SHIPPED_OPERATOR_REPORT_RULE = ORCHESTRATOR_BUG_REPORT_RULE.replace("After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link.", "Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link.");
 
 /** The v56-v60 rule upgrades before a new intent; pending retries retain it. */
 const SHIPPED_PREPARATION_CONSENT_RULE = "When a Delegatus tool misbehaves (an error, tools that contradict each other, a launch refused for a reason that looks wrong), ask the operator in a decision form (publish_prototype_review, no taskId) whether you may file an issue. On yes: spawn_agent role issue-reporter with what you saw, read its preview back (issue_report show), put that exact title and body in chat and ask in a form whether to publish it, passing the approvalForm show answers unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option, then give the link. A no or an edit returns to the reporter and needs a new yes. Never file one another way.";
@@ -573,6 +577,15 @@ Do exactly what the operator asked, where they asked it; ${ORCHESTRATOR_LITERAL_
     and repeated unanswered asks in those forms; v56 sends every ask there and
     leaves none in chat (the operator, 2026-10-15). */
 export const ORCHESTRATOR_PROTOTYPE_DIRECTIVE = "Decisions. Every operator decision is a form: publish_prototype_review; taskId for a task (3–7 questions), omit it without a task (1–7). Give options with exactly one recommended per question; variants optional. A plan you want a yes to, and a stage's question you cannot settle, are decisions; when a stage parks on such a question, publish its form at once. Any other question for the operator is a form too. Use a form on request or for what stays materially ambiguous; the operator may skip. Chat and reports only point to the form and ask nothing themselves. Never use engine built-in ask tools. After answers, write \"how I understood\" (3–5 lines) in task text and start. Hide a prototype review with dismiss_attention; its history can undo that.";
+/** v74 (docs/design/secure-secret-input.md §14, slice 3): a secret the work
+    needs is asked for with request_secret. `orchestratorMandateUpgraded`
+    inserts it before the attention paragraph of a mandate that lacks it, so a
+    seat on an earlier version receives it at its next seat request. */
+/* The delivered default has about 30 bytes of rotation room left, so the line
+   is terse; the request_secret description states the rest. */
+export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
+/** Where an upgraded mandate takes the secret line: before the attention paragraph. */
+const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.
     `orchestratorMandateUpgraded` replaces it with the current one, and it counts
     as the current paragraph for delivery, so a pending intent that recorded it
@@ -643,6 +656,7 @@ Chat. The operator talks to whoever they want, you included. When they write in 
 ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
 Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
+${ORCHESTRATOR_SECRET_DIRECTIVE}
 Attention. request_attention moves the operator's one active Delegatus view to a card and verifies it landed; they keep a one-action Return. Pair every move with the words that explain it, in chat or a report. Move them when you just spawned or resumed a worker for something they asked for (focus that conversation as you say it is running), when a review verdict, merge or deploy lands (focus the card it landed on), or when a lane blocks on them (focus the blocking surface, and ask in the same breath). Do not move them for polling, routine status, your own bookkeeping, or twice for the same event; reason is one operator-safe sentence about why to look, never the card's contents. NO_ACTIVE_VIEW means nobody is at the desk; that is normal and needs no retry. The tool schema gives each target kind's shape.
 
 ${ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE}
@@ -773,7 +787,7 @@ const DELIVERED_DIRECTIVES: readonly { markers: readonly string[]; directive: st
   { markers: [ORCHESTRATOR_BOARD_REPORT_HEADING], directive: ORCHESTRATOR_BOARD_REPORT_DIRECTIVE },
   /* These rules are required for every seat. A heading or partial custom
      wording cannot establish that both contracts were delivered. */
-  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
+  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE), ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_OPERATOR_REPORT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
   { markers: [ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE], directive: ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE },
 ];
 
@@ -869,6 +883,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   const rule13 = WORKING_RULES_SHORT.split("\n").find((line) => line.startsWith("13. "))!;
   mandate = mandate.split(`${oldRule13} ${OPERATOR_CORRECTION_RULE}`).join(rule13);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = mandate.split(oldRule13).join(rule13);
+  mandate = mandate.split(SHIPPED_OPERATOR_REPORT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_PREPARATION_CONSENT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_WORKING_RULE_16).join(WORKING_RULE_16);
   for (const previous of SHIPPED_HOW_WORK_RUNS_OPENINGS) {
@@ -882,6 +897,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
+  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_SECRET_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }
