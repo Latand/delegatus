@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
-import type { ViewerHealthEvidence } from "@/lib/runtime/contracts";
+import type { ViewerHealthEvidence, ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
 import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 
-type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess">;
+type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
 export type CandidateHandoffCensus = Record<string, number>;
 
 type HandoffRowSelection =
@@ -61,6 +61,47 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
 }
 
 type ProcessStatus = (identity: ProcessIdentity) => ProcessIdentityStatus;
+
+export interface HistoricalMarkerIdentity {
+  claimEpoch: number;
+  markerEpoch: number;
+  process: ProcessIdentity;
+}
+
+/** A missing PID does not date a death. Keep the exact, already ended
+ * identity while the predecessor still has ordinary writer authority. */
+export function historicalMarkerIdentity(row: HostRow, status: ProcessStatus): HistoricalMarkerIdentity | null {
+  const host = row.structuredHost;
+  const process = host?.exitProcess ?? row.hostExitProcess;
+  const markerEpoch = host?.releaseHandoffClaimEpoch;
+  if (row.claimOwner !== null || row.pendingAction !== "handoff" || row.status !== "dead"
+    || typeof markerEpoch !== "number" || !Number.isSafeInteger(markerEpoch) || markerEpoch < 0 || !Number.isSafeInteger(row.claimEpoch)
+    || row.claimEpoch !== markerEpoch || !process || !Number.isSafeInteger(process.pid) || process.pid < 1
+    || typeof process.startIdentity !== "string" || !process.startIdentity || typeof process.bootEpoch !== "string" || !process.bootEpoch
+    || host?.writerClaimEpoch !== markerEpoch || row.pendingHostExits?.length || row.structuredTerminationSurvivors?.length
+    || row.paneAgent || row.structuredWriterRetired || host?.scope || host?.signalDomain || host?.process
+    || (row.hostExitProcess && !sameRecordedProcessIdentity(row.hostExitProcess, process)) || status(process) !== "dead") return null;
+  return { claimEpoch: row.claimEpoch, markerEpoch, process: { pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch } };
+}
+
+export interface MarkerDeathObservation {
+  predecessor: ViewerReleaseIdentity;
+  candidate: ViewerReleaseIdentity;
+  predecessorEpoch: number;
+  activationOwner: ProcessIdentity;
+  markers: Record<string, HistoricalMarkerIdentity>;
+}
+
+export function observeHistoricalDeaths(rows: ReadonlyMap<string, HostRow>, authority: HotStateAuthority | null, status: ProcessStatus,
+  predecessor: ViewerReleaseIdentity, candidate: ViewerReleaseIdentity) {
+  if (authority?.mode !== "sqlite" || authority.releaseRevision !== predecessor.revision || !authority.activationOwner?.startIdentity || !authority.activationOwner.bootEpoch) return undefined;
+  const markers: Record<string, HistoricalMarkerIdentity> = Object.create(null);
+  for (const [key, row] of rows) {
+    const identity = historicalMarkerIdentity(row, status);
+    if (identity) markers[key] = identity;
+  }
+  return Object.keys(markers).length ? { predecessor, candidate, predecessorEpoch: authority.epoch, activationOwner: authority.activationOwner, markers } : undefined;
+}
 
 export function candidateHandoffCensus(
   rows: ReadonlyMap<string, HostRow>, status: ProcessStatus,
@@ -166,14 +207,23 @@ export function candidateHandoffAdopted(
   return { total: entries.length, completed };
 }
 
+export function readyActivation(authority: HotStateAuthority | null, revision: string, status: ProcessStatus): string | null {
+  if (authority?.mode !== "sqlite" || authority.releaseRevision !== revision || !authority.releaseReadyAt
+    || !authority.activationOwner?.startIdentity || status(authority.activationOwner) !== "alive") return null;
+  const { pid, startIdentity, bootEpoch } = authority.activationOwner;
+  return JSON.stringify([authority.epoch, pid, startIdentity, bootEpoch, authority.releaseReadyAt]);
+}
+
 /** The adapter process is owned by the host's single progress timer and
  * absolute ceiling. Only a new high-water count reports further progress. */
 export async function awaitPromotedHandoff(
   ready: () => Promise<ViewerHealthEvidence>,
-  observe: (poll: boolean) => { hosts: { completed: number; total: number }; markers: { completed: number; total: number } },
+  observe: (poll: boolean) => { hosts: { completed: number; total: number }; markers: { completed: number; total: number }; activation?: string | null },
   phase: (message: string) => void,
   sleep: () => Promise<void>,
+  activation?: () => string | null,
 ): Promise<ViewerHealthEvidence> {
+  let probeOwner = activation?.();
   let health = await ready();
   let waited = false;
   let highWater = -1;
@@ -186,7 +236,9 @@ export async function awaitPromotedHandoff(
     }
     const { hosts, markers } = result;
     if (hosts.completed === hosts.total && markers.completed === markers.total) {
-      if (waited) {
+      if (waited || (activation && (!probeOwner || result.activation !== probeOwner))) {
+        if (!waited) await sleep();
+        probeOwner = activation?.();
         health = await ready();
         waited = false;
         continue; // Only the full read after fresh web and MCP probes can pass.

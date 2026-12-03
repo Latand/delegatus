@@ -686,8 +686,41 @@ measured by slice A's workflow.
     fixed keys and report increases in adoption. The runtime host enforces
     its five-minute stall window and twenty-minute ceiling across this wait.
     Recheck serving health and decode the complete eligible registry view
-    before accepting late claims. Every pending marker requires the same live
-    successor proof.
+    before accepting late claims.
+
+    A historical ownerless Claude marker can also carry settlement evidence in
+    the acknowledged census. The controller must have observed the same native
+    PID, start identity, boot and marker epoch dead under the predecessor
+    before fencing. The supported case has a single attributable generation,
+    complete recipient and alias admission history, terminal broker receipts
+    for every native input, matching transcript and event boundaries, and
+    complete journal and recovery evidence. The SQLite admission owners revoke
+    their tickets on writes. Startup can refresh its interruption cutover receipt
+    while the sealed recipient index, pending journal and interruption
+    collection revision still agree. Task migrations write their own
+    collection and preserve that revision. A completed first launch with retained setup history requires
+    its delivered first message and a settled native turn. Unfinished adoption
+    setup keeps custody.
+
+    When the verifier credits a historical marker, it returns the digest of the
+    census it read and the activation that answered the readiness probes.
+    The runtime host checks them again inside the journal transaction that
+    advances the deployment to `host-handoff`. It reserves the registry, replay
+    queue, delivery progress, interruption journal admission and state database writer through
+    journal commit. Contention releases partial reservations and retries
+    asynchronously within the remaining promoted-health stall and absolute
+    deadlines. A delivery settlement sweep may advance its metadata checkpoint.
+    Writes to a covered progress recipient or admitted operation revoke its
+    ticket in the same transaction. A guarded commit arms a durable fallback
+    beside the runtime journal. If the commit expires or the host restarts
+    before it lands, recovery restores the predecessor under the original
+    deployment ID when journal admission returns. A late admission, including
+    one subsequently discarded, revokes the earlier observation. A Linux
+    kernel watch held by the serving controller guards the native sources and
+    database bindings across both reads.
+    A different fence, a changed ticket, overflow, missing history or an
+    unsupported provider keeps the marker pending. Each incumbent-bound host
+    still requires live successor adoption.
 
     The runtime journal records writer observations by native generation and
     sequence, including voice progress and acknowledgement evidence. The

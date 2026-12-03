@@ -19,6 +19,15 @@ const MAPPED_RECORDS_VIEW = `CREATE VIEW registry_records AS
   UNION ALL SELECT c.collection,c.row_key,a.value_json,a.row_order
   FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id`;
 
+/** An exhaustive handoff read requires every cold row to be reachable by
+ * its indexed identity, including mappings installed after the last open. */
+export function registryHandoffViewComplete(db: Database): boolean {
+  const read = db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_schema WHERE name=?");
+  if (read.get("registry_records")?.sql !== RECORDS_VIEW) return false;
+  return !db.query(`SELECT 1 FROM registry_cold c LEFT JOIN registry_archive a ON a.id=c.archive_id
+    WHERE a.id IS NULL OR a.collection IS NOT c.collection OR a.row_key IS NOT c.row_key LIMIT 1`).get();
+}
+
 /** Cold mappings whose archive version carries another identity. The indexed
     view would drop them, so their presence keeps the conserving view. */
 export function malformedRegistryColdMappings(db: Database): number {

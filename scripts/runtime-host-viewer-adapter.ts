@@ -7,7 +7,7 @@ import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolatio
    adapter inherits it; this admits a standalone run. */
 import "../src/lib/state/owner/deployAdapter";
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
@@ -79,9 +79,11 @@ import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtim
 import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
 import { measureLocalCandidateState } from "./candidate-state-rehearsal";
 import {
-  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, isHandoffEpochMap, readCandidateHandoffRows,
-  retiredHandoffHosts, type CandidateHandoffFence,
+  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, isHandoffEpochMap, readCandidateHandoffRows, readyActivation,
+  retiredHandoffHosts, observeHistoricalDeaths, type MarkerDeathObservation, type CandidateHandoffFence,
 } from "../src/runtime-host/candidateLiveHandoff";
+import { adapterMarkerWitness, type MarkerWitness } from "../src/runtime-host/markerWitness";
+import type { MarkerFenceObservations } from "../src/runtime-host/historicalMarkerScope";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import type { McpHealthProbeAdmissionConsumer } from "../src/runtime-host/mcpHealthProbeAdmissionChannel";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
@@ -879,15 +881,19 @@ function handoffRows(release: ViewerReleaseIdentity, selection: Parameters<typeo
 interface LiveHandoffRecord {
   revision: string;
   census: CandidateHandoffFence;
+  preFenceDeaths?: MarkerDeathObservation;
+  markerSources?: MarkerFenceObservations;
   fenced: boolean;
   fenceEpoch?: number;
   predecessor?: ViewerReleaseIdentity | null;
 }
 
-function readHandoff(candidate: ViewerReleaseIdentity): LiveHandoffRecord | null {
+function readHandoff(candidate: ViewerReleaseIdentity, observed?: (bytes: string) => void): LiveHandoffRecord | null {
   const file = handoffFile(candidate.container);
   if (!fs.statSync(file, { throwIfNoEntry: false })) return null;
-  const value = JSON.parse(fs.readFileSync(file, "utf8"));
+  const bytes = fs.readFileSync(file, "utf8");
+  const value = JSON.parse(bytes);
+  observed?.(bytes);
   if (value.revision !== candidate.revision || typeof value.fenced !== "boolean"
     || (value.fenceEpoch !== undefined && (!Number.isSafeInteger(value.fenceEpoch) || value.fenceEpoch < 1))) {
     throw new Error("the saved host census does not match this release");
@@ -1278,6 +1284,7 @@ function readCurrentRelease(): ViewerReleaseIdentity | null {
 interface ViewerReleaseSwitchIntent {
   schemaVersion: 1;
   action: "activate" | "restore";
+  restoringAuthority?: HotStateAuthority | null;
   previousTarget: ViewerReleaseIdentity | null;
   previousAuthority: HotStateAuthority | null;
   target: ViewerReleaseIdentity;
@@ -1339,6 +1346,7 @@ function readReleaseSwitchIntent(): ViewerReleaseSwitchIntent | null {
     action: intent.action,
     previousTarget: intent.previousTarget === null ? null : release(intent.previousTarget),
     previousAuthority: authorityFromIntent(intent.previousAuthority),
+    ...(intent.restoringAuthority === undefined ? {} : { restoringAuthority: authorityFromIntent(intent.restoringAuthority) }),
     target: release(intent.target),
     recordedAt: intent.recordedAt,
   };
@@ -1373,6 +1381,19 @@ function authorityServesTarget(authority: HotStateAuthority | null, target: View
       : authority.mode === "legacy");
 }
 
+function censusRestoreIntent(intent: ViewerReleaseSwitchIntent): boolean {
+  return intent.action === "activate" && intent.target.artifactEvidence === true
+    && intent.previousTarget?.hotStateBackend === HOT_STATE_BACKEND
+    && intent.previousAuthority?.mode === "fencing" && !!intent.previousAuthority.checkpoint
+    && intent.previousAuthority.releaseRevision === intent.previousTarget.revision;
+}
+
+function restoreSwitchAuthority(intent: ViewerReleaseSwitchIntent, transition: HotStateAuthority) {
+  return restoreHotStateAuthority(stateDir, intent.previousAuthority, transition, censusRestoreIntent(intent) ? next => {
+    writeDurableJson(releaseSwitchIntentFile, { ...intent, restoringAuthority: next });
+  } : undefined);
+}
+
 function recoverInterruptedReleaseSwitch(): void {
   const intent = readReleaseSwitchIntent();
   if (!intent) return;
@@ -1385,18 +1406,38 @@ function recoverInterruptedReleaseSwitch(): void {
     removeDurableFile(releaseSwitchIntentFile);
     return;
   }
-  if (!targetMatches(currentTarget, intent.previousTarget)) {
+  if (!targetMatches(currentTarget, intent.previousTarget) || (censusRestoreIntent(intent)
+    && JSON.stringify(currentTarget) !== JSON.stringify(intent.previousTarget))) {
     throw new Error("interrupted Viewer release switch conflicts with the durable target");
   }
   if (sameAuthority(currentAuthority, intent.previousAuthority)) {
     removeDurableFile(releaseSwitchIntentFile);
     return;
   }
-  if (!expectedTransitionAuthority(intent, currentAuthority)) {
-    throw new Error("interrupted Viewer release switch has unexpected hot-state authority");
+  let restored = currentAuthority;
+  if (!censusRestoreIntent(intent) || !intent.restoringAuthority || !sameAuthority(restored, intent.restoringAuthority)) {
+    if (!expectedTransitionAuthority(intent, currentAuthority)) {
+      throw new Error("interrupted Viewer release switch has unexpected hot-state authority");
+    }
+    restored = restoreSwitchAuthority(intent, currentAuthority!);
+    if (!restored) throw new Error("interrupted Viewer release switch authority changed during recovery");
   }
-  const restored = restoreHotStateAuthority(stateDir, intent.previousAuthority, currentAuthority!);
-  if (!restored) throw new Error("interrupted Viewer release switch authority changed during recovery");
+  // A retry can enter through any adapter action. Save the reconciled epoch
+  // before consuming the intent, including after a crash in recovery itself.
+  if (censusRestoreIntent(intent)) {
+    const previous = intent.previousAuthority!;
+    if (restored?.mode !== "fencing" || restored.epoch !== previous.epoch + 2 || restored.releaseRevision !== previous.releaseRevision
+      || JSON.stringify(restored.checkpoint) !== JSON.stringify(previous.checkpoint)
+      || JSON.stringify(restored.activationOwner) !== JSON.stringify(previous.activationOwner)
+      || restored.activationReadyAt !== previous.activationReadyAt || restored.releaseReadyAt !== previous.releaseReadyAt) {
+      throw new Error("interrupted Viewer release switch restored a different checkpoint");
+    }
+    const saved = readHandoff(intent.target);
+    if (saved?.fenced && saved.fenceEpoch === previous.epoch
+      && JSON.stringify(saved.predecessor) === JSON.stringify(intent.previousTarget)) {
+      writeDurableJson(handoffFile(intent.target.container), { ...saved, markerSources: undefined, fenceEpoch: restored.epoch });
+    }
+  }
   removeDurableFile(releaseSwitchIntentFile);
 }
 
@@ -1518,15 +1559,18 @@ function switchTarget(
       restoreError = failure;
     }
     try {
-      if (transitionAuthority) {
-        const restored = restoreHotStateAuthority(stateDir, previousAuthority, transitionAuthority);
+      if (transitionAuthority && intent) {
+        const restored = restoreSwitchAuthority(intent, transitionAuthority);
         if (!restored) throw new Error("hot-state authority changed before target restore");
       }
     } catch (failure) {
       restoreError ??= failure;
     }
     if (!restoreError && intent) {
-      try { removeDurableFile(releaseSwitchIntentFile); }
+      try {
+        if (transitionAuthority && censusRestoreIntent(intent)) recoverInterruptedReleaseSwitch();
+        else removeDurableFile(releaseSwitchIntentFile);
+      }
       catch (failure) { restoreError = failure; }
     }
     if (restoreError) {
@@ -1803,6 +1847,7 @@ async function handOverHotState(
 async function promoteTarget(
   candidate: ViewerReleaseIdentity,
   phase: (value: string) => void = () => {},
+  witness?: MarkerWitness,
 ): Promise<ViewerMcpRuntimePublicationEvidence> {
   // This runs before the journal can fence or switch, including recovery from
   // a journal already at "promoting".
@@ -1820,10 +1865,12 @@ async function promoteTarget(
     const empty = { hosts: {}, pendingMarkers: {} };
     const claimOwner = initialAuthority?.activationOwner && initialAuthority.releaseRevision === current?.revision
       ? `structured-host:${JSON.stringify(initialAuthority.activationOwner)}` : undefined;
-    const census = current ? candidateHandoffAtFence(
-      empty, handoffRows(current, { purpose: "census", claimOwner }), processIdentityStatus, {}, claimOwner,
-    ) : empty;
-    handoff = { revision: candidate.revision, predecessor: current, census, fenced: false };
+    const rows = current ? handoffRows(current, { purpose: "census", claimOwner }) : new Map();
+    const census = candidateHandoffAtFence(empty, rows, processIdentityStatus, {}, claimOwner);
+    const preFenceDeaths = current?.hotStateBackend === HOT_STATE_BACKEND && initialAuthority?.releaseRevision === current.revision
+      ? observeHistoricalDeaths(rows, initialAuthority, processIdentityStatus, current, candidate) : undefined;
+    handoff = { revision: candidate.revision, predecessor: current, census, fenced: false,
+      ...(preFenceDeaths && sameAuthority(initialAuthority, readHotStateAuthority(stateDir)) ? { preFenceDeaths } : {}) };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
   if (handoff?.predecessor !== undefined && !(handoff.fenced && published)
@@ -1853,7 +1900,14 @@ async function promoteTarget(
     const census = current ? candidateHandoffAtFence(
       handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }), processIdentityStatus, retired, claimOwner,
     ) : handoff.census;
-    handoff = { ...handoff, predecessor: current, census, fenced: true, ...(fence?.mode === "fencing" ? { fenceEpoch: fence.epoch } : {}) };
+    const markerSources = current && fence && handoff.preFenceDeaths
+      && JSON.stringify(current) === JSON.stringify(handoff.predecessor)
+      && ["read", "sqlite"].includes(String(rehearsalRegistryMode(current)))
+      ? (await import("../src/runtime-host/historicalMarkerScope")).readMarkerFenceObservations(
+        stateDir, candidate, current, fence, census, handoff.preFenceDeaths, processIdentityStatus, witness,
+      ) : undefined;
+    handoff = { ...handoff, preFenceDeaths: undefined, markerSources, predecessor: current, census, fenced: true,
+      ...(fence?.mode === "fencing" ? { fenceEpoch: fence.epoch } : {}) };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
   const { publication } = switchTarget(candidate, "activate", undefined, fence, phase,
@@ -2063,10 +2117,11 @@ async function main(): Promise<unknown> {
       ...(healthProbe ?? {}),
     });
   }
+  const witness = adapterMarkerWitness(input.markerWitness);
   if (action === "promote") {
     const candidate = release(input.candidate);
     if (candidate.mcpRuntime?.source !== "managed") throw new Error("candidate MCP runtime identity is missing");
-    return promoteTarget(candidate, (phase) => reportAdapterPhase(action, phase));
+    return promoteTarget(candidate, (phase) => reportAdapterPhase(action, phase), witness);
   }
   if (action === "verify-promoted") {
     reportAdapterPhase(action, promotedViewerReadinessPhase(null));
@@ -2087,9 +2142,13 @@ async function main(): Promise<unknown> {
     };
     if (candidate.artifactEvidence !== true) return ready();
     const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
+    const { settledMarkerKeys } = await import("../src/runtime-host/historicalMarkerScope");
     let record: LiveHandoffRecord | null = null;
-    return awaitPromotedHandoff(ready, poll => {
-      record ??= readHandoff(candidate);
+    let censusDigest = "";
+    let markerAcceptance: { censusDigest: string; activation: string } | undefined;
+    const health = await awaitPromotedHandoff(ready, poll => {
+      markerAcceptance = undefined;
+      record ??= readHandoff(candidate, bytes => { censusDigest = createHash("sha256").update(bytes).digest("hex"); });
       if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
       if (record.predecessor === undefined && candidate.hotStateBackend === HOT_STATE_BACKEND) {
         throw new Error("the legacy host census cannot identify the published SQLite fence");
@@ -2110,12 +2169,23 @@ async function main(): Promise<unknown> {
           && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
       };
       const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
-      const markers = candidateHandoffAdopted(record.census.pendingMarkers, rows, owns);
-      if (!sameAuthority(readHotStateAuthority(stateDir), authority) || !releasesEqual(readTarget(), candidate)) {
+      const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, processIdentityStatus, witness) : []);
+      const pending = Object.fromEntries(Object.entries(record.census.pendingMarkers).filter(([key]) => !settled.has(key)));
+      const adopted = candidateHandoffAdopted(pending, rows, owns);
+      const markers = { total: adopted.total + settled.size, completed: adopted.completed + settled.size };
+      const after = readHotStateAuthority(stateDir);
+      const unchanged = sameAuthority(after, authority);
+      const sameActivationEpoch = candidate.hotStateBackend === HOT_STATE_BACKEND && authority?.mode === "sqlite"
+        && after?.mode === "sqlite" && after.epoch === authority.epoch && after.releaseRevision === candidate.revision;
+      if (!releasesEqual(readTarget(), candidate) || (!unchanged && !sameActivationEpoch)) {
         throw new Error("the active release changed while verifying handoff");
       }
-      return { hosts, markers };
-    }, reportPhase, () => Bun.sleep(5_000));
+      const activation = unchanged ? readyActivation(after, candidate.revision, processIdentityStatus) : null;
+      if (settled.size && activation) markerAcceptance = { censusDigest, activation };
+      return { hosts, markers, activation };
+    }, reportPhase, () => Bun.sleep(5_000), candidate.hotStateBackend === HOT_STATE_BACKEND
+      ? () => readyActivation(readHotStateAuthority(stateDir), candidate.revision, processIdentityStatus) : undefined);
+    return health.ok && markerAcceptance ? { ...health, markerAcceptance } : health;
   }
   if (action === "candidate-log") return candidateContainerLog(release(input.candidate).container, 200);
   if (action === "rollback") {
