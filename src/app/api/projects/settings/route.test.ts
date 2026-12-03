@@ -564,20 +564,28 @@ test("an agent cannot change a project cap through the operator route", async ()
   expect((await put({ project: "agent-memory-project", agentMemoryMaxBytes: 8 * 2 ** 30 })).status).toBe(200);
 });
 
-test("the settings say whether the project's checkout carries the publication hook", async () => {
+test("the settings answer the publisher's own capability for the project's checkout", async () => {
   const { createManualProject } = await import("@/lib/projects/curation");
-  const record = (name: string, gate: boolean) => {
+  const record = (name: string, files: Record<string, string>) => {
     const root = fs.mkdtempSync(path.join(SANDBOX, `${name}-`));
-    if (gate) {
-      fs.mkdirSync(path.join(root, "scripts"));
-      fs.writeFileSync(path.join(root, "scripts", "local-gate.ts"), "");
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
     }
     const created = createManualProject(name, root);
     if (!created.ok) throw new Error(created.message);
     return created.entry.project;
   };
+  /* A `.git` entry is all the answer reads of the repository. */
+  const repository = { ".git": "gitdir: elsewhere\n" };
+  const gate = { "scripts/local-gate.ts": "" };
+  const declared = (publicationPrepare: number) => ({ "scripts/local-gate-capabilities.json": JSON.stringify({ publicationPrepare, publicationCheckpoints: 1, publicationQueueRegistration: 1 }) });
   const hook = async (project: string) => (await (await get(project)).json()).publicationHook;
-  expect(await hook(record("gated", true))).toBe(true);
-  expect(await hook(record("plain", false))).toBe(false);
-  expect(await hook("repo-never-recorded")).toBe(false);
+  expect(await hook(record("current-gate", { ...repository, ...gate, ...declared(3) }))).toBe(true);
+  /* The publisher runs an undeclared checkout through its own gate. */
+  expect(await hook(record("older-gate", { ...repository, ...gate }))).toBe(true);
+  expect(await hook(record("retired-gate", { ...repository, ...gate, ...declared(2) }))).toBe(false);
+  expect(await hook(record("no-gate", repository))).toBe(false);
+  expect(await hook(record("no-repository", gate))).toBe(false);
+  expect(await hook("repo-never-recorded")).toBeNull();
 });

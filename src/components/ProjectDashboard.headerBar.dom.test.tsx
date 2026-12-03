@@ -160,7 +160,7 @@ const OVERRIDES: Record<string, unknown> = {
     const method = (init?.method ?? "GET").toUpperCase();
     if (url.startsWith("/api/projects/settings?") && method === "GET") {
       const project = new URL(url, "http://x").searchParams.get("project")!;
-      return Response.json({ pipelineStageRuntime: pipelineStageRuntime(project), publicationHook: true });
+      return Response.json({ pipelineStageRuntime: pipelineStageRuntime(project), githubCiDecides: { enabled: false, changedAt: null, changedBy: null }, publicationHook: true });
     }
     if (url === "/api/projects/settings" && method === "PUT") return settingsReply();
     if (url === "/api/conversation-host") {

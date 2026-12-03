@@ -527,6 +527,10 @@ const MERGE_SETTING = { enabled: new URLSearchParams(location.search).get("merge
    (`?ci-decides=on|off`): a project with the repository publication hook. */
 const CI_DECIDES = new URLSearchParams(location.search).get("ci-decides");
 const CI_SETTING = { enabled: CI_DECIDES === "on" };
+/* Its save never answers with `?ci-write=hold` and is refused as a member's with
+   `?ci-write=refused`; `?ci-hook=none` is a checkout that cannot apply it. */
+const CI_WRITE = new URLSearchParams(location.search).get("ci-write");
+const CI_HOOK = new URLSearchParams(location.search).get("ci-hook") !== "none";
 /* #2146: the project's Bridge reports switch, off with `?bridge=off`, and the
    report log beside the seat's chat, empty with `?reports=empty`. */
 const BRIDGE_SETTING = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
@@ -5205,6 +5209,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         evidence.pipelineStageRuntime = body.pipelineStageRuntime;
       }
       if (typeof body.mergeOnReview === "boolean") MERGE_SETTING.enabled = body.mergeOnReview;
+      if (CI_WRITE && "githubCiDecides" in body) {
+        if (CI_WRITE === "hold") return new Promise<Response>(() => {});
+        return json({ code: "workspace_forbidden" }, 403);
+      }
       if (typeof (body as { githubCiDecides?: unknown }).githubCiDecides === "boolean") CI_SETTING.enabled = (body as { githubCiDecides: boolean }).githubCiDecides;
       if (typeof body.bridgeReports === "boolean") BRIDGE_SETTING.enabled = body.bridgeReports;
       if (body.project) asked = body.project;
@@ -5221,7 +5229,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       project: PROJECT,
       pipelineStageRuntime: evidence.pipelineStageRuntime,
       mergeOnReview: { enabled: MERGE_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" },
-      ...(CI_DECIDES ? { githubCiDecides: { enabled: CI_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" }, publicationHook: true } : {}),
+      ...(CI_DECIDES ? { githubCiDecides: { enabled: CI_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" }, publicationHook: CI_HOOK } : {}),
       bridgeReports: { enabled: BRIDGE_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" },
       reportTelegram: REPORT_TELEGRAM,
       reportDestination: REPORT_DESTINATION,

@@ -28,6 +28,23 @@ export function supportsPublicationFeature(root: string, capability: "publicatio
     return JSON.parse(fs.readFileSync(file, "utf8"))?.[capability] === 1;
   } catch { return false; }
 }
+/** Which gate the publisher can run for a checkout, and whether that gate
+ * understands the `githubCiDecides` policy. One rule for the publisher and for
+ * the settings answer that offers the switch. */
+export function publicationGateTools(root: string, canonicalRoot: string, ciDecides: boolean) {
+  const hasCandidateGate = fs.existsSync(path.join(root, "scripts/local-gate.ts"));
+  const preparation = hasCandidateGate ? publicationPreparationVersion(root) : undefined;
+  const checkpoints = hasCandidateGate && supportsPublicationFeature(root, "publicationCheckpoints");
+  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
+  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
+    && !supportsPublicationFeature(root, "publicationQueueRegistration");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade)
+    && fs.existsSync(path.join(canonicalRoot, "scripts/local-gate.ts"));
+  // Capability 2 is retired: the publisher refuses it under either policy.
+  const supportsCiPolicy = hasCandidateGate && preparation !== 2 && (canonicalTools || (!!preparation && !needsAdmissionUpgrade));
+  return { checkpoints, needsAdmissionUpgrade, canonicalTools, supportsCiPolicy };
+}
+
 export interface PublicationCheckReceipt {
   version: 1;
   binding: string;

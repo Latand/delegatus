@@ -5815,13 +5815,20 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
 
 /*
  * The `githubCiDecides` row on the phone's ⋯ sheet at 390, en and uk, light
- * and dark (`?ci-decides=off`): directly after the merge switch, off, then on
- * by its own 44 px switch, label and line whole on the screen.
+ * and dark: directly after the merge switch, off, then on by its own 44 px
+ * switch; a save still out; a member's refusal; and a switch left on where the
+ * checkout cannot apply it. Label and line are whole on the screen.
  *
  *   CI_DECIDES_PNG_DIR=… LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "publication switch"
  */
 browserTest("the publication switch stands after the merge switch on the phone's ⋯ sheet at 390, en and uk, light and dark", async () => {
+  const cases = [
+    { query: "ci-decides=off", states: [["off", "off", "off"], ["on", "on", "on"]] },
+    { query: "ci-decides=off&ci-write=hold", states: [["saving", "on", "saving"]] },
+    { query: "ci-decides=off&ci-write=refused", states: [["refused", "off", "ownerOnly"]] },
+    { query: "ci-decides=on&ci-hook=none", states: [["unsupported", "on", "unsupported"]] },
+  ] as const;
   const out = path.resolve(process.env.CI_DECIDES_PNG_DIR ?? ".artifacts/github-ci-decides");
   fs.mkdirSync(out, { recursive: true });
   const { base: fixtureBase, stop } = await serveFixture();
@@ -5830,46 +5837,50 @@ browserTest("the publication switch stands after the merge switch on the phone's
   try {
     for (const lang of ["en", "uk"] as const) {
       for (const scheme of ["light", "dark"] as const) {
-        const key = `390-${lang}-${scheme}`;
-        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: scheme });
-        await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
-        try {
-          const page = await context.newPage();
-          const pageErrors: string[] = [];
-          page.on("pageerror", (error) => pageErrors.push(error.message));
-          await page.goto(`${fixtureBase}/?kanban=1&ci-decides=off#p=atlas`);
-          await page.locator('[data-mobile2-open="menu"]').first().click({ timeout: 20_000 });
-          await page.locator('[data-mobile2-menu-row="rules"]').click();
-          await page.waitForSelector('[data-mobile2-sheet="menu"] [data-github-ci-decides]', { timeout: 10_000 });
-          for (const state of ["off", "on"] as const) {
-            if (state === "on") await page.locator("[data-github-ci-decides-switch]").click();
-            await page.waitForSelector(`[data-github-ci-decides="${state}"]`, { timeout: 10_000 });
-            await page.waitForFunction(() => !document.querySelector("[data-github-ci-decides-switch]")?.hasAttribute("disabled"), undefined, { timeout: 10_000 });
-            await page.locator("[data-github-ci-decides]").scrollIntoViewIfNeeded();
-            await pause(page, 400);
-            await page.screenshot({ path: path.join(out, `phone-${state}-${key}.png`) });
-            const got = await page.evaluate(() => {
-              const row = document.querySelector("[data-github-ci-decides]")!;
-              const name = row.querySelector("span.flex-1")!;
-              const line = row.querySelector('[role="status"]')!;
-              const range = document.createRange();
-              range.selectNodeContents(line);
-              const toggle = row.querySelector("[data-github-ci-decides-switch]")!.getBoundingClientRect();
-              const a = name.getBoundingClientRect();
-              return {
-                afterMerge: row.parentElement?.previousElementSibling?.firstElementChild?.hasAttribute("data-merge-on-review") === true,
-                label: name.textContent?.trim(), hint: line.textContent?.trim(),
-                whole: [...range.getClientRects()].every((r) => r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight),
-                switchBigEnough: toggle.width >= 44 && toggle.height >= 44,
-                labelMeetsSwitch: a.right > toggle.left + 0.5 && a.bottom > toggle.top && a.top < toggle.bottom,
-              };
-            });
-            const want = { afterMerge: true, label: translate(lang, "projectSettings.githubCiDecides"), hint: translate(lang, `projectSettings.githubCiDecides.${state}`), whole: true, switchBigEnough: true, labelMeetsSwitch: false };
-            if (JSON.stringify(got) !== JSON.stringify(want)) failures.push(`${key} ${state}: ${JSON.stringify(got)}`);
+        for (const { query, states } of cases) {
+          const key = `390-${lang}-${scheme}`;
+          const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: scheme });
+          await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
+          try {
+            const page = await context.newPage();
+            const pageErrors: string[] = [];
+            page.on("pageerror", (error) => pageErrors.push(error.message));
+            await page.goto(`${fixtureBase}/?kanban=1&${query}#p=atlas`);
+            await page.locator('[data-mobile2-open="menu"]').first().click({ timeout: 20_000 });
+            await page.locator('[data-mobile2-menu-row="rules"]').click();
+            await page.waitForSelector('[data-mobile2-sheet="menu"] [data-github-ci-decides]', { timeout: 10_000 });
+            for (const [state, position, line] of states) {
+              if (state === "on" || state === "saving" || state === "refused") await page.locator("[data-github-ci-decides-switch]").click();
+              const hint = translate(lang, line === "ownerOnly" ? "settings.legatus.ownerOnly" : `projectSettings.githubCiDecides.${line}`);
+              await page.waitForFunction((text) => document.querySelector('[data-github-ci-decides] [role="status"]')?.textContent === text, hint, { timeout: 10_000 });
+              await page.locator("[data-github-ci-decides]").scrollIntoViewIfNeeded();
+              await pause(page, 400);
+              await page.screenshot({ path: path.join(out, `phone-${state}-${key}.png`) });
+              const got = await page.evaluate(() => {
+                const row = document.querySelector("[data-github-ci-decides]")!;
+                const name = row.querySelector("span.flex-1")!;
+                const line = row.querySelector('[role="status"]')!;
+                const range = document.createRange();
+                range.selectNodeContents(line);
+                const control = row.querySelector<HTMLButtonElement>("[data-github-ci-decides-switch]")!;
+                const toggle = control.getBoundingClientRect();
+                const a = name.getBoundingClientRect();
+                return {
+                  afterMerge: row.parentElement?.previousElementSibling?.firstElementChild?.hasAttribute("data-merge-on-review") === true,
+                  position: row.getAttribute("data-github-ci-decides"), disabled: control.disabled,
+                  label: name.textContent?.trim(), hint: line.textContent?.trim(),
+                  whole: [...range.getClientRects()].every((r) => r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight),
+                  switchBigEnough: toggle.width >= 44 && toggle.height >= 44,
+                  labelMeetsSwitch: a.right > toggle.left + 0.5 && a.bottom > toggle.top && a.top < toggle.bottom,
+                };
+              });
+              const want = { afterMerge: true, position, disabled: state === "saving" || state === "refused", label: translate(lang, "projectSettings.githubCiDecides"), hint, whole: true, switchBigEnough: true, labelMeetsSwitch: false };
+              if (JSON.stringify(got) !== JSON.stringify(want)) failures.push(`${key} ${state}: ${JSON.stringify(got)}`);
+            }
+            if (pageErrors.length) failures.push(`${key} ${query}: page errors ${pageErrors.join(" | ")}`);
+          } finally {
+            await context.close();
           }
-          if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
         }
       }
     }

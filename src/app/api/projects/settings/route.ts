@@ -2,6 +2,7 @@ import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute
 import { NextRequest, NextResponse } from "next/server";
 
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
+import { publicationGateTools } from "@/lib/git/publicationCheckReceipt";
 import { readCloudEnvironmentBindings, type CloudEnvironmentProjection } from "@/lib/projects/codexCloudEnvironments";
 import { readClaudeCloudReadiness } from "@/lib/projects/claudeCloudTasks";
 import { validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
@@ -42,6 +43,7 @@ import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
 import { refuseAnonymous, recordTeamEvent, teamActor } from "@/lib/team";
 import { assertProjectReportDestination } from "@/lib/team/workspaceDefaults";
 import { TeamError } from "@/lib/team/members";
+import { teamMode } from "@/lib/team/sessions";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import fs from "node:fs";
 import path from "node:path";
@@ -81,9 +83,9 @@ export interface ProjectSettingsResponse {
   pipelineStageRuntimeSetting?: ReturnType<typeof pipelineStageRuntimeSetting>;
   mergeOnReview: MergeOnReviewSetting;
   githubCiDecides: ReturnType<typeof githubCiDecidesSetting>;
-  /** The project's checkout carries the repository publication hook, the one
-      kind of publication `githubCiDecides` changes. */
-  publicationHook: boolean;
+  /** Whether the publisher can apply `githubCiDecides` to the project's
+      checkout. Null while no checkout of the project is on record. */
+  publicationHook: boolean | null;
   bridgeReports: BridgeReportsSetting;
   /** What the operator chose for reports besides the bridge log
       (docs/design/orchestrator-reports.md §5.6): a chat, "Log only"
@@ -110,11 +112,18 @@ function projectRootOf(key: string): string | undefined {
     ?? lastScannedProjectCatalog()?.find(row => canonicalProject(row.project) === key)?.projectRoot;
 }
 
-/** The publisher's own test for a repository gate (`hasCandidateGate` in
-    pipelines/git.ts), read from the project's checkout: one stat, no scan. */
-function hasPublicationHook(key: string): boolean {
+/** The publisher's own capability rule, read from the project's checkout, which
+    its lanes' worktrees come from: a few stats, no scan. */
+function publicationHook(key: string): boolean | null {
   const root = projectRootOf(key);
-  return !!root && fs.existsSync(path.join(root, "scripts/local-gate.ts"));
+  if (!root) return null;
+  return fs.existsSync(path.join(root, ".git")) && publicationGateTools(root, path.resolve(process.cwd()), true).supportsCiPolicy;
+}
+
+/** The authority for `githubCiDecides`: the verified operator, and on a team
+    install only the owner's own session. */
+function installationOwner(request: NextRequest): boolean {
+  return requireOperatorAuthority(request).ok && (teamMode() !== "team" || requestWorkspaceScope(request)?.owner === true);
 }
 
 function answer(project: string): ProjectSettingsResponse {
@@ -137,7 +146,7 @@ function answer(project: string): ProjectSettingsResponse {
     agentMemoryMaxBytes: projectAgentMemoryMax(key),
     mergeOnReview: mergeOnReviewSetting(key),
     githubCiDecides: githubCiDecidesSetting(key),
-    publicationHook: hasPublicationHook(key),
+    publicationHook: publicationHook(key),
     bridgeReports: bridgeReportsSetting(key),
     reportTelegram: choice,
     reportDestination: effectiveReportTelegram(key),
@@ -228,6 +237,10 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     const authority = requireOperatorAuthority(request);
     if (!authority.ok) return NextResponse.json({ error: authority.error, code: "operator_only" }, { status: authority.status, headers });
   }
+  /* Refused before any other field of the same write lands. */
+  if (ci !== undefined && !installationOwner(request)) {
+    return NextResponse.json({ error: "only the installation owner can change the publication checks", code: "operator_only" }, { status: 403, headers });
+  }
   if (name !== undefined || archived !== undefined) {
     const authority = requireOperatorAuthority(request);
     if (!authority.ok) return NextResponse.json({ error: authority.error, code: "operator_only" }, { status: authority.status, headers });
@@ -292,8 +305,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
     }
   }
   if (typeof ci === "boolean") {
-    const scope = requestWorkspaceScope(request);
-    if (!requireOperatorAuthority(request).ok || (scope && (!scope.canAct(project) || !["owner", "manager"].includes(scope.access(project))))) {
+    if (!installationOwner(request)) {
       return NextResponse.json({ error: "project access changed", code: "workspace_denied" }, { status: 403, headers });
     }
     if (!setGithubCiDecides(project, ci, actor.kind === "member" ? actor.memberId : "operator")) {

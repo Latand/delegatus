@@ -30,7 +30,11 @@ installation. The publication verifies pushed commits with the privacy gate and 
 `git diff --check` from the merge base to the accepted head. The native
 transport verifies the receipt and scans privacy inputs again. GitHub CI
 judges types, tests and the other heavy checks. Set the switch to `false`
-to restore the full plan. `GET /api/projects/settings?project=…` returns
+to restore the full plan. The project's ⋯ menu offers the same switch. On a
+team install only the installation owner's session may change it. The `publicationHook`
+field of the settings answer applies the publisher's own capability rule to the
+project's checkout, and is `null` while no checkout is on record.
+`GET /api/projects/settings?project=…` returns
 the effective switch with its server-recorded actor and change time. After a
 verified project rename, existing and new lanes inherit the recorded choice.
 An explicit setting on the current project key takes precedence.

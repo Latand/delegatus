@@ -22,7 +22,7 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationGateTools, publicationPreparationVersion, readPublicationCheckReceipt } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
 import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -2796,12 +2796,8 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   // import.meta.dir here, and the image copies the gate into that root.
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
-  const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
-  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
-  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
-    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
-  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
-  if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
+  const { checkpoints, canonicalTools, supportsCiPolicy } = publicationGateTools(pipeline.worktreeDir, canonicalRoot, ciDecides);
+  if (ciDecides && !supportsCiPolicy) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
   }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");

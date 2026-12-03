@@ -606,6 +606,30 @@ describe("workspace authority", () => {
     }
   });
 
+  test("only the installation owner changes the publication checks on a team install", async () => {
+    const project = "repo-alpha";
+    const read = async () => (await (await settingsGET(request(`/api/projects/settings?project=${project}`, owner))).json());
+    const write = (actor: Member, change: Record<string, unknown>) => settingsPUT(request("/api/projects/settings", actor, "PUT", { project, ...change }));
+    const before = await read();
+    expect(before.githubCiDecides.enabled).toBe(false);
+    for (const actor of [member, outsider]) {
+      const denied = await write(actor, { githubCiDecides: true });
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toEqual(routeTargetDenied);
+    }
+    /* A manager passes the team gate; nothing of a mixed write lands either. */
+    for (const change of [{ githubCiDecides: true }, { githubCiDecides: true, bridgeReports: false }]) {
+      const denied = await write(manager, change);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "operator_only" });
+    }
+    expect(await read()).toEqual(before);
+    expect((await write(owner, { githubCiDecides: true })).status).toBe(200);
+    expect((await read()).githubCiDecides).toMatchObject({ enabled: true, changedBy: owner.id });
+    expect((await write(manager, { githubCiDecides: false })).status).toBe(403);
+    expect((await read()).githubCiDecides.enabled).toBe(true);
+  });
+
   test("a manager reads only catalog files and cannot place an undiscovered key", async () => {
     const previousHome = process.env.HOME;
     // The file route treats the state directory as private, even for a catalog root.
