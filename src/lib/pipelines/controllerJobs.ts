@@ -5,6 +5,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { assertOperationLease, withoutOperationLease } from "@/lib/operationLease";
 import { requestPipelineTick } from "./controllerSignal";
+import { findControllerPipeline } from "./store";
 import type { ProvisioningStepView } from "./provisioningRecord";
 
 type ProvisioningGitStep = "common-directory" | "fetch" | "worktree-add";
@@ -24,7 +25,7 @@ const host = globalThis as typeof globalThis & {
   __llvPipelineControllerJobs?: Map<string, Promise<void>>;
   __llvPipelineControllerJobChanges?: Set<string>;
   __llvPipelineControllerActiveJobs?: Set<string>;
-  __llvPipelineCapacityWaiters?: Map<string, Map<JobKind, Set<string>>>;
+  __llvPipelineCapacityWaitOrigins?: Map<string, Map<HandoffPool, Map<string, string>>>;
   __llvPipelineCapacityGrants?: Map<string, symbol>;
   __llvPipelineControllerJobResumes?: Map<string, () => void>;
 };
@@ -40,34 +41,56 @@ const jobKind = (identity: string): JobKind => JSON.parse(identity)[2] ?? "settl
 const freeSlots = (kind: JobKind) => PIPELINE_CONTROLLER_MAX_JOBS - [...active].filter(identity => jobKind(identity) === kind).length;
 const hasCapacity = (kind: JobKind) => freeSlots(kind) > 0;
 type HandoffPool = "settlement" | "publication";
-const waiters = host.__llvPipelineCapacityWaiters ??= new Map<string, Map<JobKind, Set<string>>>();
+const waiters = host.__llvPipelineCapacityWaitOrigins ??= new Map<string, Map<HandoffPool, Map<string, string>>>();
 const grants = host.__llvPipelineCapacityGrants ??= new Map<string, symbol>();
 const handoffCapacity = (kind: HandoffPool) => hasCapacity("settlement") && (kind === "settlement" || hasCapacity("publication"));
 const localPools = () => waiters.get(statePath("pipelines"));
+
+export const handoffWaitDetail = (pool: HandoffPool) => `passed-stage handoff waiting for the ${pool} pool since `;
+export const controllerJobRunning = (id: string, kind: JobKind) => jobs.has(key(id, kind));
+
+type WaitEntry = [id: string, since: string];
+const waitOrder = ([id, since]: WaitEntry, [otherId, otherSince]: WaitEntry) =>
+  since.localeCompare(otherSince) || id.localeCompare(otherId);
+
+function canTakeHandoff(id: string, pool: HandoffPool): boolean {
+  const available = (kind: HandoffPool) => !controllerJobRunning(id, kind) && !active.has(key(id, kind));
+  return available("settlement") && (pool === "settlement" || available("publication"));
+}
 
 /** These are scheduling hints only. The committing cursor and pending receipt
  * own restart recovery. A delayed handoff always re-enters normal selection. */
 export function controllerCapacityAvailable(id: string, kind: JobKind): boolean {
   if (grants.has(key(id, kind))) return true;
-  const queued = localPools()?.get(kind);
   const free = freeSlots(kind);
-  return free > 0 && (free > (queued?.size ?? 0) || queued?.values().next().value === id);
-}
-
-export function waitForControllerCapacity(id: string, kind: HandoffPool): boolean {
-  if (jobs.has(key(id, kind))) return false;
-  forgetControllerCapacityWait(id, kind === "settlement" ? "publication" : "settlement");
-  const root = statePath("pipelines");
-  const pools = waiters.get(root) ?? new Map<JobKind, Set<string>>();
-  const queued = pools.get(kind) ?? new Set<string>();
-  pools.set(kind, queued);
-  waiters.set(root, pools);
-  queued.add(id);
-  if (handoffCapacity(kind)) withoutOperationLease(requestPipelineTick);
+  if (free <= 0 || kind === "provisioning") return free > 0;
+  const queued = localPools()?.get(kind);
+  if (!queued?.size) return true;
+  // A publication handoff first needs a settlement job. Only contenders
+  // that could occupy both slots can displace an independent publisher.
+  if (kind === "publication" && freeSlots("settlement") < free) return true;
+  const since = queued.get(id);
+  let reserved = 0;
+  for (const contender of queued) {
+    if (since !== undefined && waitOrder(contender, [id, since]) >= 0) continue;
+    if (canTakeHandoff(contender[0], kind) && ++reserved >= free) return false;
+  }
   return true;
 }
 
-export function forgetControllerCapacityWait(id: string, kind: JobKind): void {
+export function waitForControllerCapacity(id: string, kind: HandoffPool, since: string): void {
+  if (controllerJobRunning(id, kind)) return;
+  forgetControllerCapacityWait(id, kind === "settlement" ? "publication" : "settlement");
+  const root = statePath("pipelines");
+  const pools = waiters.get(root) ?? new Map<HandoffPool, Map<string, string>>();
+  const queued = pools.get(kind) ?? new Map<string, string>();
+  queued.set(id, since);
+  pools.set(kind, queued);
+  waiters.set(root, pools);
+  if (handoffCapacity(kind)) withoutOperationLease(requestPipelineTick);
+}
+
+export function forgetControllerCapacityWait(id: string, kind: HandoffPool): void {
   const pools = localPools();
   const queued = pools?.get(kind);
   if (queued?.delete(id) && !queued.size) pools!.delete(kind);
@@ -76,40 +99,58 @@ export function forgetControllerCapacityWait(id: string, kind: JobKind): void {
 
 /** Each pool gets one priority selection. The remaining scheduler budget
  * still serves the durable dirty, due and fair walks. */
-export function takeControllerCapacityGrants(excluded: readonly string[]) {
+export async function takeControllerCapacityGrants(excluded: readonly string[]) {
   const selected: Array<{ id: string; release: () => void }> = [];
-  // Rotate serviced pools behind their peer when both need the last
-  // settlement slot. Publication waiters re-enter through settlement first.
   const pools = localPools();
   if (!pools) return selected;
+  const candidates: Array<{ kind: HandoffPool; id: string; since: string }> = [];
   for (const [kind, queued] of [...pools]) {
-    if (kind === "provisioning" || !handoffCapacity(kind)) continue;
-    for (const id of queued) {
-      if (excluded.includes(id)) continue;
-      const identities = [key(id, "settlement")];
-      if (kind === "publication") identities.push(key(id, kind));
-      if (identities.some(identity => jobs.has(identity) || active.has(identity))) continue;
-      const token = Symbol();
-      for (const identity of identities) {
-        active.add(identity);
-        grants.set(identity, token);
+    if (!handoffCapacity(kind)) continue;
+    for (const [id, since] of [...queued].sort(waitOrder)) {
+      if (excluded.includes(id) || !canTakeHandoff(id, kind)) continue;
+      const lane = await findControllerPipeline(id).catch(error => {
+        assertOperationLease();
+        withoutOperationLease(requestPipelineTick);
+        throw error;
+      });
+      assertOperationLease();
+      if (localPools()?.get(kind)?.get(id) !== since) continue;
+      if (lane?.state !== "running" || lane.closedAt || lane.hiddenAt || lane.cursor?.state !== "committing"
+        || lane.stateDetail !== handoffWaitDetail(kind) + since || lane.delivery?.operation?.state === "running"
+        || (kind === "publication" && (!lane.delivery?.active || lane.delivery.operation?.state !== "pending"))) {
+        forgetControllerCapacityWait(id, kind);
+        await yieldToRuntime();
+        assertOperationLease();
+        continue;
       }
-      queued.delete(id);
-      pools.delete(kind);
-      if (queued.size) pools.set(kind, queued);
-      selected.push({ id, release() {
-        const unused = identities.filter(identity => grants.get(identity) === token);
-        if (!unused.length) return;
-        for (const identity of unused) {
-          grants.delete(identity);
-          active.delete(identity);
-        }
-        resumeWaitingJobs();
-      } });
+      candidates.push({ kind, id, since });
       break;
     }
   }
-  if (!pools.size) waiters.delete(statePath("pipelines"));
+  // Acquire together after all fallible reads. Keep the queue entry until
+  // the named job actually starts, including across a failed work selection.
+  for (const { kind, id, since } of candidates) {
+    const queued = pools.get(kind);
+    if (!queued || localPools() !== pools || queued.get(id) !== since || !handoffCapacity(kind) || !canTakeHandoff(id, kind)) continue;
+    const identities = [key(id, "settlement")];
+    if (kind === "publication") identities.push(key(id, kind));
+    const token = Symbol();
+    for (const identity of identities) {
+      active.add(identity);
+      grants.set(identity, token);
+    }
+    pools.delete(kind);
+    pools.set(kind, queued);
+    selected.push({ id, release() {
+      const unused = identities.filter(identity => grants.get(identity) === token);
+      if (!unused.length) return;
+      for (const identity of unused) {
+        grants.delete(identity);
+        active.delete(identity);
+      }
+      resumeWaitingJobs();
+    } });
+  }
   return selected;
 }
 
@@ -140,7 +181,7 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   // provisioning each retain their own bounded capacity while they wait.
   if (jobs.has(identity) || !controllerCapacityAvailable(id, kind)) return false;
   grants.delete(identity);
-  forgetControllerCapacityWait(id, kind);
+  if (kind !== "provisioning") forgetControllerCapacityWait(id, kind);
   active.add(identity);
   const waitOutsideCapacity = async (wait: Promise<void>) => {
     // Keep scheduling custody while a repository predecessor owns the work.

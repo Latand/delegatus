@@ -1,8 +1,10 @@
-import { expect, test, harness, tickPipelines, loadPipelines, savePipelines, create, BUILD_ONLY, realExec, fs, path, engineModule, publishHarness } from "./engine.fixture";
+import { expect, test, harness, tickPipelines, loadPipelines, savePipelines, pipelineIdentity, create, BUILD_ONLY, realExec, fs, path, engineModule, publishHarness } from "./engine.fixture";
 
 import { tickPipelinesController } from "./controllerPass";
-import { pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, waitForPipelineControllerJob } from "./controllerJobs";
+import { forgetControllerCapacityWait, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takeControllerCapacityGrants, waitForPipelineControllerJob } from "./controllerJobs";
 
+import { withControllerPipelineScope } from "./controllerScope";
+import { latch } from "./fixtures/ownedStageControl";
 import { spyOn } from "bun:test";
 import { restartedTick } from "./engine.mechanicalRecovery.fixture";
 
@@ -141,6 +143,21 @@ if (process.env.MECHANICAL_STATE) test("restart observation", async () => {
         expect(publisher.order.filter(value => value === "commit")).toHaveLength(1);
         expect(publisher.order.filter(value => value.startsWith("push:"))).toHaveLength(1);
       } finally { versionSpy.mockRestore(); }
+    } else if (mode === "settlement-reverse-discovery") {
+      const holds = Array.from({ length: 4 }, () => latch());
+      try {
+        for (const [i, hold] of holds.entries())
+          expect(startPipelineControllerJob(`held-${i}`, () => hold.promise, async () => "unchanged")).toBe(true);
+        for (const id of ["a-younger", "z-older"])
+          await withControllerPipelineScope([id], () => tickPipelines([], h.ports));
+        holds[0]!.resolve();
+        await waitForPipelineControllerJob("held-0", "settlement");
+        const grants = await takeControllerCapacityGrants([]);
+        try {
+          expect(grants.map(grant => grant.id)).toEqual(["z-older"]);
+          expect(startPipelineControllerJob("z-older", async () => {}, async () => "unchanged")).toBe(true);
+        } finally { for (const grant of grants) grant.release(); }
+      } finally { for (const hold of holds) hold.resolve(); await settlePipelineControllerJobs(); }
     } else if (mode.startsWith("settlement")) {
       let release!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
@@ -194,7 +211,7 @@ test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-hea
   expect(parked.stateDetail).toContain("publication pool since");
   const oldOperation = parked.delivery!.operation!;
   expect(oldOperation.state).toBe("pending");
-  if (action !== "custody") {
+  if (!action.startsWith("custody")) {
     oldOperation.state = "settled";
     oldOperation.result = { ok: false, error: "publication admission superseded by the passed-stage settlement decision" };
   }
@@ -221,7 +238,7 @@ test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-hea
     const waiting = await restartedTick(manualAt, "publication-block", undefined, lane.id);
     expect(waiting.lane.state, waiting.lane.stateDetail ?? undefined).toBe("running");
     expect(waiting.lane.stateDetail).toBe(`passed-stage handoff waiting for the publication pool since ${manualAt}`);
-    if (automatic || action === "custody") {
+    if (automatic || action.startsWith("custody")) {
       expect(waiting.lane.publicationRecovery?.[oldOperation.sha]?.history).toContainEqual(expect.objectContaining({
         operationId: oldOperation.id, cause: "superseded", retryAt: null }));
       expect(waiting.lane.runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
@@ -249,6 +266,32 @@ test.each(["automatic", "legacy-running", "retry-stage", "publish", "publish-hea
   const after = await restartedTick(manualAt, "publication-free", undefined, lane.id);
   expect(after.publicationOrder).toHaveLength(0);
 }, 240_000);
+
+test("a restarted controller restores settlement priority when the younger wait is rediscovered first", async () => {
+  const h = harness();
+  await create(h.ports, BUILD_ONLY as never);
+  await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  const seed = loadPipelines()[0]!;
+  seed.cursor!.state = "committing";
+  Object.assign(seed.runs[0]!.attempts[0]!, { state: "committing", verdict: { status: "pass" } });
+  const ids = ["z-older", "a-younger"];
+  savePipelines(ids.map(id => ({ ...structuredClone(seed), id, ...pipelineIdentity(id, seed.task, seed.repoDir), delivery: undefined })));
+  const hold = latch();
+  try {
+    for (let i = 0; i < 4; i++)
+      expect(startPipelineControllerJob(`held-${i}`, () => hold.promise, async () => "unchanged")).toBe(true);
+    for (const [i, id] of ids.entries()) {
+      const since = `2026-10-29T08:00:0${i}.000Z`;
+      h.ports.now = () => since;
+      await withControllerPipelineScope([id], () => tickPipelines([], h.ports));
+      expect(loadPipelines().find(row => row.id === id)?.stateDetail).toBe(`passed-stage handoff waiting for the settlement pool since ${since}`);
+    }
+  } finally {
+    for (const id of ids) forgetControllerCapacityWait(id, "settlement");
+    hold.resolve(); await settlePipelineControllerJobs();
+  }
+  await restartedTick("2026-10-30T08:00:00.000Z", "settlement-reverse-discovery");
+}, 120_000);
 
 test("settlement capacity retains the passed attempt across controller restarts", async () => {
   const h = harness();

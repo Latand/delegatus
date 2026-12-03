@@ -34,7 +34,7 @@ import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
 import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
-import { forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
+import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -5504,6 +5504,16 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
   return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
+}
+
+function retirePendingStageReservation(pipeline: Pipeline): void {
+  const operation = pipeline.delivery?.operation;
+  if (operation?.state === "pending") {
+    operation.state = "settled";
+    operation.result = { ok: false, outcome: "superseded", error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED };
+  } else if (operation?.state === "settled" && supersededAdmission(operation)) {
+    operation.result!.outcome = "superseded";
+  }
 }
 
 function supersededAdmission(operation: NonNullable<NonNullable<Pipeline["delivery"]>["operation"]>): boolean {
@@ -14526,8 +14536,6 @@ async function recordStageSettlementPreparationFailure(preview: Pipeline, identi
   }
 }
 
-const handoffWaitDetail = (pool: "settlement" | "publication") => `passed-stage handoff waiting for the ${pool} pool since `;
-
 /** Only the scheduling hint is volatile. Leave the accepted attempt and exact
  * reservation under their existing fences until a fresh controller selection. */
 async function waitForStageHandoff(preview: Pipeline, pool: "settlement" | "publication", ports: PipelinePorts): Promise<boolean> {
@@ -14536,16 +14544,18 @@ async function waitForStageHandoff(preview: Pipeline, pool: "settlement" | "publ
     || preview.delivery?.operation?.state === "running") return false;
   const detail = handoffWaitDetail(pool);
   if (preview.stateDetail?.startsWith(detail)) {
-    waitForControllerCapacity(preview.id, pool);
+    waitForControllerCapacity(preview.id, pool, preview.stateDetail.slice(detail.length));
     return false;
   }
   const fence = controllerTickFingerprint(preview);
   return withPipelineMutation(async (pipelines, persist) => {
     const current = pipelines.find(pipeline => pipeline.id === preview.id);
-    if (!current || controllerTickFingerprint(current) !== fence || !waitForControllerCapacity(current.id, pool)) return false;
+    if (!current || controllerTickFingerprint(current) !== fence || controllerJobRunning(current.id, pool)) return false;
     delete currentAttempt(current, current.cursor!.stageId)!.settlementAdmissionRetry;
-    current.stateDetail = detail + ports.now();
+    const since = ports.now();
+    current.stateDetail = detail + since;
     await persist([current]);
+    waitForControllerCapacity(current.id, pool, since);
     return true;
   });
 }
@@ -17808,15 +17818,7 @@ async function applyPipelinePatch(
         current.state = "running";
         current.pausedState = null;
         current.stateDetail = "passed stage head verification and publication pending";
-        const operation = current.delivery?.operation;
-        // A custody retry invalidates a reservation before dispatch. Keep its
-        // disposition until the normal queue records it and verifies a new one.
-        if (operation?.state === "pending") {
-          operation.state = "settled";
-          operation.result = { ok: false, outcome: "superseded", error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED };
-        } else if (operation?.state === "settled" && supersededAdmission(operation)) {
-          operation.result!.outcome = "superseded";
-        }
+        retirePendingStageReservation(current);
         delete current.publicationAdmission;
         await persist(); requestPipelineTick();
         return { pipeline: current };
@@ -17860,7 +17862,7 @@ async function applyPipelinePatch(
         current.stateDetail = null;
         // The old pending fence named the parked state. A replacement remains
         // per-lane and cannot race a running writer (refused above).
-        if (current.delivery.operation?.state === "pending") delete current.delivery.operation;
+        retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
       const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,

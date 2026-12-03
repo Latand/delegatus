@@ -1,10 +1,11 @@
 import { expect, test, harness, create, createPipelineFromRequest, BUILD_ONLY, loadPipelines, savePipelines, tickPipelines, pipelineIdentity, publishHarness, Database, path, fs, spawn, realWorktreeLane, stopFixtureProcess, defaultPipelinePorts, crypto, registerPipelineTick, reserveActivationOnly } from "./engine.fixture";
 import { FlowPipelineController, type FlowPipelineControllerHeartbeat } from "./controller";
+import { pipelinePublicationFence } from "./git";
 import { requestPipelineTick } from "./controllerSignal";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
+import { forgetControllerCapacityWait, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
 import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, controllerFlowAttached, acknowledgePipelineControllerWork, archiveSettledPipelines, controllerPipelineVersion, findControllerPipeline, pipelineControllerReady, selectControllerPipelines, selectPipelineControllerWork, withPipelineMutation, withDeliveryMutationAsync, withPipelineControllerMutation, controllerUnclaimedPublications, PipelineStoreError } from "./store";
 import { SqliteStateCollection, StateSnapshotChangedError, resetStateReadonlyConnectionCountForTests, stateReadonlyConnectionCountForTests } from "@/lib/state/sqliteStateStore";
 import { setSystemTime, spyOn } from "bun:test";
@@ -267,23 +268,93 @@ test.each(["settlement", "publication"] as const)("an unchanged %s slot release 
   }
 });
 
-test("one free slot selects the oldest eligible waiter and returns an unused grant", async () => {
+test("a standalone publisher uses the last publication slot while settlement stays full", async () => {
+  const { h, lane } = await committing("remote-branch");
+  const publisher = publishHarness(h);
+  lane.state = "paused";
+  lane.lastPassedCommit = publisher.passedSha;
+  publisher.setLocalHead(publisher.passedSha);
+  publisher.setDirty(false);
+  lane.delivery!.operation = { id: "standalone-reservation", state: "pending", epoch: lane.delivery!.epoch, sha: lane.lastPassedCommit };
+  lane.delivery!.operation.fence = pipelinePublicationFence(lane);
+  const joint = await committing("remote-branch");
+  publishHarness(joint.h);
+  const held = latch(), lastPublisher = latch();
+  try {
+    for (let i = 0; i < 4; i++) expect(startPipelineControllerJob(`publisher-${i}`,
+      () => (i === 0 ? lastPublisher : held).promise, async () => "unchanged", "publication")).toBe(true);
+    await tickPipelinesController([], joint.h.ports);
+    await waitForPipelineControllerJob(joint.lane.id, "settlement");
+    const waiting = loadPipelines()[0]!;
+    expect(waiting.stateDetail).toContain("publication pool since");
+    for (let i = 0; i < 4; i++) expect(startPipelineControllerJob(`settler-${i}`, () => held.promise, async () => "unchanged")).toBe(true);
+    savePipelines([lane, waiting]);
+    lastPublisher.resolve();
+    await waitForPipelineControllerJob("publisher-0", "publication");
+    await tickPipelinesController([], h.ports);
+    await waitForPipelineControllerJob(lane.id, "publication");
+    expect(publisher.order.filter(item => item.startsWith("push:"))).toHaveLength(1);
+    expect(loadPipelines().find(row => row.id === lane.id)?.delivery?.operation).toMatchObject({
+      reservationId: "standalone-reservation", state: "settled", result: { ok: true },
+    });
+    expect(loadPipelines().find(row => row.id === waiting.id)?.delivery?.operation).toEqual(waiting.delivery?.operation);
+  } finally {
+    forgetControllerCapacityWait(joint.lane.id, "publication");
+    held.resolve(); lastPublisher.resolve(); await settlePipelineControllerJobs();
+  }
+});
+
+test.each(["selection refusal", "closed backlog"] as const)("one unchanged release admits the oldest eligible waiter after %s", async mode => {
+  const { h, lane } = await committing();
+  const ids = mode === "selection refusal" ? ["busy", "oldest", "later"] : ["closed-1", "closed-2", "closed-3", "oldest"];
+  const rows = ids.map((id, i) => {
+    const row = structuredClone(lane);
+    Object.assign(row, { id, ...pipelineIdentity(id, lane.task, lane.repoDir), delivery: undefined });
+    row.stateDetail = `passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:0${i}.000Z`;
+    return row;
+  });
+  savePipelines(rows);
   const releases = Array.from({ length: 4 }, () => latch());
+  const busy = latch();
   const cleanup: Array<() => void> = [];
   try {
     for (const [index, release] of releases.entries())
       expect(startPipelineControllerJob(`slot-${index}`, () => release.promise, async () => "held")).toBe(true);
-    for (const id of ["busy", "oldest", "later", "oldest"]) waitForControllerCapacity(id, "settlement");
+    for (const [i, id] of ids.entries()) waitForControllerCapacity(id, "settlement", `2026-10-29T08:00:0${i}.000Z`);
+    if (mode === "closed backlog") {
+      for (const row of rows.slice(0, -1)) { row.state = "closed"; row.closedAt = h.ports.now(); }
+      savePipelines(rows);
+    } else {
+      expect(startPipelineControllerJob("busy", () => busy.promise, async () => "unchanged", "provisioning")).toBe(true);
+    }
     releases[0]!.resolve();
     await waitForPipelineControllerJob("slot-0", "settlement");
-    for (const expected of ["oldest", "later", "busy"]) {
-      const grants = takeControllerCapacityGrants(expected === "busy" ? [] : ["busy"]);
+    if (mode === "selection refusal") {
+      const wake = latch();
+      const unregister = registerPipelineTick(async () => { wake.resolve(); });
+      const select = spyOn(SqliteStateCollection.prototype, "pipelineTickWork").mockImplementationOnce((_now, _excluded, _limit, preferred) => {
+        expect(preferred).toEqual(["oldest"]);
+        throw new PipelineStoreError("selection temporarily unavailable");
+      });
+      try {
+        await tickPipelinesController([], h.ports);
+        expect(select).toHaveBeenCalledTimes(1);
+        await until(wake.promise);
+      } finally { select.mockRestore(); unregister(); }
+    }
+    for (const expected of mode === "selection refusal" ? ["oldest", "later", "busy"] : ["oldest"]) {
+      if (expected === "busy") { busy.resolve(); await waitForPipelineControllerJob("busy", "provisioning"); }
+      const grants = await takeControllerCapacityGrants(expected === "busy" ? [] : ["busy"]);
       cleanup.push(...grants.map(grant => grant.release));
       expect(grants.map(grant => grant.id)).toEqual([expected]);
       expect(startPipelineControllerJob("new-arrival", async () => {}, async () => "held")).toBe(false);
+      expect(startPipelineControllerJob(expected, async () => {}, async () => "unchanged")).toBe(true);
+      await waitForPipelineControllerJob(expected, "settlement");
       grants[0]!.release();
     }
   } finally {
+    for (const id of ids) forgetControllerCapacityWait(id, "settlement");
+    busy.resolve();
     for (const release of cleanup) release();
     for (const release of releases) release.resolve();
     await settlePipelineControllerJobs();

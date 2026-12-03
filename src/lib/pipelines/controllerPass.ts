@@ -24,7 +24,7 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
  * fair cursor also observes host/account events without a pipeline write. */
 export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
-  let grants: ReturnType<typeof takeControllerCapacityGrants> = [];
+  let grants: Awaited<ReturnType<typeof takeControllerCapacityGrants>> = [];
   const pass = awaitLeasedOperation("pipelines.controller-schedule", () => withViewerOperation("pipelines.controller-schedule", async () => {
     // Let the caller's reader work finish its turn before scheduler admission.
     // Capture changes, deadlines and ownership only after this checkpoint.
@@ -34,7 +34,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
     const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    grants = takeControllerCapacityGrants(excluded);
+    grants = await takeControllerCapacityGrants(excluded);
     const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now, excluded, slot ? 3 : 4, grants.map(grant => grant.id)));
     if (!slot && !work.length) return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
     let changed = jobChanged || admitted.length > 0;
