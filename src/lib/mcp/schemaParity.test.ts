@@ -952,7 +952,7 @@ test("task coordinates publish finite axes and retain pinned-update position sem
       /* update_task's taskId became optional with the first-action refinement
          (#1586): `refine` defaults to the calling conversation's own pending
          task; every other update still needs the id (enforced in the binding). */
-      expect(tool.inputSchema.required?.slice().sort()).toEqual(name === "create_task" ? ["clientRequestId", "dueAt", "project", "text"] : ["clientRequestId"]);
+      expect(tool.inputSchema.required?.slice().sort()).toEqual(name === "create_task" ? ["clientRequestId", "dueAt", "text"] : ["clientRequestId"]);
       if (name === "update_task") {
         const refine = (tool.inputSchema.properties as Record<string, { properties?: Record<string, { type?: string }> }> | undefined)?.refine;
         expect(refine?.properties?.text?.type).toBe("string");

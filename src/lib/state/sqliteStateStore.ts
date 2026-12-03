@@ -2822,6 +2822,17 @@ export class SqliteStateCollection<T> {
     `).all(project).map(row => row.row_key));
   }
 
+  /** Only decode service tasks whose deadline or timed hold needs the seat. */
+  dueProjectTaskKeys(project: string, now: number): string[] {
+    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number]>(`
+      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
+      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?
+        AND json_extract(value_json,'$.status') <> 'done'
+        AND (task_due_ms <= ?2 OR task_hold_ms <= ?2) AND coalesce(task_hold_ms, 0) <= ?2
+      ORDER BY row_order,row_key
+    `).all(project, now).map(row => row.row_key));
+  }
+
   private prepareTaskTimeRead(): void {
     if (taskTimesReady(this.readDb)) return;
     const ready = withStateWriter(this.filename, db => {

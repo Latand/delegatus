@@ -60,3 +60,8 @@ export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof cur
   }
   return reachable ? [...new Set([...reachable].flatMap(projectAliasKeys))] : null;
 }
+
+/** A member-bound designation keeps its private task list while it has live workspace reach. */
+export function legatusOwnsTasks(seat: ReturnType<typeof currentLegatusSeat>, project: string): boolean {
+  return !!seat && seat.project === project && legatusReachableProjects(seat)?.length !== 0;
+}

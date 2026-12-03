@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { canonicalProject } from "@/lib/projects/aliases";
 
 import { isoNow } from "./helpers";
@@ -265,6 +266,7 @@ export function ensureTaskMembership(existing: readonly BoardTask[], input: Memb
   const inherit = (input.inherit ?? []).filter(hasIdentity);
   const inherited = tasks
     .map((task, index) => ({ task, index }))
+    .filter(({ task }) => !isLegatusProject(task.project) || task.project === project)
     .filter(({ task }) => inherit.some((identity) => task.assignments.some((assignment) => assignment.state !== "failed" && sameIdentity(assignment, identity))));
   if (inherited.length) {
     const refused = input.admit?.(inherited.map(({ task }) => task));

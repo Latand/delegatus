@@ -9,6 +9,9 @@ import { defaultSeatTickSettings, readSeatTickSettingsFile } from "@/lib/monitor
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer, type SeatTickSettingsAnswerPorts } from "@/lib/monitor/seatTickSettingsAnswer";
 import { seatTickPolicy } from "@/lib/monitor/seatTick";
 
+import { loadLegatusTasks } from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
+
 import { localLegatusProject } from "./legatusSeat";
 import { activeOrchestratorSeats, orchestratorSeatFor } from "./seats";
 import type { OrchestratorSeat } from "./seatRecords";
@@ -58,6 +61,8 @@ export interface LegatusSeatView {
   designatedAt: string | null;
 }
 
+export type LegatusTaskView = Pick<BoardTask, "id" | "project" | "revision" | "text" | "status" | "progress" | "hold" | "dueAt" | "dueTz" | "priority" | "updatedAt">;
+
 export interface LegatusScreenRead {
   /** The service project key; null while this installation has no identity yet. */
   project: string | null;
@@ -73,10 +78,13 @@ export interface LegatusScreenRead {
   capacity?: CapacityGauge | null;
   /** The machine's workers against its default limit. */
   workers: { running: number; limit: number } | null;
+  /** Older screen responses omit this field. */
+  tasks?: LegatusTaskView[];
   orchestrators: LegatusOrchestratorCard[];
 }
 
 export interface LegatusScreenSources {
+  tasks: (project: string) => BoardTask[];
   legatusProject: () => string | null;
   seatFor: (project: string) => { active: OrchestratorSeat | null; pending: OrchestratorSeat | null };
   seats: () => readonly OrchestratorSeat[];
@@ -114,6 +122,7 @@ export function seatTickSummaries(
 }
 
 export const productionLegatusScreenSources: LegatusScreenSources = {
+  tasks: loadLegatusTasks,
   legatusProject: localLegatusProject,
   seatFor: orchestratorSeatFor,
   seats: activeOrchestratorSeats,
@@ -147,6 +156,7 @@ export function legatusScreenRead(
   allows: (project: string) => boolean,
   owner: boolean,
   sources: LegatusScreenSources = productionLegatusScreenSources,
+  ownerTaskRead = owner,
 ): LegatusScreenRead {
   const project = sources.legatusProject();
   const held = project && (owner || allows(project)) ? sources.seatFor(project) : null;
@@ -191,6 +201,8 @@ export function legatusScreenRead(
     /* The machine's count is the owner's; a member reads only their projects' cards. */
     capacity: owner ? safely(sources.capacityGauge) : null,
     workers: owner ? safely(sources.machineWorkers) : null,
+    tasks: project && owner && ownerTaskRead ? sources.tasks(project).map(({ id, project, revision, text, status, progress, hold, dueAt, dueTz, priority, updatedAt }) =>
+      ({ id, project, revision, text, status, progress, hold, dueAt, dueTz, priority, updatedAt })) : [],
     orchestrators: [...local, ...remote],
   };
 }

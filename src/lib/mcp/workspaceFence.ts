@@ -9,7 +9,7 @@ import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
-import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusOwnsTasks } from "@/lib/orchestrator/legatusSeat";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
@@ -53,7 +53,7 @@ const SEAT_TELEGRAM_TOOLS = new Set([
 const ROUTE_FENCED_TOOLS = new Set(["publish_prototype_review", "read_prototype_review"]);
 const COLLECTIONS = new Set(["list_conversations", "search_transcripts", "search_memory", "board_snapshot", "list_pipelines", "list_tasks", "agent_fleet", "agent_activity", "lifecycle_events"]);
 const CONVERSATIONS = new Set(["conversationId", "expectedConversationId", "sourceConversationId", "srcConversationId", "seatConversationId", "parentConversationId", "launcherConversationId", "parent", "supersedes", "reviews", "src", "srcPath", "transcriptPath", "path", "paths", "voiceFor"]);
-const TASKS = new Set(["taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);
+const TASKS = new Set(["originalTaskId", "correctsTaskId", "taskId", "taskIds", "parentTaskId", "sourceTaskId", "finishesTask"]);
 const PIPELINES = new Set(["pipelineId", "sourcePipelineId"]);
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
@@ -117,11 +117,13 @@ export function withWorkspaceMcpFence(
         return conversationProjectKey(record?.projectOwnership, record?.generations.at(-1)?.launchProfile, { project: conversationCatalogEntry(id)?.project });
       };
       const project = principal || boardRead ? conversationProject(callerId ?? "") : null;
+      const ownTasks = legatus && ["list_tasks", "get_task", "create_task", "update_task"].includes(tool) ? legatus.project : null;
       const assertLegatusCaller = () => {
         if (!legatus) return;
         const current = currentLegatusSeat(callerId);
         const team = existingTeamStore();
         if (current?.seatEpoch !== legatus.seatEpoch || current.project !== legatus.project
+          || (ownTasks && !legatusOwnsTasks(current, ownTasks))
           || JSON.stringify(current.workspace) !== JSON.stringify(legatus.workspace)
           || JSON.stringify(resolvePrincipal(team)) !== principalIdentity
           || (current.workspace && team?.member(current.workspace.memberId)?.status !== "active")
@@ -129,9 +131,10 @@ export function withWorkspaceMcpFence(
       };
       const liveAccess = (bound: NonNullable<typeof principal>) => {
         const access = workspacePrincipalAccess(bound);
-        if (!legatus?.workspace || JSON.stringify(legatus.workspace) === principalIdentity) return access;
-        const seatAccess = workspacePrincipalAccess(legatus.workspace);
-        return (target: string | null | undefined) => access(target) && seatAccess(target);
+        const seatAccess = legatus?.workspace && JSON.stringify(legatus.workspace) !== principalIdentity
+          ? workspacePrincipalAccess(legatus.workspace) : null;
+        return (target: string | null | undefined) => Boolean(ownTasks && target === ownTasks)
+          || access(target) && (!seatAccess || seatAccess(target));
       };
       const responseProjects: string[] = [];
       const boardCaller = boardRead ? captureBoardCaller(dependencies, { ...context, responseAuthority: undefined }) : undefined;
@@ -196,7 +199,8 @@ export function withWorkspaceMcpFence(
             ...(details.code === "ambiguous_project" ? { candidates: names.map(row => row.project), candidateNames: names } : { closeMatches: matches }) } };
       };
       let accepted: NamedProjectDirectory | undefined;
-      if (boardRead && typeof args.project === "string" && args.project.trim()) {
+      if (ownTasks && !named && (tool === "list_tasks" || tool === "create_task")) args.project = ownTasks;
+      if (boardRead && args.project !== ownTasks && typeof args.project === "string" && args.project.trim()) {
         try { const selection = resolveBoardSelection(args.project.trim(), dependencies); args.project = selection.project; accepted = selection.directory; }
         catch (error) {
           if (!(error instanceof McpToolRefusal) || !["unknown_project", "ambiguous_project"].includes(String(error.details.code))) throw error;
@@ -269,7 +273,7 @@ export function withWorkspaceMcpFence(
         const progress = () => readDeliveryProgress([operationId]).get(operationId);
         add("message-receipt-target", () => { const id = progress()?.conversationId; return id ? conversationProject(id) : null; });
       }
-      if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
+      if ((args.machine && !(tool === "create_task" && args.machine === "here")) || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const assert = () => {
         assertLegatusCaller();

@@ -53,6 +53,23 @@ function ports(commit: (input: MembershipInput) => MembershipResult): LaunchMemb
   return { commit, pipelineContext: () => ({ taskIds: ["gone-task"] }), projectForCwd: projectFor };
 }
 
+test("an ordinary launch cannot select a service task by id or inherit it from a parent", () => {
+  const task = { id: "service-task", project: "legatus:local-install", status: "assigned" as const,
+    text: "Seat work", placement: "unplaced" as const, createdAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z",
+    assignments: [] };
+  const stored = ensureTaskMembership([task], { project: "", explicitTaskIds: [task.id],
+    origin: { kind: "launch", key: "seat-launch" }, identity: { conversationId: "conversation_seat" } });
+  if (!stored.ok) throw new Error(stored.error);
+  for (const target of [{ taskIds: [task.id] }, { explicitProject: task.project }]) {
+    const launch = { engine: "codex", cwd: "/repo", ...target };
+    expect(() => admitReservedLaunch(launch, receipt, () => {}, ports(input => ensureTaskMembership(stored.tasks, input))))
+      .toThrow("the service task belongs to the local Legatus seat");
+  }
+  const child = admitReservedLaunch({ engine: "codex", cwd: "/repo", parentConversationId: "conversation_seat" }, receipt,
+    () => {}, ports(input => ensureTaskMembership(stored.tasks, input, { id: () => "child-task" })));
+  expect(child).toMatchObject({ ok: true, taskIds: ["child-task"], created: ["child-task"] });
+});
+
 test("unreadable seat ownership refuses a rotation before it can create a placeholder", () => {
   let committed = false;
   const failures: string[] = [];

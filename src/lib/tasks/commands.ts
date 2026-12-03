@@ -187,6 +187,8 @@ export interface TaskWorkLinkContext {
 export type SeatHolding = "holds" | "free" | "unknown";
 
 export interface PatchTaskOptions {
+  /** Service project proved by the transport from the active seat. */
+  legatusProject?: string;
   /** Trusted transport attribution, never read from the request body. */
   noteAuthor?: TaskNoteAuthor;
   requirePlacementGuards?: boolean;
@@ -215,6 +217,8 @@ export interface PatchTaskOptions {
 /** Injected so the pure command can ask the store whether an attachment ref's
     bytes actually exist; defaults to "trust the ref" for unit tests. */
 export interface TaskCommandDeps {
+  /** Service project proved by the transport from the active seat. */
+  legatusProject?: string;
   noteAuthor?: TaskNoteAuthor;
   actor?: "operator" | "agent";
   conversationId?: string;
@@ -491,7 +495,7 @@ export function createTask(
   }
   let project = normalizeProject(input.project);
   if (!project) return { ok: false, error: "project is required", status: 400 };
-  if (isLegatusProject(project)) return { ok: false, error: "the service project has no board", status: 400 };
+  if (isLegatusProject(project) && project !== deps.legatusProject) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
   const text = normalizeText(input.text);
   if (!text) return { ok: false, error: "task text is required", status: 400 };
   if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
@@ -516,6 +520,7 @@ export function createTask(
       const task = existing.find((item) => item.id === prior.taskId);
       /* The task may have been deleted since; a replay then behaves as a fresh
          create rather than resurrecting a phantom. */
+      if (task && (isLegatusProject(task.project) || isLegatusProject(project)) && task.project !== project) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
       if (task) return { ok: true, tasks: existing, task, recentCreates, replay: true, ...(prior.matched !== undefined ? { matched: prior.matched } : {}) };
     }
   }
@@ -570,7 +575,7 @@ export function createTask(
   const color = readTaskColorInput(input.color);
   const priority = readTaskPriorityInput(input.priority);
 
-  const board = Object.hasOwn(input, "board") ? normalizeBoardVisibility(input.board) : undefined;
+  const board = Object.hasOwn(input, "board") ? normalizeBoardVisibility(input.board) : isLegatusProject(project) ? "hidden" : undefined;
   if (board === null) return { ok: false, error: "invalid board visibility", status: 400, code: "TASK_INVALID_FIELD", field: "board" };
   const notes: string[] = [];
   const steps = readTaskSteps(input.steps, now, deps.actor ?? "operator", deps.conversationId, [], notes);
@@ -694,6 +699,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
+  if (isLegatusProject(task.project) && task.project !== options.legatusProject) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
   if (input.status === "done" && task.status !== "done" && hasUndeliveredDecision(task)) {
     const error = new TaskDecisionUndeliveredError();
     return { ok: false, status: error.status, code: error.code, field: "status", error: error.message };
@@ -1027,6 +1033,7 @@ function replaceLostMemberships(
 export function deleteTask(existing: BoardTask[], id: string, deps: MembershipDeps = {}): { ok: true; tasks: BoardTask[]; replacements: string[] } | TaskRefusal {
   const task = existing.find((candidate) => candidate.id === id);
   if (!task) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(task.project)) return { ok: false, error: "the Legatus seat can close this task with update_task", status: 403, code: "TASK_PROJECT_REFUSED" };
   if (task.proactive) return { ok: false, error: "invented work retains its provenance; hide or reject it instead", status: 403 };
   const tasks = existing.filter((candidate) => candidate.id !== id);
   return replaceLostMemberships(tasks, task.project, task.assignments, null, deps);

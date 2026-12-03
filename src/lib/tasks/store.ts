@@ -663,6 +663,14 @@ export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FI
     });
 }
 
+/** Service tasks are selected by their exact installation key, including after seat succession. */
+export function loadLegatusTasks(project: string, filePath = TASKS_FILE, now?: number): BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) throw new Error("service tasks are waiting for the task store");
+  const keys = now === undefined ? collection.taskProjectKeys([project]) : collection.dueProjectTaskKeys(project, now);
+  return loadTasksByIds(new Set(keys.map(key => key.slice(2))), filePath);
+}
+
 /** Prepare the bounded MCP selection reader without loading the collection. */
 export function taskSelectionSource(filePath = TASKS_FILE) {
   const collection = taskCollection(filePath, "read");

@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
@@ -58,7 +59,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        Both reads are the shared list caches, never a copy of every stored row:
        the projection below copies each task it returns and only reads the
        pipelines. */
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), loadTasksForList()).filter((task) => (projects.size === 0 || projects.has(task.project))
+    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), loadTasksForList()).filter((task) => !isLegatusProject(task.project) && (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status)));
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
     // Agents read prototype contents through the project-scoped review tool.

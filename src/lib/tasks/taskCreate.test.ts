@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 
 import { readAttachment, storeAttachment, sweepAttachments } from "./attachments";
-import { createTask, patchTask, type RecentCreate } from "./commands";
+import { createTask, deleteTask, patchTask, type RecentCreate } from "./commands";
 import { defaultTaskDue, formatDue, fromDueInput, isOverdue, toDueInputValue } from "./helpers";
 import { isTask, loadTasksFile, saveTasksFile } from "./store";
 import type { BoardTask, TaskAttachment } from "./types";
@@ -53,6 +53,32 @@ describe("createTask placement matrix", () => {
     const att: TaskAttachment = { id: "a", sha256: "a".repeat(64), ext: "png", mime: "image/png", bytes: 3, createdAt: "now" };
     const res = createTask([], { project: "p", text: "   ", placement: "unplaced", attachments: [att] }, [], deps, );
     expect(res.ok).toBe(false);
+  });
+});
+
+test("service task creation, finding matches and both replay targets require the exact proved project", () => {
+  const project = "legatus:local-install";
+  const input = { project, placement: "unplaced", text: "Review pending work", findingKey: "pending", clientRequestId: "create-pending" };
+  const authorized = { ...deps, legatusProject: project };
+  const refusal = { ok: false, code: "TASK_PROJECT_REFUSED" };
+  const forged = { ...input, legatusProject: project };
+  expect(createTask([], forged, [], deps)).toMatchObject(refusal);
+  expect(createTask([], { ...input, project: "legatus:other-install" }, [], authorized)).toMatchObject(refusal);
+  const created = createTask([], input, [], authorized);
+  if (!created.ok) throw new Error(created.error);
+  expect(created.task).toMatchObject({ project, board: "hidden" });
+  expect(deleteTask(created.tasks, created.task.id)).toMatchObject(refusal);
+  expect(createTask(created.tasks, input, created.recentCreates, authorized)).toMatchObject({ ok: true, replay: true });
+  expect(createTask(created.tasks, { ...input, project: "ordinary" }, created.recentCreates, deps)).toMatchObject(refusal);
+  const recurring = { ...input, clientRequestId: "report-again", progress: 50 };
+  expect(createTask(created.tasks, recurring, created.recentCreates, deps)).toMatchObject(refusal);
+  expect(createTask(created.tasks, recurring, created.recentCreates, authorized)).toMatchObject({
+    ok: true, matched: true, task: { id: created.task.id, finding: { count: 2 } },
+  });
+  const patch = { hold: { kind: "postponed", note: "Wait for the next run", until: "2026-07-06T09:00:00Z" } };
+  expect(patchTask(created.tasks, created.task.id, patch, deps.now())).toMatchObject(refusal);
+  expect(patchTask(created.tasks, created.task.id, patch, deps.now(), authorized)).toMatchObject({
+    ok: true, task: { hold: { kind: "postponed", until: "2026-07-06T09:00:00.000Z" } },
   });
 });
 
