@@ -22,6 +22,7 @@ import { noteRelayOutcome, relayActivity, relayOutcomeLabel } from "./activity";
 import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, settleInterruptedAnswer, type RelayAnswerDelivery } from "./answers";
 import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
+import { OwnerParkedRecovery } from "./ownerParked";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
 import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
 import { cloneDirectory } from "./cloneDirectory";
@@ -74,6 +75,7 @@ type PollerController = {
   cloneIdleRevision?: string;
   clonePreviewsSweptAt?: number;
   dmTaskRecovery?: DmTaskDeliveryRecovery;
+  ownerParkedRecovery?: OwnerParkedRecovery;
   armed: boolean;
   targetRefreshes?: Map<string, TargetRefresh>;
   descriptorRefreshes?: Map<string, TargetRefresh>;
@@ -657,13 +659,18 @@ export function ensureExternalRelayPollers(): void {
   if (isStagingMode()) return;
   if (!controller.armed) {
     controller.armed = true;
-    if (mayRunStateStartupMutation(externalRelayFile("runs")))
+    if (mayRunStateStartupMutation(externalRelayFile("runs"))) {
       controller.dmTaskRecovery = new DmTaskDeliveryRecovery(() => !activeDrain());
+      controller.ownerParkedRecovery = new OwnerParkedRecovery(() => !activeDrain());
+    }
     const tick = () => {
       void sweepAndRefresh();
       const recovery = controller.dmTaskRecovery;
       if (recovery) void withViewerOperation("telegram.dm-task-recovery", () => recovery.run())
         .catch(error => console.warn("Relay DM task delivery recovery deferred", error instanceof Error ? error.name : "unknown"));
+      const parked = controller.ownerParkedRecovery;
+      if (parked) void withViewerOperation("telegram.owner-parked-recovery", () => parked.run())
+        .catch(error => console.warn("Relay saved owner request recovery deferred", error instanceof Error ? error.name : "unknown"));
     };
     tick();
     controller.sweepTimer = setInterval(tick, 60_000);
@@ -769,6 +776,10 @@ export function stopExternalRelayPollers(): void {
   delete controller.dmTaskRecovery;
   if (recovery) void recovery.close()
     .catch(error => console.warn("Relay DM task recovery shutdown failed", error instanceof Error ? error.name : "unknown"));
+  const parked = controller.ownerParkedRecovery;
+  delete controller.ownerParkedRecovery;
+  if (parked) void parked.close()
+    .catch(error => console.warn("Relay saved owner request recovery shutdown failed", error instanceof Error ? error.name : "unknown"));
   for (const [id, loop] of loops) {
     loop.stopped = true;
     loop.retiring = true;

@@ -227,7 +227,7 @@ export function openProjectQuestion(relay: Pick<PairedRelay, "id">, request: Ext
 }
 
 /** The verified owner entry this request comes from now, read from the live settings. */
-function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
+export function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
   const { relays } = readRelayStore();
   const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
   const target = paired?.targets.find(item => item.id === request.target_id);

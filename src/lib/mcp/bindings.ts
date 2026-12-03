@@ -60,8 +60,9 @@ import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
+import { chooseRelayRoute, routeEvidence, ROUTE_WEIGHTS, type RelayRoute } from "@/lib/externalRelay/contextRoute";
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRunRecord, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
@@ -6593,7 +6594,8 @@ async function sendMessageToOrchestrator(
 ): Promise<McpToolPayload> {
   requireOrchestratorRelayCaller(dependencies);
   const project = context?.binding?.target.project ?? resolveOrchestratorToolProject(
-    orchestratorSendProject(args, ownerRelayCaller(dependencies) ? attributionOf(dependencies).conversationId : null), dependencies);
+    orchestratorSendProject(args, ownerRelayCaller(dependencies) ? attributionOf(dependencies).conversationId : null, dependencies,
+      typeof args.text === "string" ? args.text : ""), dependencies);
   requiredMessageText(args);
   const key = requestId(args);
   const bound = context?.binding;
@@ -9044,13 +9046,51 @@ function orchestratorSendDownstreamKey(key: string): string {
   return `mcp_orchestrator_${crypto.createHash("sha256").update(key).digest("hex")}`;
 }
 
-function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string | null): string {
+function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string | null, dependencies: ViewerMcpDomainDependencies, message: string): string {
   if (args.project !== undefined || !ownerConversationId) return required(args, "project");
   const project = text(liveOwnerRelayProject(ownerConversationId));
   if (project) return project;
-  throw new McpToolRefusal("This relay target has no configured project. Ask which project should receive the request; the owner's next message naming one hands this request over without repeating it.", {
-    code: "project_required", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
+  // No picker and no question: the owner's request and its chat choose among
+  // the designated seats of this installation.
+  const routed = ownerContextRoute(ownerConversationId, dependencies, message);
+  if (routed) return routed.project;
+  throw new McpToolRefusal("No project on this installation has a designated orchestrator seat to receive this request. Nothing was handed over; tell the owner.", {
+    code: "orchestrator_not_designated", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
   });
+}
+
+/** The most likely designated project for a live owner relay request, from the
+ * owner's words, the messages Telegram says they reply to or quote, recent chat
+ * history and the handoff text. Context only picks among seats the owner may
+ * already reach; the target and seat checks after it still decide. */
+function ownerContextRoute(conversationId: string, dependencies: ViewerMcpDomainDependencies, message: string,
+  named: string | null = null, among: readonly string[] | null = null): RelayRoute | null {
+  const turn = liveOwnerRelayRunRecord(conversationId)?.ownerTurn;
+  if (!turn || turn.entry?.tier === "requester") return null;
+  const raw = turn.rawRequest && typeof turn.rawRequest === "object" ? (turn.rawRequest as { input?: unknown }).input : undefined;
+  const directory = namedProjectDirectory(dependencies);
+  const eligible = new Set((among ?? [...directory.active]).filter(project => directory.active.has(project) && !isLegatusProject(project)));
+  const evidence = [...routeEvidence(raw, [named, turn.request?.requestText, turn.request?.text]),
+    ...(message.trim() ? [{ text: message, weight: ROUTE_WEIGHTS.quote }] : [])];
+  return chooseRelayRoute(evidence, directory, eligible);
+}
+
+/** What a live owner relay tells the owner about where a handoff went. */
+function ownerHandoffRoute(project: string, args: McpToolArgs, ownerConversationId: string, dependencies: ViewerMcpDomainDependencies) {
+  let directory: NamedProjectDirectory | null = null;
+  try { directory = namedProjectDirectory(dependencies); } catch { directory = null; }
+  const turnText = typeof args.text === "string" ? args.text : "";
+  const routed = ownerContextRoute(ownerConversationId, dependencies, turnText, null, [project]);
+  const installs = routed?.installs ?? [{ id: null, label: readSelf()?.label ?? null, here: true, reachable: true }];
+  return {
+    project, label: directory?.labels.get(project) ?? project,
+    basis: args.project !== undefined ? "named" : liveOwnerRelayProject(ownerConversationId) ? "target" : routed?.basis ?? "context",
+    installation: installs[0]!.label ?? "this installation",
+    // The seat here relays over a link; other installs sharing the project are listed, never contacted by this call.
+    sharedWith: installs.slice(1).map(install => ({ installation: install.label, reachable: install.reachable })),
+    ...(routed && !routed.install.here ? { contextInstallation: routed.install.label } : {}),
+    note: "Tell the owner which project and installation received the request; it was queued for that seat, not yet confirmed done.",
+  };
 }
 
 async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
@@ -9077,18 +9117,17 @@ async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDo
 }
 
 /** An owner relay may name a project as the owner said it, in any spelling.
- * Only one designated project fitting that name resolves; several stay a question. */
-function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown): string {
+ * One designated project fitting that name resolves; when several fit, the
+ * owner's request and chat choose the most likely of them. */
+function ownerSpokenProject(named: string, dependencies: ViewerMcpDomainDependencies, refusal: unknown, ownerConversationId: string, message: string): string {
   if (!(refusal instanceof McpToolRefusal) || refusal.details.code !== "unknown_project") throw refusal;
   const directory = namedProjectDirectory(dependencies);
   const matches = spokenProjectMatches(named, directory, new Set([...directory.active].filter(project => !isLegatusProject(project))));
   if (matches.length === 1) return matches[0]!;
   if (!matches.length) throw refusal;
-  const candidateNames = matches.map(project => ({ project, name: directory.labels.get(project) ?? project }));
-  throw new McpToolRefusal(`ambiguous project: ${candidateNames.map(row => row.name).join(", ")}; ask which project`, {
-    code: "ambiguous_project", outcome: "not-executed", evidence: "project-resolution", nextAction: "new-request-permitted", retryable: false,
-    candidates: matches, candidateNames,
-  });
+  const routed = ownerContextRoute(ownerConversationId, dependencies, message, named, matches);
+  if (routed) return routed.project;
+  throw refusal;
 }
 
 async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
@@ -9122,13 +9161,13 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const ownerConversationId = !seat && owner && !owner.requesterRequestId ? attribution.conversationId : null;
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
-  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId);
+  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId, dependencies, message);
   let project: string | null = null;
   if (named !== null) {
     try { project = resolveOrchestratorToolProject(named, dependencies); }
     catch (error) {
       if (!ownerConversationId || args.project === undefined) throw error;
-      project = ownerSpokenProject(named, dependencies, error);
+      project = ownerSpokenProject(named, dependencies, error, ownerConversationId, message);
     }
   }
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
@@ -10187,6 +10226,11 @@ export function viewerMcpBindings(
             code: typeof value.code === "string" ? value.code : null,
           }).catch(() => false);
           if (status === "accepted") await forgetProjectQuestionFor(ownerConversationId).catch(() => undefined);
+          if (status !== "refused" && objectRecord(result) && typeof value.project === "string") {
+            let routedTo: ReturnType<typeof ownerHandoffRoute> | null = null;
+            try { routedTo = ownerHandoffRoute(value.project, args, ownerConversationId, domainDependencies); } catch { routedTo = null; }
+            if (routedTo) return { ...result, routedTo };
+          }
         }
         return result;
       } catch (error) {

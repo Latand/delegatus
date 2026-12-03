@@ -446,7 +446,7 @@ that the owner's request merely points at.
 | R9 | relay paused, target disabled, not configured | today's declines (`runner.ts:238-242`) |
 | R10 | update drain | `declined` / `busy` (`runner.ts:269`, `:403`); the spawn lane holds too |
 | R11 | target at its concurrency | `declined` / `busy` (`runner.ts:299-301`) |
-| R12 | no account with capacity | `declined` / `no_capacity` (`runner.ts:318-327`) |
+| R12 | no account with capacity | `declined` / `no_capacity`, except for a verified owner-tier request: it is saved first (`ownerParked.ts`), handed to the designated seat of the project its own words, reply chain, quotes and recent chat history point to (`contextRoute.ts`), and answered `answered` with its saved state. The poller retries an unadmitted save under the same directive key; trusted requesters and members still get `no_capacity` |
 | R13 | the spawn lane refuses, or the structured runtime is unavailable | `failed` / `agent_error`; the restricted profile is never used as a silent substitute |
 | R14 | staging Viewer | relays are off there (`routeGuard.ts:19-20`) |
 | R15 | a team member trying to turn the switch on | `operator_only` (`routeGuard.ts:8-22`) |

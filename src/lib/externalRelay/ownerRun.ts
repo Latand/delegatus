@@ -31,6 +31,11 @@ import { scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
 import { ownerRelayAuthorized, ownerRelayHandoffOutcome } from "./ownerAuthority";
 import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from "./ownerProjectQuestion";
+import { routeLabelsShown } from "./contextRoute";
+import { readSelf } from "@/lib/links/self";
+import { namedProjectDirectory } from "@/lib/projects/nameResolution";
+import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
+import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import type { RelayLanguage } from "./spokenProjects";
 import { noteRelayOutcome } from "./activity";
 import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer } from "./protocol";
@@ -421,11 +426,34 @@ function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerIn
   return ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
 }
 
+/** Where an accepted handoff went, in the words this chat may show: a group
+ * hears a project or installation name only when its own messages already
+ * contain it. */
+function acceptedRoute(request: ExternalRelayRequest, project: string | null): { project: string | null; install: string | null } {
+  if (!project) return { project: null, install: null };
+  try {
+    const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null);
+    const label = namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats }).labels.get(project) ?? null;
+    const install = readSelf()?.label ?? null;
+    const privateChat = request.delivery !== "guest" && request.chat?.type === "private";
+    const shown = routeLabelsShown(privateChat, request.input.conversation, [label, install].filter((item): item is string => !!item));
+    return { project: label && shown.has(label) ? label : null, install: install && shown.has(install) ? install : null };
+  } catch { return { project: null, install: null }; }
+}
+
 function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, receipt: ReturnType<typeof ownerRelayHandoffOutcome>, relayId: string | null) {
   const language = ownerRequestLanguage(request, owner);
   const reply = (text: Record<RelayLanguage, string>) => ownerAnswer(text[language], request, owner, [], false, null);
-  if (receipt?.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
-    ru: "Delegatus принял запрос для передачи оркестратору проекта.", en: "Delegatus accepted the request for delivery to the project seat." });
+  if (receipt?.status === "accepted") {
+    const route = acceptedRoute(request, receipt.project);
+    const where = {
+      uk: route.project ? ` Проєкт: ${route.project}${route.install ? `, інсталяція: ${route.install}` : ""}.` : "",
+      ru: route.project ? ` Проект: ${route.project}${route.install ? `, инсталляция: ${route.install}` : ""}.` : "",
+      en: route.project ? ` Project: ${route.project}${route.install ? `, installation: ${route.install}` : ""}.` : "",
+    };
+    return reply({ uk: `Delegatus прийняв запит для передачі оркестратору проєкту.${where.uk}`,
+      ru: `Delegatus принял запрос для передачи оркестратору проекта.${where.ru}`, en: `Delegatus accepted the request for delivery to the project seat.${where.en}` });
+  }
   if (receipt?.status === "uncertain") return reply({ uk: "Не вдалося підтвердити доставку запиту оркестратору.",
     ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
   if (!receipt) return reply({ uk: "Спроба передачі завершилася без квитанції від Delegatus.",

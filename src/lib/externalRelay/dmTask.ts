@@ -14,6 +14,7 @@ import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { resolveOrchestratorRelay } from "@/lib/orchestrator/relay";
 import { namedProjectDirectory } from "@/lib/projects/nameResolution";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -22,12 +23,12 @@ import { readMutationTask } from "@/lib/tasks/mutationView";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { loadTasksByIds, mutateTasksFile, withTaskPreparation } from "@/lib/tasks/store";
 import { safeRelayUrl, type AnswerCapabilities } from "./answerV2";
+import { chooseRelayRoute, routeEvidence, type RelayRoute } from "./contextRoute";
 import { elevatedRequesterFor, ownerBindingRefusal } from "./profile";
-import { ownerRequesterTrigger, relayChoiceButtonsSchema, RELAY_DM_TASK_CHOICES, requesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
+import { ownerRequesterTrigger, RELAY_DM_TASK_CHOICES, requesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { readRelayStore, RelayStoreBusy, withFileLockAsync, writeRelayFile, type PairedRelay } from "./store";
 import { canonicalRelayProject, pairedOwnerTier } from "./trustedRequesters";
 
-const choiceLifetimeMs = 10 * 60_000;
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const projectSchema = z.string().min(1).max(256);
@@ -111,24 +112,24 @@ const replies = {
     unavailable: "This project choice is unavailable. Resend the task request.",
     wrongChoice: "This project choice does not match this request.",
     replayed: "This project choice was already used.",
-    chooseProject: "Which project should receive this task?", retry: "Please resend the full request with the project name.",
     noSeat: "This project needs a designated orchestrator before it can receive tasks.",
     noUrl: "Set a public HTTPS address for Delegatus to receive task links here.",
     tooLong: "Please shorten the task request.", missing: "This request already had a board card. It is no longer on the board.",
     blocked: "The board could not accept the task.", created: "Task created and submitted to the orchestrator.",
     pending: "Task created. Delivery to the orchestrator is unconfirmed.", open: "Open board card", title: "Review Telegram task request",
+    routed: (project: string, install: string) => `Project: ${project}, installation: ${install}.`, thisInstall: "this installation",
   },
   uk: {
     denied: "У цьому чаті не можна створити цю задачу.", expired: "Строк вибору проєкту минув. Надішліть задачу ще раз.",
     unavailable: "Цей вибір проєкту недоступний. Надішліть задачу ще раз.",
     wrongChoice: "Цей вибір проєкту не відповідає запиту.",
     replayed: "Цей вибір проєкту вже використано.",
-    chooseProject: "До якого проєкту додати задачу?", retry: "Надішліть повний запит ще раз із назвою проєкту.",
     noSeat: "Призначте оркестратора проєкту, щоб він міг приймати задачі.",
     noUrl: "Налаштуйте публічну HTTPS-адресу Delegatus, щоб отримувати тут посилання на задачі.",
     tooLong: "Скоротіть, будь ласка, текст запиту.", missing: "Для цього запиту вже була картка. Її більше немає на дошці.",
     blocked: "Дошка не прийняла задачу.", created: "Задачу створено й передано оркестратору.",
     pending: "Задачу створено. Доставку оркестратору ще не підтверджено.", open: "Відкрити картку", title: "Розглянути запит із Telegram",
+    routed: (project: string, install: string) => `Проєкт: ${project}, інсталяція: ${install}.`, thisInstall: "ця інсталяція",
   },
 } as const;
 
@@ -351,6 +352,7 @@ export async function answerDmTask(
       }
     }
     let project = prior?.phase !== "choice" ? prior?.project : choiceProject;
+    let routed: RelayRoute | null = null;
     if (!project) {
       const directory = namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats });
       const allowed = [...directory.active].filter(project => scope.project === null || scope.project === project);
@@ -361,24 +363,14 @@ export async function answerDmTask(
         project = [...matched][0]!;
         if (!allowed.includes(project)) return answer(scope.project !== null ? copy.denied : copy.noSeat);
       } else {
-        const fallback = answer(`${copy.chooseProject} ${copy.retry}`);
-        if (!choicesAvailable || allowed.length > 100) return fallback;
-        if (!prior) {
-          const projects = allowed.sort().map(project => ({
-            project, value: digest(JSON.stringify([identity, project])),
-            label: [...((directory.labels.get(project) ?? project).replace(/[\x00-\x1f\x7f]/g, " ").trim() || project)].slice(0, 64).join(""),
-          }));
-          prior = { phase: "choice", request: requestHash, sender, choice: { projects,
-            expiresAt: new Date(Date.now() + choiceLifetimeMs).toISOString() } };
-          writeRelayFile(file, prior);
-        }
-        if (Date.parse(prior.choice!.expiresAt) <= Date.now()) return answer(copy.expired);
-        const rows = prior.choice!.projects.filter(option => allowed.includes(directory.canonical(option.project)))
-          .map(({ label, value }) => [{ text: label, value }]);
-        if (!rows.length) return fallback;
-        return answer(`${copy.chooseProject} ${copy.retry}`, { choice_buttons: relayChoiceButtonsSchema.parse({
-          message_id: promptId, expires_at: prior.choice!.expiresAt, rows,
-        }) });
+        // No picker and no question: the request's words, the messages it
+        // replies to or quotes, and recent chat history choose among the
+        // projects this sender may already reach. A choice prompt an earlier
+        // version left is not shown again; its own buttons still work.
+        const route = chooseRelayRoute(routeEvidence(request.input), directory, new Set(allowed.filter(project => !isLegatusProject(project))));
+        if (!route) return answer(copy.noSeat);
+        project = route.project;
+        routed = route;
       }
     }
     project = canonicalRelayProject(project)!;
@@ -395,7 +387,9 @@ export async function answerDmTask(
     const body = taskWords(text, copy.title);
     if (!body) return answer(copy.tooLong);
     const triggerAuthor = trigger.author.key;
-    const next = { request: requestHash, sender, project: selected, ...(prior?.choice ? { choice: prior.choice } : {}), requestContext: {
+    // Only a button press confirms an earlier choice prompt; a context route
+    // replaces that prompt's record and is not bound by its expiry.
+    const next = { request: requestHash, sender, project: selected, ...(prior?.choice && (choice || prior.phase !== "choice") ? { choice: prior.choice } : {}), requestContext: {
       targetId: request.target_id, chatKey: chat.key, requester: request.input.requester!,
       trigger: { id: trigger.id, text, authorKey: triggerAuthor },
       ...(request.owner_delivery?.chat_id ? { ownerChatId: request.owner_delivery.chat_id } : {}),
@@ -446,7 +440,10 @@ export async function answerDmTask(
       removePendingDelivery(identity);
     }
     if (!projectAllowed(selected)) return leaseHeld() ? answer(copy.denied) : null;
-    const message = submitted ? copy.created : copy.pending;
+    // A private chat with the sender: the reply names where the card went.
+    const routeLabel = routed?.label ?? namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats }).labels.get(selected) ?? selected;
+    const routeInstall = routed?.install.label ?? readSelf()?.label ?? copy.thisInstall;
+    const message = `${submitted ? copy.created : copy.pending} ${copy.routed(routeLabel, routeInstall)}`;
     const confirmation = [...`${message}\n${url.href}`].length <= caps.plainMax ? `${message}\n${url.href}` : url.href;
     const linkButton = caps.rich ? caps.rows && caps.perRow && caps.totalButtons : choicesAvailable && live()?.choices;
     return linkButton

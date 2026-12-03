@@ -213,6 +213,25 @@ function button(answer: ExternalRelayAnswer, label: string, author = owner) {
   return event;
 }
 
+const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** The project-choice prompt an earlier version stored and sent for an
+ * unnamed DM. This version routes such a DM by context and sends no picker;
+ * a prompt already in a chat keeps working. */
+function historicOffer(dm: { chat: { key: string }; target_id: string; input: { respond_to: string; conversation: { text: string }[] } },
+  author: typeof owner): ExternalRelayAnswer {
+  const identity = sha([paired.id, dm.target_id, dm.chat.key, dm.input.respond_to]);
+  const expiresAt = new Date(now + 10 * 60_000).toISOString();
+  const allowed = author.is_owner ? [[atlas, "Atlas"], [beacon, "Beacon"]] : [[atlas, "Atlas"]];
+  const projects = allowed.map(([project, label]) => ({ project: project!, label: label!, value: sha([identity, project]) }));
+  writeRelayFile(path.join(process.env.LLV_STATE_DIR!, "external-relay", "dm-tasks", `${identity}.json`), {
+    phase: "choice", request: createHash("sha256").update(dm.input.conversation[0]!.text.trim()).digest("hex"), sender: author.key,
+    choice: { expiresAt, projects },
+  });
+  return { action: "reply", reply_to: dm.input.respond_to, text: "Which project should receive this task?",
+    choice_buttons: { message_id: `dm_${identity.slice(0, 48)}`, expires_at: expiresAt,
+      rows: projects.map(({ label, value }) => [{ text: label, value }]) } } as ExternalRelayAnswer;
+}
+
 async function claimThroughRelay<T extends WireClaim>(request: T) {
   validateWire("RequestChat", request.chat);
   if ("button_choice" in request) validateWire("RelayButtonChoice", request.button_choice);
@@ -250,32 +269,30 @@ function choicePress(dm: ReturnType<typeof choicePrompt>, event: ReturnType<type
 }
 
 const choiceLeases = [[owner, false], [trusted, false], [owner, true], [trusted, true]] as const;
-for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "Choice-only"} claims round-trip for ${author.key}`, async () => {
+for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "Choice-only"} presses on an earlier prompt round-trip for ${author.key}`, async () => {
   const richFeature = "relay_rich_messages";
   paired = { ...paired, features: rich ? [feature, richFeature] : [feature] };
   updateRelayStore(store => ({ ...store, relays: [paired] }));
   const dm = choicePrompt(author, "original-dm", rich);
-  const offered = await wireReply(dm);
-  expect((claimBody as { features: string[] }).features.includes(richFeature)).toBe(rich);
-  expect(offered.choice_buttons?.rows.flat().map(item => item.text)).toEqual(author.is_owner ? ["Atlas", "Beacon"] : ["Atlas"]);
-  expect(offered.format).toBe(rich && author.is_owner ? "plain" : undefined);
+  const offered = historicOffer(dm, author);
   expect(newTasks()).toEqual([]);
   expect(send).toHaveBeenCalledTimes(0);
 
   const event = button(offered, "Atlas", author);
   const press = choicePress(dm, event, rich);
   await reply(await claimThroughRelay(press), !author.is_owner);
+  expect((claimBody as { features: string[] }).features.includes(richFeature)).toBe(rich);
   const [task] = newTasks();
   const url = `${publicAddress}/#task=${task!.id}`;
   expect(task).toMatchObject({ project: atlas, status: "assigned" });
   expect(completions.at(-1)).toEqual({
     lease_id: press.lease_id, outcome: "answered", duration_ms: 0,
-    answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
+    answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator. Project: Atlas, installation: Test board.\n${url}`,
       ...(rich ? { format: "plain" } : {}), buttons: [[{ text: "Open board card", url }]] },
   });
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
   expect(directives[0]?.text).toContain(task!.id);
-  expect(leaseCalls).toEqual([dm, press].flatMap(request => ["heartbeat", "complete"].map(action => ({
+  expect(leaseCalls).toEqual([press].flatMap(request => ["heartbeat", "complete"].map(action => ({
     path: `/v1/requests/${request.request_id}/${action}`, lease: request.lease_id,
   }))));
 
@@ -337,7 +354,7 @@ test("an owner gets one assigned card and one owner directive on the inferred pr
 
 test("a trusted requester's card link belongs to the acknowledged button claim", async () => {
   const dm = choicePrompt(trusted, "trusted-dm");
-  const offered = await wireReply(dm);
+  const offered = historicOffer(dm, trusted);
   const press = choicePress(dm, button(offered, "Atlas", trusted));
   const callsBeforePress = leaseCalls.length;
   const callback = await claimThroughRelay(press);
@@ -346,14 +363,14 @@ test("a trusted requester's card link belongs to the acknowledged button claim",
   expect(callback.lease_id).not.toBe(dm.lease_id);
   expect(await runClaimedRequest(paired, { ...callback, lease_id: dm.lease_id }, undefined, { leaseWorker: false })).toBeNull();
   expect(leaseCalls.slice(callsBeforePress)).toEqual([{ path: `/v1/requests/${press.request_id}/heartbeat`, lease: dm.lease_id }]);
-  expect(completions).toHaveLength(1);
+  expect(completions).toHaveLength(0);
   expect(newTasks()).toEqual([]);
   expect(directives).toEqual([]);
 
   const answer = await reply(callback, true);
   const [card] = newTasks();
   expect(answer).toMatchObject({ reply_to: null, buttons: [[{ url: `${publicAddress}/#task=${card!.id}` }]] });
-  expect(completions.slice(1)).toEqual([{ lease_id: callback.lease_id, outcome: "answered", duration_ms: 0, answer }]);
+  expect(completions).toEqual([{ lease_id: callback.lease_id, outcome: "answered", duration_ms: 0, answer }]);
   expect(leaseCalls.slice(callsBeforePress)).toEqual([
     { path: `/v1/requests/${press.request_id}/heartbeat`, lease: dm.lease_id },
     { path: `/v1/requests/${press.request_id}/heartbeat`, lease: press.lease_id },
@@ -374,6 +391,52 @@ test("a live trusted requester reaches only the granted project as an owner requ
   expect(allowed.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+});
+
+type ContextRow = { id: string; text: string; reply_to?: string; quote?: string; author?: string };
+/** A private DM whose trigger sits in a chat with replies, quotes and history. */
+function contextClaim(author: typeof owner, rows: ContextRow[], respondTo: string, chat = chatKey) {
+  const base = claim(author, "unused", respondTo);
+  const message = base.input.conversation[0]!;
+  return { ...base, chat: { key: chat, type: "private" }, input: { ...base.input, respond_to: respondTo,
+    conversation: rows.map(row => ({ ...message, id: row.id, text: row.text, reply_to: row.reply_to ?? null,
+      ...(row.quote ? { quote: { text: row.quote } } : {}),
+      author: { key: row.author ?? author.key, name: "Fixture", self: false } })) } };
+}
+
+test("an unnamed private task follows the message it replies to or quotes, with no picker", async () => {
+  const replied = await reply(contextClaim(owner, [
+    { id: "history", text: "Atlas looks fine today" },
+    { id: "earlier", text: "The Beacon release notes are wrong" },
+    { id: "reply-trigger", text: "Fix the build output", reply_to: "earlier" },
+  ], "reply-trigger"));
+  // The reply chain outweighs older history, and the reply names where the card went.
+  expect(replied.choice_buttons).toBeUndefined();
+  expect(replied.text).toContain("Project: Beacon, installation: Test board.");
+  const quoted = await reply(contextClaim(owner, [
+    { id: "quote-trigger", text: "Fix the build output", quote: "Beacon deploy log shows the failure" },
+  ], "quote-trigger", secondChat));
+  expect(quoted.text).toContain("Project: Beacon");
+  expect(newTasks().map(task => task.project)).toEqual([beacon, beacon]);
+  expect(directives.map(row => row.conversationId)).toEqual(["conversation_beacon", "conversation_beacon"]);
+});
+
+test("the same unnamed request lands on the same project in any chat", async () => {
+  const first = await reply(contextClaim(owner, [{ id: "plain-one", text: "Fix the build output" }], "plain-one"));
+  const second = await reply(contextClaim(owner, [{ id: "plain-two", text: "Fix the build output" }], "plain-two", secondChat));
+  expect(first.text).toContain("Project: Atlas");
+  expect(second.text).toContain("Project: Atlas");
+  expect(newTasks().map(task => task.project)).toEqual([atlas, atlas]);
+});
+
+test("a quote or reply naming another project cannot move a trusted requester's card out of its grant", async () => {
+  const answer = await reply(contextClaim(trusted, [
+    { id: "owner-said", text: "Beacon is broken, fix it", author: owner.key },
+    { id: "trusted-trigger", text: "Fix the build output", reply_to: "owner-said", quote: "Beacon is broken" },
+  ], "trusted-trigger"));
+  expect(answer.text).toContain("Project: Atlas");
+  expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas" }]);
 });
 
 test("seat delivery retries a temporary refusal with one durable directive identity", async () => {
@@ -551,7 +614,7 @@ test("committed delivery resumes after choice expiry with its original directive
     return { ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" };
   }).mockImplementationOnce(async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }));
   const original = claim(owner, "Fix the build output", "expired-delivery");
-  const offered = await reply(original);
+  const offered = historicOffer(original, owner);
   const selection = button(offered, "Atlas");
   const selected = await reply({ ...original, request_id: "select-atlas", button_choice: selection });
   expect(selected.text).toContain("unconfirmed");
@@ -575,7 +638,7 @@ test("the outbox reconciles a committed card while expired and foreign callbacks
   send.mockImplementationOnce(async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }))
     .mockImplementationOnce(async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }));
   const original = claim(owner, "Fix the build output", "commit-before-receipt");
-  const offered = await reply(original);
+  const offered = historicOffer(original, owner);
   const selection = button(offered, "Atlas");
   const chosen = { ...original, request_id: "create-then-interrupt", button_choice: selection };
   expect((await reply(chosen)).text).toContain("unconfirmed");
@@ -621,10 +684,9 @@ test("a claimed private task consumes live authorization after the heartbeat, wi
   expect(send).toHaveBeenCalledTimes(0);
 });
 
-test("ambiguity offers project choices and spends only a matching sender, chat, message, value and expiry", async () => {
+test("an earlier prompt's choice is spent only by a matching sender, chat, message, value and expiry", async () => {
   const original = claim(owner, "Fix the build output");
-  const offered = await wireReply(original);
-  expect(offered.choice_buttons?.rows.map(row => row[0]?.text)).toEqual(["Atlas", "Beacon"]);
+  const offered = historicOffer(original, owner);
   const choice = button(offered, "Beacon");
   expect(newTasks()).toEqual([]);
   const request = (event = choice) => ({ ...original, ...nextClaimIds(), button_choice: event });
@@ -645,7 +707,7 @@ test("ambiguity offers project choices and spends only a matching sender, chat, 
 
 test("overlapping presses choose one project and dispatch one owner request", async () => {
   const original = claim(owner, "Fix the build output", "concurrent-presses");
-  const offered = await wireReply(original);
+  const offered = historicOffer(original, owner);
   const atlasPress = { ...original, ...nextClaimIds(), button_choice: button(offered, "Atlas") };
   const beaconPress = { ...original, ...nextClaimIds(), button_choice: button(offered, "Beacon") };
   const firstAtSeat = Promise.withResolvers<void>();
@@ -676,11 +738,11 @@ test("overlapping presses choose one project and dispatch one owner request", as
 
 test("an expired or revoked choice leaves the board and seat untouched", async () => {
   const ownerClaim = choicePrompt(owner, "stale");
-  const stale = button(await wireReply(ownerClaim), "Atlas");
+  const stale = button(historicOffer(ownerClaim, owner), "Atlas");
   now = Date.parse(stale.expires_at);
   expect((await wireReply(choicePress(ownerClaim, stale))).text).toContain("expired");
   const trustedClaim = choicePrompt(trusted, "revoke");
-  const live = button(await wireReply(trustedClaim), "Atlas", trusted);
+  const live = button(historicOffer(trustedClaim, trusted), "Atlas", trusted);
   updateRelayStore(store => ({ ...store, relays: [{ ...paired,
     targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [] } }],
   }] }));
@@ -694,7 +756,7 @@ test("an expired or revoked choice leaves the board and seat untouched", async (
 
 for (const change of ["expiry", "grant", "capability"] as const) test(`a choice rechecks ${change} at board admission`, async () => {
   const original = choicePrompt(trusted, "admission-dm");
-  const selection = button(await wireReply(original), "Atlas", trusted);
+  const selection = button(historicOffer(original, trusted), "Atlas", trusted);
   if (change === "expiry") now = Date.parse(selection.expires_at) - 1000;
   const mutate = taskStore.mutateTasksFile;
   const barrier = spyOn(taskStore, "mutateTasksFile").mockImplementationOnce(run => {
@@ -723,7 +785,7 @@ for (const change of ["expiry", "grant", "capability"] as const) test(`a choice 
 
 for (const remainingMs of [1, 0]) test(`final choice authorization finishes ${remainingMs} ms before expiry`, async () => {
   const dm = choicePrompt(trusted, "expiry-dm");
-  const selection = button(await wireReply(dm), "Atlas", trusted);
+  const selection = button(historicOffer(dm, trusted), "Atlas", trusted);
   const expiry = Date.parse(selection.expires_at);
   now = expiry - 1;
   const mutate = taskStore.mutateTasksFile;
@@ -902,45 +964,36 @@ for (const rich of [false, true]) test(`no card is created when a complete link 
   expect(directives).toEqual([]);
 });
 
-for (const refusal of [415, 422] as const) test(`project clarification keeps resend guidance after HTTP ${refusal} keyboard downgrade`, async () => {
+for (const refusal of [415, 422] as const) test(`an unnamed project routes by context with no picker after HTTP ${refusal} downgrade`, async () => {
   completionRefusal = refusal;
   const answer = await reply(claim(owner, "Fix the build output", `choice-downgrade-${refusal}`));
-  expect(answer.text).toContain("Which project should receive this task?");
-  expect(answer.text).toContain("Please resend the full request with the project name.");
+  // Nothing names a project: the first eligible project by name is chosen, and the reply says where.
+  expect(answer.text).toContain("Project: Atlas, installation: Test board.");
+  expect(answer.text).not.toContain("Which project");
   expect(answer.choice_buttons).toBeUndefined();
-  expect(newTasks()).toEqual([]);
-  expect(directives).toEqual([]);
+  expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas" }]);
 });
 
-test("a choice-only lease keeps the text fallback when the peer refuses either keyboard", async () => {
+test("a choice-only lease routes an unnamed request without a keyboard, and a redelivery makes no second card", async () => {
   const original = claim(owner, "Fix the build output");
   original.features = [contextFeature, feature];
   const { format: _format, ...input } = original.input;
   const dm = { ...original, input };
-  completionRefusal = 422;
-  const plain = await reply(await claimThroughRelay(dm));
-  expect(plain.text).toContain("Please resend the full request with the project name.");
-  expect(plain.choice_buttons).toBeUndefined();
-  expect(completions).toHaveLength(2);
-  const offered = completions[0]!;
-  if (offered.outcome !== "answered") throw new Error("Expected the first completion to carry choices");
-  expect(offered.answer.choice_buttons).toBeDefined();
-  expect(newTasks()).toEqual([]);
-  expect(send).toHaveBeenCalledTimes(0);
-
-  const delivered = await reply(await claimThroughRelay({ ...dm, ...nextClaimIds() }));
-  const press = { ...dm, ...nextClaimIds(), button_choice: button(delivered, "Atlas") };
-  completionRefusal = 415;
-  const answer = await reply(await claimThroughRelay(press));
-  expect(answer).toMatchObject({ reply_to: null, text: expect.stringContaining("#task=") });
-  expect(answer.buttons).toBeUndefined();
-  expect(completions).toHaveLength(5);
-  expect(completions[3]).toMatchObject({ answer: { buttons: [[{ text: "Open board card" }]] } });
-  expect(newTasks()).toHaveLength(1);
+  const answer = await reply(await claimThroughRelay(dm));
+  expect(answer.choice_buttons).toBeUndefined();
+  expect(answer.text).toContain("#task=");
+  expect(answer.text).toContain("Project: Atlas");
+  expect(completions).toHaveLength(1);
+  const [card] = newTasks();
+  expect(card).toMatchObject({ project: atlas, status: "assigned" });
+  const again = await reply(await claimThroughRelay({ ...dm, ...nextClaimIds() }));
+  expect(again.text).toContain(card!.id);
+  expect(newTasks()).toEqual([card!]);
   expect(send).toHaveBeenCalledTimes(1);
 });
 
-test("legacy, group, guest and ordinary chat claims keep the existing path, and unnegotiated ambiguity asks in plain text", async () => {
+test("legacy, group, guest and ordinary chat claims keep the existing path, and an unnegotiated unnamed DM still routes without a picker", async () => {
   const original = claim(owner, "Fix the build output");
   const { type: _type, ...legacyChat } = original.chat;
   for (const ordinary of [
@@ -953,19 +1006,21 @@ test("legacy, group, guest and ordinary chat claims keep the existing path, and 
   expect(relayClaimCapabilities(paired).features).toContain(feature);
   expect(relayClaimCapabilities({ features: [] }).features).not.toContain(feature);
   const withoutFeature = await reply(await claimThroughRelay({ ...original, features: [contextFeature, "relay_rich_messages"] }));
-  expect(withoutFeature.text).toContain("project");
+  expect(withoutFeature.text).toContain("Project: Atlas");
+  expect(withoutFeature.text).not.toContain("Which project");
   expect(withoutFeature.choice_buttons).toBeUndefined();
-  expect(withoutFeature.buttons).toEqual([]);
+  const [card] = newTasks();
+  expect(card).toMatchObject({ project: atlas });
   const withoutContext = await reply(await claimThroughRelay({ ...original, ...nextClaimIds(),
     features: [feature, "relay_rich_messages"] }));
-  expect(withoutContext).toEqual(withoutFeature);
-  expect(newTasks()).toEqual([]);
+  expect(withoutContext.text).toBe(withoutFeature.text);
+  expect(newTasks()).toEqual([card!]);
   paired = { ...paired, features: ["relay_rich_messages"] };
   updateRelayStore(store => ({ ...store, relays: [paired] }));
   // A stale peer can still attach choice fields after the install stops offering them.
   const unnegotiated = await wireReply({ ...original, ...nextClaimIds() });
   expect(unnegotiated.choice_buttons).toBeUndefined();
-  expect(newTasks()).toEqual([]);
+  expect(newTasks()).toEqual([card!]);
   const direct = await wireReply({ ...claim(owner, "Fix Atlas build output", "confident"), features: ["relay_rich_messages"] });
   expect(direct.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(direct.text).toContain("https://board.example.invalid/#task=");

@@ -1,6 +1,7 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
-import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
+import { answerProjectFollowUp, liveOwnerEntry, openProjectQuestion } from "./ownerProjectQuestion";
+import { ownerRequestParked, parkOwnerRequest, savedOwnerRequests } from "./ownerParked";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
@@ -32,7 +33,7 @@ import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
-import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
+import { compactRequestSchema, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { runCompactRequest } from "./compact";
 import { conversationAuthority, lookupChainConversationAsync, resolveChainConversationAsync, reserveChainConversationAsync, releaseConversationAsync, prepareConversationAccount, conversationCodexHome, sweepConversationsAsync, type RelayConversation } from "./conversations";
 import { activeDrain } from "@/lib/selfUpdate/drain";
@@ -362,7 +363,7 @@ export async function runClaimedRequest(
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
-  let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
+  let answerRoute: "owner-handoff" | "owner-project" | "owner-parked" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
   const outcomeLabel = (value: ExternalRelayCompletion) => value.outcome !== "answered" ? `${value.outcome}:${value.reason}`
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
@@ -982,8 +983,41 @@ export async function runClaimedRequest(
     };
     const capacityDecline = () => selection && selection.kind !== "available" ? declined(leaseId, "no_capacity",
       selection.kind === "exhausted" && selection.resetsAt ? Math.max(0, selection.resetsAt - Math.floor(Date.now() / 1000)) : null) : null;
+    // A verified owner's request that meets an account limit is saved and
+    // handed to its routed seat instead of being declined. Nothing here needs
+    // a model: the route comes from the request and its chat.
+    const parkedEntry = () => {
+      if (recovery || prototype || requesterTier || !request) return null;
+      const entry = (owner ?? guestOwner)?.entry;
+      return entry?.tier === "owner" ? entry.id : null;
+    };
+    const leaseOpen = () => !leaseUnavailable && !releaseRequested && Date.now() < deadline.at;
+    const parkedReply = async (): Promise<{ entryId: string; answer: ExternalRelayAnswer } | null> => {
+      const entryId = parkedEntry();
+      if (!entryId || !caps || !leaseOpen()) return null;
+      const answer = await parkOwnerRequest(relay, request, entryId, caps, leaseOpen).catch(error => {
+        console.warn("Relay owner request could not be saved", error instanceof Error ? error.name : "unknown");
+        return null;
+      });
+      return answer && leaseOpen() ? { entryId, answer } : null;
+    };
+    const finishParked = (parked: { entryId: string; answer: ExternalRelayAnswer }) => {
+      // Fixed text from the saved record, sent while the same owner entry is live.
+      allowOwnerReply = () => liveOwnerEntry(relay, request) === parked.entryId;
+      answerRoute = "owner-parked";
+      return finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer: parked.answer });
+    };
+    const finishCapacity = async (decline: ExternalRelayCompletion) => {
+      const parked = decline.outcome === "declined" && decline.reason === "no_capacity" ? await parkedReply() : null;
+      return parked ? await finishParked(parked) : await finish(decline);
+    };
+    // The same Telegram message claimed again answers from its saved record and never runs twice.
+    if (parkedEntry() && ownerRequestParked(relay, request)) {
+      const parked = await parkedReply();
+      if (parked) return await finishParked(parked);
+    }
     const earlyCapacityDecline = capacityDecline();
-    if (earlyCapacityDecline) return await finish(earlyCapacityDecline);
+    if (earlyCapacityDecline) return await finishCapacity(earlyCapacityDecline);
     const createAnswerDirectory = () => fs.promises.mkdtemp(path.join(externalRelayTempRoot(), "llv-external-relay-"));
     runDir ??= recovery
       ? owner && !prototype ? await resolveOwnerRunDirectory(recovery.runDir) : recovery.runDir
@@ -1103,7 +1137,7 @@ export async function runClaimedRequest(
       }
       return false;
     };
-    if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
+    if (!await admit()) return admissionDecline ? await finishCapacity(admissionDecline) : null;
     if (Date.now() >= deadline.at || (admissionHeld && Date.now() >= deadline.declineAt)) {
       await releaseAdmission();
       return await finish(declined(leaseId, "busy"));
@@ -1125,7 +1159,7 @@ export async function runClaimedRequest(
       if (!await lease.ack()) return null;
       if (activeDrain()) {
         await releaseAdmission();
-        if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
+        if (!await admit()) return admissionDecline ? await finishCapacity(admissionDecline) : null;
       }
       const canRouteOwner = () => ownerRelayIntentEnabled(relay.id, target.id);
       const checkIntentLaunch = () => {
@@ -1198,11 +1232,11 @@ export async function runClaimedRequest(
       intentPending = false;
       if (usesConversation) {
         await releaseAdmission();
-        if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
+        if (!await admit()) return admissionDecline ? await finishCapacity(admissionDecline) : null;
       } else {
         selection = selectAccount();
         const unavailable = capacityDecline();
-        if (unavailable) return await finish(unavailable);
+        if (unavailable) return await finishCapacity(unavailable);
       }
     }
     // Codex Cloud receives text-only turns through this transport. Guest
@@ -1226,6 +1260,15 @@ export async function runClaimedRequest(
       executionTimer = setTimeout(() => { run?.cancel(); resolve("expired"); }, Math.max(0, executionDeadline - now));
       executionTimer.unref();
     }) : null;
+    // Requests this owner sent here while the accounts were at their limit:
+    // their durable state answers a follow-up about earlier work.
+    let savedRequests: string | undefined;
+    if (owner && !prototype && !requesterTier) {
+      try {
+        const saved = savedOwnerRequests(relay.id, request);
+        if (saved.length) savedRequests = `<saved_requests>\n${json(saved)}\n</saved_requests>\n[saved_requests lists this owner's earlier requests in this chat that Delegatus saved while the assistant's model accounts were at their limit, with their durable state: waiting (saved, not yet admitted by the orchestrator), unconfirmed (sent, admission not yet confirmed), queued (in the orchestrator's queue) or expired (never admitted; the owner must resend). They were received. When the owner asks about earlier work, report these states as written; never say such a request was not received.]`;
+      } catch { savedRequests = undefined; }
+    }
     for (rounds = 1; rounds <= (loop ? RELAY_TOOL_ROUNDS : 1); rounds++) {
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
@@ -1237,7 +1280,7 @@ export async function runClaimedRequest(
       }
       if (rounds === 1 && activeDrain()) {
         await releaseAdmission();
-        if (!await admit()) return admissionDecline ? await finish(admissionDecline) : null;
+        if (!await admit()) return admissionDecline ? await finishCapacity(admissionDecline) : null;
       }
       if (rounds === 1 && hasInboundMedia(request)) {
         if (!await lease.ack()) return null;
@@ -1317,7 +1360,7 @@ export async function runClaimedRequest(
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions, savedRequests,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.

@@ -1815,7 +1815,7 @@ Completion reasons. These follow the target's fallback setting, except
 | declined | `not_configured` | The target has no engine or model set on the install. |
 | declined | `disabled` | The operator paused the relay or the target. |
 | declined | `busy` | The target's concurrency is full (the relay service overstepped `slots`), or **[delta]** the request's chat already has a turn running (`detail`: `chat busy`, §A.6 F7). |
-| declined | `no_capacity` | Every account the target may use is out of capacity or signed out; `retry_after_s` when a reset time is known. |
+| declined | `no_capacity` | Every account the target may use is out of capacity or signed out; `retry_after_s` when a reset time is known. A verified owner's request is saved and handed to its project's seat instead, and completes `answered` with its saved state (relay-owner-tier.md R12). |
 | declined | `unsupported_kind` | A request kind the install did not list. |
 | declined | `invalid_request` | The request fails the schema or its limits. |
 | declined | `profile_error` | The locked profile cannot be built for this account (§B.6). |
