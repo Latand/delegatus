@@ -132,7 +132,7 @@ import {
   type AntigravityAgentStatesView,
   SqliteAgentRegistryStore,
   registryCollectionPage, type RowCollection,
-  registryRowsMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
+  registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
   registryConversationsForEntryKey, registryConversationKeysForEntryKey, registryHasEntryKeyIndex,
   sqliteRegistryStoreImported, registryLivenessRows, registryRowProjection, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
   type RegistryDeliveryCompactionChanges, type RegistryRowProjector,
@@ -7692,6 +7692,17 @@ export class AgentRegistry {
       .filter(entry => Boolean(entry.structuredHost)).length);
   }
 
+  workerConversationAliases(ids: readonly string[]): Map<string, string> {
+    return this.readKeyed(file => {
+      const result = new Map<string, string>();
+      for (const id of ids) {
+        const canonical = resolveConversationAlias(file, id as ViewerConversationId);
+        for (const alias of conversationIdsResolvingTo(file, canonical)) result.set(alias, canonical);
+      }
+      return result;
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Latest launch directories for worker counting, without registry inventory. */
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.workerSeatContexts(ids);
@@ -7713,6 +7724,32 @@ export class AgentRegistry {
       const entry = file.entries[id];
       return entry ? detachedRow(entry) : null;
     });
+  }
+
+  /** Native switch inventory. Read host generations, turns and membership in
+      one indexed snapshot while the old Viewer still owns the apply. */
+  deploymentHostTurns() {
+    return this.readKeyed(file => registryHotKeysMatching(file, "entries", "structuredHost.kind",
+      ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"]).flatMap(hostKey => {
+        const entry = file.entries[hostKey];
+        if (!entry?.structuredHost) return [];
+        const conversation = registryConversationsForEntryKey(file, hostKey).find(row =>
+          !row.supersededBy && row.engine === entry.key.engine && row.generations.at(-1)?.id === entry.key.sessionId);
+        const releasedBusy = (entry.status === "dead" || entry.status === "unhosted") && entry.host === null
+          && conversation?.turn.state === "busy" && (entry.key.engine === "claude" || entry.key.engine === "codex");
+        if (!releasedBusy && !LIVE_CHILD_HOST_STATES.has(entry.status)) return [];
+        const membership = conversation && file.memberships[conversation.id];
+        const pipeline = membership?.find(row => row.kind === "pipeline");
+        const reviewer = membership?.find(row => row.kind === "flow" && row.role === "reviewer");
+        const stage = pipeline ? { pipelineId: pipeline.containerId, stageId: pipeline.stageId, attempt: pipeline.round } : null;
+        return [{ conversationId: conversation?.id ?? null, hostKey, claimEpoch: entry.claimEpoch,
+          process: entry.structuredHost!.process ? { ...entry.structuredHost!.process } : null,
+          turnRef: entry.structuredHost!.activeTurnRef, stage,
+          ...(reviewer ? { reviewer: { flowId: reviewer.containerId, round: reviewer.round } } : {}),
+          watching: releasedBusy || !!conversation && conversation.turn.state !== "busy" && !entry.structuredHost!.activeTurnRef,
+          owner: stage ? "pipeline controller" as const : reviewer
+            ? "review flow" as const : ["codex", "claude"].includes(entry.key.engine) ? "structured startup" as const : "operator" as const }];
+      }), { skipColdKeyInitialization: true });
   }
 
   /** Current credential identity for the seat's stdio MCP heartbeat. */

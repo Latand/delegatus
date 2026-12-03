@@ -1278,7 +1278,13 @@ export async function registerViewerRuntime(): Promise<void> {
     const { stopRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
     stopRecordedCheckObserver();
     const { releaseStructuredHostsForViewerDemotion } = await import("@/lib/runtime/startup");
-    await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary() });
+    const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+    const handoff = deploymentHandoff(statePath("self-update"));
+    let released = false;
+    try {
+      await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary(), onCut: handoff?.onCut, onCompletedTurn: handoff?.onCompletedTurn });
+      released = true;
+    } finally { handoff?.close(released); }
   };
   /* Until the cutover boundary is established this release holds no state: the
      adapter checkpoints a fence on its own, and a booting release that answered
@@ -1377,8 +1383,10 @@ export async function registerViewerRuntime(): Promise<void> {
         ? () => {
             const startup = startupBarrier.run(async () => {
               const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+              const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+              const handoff = deploymentHandoff(statePath("self-update"), "successor");
               await runStructuredHostStartup(
-                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal }),
+                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
             });
