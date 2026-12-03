@@ -322,7 +322,11 @@ test.each(["selection refusal", "closed backlog"] as const)("one unchanged relea
       expect(startPipelineControllerJob(`slot-${index}`, () => release.promise, async () => "held")).toBe(true);
     for (const [i, id] of ids.entries()) waitForControllerCapacity(id, "settlement", `2026-10-29T08:00:0${i}.000Z`);
     if (mode === "closed backlog") {
-      for (const row of rows.slice(0, -1)) { row.state = "closed"; row.closedAt = h.ports.now(); }
+      for (const row of rows.slice(0, -1)) {
+        row.state = "closed";
+        row.closedAt = h.ports.now();
+        row.cursor = null;
+      }
       savePipelines(rows);
     } else {
       expect(startPipelineControllerJob("busy", () => busy.promise, async () => "unchanged", "provisioning")).toBe(true);
