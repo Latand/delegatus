@@ -47,18 +47,106 @@ test("the maintenance child reclaims compacted event pages without changing the 
   const beforeBytes = fs.statSync(filename).size;
   expect(before.freelistPages).toBeGreaterThan(0);
 
-  await spawnRuntimeJournalVacuum(filename);
+  const hostEntry = path.join(import.meta.dir, "main.ts");
+  await spawnRuntimeJournalVacuum(filename, hostEntry);
   const after = inspectRuntimeJournalFreelist(filename);
-  const database = new Database(filename, { readonly: true });
-  const eventCount = database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM events").get()!.count;
-  database.close();
+  const database = new Database(filename);
+  try {
+    expect(database.query("SELECT COUNT(*) AS count FROM events").get()).toEqual({ count: 12 });
+    database.exec(`
+      CREATE TRIGGER reject_vacuum_stamp BEFORE INSERT ON journal_meta
+      WHEN NEW.key = 'last_vacuum_at'
+      BEGIN SELECT RAISE(ABORT, 'vacuum stamp refused'); END;
+    `);
+  } finally {
+    database.close();
+  }
 
-  expect(eventCount).toBe(12);
   expect(journal.replay(journal.snapshot().retentionFloorSeq).events).toHaveLength(12);
   expect(after.freelistPages).toBeLessThan(before.freelistPages);
   expect(fs.statSync(filename).size).toBeLessThan(beforeBytes);
   expect(after.autoVacuum).toBe(2);
 
+  await expect(spawnRuntimeJournalVacuum(filename, hostEntry))
+    .rejects.toThrow(/runtime journal vacuum exited with status 1: .*vacuum stamp refused/);
+  expect(journal.replay(journal.snapshot().retentionFloorSeq).events).toHaveLength(12);
+
   journal.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+test("the packaged runtime host vacuums its journal from the bundle", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-bundled-vacuum-"));
+  try {
+    const bundle = path.join(directory, "dist", "runtime-host.mjs");
+    const build = Bun.spawnSync([
+      process.execPath, "build", "src/runtime-host/main.ts",
+      "--target=bun", "--format=esm", `--outfile=${bundle}`,
+    ], { cwd: path.resolve(import.meta.dir, "../.."), timeout: 15_000 });
+    if (!build.success) throw new Error(build.stderr.toString());
+
+    const filename = path.join(directory, "events.sqlite");
+    new RuntimeJournal(filename).close();
+    const database = new Database(filename);
+    try {
+      database.exec(`
+        CREATE TABLE discarded (payload BLOB);
+        INSERT INTO discarded VALUES (zeroblob(70 * 1024 * 1024));
+        DROP TABLE discarded;
+      `);
+    } finally {
+      database.close();
+    }
+    const before = inspectRuntimeJournalFreelist(filename);
+    const beforeBytes = fs.statSync(filename).size;
+    expect(runtimeJournalVacuumDue(before)).toBe(true);
+
+    // Let the real maintenance timer fire without waiting a minute.
+    const preload = path.join(directory, "advance-maintenance.mjs");
+    fs.writeFileSync(preload, `
+      const interval = globalThis.setInterval;
+      globalThis.setInterval = (callback, ms, ...args) =>
+        interval(callback, ms === 60_000 ? 10 : ms, ...args);
+    `);
+    const child = Bun.spawn([process.execPath, "run", "--preload", preload, bundle], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        USERPROFILE: process.env.USERPROFILE,
+        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+        TMPDIR: process.env.TMPDIR,
+        LLV_STATE_DIR: directory,
+        LLV_RUNTIME_JOURNAL: filename,
+        LLV_RUNTIME_HOST_SOCKET: process.platform === "win32"
+          ? `\\\\.\\pipe\\${path.basename(directory)}`
+          : "./host.sock",
+        LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+      },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+      timeout: 15_000,
+      killSignal: "SIGKILL",
+    });
+    let stderr = "";
+    const decoder = new TextDecoder();
+    try {
+      for await (const chunk of child.stderr) {
+        stderr += decoder.decode(chunk, { stream: true });
+        if (/^\[runtime journal\] vacuum (?:reclaimed|failed).*\n/m.test(stderr)) {
+          child.kill();
+        }
+      }
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    }
+
+    expect(stderr).toContain("[runtime journal] vacuum reclaimed");
+    expect(inspectRuntimeJournalFreelist(filename).freelistPages).toBeLessThan(before.freelistPages);
+    expect(fs.statSync(filename).size).toBeLessThan(beforeBytes);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 35_000);

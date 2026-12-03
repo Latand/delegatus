@@ -1,9 +1,18 @@
 
-import { discardUnsupportedApiCredentials } from "@/lib/environmentIsolation";
+// The vacuum child reuses this entry point in both source and bundle layouts.
+// Dispatch before importing any host code or claiming host state.
+if (process.argv[2] === "--journal-vacuum") {
+  const filename = process.argv[3];
+  if (!filename) throw new Error("runtime journal filename is required");
+  const { vacuumRuntimeJournal } = await import("./journalVacuum");
+  vacuumRuntimeJournal(filename);
+  process.exit(0);
+}
 
 /* DELEGATUS_* folds into LLV_* ahead of every read of the environment below,
    the owner claim included (docs/design/rename-delegatus.md §5). */
 await import("../../bin/envAlias.mjs");
+const { discardUnsupportedApiCredentials } = await import("@/lib/environmentIsolation");
 discardUnsupportedApiCredentials();
 
 /* This process owns the stable listener and the release fence, so it is one of
@@ -355,7 +364,7 @@ const journalMaintenanceTimer = journal.isWritable() ? setInterval(() => {
     if (!runtimeJournalVacuumDue(before, now)) return;
     journalVacuumRunning = true;
     lastJournalVacuumAttemptAt = now;
-    void spawnRuntimeJournalVacuum(journalFilename)
+    void spawnRuntimeJournalVacuum(journalFilename, import.meta.path)
       .then(() => {
         const after = inspectRuntimeJournalFreelist(journalFilename);
         console.error(`[runtime journal] vacuum reclaimed ${Math.max(0, before.freelistPages - after.freelistPages)} pages; ${after.freelistPages} free pages remain`);
