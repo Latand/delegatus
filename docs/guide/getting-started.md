@@ -353,8 +353,10 @@ orchestrator.
    folder**.
 4. **Telegram (optional)** sends the orchestrator's reports to one Telegram
    chat as well as to its report log. Skip it if you do not use Telegram.
-5. **Orchestrator** shows the draft it will create: the engine, model, effort
-   and account it will run on, each of which you can change. **Read its
+5. **Orchestrator** explains in a short show how the orchestrator works, with
+   a second one, **How Legatus works**, under the Legatus switch. It shows the
+   draft it will create: the engine, model, effort and account it will run on,
+   each of which you can change. **Read its
    instructions first** shows its prewritten standing instructions, which you
    can edit. **Create the orchestrator** starts it.
 

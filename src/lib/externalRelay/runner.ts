@@ -318,7 +318,8 @@ export async function runClaimedRequest(
   };
   const rawRequest = raw as Record<string, unknown>;
   const targetId = request?.target_id ?? rawRequest.target_id;
-  const codeMatch = verified && !recovery && deadline.fallback !== "past" ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
+  const codeMatch = verified && !verified.button_choice && !recovery && deadline.fallback !== "past"
+    ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
   const dmTrigger = request && !codeMatch && !recovery ? dmTaskTrigger(request) : null;
   const recorder = codeMatch ? null : answerRecorder({
     requestId,
