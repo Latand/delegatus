@@ -73,8 +73,10 @@ The page follows the operator's choice of 2026-10-27, variant 2
 heading (a secret, else a hidden folder, else the folders outside the document
 roots), and a sentence names the agent's request, the chat and, when the
 requested name is a link, the file the bytes really come from. The other
-reasons follow as a short list. The primary answer is **Don't send**; **Send
-once anyway** is the secondary answer, drawn in the warning colour. Every word
+reasons follow as a short list. The primary answer is **Don't send**. For a document with a content-secret
+warning, the page explains that **Send and allow repeats** permits the same bot
+to send the same file to the same destination with the same options after the
+link expires. Path-only reviews offer **Send once anyway**. Every word
 comes from the stored view (`fileConfirmationSummary` in
 `src/lib/telegram/bot/fileConfirmationContract.ts`). The state is a dot beside
 the card's first row whose popover says it in words with its deadline or
@@ -98,8 +100,9 @@ transport boundary, including after its asynchronous membership checks. A chat
 migration requires another confirmation. Owner sends use a namespace agent
 send keys cannot claim.
 
-Only secret, dot-directory and outside-roots detector refusals can offer this
-confirmation. State-directory, regular-file, hard-link, descriptor, type,
+The bot screens document metadata before creating a confirmation or dispatching.
+A detected secret in a caption, filename or path requires correcting the metadata.
+Content-secret, dot-directory and outside-roots warnings can offer confirmation. State-directory, regular-file, hard-link, descriptor, type,
 size, decoding and chat restrictions still refuse. A hard refusal after a
 collected detector warning keeps the hard failure's code and reason and offers
 no confirmation. Strict loader consumers never pass the warning collector, so relay uploads keep their existing policy.
@@ -117,6 +120,12 @@ writes refuse SQLite contention immediately. A failed audit write consumes
 live authority before any dispatch; a repeated decision never resends. An
 ambiguous delivery keeps an uncertain result and requires checking Telegram.
 There is no automatic retry. No performance gain is claimed.
+
+At the final dispatch check, the service records reusable content-secret approval
+with the approving member, send digest and fingerprints of the reviewed warnings.
+The newest 256 grants survive link expiry and Viewer restarts. A repeat send
+checks the configured sender and current warnings again. Removing a reviewed
+warning preserves approval, while a new warning requires a decision.
 
 Audit records grant no authority. Their pending/approved states show as
 unavailable after a Viewer restart; the agent must request a fresh send.
