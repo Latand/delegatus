@@ -52532,6 +52532,16 @@ describe("secure secret input slice 2", () => {
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, false);
     } finally { await browser.close(); sockets.close(); }
   }, 600_000);
+  browserTest("keeps the cards, folded rows and status readable with a long file name and a long variable name (desktop and phone)", async () => {
+    const { captureSecretRequestLongNames, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-long-names");
+      await captureSecretRequestLongNames(browser, out, false);
+      await captureSecretRequestLongNames(browser, out, true);
+    } finally { await browser.close(); sockets.close(); }
+  }, 600_000);
 });
 
 describe("a conversation opened from a task tile stays in the address", () => {
