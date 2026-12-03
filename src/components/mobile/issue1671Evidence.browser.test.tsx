@@ -16821,15 +16821,18 @@ describe("ChatGPT plan settings", () => {
 
 describe("secure secret input slice 2", () => {
   browserTest("renders and submits the secret request through the phone Decisions sheet", async () => {
-    const { captureSecretRequestCards, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const { captureSecretRequestCards, captureSecretRequestDrag, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
     try {
       const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-slice2");
       expect(await captureSecretRequestCards(browser, out, true)).toBe(12);
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, true);
+      /* Three readings per screen in both sheets: the row, the field and Save on the short ones; the row,
+         the summary and the last Details line on the tall ones. */
+      expect(await captureSecretRequestDrag(browser, `${out}-drag`)).toBe(144);
     } finally { await browser.close(); sockets.close(); }
-  }, 600_000);
+  }, 900_000);
 });
 
 describe("a closed conversation does not come back through Forward or a reload on the phone", () => {
