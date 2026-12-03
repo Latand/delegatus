@@ -114,3 +114,42 @@ test.if(linux)("the shipment is scanned with the installed gate's admission supp
   expect(await privacy(checkout, captured, env)).toEqual({ ok: true });
   expect(Object.values(JSON.parse(fs.readFileSync(cache, "utf8")))).toMatchObject([{ ok: true }]);
 }, TIMEOUT);
+
+test.if(linux)("the packaged runner scans without a slot helper and stops on a helper load error", async () => {
+  const h = harness();
+  const checkout: Tree = { kind: "git", root: h.fixture };
+  const capture = (name: string) => {
+    const scratch = path.join(h.root, name);
+    fs.mkdirSync(scratch);
+    return ship(checkout, scratch, h.base);
+  };
+  const clean = capture("clean");
+  const known = path.join(h.root, "known-values.txt");
+  const value = ["packaged", "runner", "fixture"].join("-");
+  fs.writeFileSync(known, value + "\n");
+  fs.writeFileSync(path.join(h.fixture, "sample.txt"), value + "\n");
+  const privateShipment = capture("private-shipment");
+  const env = h.env({ LLV_PRIVACY_KNOWN_VALUES_FILE: known });
+  delete env.CI;
+
+  const helper = path.join(h.fixture, "scripts/privacy-publication-slot.ts");
+  const buildClient = async (directory: string) => {
+    const outdir = path.join(h.root, directory);
+    const build = await Bun.build({
+      entrypoints: [path.join(h.fixture, "scripts/gate-runner/client.ts")],
+      target: "bun", format: "esm", naming: "client.ts", outdir,
+    });
+    if (!build.success) throw new AggregateError(build.logs, "Could not bundle the fixture runner");
+    return await import(path.join(outdir, "client.ts")) as typeof import("./client");
+  };
+  fs.rmSync(helper, { force: true });
+  const withoutHelper = await buildClient("without-helper");
+  fs.writeFileSync(helper, 'module.exports = { acquirePrivacyPublicationSlot() {} };\nthrow new Error("helper initialization failed");\n');
+  const broken = await buildClient("broken-helper");
+  fs.rmSync(helper);
+
+  expect(await broken.privacy(checkout, clean, env)).toEqual({ ok: false, line: "privacy publication slot unavailable", unfinished: true });
+  expect(fs.existsSync(path.join(h.cache, "privacy-cache.json"))).toBe(false);
+  expect(await withoutHelper.privacy(checkout, clean, env)).toEqual({ ok: true });
+  expect(await withoutHelper.privacy(checkout, privateShipment, env)).toEqual({ ok: false, line: expect.any(String) });
+}, TIMEOUT);

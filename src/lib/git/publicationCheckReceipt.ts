@@ -20,6 +20,8 @@ export function installedPrivacyAdmission(): AcquirePrivacySlot | undefined {
     return slot.acquirePrivacyPublicationSlot;
   } catch (error) {
     const cause = error as NodeJS.ErrnoException;
+    // Bun.build emits this plain Error for an unresolved optional require.
+    if (cause.code === undefined && cause.message === "Cannot require module ../../../scripts/privacy-publication-slot") return;
     if (cause.code === "MODULE_NOT_FOUND" && cause.message.startsWith("Cannot find module '../../../scripts/privacy-publication-slot'")) return;
     throw error;
   }
