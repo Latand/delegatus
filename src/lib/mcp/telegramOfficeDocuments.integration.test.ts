@@ -119,7 +119,7 @@ test.each(formats)("%s retains size, roots, destination opt-in and filename guar
   expect(transport.callsOf("sendDocument").at(-1)!.params.chat_id).toBe(publicChat.id);
 });
 
-test.each(formats)("%s sends a secret with its MIME only after exact per-send consent", async (kind, mime) => {
+test.each(formats)("%s reuses consent for the exact approved document through the agent tool", async (kind, mime) => {
   const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
   const name = `held.${kind}`, bytes = content(kind, secret), filename = file(name, bytes);
   const before = transport.callsOf("sendDocument").length;
@@ -148,9 +148,13 @@ test.each(formats)("%s sends a secret with its MIME only after exact per-send co
   const { digest } = bot.fileConfirmation(retryId);
   expect(await bot.decideFileConfirmation(retryId, digest, true, () => {})).toMatchObject({ parts: 1 });
   await expect(bot.decideFileConfirmation(retryId, digest, true, () => {})).rejects.toMatchObject({ code: "confirmation_invalid" });
-  expect(await send(filename)).toMatchObject({ ok: false, code: "document_secret" });
+  const issued = confirmationSequence;
+  const resend = await send(filename);
+  expect(resend).toMatchObject({ ok: true });
+  expect(JSON.stringify(resend)).not.toContain(secret);
+  expect(confirmationSequence).toBe(issued);
   const calls = transport.callsOf("sendDocument");
-  expect(calls).toHaveLength(before + 1);
+  expect(calls).toHaveLength(before + 2);
   expect(calls.at(-1)!.params).toMatchObject({ chat_id: chat.id, message_thread_id: 7 });
   const upload = calls.at(-1)!.params.document;
   expect(upload).toBeInstanceOf(File);
