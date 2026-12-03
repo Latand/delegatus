@@ -1095,6 +1095,9 @@ export const en = {
   "dash.unarchive": "Restore from archive",
   /* #2187 §6: the project's merge setting, one row in the board's ⋯. */
   "projectSettings.mergeOnReview": "Merge when the review passes",
+  "projectSettings.githubCiDecides": "Push without the heavy local check",
+  "projectSettings.githubCiDecides.off": "Before a push, types and lint are checked here and touched tests are compared with main.",
+  "projectSettings.githubCiDecides.on": "Before a push, only privacy and whitespace are checked here. GitHub checks types, build and privacy on the PR; unit tests run there only nightly on main.",
   "projectSettings.stageRuntime": "Default stage runtime",
   "projectSettings.stageRuntime.local": "Local",
   "projectSettings.stageRuntime.hint": "New eligible Codex stages use this runtime. Cloud falls back locally when unavailable.",

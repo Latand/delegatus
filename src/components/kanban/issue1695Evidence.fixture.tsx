@@ -523,6 +523,10 @@ const SOUND_CAPTIONS = SCENARIO === "sound-captions";
    to Done waits; and a Done task its marked lane finished. */
 const TASK_FINISH = SCENARIO === "task-finish";
 const MERGE_SETTING = { enabled: new URLSearchParams(location.search).get("merge") !== "off" };
+/* The publication switch, drawn only for a case that asks for it
+   (`?ci-decides=on|off`): a project with the repository publication hook. */
+const CI_DECIDES = new URLSearchParams(location.search).get("ci-decides");
+const CI_SETTING = { enabled: CI_DECIDES === "on" };
 /* #2146: the project's Bridge reports switch, off with `?bridge=off`, and the
    report log beside the seat's chat, empty with `?reports=empty`. */
 const BRIDGE_SETTING = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
@@ -5201,6 +5205,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         evidence.pipelineStageRuntime = body.pipelineStageRuntime;
       }
       if (typeof body.mergeOnReview === "boolean") MERGE_SETTING.enabled = body.mergeOnReview;
+      if (typeof (body as { githubCiDecides?: unknown }).githubCiDecides === "boolean") CI_SETTING.enabled = (body as { githubCiDecides: boolean }).githubCiDecides;
       if (typeof body.bridgeReports === "boolean") BRIDGE_SETTING.enabled = body.bridgeReports;
       if (body.project) asked = body.project;
       /* The routes' own refusals: a member writes no name and no shelf. */
@@ -5216,6 +5221,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       project: PROJECT,
       pipelineStageRuntime: evidence.pipelineStageRuntime,
       mergeOnReview: { enabled: MERGE_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" },
+      ...(CI_DECIDES ? { githubCiDecides: { enabled: CI_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" }, publicationHook: true } : {}),
       bridgeReports: { enabled: BRIDGE_SETTING.enabled, changedAt: iso(24 * 60 * MIN), changedBy: "operator" },
       reportTelegram: REPORT_TELEGRAM,
       reportDestination: REPORT_DESTINATION,

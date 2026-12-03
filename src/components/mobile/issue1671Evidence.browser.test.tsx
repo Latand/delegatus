@@ -5814,6 +5814,73 @@ browserTest("#2187: a completed lane says where its merge stands on the phone at
 }, 600_000);
 
 /*
+ * The `githubCiDecides` row on the phone's ⋯ sheet at 390, en and uk, light
+ * and dark (`?ci-decides=off`): directly after the merge switch, off, then on
+ * by its own 44 px switch, label and line whole on the screen.
+ *
+ *   CI_DECIDES_PNG_DIR=… LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+ *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "publication switch"
+ */
+browserTest("the publication switch stands after the merge switch on the phone's ⋯ sheet at 390, en and uk, light and dark", async () => {
+  const out = path.resolve(process.env.CI_DECIDES_PNG_DIR ?? ".artifacts/github-ci-decides");
+  fs.mkdirSync(out, { recursive: true });
+  const { base: fixtureBase, stop } = await serveFixture();
+  const browser = await launchChromium();
+  const failures: string[] = [];
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      for (const scheme of ["light", "dark"] as const) {
+        const key = `390-${lang}-${scheme}`;
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: scheme });
+        await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
+        try {
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${fixtureBase}/?kanban=1&ci-decides=off#p=atlas`);
+          await page.locator('[data-mobile2-open="menu"]').first().click({ timeout: 20_000 });
+          await page.locator('[data-mobile2-menu-row="rules"]').click();
+          await page.waitForSelector('[data-mobile2-sheet="menu"] [data-github-ci-decides]', { timeout: 10_000 });
+          for (const state of ["off", "on"] as const) {
+            if (state === "on") await page.locator("[data-github-ci-decides-switch]").click();
+            await page.waitForSelector(`[data-github-ci-decides="${state}"]`, { timeout: 10_000 });
+            await page.waitForFunction(() => !document.querySelector("[data-github-ci-decides-switch]")?.hasAttribute("disabled"), undefined, { timeout: 10_000 });
+            await page.locator("[data-github-ci-decides]").scrollIntoViewIfNeeded();
+            await pause(page, 400);
+            await page.screenshot({ path: path.join(out, `phone-${state}-${key}.png`) });
+            const got = await page.evaluate(() => {
+              const row = document.querySelector("[data-github-ci-decides]")!;
+              const name = row.querySelector("span.flex-1")!;
+              const line = row.querySelector('[role="status"]')!;
+              const range = document.createRange();
+              range.selectNodeContents(line);
+              const toggle = row.querySelector("[data-github-ci-decides-switch]")!.getBoundingClientRect();
+              const a = name.getBoundingClientRect();
+              return {
+                afterMerge: row.parentElement?.previousElementSibling?.firstElementChild?.hasAttribute("data-merge-on-review") === true,
+                label: name.textContent?.trim(), hint: line.textContent?.trim(),
+                whole: [...range.getClientRects()].every((r) => r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 && r.bottom <= window.innerHeight),
+                switchBigEnough: toggle.width >= 44 && toggle.height >= 44,
+                labelMeetsSwitch: a.right > toggle.left + 0.5 && a.bottom > toggle.top && a.top < toggle.bottom,
+              };
+            });
+            const want = { afterMerge: true, label: translate(lang, "projectSettings.githubCiDecides"), hint: translate(lang, `projectSettings.githubCiDecides.${state}`), whole: true, switchBigEnough: true, labelMeetsSwitch: false };
+            if (JSON.stringify(got) !== JSON.stringify(want)) failures.push(`${key} ${state}: ${JSON.stringify(got)}`);
+          }
+          if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
+        } finally {
+          await context.close();
+        }
+      }
+    }
+  } finally {
+    await browser.close();
+    stop();
+  }
+  expect(failures).toEqual([]);
+}, 600_000);
+
+/*
  * #2187 §5.3, §6 (mockups P3, P4): a pipeline that finishes its task, on the
  * phone's task screen at 390, en and uk (`?task-finish=1`). The task whose
  * marked lane merged while a second lane still runs says "Done waits for 1

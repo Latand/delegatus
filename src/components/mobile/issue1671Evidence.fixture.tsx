@@ -1518,6 +1518,10 @@ let agentEvidence: Promise<{ feed: string; provenance: unknown }> | null = null;
 const deliveredAgentEvidence = () => agentEvidence ??= serverFetch("/evidence/agent-message-label")
   .then((response) => response.json() as Promise<{ feed: string; provenance: unknown }>);
 const mergeSetting = { enabled: true };
+/* The publication switch, drawn only for a case that asks for it
+   (`?ci-decides=on|off`): a project with the repository publication hook. */
+const CI_DECIDES = new URLSearchParams(location.search).get("ci-decides");
+const ciSetting = { enabled: CI_DECIDES === "on" };
 /* #2146: the project's Bridge reports switch, off with `?bridge=off`. */
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1711,6 +1715,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body ?? "{}")) as { project?: string; mergeOnReview?: unknown; bridgeReports?: unknown; reportTelegram?: { chat: string; name: string } | null };
       if (typeof body.mergeOnReview === "boolean") mergeSetting.enabled = body.mergeOnReview;
+      if (typeof (body as { githubCiDecides?: unknown }).githubCiDecides === "boolean") ciSetting.enabled = (body as { githubCiDecides: boolean }).githubCiDecides;
       if (typeof body.bridgeReports === "boolean") bridgeSetting.enabled = body.bridgeReports;
       project = body.project ?? PROJECT;
       if ("reportTelegram" in body) {
@@ -1722,6 +1727,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ok: true,
       project: PROJECT,
       mergeOnReview: { enabled: mergeSetting.enabled, changedAt: iso(86_400), changedBy: "operator" },
+      ...(CI_DECIDES ? { githubCiDecides: { enabled: ciSetting.enabled, changedAt: iso(86_400), changedBy: "operator" }, publicationHook: true } : {}),
       bridgeReports: { enabled: bridgeSetting.enabled, changedAt: iso(86_400), changedBy: "operator" },
       reportTelegram: reportChoices[project] ?? null,
       reportChatTitle: (telegramBot.chats as Array<{ alias: string | null; title: string }>).find((chat) => chat.alias !== null && chat.alias === reportChoices[project]?.chat)?.title ?? null,
