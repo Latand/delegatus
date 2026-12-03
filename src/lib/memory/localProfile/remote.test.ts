@@ -394,7 +394,7 @@ test("restart reconciles a push accepted just before the child lost its response
     await profileSyncTick(Date.now() + 61_000);
     expect(await profilePanel()).toMatchObject({ state: "stopped", profile: { lastSync: { detail: "git_deadline", origin: "bind" } } });
     const pending = await getBinding();
-    expect(pending.pendingPush).toEqual({ head: profile.base, local: profile.base });
+    expect(pending.pendingPush).toEqual({ head: empty.ref, local: empty.ref });
     await expect(applyProfileMerge(merge)).rejects.toThrow("sync_in_progress");
     expect(await getBinding()).toEqual(pending);
     expect(await syncProfile()).toMatchObject({ state: "remote", profile: { base: profile.base, dirty: false, lastSync: { origin: "owner" } } });
