@@ -1,6 +1,7 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
+import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
@@ -768,6 +769,9 @@ const stateSchema = [
     ON state_rows(json_extract(value_json,'$.project'), row_key)
     WHERE collection='tasks' AND json_valid(value_json)`,
   ...taskListIndexes,
+  capacityQueueIndex,
+  `CREATE INDEX IF NOT EXISTS capacity_worker_seat ON state_rows(json_extract(value_json,'$.value.conversationId'), row_key)
+    WHERE collection='orchestrator_seats' AND (row_key GLOB 'seat:*' OR row_key GLOB 'revocation:*')`,
   `CREATE INDEX IF NOT EXISTS state_rows_task_finding
     ON state_rows(json_extract(value_json,'$.project'), json_extract(value_json,'$.findingKey'), row_order, row_key)
     WHERE collection='tasks' AND json_valid(value_json)
@@ -989,6 +993,7 @@ function openRawDatabase(filename: string): Database {
         db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         db.exec("BEGIN IMMEDIATE");
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
+        db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
         if (!taskDueIndexCurrent(db)) db.exec("DROP INDEX IF EXISTS state_rows_task_due");
         if (!names.has("task_time_pending")) db.exec("DROP INDEX IF EXISTS state_rows_task_legacy_stamp");

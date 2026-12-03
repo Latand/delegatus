@@ -75,6 +75,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "disk-pressure": "seatTick.reason.diskPressure",
   "disk-cleaner": "seatTick.reason.diskCleaner",
   "legatus-question": "seatTick.reason.legatusQuestion",
+  "capacity-critical": "seatTick.reason.capacityCritical",
   "operator-launch": "seatTick.reason.operatorLaunch",
   "legatus-message": "seatTick.reason.legatusMessage",
 };
