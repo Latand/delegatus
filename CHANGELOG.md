@@ -100,16 +100,17 @@ compatibility raises the major version.
 ### Changed
 - **Disk cleanup stays out of your way.** One sweep worker per install does
   every filesystem walk, at low CPU and disk priority, under memory and time
-  caps. A cleanup pass that removed nothing and failed waits 1 h, then 4 h,
-  instead of repeating at once, and a pass that cannot read the running
-  processes stops before walking anything ([#4558]).
-- **Every Delegatus Telegram message goes out through the paired clone.** Private
-  chats use the install's own clone, never the first service clone in the list,
-  and a review goes out as ordered rich
+  caps. Under stable disk pressure, a cleanup pass that fails without removing
+  anything waits 1 h, 4 h, 16 h, then 24 h on successive failures. Worsening disk
+  pressure can end the wait early. A pass that cannot read the running processes
+  stops before walking anything ([#4558]).
+- **Eligible Telegram messages try the paired clone first.** Private chats use
+  the install's own clone, and a review goes out as ordered rich
   messages of up to ten attachments each. The preview carries at most 50 frames,
-  however many the review holds, and links to the full review. A
-  verified refusal records its destination and reason before the bot fallback,
-  and an uncertain send keeps its original key ([#4644], [#4663]). A seat
+  however many the review holds, and links to the full review. A definite refusal
+  records its destination and reason before falling back to the receiving bot.
+  An uncertain send keeps its original key for recovery and does not fall back
+  ([#4644], [#4663]). A seat
   sign-in notice goes only to the owner's private chat through the verified
   clone, waits in a durable queue while the route is unverified and survives a
   restart without a duplicate post ([#4660]).
@@ -214,13 +215,10 @@ compatibility raises the major version.
   project holds the image, any member with access to that project can read it
   and attach it to their own task. A streamed upload must come from the sender
   ([#4638]).
-- **Dependencies.** `ws` moves to 8.23.0, and `cross-spawn` to 7.1.0 through an
-  override, the first releases that fix their high and critical advisories. The
-  Sigstore provenance libraries move to `@sigstore/bundle` 5.0.1, `@sigstore/tuf`
-  5.0.1 and `@sigstore/verify` 4.1.4, which no longer depend on `tar`; a fresh
-  install of the package and the repository both pass `bun audit` at the high
-  level. These releases declare Node 22.22.2 or later for the provenance check
-  that runs in the `node` on your path.
+- **Dependencies.** `ws` moves to 8.23.0. The Sigstore provenance libraries are
+  pinned to `@sigstore/bundle` 4.0.0, `@sigstore/tuf` 4.0.2 and `@sigstore/verify`
+  3.1.1. Their dependency graph drops `tar` and resolves `cross-spawn` 7.1.2
+  without an override. The new pins preserve the production cut's Node support.
 
 ### Maintainer notes
 - **Synthetic candidate performance.** CI measures each release artifact once
