@@ -330,9 +330,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
   }
 
   /** A follow-up is sent once. A lost answer is settled by the follow-up's own event, never by resending. */
-  async function deliver(input: { account: AccountContext; signal: AbortSignal; sessionId: string; text: string; arrived: (event: Event) => boolean; assertCurrent: () => void }): Promise<void> {
-    input.assertCurrent();
-    const outcome = await dependencies.send({ account: input.account, sessionId: input.sessionId, text: input.text, signal: input.signal });
+  async function deliver(input: { account: AccountContext; signal: AbortSignal; sessionId: string; text: string; arrived: (event: Event) => boolean; assertCurrent: () => void;
+    prompt?: string; dispatchPrompt?: CloudStageSubmitInput["dispatchPrompt"] }): Promise<void> {
+    const send = () => {
+      input.assertCurrent();
+      return dependencies.send({ account: input.account, sessionId: input.sessionId, text: input.text, signal: input.signal });
+    };
+    const outcome = await (input.prompt !== undefined && input.dispatchPrompt ? input.dispatchPrompt(input.prompt, send) : send());
     if (outcome.state === "queued") return;
     if (outcome.state === "refused") throw never(`Claude Cloud refused the input: ${outcome.detail}`, "unavailable");
     const deadline = dependencies.now() + OUTCOME_WINDOW_MS;
@@ -458,7 +462,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     }
     if (journal?.complete) return receipt();
     let index = 0;
-    const send = async (text: string, arrived: (event: Event) => boolean, token?: string, final?: boolean) => {
+    const send = async (text: string, arrived: (event: Event) => boolean, token?: string, final?: boolean, prompt?: string) => {
       const digest = sha256(text), ownIndex = index++;
       if (journal?.sent[ownIndex]) {
         if (journal.sent[ownIndex] !== digest) throw new HostedCloudError("Claude Cloud recovered input differs from its saved digest", "invalid");
@@ -468,7 +472,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         if (journal.sending || journal.sent.length !== ownIndex || ownIndex >= 100) throw new HostedCloudError("Claude Cloud input journal cannot advance", "invalid");
         journal.sending = { digest, ...(token ? { token } : {}), ...(final ? { final } : {}) }; await save();
       }
-      await deliver({ ...shared, sessionId: sessionId!, text, arrived });
+      await deliver({ ...shared, sessionId: sessionId!, text, arrived, prompt, dispatchPrompt: input.dispatchPrompt });
       input.assertCurrent();
       if (journal) {
         journal.sent.push(digest); delete journal.sending;
@@ -486,7 +490,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     for (let part = 0; part < turns.length; part++) {
       const token = lastToken = journal ? sha256(`${nonce}:part:${part}`).slice(0, 32) : dependencies.random();
       const text = `${claudeAssignmentPolicy}\n\n${cloudInputTurn(turns, part)}`;
-      await send(`${partHeader(`Input part ${part + 1}/${turns.length}`, nonce, token, text)}\n\n${text}`, event => carriesPart(event, token), token, part === turns.length - 1);
+      await send(`${partHeader(`Input part ${part + 1}/${turns.length}`, nonce, token, text)}\n\n${text}`, event => carriesPart(event, token), token, part === turns.length - 1, prompt);
     }
     return receipt();
   }

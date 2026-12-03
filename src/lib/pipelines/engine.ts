@@ -177,7 +177,7 @@ import { equivalentConfig } from "@/lib/roles/equivalents";
 import { clampEffortToScale } from "@/lib/agent/efforts";
 import { isStagePromptContext, renderCutRetryInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
 import { composeStageInput } from "./stageInput";
-import { composeCloudStageInput } from "./cloudStageInput";
+import { composeCloudStageText } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { renderStagePrompt } from "./prompts";
@@ -10563,12 +10563,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (binding.revision) cloud.environmentBindingRevision = binding.revision;
         if (binding.principal) cloud.environmentPrincipal = binding.principal;
       }
-      const accountGuard = guardAccount(account);
-      let privacyRevision: string | undefined;
-      const assertCurrent = () => {
-        accountGuard();
-        if (privacyRevision !== undefined && storedLessonRevision() !== privacyRevision) throw new Error(`${label} input privacy changed`);
-      };
+      const assertCurrent = guardAccount(account);
       recordConnectFailure = async code => {
         assertCurrent();
         if (!cloud.environmentBindingRevision || !cloud.environmentSelection || !cloud.environmentPrincipal) return;
@@ -10604,15 +10599,13 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         }
         if (abort.signal.aborted) throw new Error(`${label} operation timed out`);
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) return;
-        const prepareCloudPrompt = (threadId?: string) => withPrivacyWorkerOwner(pipeline.id, stage.id, n, async () => {
+        const renderCloudPrompt = (threadId?: string) => withPrivacyWorkerOwner(pipeline.id, stage.id, n, async () => {
           const previousOutput = attempt.activatedBy ? attempt.input ?? "" : attempt.input ?? normalizedOutput(pipeline);
-          const prompt = (await composeCloudStageInput(pipeline, bound, attempt.effectiveRole,
+          const { text, revision } = await composeCloudStageText(pipeline, bound, attempt.effectiveRole,
             previousOutput, undefined, threadId ? {
               engine, conversationId: threadId, cwd: pipeline.worktreeDir, nativeMemoryEnabled: false,
               attempt: { pipelineId: pipeline.id, stageId: stage.id, attempt: n },
-            } : undefined)).join("");
-          privacyRevision = storedLessonRevision();
-          assertCurrent();
+            } : undefined);
           const runtime = hardenedRedact([
             "Cloud runtime instructions (override local host, scratch and MCP mechanics above):",
             `Start from exactly commit ${cloud.headSha} on branch ${cloud.branch}; report a failure if the checkout differs.`,
@@ -10621,14 +10614,34 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
               : "Use this cloud checkout and its installed tools. Remain read-only. No local Delegatus MCP server is available.",
             'End with one fenced JSON verdict: {"status":"pass|fail|needs_decision","findings":["P1 — file:line and defect"]}. Use the same findings and verdict contract as a local stage. A pass has no findings.',
           ].join("\n\n"));
-          return [prompt, runtime].join("\n\n");
+          return { text: [text, runtime].join("\n\n"), revision, threadId };
         });
+        let preparedPrompt: Awaited<ReturnType<typeof renderCloudPrompt>> | undefined;
+        const prepareCloudPrompt = async (threadId?: string) => {
+          const prepared = await renderCloudPrompt(threadId);
+          assertCurrent();
+          preparedPrompt = prepared;
+          return prepared.text;
+        };
+        const dispatchPrompt: NonNullable<CloudStageSubmitInput["dispatchPrompt"]> = async (prompt, send) => {
+          // A store write only invalidates the last privacy check. Keep the
+          // exact bytes and framing already prepared for this submission.
+          for (let refreshes = 0; ; refreshes++) {
+            assertCurrent();
+            if (preparedPrompt?.text !== prompt) throw new Error(`${label} input privacy changed before dispatch`);
+            if (storedLessonRevision() === preparedPrompt.revision) return send();
+            if (refreshes === 3) throw new Error(`${label} input privacy could not be confirmed before dispatch`);
+            const refreshed = await renderCloudPrompt(preparedPrompt.threadId);
+            if (refreshed.text !== prompt) throw new Error(`${label} input privacy changed before dispatch`);
+            preparedPrompt = refreshed;
+          }
+        };
         const prompt = recovering ? "" : await prepareCloudPrompt();
         let submitted: Awaited<ReturnType<CloudStageClient["submit"]>>;
         if (runtime === "claude-cloud") {
           const submitInput: CloudStageSubmitInput = { environmentId: cloud.environmentId,
             environmentScope: { repository: githubRepositoryOfRemote(pipeline.delivery?.target.remote) ?? "", ref: pipeline.baseBranch },
-            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt,
+            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt, dispatchPrompt,
             writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
             account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
             ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
@@ -10657,7 +10670,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           // Preserve the existing Codex submission and its bounded execution context.
           submitted = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); submissionDispatched = true; return client.submit({ environmentId: cloud.environmentId,
             environmentScope: { repository: githubRepositoryOfRemote(pipeline.delivery?.target.remote) ?? "", ref: pipeline.baseBranch },
-            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt,
+            branch: cloud.branch, headSha: cloud.headSha, prompt, preparePrompt: prepareCloudPrompt, dispatchPrompt,
             writable: bound.effectiveRole.access === "read-write", model: bound.model!, reasoningEffort: attempt.effectiveRole.effort, allowProviderModelFallback: false,
             account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent }); }, abort.signal));
         }

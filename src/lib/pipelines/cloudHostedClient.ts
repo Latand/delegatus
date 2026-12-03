@@ -473,9 +473,10 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       requireCloud(turns.length > 0, "submission input empty");
       let turnId = "";
       for (let index = 0; index < turns.length; index++) {
-        const accepted = await client.rpc("turn/start", { threadId, model: input.model, allowProviderModelFallback: false,
+        const send = () => client.rpc("turn/start", { threadId, model: input.model, allowProviderModelFallback: false,
           approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" }, ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
           input: [{ type: "text", text: cloudInputTurn(turns, index), text_elements: [] }] }, true, () => { turnRequested = true; });
+        const accepted = await (input.dispatchPrompt ? input.dispatchPrompt(prompt, send) : send());
         turnId = text(row(accepted.turn).id, "accepted turn missing");
         requireCloud(/^[A-Za-z0-9_-]{1,160}$/.test(turnId), "accepted turn invalid");
         if (index + 1 < turns.length) {
