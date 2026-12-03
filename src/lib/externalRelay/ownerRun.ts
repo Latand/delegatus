@@ -5,7 +5,7 @@ import { projectRootForCwd } from "@/lib/scanner/describe";
 import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { ExternalRelayError } from "./client";
-import { answerCapabilities, checkedAnswerV2, formatSection, richAnswerInstructions } from "./answerV2";
+import { answerCapabilities, checkedAnswerV2, formatSection, richAnswerInstructions, richTextRefusal } from "./answerV2";
 import { relayMarkdownFormatting, relayPlainText } from "./answerText";
 import { sealOwnerAnswer, ownerAnswerDrops, type OwnerAnswerParts } from "./ownerAnswer";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -397,10 +397,13 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
     const drops = ownerAnswerDrops(request.request_id);
     // A plain choice whose text carries Markdown would post its syntax
     // literally: the service escapes plain text, so links would not be links.
+    // Outside the rich subset (an image by address) it posts as readable text.
     if (raw.format === "rich_markdown" || relayMarkdownFormatting(answer)) {
-      raw.format = "rich_markdown";
-      const checked = checkedAnswerV2(raw, request, caps, options, drops);
-      if (checked) return checked;
+      if (raw.format === "rich_markdown" || !richTextRefusal(answer, caps)) {
+        raw.format = "rich_markdown";
+        const checked = checkedAnswerV2(raw, request, caps, options, drops);
+        if (checked) return checked;
+      }
       answer = relayPlainText(answer, scrub);
     }
     raw.format = "plain";
