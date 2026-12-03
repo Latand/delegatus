@@ -213,6 +213,7 @@ function writeHotStateAuthority(
     releaseReadyAt?: string;
     activationOwner?: ProcessIdentity;
     retirementOwner?: ProcessIdentity;
+    beforeWrite?: (next: HotStateAuthority) => void;
   } = {},
 ): HotStateAuthority {
   if (options.releaseReadyAt && !options.activationReadyAt) {
@@ -234,6 +235,7 @@ function writeHotStateAuthority(
   };
   if (!Number.isInteger(authority.epoch) || authority.epoch < 1) throw new Error("hot-state authority epoch is invalid");
   if (previous && authority.epoch < previous.epoch) throw new Error("hot-state authority epoch cannot regress");
+  options.beforeWrite?.(authority);
   durableAtomicWrite(authorityFile(directory), authority);
   return authority;
 }
@@ -275,6 +277,7 @@ export function restoreHotStateAuthority(
   directory: string,
   authority: HotStateAuthority | null,
   expectedCurrent: HotStateAuthority,
+  beforeWrite?: (next: HotStateAuthority) => void,
 ): HotStateAuthority | null {
   return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
     const current = readHotStateAuthority(directory);
@@ -290,6 +293,7 @@ export function restoreHotStateAuthority(
         ...(authority?.releaseReadyAt ? { releaseReadyAt: authority.releaseReadyAt } : {}),
         ...(authority?.activationOwner ? { activationOwner: authority.activationOwner } : {}),
         epoch: current!.epoch + 1,
+        beforeWrite,
       },
     );
   });

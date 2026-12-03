@@ -3011,7 +3011,7 @@ export class SqliteStateCollection<T> {
   /** A complete bounded cut view, including records with no immediate work.
    * No payload outside the selected recipients (or the one invalidity witness)
    * is decoded. A replaced/missing index cannot certify absence. */
-  interruptionRecipients(recipients: readonly string[], limit: number): T[] {
+  interruptionRecipients(recipients: readonly string[], limit: number, observeRevision?: (revision: number) => void): T[] {
     if (!this.options.collection.startsWith("interruption_obligations:")
       || !Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new Error("invalid interruption recipient lookup");
     const context = this.refreshReadCache();
@@ -3019,10 +3019,11 @@ export class SqliteStateCollection<T> {
     try {
       const index = this.readDb.query<{ sql: string }, []>(
         "SELECT sql FROM sqlite_master WHERE type='index' AND name='state_rows_interruption_recipient_v3'").get();
+      const meta = this.readDb.query<{ revision: number; schema_version: number; migration_id: string }, [string]>(
+        "SELECT revision,schema_version,migration_id FROM state_collections WHERE collection=?").get(this.options.collection);
       if (index?.sql !== interruptionRecipientIndex.replace("IF NOT EXISTS ", "")
-        || this.collectionMeta()?.schema_version !== this.options.schemaVersion
-        || this.readDb.query<{ migration_id: string }, [string]>("SELECT migration_id FROM state_collections WHERE collection=?")
-          .get(this.options.collection)?.migration_id !== "interruption-source-v2") throw new Error("interruption source index is incomplete or incompatible");
+        || !meta || meta.schema_version !== this.options.schemaVersion
+        || !Number.isSafeInteger(meta.revision) || meta.revision < 0 || meta.migration_id !== "interruption-source-v2") throw new Error("interruption source index is incomplete or incompatible");
       const invalid = this.readDb.query(`SELECT row_key FROM state_rows INDEXED BY state_rows_interruption_recipient_v3
         WHERE collection=? AND collection GLOB 'interruption_obligations:*'
           AND ${interruptionRecipientExpression} IS NULL LIMIT 1`).get(this.options.collection);
@@ -3043,6 +3044,7 @@ export class SqliteStateCollection<T> {
       }
       this.assertReadContext(context);
       this.readDb.exec("COMMIT");
+      observeRevision?.(meta.revision);
       return records;
     } catch (error) { rollbackQuietly(this.readDb); throw error; }
   }
