@@ -250,7 +250,7 @@ function loadSecretKey(filename: string): Buffer {
   }
 }
 
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (value === undefined) return "null";
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -537,7 +537,7 @@ export class RuntimeJournal {
     }
   }
 
-  constructor(filename: string, options: RuntimeJournalOptions & { [cooperativeOpen]?: boolean } = {}) {
+  constructor(readonly filename: string, options: RuntimeJournalOptions & { [cooperativeOpen]?: boolean } = {}) {
     if (options.startupBatchRows !== undefined && (!Number.isSafeInteger(options.startupBatchRows) || options.startupBatchRows < 1)) {
       throw new Error("runtime journal startup batch size is invalid");
     }
@@ -2134,12 +2134,22 @@ export class RuntimeJournal {
   updateViewerDeployment(
     deploymentId: string,
     update: Partial<Omit<ViewerDeploymentStatus, "deploymentId" | "idempotencyKey" | "requestedRevision" | "revision" | "createdAt" | "revisionNumber">>,
+    guardCommit?: (commit: () => void, journal: Database) => void,
+    expectedRevision?: number,
   ): ViewerDeploymentStatus {
     this.assertHealthy();
-    this.db.exec("BEGIN IMMEDIATE");
+    if (guardCommit) {
+      this.db.exec("PRAGMA busy_timeout=0");
+      try { stateLockAttempt("runtime.handoff.journal", () => this.db.exec("BEGIN IMMEDIATE")); }
+      finally { this.db.exec(`PRAGMA busy_timeout=${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`); }
+    } else this.db.exec("BEGIN IMMEDIATE");
     try {
       const current = this.viewerDeployment(deploymentId);
       if (!current) throw new Error("viewer deployment is missing");
+      if (expectedRevision !== undefined && current.revisionNumber !== expectedRevision) {
+        this.db.exec("ROLLBACK");
+        return current;
+      }
       const now = this.now();
       const next: ViewerDeploymentStatus = {
         ...current,
@@ -2160,7 +2170,9 @@ export class RuntimeJournal {
         producer: { kind: "runtime-host", eventKey: `deployment:${deploymentId}:${next.revisionNumber}` },
         payload: next as unknown as Record<string, unknown>,
       }));
-      this.db.exec("COMMIT");
+      const commit = () => { this.db.exec("COMMIT"); };
+      if (guardCommit) guardCommit(commit, this.db);
+      else commit();
       this.notifyWaiters();
       return next;
     } catch (error) {

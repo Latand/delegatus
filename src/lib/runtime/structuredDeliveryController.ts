@@ -658,7 +658,7 @@ type RegistrySessionProjection = Pick<RuntimeSession,
 
 /** The one runtime projection a conversation's current durable registry row
     supports while no live host publishes for it. */
-function registrySessionProjection(
+export function registrySessionProjection(
   registry: AgentRegistry,
   conversationId: string,
 ): RegistrySessionProjection | null {

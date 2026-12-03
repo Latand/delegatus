@@ -22,6 +22,7 @@ const { setCallerConversationResolverForTests } = await import("@/lib/agent/oper
 const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/capabilityHeader");
 const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-22T12:00:00Z"));
 const CHAT = { id: -1000000000101, type: "supergroup", title: "Fixture reports" };
+const BOT_ID = 4242424;
 const OWNER = "700001";
 const home = path.join(root, "home");
 let service: InstanceType<typeof TelegramBotService>;
@@ -34,7 +35,9 @@ beforeEach(async () => {
   clock.mockReturnValue(Date.parse("2026-10-22T12:00:00Z"));
   transport = new FakeBotTransport();
   let confirmationSequence = 0;
-  service = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => transport,
+  service = new TelegramBotService({ ...productionTelegramBotDependencies(),
+    // The relay pairs the owner for the HTTP route. These sends use the fixture's Bot API transport.
+    clones: undefined, transportFor: () => transport, publicationTarget: () => null,
     fileConfirmationId: () => `route-fixture-${++confirmationSequence}`,
     now: () => new Date(Date.now()), sleep: async () => {}, documentEnvironment: () => ({ home, stateDir: process.env.LLV_STATE_DIR! }) });
   setTelegramBotServiceForTests(service);
@@ -48,8 +51,8 @@ beforeEach(async () => {
     owner: { namespace: "telegram", id: OWNER, display_name: "Owner", handle: null }, pairedAt: "2026-01-01T00:00:00Z", paused: false,
     limits: { max_response_bytes: 1_048_576, max_wait_s: 25, max_answer_chars: 4000 },
     targets: [{ id: "fixture-target", name: "Fixture", answered_by: "install", fallback: "none", enabled: true, engine: "codex", model: "test", effort: "low", project: null, concurrency: 1, hardCapMinutes: 1 }] }] }));
-  transport.script("getMe", ok({ id: 4242424, is_bot: true, first_name: "Fixture bot" }));
-  await service.connect(fakeBotToken()); await service.stopPoller();
+  transport.script("getMe", ok({ id: BOT_ID, is_bot: true, first_name: "Fixture bot" }));
+  await service.connect(fakeBotToken(String(BOT_ID))); await service.stopPoller();
   transport.script("getUpdates", ok([{ update_id: 1, my_chat_member: { chat: CHAT, date: 1, new_chat_member: { status: "administrator" } } }]));
   await service.pollOnce(new AbortController().signal);
   service.setChat(String(CHAT.id), "reports", true);
@@ -112,6 +115,10 @@ test.each(["document", "media"] as const)("only the paired owner approves %s; a 
   expect(transport.callsOf(method)).toHaveLength(1);
   expect(transport.callsOf(method)[0]!.params).toMatchObject({ chat_id: CHAT.id, message_thread_id: 7 });
   expect((await POST(request("POST", decision))).status).toBe(409);
+  if (kind === "document") {
+    const approvals = service["store"]().postingState(db => db.query("SELECT digest, approved_by FROM file_send_approvals").all());
+    expect(approvals).toEqual([{ digest: view.digest, approved_by: ownerMember().id }]);
+  }
 });
 
 /* What the owner page is told when the browser cannot confirm yet: the first missing step, and nothing leaves. */
@@ -197,7 +204,7 @@ test("a revoked owner is refused after the body wait", async () => {
 });
 
 test("owner revocation while the bot checks rights prevents the file transport", async () => {
-  const { view } = await pending();
+  const { view, input } = await pending();
   service["store"]().postingState(db => db.query("DELETE FROM chat_bots").run());
   let checked = false;
   transport.handlers.getChatMember = () => {
@@ -208,9 +215,32 @@ test("owner revocation while the bot checks rights prevents the file transport",
   const response = await POST(request("POST", { id: view.id, digest: view.digest, approve: true }));
   expect(checked).toBe(true);
   expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403, body: { code: "forbidden" } });
+  const retry = await agentPOST(request("POST", { ...input, clientRequestId: "after-revocation" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "A".repeat(43) }));
+  expect(await retry.json()).toMatchObject({ code: "document_forbidden_path", confirmation: { id: expect.any(String) } });
   expect(transport.callsOf("sendDocument")).toHaveLength(0);
 });
 
+
+test("revoking the owner after sender selection leaves the next agent send gated", async () => {
+  const { view, input } = await pending();
+  const selected: string[] = [];
+  service["deps"].publicationTarget = botId => {
+    selected.push(botId);
+    teamStore().revokeSession(sessionId, new Date(Date.now()).toISOString());
+    return null;
+  };
+  const response = await POST(request("POST", { id: view.id, digest: view.digest, approve: true }));
+  expect(selected).toEqual([String(BOT_ID)]);
+  expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 403, body: { code: "forbidden" } });
+  const store = service["store"]();
+  expect(store.postingState(db => db.query("SELECT digest FROM file_send_approvals").all())).toEqual([]);
+  expect(store.sendRow("confirmed-document:conversation_fixture", `file-confirmation:${view.id}`)).toMatchObject({ state: "failed", errorCode: "forbidden" });
+  const retry = await agentPOST(request("POST", { ...input, clientRequestId: "after-selection" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "A".repeat(43) }));
+  const body = await retry.json();
+  expect(body).toMatchObject({ code: "document_forbidden_path", confirmation: { id: expect.any(String) } });
+  expect(body.confirmation.id).not.toBe(view.id);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
 
 test.each(["changed", "expired", "chat-revoked", "migrated", "uncertain"] as const)("owner confirmation refuses %s and never resends", async mode => {
   const { view, filename } = await pending();

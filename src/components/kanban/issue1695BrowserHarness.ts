@@ -1842,7 +1842,17 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       step = "open worker-limit popover";
       await chip.click();
       await frame(page, "[data-worker-limit-popover]", `${name}-popover`);
-      await page.keyboard.press("Escape");
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="project"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        const project = await chip.getAttribute("data-worker-limit-chip");
+        await page.waitForFunction(({ project, value }) => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === project && body.value === value;
+        }, { project, value });
+      } else await page.keyboard.press("Escape");
       await page.locator("[data-worker-limit-popover]").waitFor({ state: "detached" });
       if (!phone && scene === "machine") {
         // Exercise the production side dock, whose width owns the incumbent
@@ -1877,6 +1887,16 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       await page.locator("[data-header-menu-workers] input").waitFor();
       await frame(page, "[data-header-menu-workers]", `${name}-settings-row`);
       await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings`);
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="machine"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        await page.waitForFunction(value => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === undefined && body.value === value;
+        }, value);
+      }
       if (scene === "machine") {
         /* The installation's Legatus switch under the worker limit (docs/design/legatus/build-plan.md, slice 9):
            off until turned on, its state first in words, its label on the sibling rows' inset, a whole phone target. */

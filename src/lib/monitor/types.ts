@@ -231,6 +231,7 @@ export type SeatTickWakeReasonKind =
       threshold: once per pressure episode, without waiting for the interval. */
   | "disk-pressure"
   | "legatus-question"
+  | "capacity-critical"
   | "operator-launch"
   | "legatus-message";
 
@@ -255,6 +256,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "disk-cleaner",
   "disk-pressure",
   "legatus-question",
+  "capacity-critical",
   "operator-launch",
   "legatus-message",
 ];

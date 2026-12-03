@@ -152,6 +152,7 @@ interface CurrentReleaseControllerLoaders {
 }
 
 interface ViewerRuntimeActivationSteps {
+  migrateWaitingFormRefs?: () => Promise<void>;
   initializeOperatorCapability: () => Promise<void>;
   runIdentityMigration?: () => Promise<void> | void;
   runClaudeLoginRecovery?: () => Promise<void>;
@@ -1053,6 +1054,10 @@ export async function completeViewerRuntimeActivation(
   steps: ViewerRuntimeActivationSteps,
   onStep?: () => void,
 ): Promise<void> {
+  if (steps.migrateWaitingFormRefs) {
+    await steps.migrateWaitingFormRefs();
+    onStep?.();
+  }
   await steps.initializeOperatorCapability();
   onStep?.();
   if (steps.runIdentityMigration) {
@@ -1359,11 +1364,12 @@ export async function registerViewerRuntime(): Promise<void> {
     assertStartupActive();
     activationStep();
     const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
-    await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
-      migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
-    assertStartupActive();
-    activationStep();
     await completeViewerRuntimeActivation({
+      migrateWaitingFormRefs: async () => {
+        await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+          migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+        assertStartupActive();
+      },
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {
         const { recoverClaudeLoginsAtStartup } = await import("@/lib/accounts/claudeLogin");

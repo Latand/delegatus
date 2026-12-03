@@ -261,7 +261,7 @@ export function structuredClaimIdentity(owner: string): ProcessIdentity | null {
 }
 
 /** Indexed by generation; cleanup custody survives any change of claimant. */
-function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
+export function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
   return registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(receipt =>
     receipt.key?.engine === key.engine && receipt.hostSetup?.adoptionClaimEpoch !== undefined
       && !receipt.hostSetup.cleanupConfirmed);
@@ -2390,7 +2390,7 @@ const CLAIMABLE_RECEIPT_STATES = new Set(["starting", "pane-bound", "host-verifi
 
 type LaunchSetupReceipt = Pick<SpawnReceipt, "hostSetup" | "key" | "state" | "admissionOwner">;
 
-function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
+export function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
   return !receipt.key && !receipt.hostSetup?.cleanupConfirmed ? receipt.hostSetup : undefined;
 }
 
@@ -7690,6 +7690,17 @@ export class AgentRegistry {
   liveStructuredHostCount(): number {
     return this.readKeyed(file => registryRowsMatching(file, "entries", "status", [...LIVE_CHILD_HOST_STATES])
       .filter(entry => Boolean(entry.structuredHost)).length);
+  }
+
+  workerConversationAliases(ids: readonly string[]): Map<string, string> {
+    return this.readKeyed(file => {
+      const result = new Map<string, string>();
+      for (const id of ids) {
+        const canonical = resolveConversationAlias(file, id as ViewerConversationId);
+        for (const alias of conversationIdsResolvingTo(file, canonical)) result.set(alias, canonical);
+      }
+      return result;
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Latest launch directories for worker counting, without registry inventory. */

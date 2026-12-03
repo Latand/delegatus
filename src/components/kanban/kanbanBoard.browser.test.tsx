@@ -37,6 +37,8 @@ import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/Vo
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
 import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
+import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
 import { WIRE_RIDE_ID } from "./orchestratorWires";
@@ -11551,6 +11553,498 @@ describe("#1731 the seat anchors the board", () => {
     fs.writeFileSync(path.join(EVIDENCE, "seat-anchor.json"), `${JSON.stringify({ alternations: ALTERNATIONS, cases, failures }, null, 2)}\n`);
     expect(failures).toEqual([]);
   }, 600_000);
+});
+
+describe("the seat dragged past the window's lower edge", () => {
+  /*
+   * The operator (2026-12-02) asked for the orchestrator's and Legatus's seat
+   * to open about twice as tall, «раза в 2», past the window's lower edge.
+   * The grip's stop is one and a half windows (`seatMaxHeight`), and one drag
+   * carries the page: while the pointer stands at the page's lower or upper
+   * edge the page scrolls and the seat keeps growing or shrinking.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "past the window's lower edge"
+   *
+   * At 1440×900, uk, light and dark, on the project's board
+   * (`issue1695Evidence.fixture.tsx?scenario=agent-report`, a long report in
+   * the seat) and on Legatus's screen (`needsYouPanel.fixture.tsx?legatus=normal&scenario=forms&forms=2&chat=long`).
+   * Each run reads the seat and its conversation's scrollport at the default,
+   * which was the grip's old stop, then drags the grip to the window's lower
+   * edge with the mouse and holds it there; reads where the grip is against
+   * the pointer while the page scrolls; reloads; draws the seat in an 820 px
+   * window and again at 900; wheels from beside the conversation down to what
+   * is under the seat and takes the return strip back; and drags the grip up
+   * against the page's upper edge. It then drags the grip up in 10 px steps
+   * with the page at its end, where a shorter page would take scroll back as
+   * the seat shrinks, and reads the height and the grip at every step. A 60-line draft is typed into
+   * the seat nobody dragged, the seat at its stop and seats dragged to 300 px and to the 160 px floor.
+   * A second pass at 1440×700 opens the board's seat by hand (it starts folded
+   * under 800 px), drags it to that window's stop and types the same draft.
+   * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/seat-height/` (else
+   * `.artifacts/seat-height/`).
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-height");
+  const VIEWPORT = { width: 1440, height: 900 } as const;
+  /* The pointer at the window's lower edge: inside the window, in the page's edge band. */
+  const LOWER = VIEWPORT.height - 4;
+  const STOP = Math.round(VIEWPORT.height * 1.5);
+  const DEFAULT = Math.round(VIEWPORT.height * 0.75);
+
+  type Surface = { name: "board" | "legatus"; seat: string; below: string };
+  const SURFACES: Surface[] = [
+    { name: "board", seat: "[data-kanban-seat]:not([data-legatus-seat])", below: ".kb .board-frame" },
+    { name: "legatus", seat: "[data-legatus-seat]", below: "[data-legatus-grid-column]" },
+  ];
+
+  const read = (page: Page, surface: Surface) => page.evaluate(({ seatSelector, belowSelector }) => {
+    const seat = document.querySelector<HTMLElement>(seatSelector);
+    if (!seat?.parentElement) throw new Error(`no seat at ${seatSelector}`);
+    const scroller = seat.parentElement;
+    const feed = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] [data-log-feed-scroller]");
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]');
+    const head = seat.querySelector<HTMLElement>(".seat-head");
+    const form = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] form");
+    const below = document.querySelector<HTMLElement>(belowSelector);
+    const missing = Object.entries({ feed, grip, head, form, below }).filter(([, element]) => !element).map(([name]) => name);
+    if (!feed || !grip || !head || !form || !below) throw new Error(`missing from the seat or its page: ${missing.join(", ")} (seat ${seat.className}, collapsed ${seat.getAttribute("data-collapsed")}, stored ${localStorage.getItem("llv:kanban-seat:v2")}, window ${innerHeight})`);
+    const box = seat.getBoundingClientRect();
+    const view = scroller.getBoundingClientRect();
+    const feedBox = feed.getBoundingClientRect();
+    const gripBox = grip.getBoundingClientRect();
+    const number = (value: string | null) => (value === null ? null : Number(value));
+    return {
+      height: Math.round(box.height),
+      top: Math.round(box.top),
+      setHeight: parseFloat(seat.style.getPropertyValue("--seat-h")) || null,
+      stored: (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as { height?: number | null }).height ?? null,
+      scrollTop: Math.round(scroller.scrollTop),
+      maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight),
+      pageTop: Math.round(view.top),
+      pageBottom: Math.round(view.bottom),
+      /* The conversation's scrollport: what it shows at once. */
+      feedHeight: Math.round(feed.clientHeight),
+      feedInWindow: Math.round(Math.max(0, Math.min(feedBox.bottom, view.bottom) - Math.max(feedBox.top, view.top))),
+      gripY: Math.round(gripBox.top + gripBox.height / 2),
+      aria: { min: number(grip.getAttribute("aria-valuemin")), max: number(grip.getAttribute("aria-valuemax")), now: number(grip.getAttribute("aria-valuenow")) },
+      headInView: head.getBoundingClientRect().bottom > view.top + 32 && head.getBoundingClientRect().top < view.bottom,
+      formInView: form.getBoundingClientRect().top >= view.top && form.getBoundingClientRect().bottom <= view.bottom,
+      belowTop: Math.round(below.getBoundingClientRect().top),
+      returnShown: Boolean(scroller.querySelector(":scope > [data-seat-return][data-shown]")),
+      seatLeft: Math.round(box.left),
+      pageLeft: Math.round(view.left),
+      feedCentre: { x: Math.round(feedBox.left + feedBox.width / 2), y: Math.round(Math.max(feedBox.top, view.top) + 120) },
+    };
+  }, { seatSelector: surface.seat, belowSelector: surface.below });
+
+  const settled = async (page: Page, surface: Surface) => {
+    await page.waitForFunction((selector) => !(document.querySelector(selector)?.getAnimations() ?? []).some((animation) => animation instanceof CSSTransition), surface.seat, { timeout: 10_000 });
+    await page.waitForTimeout(150);
+    return read(page, surface);
+  };
+
+  async function open(page: Page, surface: Surface) {
+    if (surface.name === "board") {
+      await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
+    } else {
+      await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+      await page.waitForTimeout(400);
+      const toast = page.locator("[data-attention-toast-dismiss]");
+      if (await toast.count()) await toast.first().click();
+      await page.click("[data-attention-count]");
+    }
+    await page.waitForSelector(surface.seat, { timeout: 20_000 });
+    /* The board's fixture starts its seat folded under 800 px: it is opened as
+       a person opens it, once the attention toast over its control is closed. */
+    if (await page.locator(`${surface.seat}[data-collapsed="1"]`).count()) {
+      await page.waitForTimeout(600);
+      const notice = page.locator("[data-attention-toast-dismiss]");
+      if (await notice.count()) await notice.first().click();
+      await page.click(`${surface.seat} [data-seat-collapse]`);
+    }
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] textarea`, { state: "attached", timeout: 20_000 });
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] [data-log-feed-scroller]`, { state: "attached", timeout: 20_000 });
+    await page.waitForTimeout(800);
+    const toast = page.locator("[data-attention-toast-dismiss]");
+    if (await toast.count()) await toast.first().click();
+    await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+    return settled(page, surface);
+  }
+
+  type Frame = { height: number; scrollTop: number; maxScroll: number; gripY: number; pointer: number };
+  /** Records the seat on every frame from now until `stopTrace`. */
+  const startTrace = (page: Page, surface: Surface) => page.evaluate((selector) => {
+    const seat = document.querySelector<HTMLElement>(selector)!;
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]')!;
+    const trace: Frame[] = [];
+    let pointer = Number.NaN;
+    document.addEventListener("pointermove", (event) => { pointer = event.clientY; }, { capture: true });
+    const record = () => {
+      const box = grip.getBoundingClientRect();
+      const scroller = seat.parentElement!;
+      trace.push({ height: Math.round(seat.getBoundingClientRect().height), scrollTop: Math.round(scroller.scrollTop), maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight), gripY: Math.round(box.top + box.height / 2), pointer: Math.round(pointer) });
+      (window as unknown as { seatTraceFrame: number }).seatTraceFrame = requestAnimationFrame(record);
+    };
+    (window as unknown as { seatTrace: Frame[] }).seatTrace = trace;
+    record();
+  }, surface.seat);
+  const stopTrace = (page: Page) => page.evaluate(() => {
+    const scope = window as unknown as { seatTrace: Frame[]; seatTraceFrame: number };
+    cancelAnimationFrame(scope.seatTraceFrame);
+    return scope.seatTrace;
+  });
+
+  /** Holds the pointer where it is until the seat and the page have stood still for half a second. */
+  async function hold(page: Page, surface: Surface) {
+    let still = 0;
+    let last: { height: number; scrollTop: number } | null = null;
+    for (let tick = 0; tick < 150 && still < 6; tick++) {
+      await page.waitForTimeout(80);
+      const now = await read(page, surface);
+      still = last && last.height === now.height && last.scrollTop === now.scrollTop ? still + 1 : 0;
+      last = { height: now.height, scrollTop: now.scrollTop };
+    }
+  }
+
+  /**
+   * The frames in which the page scrolled while the grip was held, and the ones
+   * among them where the grip was not where the page allows it: under the
+   * pointer, or, with the page at its end and the pointer above what the page
+   * can show of the seat, as close under the pointer as the page's end puts it.
+   * A seat at either stop is where it may be.
+   */
+  const scrolledFrames = (trace: Frame[], direction: 1 | -1) => {
+    const moving = trace.filter((frame, index) => index > 0 && direction * (frame.scrollTop - trace[index - 1]!.scrollTop) > 0 && Number.isFinite(frame.pointer));
+    const astray = moving.filter((frame) => frame.height > 161 && frame.height < STOP - 1 && Math.abs(frame.gripY - frame.pointer) > 4
+      && !(direction === -1 && frame.scrollTop >= frame.maxScroll - 1 && frame.gripY > frame.pointer));
+    return { frames: moving.length, drift: Math.max(0, ...moving.map((frame) => Math.abs(frame.gripY - frame.pointer))), astray, first: trace[0], last: trace[trace.length - 1] };
+  };
+
+  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(OUT, `${name}.png`) });
+
+  /* Sixty lines, longer than the field's own ceiling. */
+  const LONG_DRAFT = Array.from({ length: 60 }, (_, index) => `Рядок ${index + 1}: довга чернетка, щоб перевірити, як картка росте разом із полем.`).join("\n");
+
+  /**
+   * Types the long draft into the seat's composer, brings the field into view
+   * as typing does, reads the seat and the form, and clears the draft again.
+   */
+  async function draft(page: Page, surface: Surface, frame: string) {
+    const field = page.locator(`${surface.seat} [data-orchestrator-conversation] textarea`).first();
+    await field.fill(LONG_DRAFT);
+    await field.evaluate((element) => element.scrollIntoView({ block: "nearest" }));
+    await page.waitForTimeout(400);
+    const seat = await settled(page, surface);
+    const form = await page.evaluate((selector) => {
+      const section = document.querySelector<HTMLElement>(selector)!;
+      const view = section.parentElement!.getBoundingClientRect();
+      const element = section.querySelector<HTMLElement>("[data-orchestrator-conversation] form")!;
+      const textarea = element.querySelector<HTMLTextAreaElement>("textarea")!;
+      const box = textarea.getBoundingClientRect();
+      return {
+        maxHeight: Math.round(parseFloat(getComputedStyle(section).maxHeight)),
+        grow: parseFloat(section.style.getPropertyValue("--seat-grow")) || 0,
+        formScrolls: element.scrollHeight - element.clientHeight > 1,
+        fieldHeight: Math.round(box.height),
+        fieldInView: box.top >= view.top && box.bottom <= view.bottom,
+        fieldLines: textarea.value.split("\n").length,
+        /* The composer's controls the seat's own edge cuts off: its panel clips what it cannot hold. */
+        controlsCut: [...element.querySelectorAll<HTMLElement>("button, select")].filter((control) => {
+          const rect = control.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.bottom > section.getBoundingClientRect().bottom + 0.5;
+        }).map((control) => control.getAttribute("aria-label") ?? control.textContent?.trim() ?? ""),
+        seatBottom: Math.round(section.getBoundingClientRect().bottom),
+        formBottom: Math.round(element.getBoundingClientRect().bottom),
+        formClient: element.clientHeight,
+        formScroll: element.scrollHeight,
+      };
+    }, surface.seat);
+    await shot(page, frame);
+    await field.fill("");
+    await page.waitForTimeout(300);
+    return { height: seat.height, setHeight: seat.setHeight, feedHeight: seat.feedHeight, ...form };
+  }
+
+  /** Stores a seat height on this device and loads the page again from `url`, as a reload does. */
+  async function reopenAt(page: Page, surface: Surface, url: string, height: number) {
+    await page.evaluate((value) => {
+      const record = JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as Record<string, unknown>;
+      localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ ...record, height: value }));
+    }, height);
+    if (surface.name === "board") await page.reload();
+    else await page.goto(url);
+    return open(page, surface);
+  }
+
+  /**
+   * With the page scrolled to its end, the grip is dragged up in 10 px steps,
+   * mid-window, away from the page's upper edge. Each step reads the seat:
+   * its height falls by the pointer's travel, however the page's end moves it.
+   */
+  async function dragUpAtPageEnd(page: Page, surface: Surface, x: number) {
+    await page.evaluate((selector) => { const scroller = document.querySelector(selector)!.parentElement!; scroller.scrollTop = scroller.scrollHeight; }, surface.seat);
+    const start = await settled(page, surface);
+    const steps: { pointer: number; height: number; scrollTop: number; maxScroll: number; gripY: number }[] = [];
+    let pointer = start.gripY;
+    if (pointer - 150 < start.pageTop + 32 + 8 || pointer > start.pageBottom - 40) return { start, steps, falls: [] as number[], reachable: false, released: null };
+    await page.mouse.move(x, pointer);
+    await page.mouse.down();
+    for (let step = 0; step < 15; step++) {
+      pointer -= 10;
+      await page.mouse.move(x, pointer);
+      await page.waitForTimeout(60);
+      const now = await read(page, surface);
+      steps.push({ pointer, height: now.height, scrollTop: now.scrollTop, maxScroll: now.maxScroll, gripY: now.gripY });
+    }
+    await page.mouse.up();
+    const released = await settled(page, surface);
+    const falls = steps.map((now, index) => (index === 0 ? start.height : steps[index - 1]!.height) - now.height);
+    return { start, steps, falls, reachable: true, released: { height: released.height, stored: released.stored, scrollTop: released.scrollTop, maxScroll: released.maxScroll, gripY: released.gripY } };
+  }
+
+  browserTest("one drag takes the seat past the window's lower edge and back, on the project's board and on Legatus's screen", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const work = path.resolve(".artifacts/seat-height-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    const boardServer = await serveEvidenceFixture(path.join(work, "board"));
+    const legatusServer = await serveEvidenceFixture(path.join(work, "legatus"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}`;
+        /* `LLV_SEAT_HEIGHT_ONLY` narrows a run to the labels holding one of its comma-separated terms. */
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, VIEWPORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          /* 1. Never dragged: the default, which was the grip's stop until now. */
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-default`);
+          if (before.setHeight !== null || before.height < DEFAULT - 1) fail(`the seat nobody dragged is set to ${before.setHeight}, drawn ${before.height}, not the default ${DEFAULT}`);
+          if (before.aria.min !== 160 || before.aria.max !== STOP || before.aria.now !== DEFAULT) fail(`the grip announces ${JSON.stringify(before.aria)}`);
+          /* The long draft in a seat nobody dragged: it grows no further than its default, as before. */
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== DEFAULT || draftDefault.height > DEFAULT + 1) fail(`with a long draft the seat nobody dragged is ${draftDefault.height}px, its growth stop ${draftDefault.maxHeight}, not ${DEFAULT}`);
+          if (draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft in the seat nobody dragged the form scrolls ${draftDefault.formScrolls}, the field in view ${draftDefault.fieldInView}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
+
+          /* 2. One drag down to the window's lower edge, held there. */
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, LOWER, { steps: 12 });
+          await hold(page, surface);
+          const down = scrolledFrames(await stopTrace(page), 1);
+          /* Past the edge, out of the window: the seat stays at its stop. */
+          await page.mouse.move(x, VIEWPORT.height + 40, { steps: 4 });
+          await hold(page, surface);
+          const past = await read(page, surface);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          if (down.frames < 5) fail(`the page did not scroll along with the grip (${JSON.stringify(down)})`);
+          if (down.astray.length) fail(`while the page scrolled the grip left the pointer: ${JSON.stringify(down.astray.slice(0, 4))}`);
+          if (past.height !== dragged.height || past.setHeight !== STOP) fail(`past the window's edge the seat left its stop: ${past.setHeight}`);
+          if (dragged.setHeight !== STOP || dragged.stored !== STOP || Math.abs(dragged.height - STOP) > 1) fail(`dragged to the edge the seat is set ${dragged.setHeight}, stored ${dragged.stored}, drawn ${dragged.height}, not the stop ${STOP}`);
+          if (dragged.aria.now !== STOP) fail(`the grip announces ${dragged.aria.now} at the stop`);
+          if (Math.abs(dragged.gripY - LOWER) > 10) fail(`after the drag the grip is at ${dragged.gripY}, the pointer was at ${LOWER}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`the conversation shows ${dragged.feedHeight}px, not twice the ${before.feedHeight}px it showed at the old stop`);
+          if (!dragged.formInView) fail("after the drag the composer is not in view");
+          if (!dragged.returnShown) fail("the head is out of view and the return strip is not shown");
+          /* The long draft at the stop: the seat's growth reaches the grip's stop, and the seat stays there. */
+          const draftStop = await draft(page, surface, `${label}-2b-draft-at-stop`);
+          if (draftStop.maxHeight !== STOP || Math.abs(draftStop.height - STOP) > 1) fail(`with a long draft at the stop the seat is ${draftStop.height}px, its growth stop ${draftStop.maxHeight}`);
+          if (draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the stop the form scrolls ${draftStop.formScrolls}, the field in view ${draftStop.fieldInView}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const top = await settled(page, surface);
+          await shot(page, `${label}-3-tall-from-top`);
+
+          /* 3. Reload: the height, the grip's values and where the page starts.
+             The Viewer rewrites the address once Legatus's screen opens, which
+             drops the fixture's own query, so that page is loaded again from
+             its fixture address: the same storage, a new document. */
+          const address = page.url();
+          if (surface.name === "board") await page.reload();
+          else await page.goto(url);
+          const reloaded = await open(page, surface);
+          await shot(page, `${label}-4-reloaded`);
+          if (reloaded.setHeight !== STOP || Math.abs(reloaded.height - STOP) > 1) fail(`after a reload the seat is set ${reloaded.setHeight}, drawn ${reloaded.height}`);
+          if (reloaded.aria.now !== STOP) fail(`after a reload the grip announces ${reloaded.aria.now}`);
+
+          /* 4. A smaller window draws its own stop; the larger height returns with the window.
+             820 px stays above the 800 px under which a seat nobody folded or opened starts folded. */
+          await page.setViewportSize({ width: VIEWPORT.width, height: 820 });
+          const small = await settled(page, surface);
+          await shot(page, `${label}-5-window-820`);
+          await page.setViewportSize(VIEWPORT);
+          const grown = await settled(page, surface);
+          if (Math.abs(small.height - 1230) > 1 || small.aria.max !== 1230 || small.aria.now !== 1230 || small.stored !== STOP) fail(`in an 820 px window the seat is ${small.height}, announced ${JSON.stringify(small.aria)}, stored ${small.stored}`);
+          if (Math.abs(grown.height - STOP) > 1 || grown.aria.now !== STOP) fail(`back at 900 px the seat is ${grown.height}, announced ${grown.aria.now}`);
+
+          /* 5. The wheel: over the conversation it stays in the conversation, as
+             it did; beside it, it takes the page down to what is under the seat;
+             the return strip brings the page back. */
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const atTop = await settled(page, surface);
+          await page.mouse.move(atTop.feedCentre.x, atTop.feedCentre.y);
+          for (let notch = 0; notch < 3; notch++) { await page.mouse.wheel(0, 240); await page.waitForTimeout(120); }
+          const overFeed = await read(page, surface);
+          if (overFeed.scrollTop !== atTop.scrollTop) fail(`the wheel over the conversation moved the page ${atTop.scrollTop} → ${overFeed.scrollTop}`);
+          const gapX = Math.round((atTop.pageLeft + atTop.seatLeft) / 2);
+          const beside = await page.evaluate(({ x, y, selector }) => !document.querySelector(selector)!.contains(document.elementFromPoint(x, y)), { x: gapX, y: 500, selector: surface.seat });
+          if (!beside) fail(`x ${gapX} is over the seat, not beside it`);
+          await page.mouse.move(gapX, 500);
+          let wheels = 0;
+          for (; wheels < 20; wheels++) {
+            const now = await read(page, surface);
+            if (now.belowTop < VIEWPORT.height - 200 || now.scrollTop >= now.maxScroll - 1) break;
+            await page.mouse.wheel(0, 240);
+            await page.waitForTimeout(120);
+          }
+          const atBelow = await read(page, surface);
+          await shot(page, `${label}-6-wheel-to-below`);
+          /* Under Legatus's seat the orchestrators are a short list: the page's end shows it whole. */
+          if (atBelow.belowTop >= VIEWPORT.height - 200 && atBelow.scrollTop < atBelow.maxScroll - 1) fail(`the wheel beside the seat did not reach what is under it (top ${atBelow.belowTop}, page ${atBelow.scrollTop} of ${atBelow.maxScroll})`);
+          if (!atBelow.returnShown) fail("scrolled below the seat, the return strip is not shown");
+          await page.click(".kb-page > [data-seat-return][data-shown] > button");
+          await page.waitForFunction((selector) => document.querySelector(selector)!.parentElement!.scrollTop === 0, surface.seat, { timeout: 5_000 });
+          const returned = await settled(page, surface);
+          if (!returned.headInView) fail("the return strip did not bring the seat's head back");
+
+          /* 6. One drag back up against the page's upper edge, then down to a middle height. */
+          await page.evaluate((selector) => {
+            const seat = document.querySelector<HTMLElement>(selector)!;
+            seat.parentElement!.scrollTop = seat.offsetTop + seat.offsetHeight - seat.parentElement!.clientHeight + 120;
+          }, surface.seat);
+          const low = await settled(page, surface);
+          const gripUp = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!gripUp) throw new Error("no grip to drag up");
+          const upper = low.pageTop + 4;
+          await page.mouse.move(x, gripUp.y + gripUp.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, upper, { steps: 12 });
+          await hold(page, surface);
+          const upTrace = await stopTrace(page);
+          const up = scrolledFrames(upTrace, -1);
+          await page.mouse.move(x, 620, { steps: 8 });
+          await page.mouse.up();
+          const back = await settled(page, surface);
+          await shot(page, `${label}-7-dragged-back-up`);
+          /* Held at the upper edge the page scrolls up until the seat is at its floor or the page at its top. */
+          const end = upTrace[upTrace.length - 1]!;
+          if (up.frames < 3) fail(`dragged up to the edge the page did not scroll up (${JSON.stringify(up)})`);
+          if (up.astray.length) fail(`while the page scrolled up the grip left the pointer: ${JSON.stringify(up.astray.slice(0, 4))}`);
+          if (end.height > 161 && end.scrollTop > 0) fail(`held at the upper edge the seat stopped at ${end.height}px with the page at ${end.scrollTop}`);
+          /* Released with the page at its end, the page gives back the length it kept during the drag and the grip sits where the end puts it. */
+          if ((Math.abs(back.gripY - 620) > 4 && !(back.scrollTop >= back.maxScroll - 1 && back.gripY > 620)) || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
+
+          /* 7. At the stop with the page at its end, the grip dragged up in 10 px
+             steps: the page keeps its length while the grip is held, so the
+             seat falls by the pointer's travel and the grip stays under it. */
+          await reopenAt(page, surface, url, STOP);
+          const pageEnd = await dragUpAtPageEnd(page, surface, x);
+          await shot(page, `${label}-8-dragged-up-at-page-end`);
+          if (pageEnd.reachable) {
+            const jumps = pageEnd.falls.filter((fall) => Math.abs(fall - 10) > 4);
+            if (jumps.length) fail(`dragged up 10 px at a time with the page at its end the seat fell by ${JSON.stringify(pageEnd.falls)}`);
+            const astray = pageEnd.steps.filter((step) => Math.abs(step.gripY - step.pointer) > 4);
+            if (astray.length) fail(`dragged up with the page at its end the grip left the pointer: ${JSON.stringify(astray.slice(0, 4))}`);
+            if (pageEnd.released && pageEnd.released.stored !== pageEnd.steps[pageEnd.steps.length - 1]!.height) fail(`released at the page's end the seat stored ${pageEnd.released.stored}, not the ${pageEnd.steps[pageEnd.steps.length - 1]!.height}px it was drawn at`);
+          }
+
+          /* 8. A seat dragged small with the long draft: its growth stop is the
+             grip's, and the field stays in view. `controlsCut` records the
+             composer's lower row, which a seat this small cuts off on the base
+             before this change as well (7a059ecc, same readings). */
+          await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-9-draft-dragged-300`);
+          if (draftSmall.maxHeight !== STOP || draftSmall.height < 300 || draftSmall.height > STOP) fail(`with a long draft the seat dragged to 300 px is ${draftSmall.height}px, its growth stop ${draftSmall.maxHeight}`);
+          if (draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px the form scrolls ${draftSmall.formScrolls}, the field in view ${draftSmall.fieldInView}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-10-draft-dragged-160`);
+          if (draftFloor.maxHeight !== STOP || draftFloor.height < 160 || draftFloor.height > STOP) fail(`with a long draft the seat dragged to its 160 px floor: ${JSON.stringify(draftFloor)}`);
+          if (draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor the form scrolls ${draftFloor.formScrolls}, the field in view ${draftFloor.fieldInView}`);
+
+          readings[label] = { address, before, draftDefault, dragged, draftStop, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back, pageEnd, draftSmall, draftFloor };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+
+      /* A 700 px window: the stop is 1050 and the default 525. The board's
+         seat starts folded under 800 px and is opened by hand (`open`). */
+      const SHORT = { width: VIEWPORT.width, height: 700 } as const;
+      const shortStop = Math.round(SHORT.height * 1.5);
+      const shortDefault = Math.round(SHORT.height * 0.75);
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}-700`;
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, SHORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-opened`);
+          if (before.aria.max !== shortStop || before.aria.now !== shortDefault || Math.abs(before.height - shortDefault) > 1) fail(`opened at 700 px the seat is ${before.height}px, announced ${JSON.stringify(before.aria)}`);
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== shortDefault || draftDefault.height > shortDefault + 1 || draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft the seat nobody dragged is ${JSON.stringify(draftDefault)}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
+
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, SHORT.height - 4, { steps: 12 });
+          await hold(page, surface);
+          const trace = await stopTrace(page);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          const drift = Math.max(0, ...trace.filter((frame, index) => index > 0 && frame.scrollTop > trace[index - 1]!.scrollTop && frame.height < shortStop - 1).map((frame) => Math.abs(frame.gripY - frame.pointer)));
+          if (dragged.setHeight !== shortStop || Math.abs(dragged.height - shortStop) > 1 || dragged.aria.now !== shortStop) fail(`dragged at 700 px the seat is set ${dragged.setHeight}, drawn ${dragged.height}, announced ${dragged.aria.now}, not ${shortStop}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`at 700 px the conversation shows ${dragged.feedHeight}px, not twice ${before.feedHeight}px`);
+          if (drift > 4) fail(`at 700 px the grip left the pointer by ${drift}px while the page scrolled`);
+          const draftStop = await draft(page, surface, `${label}-3-draft-at-stop`);
+          if (draftStop.maxHeight !== shortStop || Math.abs(draftStop.height - shortStop) > 1 || draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the 700 px stop: ${JSON.stringify(draftStop)}`);
+          const reopened = await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-4-draft-dragged-300`);
+          if (draftSmall.maxHeight !== shortStop || draftSmall.height < 300 || draftSmall.height > shortStop || draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px at 700: ${JSON.stringify(draftSmall)}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-5-draft-dragged-160`);
+          if (draftFloor.maxHeight !== shortStop || draftFloor.height < 160 || draftFloor.height > shortStop || draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor at 700: ${JSON.stringify(draftFloor)}`);
+          readings[label] = { before, draftDefault, dragged, drift, draftStop, reopened: { height: reopened.height, setHeight: reopened.setHeight }, draftSmall, draftFloor };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+      boardServer.stop();
+      legatusServer.stop();
+      fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify({ viewport: VIEWPORT, stop: STOP, default: DEFAULT, readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
 });
 
 describe("#1765 pipelines named on the card", () => {
@@ -53023,52 +53517,38 @@ describe("background maintenance in the System panel and Settings", () => {
 });
 
 /*
- * docs/design/onboarding-explainers/prototype: the orchestrator's show (A,
- * seven slides) and the Legatus show (B, five) in the Delegatus film's
- * language, on the setup guide's real Orchestrator step. The fixture mounts
- * the real Viewer and puts the players into the step through portals; this
- * block compiles the prototype's stylesheet (the product's plus that
- * directory as a Tailwind source) and serves it in place of globals.css, and
- * serves the one embedded file, /brand/schemes/<lang>/02-tasks.svg, from
- * public/brand/schemes/ when it is there.
+ * docs/design/onboarding-explainers: the orchestrator's show (eight slides) in
+ * the setup guide's Orchestrator step and the Legatus show (five) under its
+ * switch, on the real Viewer with a project chosen and both engines signed in.
+ * The stage follows the page's theme. The one embedded file,
+ * /brand/schemes/<lang>/02-tasks.svg, is served from public/brand/schemes/, or
+ * from LLV_ONBOARDING_SCHEMES/<lang>/ while the repository does not carry it;
+ * the missing-file frames answer 404 either way.
  *
- * Frames: every slide's final picture under reduced motion and the step's
- * first screen with each show, at 1440 and 390 in light and dark, uk and en,
- * and at 820 in light; question 1's second option (the stage follows the
- * page) on A7 and B5 at 1440 light uk and 390 light en; a frame in the middle
- * of each slide's movement at 1440 light uk and 390 dark uk, plus the design's
- * fractions at 1440 dark en; one video per show at 1440 light uk and 390 dark
- * uk. Every file name carries the show, slide, width, theme and language.
- * Output goes to LLV_ONBOARDING_EXPLAINERS_OUT, else
- * $LLV_EVIDENCE_DIR/onboarding-film, never the tree. Gated by
- * LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the driver's own gate;
- * LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos,
- * LLV_ONBOARDING_EXPLAINERS_MIDS=0 the mid-movement frames, and
+ * Frames go to $LLV_EVIDENCE_DIR/onboarding-explainers, else .artifacts: every
+ * slide's final picture under reduced motion and the step's first screen with
+ * each show, at 1440 and 390 in light and dark, uk and en, at 820 and 360 in
+ * light, and slide 4 with the file missing. With
+ * LLV_ONBOARDING_EXPLAINERS_MOTION=1 also frames inside each slide's movement,
+ * the focus and reduced-motion readings on a moving show, and one video per
+ * show at 1440 light uk and 390 dark uk.
  * LLV_ONBOARDING_EXPLAINERS_COMBOS (comma-separated, e.g. 1440-dark-uk)
  * renders a subset of the slide frames.
  */
-describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
-  const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
-  prototypeTest("both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
-    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-film") : null;
-    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-film");
+describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
+  browserTest("both shows, every slide whole, legible and in contrast at 1440, 820, 390 and 360 in uk and en, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "onboarding-explainers");
     fs.mkdirSync(out, { recursive: true });
-    const dir = "docs/design/onboarding-explainers/prototype";
-    const postcss = (await import("postcss")).default;
-    const tailwind = (await import("@tailwindcss/postcss")).default;
-    const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
     const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "onboarding-explainers-"));
-    /* The shared set (design §7.3), SVGs only: just 02-tasks.svg is read, from public/brand/schemes/<lang>/. */
     const schemeRequests: { path: string; status: number; bytes: number }[] = [];
+    let schemeMissing = false;
     const scheme = (lang: "uk" | "en") => (request: Request) => {
-      const pathname = new URL(request.url).pathname;
-      const file = path.join("public/brand/schemes", lang, "02-tasks.svg");
-      const bytes = fs.existsSync(file) ? fs.statSync(file).size : 0;
-      schemeRequests.push({ path: pathname, status: bytes ? 200 : 404, bytes });
-      return bytes ? new Response(Bun.file(file), { headers: { "content-type": "image/svg+xml" } }) : new Response("not found", { status: 404 });
+      const file = [path.join("public/brand/schemes", lang, "02-tasks.svg"), ...(process.env.LLV_ONBOARDING_SCHEMES ? [path.join(process.env.LLV_ONBOARDING_SCHEMES, lang, "02-tasks.svg")] : [])].find((name) => fs.existsSync(name));
+      const bytes = file && !schemeMissing ? fs.statSync(file).size : 0;
+      schemeRequests.push({ path: new URL(request.url).pathname, status: bytes ? 200 : 404, bytes });
+      return bytes ? new Response(Bun.file(file!), { headers: { "content-type": "image/svg+xml", "cache-control": "max-age=600" } }) : new Response("not found", { status: 404 });
     };
-    const served = await serveEvidenceFixture(bundle, `${dir}/explainers.fixture.tsx`, {
-      "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
+    const served = await serveEvidenceFixture(bundle, undefined, {
       "/brand/schemes/uk/02-tasks.svg": scheme("uk"),
       "/brand/schemes/en/02-tasks.svg": scheme("en"),
     });
@@ -53078,22 +53558,43 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     const failures: string[] = [];
     const readings: Record<string, unknown>[] = [];
     const written: string[] = [];
-    const SLIDES = { A: 7, B: 5 } as const;
-    const url = (extra = "") => `${served.base}?scenario=orchestrator-first${extra}#p=atlas`;
+    type ShowName = "orchestrator" | "legatus";
+    const SLIDES: Record<ShowName, number> = { orchestrator: 8, legatus: 5 };
+    const MAP = SLIDES.orchestrator;
+    const url = `${served.base}?scenario=orchestrator-first&guide=installer&firstrun=orchestrator-one-press#p=atlas`;
+    /* The guide on its Orchestrator step, as a person reaches it: the project chosen, both engines signed in. */
+    const openStep = async (page: Page) => {
+      /* The root layout emits the dark role drawings (src/app/layout.tsx); the board fixture does not. */
+      await page.addStyleTag({ content: roleAvatarDarkCss() });
+      await page.waitForSelector("[data-kanban-board], [data-mobile-shell], main", { timeout: 60_000 });
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "engines" } })));
+      await page.waitForFunction(() => document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") === "connected" || document.querySelectorAll("[data-onboarding-programs] > li").length === 4, null, { timeout: 60_000 });
+      const goStep = async (step: string) => {
+        const target = page.locator(`[data-onboarding-step=${step}]`);
+        if (!(await target.isVisible())) await page.locator("[data-onboarding-step-list-toggle]").click();
+        await target.click();
+      };
+      await goStep("project");
+      await page.locator("[data-onboarding-project]").first().click();
+      await goStep("orchestrator");
+      await page.waitForSelector("[data-onboarding-orchestrator-create]:not([disabled])", { timeout: 60_000 });
+      await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready);
+    };
     /* Design table 5.1: the sixteen parts of 06-orchestrator-map and the slide each first appears on. */
     const PARTS: Record<string, number> = {
       you: 1, orch: 1, request: 1, "orch-board": 1, board: 1, legatus: 2, "legatus-link": 2, "board-builder": 3, builder: 3,
       "builder-reviewer": 4, reviewer: 4, "reviewer-board": 4, tick: 5, "tick-link": 5, "tick-board": 5, report: 6,
     };
-    /* Reading 2: each part first appears on its slide; A7 adds none and shows all sixteen. */
+    /* Reading 2: each part first appears on its slide; the closing map adds none and shows all sixteen. */
     const ledger = (seen: string[][]) => {
       const issues: string[] = [];
       const first = new Map<string, number>();
       seen.forEach((parts, i) => { for (const part of parts) if (!first.has(part)) first.set(part, i + 1); });
-      for (const [part, slide] of first) if (PARTS[part] !== slide) issues.push(`part ${part} first appears on A${slide}, the design says A${PARTS[part] ?? "never"}`);
+      for (const [part, slide] of first) if (PARTS[part] !== slide) issues.push(`part ${part} first appears on slide ${slide}, the design says ${PARTS[part] ?? "never"}`);
       for (const part of Object.keys(PARTS)) if (!first.has(part)) issues.push(`part ${part} never appears`);
       const last = new Set(seen.at(-1) ?? []);
-      if (last.size !== Object.keys(PARTS).length || Object.keys(PARTS).some((part) => !last.has(part))) issues.push(`A7 shows ${last.size} parts, not the sixteen`);
+      if (last.size !== Object.keys(PARTS).length || Object.keys(PARTS).some((part) => !last.has(part))) issues.push(`the closing map shows ${last.size} parts, not the sixteen`);
       return issues;
     };
     /* Reading 3: every product word of design table 3.4 appears on a stage, with the value t() returns. */
@@ -53102,7 +53603,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       translate(lang, "onboarding.agents.role.reviewer"), translate(lang, "seatTick.line", { summary: "" }).replace(/[:\s]+$/, ""),
       translate(lang, "settings.legatus.label"), translate(lang, "projectSettings.mergeOnReview"), translate(lang, "kanban.status.inbox"),
       translate(lang, "kanban.status.assigned"), translate(lang, "decisions.waiting", { count: 1 }), translate(lang, "reportLog.title"),
-      translate(lang, "proto.q.recommended"), translate(lang, "legatus.title"),
+      translate(lang, "proto.q.recommended"), translate(lang, "legatus.title"), translate(lang, "cardState.you.plain"),
     ];
     const missingWords = (lang: "uk" | "en", texts: Iterable<string>) => {
       const all = [...texts].map((text) => text.replace(/\s+/g, " ").trim());
@@ -53181,6 +53682,34 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
+    /* A paper ends where its content does: the strip under its last line is the paper's own 12 px padding. */
+    for (const paper of stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")) {
+      const item = paper.closest("[data-xp-item]");
+      const lines = [...paper.querySelectorAll("[data-xp-line]")].map((line) => line.getBoundingClientRect().bottom);
+      const strip = paper.getBoundingClientRect().bottom - Math.max(...lines);
+      if (getComputedStyle(item).opacity !== "0" && (strip < 6 || strip > 18)) issues.push("paper foot: " + item.dataset.xpItem + " " + strip.toFixed(1) + "px");
+    }
+    /* No line, arrowhead or ✕ comes within 3 px of a word that names a line. */
+    for (const label of stage.querySelectorAll("[data-xp-kind=label] [data-xp-text]")) {
+      const item = label.closest("[data-xp-item]");
+      if (getComputedStyle(item).opacity === "0") continue;
+      const range = document.createRange(); range.selectNodeContents(label);
+      const r = range.getBoundingClientRect();
+      const gap = (x, y) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      for (const path of stage.querySelectorAll("[data-xp-arrow] path")) {
+        const group = path.closest("[data-xp-arrow]");
+        if (getComputedStyle(group).opacity === "0") continue;
+        const m = path.getScreenCTM(), half = parseFloat(getComputedStyle(path).strokeWidth) / 2;
+        let near = Infinity;
+        for (let at = 0, end = path.getTotalLength(); at <= end; at += 0.5) { const p = path.getPointAtLength(at).matrixTransform(m); near = Math.min(near, gap(p.x, p.y)); }
+        if (near - half < 3) issues.push("line at a word: " + group.dataset.xpArrow + " / " + item.dataset.xpItem + " " + (near - half).toFixed(1) + "px");
+      }
+      for (const mark of stage.querySelectorAll("[data-xp-kind=mark] > *")) {
+        const b = mark.getBoundingClientRect();
+        const near = Math.hypot(Math.max(r.left - b.right, 0, b.left - r.right), Math.max(r.top - b.bottom, 0, b.top - r.bottom));
+        if (near < 3) issues.push("mark at a word: " + item.dataset.xpItem + " " + near.toFixed(1) + "px");
+      }
+    }
     for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
@@ -53225,55 +53754,54 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
   }
   return issues;
 })()`;
-    const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
-      page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
-    const settle = (page: Page, show: "a" | "b", slide: number, timeout = 60_000) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout });
-    const partsOn = (page: Page) => page.evaluate(() => [...new Set([...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-stage] [data-xp-part]")].map((node) => node.dataset.xpPart!).filter((p) => p !== "token"))].sort());
-    const stageTexts = (page: Page, show: "a" | "b") => page.evaluate((s) => [...document.querySelectorAll<HTMLElement>(`[data-xp-player=${s}] [data-xp-stage] [data-xp-text]`)].filter((node) => node.getClientRects().length).map((node) => node.textContent ?? ""), show);
+    /* Pages a show by its own controls, without moving the focus: a segment on a wide step, Back and Next on a narrow one. */
+    const go = (page: Page, show: ShowName, slide: number) => page.evaluate(async ({ show, slide }) => {
+      const player = document.querySelector<HTMLElement>(`[data-xp-player=${show}]`)!;
+      const segment = player.querySelector<HTMLElement>(`button[data-xp-segment="${slide}"]`);
+      if (segment) { segment.click(); return; }
+      for (let i = 0; i < 12 && Number(player.dataset.xpSlide) !== slide; i++) {
+        player.querySelector<HTMLElement>(Number(player.dataset.xpSlide) < slide ? "[data-xp-next]" : "[data-xp-back]")!.click();
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      }
+    }, { show, slide });
+    const settle = (page: Page, show: ShowName, slide: number, timeout = 60_000) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout });
+    const openLegatus = async (page: Page, phone: boolean) => {
+      const disclosure = page.locator("[data-xp-disclosure]");
+      await disclosure.scrollIntoViewIfNeeded();
+      if (phone) await disclosure.tap(); else await disclosure.click();
+      await page.waitForSelector("[data-xp-player=legatus]", { state: "attached" });
+    };
+    const partsOn = (page: Page) => page.evaluate(() => [...new Set([...document.querySelectorAll<HTMLElement>("[data-xp-player=orchestrator] [data-xp-stage] [data-xp-part]")].map((node) => node.dataset.xpPart!).filter((p) => p !== "token"))].sort());
+    const stageTexts = (page: Page, show: ShowName) => page.evaluate((s) => [...document.querySelectorAll<HTMLElement>(`[data-xp-player=${s}] [data-xp-stage] [data-xp-text]`)].filter((node) => node.getClientRects().length).map((node) => node.textContent ?? ""), show);
     const shot = async (target: Locator | Page, name: string) => {
       await target.screenshot({ path: path.join(out, name) });
       written.push(name);
     };
-    /* A frame in the middle of a slide's movement: every animation paused at the same moment `t` ms into the slide. */
-    const seek = async (page: Page, show: "a" | "b", slide: number, t: number) => {
-      /* The frame before left its animations paused: finish them so its slide settles; a slide that still does not
-         settle is drawn again from another one. */
-      await page.evaluate(() => {
-        for (const animation of document.getAnimations()) {
-          if (animation.playState !== "paused") continue;
-          if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); else animation.play();
-        }
-      });
-      const from = slide > 1 ? slide - 1 : 2;
-      await xp(page, show, "go", from);
-      const settled = await settle(page, show, from, 10_000).then(() => true, () => false);
-      if (!settled) {
-        await xp(page, show, "go", from === 1 ? 2 : 1);
-        await page.evaluate(() => { for (const animation of document.getAnimations()) if (Number.isFinite(animation.effect?.getComputedTiming().endTime ?? Infinity)) animation.finish(); });
-        await xp(page, show, "go", from);
-        await settle(page, show, from);
-      }
-      await xp(page, show, "go", slide);
+    /* A frame inside a slide's movement: every animation paused at the same moment `t` ms into the slide. */
+    const seek = async (page: Page, show: ShowName, slide: number, t: number) => {
+      await go(page, show, slide === 1 ? 2 : slide - 1);
+      await go(page, show, slide);
       await page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"]`, { state: "attached" });
       await page.evaluate((ms) => new Promise<void>((resolve) => requestAnimationFrame(() => {
         for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = ms; }
         requestAnimationFrame(() => resolve());
       })), t);
     };
-    const MOVEMENT = { A: [2600, 3000, 2000, 4600, 3000, 2400, 2500], B: [2800, 1100, 2400, 2000, 2100] } as const;
+    const MOVEMENT: Record<ShowName, number[]> = { orchestrator: ORCHESTRATOR_MOVEMENT, legatus: LEGATUS_MOVEMENT };
     const wanted = (process.env.LLV_ONBOARDING_EXPLAINERS_COMBOS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     try {
       /* The readings must be able to fail: planted defects each report their kind before any real frame is read. */
       {
-        const { context, page } = await openFixture(browser, url("&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
+        const { context, page } = await openFixture(browser, url, { width: 1440, height: 900 }, "light", "en", "reduce");
         try {
-          await settle(page, "a", 1);
+          await openStep(page);
+          await settle(page, "orchestrator", 1);
           await page.evaluate(() => {
-            const layer = document.querySelector("[data-xp-player=a] [data-xp-layer=main]")!;
+            const layer = document.querySelector("[data-xp-player=orchestrator] [data-xp-layer]")!;
             const plant = (id: string, left: number, top: number, size: number) => {
               const item = Object.assign(document.createElement("div"), { className: "xp-item absolute" });
               item.dataset.xpItem = id;
-              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap;color:#e8e8ec`;
+              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap;color:#1c1c22`;
               item.innerHTML = `<span data-xp-text="">planted ${id}</span>`;
               layer.append(item);
             };
@@ -53283,12 +53811,18 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             plant("outside", 600, 300, 12);
             plant("faint", 420, 120, 12);
             (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
+            plant("struck", 90, 92, 12);
+            (layer.querySelector("[data-xp-item=struck]") as HTMLElement).dataset.xpKind = "label";
+            plant("blank", 10, 140, 12);
+            const blank = layer.querySelector("[data-xp-item=blank]") as HTMLElement;
+            blank.dataset.xpKind = "paper";
+            blank.innerHTML = '<span class="xp-paper absolute block p-3" style="width:60px;height:80px"><span data-xp-line="" class="block">x</span></span>';
           });
           const planted = await page.evaluate(MEASURE) as string[];
           const partIssues = ledger([["you", "orch", "request", "orch-board", "board"], ["you", "orch", "request", "orch-board", "board", "planted"]]);
           const wordIssues = missingWords("en", ["Inbox", "In progress"]);
           readings.push({ control: "planted defects", issues: planted, partIssues, wordIssues });
-          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint", "line at a word: request / struck", "paper foot: blank"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
           if (!partIssues.some((issue) => issue.includes("planted"))) failures.push("control: the part ledger missed a part introduced late");
           if (!wordIssues.includes(translate("en", "mobile2.menu.board"))) failures.push("control: the product-word reading missed a missing word");
         } finally { await context.close(); }
@@ -53296,56 +53830,53 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
 
       const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
       for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
-      for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
+      for (const width of [820, 360]) for (const lang of ["uk", "en"] as const) combos.push({ width, theme: "light", lang });
       const words: Record<"uk" | "en", Set<string>> = { uk: new Set(), en: new Set() };
       for (const { width, theme, lang } of combos) {
         const at = `${width}-${theme}-${lang}`;
         if (wanted.length && !wanted.includes(at)) continue;
-        const phone = width === 390;
+        const phone = width < 640;
         const before = schemeRequests.length;
-        const { context, page, pageErrors } = await openFixture(browser, url("&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
         try {
-          await settle(page, "a", 1);
-          await page.evaluate(() => document.fonts.ready);
-          const legatusRead = await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 }).then(() => true, () => false);
-          await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
-          await shot(page, `showA-step-${at}.png`);
+          await openStep(page);
+          await settle(page, "orchestrator", 1);
+          if (phone) await page.locator("[data-onboarding-show]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+          await shot(page, `orchestrator-step-${at}.png`);
+          if (phone) await page.locator("[data-onboarding-body]").evaluate((node) => { node.scrollTop = 0; });
           const step = await page.evaluate(() => {
             const dialog = document.querySelector("[data-onboarding-dialog]")!;
-            const scroller = [...dialog.querySelectorAll<HTMLElement>(".overflow-y-auto")].at(-1)!;
-            const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
-            const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
-            const fold = scroller.getBoundingClientRect().bottom;
+            const scroller = dialog.querySelector<HTMLElement>("[data-onboarding-body]")!;
+            const { top, bottom: fold } = scroller.getBoundingClientRect();
             const cut: string[] = [];
-            const walker = document.createTreeWalker(document.querySelector("[data-onboarding-legatus]")!, NodeFilter.SHOW_TEXT);
+            const walker = document.createTreeWalker(document.querySelector("[data-onboarding-orchestrator]")!, NodeFilter.SHOW_TEXT);
             for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-              if (!text.textContent?.trim()) continue;
+              if (!text.textContent?.trim() || text.parentElement?.closest(".sr-only, [data-xp-player]")) continue;
               const range = document.createRange(); range.selectNodeContents(text);
               for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
             }
-            const top = scroller.getBoundingClientRect().top;
-            const nodes = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-item][data-xp-part]")].map((item) => {
-              const rects = [item.firstElementChild!.getBoundingClientRect(), ...[...item.querySelectorAll("[data-xp-text]")].map((t) => t.getBoundingClientRect())];
-              return { id: item.dataset.xpItem, top: Math.round(Math.min(...rects.map((r) => r.top))), bottom: Math.round(Math.max(...rects.map((r) => r.bottom))) };
-            });
-            const nodesHidden = nodes.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
-            const stage = document.querySelector<HTMLElement>("[data-xp-player=a] [data-xp-stage]")!;
-            /* The dialog's own filled buttons: Create stays the only one. */
-            const dialogFilled = [...dialog.querySelectorAll<HTMLElement>("button")].filter((button) => button.getClientRects().length && !["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(button).backgroundColor) && !button.closest("[data-xp-player]") && !button.matches("[role=switch], [role=tab], [aria-current]")).map((button) => button.innerText.trim().slice(0, 30));
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, fold: Math.round(fold), filled, dialogFilled, oldPicture, cut, nodesHidden, ground: getComputedStyle(stage).backgroundColor };
+            const player = document.querySelector("[data-xp-player=orchestrator]")!.getBoundingClientRect();
+            const runsOn = document.querySelector("[data-onboarding-orchestrator-runs-on]")!.getBoundingClientRect();
+            return {
+              sideways: scroller.scrollWidth - scroller.clientWidth, cut,
+              playerWhole: player.top >= top - 0.5 && player.bottom <= fold + 0.5, runsOnWhole: runsOn.top >= top - 0.5 && runsOn.bottom <= fold + 0.5,
+              playerFilled: [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length,
+              ground: getComputedStyle(document.querySelector<HTMLElement>("[data-xp-player=orchestrator] [data-xp-stage]")!).backgroundColor,
+            };
           });
           readings.push({ at, step });
           if (step.sideways > 1) failures.push(`${at}: the guide scrolls sideways by ${step.sideways}px`);
-          if (step.oldPicture) failures.push(`${at}: the old picture still shows beside the player`);
-          for (const line of step.cut) failures.push(`${at}: the step's first screen cuts the Legatus row's line «${line}»`);
-          if (!phone && step.nodesHidden.length) failures.push(`${at}: Show A's first slide is not whole on the step's first screen (${step.nodesHidden.join(", ")})`);
-          if (!legatusRead) failures.push(`${at}: the Legatus row has no switch`);
-          if (step.filled) failures.push(`${at}: the player draws ${step.filled} filled control(s)`);
-          /* Reading 4: the film's dark screen in both page themes. */
-          if (step.ground.replace(/\s/g, "") !== "rgb(20,21,27)") failures.push(`${at}: the stage's ground is ${step.ground}, not the dark sunken surface`);
+          for (const line of step.cut) failures.push(`${at}: the step's first screen cuts the line «${line}»`);
+          /* On the desktop dialog the show and what it will run on are whole on the first screen; below 860 px the facts come first. */
+          if (width >= 860 && !step.playerWhole) failures.push(`${at}: the show is not whole on the step's first screen`);
+          if (!step.runsOnWhole) failures.push(`${at}: the Runs on row is not whole on the step's first screen`);
+          if (step.playerFilled) failures.push(`${at}: the players draw ${step.playerFilled} filled control(s)`);
+          /* Reading 4: the stage follows the page, the film's dark screen in the dark theme and a light one in the light theme. */
+          const ground = theme === "dark" ? "rgb(20,21,27)" : "rgb(248,245,240)";
+          if (step.ground.replace(/\s/g, "") !== ground) failures.push(`${at}: the stage's ground is ${step.ground}, not ${ground}`);
           /* Reading 6: segments equal the slide count; controls at 32 px fine and 44 px coarse. */
           const controls = await page.evaluate(() => {
-            const player = document.querySelector("[data-xp-player=a]")!;
+            const player = document.querySelector("[data-xp-player=orchestrator]")!;
             return {
               sizes: [...player.querySelectorAll<HTMLElement>("[data-xp-controls] > button")].map((button) => [Math.round(button.getBoundingClientRect().width), Math.round(button.getBoundingClientRect().height)]),
               segments: player.querySelectorAll("[data-xp-segment]").length,
@@ -53355,63 +53886,79 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
           });
           const target = phone ? 44 : 32;
           if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
-          if (controls.segments !== SLIDES.A) failures.push(`${at}: the position line has ${controls.segments} segments`);
-          if (controls.layout === "wide" && (controls.segmentButtons.length !== SLIDES.A || controls.segmentButtons.some((h) => h < 24))) failures.push(`${at}: segment targets ${JSON.stringify(controls.segmentButtons)}`);
+          if (controls.segments !== SLIDES.orchestrator) failures.push(`${at}: the position line has ${controls.segments} segments`);
+          if (controls.layout !== (width >= 1440 ? "wide" : "narrow")) failures.push(`${at}: the ${controls.layout} stage`);
+          if (controls.layout === "wide" && (controls.segmentButtons.length !== SLIDES.orchestrator || controls.segmentButtons.some((h) => h < 24))) failures.push(`${at}: segment targets ${JSON.stringify(controls.segmentButtons)}`);
           readings.push({ at, controls });
           const seen: string[][] = [];
-          for (const show of ["a", "b"] as const) {
-            const S = show.toUpperCase() as "A" | "B";
-            if (show === "b") {
-              await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
-              if (phone) await page.locator("[data-xp-disclosure]").tap();
-              else await page.locator("[data-xp-disclosure]").click();
-              await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
+          for (const show of ["orchestrator", "legatus"] as const) {
+            if (show === "legatus") {
+              await openLegatus(page, phone);
               if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`${at}: the disclosure does not say it is open`);
-              await xp(page, "b", "go", 1);
-              await settle(page, "b", 1);
-              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              await shot(page, `showB-step-${at}.png`);
+              await settle(page, "legatus", 1);
+              await page.locator("[data-onboarding-legatus]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+              await shot(page, `legatus-step-${at}.png`);
             }
-            for (let slide = 1; slide <= SLIDES[S]; slide++) {
-              await xp(page, show, "go", slide);
+            for (let slide = 1; slide <= SLIDES[show]; slide++) {
+              await go(page, show, slide);
               await settle(page, show, slide);
               const player = page.locator(`[data-xp-player=${show}]`);
               await player.scrollIntoViewIfNeeded();
+              if (show === "orchestrator" && slide === 4) await page.waitForLoadState("networkidle").catch(() => {});
               const issues = await page.evaluate(MEASURE) as string[];
               const still = await player.evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
               const caption = await player.locator("[data-xp-caption]").evaluate((node) => node.firstChild?.textContent ?? "");
-              if (show === "a") seen.push(await partsOn(page));
+              if (show === "orchestrator") seen.push(await partsOn(page));
               for (const text of await stageTexts(page, show)) words[lang].add(text);
-              readings.push({ show: S, slide, at, issues, caption, runningAnimations: still, parts: show === "a" ? seen.at(-1) : undefined });
-              for (const issue of issues) failures.push(`show ${S} slide ${slide} ${at}: ${issue}`);
-              if (still) failures.push(`show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
-              if (!caption.trim()) failures.push(`show ${S} slide ${slide} ${at}: no caption`);
-              await shot(player, `show${S}-slide${slide}-${width}-${theme}-${lang}.png`);
+              readings.push({ show, slide, at, issues, caption, runningAnimations: still, parts: show === "orchestrator" ? seen.at(-1) : undefined });
+              for (const issue of issues) failures.push(`${show} slide ${slide} ${at}: ${issue}`);
+              if (still) failures.push(`${show} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
+              if (!caption.trim()) failures.push(`${show} slide ${slide} ${at}: no caption`);
+              await shot(player, `${show}-slide${slide}-${at}.png`);
             }
           }
           for (const issue of ledger(seen)) failures.push(`${at}: ${issue}`);
-          /* Reading 5: under reduced motion the one file loads when A4 is shown, once, in the shown language. */
+          /* Reading 5: under reduced motion the one file loads when slide 4 is shown, once, in the shown language. */
           const requests = schemeRequests.slice(before);
           readings.push({ at, schemeRequests: requests });
-          if (requests.length !== 1 || requests[0].path !== `/brand/schemes/${lang}/02-tasks.svg`) failures.push(`${at}: /brand/schemes/ requests ${JSON.stringify(requests)}`);
+          if (!requests.length || requests.some((request) => request.path !== `/brand/schemes/${lang}/02-tasks.svg`) || (requests[0].status === 200 && requests.length !== 1)) failures.push(`${at}: /brand/schemes/ requests ${JSON.stringify(requests)}`);
           /* Keyboard, once: → pages, End and Home jump, and the live region reads the caption after a manual page. */
           if (width === 1440 && theme === "light" && lang === "en") {
-            await xp(page, "a", "go", 1);
-            await settle(page, "a", 1);
-            await page.locator("[data-xp-player=a] [data-xp-next]").focus();
+            await go(page, "orchestrator", 1);
+            await page.locator("[data-xp-player=orchestrator] [data-xp-next]").focus();
             await page.keyboard.press("ArrowRight");
-            await settle(page, "a", 2);
-            const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
+            await settle(page, "orchestrator", 2);
+            const live = await page.locator("[data-xp-player=orchestrator] [data-xp-caption]").getAttribute("aria-live");
             if (live !== "polite") failures.push(`keyboard: the caption is aria-live=${live} after a manual page`);
             await page.keyboard.press("End");
-            await settle(page, "a", SLIDES.A);
+            await settle(page, "orchestrator", MAP);
             await page.keyboard.press("Home");
-            await settle(page, "a", 1);
+            await settle(page, "orchestrator", 1);
+            await page.keyboard.press("Escape");
+            if (await page.locator("[data-onboarding-dialog]").count()) failures.push("keyboard: Escape no longer closes the guide from the player");
           }
           if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
           failures.push(`${at}: ${String(error).split("\n")[0]}`);
         } finally { await context.close(); }
+      }
+      /* Slide 4 while the shared file is missing: the tiles keep their tone fills and the story still reads. */
+      for (const { width, theme, lang } of [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const) {
+        const at = `${width}-${theme}-${lang}`;
+        if (wanted.length && !wanted.includes(at)) continue;
+        schemeMissing = true;
+        const { context, page } = await openFixture(browser, url, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await openStep(page);
+          await go(page, "orchestrator", 4);
+          await settle(page, "orchestrator", 4);
+          await page.waitForLoadState("networkidle").catch(() => {});
+          const player = page.locator("[data-xp-player=orchestrator]");
+          await player.scrollIntoViewIfNeeded();
+          for (const issue of await page.evaluate(MEASURE) as string[]) failures.push(`missing file ${at}: ${issue}`);
+          if (!schemeRequests.slice(-1).some((request) => request.status === 404)) failures.push(`missing file ${at}: the file was not asked for`);
+          await shot(player, `orchestrator-slide4-missing-file-${at}.png`);
+        } finally { await context.close(); schemeMissing = false; }
       }
       /* Reading 3, per language over every slide of both shows. */
       for (const lang of ["uk", "en"] as const) {
@@ -53421,105 +53968,128 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
         for (const word of missing) failures.push(`${lang}: the product word «${word}» is not drawn on any slide`);
       }
 
-      /* Question 1's second option: the stage follows the page's theme (A7 and B5). */
-      if (!wanted.length) for (const take of [{ width: 1440, lang: "uk" }, { width: 390, lang: "en" }] as const) {
-        const at = `${take.width}-light-${take.lang}`;
-        const phone = take.width === 390;
-        const { context, page } = await openFixture(browser, url("&xstage=theme&xslide=7"), { width: take.width, height: phone ? 844 : 900 }, "light", take.lang, "reduce", phone);
-        try {
-          await settle(page, "a", 7);
-          const ground = await page.locator("[data-xp-player=a] [data-xp-stage]").evaluate((node) => getComputedStyle(node).backgroundColor);
-          if (ground.replace(/\s/g, "") !== "rgb(248,245,240)") failures.push(`question 1 ${at}: the stage's ground is ${ground}, not the light sunken surface`);
-          await page.locator("[data-xp-band]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-          const issuesA = await page.evaluate(MEASURE) as string[];
-          /* The option's line sits on the band's top border: the frame takes 14 px above the band so it is whole. */
-          const band = (await page.locator("[data-xp-band]").boundingBox())!;
-          const top = Math.max(0, band.y - 14);
-          await page.screenshot({ path: path.join(out, `q1-showA-slide7-${at}.png`), clip: { x: Math.max(0, band.x - 2), y: top, width: band.width + 4, height: band.y + band.height - top + 2 } });
-          written.push(`q1-showA-slide7-${at}.png`);
-          await page.evaluate("window.xp.openB()");
-          await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-          await xp(page, "b", "go", 5);
-          await settle(page, "b", 5);
-          await page.locator("[data-xp-player=b]").scrollIntoViewIfNeeded();
-          const issuesB = await page.evaluate(MEASURE) as string[];
-          await shot(page.locator("[data-xp-player=b]"), `q1-showB-slide5-${at}.png`);
-          readings.push({ question: 1, at, ground, issues: [...issuesA, ...issuesB] });
-          for (const issue of [...issuesA, ...issuesB]) failures.push(`question 1 ${at}: ${issue}`);
-        } finally { await context.close(); }
-      }
-
-      /* Mid-movement frames: halfway through each slide's movement at the two video takes, and the design's fractions. */
-      if (process.env.LLV_ONBOARDING_EXPLAINERS_MIDS !== "0") {
-        const takes = [
-          { width: 1440, theme: "light", lang: "uk", fractions: null },
-          { width: 390, theme: "dark", lang: "uk", fractions: null },
-          { width: 1440, theme: "dark", lang: "en", fractions: { A: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.25, 0.5, 0.75], 7: [0.5] }, B: {} } },
-        ] as const;
-        for (const take of takes) {
+      if (process.env.LLV_ONBOARDING_EXPLAINERS_MOTION === "1") {
+        /* Inside the movement: halfway through each slide, and the moments the design names. */
+        const moments: Record<ShowName, Record<number, number[]>> = { orchestrator: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.01, 0.25, 0.5, 0.75], 7: [0.3, 0.5, 0.82], 8: [0.1, 0.5] }, legatus: { 3: [0.25, 0.75], 4: [0.01, 0.25, 0.4], 5: [0.25, 0.85] } };
+        for (const take of [{ width: 1440, theme: "light", lang: "uk", named: false }, { width: 390, theme: "dark", lang: "uk", named: false }, { width: 1440, theme: "light", lang: "en", named: true }, { width: 390, theme: "light", lang: "en", named: true }] as const) {
           const phone = take.width === 390;
-          const { context, page } = await openFixture(browser, url("&xauto=0"), { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
+          const { context, page } = await openFixture(browser, url, { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
           try {
-            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
-            await page.evaluate(() => document.fonts.ready);
-            await page.evaluate("window.xp.openB()");
-            await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-            for (const show of ["a", "b"] as const) {
-              const S = show.toUpperCase() as "A" | "B";
-              for (let slide = 1; slide <= SLIDES[S]; slide++) {
-                const fractions: readonly number[] = take.fractions ? ((take.fractions[S] as Record<number, readonly number[]>)[slide] ?? []) : [0.5];
-                for (const fraction of fractions) {
-                  await seek(page, show, slide, Math.round(MOVEMENT[S][slide - 1] * fraction));
-                  const player = page.locator(`[data-xp-player=${show}]`);
-                  await player.scrollIntoViewIfNeeded();
-                  await shot(player, `show${S}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
-                }
-              }
+            await openStep(page);
+            await openLegatus(page, phone);
+            for (const show of ["orchestrator", "legatus"] as const) for (let slide = 1; slide <= SLIDES[show]; slide++) for (const fraction of take.named ? moments[show][slide] ?? [] : [0.5]) {
+              await seek(page, show, slide, Math.round(MOVEMENT[show][slide - 1] * fraction));
+              const player = page.locator(`[data-xp-player=${show}]`);
+              await player.scrollIntoViewIfNeeded();
+              await shot(player, `${show}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
+              /* The fail edge, its ✕ and its word stand only inside slide 4's movement. */
+              if (show === "orchestrator" && slide === 4) for (const issue of await page.evaluate(MEASURE) as string[]) if (/^(line|mark) at a word/.test(issue)) failures.push(`slide 4 at ${fraction}, ${take.width}-${take.theme}-${take.lang}: ${issue}`);
             }
           } catch (error) {
             failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
           } finally { await context.close(); }
         }
-      }
-
-      /* Videos: each show playing by itself from slide 1 to its end; the file loads when A3 is first drawn. */
-      if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
-        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const;
-        for (const take of takes) for (const show of ["a", "b"] as const) {
-          const S = show.toUpperCase() as "A" | "B";
+        /* The focus and the movement, in a real browser: End and → from the focused Play keep the focus in the player,
+           and reduced motion switched on inside a movement ends the show on its slide. */
+        {
+          const { context, page } = await openFixture(browser, url, { width: 1440, height: 900 }, "light", "en", "no-preference");
+          const motionRunning = (show: ShowName) => page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
+          try {
+            await openStep(page);
+            await page.mouse.move(4, 4);
+            await openLegatus(page, false);
+            for (const show of ["orchestrator", "legatus"] as const) {
+              const player = page.locator(`[data-xp-player=${show}]`);
+              const reading: Record<string, unknown> = { focus: show };
+              for (const name of ["End", "ArrowRight"]) {
+                await go(page, show, 1);
+                await player.locator("[data-xp-toggle]").focus();
+                for (let i = 0; i < SLIDES[show] && Number(await player.getAttribute("data-xp-slide")) < SLIDES[show]; i++) await page.keyboard.press(name);
+                const slide = Number(await player.getAttribute("data-xp-slide"));
+                const next = await player.evaluate((node) => node.contains(document.activeElement) && document.activeElement!.hasAttribute("data-xp-next"));
+                await page.keyboard.press("Home");
+                const home = Number(await player.getAttribute("data-xp-slide"));
+                reading[name] = { slide, next, home };
+                if (slide !== SLIDES[show] || !next || home !== 1) failures.push(`focus ${show} ${name}: ${JSON.stringify(reading[name])}`);
+              }
+              await go(page, show, show === "orchestrator" ? 4 : 3);
+              await player.locator("[data-xp-toggle]").click();
+              await page.waitForTimeout(400);
+              const moving = await motionRunning(show);
+              const slide = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "reduce" });
+              await page.waitForSelector(`[data-xp-player=${show}]:not([data-xp-playing]) [data-xp-stage][data-xp-still]`, { state: "attached" });
+              const left = await motionRunning(show);
+              const kept = await player.evaluate((node) => node.contains(document.activeElement));
+              for (const issue of await page.evaluate(MEASURE) as string[]) failures.push(`reduced inside ${show}: ${issue}`);
+              await page.waitForTimeout(3400);
+              const after = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "no-preference" });
+              await page.waitForTimeout(300);
+              const resumed = await player.getAttribute("data-xp-playing");
+              reading.reduced = { moving, left, kept, slide, after, resumed };
+              if (!moving || left || !kept || slide !== after || resumed !== null) failures.push(`reduced inside ${show}: ${JSON.stringify(reading.reduced)}`);
+              readings.push(reading);
+            }
+          } catch (error) {
+            failures.push(`focus and reduced motion: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
+        /* Each show playing by itself to its end: the orchestrator's once it is in view, Legatus's as it opens. */
+        for (const take of [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const) for (const show of ["orchestrator", "legatus"] as const) {
           const phone = take.width === 390;
           const viewport = { width: take.width, height: phone ? 844 : 900 };
           const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), "explainer-video-"));
           const context = await browser.newContext({ viewport, colorScheme: take.theme, reducedMotion: "no-preference", recordVideo: { dir: videoDir, size: viewport }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
           await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(take.lang)}); } catch {}`);
-          const name = `show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const name = `${show}-${take.width}-${take.theme}-${take.lang}.webm`;
           const before = schemeRequests.length;
           try {
             const page = await context.newPage();
-            await page.goto(url("&xauto=0"));
-            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
-            await page.evaluate(() => document.fonts.ready);
-            if (show === "a") {
-              await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-              await xp(page, "a", "play");
-              /* Reading 9: the live region stays silent while the show plays by itself. */
-              const live = await page.locator("[data-xp-player=a] [data-xp-caption]").getAttribute("aria-live");
-              if (live !== "off") failures.push(`video ${name}: the caption is aria-live=${live} during autoplay`);
-            } else {
-              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              if (phone) await page.locator("[data-xp-disclosure]").tap();
-              else await page.locator("[data-xp-disclosure]").click();
-              await page.locator("[data-xp-player=b]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-              if (!phone) await page.mouse.move(4, 4);
+            await page.goto(url);
+            await openStep(page);
+            await page.mouse.move(4, 4);
+            /* A phone opens on the facts: the show under them rests on slide 1 until it is in view. */
+            const resting = () => page.evaluate(() => {
+              const player = document.querySelector<HTMLElement>("[data-xp-player=orchestrator]")!;
+              const box = player.getBoundingClientRect(), body = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
+              const inView = Math.round(100 * Math.max(0, Math.min(box.bottom, body.bottom) - Math.max(box.top, body.top)) / box.height);
+              return { inView, playing: player.hasAttribute("data-xp-playing"), running: player.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length, drawn: [...player.querySelectorAll("[data-xp-item]")].filter((item) => getComputedStyle(item).opacity === "1").length };
+            });
+            if (show === "orchestrator" && phone) {
+              const rest = await resting();
+              readings.push({ video: name, beforeView: rest });
+              if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: before its start the stage reads ${JSON.stringify(rest)}`);
             }
+            if (show === "legatus") await openLegatus(page, phone);
+            await page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.scrollIntoView({ block: "center" }));
+            await page.mouse.move(4, 4);
             await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
-            if (show === "a") {
-              await settle(page, "a", 3);
+            const live = await page.locator(`[data-xp-player=${show}] [data-xp-caption]`).getAttribute("aria-live");
+            if (live !== "off") failures.push(`video ${name}: the caption is aria-live=${live} while the show plays by itself`);
+            const from = Date.now();
+            if (show === "orchestrator") {
+              await settle(page, show, 3);
               const loadedAt = schemeRequests.slice(before);
-              if (loadedAt.length !== 1) failures.push(`video ${name}: ${loadedAt.length} /brand/schemes/ request(s) once A3 is drawn`);
+              if (!loadedAt.length) failures.push(`video ${name}: the file was not asked for once slide 3 is drawn`);
             }
-            await settle(page, show, SLIDES[S]);
+            await settle(page, show, SLIDES[show]);
+            readings.push({ video: name, seconds: Math.round((Date.now() - from) / 100) / 10 });
             await page.waitForTimeout(2500);
+            if (await page.locator(`[data-xp-player=${show}][data-xp-playing]`).count()) failures.push(`video ${name}: the show still plays after its last slide`);
+            /* Leaving the step and coming back shows slide 1, and it does not play again by itself. */
+            if (show === "orchestrator" && !phone) {
+              await page.locator("[data-onboarding-step=project]").click();
+              await page.locator("[data-onboarding-step=orchestrator]").click();
+              await page.mouse.move(4, 4);
+              await page.waitForSelector("[data-xp-player=orchestrator][data-xp-slide=\"1\"]", { state: "attached" });
+              const back = await resting();
+              await page.waitForTimeout(700);
+              const later = await resting();
+              readings.push({ video: name, back, later });
+              for (const rest of [back, later]) if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: on the way back the stage reads ${JSON.stringify(rest)}`);
+              await shot(page, `orchestrator-return-${take.width}-${take.theme}-${take.lang}.png`);
+            }
             const video = page.video()!;
             await context.close();
             await video.saveAs(path.join(out, name));
@@ -53529,18 +54099,6 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             await context.close().catch(() => {});
           } finally { fs.rmSync(videoDir, { recursive: true, force: true }); }
         }
-        /* Reading 9: autoplay stops at the first key. */
-        const { context, page } = await openFixture(browser, url("&xauto=0"), { width: 1440, height: 900 }, "dark", "en");
-        try {
-          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
-          await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-          await xp(page, "a", "play");
-          await page.waitForSelector("[data-xp-player=a][data-xp-playing]", { state: "attached" });
-          await page.locator("[data-xp-player=a] [data-xp-next]").focus();
-          await page.keyboard.press("ArrowRight");
-          await page.waitForTimeout(300);
-          if (await page.locator("[data-xp-player=a][data-xp-playing]").count()) failures.push("keyboard: autoplay did not stop at the first key");
-        } finally { await context.close(); }
       }
     } finally {
       await browser.close();

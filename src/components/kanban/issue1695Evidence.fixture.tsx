@@ -4779,6 +4779,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     let project = url.searchParams.get("project");
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body));
+      document.documentElement.dataset.workerConfirmation = JSON.stringify(body);
       if (body.project) { project = body.project; workerProject = body.value; }
       else workerMachine = body.value ?? 3;
     }
