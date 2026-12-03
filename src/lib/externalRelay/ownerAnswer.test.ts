@@ -100,4 +100,10 @@ test("an owner answer staged as plain but written with Markdown links reaches th
   // A link outside the service's https subset degrades like any refused rich reply.
   const unsafe = "Звіт: [тут](http://example.com/report)";
   expect(ownerAnswer(unsafe, request, owner, [], false, parts(unsafe))).toMatchObject({ format: "plain", text: "Звіт: тут http://example.com/report" });
+  // A bracketed link whose label is its address is still a link.
+  const explicit = "Ціни: [https://www.hetzner.com/cloud](https://www.hetzner.com/cloud)";
+  expect(ownerAnswer(explicit, request, owner, [], false, parts(explicit))).toMatchObject({ format: "rich_markdown", text: explicit });
+  // An image by address posts as its words and address, never as ![alt](src).
+  const image = "Графік: ![chart](https://example.com/a.png)";
+  expect(ownerAnswer(image, request, owner, [], false, parts(image))).toMatchObject({ format: "plain", text: "Графік: chart https://example.com/a.png" });
 });

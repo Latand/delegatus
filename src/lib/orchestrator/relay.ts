@@ -281,15 +281,16 @@ export function resolveOrchestratorRelay(
     ...(terminalReceipt ? { terminalReceipt } : {}) };
 }
 
-/** Remote senders must be a designated seat of this shared project. */
 /** Who may send a seat message over a link: the project's designated seat, or
  * a live owner relay carrying the install owner's own request. */
-export function linkedRelaySender(request: Pick<NextRequest, "headers">, project: string): { conversationId: string } | null {
+export function linkedRelaySender(request: Pick<NextRequest, "headers">, project: string): { conversationId: string; ownerRelay: boolean } | null {
   const seat = linkedRelayCaller(request, project);
-  if (seat) return seat;
+  if (seat) return { conversationId: seat.conversationId, ownerRelay: false };
   const conversationId = callerConversationId(request);
-  return conversationId && ownerRelayLinkedInstallAuthority(conversationId) ? { conversationId } : null;
+  return conversationId && ownerRelayLinkedInstallAuthority(conversationId) ? { conversationId, ownerRelay: true } : null;
 }
+
+/** Remote senders must be a designated seat of this shared project. */
 
 export function linkedRelayCaller(request: Pick<NextRequest, "headers">, project: string): AuthorizedManagerSeat | null {
   const conversationId = callerConversationId(request);

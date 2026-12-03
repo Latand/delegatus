@@ -96,10 +96,20 @@ test("a plain reply carrying Markdown is sent formatted so its links stay clicka
   expect(checkedAnswerV2(reply("**Done** with `fix`", "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text: "**Done** with `fix`" });
   expect(drops).toEqual([]);
   // Text without Markdown keeps the plain choice, including bare links and list markers.
-  for (const text of ["see https://example.com/a for details", "- one\n- two", "5 * 3 * 2 = 30", "snake_case_name"])
+  // A link written in brackets is formatting even when its label is the address.
+  const explicit = "Prices: [https://www.hetzner.com/cloud](https://www.hetzner.com/cloud)";
+  expect(checkedAnswerV2(reply(explicit, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text: explicit });
+  expect(checkedAnswerV2(reply("*Note:* see [ovh](https://www.ovh.com/)", "plain"), request, caps)).toMatchObject({ format: "rich_markdown" });
+  for (const text of ["see https://example.com/a for details", "- one\n- two", "5 * 3 * 2 = 30", "snake_case_name",
+    "edit __init__ in the package", "rename _private_ helpers"])
     expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
   // The receiving service admits only public https links in rich text. Outside that
   // subset the reply degrades as a refused rich reply always has, never as raw syntax.
   expect(checkedAnswerV2(reply("Read [the notes](http://example.com/notes) first", "plain"), request, caps))
     .toMatchObject({ format: "plain", text: "Read the notes http://example.com/notes first" });
+  // An image by address cannot post in rich text; plain text keeps its words and address.
+  expect(checkedAnswerV2(reply("Chart: ![chart](https://example.com/a.png)", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "Chart: chart https://example.com/a.png" });
+  expect(checkedAnswerV2(reply("Chart: ![](https://example.com/a.png)", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "Chart: https://example.com/a.png" });
 });

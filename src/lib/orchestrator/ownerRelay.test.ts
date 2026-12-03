@@ -1089,6 +1089,74 @@ test("the HTTP linked relay admits a live owner relay and refuses it once the tu
   expect(await refused.json()).toMatchObject({ code: "orchestrator_relay_refused", admission: "refused" });
 });
 
+/** The owner relay's linked transport: the real route admits each POST; `lose`
+ * decides per POST whether the answer is lost after (or instead of) admission. */
+function linkedTransport(lose: (post: number) => "after" | "before" | null) {
+  const posts: Record<string, unknown>[] = [];
+  const transport: ViewerControlDependencies = { post: async (_pathname, body, headers) => {
+    posts.push(body);
+    const lost = lose(posts.length);
+    if (lost === "before") throw new McpDispatchUncertainError("connection lost before outbox admission");
+    const response = await orchestratorPOST(request(undefined, body, headers));
+    const result = await response.json();
+    if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
+    if (lost === "after") throw new McpDispatchUncertainError("fixture answer was lost");
+    return result;
+  } };
+  return { posts, transport };
+}
+async function linkedOutbox(install: string) {
+  const { seatMessagesPart } = await import("@/lib/links/seatMessages");
+  const { linkedContext } = await import("@/lib/links/linked");
+  return seatMessagesPart(linkedContext().links.find(link => link.install === install) ?? null).out ?? [];
+}
+
+test("an owner relay's linked send recovers its seatmsg_ operation under the same key after a lost answer", async () => {
+  const linked = await linkedInstallFixture();
+  actor(linked.project);
+  const sender = actor(); ownerRun(sender);
+  const { posts, transport } = linkedTransport(() => "after");
+  const tools = toolsFor(sender, transport).service;
+  const args = { clientRequestId: "owner-linked-lost", project: linked.project, machine: "Home PC", text: "Look through Downloads there." };
+  const first = await tools.callTool("send_message_to_orchestrator", args);
+  const outbox = await linkedOutbox(linked.install);
+  expect(outbox).toHaveLength(1);
+  const operationId = `seatmsg_${outbox[0]!.id}`;
+  // The stored words carry the reply request, and recovery still matches them.
+  expect(outbox[0]!.t).toMatch(/begin it with "Relay reply [0-9a-f]{12}:"/);
+  expect(first).toMatchObject({ ok: true, outcome: "accepted", operationId });
+  const second = await tools.callTool("send_message_to_orchestrator", args);
+  expect(second).toMatchObject({ ok: true, outcome: "accepted", operationId });
+  expect(posts).toHaveLength(1);
+  expect(await linkedOutbox(linked.install)).toHaveLength(1);
+});
+
+test("an owner relay's linked send fenced before the outbox resends once under the same key", async () => {
+  const linked = await linkedInstallFixture();
+  actor(linked.project);
+  const sender = actor(); ownerRun(sender);
+  const { posts, transport } = linkedTransport(post => post === 1 ? "before" : null);
+  const tools = toolsFor(sender, transport).service;
+  const args = { clientRequestId: "owner-linked-fenced", project: linked.project, machine: "Home PC", text: "Check the export folder there." };
+  const started = Date.now();
+  expect(await tools.callTool("send_message_to_orchestrator", args)).toMatchObject({ ok: false, code: "outcome_unknown" });
+  expect(await linkedOutbox(linked.install)).toEqual([]);
+  // Past the 30-second admission window the lookup fences the lost hop.
+  const clock = spyOn(Date, "now").mockReturnValue(started + 31_000);
+  try {
+    expect(await tools.callTool("send_message_to_orchestrator", { ...args, recoveryOnly: true })).toMatchObject({ ok: false, code: "not_executed",
+      details: { state: "not-delivered", nextAction: "retry-same-key", resend: "safe" } });
+    expect(posts).toHaveLength(1);
+    const retry = await tools.callTool("send_message_to_orchestrator", args);
+    const outbox = await linkedOutbox(linked.install);
+    expect(outbox).toHaveLength(1);
+    expect(retry).toMatchObject({ ok: true, outcome: "accepted", operationId: `seatmsg_${outbox[0]!.id}` });
+    expect(outbox[0]!.t).toMatch(/begin it with "Relay reply [0-9a-f]{12}:"/);
+    expect(await tools.callTool("send_message_to_orchestrator", args)).toMatchObject({ operationId: `seatmsg_${outbox[0]!.id}` });
+    expect(posts).toHaveLength(2);
+  } finally { clock.mockRestore(); }
+});
+
 function realAdmission(afterRead?: () => void) {
   const client = {
     readSession: async ({ conversationId }: { conversationId: string }) => {

@@ -128,13 +128,18 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
   return collidesWithSelector || collidesWithLink || UUID.test(label) ? link.install : link.label;
 }
 
-export function queueSeatMessage(link: LinkedPeer, project: string, text: string, seatConversationId: string, clientMessageId: string, admissionFence?: string) {
-  if (!text.trim()) refuse("message_empty", "Message text is required.");
+/** `replyRequest` appends the owner relay's reply request to the words sent.
+ * The key's digest covers the sender's words alone, so a recovery or a retry
+ * that rebuilds those words from its binding matches the stored row. */
+export function queueSeatMessage(link: LinkedPeer, project: string, words: string, seatConversationId: string, clientMessageId: string, admissionFence?: string,
+  options: { replyRequest?: boolean } = {}) {
+  if (!words.trim()) refuse("message_empty", "Message text is required.");
+  const text = options.replyRequest ? words + seatMessageReplyRequest(link.install, clientMessageId, project) : words;
   if (text.length > 8_000) refuse("message_too_long", "Seat messages are limited to 8000 UTF-16 units.");
   if (!seatMessageTextValid(text)) refuse("relay_reserved_metadata", "Relay the words without Delegatus authority markers or bridge trailers.");
   const p = canonicalProject(project), k = sha(seatConversationId).slice(0, 16);
   const key = `out:${link.install}:${sha(clientMessageId)}`;
-  const digest = sha(JSON.stringify({ p, k, t: text }));
+  const digest = sha(JSON.stringify({ p, k, t: words }));
   const opened = collection(true)!;
   return opened.boundedPatch(2, tx => {
     const prior = tx.get(key);

@@ -13,7 +13,8 @@ export function relayPlainText(source: string, scrub?: (text: string) => string)
     emphasis: format,
     strikethrough: format,
     link: (label, { href }) => format(/^https?:\/\//i.test(href) && label !== href ? `${label} ${href}` : label),
-    image: format,
+    // A plain chat cannot show a picture by address: keep its words and the address.
+    image: (alt, { src }) => format(/^https?:\/\//i.test(src) ? alt.trim() ? `${alt} ${src}` : src : alt),
     list: (children, { depth }) => depth ? "\n" + children : children + "\n",
     listItem: (children, { depth, ordered, start, index, checked }) => {
       const marker = ordered ? `${(start ?? 1) + index}.` : "-";
@@ -31,16 +32,23 @@ export function relayPlainText(source: string, scrub?: (text: string) => string)
   return scrub && plain !== source ? scrub(plain) : plain;
 }
 
-/** Whether a plain chat would show Markdown syntax literally: a labelled
- * link, emphasis, code, a heading or a table. Bare URLs, autolinks and
- * list markers read the same as plain text and do not count. */
+/** Whether a plain chat would show Markdown syntax literally: a link written
+ * as [label](href), even when its label is the address, an image, emphasis,
+ * code, a heading or a table. Bare URLs, <autolinks> and list markers read
+ * the same as plain text and do not count. */
 export function relayMarkdownFormatting(source: string): boolean {
   let found = false;
   const mark = (text: string) => { found = true; return text; };
   Bun.markdown.render(source, {
-    heading: mark, code: mark, codespan: mark, strong: mark, emphasis: mark, strikethrough: mark, table: mark,
-    link: (label, { href }) => label !== href ? mark(label) : label,
-    paragraph: children => children, blockquote: children => children, image: children => children,
+    heading: mark, code: mark, codespan: mark, strikethrough: mark, table: mark, image: mark,
+    // Underscore runs are usually identifiers (__init__, _private), which a
+    // plain chat should show as written; asterisk emphasis is formatting.
+    strong: children => source.includes(`**${children}**`) ? mark(children) : children,
+    emphasis: children => source.includes(`*${children}*`) ? mark(children) : children,
+    // The renderer reports <href> and [href](href) alike; only the source
+    // tells the bracket form, which posts literally in a plain chat.
+    link: (label, { href }) => label !== href || source.includes(`[${label}](`) ? mark(label) : label,
+    paragraph: children => children, blockquote: children => children,
     list: children => children, listItem: children => children, tr: children => children, th: children => children, td: children => children,
     hr: () => "",
   }, { noIndentedCodeBlocks: true });

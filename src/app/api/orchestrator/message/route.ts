@@ -76,7 +76,10 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
     if (voice) return NextResponse.json({ error: "voice delegation requires the operator's confirmed proposal", code: "voice_admission_refused", admission: "refused" }, { status: 403 });
     try {
       const link = resolveSeatMessageMachine(body.machine, project, { exactInstallOnly: body.boundMachineInstall === body.machine });
-      if (link) return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId, typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined));
+      if (link) return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId,
+        typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined,
+        // An owner relay asks for an answer it can read back and post in its chat.
+        { replyRequest: sender.ownerRelay }));
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,
         // A newer attempt may own this key. Older clients must look up its
