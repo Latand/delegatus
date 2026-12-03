@@ -1,4 +1,4 @@
-import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
+import { existingPrototypeDismissal } from "@/lib/attention/dismissals";
 import { runsElsewhere } from "@/lib/links/linked";
 import { currentLegatusSeat, legatusConversationPrincipal, legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -31,7 +31,7 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
   if (!round.decision) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
-    if (readExistingPrototypeDismissals().get(`prototype:${reviewId}`)?.taskId === taskId
+    if (existingPrototypeDismissal(reviewId)?.taskId === taskId
       || (task && (summary?.waitingReviewId !== reviewId || !prototypeWaitsOnOperator(summary, task)))) {
       throw new PrototypeError("form is no longer waiting", 409);
     }

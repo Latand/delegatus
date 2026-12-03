@@ -333,7 +333,7 @@ export function seatTickWakeMessage(input: {
   reportLines?: readonly string[];
   /** The machine's RAM, swap and tmpfs /tmp line; reserved like the worker limit. */
   machine?: string;
-}): string {
+}, reservedAgendaItem?: SeatTickItem): string {
   const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
   const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
@@ -404,6 +404,7 @@ export function seatTickWakeMessage(input: {
     : seatTickContractLines(input.mandateCarriesContract === true, compact);
   const reservation = (compactRoster = false, compactRules = false) => {
     const sections = [
+      ...(reservedAgendaItem ? [[seatTickBullet(reservedAgendaItem)]] : []),
       added,
       (input.sourceBudgetNote ? ["", input.sourceBudgetNote] : []),
       compactRules ? autonomyMandate(input.autonomy, input.now ?? Date.now(), input.autonomyUnchanged, true) : autonomy,
@@ -545,6 +546,17 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
   if (isLegatusProject(input.project) && input.reasons.some(reason => reason.kind === "legatus-question")) {
     const lines = new Set(text.split("\n"));
     const count = input.items.findIndex(item => !lines.has(redactMonitorText(seatTickBullet(item))));
+    if (count === 0 && input.items[0]?.kind === "agenda" && /^pr_[a-f0-9]{32}$/.test(input.items[0].id)) {
+      const first = { ...input.items[0], label: "Shortened form. Open read_prototype_review with this reviewId." };
+      const deferred = input.deferred + input.items.length - 1;
+      const page = { ...input, items: [first], deferred };
+      const candidate = seatTickWakeMessage(page);
+      const bullet = redactMonitorText(seatTickBullet(first));
+      if (candidate.split("\n").includes(bullet)) return { items: [first], text: candidate };
+      // A full reserved tail can consume the whole dynamic section. Reserve
+      // the pointer alongside those instructions so landing still earns it.
+      return { items: [first], text: seatTickWakeMessage({ ...page, items: [] }, first) };
+    }
     if (count >= 0) {
       const items = input.items.slice(0, count);
       return { items, text: seatTickWakeMessage({ ...input, items, deferred: input.deferred + input.items.length - count }) };

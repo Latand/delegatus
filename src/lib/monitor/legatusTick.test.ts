@@ -26,6 +26,8 @@ import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
+import { proxy } from "@/proxy";
+import { GET as nativeMediaGET } from "@/app/api/prototype-reviews/media/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { POST as formReadPOST } from "@/app/api/prototype-reviews/read/route";
 import { decisionsPOST } from "@/lib/prototypeReview/http";
@@ -410,6 +412,39 @@ test("an installation designation preserves the adopted conversation's form reac
   }
 }));
 
+test("an oversized leading form lands its full review pointer and advances the pending agenda", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const taskId = `task-${"long-".repeat(1200)}`;
+  saveTasks([{ id: taskId, project: DESTINATION, text: "Choose", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT }]);
+  const publish = (key: string, task: string | null) => publishPrototype({ clientRequestId: key, title: "Choose", questions },
+    task, { conversationId: destinationWorker }, DESTINATION);
+  const first = await publish("long-first", taskId);
+  const second = await publish("short-second", null);
+  const entries = pendingSeatAgenda(project, 2);
+  expect(entries.map(entry => entry.ref)).toEqual([first.id, second.id]);
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "long-task-agenda.json");
+  const options: Parameters<typeof harness>[0] = { seat, stateFile, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "long-first-wake" } };
+  const rig = withAgenda(harness(options));
+  await runSeatTickCheck(project, rig.deps);
+  const message = rig.sent[0]!.text;
+  expect(message).toContain(first.id);
+  expect(message).toContain("read_prototype_review");
+  expect(message).not.toContain(taskId);
+  expect(message).not.toContain(second.id);
+  expect(message.length).toBeLessThanOrEqual(4000);
+  expect(readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown).toEqual([agendaVersionFor(entries[0]!)]);
+  options.wakeState = "landed";
+  await runSeatTickCheck(project, rig.deps);
+  expect(pendingSeatAgenda(project, 2).map(entry => entry.ref)).toEqual([second.id]);
+  options.now! += 60 * MINUTE;
+  options.delivery = { ok: true, target: "structured", outcome: "delivered", structured: true };
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent.at(-1)!.text).toContain(second.id);
+  expect(rig.sent.at(-1)!.text).not.toContain(first.id);
+}));
+
 test("a crowded Legatus wake credits and rechecks every form line it sends", () => isolated(async project => {
   const { seat, workspace, member, owner, store } = memberSeat(project);
   const outsideWorkspace = `w_${"2".repeat(32)}`;
@@ -603,6 +638,41 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
   designate(project, "conversation_form_successor");
   expect(await read(form.id)).toMatchObject({ ok: false });
   expect((await image()).status).toBe(403);
+}));
+
+test("native form media authorizes one file through the team perimeter and rechecks the seat and membership", () => isolated(async project => {
+  const { grant, revoke } = memberSeat(project);
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(256 * 1024)]);
+  const frame = path.join(process.env.TMPDIR!, "native-form-frame.png");
+  fs.writeFileSync(frame, png);
+  const form = await publishPrototype({ title: "Choose a layout", questions, clientRequestId: "native-layout",
+    variants: [{ number: 1, name: "Layout", description: "Preview", frames: [{ path: frame, caption: "Preview" }] }] },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const read = await runAsMcpHttpCaller({ nativePeer: { pid: 321, startIdentity: "form-reader" } }, () => service.callTool("read_prototype_review", { reviewId: form.id }));
+  if (!read.ok) throw new Error(read.error);
+  const image = (read.rounds as PrototypeRoundRead[])[0]!.variants[0]!.frames[0]!.image;
+  const url = new URL(image.url!, "http://localhost");
+  const fetchImage = (target = url) => {
+    const req = new NextRequest(target, { headers: { host: "localhost" } });
+    expect(proxy(req).headers.get("x-middleware-next")).toBe("1");
+    return nativeMediaGET(req);
+  };
+  expect(Buffer.from(await (await fetchImage()).arrayBuffer())).toEqual(png);
+  for (const field of ["review", "media", "kind", "caller", "epoch", "task", "project", "until", "proof"]) {
+    const altered = new URL(url);
+    altered.searchParams.set(field, "different");
+    expect((await fetchImage(altered)).status).toBe(403);
+  }
+  const inFlight = await fetchImage();
+  revoke();
+  await expect(inFlight.arrayBuffer()).rejects.toThrow();
+  expect((await fetchImage()).status).toBe(403);
+  grant();
+  expect(Buffer.from(await (await fetchImage()).arrayBuffer())).toEqual(png);
+  designate(project, "conversation_native_form_successor");
+  expect((await fetchImage()).status).toBe(403);
 }));
 
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {

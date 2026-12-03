@@ -65,8 +65,8 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
   });
 }
 /** Expose only the selected round through the existing public media and decision projection. */
-export function readFormRound(round: PrototypeReviewRound) {
-  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId), waitingReviewId: round.decision ? null : round.id };
+export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: string, kind: "image" | "video") => string) {
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision ? null : round.id };
 }
 
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
@@ -84,7 +84,7 @@ export function readPrototypeReviews(task: BoardTask, index = prototypeDismissal
 /** Rounds stored here, with the URLs their copies answer at. A seat's round
     has no task: its pictures answer by round alone, and its videos are not
     served (docs/design/operator-decision-forms.md, Deferred). */
-export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null): PrototypeRoundRead[] {
+export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null, mediaUrl?: (id: string, kind: "image" | "video") => string): PrototypeRoundRead[] {
   // The media route's own test: a regular file at its place under the resolved root.
   let realRoot: string | null = null;
   try { realRoot = fs.realpathSync(prototypeRoot()); } catch { /* No copy was ever stored here. */ }
@@ -104,7 +104,7 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
     const mediaView = (media: PrototypeMediaView) => {
       const image = media.mime.startsWith("image/");
       const available = !round.mediaRemovedAt && (image || taskId !== null) && held(round.id,media);
-      const url = !available ? null : image
+      const url = !available ? null : mediaUrl ? mediaUrl(media.id, image ? "image" : "video") : image
         ? `/api/image?${taskId === null ? "" : `taskId=${encodeURIComponent(taskId)}&`}prototype=${round.id}&media=${media.id}`
         : `/api/tasks/${encodeURIComponent(taskId!)}/prototypes/${round.id}/video/${media.id}`;
       return { ...media, available, url };

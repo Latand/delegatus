@@ -5,6 +5,7 @@ import { runWithNativeCallProof } from "@/lib/attention/nativeCallProof";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { memberTranscriptProject } from "@/lib/team/workspaceAccess";
 import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
@@ -155,6 +156,16 @@ export function withWorkspaceMcpFence(
         assertBoardCaller();
         retainResponseAuthority(context ?? {}, assertBoardCaller);
       }
+      const historyRead = tool === "get_conversation" || tool === "conversation_messages" || tool === "search_transcripts";
+      const assertTranscriptReader = () => {
+        if (historyRead && JSON.stringify(resolvePrincipal()) !== principalIdentity) denied("transcript-reader");
+      };
+      if (historyRead && !principal) {
+        retainResponseAuthority(context ?? {}, assertTranscriptReader);
+        const answer = await service.callTool(tool, input, context);
+        assertTranscriptReader();
+        return answer;
+      }
       if (!principal) {
         if (!boardRead) return service.callTool(tool, input, context);
         const result = await service.callTool(tool, input, { ...context, assertCaller: assertBoardCaller });
@@ -210,7 +221,9 @@ export function withWorkspaceMcpFence(
       if (COLLECTIONS.has(tool) && !args.project) args.project = project;
       const aliasesUnchanged = boardRead ? captureBoardAliasProof(named, typeof args.project === "string" ? args.project : "", aliases, aliasSnapshot.displayNames, dependencies, accepted) : undefined;
       const ownSettings = tool === "seat_tick_settings" && legatus ? legatus.project : null;
-      const allowsTarget = (target: string | null | undefined) => Boolean(ownSettings && target === ownSettings) || allowed(target);
+      const allowsRead = (target: string | null | undefined) => allowed(target)
+        && (!historyRead || memberTranscriptProject(target));
+      const allowsTarget = (target: string | null | undefined) => Boolean(ownSettings && target === ownSettings) || allowsRead(target);
       const checks: { name: string; project: () => string | null | undefined }[] = legatus ? [] : [{ name: "caller-project", project: () => project }];
       const add = (name: string, project: () => string | null | undefined) => checks.push({ name, project });
       const task = (id: string) => {
@@ -272,6 +285,7 @@ export function withWorkspaceMcpFence(
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const assert = () => {
+        assertTranscriptReader();
         assertLegatusCaller();
         if (boardRead) {
           assertBoardCaller();
@@ -280,7 +294,9 @@ export function withWorkspaceMcpFence(
         allowed = liveAccess(principal);
         for (const check of checks) {
           const target = check.project();
-          if (!(check.name === "argument:project" ? allowsTarget(target) : allowed(target))) denied(check.name);
+          if (check.name === "caller-project") {
+            if (!allowed(target)) denied(check.name);
+          } else if (!(check.name === "argument:project" ? allowsTarget(target) : allowsRead(target))) denied(check.name);
         }
         const targetEngine = typeof args.conversationId === "string" ? lookup(args.conversationId)?.engine : null;
         const engine = targetEngine ?? args.engine;
@@ -291,12 +307,13 @@ export function withWorkspaceMcpFence(
         }
       };
       assert();
-      if (legatus) retainResponseAuthority(context ?? {}, assert);
+      if (legatus || historyRead) retainResponseAuthority(context ?? {}, assert);
+      const withheldSearchRows = new Set<number>();
       let answerProjects: string[] = [];
       const answerProject = (value: string): boolean => {
         if (allowsTarget(value)) return true;
         const resolution = resolveShortId(answerProjects, value);
-        return resolution.kind === "match" && allowed(resolution.value);
+        return resolution.kind === "match" && allowsRead(resolution.value);
       };
       const projectAnswer = (value: unknown, key = ""): unknown => {
         if (Array.isArray(value)) return value.map(item => projectAnswer(item, key)).filter(item => item !== undefined);
@@ -335,7 +352,21 @@ export function withWorkspaceMcpFence(
             const scope = answer.projectScope as { resolved?: string } | undefined;
             // The outer fence discards an unscoped search fallback wholesale.
             if (!scope?.resolved) return;
-            if (!allowed(scope.resolved)) denied("response-scope");
+            if (!allowsRead(scope.resolved)) denied("response-scope");
+            // A scanner can group a transcript by its checkout while the registry
+            // owns it under the service project. Check before result compaction.
+            for (const [index, row] of (answer.items as { transcriptPath?: string }[]).entries()) {
+              if (row.transcriptPath) {
+                const path = row.transcriptPath;
+                const target = () => conversationProject(path) ?? scope.resolved;
+                const registered = target();
+                if (!memberTranscriptProject(registered)) withheldSearchRows.add(index);
+                else {
+                  add("transcript-result", target);
+                  if (!allowsRead(registered)) denied("transcript-result");
+                }
+              }
+            }
           }
           // A shortened foreign key can collide with an allowed key, including
           // an Unassigned project absent from the workspace directory. Judge
@@ -362,7 +393,12 @@ export function withWorkspaceMcpFence(
           const scope = result.projectScope as { resolved?: string } | undefined;
           if (!scope?.resolved || !answerProject(scope.resolved)) return { ...result, items: [], total: 0, strongTotal: 0, nextCursor: null, stats: undefined };
           // Corpus counts and duplicate paths describe the whole installation.
-          return { ...result, stats: undefined, items: (result.items as Record<string, unknown>[]).filter(row => answerProject(String(row.project))).map(row => ({ ...row, alsoIn: undefined, duplicateCount: undefined })) };
+          const items = (result.items as Record<string, unknown>[])
+            .filter((row, index) => !withheldSearchRows.has(index) && answerProject(String(row.project)))
+            .map(row => ({ ...row, alsoIn: undefined, duplicateCount: undefined }));
+          return { ...result, stats: undefined, items, ...(withheldSearchRows.size ? {
+            total: items.length, strongTotal: undefined, nextCursor: items.length ? result.nextCursor : null,
+          } : {}) };
         }
         const answer = result.ok ? projectAnswer(result) : result;
         return answer === undefined ? refuse("response-project") : answer as typeof result;

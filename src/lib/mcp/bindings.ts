@@ -132,7 +132,7 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, readExistingPrototypeDismissals, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, existingPrototypeDismissal, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -2466,7 +2466,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
     const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
     if (delegated || legatusPublisher || current.priorDelegatedReport) {
-      if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
+      if (existingPrototypeDismissal(current.id)?.taskId === current.taskId) throw operatorRequired();
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
       const active = project && orchestratorSeatFor(project).active;
       if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch

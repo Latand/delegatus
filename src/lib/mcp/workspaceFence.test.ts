@@ -419,6 +419,30 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
   expect(await call("leave_lesson", { none: "No reusable lesson from this stage." })).toMatchObject(REFUSED);
 });
 
+test("placing Legatus in a member workspace does not expose cross-project form history or search fragments", async () => {
+  const project = "legatus:fixture";
+  const id = "conversation_service";
+  const transcriptPath = `${id}.jsonl`;
+  placeProject(store, owner, project, W1);
+  snapshot.conversations[id] = conversation(id, project, false) as never;
+  for (const tool of ["conversation_messages", "get_conversation"]) {
+    for (const target of [{ conversationId: id }, { transcriptPath }])
+      expect(await call(tool, target)).toMatchObject(REFUSED);
+  }
+  expect(await call("search_transcripts", { project, query: "choice" })).toMatchObject(REFUSED);
+  expect(dispatched).toEqual([]);
+
+  // The index grouped the file by its checkout. Even a fragment with no
+  // review id can disclose the answer through its registered transcript path.
+  searchReply = { items: [{ project: own, transcriptPath, snippet: "Outside choice" },
+    { project: own, transcriptPath: "conversation_member.jsonl", snippet: "Local choice" }],
+    total: 2, strongTotal: 2, nextCursor: null, projectScope: { resolved: own },
+    stats: { conversationsIndexed: 1, messagesIndexed: 1, fieldsSearched: [], tokenizer: "unicode" } };
+  const search = await call("search_transcripts", { query: "choice", clientRequestId: "indexed-by-checkout" });
+  expect(search).toMatchObject({ ok: true, total: 1, items: [{ snippet: "Local choice" }] });
+  expect(JSON.stringify(search)).not.toContain("Outside choice");
+});
+
 test("transcript search suppresses global fallback and cross-workspace duplicate metadata", async () => {
   const stats = { conversationsIndexed: 10, messagesIndexed: 20, fieldsSearched: [], tokenizer: "unicode" };
   searchReply = { items: [{ project: other, snippet: "Foreign secret" }], total: 1, strongTotal: 1, nextCursor: "foreign-cursor", stats, projectScope: { resolved: null } };

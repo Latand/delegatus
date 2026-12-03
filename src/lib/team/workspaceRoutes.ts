@@ -156,6 +156,7 @@ export const WORKSPACE_ROUTES = {
   "/api/projects/setup": "owner",
   "/api/projects/cloud-environments": "project",
   "/api/prototype-reviews": "project",
+  "/api/prototype-reviews/media": "capability",
   "/api/prototype-reviews/read": "project",
   "/api/prototype-reviews/scope": "project",
   "/api/prototype-reviews/telegram": "owner",

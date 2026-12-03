@@ -1,3 +1,4 @@
+import { verifyNativeFormMedia } from "./mediaGrant";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import { NextRequest, NextResponse } from "next/server";
@@ -34,7 +35,6 @@ export async function prototypeMediaGET(request: NextRequest,taskId: string,revi
   kind: "image" | "video",world: PrototypeWorld = prototypeWorld): Promise<NextResponse> {
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
-  let handle;
   try {
     const caller = world.caller(request);
     let round: PrototypeReviewRound | undefined;
@@ -45,6 +45,40 @@ export async function prototypeMediaGET(request: NextRequest,taskId: string,revi
       form = legatusFormTarget(caller.conversationId, reviewId, taskId || null);
       round = form.round;
     }
+    const admitted = form;
+    const assertAccess = admitted ? () => {
+      const currentCaller = world.caller(request);
+      if (currentCaller.conversationId !== caller.conversationId) throw new PrototypeProjectAccessError();
+      const current = legatusFormTarget(currentCaller.conversationId, reviewId, taskId || null);
+      if (current.seatEpoch !== admitted.seatEpoch || current.project !== admitted.project || current.round.mediaRemovedAt)
+        throw new PrototypeError("form media access changed", 403);
+    } : undefined;
+    return await storedMediaResponse(request, round, mediaId, kind, assertAccess);
+  } catch (error) { return mediaFailure(error); }
+}
+
+export async function nativeFormMediaGET(request: NextRequest) {
+  const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
+  try {
+    const grant = verifyNativeFormMedia(request.nextUrl.searchParams);
+    const resolve = () => {
+      const form = legatusFormTarget(grant.caller, grant.review, grant.taskId);
+      if (form.seatEpoch !== grant.epoch || form.project !== grant.project || form.round.mediaRemovedAt || Date.now() >= grant.expiresAt)
+        throw new PrototypeError("form media access changed", 403);
+      return form.round;
+    };
+    return await storedMediaResponse(request, resolve(), grant.media, grant.kind, resolve);
+  } catch (error) { return mediaFailure(error); }
+}
+
+function mediaFailure(error: unknown) {
+  return NextResponse.json({ error: error instanceof PrototypeError ? error.message : "stored media is unavailable" }, { status: error instanceof PrototypeError ? error.status : 404 });
+}
+
+async function storedMediaResponse(request: NextRequest, round: PrototypeReviewRound | undefined, mediaId: string,
+  kind: "image" | "video", assertAccess?: () => void) {
+  let handle;
+  try {
     const matchingMedia = round && !round.mediaRemovedAt ? roundMedia(round).filter(m => m.mime.startsWith(`${kind}/`)) : [];
     const mediaResolution = resolveShortId(matchingMedia.map(m => m.id), mediaId);
     if (mediaResolution.kind === "ambiguous") throw new PrototypeError("media id is ambiguous; pass more characters",409);
@@ -58,20 +92,14 @@ export async function prototypeMediaGET(request: NextRequest,taskId: string,revi
     const head = Buffer.alloc(Math.min(512,pinned.size));
     await handle.read(head,0,head.length,0);
     if (!sniffPrototype(media.mime,head)) throw new PrototypeError("stored media type disagrees",415);
-    if (form) {
-      const currentCaller = world.caller(request);
-      if (currentCaller.conversationId !== caller.conversationId) throw new PrototypeProjectAccessError();
-      const current = legatusFormTarget(currentCaller.conversationId, reviewId, taskId || null);
-      if (current.seatEpoch !== form.seatEpoch || current.project !== form.project || current.round.mediaRemovedAt)
-        throw new PrototypeError("form media access changed", 403);
-    }
+    assertAccess?.();
     const range = parseByteRange(request.headers.get("range"),pinned.size);
     if (range === "unsatisfiable") {
       await handle.close(); handle = undefined;
       return new NextResponse(null,{ status: 416, headers: { "content-range": `bytes */${pinned.size}` } });
     }
     const { start,end } = range ?? { start: 0, end: pinned.size - 1 };
-    const stream = streamWindow(handle,start,end,request.signal,30_000); handle = undefined;
+    const stream = streamWindow(handle,start,end,request.signal,30_000,assertAccess); handle = undefined;
     return new NextResponse(stream,{ status: range ? 206 : 200, headers: {
       "content-type": media.mime, "content-length": String(end-start+1), "accept-ranges": "bytes",
       "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'",
@@ -79,6 +107,6 @@ export async function prototypeMediaGET(request: NextRequest,taskId: string,revi
     } });
   } catch (error) {
     await handle?.close();
-    return NextResponse.json({ error: error instanceof PrototypeError ? error.message : "stored media is unavailable" },{ status: error instanceof PrototypeError ? error.status : 404 });
+    throw error;
   }
 }
