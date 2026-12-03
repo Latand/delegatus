@@ -61,7 +61,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-guest-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
 const home = path.join(root, "account"); fs.mkdirSync(home);
 fs.writeFileSync(path.join(home, "auth.json"), "{}");
-const readyIntent = () => fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "fixture" }, { slug: "gpt-6.1-sol" }] }));
+const readyIntent = () => fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "fixture" }, { slug: "gpt-6.2-sol" }] }));
 const ordinaryIntent = () => ownerIntentFixture(root, false);
 const account: AccountContext = { engine: "claude", accountId: "fixture", kind: "managed", home, transcriptRoot: home, env: { ...process.env } };
 const original = accountManager.resolveHeadlessSpawn;
@@ -823,7 +823,7 @@ test(`Codex Cloud hands guest history photos back with ownerTier=${ownerTier}, i
   message.media = [{ ref: "media_00000000000000000000000000000001", kind: "photo", availability: "ready",
     mime_type: "image/png", byte_size: 77, expires_at: "2099-01-01T00:00:00Z" }];
   const relay = paired("http://127.0.0.1:1", ownerTier);
-  relay.targets[0] = { ...relay.targets[0]!, engine: "codex-cloud", model: "gpt-6.1-sol", project: "fixture-project", cloudEnvironmentId: "fixture-environment" };
+  relay.targets[0] = { ...relay.targets[0]!, engine: "codex-cloud", model: "gpt-6.2-sol", project: "fixture-project", cloudEnvironmentId: "fixture-environment" };
   const urls: string[] = [], completions: unknown[] = [];
   const server = await startTestRelay((req, body) => {
     urls.push(req.url!);

@@ -269,7 +269,7 @@ describe("CopilotAcpHost", () => {
   test("starts over ACP with the launch flags, strips credentials and attaches the Viewer MCP by file", async () => {
     const child = new FakeCopilot();
     const opts = options(child, {
-      model: "gpt-5.4",
+      model: "gpt-6.1-sol",
       effort: "xhigh",
       allowAll: true,
       viewerMcpServer: { command: "bun", args: ["/pkg/bin/mcp-server.mjs"], env: { LLV_STATE_DIR: "/state" } },
@@ -290,7 +290,7 @@ describe("CopilotAcpHost", () => {
     const args = opts.captured.args!;
     expect(opts.captured.command).toBe("copilot-fixture");
     expect(args.slice(0, 4)).toEqual(["--acp", "--no-auto-update", "-C", "/repo"]);
-    expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "gpt-5.4"]);
+    expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", "gpt-6.2-sol"]);
     expect(args.slice(args.indexOf("--reasoning-effort"), args.indexOf("--reasoning-effort") + 2)).toEqual(["--reasoning-effort", "xhigh"]);
     expect(args).toContain("--disable-builtin-mcps");
     expect(args).toContain("--allow-all");

@@ -414,7 +414,7 @@ export function EngineSegments({ value, label, locked, statuses, compact, onChan
 
 export const MAPPING_SELECT = "h-8 w-full min-w-0 rounded-[8px] border border-border bg-canvas px-1.5 text-ui font-semibold text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11";
 
-/** A model as its select names it ("GPT-6.1-Sol", "Claude Sonnet 5.5"): the one name a model has on these surfaces. */
+/** A model as its select names it ("GPT-6.2-Sol", "Claude Sonnet 5.5"): the one name a model has on these surfaces. */
 export function modelLabel(config: Pick<RoleConfig, "engine" | "model">): string {
   return ENGINE_MODELS[config.engine].find((option) => option.id === config.model)?.label ?? config.model;
 }

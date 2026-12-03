@@ -283,7 +283,7 @@ test("Claude only: one row per role with its three controls, the rest under More
 test("Continue writes the moved rows once against the revision it read, and Undo in the table restores exactly what each row was", async () => {
   /* Two rows the install had already changed, both on Codex: one by model, one by a memory cap alone. */
   const cap = 6 * 2 ** 30;
-  const custom = { reviewer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "medium" } }, builder: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap } } };
+  const custom = { reviewer: { config: { engine: "codex", model: "gpt-6.2-sol", effort: "medium" } }, builder: { config: { engine: "codex", model: "gpt-6.2-sol", effort: "high", agentMemoryMaxBytes: cap } } };
   expect((await serverPut({ overrides: custom })).status).toBe(200);
   const before = await storedRows();
   const { roles, revision } = await serverCatalog();
@@ -362,7 +362,7 @@ test("a capped row sent back to its shipped engine keeps its memory cap on Conti
   const { roles: shippedRoles } = await serverCatalog();
   const shipped = shippedOf(shippedRoles, { roleId: "architect" })!;
   expect(shipped.engine).toBe("claude");
-  const custom = { engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap } as const;
+  const custom = { engine: "codex", model: "gpt-6.2-sol", effort: "high", agentMemoryMaxBytes: cap } as const;
   expect((await serverPut({ overrides: { architect: { config: custom } } })).status).toBe(200);
   const before = await storedRows();
   const { roles } = await serverCatalog();
@@ -571,7 +571,7 @@ test("on a phone a row is its name and runtime, one row at a time opens for its 
     expect(row.querySelectorAll("[data-roles-runtime]")).toHaveLength(1);
     expect(row.querySelector("select")).toBeNull();
   }
-  expect(text(rowOf(host, "builder").querySelector("[data-roles-runtime]"))).toBe("GPT-6.1-Sol · high");
+  expect(text(rowOf(host, "builder").querySelector("[data-roles-runtime]"))).toBe("GPT-6.2-Sol · high");
   await click(host.querySelector("[data-roles-row-toggle='builder']"));
   expect(host.querySelectorAll("[data-roles-row-fields]")).toHaveLength(1);
   expect(rowOf(host, "builder").querySelectorAll("select")).toHaveLength(2);

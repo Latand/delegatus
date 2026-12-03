@@ -203,7 +203,7 @@ test("selecting a tier persists the sparse profile, announces, and closes (auto-
   const ultra = [...host.ownerDocument.querySelectorAll('[data-runtime-row="tier"]')].find((row) => row.textContent === "Ultra")!;
   await click(ultra);
   // Only the explicitly selected field persists (finding 4).
-  expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ effort: "ultra" });
+  expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ basedOnModel: "gpt-5.6-sol", effort: "ultra" });
   // Desktop popover closes on selection; the face re-reads the profile.
   expect(host.querySelector("[data-runtime-popover]")).toBeNull();
   expect(pill.textContent).toContain("5.6-Sol · Ultra");
@@ -424,6 +424,7 @@ test("a remounted pill adopts durable pending ownership before its terminal rece
     <RuntimePill file={codexFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} runtimeSession={pending} />,
   );
   expect(localStorage.getItem(key + ":phase:operation")).toBe("reconfigure-pending");
+  expect(host.querySelector("[data-runtime-pill]")?.textContent).toContain("5.6-Terra");
   expect(host.querySelector("[data-runtime-switch-pending]")).not.toBeNull();
 
   const failed = structuredSession("failed", "pending replacement failed");
@@ -537,7 +538,7 @@ test("choosing a Copilot catalogue model clamps the saved effort to that model's
   await click(model);
 
   expect(JSON.parse(localStorage.getItem(copilotResumeKey)!)).toEqual({
-    model: "catalogue-specific-runtime-fixture", effort: "low", fast: false,
+    basedOnModel: "auto", model: "catalogue-specific-runtime-fixture", effort: "low", fast: false,
   });
   await act(async () => root.unmount());
 });
@@ -578,7 +579,7 @@ test("a claude-broker queues a reasoning change at the active turn boundary", as
   expect(tiers).toHaveLength(5); // claude scale: low…max
   expect(tiers.every((row) => !row.hasAttribute("disabled"))).toBe(true);
   await click(tiers[0]!);
-  expect(JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_claude:profile")!)).toEqual({ effort: "low" });
+  expect(JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_claude:profile")!)).toEqual({ basedOnModel: "sonnet", effort: "low" });
   expect(requests.at(-1)).toMatchObject({ action: "reconfigure", effort: "low" });
   await act(async () => root.unmount());
 });
@@ -589,7 +590,7 @@ test("on the resume surface a selection saves the concrete :resume profile — a
   const medium = [...host.ownerDocument.querySelectorAll('[data-runtime-row="tier"]')].find((row) => row.textContent === "Medium")!;
   expect(medium.hasAttribute("disabled")).toBe(false);
   await click(medium);
-  expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ model: "gpt-5.6-sol", effort: "medium", fast: false });
+  expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ basedOnModel: "gpt-5.6-sol", model: "gpt-5.6-sol", effort: "medium", fast: false });
   expect(localStorage.getItem(key)).toBeNull();
   await act(async () => root.unmount());
 });
@@ -652,7 +653,7 @@ test("at 390px the chip opens the «Next message» sheet, which stays open acros
   // Selecting a tier commits but keeps the sheet open (model + reasoning in one visit).
   const ultra = rows.find((row) => row.textContent === "ultra")!;
   await click(ultra);
-  expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ effort: "ultra" });
+  expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ basedOnModel: "gpt-5.6-sol", effort: "ultra" });
   expect(document.querySelector("[data-runtime-sheet]")).not.toBeNull();
   await act(async () => root.unmount());
 });
@@ -773,7 +774,7 @@ test("the same transcript changing identity still carries its own selection alon
   expect(localStorage.getItem("llvAgentRuntime:conversation_provisional:profile")).not.toBeNull();
 
   await rerender(root, <RuntimePill file={{ ...provisional, conversationId: "conversation_claude" }} surface="structured" runtimeSettings={CLAUDE_STRUCTURED} />);
-  expect(JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_claude:profile")!)).toEqual({ effort: "medium" });
+  expect(JSON.parse(localStorage.getItem("llvAgentRuntime:conversation_claude:profile")!)).toEqual({ basedOnModel: "opus", effort: "medium" });
   expect(localStorage.getItem("llvAgentRuntime:conversation_provisional:profile")).toBeNull();
   await act(async () => root.unmount());
 });

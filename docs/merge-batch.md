@@ -1,7 +1,7 @@
 # Merger procedure
 
 The `merger` role takes one required text parameter, `prs`, containing
-comma-separated `N@reviewedSha` pairs. It defaults to Codex / GPT-6.1-Sol /
+comma-separated `N@reviewedSha` pairs. It defaults to Codex / GPT-6.2-Sol /
 high, with read-write access and no child spawning. Use a single run stage or
 `spawn_agent`; no additional MCP tool is needed. The seat must have merge
 authority and exclude PRs whose live `merge.state` Delegatus already holds.

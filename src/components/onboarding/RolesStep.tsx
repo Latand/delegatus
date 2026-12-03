@@ -179,7 +179,7 @@ const TABLE_FROM = 496;
    and what the row says about itself takes the lines under the name without moving the controls off the name's line. */
 const TABLE_LINE = "min-h-[34px]";
 
-/** "GPT-6.1-Sol · high" behind its engine's mark: a runtime as the model select names it. */
+/** "GPT-6.2-Sol · high" behind its engine's mark: a runtime as the model select names it. */
 function Runtime({ config }: { config: RoleConfig }) {
   return (
     <span data-roles-runtime="" className="inline-flex items-center gap-1 whitespace-nowrap text-ui text-primary">

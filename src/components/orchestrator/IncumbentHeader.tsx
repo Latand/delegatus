@@ -9,7 +9,8 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
 import { reasoningTierLabel } from "@/components/RuntimePill";
-import { modelDisplayName } from "@/lib/agent/models";
+import { useRuntimeSession } from "@/hooks/useRuntime";
+import { modelDisplayName, modelForLaunch } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
@@ -96,7 +97,8 @@ export function IncumbentHeader({
   const { t } = useSeatLocale(project);
   const designated = incumbent?.designated ? incumbent : null;
   const engine = designated?.engine ?? (file?.engine === "claude" || file?.engine === "codex" || file?.engine === "antigravity" ? file.engine : null);
-  const model = designated?.model ?? file?.model ?? null;
+  const pending = useRuntimeSession(designated?.conversationId ?? file?.conversationId ?? null)?.session.pendingReconfigure;
+  const model = pending?.model ? modelForLaunch(engine ?? "", pending.model) : designated?.model ?? file?.model ?? null;
   const effort = designated?.effort ?? null;
   const accountId = designated?.accountId ?? null;
   const account = accountId && (engine === "claude" || engine === "codex" || engine === null)

@@ -60,7 +60,9 @@ test("GPT-6-Sol and GPT-6-Luna are launchable and take image input", () => {
 
 test("legacy Sol selections resolve to current Sol and retain the original catalogue label", () => {
   expect(CODEX_GPT61_SOL_MODEL).toBe("gpt-6.1-sol");
-  expect(validateLaunchModel("codex", CODEX_GPT61_SOL_MODEL)).toEqual({ model: CODEX_GPT62_SOL_MODEL });
+  for (const engine of ["codex", "copilot", "antigravity"] as const) {
+    expect(validateLaunchModel(engine, CODEX_GPT61_SOL_MODEL)).toEqual({ model: CODEX_GPT62_SOL_MODEL });
+  }
   expect(codexModelSupportsImages(CODEX_GPT61_SOL_MODEL)).toBeTrue();
   expect(ENGINE_MODELS.codex.map((option) => option.id).slice(0, 5)).toEqual([CODEX_GPT62_SOL_MODEL, CODEX_GPT62_ASTRA_MODEL, CODEX_ASTRA_MODEL, CODEX_GPT61_SOL_MODEL, CODEX_GPT61_TERRA_MODEL]);
   // Catalogue order does not determine the shipped launch fallback.
@@ -261,6 +263,7 @@ test("fresh menus offer only the current Codex choices and one Haiku 5.5 row", (
   expect(listedModels("codex").map((option) => option.id)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-luna"]);
   expect(listedModels("codex", "").map((option) => option.id)).toEqual(listedModels("codex").map((option) => option.id));
   expect(listedModels("claude").map((option) => option.id)).toEqual(["opus", "claude-fable-5-2", "sonnet", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+  expect(listedModels("codex", CODEX_GPT61_SOL_MODEL)).toEqual(listedModels("codex"));
   // Every offered row launches and carries the effort ladder the backend admitted.
   for (const engine of ["claude", "codex"] as const) {
     for (const option of listedModels(engine)) expect(validateLaunchModel(engine, option.id)).toEqual({ model: option.id });

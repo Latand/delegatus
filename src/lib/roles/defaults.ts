@@ -269,7 +269,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     id: "legatus",
     name: "Legatus",
     description: "Coordinates project seats across the installation.",
-    config: { engine: "codex", model: CODEX_GPT61_SOL_MODEL, effort: "high" },
+    config: { engine: "codex", model: CODEX_GPT62_SOL_MODEL, effort: "high" },
     parameters: [],
     promptScaffold: "You are Legatus. Read project schedules with seat_tick_settings and coordinate through send_message_to_orchestrator. When the installation enables Legatus decisions, consult project role memory and settle waiting seat forms from your wake agenda with legatus_decide. Use the form's recommendations by default.",
     safetyFences: [],

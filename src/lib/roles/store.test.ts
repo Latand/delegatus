@@ -28,6 +28,7 @@ test("fresh installs and config:null resets restore every shipped role and varia
       verifier: codex("gpt-6.2-sol", "high"),
       architect: claude("opus", "xhigh"),
       orchestrator: claude("opus", "high"),
+      legatus: codex("gpt-6.2-sol", "high"),
       cleaner: codex("gpt-6.2-sol", "high"),
       curator: codex("gpt-6.2-sol", "high"),
       "prod-auditor": codex("gpt-6.2-sol", "xhigh"),
@@ -191,6 +192,17 @@ test("builder variants round-trip under schema 2, and a schema 1 file still read
     else process.env.LLV_STATE_DIR = previous;
     fs.rmSync(state, { recursive: true, force: true });
   }
+});
+
+test("the role catalogue projects a stored retired base and variant without rewriting the saved mapping", () => {
+  withStateDir("llv-retired-roles-", () => {
+    const saved = { engine: "codex" as const, model: "gpt-6.1-sol", effort: "high", serviceTier: "priority" as const };
+    saveRoleOverrides({ builder: { config: saved, variants: { frontend: saved } } });
+    const row = loadRoleDefinitions().find(role => role.id === "builder")!;
+    expect(row.config).toEqual({ ...saved, model: "gpt-6.2-sol" });
+    expect(row.variants?.frontend).toEqual(row.config);
+    expect(loadRoleOverrides().overrides.builder).toEqual({ config: saved, variants: { frontend: saved } });
+  });
 });
 
 test("GPT-6-Sol and GPT-6-Luna persist as role overrides and builder variants and resolve", () => {

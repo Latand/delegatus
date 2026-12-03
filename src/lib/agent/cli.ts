@@ -540,7 +540,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
        the host builds its own argv from the profile. */
     const permissionMode = options.readOnly ? "default" : options.permissionMode ?? "bypassPermissions";
     const args = [resolveCopilotBinary(), "--acp", "--no-auto-update", "-C", cwd];
-    if (options.model) args.push("--model", options.model);
+    if (options.model) args.push("--model", modelForLaunch(engine, options.model));
     if (options.effort) args.push("--reasoning-effort", options.effort);
     args.push("--disable-builtin-mcps");
     if (!options.allowSubagents) args.push("--excluded-tools", "task", "read_agent", "write_agent", "list_agents");
@@ -553,7 +553,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       launchProfile: {
         ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}),
         cwd,
-        model: options.model ?? null,
+        model: modelForLaunch(engine, options.model) ?? null,
         effort: options.effort ?? null,
         fast: null,
         permissionMode,
@@ -584,7 +584,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       launchProfile: {
         ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}),
         cwd,
-        model: options.model ?? null,
+        model: modelForLaunch(engine, options.model) ?? null,
         effort: options.effort ?? null,
         fast: null,
         permissionMode,

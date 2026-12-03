@@ -73,6 +73,36 @@ describe("Claude native admission receipts", () => {
   }, 240_000);
 });
 
+describe("reconfigured seat", () => {
+  browserTest("the header, composer and next send follow the accepted Astra model", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "reconfigured-seat");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(path.resolve(".artifacts/reconfigured-seat"), FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${served.base}?case=reconfigured-seat&lang=${lang}`,
+          { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+        try {
+          const header = page.locator("[data-orchestrator-model]");
+          expect(await header.getAttribute("data-orchestrator-model")).toBe("gpt-6.2-astra");
+          expect(await header.innerText()).toMatch(/6[.]2-astra/i);
+          expect(await page.locator("[data-runtime-pill]").innerText()).toMatch(/6[.]2-astra/i);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}.png`) });
+          await page.locator("textarea").fill("Continue");
+          await page.locator('button[type="submit"]').click();
+          await page.waitForFunction(() => Boolean(document.documentElement.dataset.seatSend));
+          const body = await page.evaluate(() => JSON.parse(document.documentElement.dataset.seatSend!));
+          expect(body.conversationId).toBe("conversation_message_lifecycle");
+          expect(body.runtime).toBeUndefined();
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); sockets.close(); served.stop(); }
+  }, 180_000);
+});
+
 describe("retired orchestrator", () => {
   browserTest("a failed detailed seat read preserves the phone's retired-recipient block", async () => {
     const out = path.resolve(".artifacts/retired-orchestrator");

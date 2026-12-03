@@ -43,7 +43,7 @@ import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAutho
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
 import { grantedMcpServers, mcpServersForSession, normalizeSpawnMcpServers, SCHEDULED_REPORT_SESSION_CLASS, type McpSessionClass } from "@/lib/agent/mcpAllowlist";
 import { normalizeSpawnPlugins, pluginAllowlistForSession, SCHEDULED_REPORT_PLUGINS, sessionOriginFor } from "@/lib/agent/pluginAllowlist";
-import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunchModel } from "@/lib/agent/models";
+import { CODEX_GPT61_SOL_MODEL, codexModelSupportsImages, defaultModelFor, modelForLaunch, modelFromBody, validateLaunchModel } from "@/lib/agent/models";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -531,7 +531,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     selectedModel.model = validation.model;
   }
 
-  if (engine === "codex") selectedModel.model ??= defaultModelFor(engine);
+  if (engine === "codex") selectedModel.model = modelForLaunch(engine, selectedModel.model ?? defaultModelFor(engine));
 
   const tierResolution = codexLaunchTier({ engine, model: selectedModel.model, fast: body.fast, serviceTier: body.serviceTier, inheritedServiceTier: body.inheritedServiceTier,
     roleDefault: role.value?.config.serviceTier, roleDefaultApplies: !!role.value && !role.value.explicitRuntime });
@@ -866,7 +866,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
       // Receipts bind the requested selection, even when a new launch maps
       // that selection to a replacement model or fills in a default.
-      const digests = spawnRequestDigests({
+      const identity: Parameters<typeof spawnRequestDigests>[0] = {
         engine,
         cwd,
         model: requestedModel,
@@ -886,34 +886,20 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ...(supersedesConversationId ? { supersedes: spawnParentSelector({ parentConversationId: supersedesConversationId }) } : {}),
         prompt,
         images: images.map((image) => ({ mime: image.mime, digest: spawnContentDigest({ image: image.base64 }) })),
-      });
-      /* Older receipts hashed the validated launch model. A retired explicit
-         pin therefore has a durable digest for its replacement model even
-         though the replay body still carries the original pin. */
-      const mappedModelDigests = requestedModel !== selectedModel.model
-        ? spawnRequestDigests({
-          engine,
-          cwd,
-          model: selectedModel.model,
-          effort: reasoning.effort,
-          fast: reasoning.fast,
-          ...(tierResolution.tier ? { serviceTier: tierResolution.tier, serviceTierSource: tierResolution.source! } : {}),
-          accountId,
-          role: role.value?.role ?? null,
-          title: launchTitle,
-          mcpServers: requestedServers,
-          ...(plugins.length ? { plugins } : {}),
-          ...(body.allowSubagents === true ? { allowSubagents: true } : {}),
-          ...(explicitProject ? { project: explicitProject } : {}),
-          parent: spawnParentSelector({ parentConversationId: parentConversationId ?? undefined }),
-          ...(reviewedConversationId ? { reviews: spawnParentSelector({ parentConversationId: reviewedConversationId }) } : {}),
-          ...(supersedesConversationId ? { supersedes: spawnParentSelector({ parentConversationId: supersedesConversationId }) } : {}),
-          prompt,
-          images: images.map((image) => ({ mime: image.mime, digest: spawnContentDigest({ image: image.base64 }) })),
-        })
-        : null;
-      if (existingAttempt && mappedModelDigests?.current === existingAttempt.requestDigest) return mappedModelDigests.current;
-      if (existingAttempt && mappedModelDigests?.withoutTitle === existingAttempt.requestDigest) return mappedModelDigests.withoutTitle;
+      };
+      const digests = spawnRequestDigests(identity);
+      if (existingAttempt) {
+        // Previous releases hashed the effective model. An omitted role model
+        // can therefore have the retired id in the original receipt's digest.
+        const replayModel = body.model === undefined && role.value && engine === "codex"
+          && existingAttempt.launchProfile.model === CODEX_GPT61_SOL_MODEL
+          ? existingAttempt.launchProfile.model : selectedModel.model;
+        if (replayModel !== requestedModel) {
+          const previous = spawnRequestDigests({ ...identity, model: replayModel });
+          if (previous.current === existingAttempt.requestDigest) return previous.current;
+          if (previous.withoutTitle === existingAttempt.requestDigest) return previous.withoutTitle;
+        }
+      }
       if (identityWaveTitleReplay) {
         return existingAttempt.requestDigest === digests.current ? digests.current : digests.withoutTitle;
       }

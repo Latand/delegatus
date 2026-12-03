@@ -131,7 +131,7 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
 };
 
 /** The rows a picker offers for `engine`. A retired row is listed only while it
-    is a current choice, so a saved selection is never rewritten. A launch alias
+    is a current choice with no launch replacement. A launch alias
     that names the same release as a pinned row stays valid but is not listed
     beside it, unless it is a current choice, which then stands in for the
     pinned row. With several current choices (what runs, what is drafted), the
@@ -142,7 +142,7 @@ export function listedModels(
 ): readonly AgentModelOption[] {
   const rows = ENGINE_MODELS[engine];
   const order = (Array.isArray(current) ? current : [current]).flatMap((value) => typeof value === "string" && value.trim() ? [value.trim()] : []);
-  const kept = new Set(order);
+  const kept = new Set(order.filter((id) => modelForLaunch(engine, id) === id));
   for (const row of rows) {
     if (!row.duplicateOf || !kept.has(row.id) || !kept.has(row.duplicateOf)) continue;
     kept.delete(order.indexOf(row.id) < order.indexOf(row.duplicateOf) ? row.duplicateOf : row.id);
@@ -153,7 +153,7 @@ export function listedModels(
 
 /** Resolve saved selections only when preparing new work. History keeps its original id. */
 export function modelForLaunch<T extends string | null | undefined>(engine: string, model: T): string | T {
-  return (engine === "codex" || engine === "codex-cloud") && model?.trim() === CODEX_GPT61_SOL_MODEL
+  return ["codex", "codex-cloud", "copilot", "antigravity"].includes(engine) && model?.trim() === CODEX_GPT61_SOL_MODEL
     ? CODEX_GPT62_SOL_MODEL : model;
 }
 

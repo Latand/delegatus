@@ -1,3 +1,4 @@
+import { modelForLaunch } from "@/lib/agent/models";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { readNativePromptAnchor } from "@/lib/agentState/transcript";
@@ -265,7 +266,7 @@ export function copilotLaunchArgs(
   mcpConfigPath: string | null,
 ): string[] {
   const args = ["--acp", "--no-auto-update", "-C", options.cwd];
-  if (options.model) args.push("--model", options.model);
+  if (options.model) args.push("--model", modelForLaunch("copilot", options.model));
   if (options.effort) args.push("--reasoning-effort", options.effort);
   if (mcpConfigPath) args.push("--additional-mcp-config", `@${mcpConfigPath}`);
   args.push("--disable-builtin-mcps");

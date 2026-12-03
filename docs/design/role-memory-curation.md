@@ -600,7 +600,7 @@ SQLite at every engine start.**
 ### 3.6 The curator (slice B)
 
 **Role.** `curator` joins the registry (`src/lib/roles/types.ts:1`,
-`defaults.ts`): engine Codex, `gpt-6.1-sol`, effort high, read-only
+`defaults.ts`): engine Codex, `gpt-6.2-sol`, effort high, read-only
 capability; fences "Files stay untouched: no edits, staging, commits or
 pushes; git and gh are for reading." and "Change role memory only through
 curate_rules." It joins `CLEAN_ROLE_IDS` (`src/lib/memory/eligibility.ts:11`),
@@ -1181,7 +1181,7 @@ None blocks slice A; each has the default this design takes.
    injected lines, which is what the bound has always measured; a full
    scope then holds about 43 rules of average length. The alternative is to
    keep counting rule and why, so a full scope holds about 27, as today.
-3. **The curator's engine.** Default: Codex `gpt-6.1-sol`, effort high,
+3. **The curator's engine.** Default: Codex `gpt-6.2-sol`, effort high,
    changeable in the role presets.
 
 ## Notes

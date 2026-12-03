@@ -258,6 +258,7 @@ export function MobileSeatCard({
   const seatPath = status?.seat?.path ?? null;
   const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
     project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
+    incumbentModel: incumbent?.designated ? incumbent.model : null,
     enabled: seated && sheetOpen,
   });
   /* `exists: false` may mean the activation path vanished while the current

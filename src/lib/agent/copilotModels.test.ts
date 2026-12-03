@@ -84,6 +84,7 @@ test("persists account catalogues and always puts auto first", () => {
     { id: "model.fixture", name: "Fixture Model", efforts: ["low", "high"], pickerEnabled: true },
     { id: "auto", name: "Automatic", efforts: null, pickerEnabled: true },
     { id: "hidden", name: "Hidden", efforts: null, pickerEnabled: false },
+    { id: "gpt-6.1-sol", name: "Old selection", efforts: null, pickerEnabled: true },
   ]);
   expect(copilotModelCatalog("fixture-account").models.map((model) => model.id)).toEqual(["auto", "model.fixture"]);
   expect(copilotModelCatalog("unknown-account").models[0]?.id).toBe("auto");

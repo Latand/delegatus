@@ -186,7 +186,7 @@ async function fixture(transport: Transport) {
       limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
       targets: [{
         id: "existing", name: "Existing clone", username: "existing_bot", active: true, answered_by: "service", fallback: "service",
-        enabled: false, engine: "codex-cloud", model: "gpt-6.1-sol", effort: null, project: null, concurrency: 1, hardCapMinutes: 30,
+        enabled: false, engine: "codex-cloud", model: "gpt-6.2-sol", effort: null, project: null, concurrency: 1, hardCapMinutes: 30,
       }],
     }],
   }));
@@ -274,7 +274,7 @@ test.each(["http", "stdio"] as const)("SDK %s creates and attaches a PNG; one po
     f.created();
     await runExternalRelayClonePass();
     expect(readRelayStore().relays[0]).toMatchObject({
-      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.2-sol", answered_by: "install" })],
       cloneResult: { status: "created", request_id: REQUEST },
     });
     expect(readRelayStore().relays[0]?.cloneCreated).toBeUndefined();
@@ -590,7 +590,7 @@ test.each(["http", "stdio"] as const)("SDK %s cancel reconciles a confirmation a
       ok: true, cancelled: false, status: { status: "created", target_id: "new" },
     });
     expect(readRelayStore().relays[0]).toMatchObject({
-      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.2-sol", answered_by: "install" })],
       cloneResult: { status: "created", request_id: REQUEST },
     });
     expect(f.wire.map(({ method, url }) => `${method} ${url}`)).toEqual([

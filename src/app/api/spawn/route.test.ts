@@ -4813,7 +4813,8 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
     expect(dispatches).toBe(2);
     const replacementReceipt = store.spawnReceiptForClientAttempt(replacementAttemptId)!;
     const legacyState = store.snapshot();
-    legacyState.receipts[receipt.launchId]!.requestDigest = replacementReceipt.requestDigest;
+    // A genuine pre-retirement receipt retained the model that actually ran.
+    legacyState.receipts[receipt.launchId]!.launchProfile.model = "gpt-6.1-sol";
     fs.writeFileSync(store.filename, `${JSON.stringify(legacyState, null, 2)}\n`);
     const restarted = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
     dependencies.registry = () => restarted;
@@ -4824,7 +4825,17 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
     expect(dispatches).toBe(2);
     expect((await post(attemptId, "gpt-6.1-sol", "Changed request")).status).toBe(409);
     expect(dispatches).toBe(2);
-    expect(restarted.spawnReceiptForClientAttempt(attemptId)?.launchProfile.model).toBe("gpt-6.2-sol");
+    expect(restarted.spawnReceiptForClientAttempt(attemptId)?.launchProfile.model).toBe("gpt-6.1-sol");
+    expect(deferredWork).toHaveLength(0);
+    // Transitional releases used the successor's digest for the old input.
+    legacyState.receipts[receipt.launchId]!.requestDigest = replacementReceipt.requestDigest;
+    fs.writeFileSync(store.filename, JSON.stringify(legacyState));
+    const transitional = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
+    try {
+      dependencies.registry = () => transitional;
+      expect((await post(attemptId)).status).toBe(202);
+      expect(deferredWork).toHaveLength(0);
+    } finally { transitional.close(); }
     restarted.close();
   } finally {
     store.close();

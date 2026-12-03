@@ -16,7 +16,7 @@ import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { effortScale } from "@/lib/agent/efforts";
-import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels } from "@/lib/agent/models";
+import { CODEX_CLOUD_MODEL_IDS, defaultModelFor, ENGINE_MODELS, listedModels, modelForLaunch } from "@/lib/agent/models";
 import { KNOWN_RELAYS, verifyUrlAllowed, type KnownRelayInfo } from "@/lib/externalRelay/knownRelays";
 import { RELAY_MEMBER_ANSWERS_PER_HOUR, type RelayGrantStatus } from "@/lib/externalRelay/settingsView";
 import type { OwnerDestinationReason } from "@/lib/externalRelay/ownerDestination";
@@ -531,7 +531,8 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
 }) {
   const { t } = useLocale();
   const localEngine = target.engine === "codex-cloud" ? "codex" : target.engine;
-  const scale = localEngine ? effortScale(localEngine, target.model) ?? [] : [];
+  const model = modelForLaunch(localEngine ?? "", target.model);
+  const scale = localEngine ? effortScale(localEngine, model) ?? [] : [];
   const noAccount = target.engine !== null && target.engine !== "codex-cloud" && !signedIn[target.engine];
   const canAnswer = target.engine !== null && target.model !== null && !noAccount;
   const limit = target.memberLimitPerHour === undefined ? RELAY_MEMBER_ANSWERS_PER_HOUR : target.memberLimitPerHour;
@@ -559,7 +560,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
               {noAccount ? <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden /> : null}
               {configured ? (
                 <>
-                  <span className="shrink-0">{modelLabel(target.engine, target.model)}</span>
+                  <span className="shrink-0">{modelLabel(target.engine, model)}</span>
                   {target.effort ? <EffortScale effort={target.effort} color={`var(--color-${localEngine}-mark)`} /> : null}
                   <span className="min-w-0 truncate">{` · ${load}`}</span>
                 </>
@@ -607,7 +608,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
                 className={QUIET} onClick={() => actions.patchTarget(target, { engine: "codex-cloud", model: defaultModelFor("codex"), effort: null })}>Codex Cloud</button>
             </div>
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
+              <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
                 onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && effortScale(localEngine!, model)?.includes(target.effort) ? target.effort : null }); }}>
                 {target.model ? null : <option value="" disabled>{t("externalRelay.target.choose")}</option>}
                 {target.engine === "codex-cloud" ? ENGINE_MODELS.codex.filter(model => CODEX_CLOUD_MODEL_IDS.includes(model.id)).map(model => <option key={model.id} value={model.id}>{model.label}</option>) : localEngine ? listedModels(localEngine, target.model).map((model) => <option key={model.id} value={model.id}>{model.label}</option>) : null}
