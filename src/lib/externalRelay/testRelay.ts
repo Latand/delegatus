@@ -73,6 +73,6 @@ export async function startTestRelay(
 export function deadlineNegotiatedCapture(text: string): string {
   const capture = JSON.parse(text);
   capture.claim_body.features.splice(3, 0, "request_deadline");
-  capture.claim_body.features.splice(4, 0, "relay_guest_answers", "relay_isolated_requesters");
+  capture.claim_body.features.splice(4, 0, "relay_guest_answers");
   return JSON.stringify(capture, null, 2) + "\n";
 }

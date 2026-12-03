@@ -1,4 +1,5 @@
 import { DeliveryProgressStore, readDeliveryProgress } from "./deliveryProgress";
+import { supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
 import { admissionFixture } from "./fixtures/claudeNativeAdmission";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -787,7 +788,7 @@ test.skipIf(!binary).each([
         expect(rows.map(row => row.entry.id)).toEqual([incumbent, ...commands].map(input => input.operationId));
         expect(rows.every(row => row.delivered && (row.engineMessageId || row.nativeResult))).toBe(true);
         if (mode.startsWith("native-evidence")) {
-          expect(installedVersion).toBe("2.1.325");
+          expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
           expect(rows.every(row => row.native && (row.nativeResult || row.nativeTerminal))).toBe(true);
           expect(rows.map(row => row.native!.inputUuid)).toEqual(wireInputs.filter(frame => frame.type === "user").map(frame => String(frame.uuid)));
           expect(rows.map(row => (row.nativeResult ?? row.nativeTerminal)!.turnId)).toEqual(rows.map(row => row.entry.id));
@@ -1140,7 +1141,7 @@ test.skipIf(!binary).each(["legacy", "contained", "contained-seat", "native", "n
     expect(JSON.stringify(requests[1]!.messages)).toContain(imageBytes.toString("base64"));
     expect(journal.operationResult(extra.operationId)?.receipt.turnId).toBe(incumbent.operationId);
     if (nativeEvidence) {
-      expect(installedVersion).toBe("2.1.325");
+      expect(supportsClaudeNativeDelivery(installedVersion)).toBeTrue();
       await wait(() => ledger.load(host!.identity.sessionId).every(row => row.nativeResult));
       const rows = ledger.load(host.identity.sessionId);
       expect(rows.every(row => row.delivered)).toBe(true);

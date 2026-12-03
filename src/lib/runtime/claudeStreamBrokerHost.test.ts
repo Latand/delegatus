@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
+import { supportsClaudeNativeDelivery } from "./claudeNativeDelivery";
 import { readNativeTiming } from "./attemptTiming";
 import { splitAttemptTime } from "@/lib/pipelines/accounting";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
@@ -1720,6 +1721,13 @@ describe("ClaudeStreamBrokerHost", () => {
     await sent.catch(() => {});
 
     expect(confirmed).toEqual({ outcome: "turn-started", turnId: "utf8-replay" });
+  });
+
+  test("native delivery support is pinned to the reviewed Claude CLI versions", () => {
+    expect(supportsClaudeNativeDelivery("2.1.325")).toBe(true);
+    expect(supportsClaudeNativeDelivery("2.1.334")).toBe(true);
+    expect(supportsClaudeNativeDelivery("2.1.333")).toBe(false);
+    expect(supportsClaudeNativeDelivery(undefined)).toBe(false);
   });
 
   test.each([
@@ -5805,6 +5813,8 @@ describe("native evidence with admission contained", () => {
     { option: true, setting: "0", version: "2.1.325", enabled: false },
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
+    { option: true, setting: "1", version: "2.1.334", enabled: true },
+    { option: true, setting: "1", version: "2.1.333", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-setting-"));

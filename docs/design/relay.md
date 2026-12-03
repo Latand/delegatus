@@ -1576,10 +1576,13 @@ For guest delivery, the service supplies the chat's context in
 adds that conversation and any supplied `input.short_term_memory` to the
 guest turn for either requester. An absent or null memory field adds no
 memory section. The same guest media policy applies to each requester.
-The install advertises `requester_context`, `relay_guest_answers` and
-`relay_isolated_requesters` on every claim. The service requires the first
-two for owner guest requests and all three for non-owner guest requests.
-The isolated capability applies only to guest delivery.
+The install advertises `requester_context` and `relay_guest_answers` on every
+claim. `relay_isolated_requesters` remains gated while the paired service can
+select legacy conversation-derived memory from chats other than the request's
+chat. The service requires that capability before admitting non-owner guest
+requests; owner guest requests continue on the existing path. Enable the
+capability after guest memory is scoped to the source chat and shared context
+is limited to verified shared documents.
 
 - `mode: "direct"` names a tool the install could call itself once a later
   feature negotiates reads (`relay_tool_calls`, slice 2); `"handoff"` names

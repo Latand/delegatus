@@ -481,7 +481,7 @@ test("guest delivery cannot enter owner tier when the triggering author mismatch
 }, 30_000);
 
 for (const negotiated of [false, true])
-test(`a non-owner guest receives a restricted answer with isolated routing negotiated=${negotiated}`, async () => {
+test(`guest execution remains restricted when isolated routing is unavailable=${negotiated}`, async () => {
   const request = guest();
   setGuestRequester(request, false);
   const command = path.join(root, "non-owner-guest-agent");
@@ -490,7 +490,8 @@ await Bun.stdin.text();
 console.log(JSON.stringify({type:'system',subtype:'init',tools:['StructuredOutput','WebSearch'],mcp_servers:[]}));
 console.log(JSON.stringify({type:'result',subtype:'success',structured_output:{action:'reply',text:'Restricted reply',reply_to:null}}));`);
   fs.chmodSync(command, 0o700);
-  const required = ["requester_context", "relay_guest_answers", "relay_isolated_requesters"];
+  const required = ["requester_context", "relay_guest_answers",
+    ...(!request.input.requester!.is_owner ? ["relay_isolated_requesters"] : [])];
   const server = await startTestRelay((req, body) => {
     if (!req.url?.endsWith("/claim")) return { body: { status: "ok" } };
     const { features } = body as ReturnType<typeof relayClaimBody>;
@@ -506,10 +507,10 @@ console.log(JSON.stringify({type:'result',subtype:'success',structured_output:{a
       const offer = relayClaimBody(relay);
       const claim = (features: string[]) => relayCall<{ request: unknown }>(relay.api_base, "/requests/claim",
         "POST", { ...offer, features }, relay.credential);
-      expect((await claim(offer.features.filter(feature => feature !== "relay_isolated_requesters"))).status).toBe(204);
-      const claimed = await claim(offer.features);
-      expect(claimed.status).toBe(200);
-      incoming = claimed.body!.request;
+      expect(offer.features).not.toContain("relay_isolated_requesters");
+      const result = await claim(offer.features);
+      expect(result.status).toBe(request.input.requester!.is_owner ? 200 : 204);
+      if (result.status === 200) incoming = result.body!.request;
     }
     const result = await runClaimedRequest(relay, incoming, undefined, { leaseWorker: false, command, ownerPorts: {
       launch: async () => { ownerLaunches++; throw new Error("a guest requester cannot launch owner execution"); },
@@ -520,6 +521,48 @@ console.log(JSON.stringify({type:'result',subtype:'success',structured_output:{a
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Restricted reply", reply_to: null } });
   } finally { await server.close(); }
 }, 30_000);
+
+test("claim advertisement withholds isolated guest memory while preserving owner claims", async () => {
+  const guestRequest = guest();
+  setGuestRequester(guestRequest, false);
+  guestRequest.input.short_term_memory = "LEGACY_MEMORY_FROM_ANOTHER_CHAT";
+  const ownerRequest = guest();
+  setGuestRequester(ownerRequest, true);
+  ownerRequest.input.short_term_memory = "OWNER_MEMORY_UNCHANGED";
+  const candidates = [guestRequest, ownerRequest];
+  let claims = 0;
+  const seen: Array<{ features: string[]; requester: { is_owner: boolean } }> = [];
+  const server = await startTestRelay((req, body) => {
+    if (!req.url?.endsWith("/claim")) return { body: { status: "ok" } };
+    const offer = body as ReturnType<typeof relayClaimBody>;
+    const candidate = candidates[claims++]!;
+    const requester = candidate.input.requester!;
+    seen.push({ features: offer.features, requester: { is_owner: requester.is_owner } });
+    if (!requester.is_owner && !offer.features.includes("relay_isolated_requesters")) return { status: 204 };
+    return { body: { request: candidate } };
+  });
+  const relay = paired(server.origin, true);
+  updateRelayStore(state => ({ ...state, relays: [relay] }));
+  try {
+    const offer = relayClaimBody(relay);
+    expect(offer.features).not.toContain("relay_isolated_requesters");
+    const requestClaim = () => relayCall<{ request: typeof guestRequest }>(relay.api_base, "/requests/claim",
+      "POST", offer, relay.credential);
+
+    const isolatedGuest = await requestClaim();
+    expect(isolatedGuest.status).toBe(204);
+    expect(isolatedGuest.body).toBeNull();
+
+    const owner = await requestClaim();
+    expect(owner.status).toBe(200);
+    expect(owner.body?.request.input.short_term_memory).toBe("OWNER_MEMORY_UNCHANGED");
+    expect(owner.body?.request.input.short_term_memory).not.toContain("LEGACY_MEMORY_FROM_ANOTHER_CHAT");
+    expect(seen).toEqual([
+      { features: offer.features, requester: { is_owner: false } },
+      { features: offer.features, requester: { is_owner: true } },
+    ]);
+  } finally { await server.close(); }
+});
 
 test("ordinary non-owner claims use the existing restricted member path", () => {
   const request = guest();
@@ -556,7 +599,12 @@ test(`guest history reaches the native runner with is_owner=${isOwner}, descript
   const mediaLeases: unknown[] = [], completions: unknown[] = [];
   const claims: unknown[] = [];
   const server = await startTestRelay((req, body) => {
-    if (req.url?.endsWith("/claim")) { claims.push(body); return { body: { request } }; }
+    if (req.url?.endsWith("/claim")) {
+      claims.push(body);
+      const features = (body as ReturnType<typeof relayClaimBody>).features;
+      if (!request.input.requester!.is_owner && !features.includes("relay_isolated_requesters")) return { status: 204 };
+      return { body: { request } };
+    }
     if (req.url?.endsWith(`/media/${photoRef}`)) {
       mediaLeases.push(req.headers["delegatus-relay-lease"]);
       return { headers: { "content-type": "image/png", "content-length": String(bytes.length) }, raw: bytes };
@@ -579,8 +627,12 @@ console.log(JSON.stringify({type:'result',subtype:'success',structured_output:{a
     const claimed = await relayCall<{ request: unknown }>(relay.api_base, "/requests/claim", "POST", relayClaimBody(relay), relay.credential);
     expect(claims).toHaveLength(1);
     expect((claims[0] as { features: string[] }).features).toContain("relay_guest_answers");
-    expect((claims[0] as { features: string[] }).features).toContain("relay_isolated_requesters");
-    const result = await runClaimedRequest(relay, claimed.body!.request, undefined, { leaseWorker: false, command, ownerIntentCommand: ordinaryIntent() });
+    expect((claims[0] as { features: string[] }).features).not.toContain("relay_isolated_requesters");
+    expect(claimed.status).toBe(isOwner ? 200 : 204);
+    // Exercise the existing renderer's safety and media handling even for a
+    // synthetic guest request that the paired claim correctly withholds.
+    const incoming = isOwner ? claimed.body!.request : request;
+    const result = await runClaimedRequest(relay, incoming, undefined, { leaseWorker: false, command, ownerIntentCommand: ordinaryIntent() });
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Done.", reply_to: null } });
     expect(completions).toEqual([result]);
     expect(mediaLeases).toEqual([request.lease_id]);
