@@ -160,7 +160,7 @@ const OVERRIDES: Record<string, unknown> = {
     const method = (init?.method ?? "GET").toUpperCase();
     if (url.startsWith("/api/projects/settings?") && method === "GET") {
       const project = new URL(url, "http://x").searchParams.get("project")!;
-      return Response.json({ pipelineStageRuntime: pipelineStageRuntime(project) });
+      return Response.json({ pipelineStageRuntime: pipelineStageRuntime(project), publicationHook: true });
     }
     if (url === "/api/projects/settings" && method === "PUT") return settingsReply();
     if (url === "/api/conversation-host") {
@@ -779,8 +779,10 @@ test("⋯ draws no rule next to a group with nothing in it", async () => {
      down, and its Bridge reports setting (#2146): two sections of ⋯, each a
      page. The section whose rows all stood down draws nothing. */
   const rowsOf = (section: string) => Array.from(menu.querySelector(`[data-bar-menu-body="${section}"]`)?.children ?? []).map((child) =>
-    child.hasAttribute("data-merge-on-review") ? "merge" : child.hasAttribute("data-project-stage-runtime") ? "runtime" : child.querySelector("[data-share-project-switch]") ? "share" : child.querySelector("[data-bridge-reports-switch]") ? "bridge" : child.querySelector("[data-asks-you-switch]") ? "asks" : child.tagName);
-  expect([rowsOf("merging"), rowsOf("seat"), rowsOf("project")]).toEqual([["merge", "runtime", "share"], ["bridge", "asks"], []]);
+    child.hasAttribute("data-merge-on-review") ? "merge" : child.hasAttribute("data-github-ci-decides") ? "ci" : child.hasAttribute("data-project-stage-runtime") ? "runtime" : child.querySelector("[data-share-project-switch]") ? "share" : child.querySelector("[data-bridge-reports-switch]") ? "bridge" : child.querySelector("[data-asks-you-switch]") ? "asks" : child.tagName);
+  /* The publication switch draws once its read says it applies here. */
+  expect(await waitFor(() => menu.querySelector("[data-github-ci-decides]") !== null)).toBe(true);
+  expect([rowsOf("merging"), rowsOf("seat"), rowsOf("project")]).toEqual([["merge", "ci", "runtime", "share"], ["bridge", "asks"], []]);
   expect(Array.from(menu.querySelectorAll("[data-bar-menu-head]")).map((head) => [head.getAttribute("data-bar-menu-head"), head.getAttribute("data-bar-menu-opens")])).toEqual([["merging", "page"], ["seat", "page"], ["project", "place"]]);
   /* A page replaces the list: its own rows and a back row, nothing else. */
   flushSync(() => (menu.querySelector('[data-bar-menu-head="seat"]') as HTMLElement).click());

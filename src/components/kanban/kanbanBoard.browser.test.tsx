@@ -18590,6 +18590,78 @@ describe("#2187 a lane parked on a review says why in one line and answers in pl
   }, 600_000);
 });
 
+describe("the board ⋯'s publication switch", () => {
+  /*
+   * The `githubCiDecides` row, directly after the merge switch on the ⋯
+   * menu's "Merging and syncing" page at 1440, en and uk, light and dark
+   * (`?ci-decides=off`): off, then on by its own switch. Label and line are
+   * whole, inside the menu and the window.
+   *
+   *   CI_DECIDES_PNG_DIR=… LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "publication switch"
+   */
+  browserTest("the publication switch stands after the merge switch and says each state at 1440, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.CI_DECIDES_PNG_DIR ?? ".artifacts/github-ci-decides");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/github-ci-decides-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        for (const scheme of ["light", "dark"] as const) {
+          const label = `1440-${lang}-${scheme}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&ci-decides=off`, { width: 1440, height: 900 }, scheme, lang);
+          try {
+            /* The header redraws while the board fills; open the menu on a settled board. */
+            await page.waitForSelector('[data-merge-stop]', { timeout: 30_000 });
+            await page.waitForTimeout(800);
+            await page.locator('[data-bar-group="more"] button').first().click();
+            await page.locator('[data-bar-menu-head="merging"]').click();
+            await page.waitForSelector("[data-bar-more-menu] [data-github-ci-decides]", { timeout: 10_000 });
+            await page.waitForFunction(() => !document.querySelector("[data-merge-on-review-switch]")?.hasAttribute("disabled"), undefined, { timeout: 10_000 });
+            for (const state of ["off", "on"] as const) {
+              if (state === "on") await page.locator("[data-github-ci-decides-switch]").click();
+              await page.waitForSelector(`[data-github-ci-decides="${state}"]`, { timeout: 10_000 });
+              await page.waitForFunction(() => !document.querySelector("[data-github-ci-decides-switch]")?.hasAttribute("disabled"), undefined, { timeout: 10_000 });
+              await page.mouse.move(0, 0);
+              /* The switch's track fades between its colours. */
+              await page.waitForTimeout(400);
+              await page.locator("[data-bar-more-menu]").screenshot({ path: path.join(out, `menu-${state}-${label}.png`) });
+              const got = await page.evaluate(() => {
+                const row = document.querySelector("[data-github-ci-decides]")!;
+                const name = row.querySelector("span.flex-1")!;
+                const line = row.querySelector('[role="status"]')!;
+                const range = document.createRange();
+                range.selectNodeContents(line);
+                const ink = [...range.getClientRects()];
+                const menu = row.closest("[data-bar-more-menu]")!.getBoundingClientRect();
+                const toggle = row.querySelector("[data-github-ci-decides-switch]")!.getBoundingClientRect();
+                const a = name.getBoundingClientRect();
+                return {
+                  afterMerge: row.previousElementSibling?.hasAttribute("data-merge-on-review") === true,
+                  label: name.textContent?.trim(), hint: line.textContent?.trim(),
+                  whole: ink.every((r) => r.left >= menu.left && r.right <= menu.right && r.top >= menu.top && r.bottom <= Math.min(menu.bottom, window.innerHeight)),
+                  labelCut: name.scrollWidth > name.clientWidth + 1,
+                  labelMeetsSwitch: a.right > toggle.left + 0.5 && a.bottom > toggle.top && a.top < toggle.bottom,
+                };
+              });
+              const want = { afterMerge: true, label: translate(lang, "projectSettings.githubCiDecides"), hint: translate(lang, `projectSettings.githubCiDecides.${state}`), whole: true, labelCut: false, labelMeetsSwitch: false };
+              if (JSON.stringify(got) !== JSON.stringify(want)) failures.push(`${label} ${state}: ${JSON.stringify(got)}`);
+            }
+            if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});
+
 describe("#2187 a completed lane's automatic merge, and the project's merge setting", () => {
   /*
    * docs/design/merge-policy-and-task-finishing.md §4.6, §6: a completed lane

@@ -43,6 +43,7 @@ import { refuseAnonymous, recordTeamEvent, teamActor } from "@/lib/team";
 import { assertProjectReportDestination } from "@/lib/team/workspaceDefaults";
 import { TeamError } from "@/lib/team/members";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
+import fs from "node:fs";
 import path from "node:path";
 import { listFiles } from "@/lib/scanner";
 import { lastScannedProjectCatalog } from "@/lib/scanner/scanCache";
@@ -80,6 +81,9 @@ export interface ProjectSettingsResponse {
   pipelineStageRuntimeSetting?: ReturnType<typeof pipelineStageRuntimeSetting>;
   mergeOnReview: MergeOnReviewSetting;
   githubCiDecides: ReturnType<typeof githubCiDecidesSetting>;
+  /** The project's checkout carries the repository publication hook, the one
+      kind of publication `githubCiDecides` changes. */
+  publicationHook: boolean;
   bridgeReports: BridgeReportsSetting;
   /** What the operator chose for reports besides the bridge log
       (docs/design/orchestrator-reports.md §5.6): a chat, "Log only"
@@ -99,6 +103,18 @@ export interface ProjectSettingsResponse {
   reportNameSuggestion: string | null;
   /** `<owner>/<repo>` of the project's recorded remote, null without one. */
   github: string | null;
+}
+
+function projectRootOf(key: string): string | undefined {
+  return projectCurationSnapshot().manualProjects.find(row => canonicalProject(row.project) === key)?.root
+    ?? lastScannedProjectCatalog()?.find(row => canonicalProject(row.project) === key)?.projectRoot;
+}
+
+/** The publisher's own test for a repository gate (`hasCandidateGate` in
+    pipelines/git.ts), read from the project's checkout: one stat, no scan. */
+function hasPublicationHook(key: string): boolean {
+  const root = projectRootOf(key);
+  return !!root && fs.existsSync(path.join(root, "scripts/local-gate.ts"));
 }
 
 function answer(project: string): ProjectSettingsResponse {
@@ -121,6 +137,7 @@ function answer(project: string): ProjectSettingsResponse {
     agentMemoryMaxBytes: projectAgentMemoryMax(key),
     mergeOnReview: mergeOnReviewSetting(key),
     githubCiDecides: githubCiDecidesSetting(key),
+    publicationHook: hasPublicationHook(key),
     bridgeReports: bridgeReportsSetting(key),
     reportTelegram: choice,
     reportDestination: effectiveReportTelegram(key),
@@ -294,8 +311,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   if (name !== undefined || archived !== undefined) {
     const actor = teamActor(request);
     const key = canonicalProject(project);
-    const root = name === null ? projectCurationSnapshot().manualProjects.find(row => canonicalProject(row.project) === key)?.root
-      ?? lastScannedProjectCatalog()?.find(row => canonicalProject(row.project) === key)?.projectRoot : undefined;
+    const root = name === null ? projectRootOf(key) : undefined;
     try {
       await setProjectPresentation(key, { ...(name !== undefined ? { name: name as string | null } : {}),
         ...(typeof archived === "boolean" ? { archived } : {}), ...(root ? { folderName: path.basename(root) } : {}) },

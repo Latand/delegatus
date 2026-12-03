@@ -563,3 +563,21 @@ test("an agent cannot change a project cap through the operator route", async ()
   } finally { setCallerConversationResolverForTests(null); }
   expect((await put({ project: "agent-memory-project", agentMemoryMaxBytes: 8 * 2 ** 30 })).status).toBe(200);
 });
+
+test("the settings say whether the project's checkout carries the publication hook", async () => {
+  const { createManualProject } = await import("@/lib/projects/curation");
+  const record = (name: string, gate: boolean) => {
+    const root = fs.mkdtempSync(path.join(SANDBOX, `${name}-`));
+    if (gate) {
+      fs.mkdirSync(path.join(root, "scripts"));
+      fs.writeFileSync(path.join(root, "scripts", "local-gate.ts"), "");
+    }
+    const created = createManualProject(name, root);
+    if (!created.ok) throw new Error(created.message);
+    return created.entry.project;
+  };
+  const hook = async (project: string) => (await (await get(project)).json()).publicationHook;
+  expect(await hook(record("gated", true))).toBe(true);
+  expect(await hook(record("plain", false))).toBe(false);
+  expect(await hook("repo-never-recorded")).toBe(false);
+});
