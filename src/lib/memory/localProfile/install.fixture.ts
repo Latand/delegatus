@@ -4,27 +4,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** A private HOME also keeps the fixture's deliberately unrelated git config
-    away from every other checkout. All stateful imports use the test runner's
-    isolated environment before this narrower per-case root is installed. */
+export function profileInstallPaths(root: string): Record<string, string> {
+  const dirs = { HOME: "home", XDG_CONFIG_HOME: "config", XDG_CACHE_HOME: "cache", XDG_DATA_HOME: "data",
+    XDG_STATE_HOME: "xdg-state", TMPDIR: "tmp", LLV_STATE_DIR: "state" };
+  const paths: Record<string, string> = {};
+  for (const [key, leaf] of Object.entries(dirs)) {
+    paths[key] = path.join(root, leaf);
+    fs.mkdirSync(paths[key], { recursive: true });
+  }
+  return { ...paths, GIT_CONFIG_GLOBAL: path.join(paths.HOME, ".gitconfig"),
+    https_proxy: "", HTTPS_PROXY: "", all_proxy: "", ALL_PROXY: "", no_proxy: "", NO_PROXY: "" };
+}
+
+/** All stateful imports start in the runner's isolated environment. Each
+    install gets its own Git configuration and state inside that sandbox. */
 export async function inProfileInstall<T>(run: (root: string) => Promise<T>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "profile-fixture-"));
-  const variables: Record<string, string> = {
-    HOME: path.join(root, "home"), XDG_CONFIG_HOME: path.join(root, "config"), XDG_CACHE_HOME: path.join(root, "cache"),
-    TMPDIR: path.join(root, "tmp"), LLV_STATE_DIR: path.join(root, "state"),
-  };
-  const gitConfig = process.env.GIT_CONFIG_GLOBAL;
+  const variables = profileInstallPaths(root);
   const before = Object.fromEntries(Object.keys(variables).map(key => [key, process.env[key]]));
   try {
-    for (const [key, value] of Object.entries(variables)) {
-      fs.mkdirSync(value, { recursive: true });
-      process.env[key] = value;
-    }
-    process.env.GIT_CONFIG_GLOBAL = path.join(variables.HOME, ".gitconfig");
+    Object.assign(process.env, variables);
     return await run(root);
   } finally {
-    if (gitConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-    else process.env.GIT_CONFIG_GLOBAL = gitConfig;
     for (const [key, value] of Object.entries(before)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

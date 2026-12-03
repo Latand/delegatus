@@ -876,6 +876,10 @@ test("the cross-project list reads every project's forms, names each one's autho
   expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
   expect(origin(legatusForm.id).textContent).toBe("Legatus");
   expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
   expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
   expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
   expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");

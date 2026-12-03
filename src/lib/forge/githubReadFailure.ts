@@ -4,7 +4,9 @@ import { redactBounded } from "@/lib/monitor/redact";
 import { ForgeAppWriteRefused } from "./appWrite";
 
 type ReadFailureCause = "gh-not-found" | "app-refused" | "not-found" | "timed-out" | "rate-limited"
-  | "unauthenticated" | "invalid-response" | "dns" | "certificate" | "network" | "command-error";
+  | "unauthenticated" | "branch-protection-plan" | "invalid-response" | "dns" | "certificate" | "network" | "command-error";
+
+export const BRANCH_PROTECTION_PLAN_REASON = "GitHub branch protection unreadable on this plan";
 
 function readFailureEvidence(error: unknown) {
   const detail = error as { stderr?: unknown; message?: unknown; code?: unknown; killed?: unknown; signal?: unknown; timeoutMs?: unknown } | null;
@@ -26,9 +28,11 @@ function readFailureEvidence(error: unknown) {
   const unknownSwitch = /^unknown (flag|option)(?=[:\s]|$)/i.exec(line)?.[1]?.toLowerCase();
   const raw = unknownSwitch ? `unknown ${unknownSwitch}` : diagnostics.join("\n").replace(/https?:\/\/[^\s)]+/gi, "");
   const status = /\bHTTP(?:\/\d+(?:\.\d+)?)?[ :]+(\d{3})\b/i.exec(raw)?.[1];
+  const branchProtectionPlan = status === "403"
+    && /^(?:HTTP 403:\s*)?Upgrade to GitHub Pro or make this repository public\b/i.test(line);
   const transport = `${detail?.code ?? ""}\n${raw}`;
   return {
-    detail, line, installationFailure, unknownSwitch,
+    detail, line, installationFailure, unknownSwitch, branchProtectionPlan,
     missingCli: detail?.code === "ENOENT",
     appRefused: error instanceof ForgeAppWriteRefused && !installationFailure,
     certificateFailure: /failed to verify certificate|certificate verify failed|x509:/i.test(raw),
@@ -39,7 +43,7 @@ function readFailureEvidence(error: unknown) {
     rateLimited: status === "429" || /rate.?limit|secondary rate|abuse detection/i.test(raw),
     proxyFailure: /proxy|connect tunnel|connect response|http connect/i.test(raw)
       && /proxy authentication required|407|unexpected eof|connection closed/i.test(raw),
-    unauthenticated: status === "401" || status === "403" || (!status && (detail?.code === 4
+    unauthenticated: status === "401" || (status === "403" && !branchProtectionPlan) || (!status && (detail?.code === 4
       || /authentication|bad credentials|not logged|not signed|gh auth login|requires? auth|resource not accessible/i.test(raw))),
     plainNotFound: !status && /not found/i.test(raw),
     invalidResponse: error instanceof SyntaxError || /parsable|parse|malformed|invalid.*(?:json|response)|unexpected.*(?:json|token)|returned no /i.test(raw),
@@ -57,7 +61,7 @@ function mergeReadIsTransient(evidence: ReadFailureEvidence): boolean {
   // A secondary rate limit can use HTTP 403. Keep the established outage
   // cases eligible and refuse explicit read errors ahead of generic transport text.
   if (evidence.timedOut || evidence.rateLimited) return true;
-  if (evidence.proxyFailure || evidence.unauthenticated || evidence.plainNotFound || evidence.invalidResponse) return false;
+  if (evidence.proxyFailure || evidence.unauthenticated || evidence.branchProtectionPlan || evidence.plainNotFound || evidence.invalidResponse) return false;
   return evidence.transientTransport;
 }
 
@@ -98,6 +102,8 @@ function classifyGithubReadFailure(evidence: ReadFailureEvidence) {
   }
   if (evidence.rateLimited) return failure("rate-limited", "GitHub read rate limited");
   if (evidence.proxyFailure) return failure("network", "GitHub network request failed");
+  if (evidence.branchProtectionPlan) return failure("branch-protection-plan", BRANCH_PROTECTION_PLAN_REASON,
+    "Upgrade to GitHub Pro or make the repository public to enable branch protection");
   if (evidence.unauthenticated) return failure("unauthenticated", "GitHub read authentication failed");
   if (evidence.plainNotFound) return failure("not-found", "GitHub read not found");
   if (evidence.invalidResponse) return failure("invalid-response", "GitHub read invalid response");
@@ -125,6 +131,7 @@ export function githubReadDiagnostic(error: unknown): { cause: ReadFailureCause;
   const messages: Record<Exclude<ReadFailureCause, "command-error">, string> = {
     "gh-not-found": "GitHub CLI (gh) not found on PATH. Install gh or add it to the Viewer service PATH.",
     "unauthenticated": "GitHub authentication failed. Run `gh auth login` with the Viewer's GH_CONFIG_DIR or check the configured GitHub App credentials.",
+    "branch-protection-plan": `${BRANCH_PROTECTION_PLAN_REASON}. GitHub requires a plan with private repository branch protection.`,
     dns: "GitHub DNS lookup failed. Check DNS and proxy settings, then retry.",
     certificate: "GitHub TLS certificate verification failed. Check the system trust store and proxy certificate configuration, then retry.",
     network: "GitHub network request failed. Check connectivity, DNS and proxy settings, then retry.",

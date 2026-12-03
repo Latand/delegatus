@@ -153,6 +153,7 @@ import { useSeatParallelBusy } from "./orchestrator/useSeatParallelBusy";
 import { useRetiredOrchestrator } from "./orchestrator/RetiredOrchestratorBanner";
 import { publishSeatDeputy, useSeatProjectFor } from "./orchestrator/seatDeputies";
 import { parseSeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { seatKey } from "@/lib/seatWords";
 import {
   getServerVoiceComposerHostMounted,
   getServerVoiceSlot,
@@ -2396,9 +2397,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       attachments.settleDelivered(draft.images, draft.files);
       if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
       else if (chipProject) settleTaskChips(chipProject, draft.chips);
-      setStatus({ kind: "ok", text: t("composer.parallelSentDirectly") });
+      setStatus({ kind: "ok", text: t(seatKey(file.project, "composer.parallelSentDirectly")) });
     }
-  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, t]);
+  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, file.project, t]);
   const [payloadStorageError, setPayloadStorageError] = useState<string | null>(null);
   const payloadOwner = useRef(cardId);
   const settlingPayloads = useRef(new Set<string>());
@@ -3615,7 +3616,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The dead row's Send cell is no longer a blanket refusal, so its verdict is
      read like every other surface's: enabled for a conversation the send path
      can raise, and disabled with the reason for one it cannot. */
-  const effectiveSendBlockedReason = (retiredOrchestrator ? t("retiredOrchestrator.sendBlocked") : null)
+  const effectiveSendBlockedReason = (retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked")) : null)
     ?? sendBlockedReason
     ?? (caps.controls.send.state === "disabled" ? t(caps.controls.send.reason) : null)
     ?? (unresolvedOwnership ? t("strip.resolving") : null);
@@ -3623,7 +3624,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       sits in `delivering` for a recipient that cannot answer. */
   const rejectRetiredSend = (outboxId?: string): boolean => {
     if (!retiredRecipient.current) return false;
-    const reason = t("retiredOrchestrator.sendBlocked");
+    const reason = t(seatKey(file.project, "retiredOrchestrator.sendBlocked"));
     setStatus({ kind: "err", text: reason });
     if (outboxId && readOutbox(cardId).find(entry => entry.id === outboxId)?.state !== "delivered") {
       updateOutbox(cardId, outboxId, { state: "failed", settledAt: nowMs(), error: reason });
@@ -5675,14 +5676,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      never disagree about what the conversation is doing. Desktop passes no slot
      and keeps its plain send. */
   const phoneState = chatState(file);
-  /* Respawn answers to the HOST, not to the turn (#1487). A host stopped after
-     its turn settled is not a killed conversation — the bar reads «done» — but
-     it is still a conversation with nobody to send to, and its way back is the
-     same resume. */
-  const hostGone = file.proc === "killed";
   const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
   const slotKind = composerSlotKind({
-    killed: hostGone,
     offline: runtimeOffline && !contextOffline,
     working: phoneState === "working",
     hasDraft: composerHasDraft,
@@ -5714,47 +5709,19 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
   };
 
-  /* Respawn, the killed conversation's way back (§4.2). The conversation menu
-     leaves it here deliberately: with no agent there is nothing to send to, so
-     the send slot IS the recovery. Same durable `resume` the dead-host banner
-     uses, followed by the snapshot refresh that clears the killed state. */
-  const respawnAgent = async () => {
-    if (slotBusy) return;
-    setSlotBusy(true);
-    setStatus(null);
-    try {
-      const response = await fetch("/api/conversation-host", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "resume", path: file.path }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string };
-        setStatus({ kind: "err", text: body.error ?? t("deadHost.respawnFailed") });
-      } else {
-        await runtimeDependencies.refreshRuntime();
-      }
-    } catch {
-      setStatus({ kind: "err", text: t("deadHost.respawnFailed") });
-    } finally {
-      setSlotBusy(false);
-    }
-  };
-
   const SLOT: Record<ComposerSlotKind, { label: string; text?: string; onAct?: () => void }> = {
     /* `send` keeps the bar's own idle label — the surface decides whether this
        composer sends to an agent or launches one. */
     send: { label: spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent") },
     stop: { label: t("mobile2.composer.stop"), onAct: () => void stopTurn() },
     queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-    respawn: { label: t("mobile2.composer.respawnAria"), text: t("mobile2.composer.respawn"), onAct: () => void respawnAgent() },
   };
 
   /* The placeholder says what happens to what is typed, in the same words the
-     bar's meta line uses (§4.2's state table). */
-  const phonePlaceholder = hostGone
-    ? t(phoneState === "killed" ? "mobile2.composer.placeholderKilled" : "mobile2.composer.placeholderStopped")
-    : runtimeOffline
+     bar's meta line uses (§4.2's state table). A host that has gone keeps the
+     ordinary placeholder: the bar already says «done» or «stopped», and the
+     message is what brings the agent back (operator, 2026-12-01). */
+  const phonePlaceholder = runtimeOffline
       ? t(contextShown ? "composer.context.placeholderOffline" : "mobile2.composer.placeholderOffline")
       : phoneState === "held"
         ? t("mobile2.composer.placeholderHeld")
@@ -6140,7 +6107,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? [{
             id: "ask-in-parallel",
             label: t("composer.askInParallel"),
-            description: t(seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint"),
+            description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
             disabled: busy || voiceSending || sendBlocked,
             onSelect: askInParallel,
           } as const]

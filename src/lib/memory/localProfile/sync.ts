@@ -26,6 +26,10 @@ export type Resolution = "local" | "remote" | "both" | "keep" | "delete";
 const file = () => statePath("state.sqlite");
 const stale = () => new ProfileError("review_changed", 409);
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+function assertTransportSettled(binding: Binding) {
+  // An expired attempt can still have an accepted push awaiting recovery.
+  if (binding.attempt || typeof binding.pendingPush === "object") throw new ProfileError("sync_in_progress", 409);
+}
 async function reviewQueues(binding: Binding) {
   const conflicts: Conflict[] = [];
   const deferred = new Map<string, DeferredImport>();
@@ -163,6 +167,7 @@ async function commit(binding: Binding, database: string | null, revision: numbe
 
 export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
   const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts, changedDeferred, removedDeferred } = await prepare(input);
+  assertTransportSettled(binding);
   if (reviewed !== undefined && reviewed !== review) throw stale();
   if (needsReview && !reviewed) throw new ProfileError("review_required", 409);
   const at = new Date().toISOString(), id = randomUUID();
@@ -173,7 +178,8 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
     const other = input.remote.rules.get(key);
     return !other || row.rule !== other.rule || row.scope !== other.scope || row.why !== other.why;
   });
-  const next: MergedBinding = { ...binding, creator: undefined, plan: undefined, keptBoth, base: input.remote.ref, parent: binding.base === input.remote.ref ? binding.parent : binding.base,
+  const next: MergedBinding = { ...binding, creator: undefined, plan: undefined, keptBoth, base: input.remote.ref,
+    incoming: binding.incoming === input.remote.ref ? null : binding.incoming,
     generation: id, lastMerge: id, conflictCount: plan.conflicts.length, sharedRuleCount: plan.tree.size,
     pendingPush, converged: binding.converged || (!pendingPush && !plan.deferredImports.length && !plan.conflicts.length),
     deferredCount: plan.deferredRows.length, baseDatabase: database, projection: delta.projection, pendingIds: [],
@@ -190,6 +196,7 @@ export async function confirmProfilePush(syncId: string, pushed: string) {
   const store = await bindings();
   if (!store) throw new ProfileError("no_profile", 404);
   const prior = await getBinding();
+  assertTransportSettled(prior);
   await reviewQueues(prior);
   await waitForStateLock("memory.profile.pushed", () => store.boundedPatch(4, tx => {
     const binding = tx.get("binding"), record = tx.get("sync:" + syncId);
@@ -198,7 +205,7 @@ export async function confirmProfilePush(syncId: string, pushed: string) {
     if (record.operation !== "apply") throw stale();
     if (record.pushed === pushed) return;
     if (binding.generation !== prior.generation || record.pushed || binding.lastMerge !== syncId || binding.base !== record.fetched) throw stale();
-    tx.put({ ...binding, generation: randomUUID(), pendingPush: false, converged: binding.converged || binding.deferredCount === 0, base: pushed, parent: pushed === binding.base ? binding.parent : binding.base });
+    tx.put({ ...binding, generation: randomUUID(), pendingPush: false, converged: binding.converged || binding.deferredCount === 0, base: pushed });
     tx.put({ ...record, pushed });
   }), { subject: collection });
 }
@@ -226,6 +233,7 @@ export async function profileConflicts() {
 
 export async function resolveProfileConflict(id: string, choice: Resolution, review: string) {
   const binding = await getBinding();
+  assertTransportSettled(binding);
   const database = databaseFileIdentity(file()), revision = memoryRevision();
   const { conflicts: queue } = await reviewQueues(binding);
   const open = queue.find(row => row.id === id);

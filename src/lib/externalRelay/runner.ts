@@ -1,5 +1,6 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
+import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
@@ -317,7 +318,8 @@ export async function runClaimedRequest(
   };
   const rawRequest = raw as Record<string, unknown>;
   const targetId = request?.target_id ?? rawRequest.target_id;
-  const codeMatch = verified && !recovery && deadline.fallback !== "past" ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
+  const codeMatch = verified && !verified.button_choice && !recovery && deadline.fallback !== "past"
+    ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
   const dmTrigger = request && !codeMatch && !recovery ? dmTaskTrigger(request) : null;
   const recorder = codeMatch ? null : answerRecorder({
     requestId,
@@ -360,7 +362,7 @@ export async function runClaimedRequest(
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
-  let answerRoute: "owner-handoff" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
+  let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
   const outcomeLabel = (value: ExternalRelayCompletion) => value.outcome !== "answered" ? `${value.outcome}:${value.reason}`
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
@@ -862,6 +864,17 @@ export async function runClaimedRequest(
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
       if (!answer || !leaseHeld()) return await finish(declined(leaseId, "busy"));
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
+    }
+    // The owner's reply to «which project?» hands the earlier request over
+    // itself, before any agent or intent probe reads the message.
+    if (!recovery && openProjectQuestion(relay, request)) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
+      if (answer) {
+        answerRoute = "owner-project";
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt, answer });
+      }
     }
     // The member limit (§B.8): a member past it is declined, and the service's
     // fallback setting decides whether its own agent answers instead.

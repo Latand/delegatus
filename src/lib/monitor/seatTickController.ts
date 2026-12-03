@@ -1550,6 +1550,8 @@ async function runSeatTickCheckWithJournal(
       work.source("liveness", () => target.liveness(...args), []);
     if (key === "workerAsks" && target.workerAsks) return (...args: Parameters<NonNullable<SeatTickSources["workerAsks"]>>) =>
       work.source("workerAsks", () => target.workerAsks!(...args), null);
+    if (key === "capacityGovernor" && target.capacityGovernor) return (...args: Parameters<NonNullable<SeatTickSources["capacityGovernor"]>>) =>
+      work.source("capacityGovernor", () => target.capacityGovernor!(...args), undefined);
     if (key === "recordRuleReports" && target.recordRuleReports) return (project: string, at: string) =>
       work.source("recordRuleReports", () => target.recordRuleReports!(project, at), undefined);
     if (key === "prepareRead" && target.prepareRead) return async () => {
@@ -1802,8 +1804,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     }) };
   const text = payload.text;
   if (renderedVerdict.kind === "wake") {
+    renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
-      renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
       renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true,
         after: seatTickCatchUpItemCursor(payload.items.at(-1)!) };
     }
@@ -2436,7 +2438,13 @@ async function check(
      the gather pages from and starts the hourly bound, and a rotation means
      taking the payload back out of the queue the row carried it across the
      rotation for. */
-  if (legatus && sources.seatFor(canonical).active?.conversationId) {
+  const governorSeat = legatus ? sources.seatFor(canonical).active : null;
+  if (governorSeat?.conversationId) {
+    try { await sources.capacityGovernor?.(canonical, governorSeat.conversationId, governorSeat.seatEpoch); }
+    catch (error) {
+      assertSeatTickWork();
+      console.error("[seat tick] capacity governor deferred", redactMonitorText(error instanceof Error ? error.message : "unknown error"));
+    }
     await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
   }
   const opening = sources.now();

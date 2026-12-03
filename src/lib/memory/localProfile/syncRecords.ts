@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ProfileError, profileName, projectKey, ruleId, validProfileRule, type ProfileRule } from "./format";
 import type { Conflict, DeferredImport } from "./merge";
+import { storedRemoteUrl } from "./remote";
 import { objectId, profileId } from "./repository";
 import type { Binding, SyncRecord } from "./service";
 
@@ -18,38 +19,57 @@ function keyedMap<T>(keys: RegExp, values: z.ZodType<T>) {
 const holds = keyedMap(ruleId, z.enum(["privacy_hint", "unsupported_scope"]));
 const acknowledgements = keyedMap(ruleId, z.string().regex(/^[a-f0-9]{64}$/u));
 const database = z.string().nullable();
+const origin = z.enum(["owner", "bind", "curator", "quiet", "interval"]);
 const outcome = z.strictObject({
-  at: date, outcome: z.enum(["synced", "conflicts", "failed"]), detail: z.string().optional(),
+  at: date, outcome: z.enum(["synced", "conflicts", "failed"]), detail: z.string().optional(), origin: origin.optional(),
 });
 const plan = z.strictObject({ ruleCount: count, holds });
 const projection = plan.extend({
   revision: z.int().min(-1), projectCounts: keyedMap(projectKey, count), manifestBlob: ref.nullable(),
 });
 
-const localBinding = z.strictObject({
+const localStorage = z.strictObject({ kind: z.literal("local") });
+const remoteStorage = z.strictObject({
+  kind: z.literal("remote"), visibility: z.enum(["unchecked", "private-verified", "owner-confirmed"]), confirmedAt: date.optional(),
+  url: z.string().refine(url => {
+    try { return storedRemoteUrl(url) === url; }
+    catch { return false; }
+  }),
+});
+const transportMetadata = {
+  deliveredLocal: ref.optional(), incoming: ref.nullable().optional(), lastStart: count.optional(),
+  observed: z.strictObject({ revision: count, at: count }).optional(),
+};
+const bindingFields = z.strictObject({
   kind: z.literal("binding"), profileId: z.string().regex(profileId), name: z.string().refine(profileName),
-  language: z.enum(["uk", "en"]), storage: z.strictObject({ kind: z.literal("local") }),
+  language: z.enum(["uk", "en"]),
   generation: z.string().min(1), base: ref.nullable(), parent: ref.nullable(), commitCount: count,
   creator: z.strictObject({ pid: count, expiresAt: count }).optional(), plan: plan.optional(),
   baseDatabase: database.optional(), pendingIds: ids.optional(), acknowledgements: acknowledgements.optional(),
   excluded: ids, heldBack: ids, autoApply: z.literal(false), folderMap: keyedMap(projectKey, project),
   lastSync: outcome.nullable(), projection,
 });
+const localBinding = bindingFields.extend({ storage: localStorage, localHead: ref.nullable().optional() })
+  .refine(row => (row.localHead === undefined || row.localHead === row.base) && (row.base === null
+    ? row.parent === null && row.commitCount === 0 && (row.lastSync === null || row.lastSync.outcome === "failed")
+    : row.creator === undefined && row.plan === undefined && row.commitCount > 0 && row.lastSync?.outcome !== "conflicts"))
+  .transform(row => ({ ...row, localHead: row.localHead ?? row.base }));
+const remoteBinding = bindingFields.extend({
+  ...transportMetadata, storage: remoteStorage, localHead: ref, creator: z.undefined().optional(), plan: z.undefined().optional(),
+  pendingPush: z.strictObject({ head: ref, local: ref }).optional(),
+  attempt: z.strictObject({ id: z.string().min(1), deadline: count, origin }).optional(),
+}).refine(row => row.lastSync?.outcome !== "conflicts" && row.commitCount > 0);
 // Before the first apply, S1 can save a creation claim, a plan or a retry.
 // Every apply writes the complete merged shape in the same transaction.
-const mergedBinding = localBinding.extend({
+const mergedBinding = bindingFields.extend({
+  ...transportMetadata, storage: z.union([localStorage, remoteStorage]), localHead: ref.nullable().optional(),
   base: ref, baseDatabase: database, pendingIds: ids, acknowledgements, lastSync: outcome,
   lastMerge: z.string().min(1), autoApply: z.boolean(), converged: z.boolean(), pendingPush: z.boolean(),
   conflictCount: count, sharedRuleCount: count, deferredCount: count, keptBoth: keyedMap(ruleId, id),
   creator: z.undefined().optional(), plan: z.undefined().optional(),
-}).refine(row => row.lastSync.outcome === "failed" || row.lastSync.outcome === (row.conflictCount ? "conflicts" : "synced"));
-const binding = z.union([
-  localBinding.refine(row => row.base === null
-    ? row.parent === null && row.commitCount === 0 && (row.lastSync === null || row.lastSync.outcome === "failed")
-    : row.creator === undefined && row.plan === undefined && row.commitCount > 0
-      && row.lastSync !== null && row.lastSync.outcome !== "conflicts"),
-  mergedBinding,
-]);
+}).refine(row => row.lastSync.outcome === "failed" || row.lastSync.outcome === (row.conflictCount ? "conflicts" : "synced"))
+  .transform(row => ({ ...row, localHead: row.localHead ?? null }));
+const binding = z.union([localBinding, remoteBinding, mergedBinding]);
 
 export function conflictReason(local?: ProfileRule | null, remote?: ProfileRule | null): Conflict["reason"] {
   if (!local || !remote) return "removal";

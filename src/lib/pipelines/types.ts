@@ -1084,7 +1084,7 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
-    cause: "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
+    cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
 

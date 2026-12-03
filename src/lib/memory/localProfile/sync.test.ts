@@ -8,11 +8,11 @@ import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { applyCuration } from "../curation/apply";
 import { claimPass } from "../curation/store";
 import { learnedRulesForLaunchProfile } from "../roleLaunch";
-import { deleteRule, leaveSeatLessons, lessonKnownValuesFile, refreshLessonKnownValues, revertRule, roleMemoryCollection } from "../roleStore";
-import { storedProfileReviewTexts } from "../roleViewSource";
+import { citedRuleForOperator, deleteRule, leaveSeatLessons, lessonKnownValuesFile, refreshLessonKnownValues, revertRule, roleMemoryCollection } from "../roleStore";
+import { ruleWordingHash, storedProfileReviewTexts } from "../roleViewSource";
 import type { ProfileRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
-import { bindings, createProfile, exportProfile, getBinding, profileHistory, profilePanel, setExclusion } from "./service";
+import { bindings, createProfile, exportProfile, getBinding, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
 import { applyProfileMerge, confirmProfilePush, previewProfileMerge, profileConflicts, resolveProfileConflict } from "./sync";
 
 const ref = (n: number) => n.toString(16).padStart(40, "0");
@@ -73,6 +73,23 @@ test("opening and previewing a local-only profile preserves its binding", () => 
   expect((await previewProfileMerge({ base, remote: base })).tree).toEqual(base.rules);
   expect(await getBinding()).toEqual(binding);
   expect(store.revision()).toBe(revision);
+}));
+
+test.each([false, true])("a merged base leaves local Git history readable, legacy binding %p", legacy => inProfileInstall(async () => {
+  const base = await start();
+  const originalHistory = await profileHistory(null);
+  const remote = snapshot(ref(2), { ...original, rule: remoteText });
+  const { record } = await reviewed(base, remote);
+  const pushed = ref(3);
+  await confirmProfilePush(record.id, pushed);
+  const readHistory = async () => {
+    expect((await getBinding()).base).toBe(pushed);
+    expect(await profileHistory(null)).toEqual(originalHistory);
+    expect((await (await exportProfile()).arrayBuffer()).byteLength).toBeGreaterThan(0);
+    await expect(recordChanges()).rejects.toThrow("shared_sync_required");
+  };
+  if (legacy) await withDamagedRow("binding", "$.localHead", undefined, readHistory);
+  else await readHistory();
 }));
 
 test("a local binding with an unrecognized merge field stops before planning", () => inProfileInstall(async () => {
@@ -473,6 +490,8 @@ test("sync history preserves placement, known values and the first launch block"
   expect(scope().history.at(-1)).toMatchObject({ by: "profile", pass: record.id, created: [added.id],
     prior: [{ id: original.id, version: stored().versions!.at(-1) }], before: [original.id] });
   expect(await learnedRulesForLaunchProfile(launch, attempt)).toBe(first);
+  expect(citedRuleForOperator(original.id)?.text).toBe(edited.rule);
+  expect(citedRuleForOperator(original.id, ruleWordingHash(original.rule))?.text).toBe(original.rule);
   const values = fs.readFileSync(lessonKnownValuesFile(), "utf8").split("\n");
   for (const row of [original, edited, added]) for (const value of [row.rule, row.why]) expect(values).toContain(value);
 }));

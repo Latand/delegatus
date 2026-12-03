@@ -4,11 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
-import { provisioningReadyFrames } from "./verify-provisioning-release.mjs";
 
 import {
   BUILT_SERVER_DIR,
@@ -152,23 +150,20 @@ test("runtime probes preserve their signal namespace boundary without inheriting
   }
 });
 
-test("the packaged and built Viewer checks retain the baseline worker frame across noisy lanes", () => {
-  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
-  const log = collector(child as unknown as ChildProcess, "server");
-  const frames = provisioningReadyFrames(child);
-  const prefix = "[flow pipeline provisioning] ";
-  child.stdout.write(prefix + '{"pipelineId":"baseline","phase":"step"}\n');
-  child.stderr.write(prefix + '{"pipelineId":"later","phase":"toolchain-ready"}\n');
-  expect(frames.has("baseline")).toBe(false);
-  child.stdout.write(prefix + '{"pipelineId":"baseline","phase":"toolchain-');
-  child.stderr.write("unrelated diagnostic\n");
-  child.stdout.write('ready"}\n');
-  child.stdout.end(("x".repeat(4000) + "\n").repeat(60));
-  child.stderr.end();
-  expect(log()).toHaveLength(40);
+test("the output collector keeps a short failure tail yet still finds a frame printed before the tail", () => {
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }) as unknown as ChildProcess;
+  const log = collector(child, "server");
+  child.stdout!.emit("data", '{"pipelineId":"baseline","phase":"toolchain-ready"}\n');
+  // Two later lanes print far more than the 40-line tail holds.
+  for (let lane = 0; lane < 2; lane++) {
+    child.stdout!.emit("data", Array.from({ length: 60 }, (_, index) => `lane ${lane} flow ${index}`).join("\n") + "\n");
+  }
+  expect(log().length).toBe(40);
   expect(log().some(line => line.includes("baseline"))).toBe(false);
-  expect(frames.has("baseline")).toBe(true);
-  expect(frames.has("unseen")).toBe(false);
+  expect(log.search().some(line => line.includes('"pipelineId":"baseline"') && line.includes('"phase":"toolchain-ready"'))).toBe(true);
+  // The searched window is byte-bounded, so a flood cannot grow it without limit.
+  child.stdout!.emit("data", "x".repeat(300_000));
+  expect(log.search().join("\n").length).toBeLessThanOrEqual(128_000);
 });
 
 test("provisioning release tracing runs only for a completed App Router build", () => {

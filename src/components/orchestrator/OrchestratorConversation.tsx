@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
+import { seatRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
 
 import { ConversationRoleScope } from "../brand/RoleAvatar";
@@ -11,7 +12,6 @@ import { ProcessStatusControls } from "../TaskHeader";
 import { AgentControlStrip } from "../AgentControlStrip";
 import { LogFeed } from "../LogFeed";
 import { ToolDisclosurePolicy } from "../feed/toolDisclosure";
-import { DeadHostBanner } from "../runtime/DeadHostBanner";
 import { ConversationComposer } from "../ConversationComposer";
 import { useAgentCapabilities } from "../useAgentCapabilities";
 
@@ -51,14 +51,14 @@ export function OrchestratorConversation({ file, projectName, hostControls = tru
   return (
     <HintScope id={file.conversationId ?? file.path}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-orchestrator-conversation={file.conversationId ?? file.path}>
-        {deadHost ? <DeadHostBanner file={file} /> : null}
         {/* The one row here that gives room up to a growing draft, named so the
             kanban seat can hold it at its minimum and grow past it (#1734). */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-composer-yields="">
           {transcriptSlot ?? (
             <ToolDisclosurePolicy value="collapsed">
-              {/* The seat's answers wear the orchestrator's headset (docs/design/role-avatars.md). */}
-              <ConversationRoleScope value="orchestrator">
+              {/* The seat's answers wear its holder's costume: the orchestrator's
+                  headset, Legatus's helmet on Legatus's seat (docs/design/role-avatars.md). */}
+              <ConversationRoleScope value={seatRole(file.project)}>
               <LogFeed
                 file={file}
                 showSvc={false}

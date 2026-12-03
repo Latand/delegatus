@@ -363,7 +363,7 @@ export const requestSchema = z.preprocess((raw, context) => {
   const { input } = request;
   const { requester } = input;
   const choice = request.button_choice;
-  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES)
+  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES) || !request.features.includes("requester_context")
     || request.chat?.type !== "private" || request.chat.key !== choice.chat_key
     || requester?.key !== choice.sender_key || requester.is_anonymous_admin || !requesterTrigger(input)))
     context.addIssue({ code: "custom", path: ["button_choice"], message: "invalid private-chat button choice" });

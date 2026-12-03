@@ -30,6 +30,10 @@ export interface FileConfirmationView {
   messageIds?: number[];
 }
 
+export function permitsRepeatSend(kind: FileConfirmationView["kind"], reasons: DocumentWarning[]): boolean {
+  return kind === "document" && reasons.some(reason => reason.code === "document_secret");
+}
+
 type Locale = "en" | "uk";
 /* Counts one to three read as words; a larger count is a figure. */
 const COUNT_WORDS = {
@@ -62,6 +66,8 @@ export function typesetFileConfirmation(text: string, locale: Locale): string {
 export const fileConfirmationText = {
   en: {
     refuse: "Don't send", approve: "Send once anyway", sending: "Sending…", declining: "Declining…",
+    approveRepeat: "Send and allow repeats",
+    repeatScope: "This bot may send this exact file to this destination again with the same options, even after the link expires.",
     loading: "Loading confirmation…",
     requestedPath: "Requested path", resolvedPath: "Resolved file", size: "Size", bytes: "bytes", chat: "Chat", chatId: "Chat id", topic: "Topic",
     replyTo: "Reply to message", caption: "Caption", format: "Caption format", plain: "Plain text", html: "HTML", silent: "Silent delivery", yes: "Yes", no: "No",
@@ -100,6 +106,8 @@ export const fileConfirmationText = {
   },
   uk: {
     refuse: "Не надсилати", approve: "Усе одно надіслати один раз", sending: "Надсилання…", declining: "Скасування…",
+    approveRepeat: "Надіслати й дозволити повтори",
+    repeatScope: "Цей бот зможе повторно надіслати цей самий файл до цього чату з тими самими параметрами навіть після закінчення терміну дії посилання.",
     loading: "Завантаження підтвердження…",
     requestedPath: "Запитаний шлях", resolvedPath: "Фактичний файл", size: "Розмір", bytes: "байт", chat: "Чат", chatId: "Ідентифікатор чату", topic: "Тема",
     replyTo: "Відповідь на повідомлення", caption: "Підпис", format: "Формат підпису", plain: "Звичайний текст", html: "HTML", silent: "Без сповіщення", yes: "Так", no: "Ні",

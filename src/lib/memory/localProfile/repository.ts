@@ -21,8 +21,7 @@ export interface CommitInfo extends CommitCounts { machine: string }
 
 export class ProfileRepository {
   readonly directory: string;
-  private readonly deadline = Date.now() + 60_000;
-  constructor(id: string) {
+  constructor(id: string, private readonly deadline = Date.now() + 60_000) {
     if (!profileId.test(id)) throw new ProfileError("invalid_binding", 500);
     this.directory = statePath("profiles", id + ".git");
   }
@@ -51,20 +50,21 @@ export class ProfileRepository {
     await this.git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template="], "", directory);
   }
 
+  head() { return this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]); }
+
   /** SQLite records the commit and its parent before moving the ref. A later
       reader can finish this exact move after a process exit. A stale reader
       cannot move a newer head backwards. */
   async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null) {
     if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
-    const current = () => this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]);
-    const head = await current();
+    const head = await this.head();
     if (head === base) return;
     if (head !== (parent ?? "")) return head;
     try {
       const pack = acceptedPack();
       if (pack) await this.git(["unpack-objects"], pack);
       await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]);
-    } catch (error) { if (await current() !== base) throw error; }
+    } catch (error) { if (await this.head() !== base) throw error; }
   }
 
   /** Reapply the restored projection as a descendant. Its tree is already in
