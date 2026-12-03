@@ -1,6 +1,5 @@
 "use client";
 
-import { takeNewAgentRequest, useNewAgentRequest } from "./legatus/newAgentRequest";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
@@ -39,7 +38,7 @@ import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator
 import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
-import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
+import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
 import { useOrchestratorIncumbent } from "./orchestrator/useOrchestratorIncumbent";
@@ -1339,9 +1338,6 @@ function ProjectDashboardView({
     });
   }, [isMobile, project]);
 
-  /* randomUUID needs a secure context; LAN http access gets the fallback. */
-  const newDraftId = () =>
-    typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   /* The «+ Agent» flow: a draft conversation lands on the scheme as a full
      pane and the camera glides to it — engine, directory and the first prompt
      are picked right inside that pane. */
@@ -1353,13 +1349,6 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The sidebar's «New agent» lands here as the board's own new draft. */
-  const newAgentNonce = useNewAgentRequest();
-  useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
-    if (loaded && takeNewAgentRequest()) addDraft();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
-  }, [newAgentNonce, loaded]);
 
   /* Band-local «+ Agent» (#1586): the draft carries its band so the band layout
      seats it after the band's last member, and the launch request carries the

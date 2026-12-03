@@ -1040,6 +1040,19 @@
 .kb .aw-reader > .reader-slot[data-incoming], .kb .agent-window-layer[data-agent-window-pending] { visibility: hidden; }
 .kb .aw-reader .reader-host, .kb .reader-park .reader-host { max-width: none; height: 100%; }
 .kb .agent-window .reader.conv, .kb .reader-park .reader.conv, .kb .reader-screen .reader.conv { max-height: none; height: 100%; border: 0; border-radius: 0; }
+/* «New agent» of the sidebar (newAgent/NewAgentHost.tsx): the question before
+   its agent exists. There is no list beside it, and the form is as tall as the
+   composer at the window's foot. From Send the first message stands where the
+   reader's feed draws it, so the conversation takes over without a move. */
+.kb .agent-window[data-alone] { grid-template-columns: minmax(0, 1fr); }
+.kb .reader.conv.new-agent > .reader-slot { display: flex; flex: none; margin-top: auto; }
+.kb .reader.conv.new-agent[data-sent] > .reader-slot { flex: 1 1 auto; min-height: 0; margin-top: 0; }
+.kb .reader.conv.new-agent .reader-host { height: auto; flex-direction: column; }
+.kb .reader.conv.new-agent [data-draft-pane="opening"] { min-height: 0; }
+.kb .reader.conv.new-agent [data-draft-pane="opening"] .draft-window { flex: 1 1 auto; height: auto; padding: 0; border: 0; border-radius: 0; background: transparent; }
+[data-new-agent-screen] .reader-slot, [data-new-agent-screen] .reader-slot > .reader-host { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+/* From Send the microphone and the file button fade as far as Send does. */
+:is(.new-agent, [data-new-agent-screen]) [data-draft-form] .composer-ghost:disabled { opacity: 0.4; pointer-events: none; }
 /* On the phone a relay chat's conversation (RelayChats.tsx) opens full screen,
    the agent window's reader with no list beside it. */
 .kb .reader-screen { position: fixed; inset: 0; z-index: 64; display: flex; background: var(--surface-card); }

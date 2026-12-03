@@ -25,12 +25,15 @@ import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceB
 import { projectDisplayName, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { syncOperatorLocale, useLocale } from "@/lib/i18n";
 import type { AttentionNotice } from "@/lib/attention/types";
 import type { FileEntry } from "@/lib/types";
 
 import { advanceAttentionCycle, attentionExpiries, attentionId, type AttentionItem } from "./attention";
 import { AttentionHost } from "./attention/AttentionHost";
+import { useAgentWindowGeometry } from "./kanban/agentWindowGeometry";
+import { NewAgentHost, type NewAgentHandle } from "./newAgent/NewAgentHost";
 import { openOperatorDecisions } from "./decisions/decisionSurface";
 import { PrototypeReviewHost } from "./prototypeReview/PrototypeReviewHost";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";
@@ -49,7 +52,6 @@ import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, 
 import { LegatusNeedsSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
-import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
 import { LEGATUS_IDLE_POLL_MS, LEGATUS_POLL_MS, useLegatusScreen } from "./legatus/useLegatusScreen";
 import { requestLegatusNeeds } from "./decisions/decisionSurface";
@@ -92,7 +94,7 @@ import { BarIslandProvider, BarNeedsFilterProvider, BoardPaneProvider, type BarN
 import { GlobalSearch, transcriptFocusHash } from "./search/GlobalSearch";
 import { ProjectDashboard, queueColumnOpen } from "./ProjectDashboard";
 import { TaskToastHost } from "./tasks/taskToast";
-import { buildProjectSummaries, isChildConversation, OVERVIEW, projectKey, railProjectOrder } from "./projectModel";
+import { buildProjectSummaries, isChildConversation, OVERVIEW, projectDraftWorkingDirectory, projectKey, railProjectOrder } from "./projectModel";
 import { workingAgentCounts } from "./workingAgents";
 import { ProjectRail, RAIL_HIDDEN_STORAGE_KEY } from "./ProjectRail";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
@@ -1158,10 +1160,11 @@ function ViewerApp() {
   const needsYouByProject = useMemo(() => needsYouCounts(needsYou), [needsYou]);
   /* The panel's and the sheet's sections follow the rail's project order, the
      rail's own summaries over the same inputs the rail is handed. */
-  const railOrder = useMemo(
-    () => railProjectOrder(buildProjectSummaries(files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject, workingAgentCounts(files, clock)), crownedProjects, archivedProjects),
-    [files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject, crownedProjects, archivedProjects],
+  const railSummaries = useMemo(
+    () => buildProjectSummaries(files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject, workingAgentCounts(files, clock)),
+    [files, clock, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouByProject],
   );
+  const railOrder = useMemo(() => railProjectOrder(railSummaries, crownedProjects, archivedProjects), [railSummaries, crownedProjects, archivedProjects]);
   /* The sidebar's system group (docs/design/legatus/build-plan.md, slice 4):
      Legatus, with the forms waiting across projects, the orchestrators working
      on every machine and its own tick's dot, and New agent. One read of the
@@ -1174,14 +1177,33 @@ function ViewerApp() {
     const byPath = new Map(allFiles.map((file) => [file.path, file]));
     return (legatus.read?.orchestrators ?? []).filter((card) => orchestratorCardState(card, card.path ? byPath.get(card.path) ?? null : null) === "working").length;
   }, [legatus.read, allFiles]);
-  /* New agent: today's board launch, on the project on screen or else the
-     first of the rail's projects, until its own launch window lands. */
-  const newAgent = useCallback(() => {
-    const target = project !== OVERVIEW ? project : railOrder[0];
-    if (!target) return;
-    requestNewAgent();
-    selectProject(target);
-  }, [project, railOrder, selectProject]);
+  /* New agent: a window over whatever is on screen, with one question field
+     and the project the agent starts in (docs/design/new-agent-window). It
+     offers the rail's live projects of the chosen workspace, in its order. */
+  const newAgentRef = useRef<NewAgentHandle>(null);
+  const newAgent = useCallback(() => newAgentRef.current?.open(), []);
+  const railNames = useMemo(() => new Map(railSummaries.map((summary) => [summary.project, summary.displayName])), [railSummaries]);
+  const newAgentProjectName = useCallback((key: string) => railNames.get(key) ?? projectDisplayName(key), [railNames]);
+  const newAgentProjects = useMemo(() => {
+    const scope = workspaceScope(teamWorkspaces, currentWorkspace);
+    return railOrder
+      .filter((key) => !archivedProjects.has(key) && !isLegatusProject(key) && (!scope || scope.has(key)))
+      .map((key) => ({ project: key, name: newAgentProjectName(key) }));
+  }, [railOrder, archivedProjects, teamWorkspaces, currentWorkspace, newAgentProjectName]);
+  /* The folder a draft on that project's own board starts in. */
+  const newAgentFolder = useCallback((key: string) => projectDraftWorkingDirectory(allFiles, key, projectCatalog, undefined, [
+    ...pipelines.filter((pipeline) => pipeline.project === key).map((pipeline) => pipeline.repoDir),
+    ...workflows.filter((workflow) => workflow.project === key).map((workflow) => workflow.repoDir),
+    ...(projectCwds[key] ? [projectCwds[key]] : []),
+  ], ""), [allFiles, projectCatalog, pipelines, workflows, projectCwds]);
+  /* The launched conversation's screen takes the question's entry over: the ‹
+     owed by the question is what the push replaces. */
+  const openLaunchedOnPhone = useCallback((file: FileEntry) => {
+    mobileNav.back();
+    if (phoneRef.current.project !== OVERVIEW) applyProject(projectKey(file));
+    openOverOverview(file);
+  }, [mobileNav, applyProject, openOverOverview]);
+  const newAgentScreen = isMobile && phoneTopKey === "new-agent";
   const legatusShown = legatusOpen && project === OVERVIEW;
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
@@ -1199,6 +1221,7 @@ function ViewerApp() {
     return () => window.clearTimeout(timer);
   }, [files, clock]);
   const mainRef = useRef<HTMLElement | null>(null);
+  useAgentWindowGeometry(mainRef);
 
   useEffect(() => {
     document.title = waitingCount ? `(${waitingCount}) ${PRODUCT_NAME}` : PRODUCT_NAME;
@@ -1830,7 +1853,7 @@ function ViewerApp() {
             </div>
           );
         }}>
-        {relayIdOfChatsProject(project) && !liftedProject ? (
+        {newAgentScreen ? null : relayIdOfChatsProject(project) && !liftedProject ? (
           <RelayChatsView relayId={relayIdOfChatsProject(project)!} payload={relayChats} mobileShell={mobileShell} />
         ) : project === OVERVIEW && !liftedProject && legatusOpen ? (
           <LegatusScreen
@@ -1910,6 +1933,18 @@ function ViewerApp() {
         </BarIslandProvider>
         </BarNeedsFilterProvider>
         </BoardPaneProvider>
+        <NewAgentHost
+          ref={newAgentRef}
+          files={allFiles}
+          projects={newAgentProjects}
+          projectName={newAgentProjectName}
+          projectFolder={newAgentFolder}
+          now={clock}
+          phone={isMobile}
+          phoneScreen={newAgentScreen}
+          mobileShell={mobileShell}
+          onPhoneLaunched={openLaunchedOnPhone}
+        />
         <StateWritesAlert storage={systemHealth.storage} />
         {/* A pasted link still looking for its conversation says so. It is a strip in
             the column's flow under the board, as the storage alert is, so the board

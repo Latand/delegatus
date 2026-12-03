@@ -1,6 +1,7 @@
 # «Новий агент» in the sidebar: a window with one question field
 
-Screens for the operator's choice. No product code changes. The press on «Новий
+Screens for the operator's choice, as they stood before the build (`../README.md`
+says what was built). No product code changes. The press on «Новий
 агент» opens the window that shows several agents at once; it holds one
 question field, the agent starts in it, and the conversation goes on there.
 «Новий агент» on a project's board stays as it is.

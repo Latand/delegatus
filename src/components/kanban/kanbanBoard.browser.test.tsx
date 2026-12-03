@@ -36095,6 +36095,232 @@ describe("creating a new agent: the composer alone, and the conversation after S
   }, 3_600_000);
 });
 
+describe("New agent of the sidebar: one window with one question field", () => {
+  /*
+   * docs/design/new-agent-window, variant 2 with the home folder as the default. The real Viewer over
+   * `?scenario=new-agent&rail=few`, opened on the Overview and walked from the sidebar's row (the phone's project
+   * sheet): the question, the project list, text kept over a close, the launch with nothing picked, its answer in
+   * the same window, the closed window, a second press while the agent works, and the board the card landed on;
+   * then a launch with a project picked, and a refused one. The launch is the fixture's own: no agent starts.
+   *
+   *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 LLV_EVIDENCE_DIR=<dir> \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "New agent of the sidebar"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/new-agent-window/`, with what was measured in `readings.json` beside them.
+   * `NEW_AGENT_WINDOW_ONLY` keeps the runs whose name holds it, as in `desktop-1440-light-uk`.
+   */
+  const ONLY = process.env.NEW_AGENT_WINDOW_ONLY?.trim() ?? "";
+  const VIEWS = [
+    { name: "desktop-1440", width: 1440, height: 900, phone: false },
+    { name: "desktop-820", width: 820, height: 900, phone: false },
+    { name: "phone-390", width: 390, height: 844, phone: true },
+  ] as const;
+  const QUESTION = { en: "Why does the booking form lose its confirmation mail?\nIt started last week.", uk: "Чому форма запису губить лист із підтвердженням?\nПочалося минулого тижня." } as const;
+  const LONG = "northwind-customer-data-platform-migration";
+
+  browserTest("from the press to the card, at three sizes, in both themes and languages", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "new-agent-window");
+    fs.mkdirSync(out, { recursive: true });
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "naw-"));
+    const server = await serveEvidenceFixture(work);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const view of VIEWS) for (const scheme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) {
+        const run = `${view.name}-${scheme}-${lang}`;
+        if (ONLY && !run.includes(ONLY)) continue;
+        const title = QUESTION[lang].split("\n")[0]!;
+        const open = async (query = "") => {
+          const opened = await openFixture(browser, `${server.base}?scenario=new-agent&rail=few&railview=overview${query}`, { width: view.width, height: view.height }, scheme, lang, "reduce", view.phone);
+          const { page } = opened;
+          await page.locator(view.phone ? "[data-mobile2-title]" : "[data-rail-new-agent]").first().waitFor({ timeout: 30_000 });
+          await page.locator(".card[data-id], [data-phone-card]").first().waitFor({ state: "attached", timeout: 30_000 });
+          await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
+          const surface = page.locator(view.phone ? "[data-new-agent-screen]" : "[data-agent-window-frame]");
+          const field = surface.locator("textarea").first();
+          const press = async () => {
+            if (view.phone) {
+              await page.locator('[data-mobile2-open="projects"]').first().click();
+              await page.locator("[data-mobile2-new-agent]").click();
+            } else await page.locator("[data-rail-new-agent]").click();
+            await field.waitFor({ timeout: 10_000 });
+            await page.waitForTimeout(250);
+          };
+          const close = async () => {
+            if (view.phone) await page.locator("[data-mobile2-back]").first().click();
+            else await page.keyboard.press("Escape");
+            await surface.waitFor({ state: "detached", timeout: 10_000 });
+          };
+          /* What a person could not read or press: text cut or outside the window, a small target, a control over text. */
+          const measure = () => page.evaluate(({ phone }) => {
+            const root = document.querySelector<HTMLElement>(phone ? "[data-new-agent-screen]" : "[data-agent-window-frame]");
+            if (!root) return { cut: ["no window"], small: [] as string[], over: [] as string[], fields: 0, focused: false, list: 0 };
+            const drawn = (element: Element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+            const texts: { text: string; rect: DOMRect }[] = [];
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              const host = node.parentElement!;
+              const text = node.textContent!.trim();
+              if (!text || !drawn(host) || host.closest("textarea, .sr-only, [aria-hidden='true']") || host.closest("[data-log-feed-scroller]")) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const rect = range.getBoundingClientRect();
+              if (rect.width < 1) continue;
+              texts.push({ text, rect });
+            }
+            const ellipsis = (text: string) => [...root.querySelectorAll<HTMLElement>(".truncate, .ch-title, .or-name, .or-card, [data-mobile2-title-text]")].some((element) => element.textContent?.includes(text) && getComputedStyle(element).textOverflow === "ellipsis");
+            const cut = texts.filter(({ text, rect }) => (rect.left < 0 || rect.right > innerWidth + 0.5 || rect.top < 0 || rect.bottom > innerHeight + 0.5) && !ellipsis(text)).map(({ text }) => text);
+            const form = root.querySelector<HTMLElement>("[data-draft-form]");
+            const buttons = form ? [...form.querySelectorAll<HTMLElement>("button")].filter(drawn) : [];
+            const least = phone ? 44 : 24;
+            const small = buttons.filter((button) => { const rect = button.getBoundingClientRect(); return rect.width < least - 0.5 || rect.height < least - 0.5; })
+              .map((button) => `${button.getAttribute("aria-label") ?? button.textContent} ${Math.round(button.offsetWidth)}x${Math.round(button.offsetHeight)}`);
+            const over = buttons.flatMap((button) => {
+              const box = button.getBoundingClientRect();
+              return texts.filter(({ text, rect }) => !button.textContent?.includes(text) && rect.left < box.right - 1 && rect.right > box.left + 1 && rect.top < box.bottom - 1 && rect.bottom > box.top + 1).map(({ text }) => `${button.getAttribute("aria-label") ?? ""} over ${text}`);
+            });
+            return { cut, small, over, fields: [...root.querySelectorAll("textarea")].filter(drawn).length, focused: root.contains(document.activeElement) && document.activeElement?.tagName === "TEXTAREA", list: root.querySelectorAll("[data-open-agent]").length };
+          }, { phone: view.phone });
+          const shoot = async (state: string) => {
+            if (!view.phone) await page.mouse.move(0, 0);
+            await page.waitForTimeout(200);
+            await page.screenshot({ path: path.join(out, `${run}-${state}.png`) });
+          };
+          const frame = async (state: string, expected: { list: number; focused?: boolean }) => {
+            await shoot(state);
+            const read = await measure();
+            readings[`${run}-${state}`] = read;
+            for (const [what, list] of [["cut", read.cut], ["small", read.small], ["over", read.over]] as const) if (list.length) failures.push(`${run}-${state}: ${what} ${JSON.stringify(list)}`);
+            if (read.fields !== 1) failures.push(`${run}-${state}: ${read.fields} fields`);
+            if (read.list !== expected.list) failures.push(`${run}-${state}: ${read.list} agents listed`);
+            if (expected.focused && !read.focused) failures.push(`${run}-${state}: the cursor is not in the field`);
+          };
+          const launches = () => page.evaluate(() => (window as unknown as { launchRun: { requests: Record<string, unknown>[] } }).launchRun.requests);
+          const pick = async (project: string) => {
+            await page.locator("[data-new-agent-project-open]").click();
+            await page.locator(view.phone ? `[data-new-agent-choice="${project}"]` : `[data-menu-item="${project}"]`).click();
+            await page.waitForTimeout(300);
+          };
+          const send = () => (view.phone ? surface.locator("[data-composer-send]").click() : page.keyboard.press("Enter"));
+          /* From Send: the starting agent, then its conversation in the same window (the phone: in the conversation's own screen). */
+          const conversation = page.locator(view.phone ? `[data-mobile2-screen="chat"]` : `[data-new-agent-window="agent"] [data-kanban-reader]`);
+          const toBoard = async (project: string) => {
+            if (view.phone) await page.locator('[data-mobile2-open="projects"]').first().click();
+            await page.locator(view.phone ? `[data-mobile2-project="${project}"]` : `[data-rail-project="${project}"]`).first().click();
+            await page.getByText(title).first().waitFor({ timeout: 15_000 });
+          };
+          return { ...opened, surface, field, press, close, shoot, frame, launches, pick, send, conversation, toBoard };
+        };
+
+        const first = await open();
+        try {
+          const { page } = first;
+          const address = page.url();
+          await first.press();
+          await first.frame("1-question", { list: 0, focused: true });
+          if (!view.phone) expect(page.url(), `${run} the press moves no page`).toBe(address);
+          await page.locator("[data-new-agent-project-open]").click();
+          await page.locator(view.phone ? "[data-new-agent-choice]" : ".menu [data-menu-item]").first().waitFor();
+          await page.waitForTimeout(400);
+          await first.shoot("2-projects");
+          await page.locator(view.phone ? '[data-new-agent-choice="home"]' : '[data-menu-item="home"]').click();
+          await page.waitForTimeout(400);
+          await first.field.fill(QUESTION[lang]);
+          await first.close();
+          await first.press();
+          expect(await first.field.inputValue(), `${run} unsent text is kept`).toBe(QUESTION[lang]);
+          await first.frame("3-typed", { list: 0, focused: true });
+          await first.send();
+          await first.surface.locator("[data-draft-opening]").waitFor({ timeout: 5_000 });
+          await first.frame("4-starting", { list: view.phone ? 0 : 1 });
+          expect((await first.launches()).map((launch) => launch.cwd), `${run} nothing picked`).toEqual(["~"]);
+          await first.conversation.waitFor({ timeout: 10_000 });
+          await page.getByText(/README|bash|ls/i).first().waitFor({ timeout: 15_000 });
+          await page.waitForTimeout(600);
+          await first.shoot("5-agent");
+          if (view.phone) {
+            await page.locator("[data-mobile2-back]").first().click();
+            await page.locator('[data-mobile2-screen="board"]').first().waitFor();
+          } else {
+            /* The conversation's own composer has the cursor. */
+            expect(await page.evaluate(() => document.activeElement?.tagName), `${run} the cursor goes on`).toBe("TEXTAREA");
+            await first.surface.locator("[data-reader-close]").first().click();
+            await first.surface.waitFor({ state: "detached" });
+          }
+          await page.waitForTimeout(500);
+          await first.shoot("6-closed");
+          await first.press();
+          expect(await first.field.inputValue(), `${run} a clean window`).toBe("");
+          await first.frame("7-second", { list: 0, focused: true });
+          await first.close();
+          await first.toBoard(`dir-${"e".repeat(32)}`);
+          await page.waitForTimeout(500);
+          await first.shoot("8-board");
+          if (!view.phone) {
+            expect(await page.locator("[data-open-agents-pill]").getAttribute("data-open-agents-pill"), `${run} the board brings it back`).toBe("1");
+            await page.locator("[data-open-agents-pill]").click();
+            await page.locator("[data-agent-window] [data-kanban-reader]").waitFor();
+          }
+          expect(await first.launches(), `${run} one launch`).toHaveLength(1);
+          expect(first.pageErrors, run).toEqual([]);
+        } finally { await first.context.close(); }
+
+        const second = await open();
+        try {
+          await second.press();
+          await second.pick(LONG);
+          await second.field.fill(QUESTION[lang]);
+          await second.frame("9-picked", { list: 0, focused: true });
+          await second.send();
+          await second.conversation.waitFor({ timeout: 10_000 });
+          expect((await second.launches()).map((launch) => launch.cwd), `${run} the picked project's folder`).toEqual([`/srv/projects/${LONG}`]);
+          if (view.phone) await second.page.locator("[data-mobile2-back]").first().click();
+          else await second.surface.locator("[data-reader-close]").first().click();
+          await second.page.waitForTimeout(500);
+          await second.toBoard(LONG);
+          await second.page.waitForTimeout(500);
+          await second.shoot("10-picked-board");
+          expect(second.pageErrors, run).toEqual([]);
+        } finally { await second.context.close(); }
+
+        const refused = await open("&naseed=refused");
+        try {
+          await refused.press();
+          await refused.field.fill(QUESTION[lang]);
+          await refused.send();
+          await refused.surface.getByText(lang === "uk" ? "Запуск відхилено" : "Launch refused").waitFor({ timeout: 10_000 });
+          expect(await refused.field.inputValue(), `${run} refused text`).toBe(QUESTION[lang]);
+          await refused.frame("11-refused", { list: 0, focused: true });
+          expect(refused.pageErrors, run).toEqual([]);
+        } finally { await refused.context.close(); }
+
+        /* A workspace's member may not start an agent in the home folder: the form asks for a project and holds Send. */
+        const member = await open("&naseed=no-home");
+        try {
+          await member.press();
+          await member.field.fill(QUESTION[lang]);
+          await member.frame("12-no-home", { list: 0 });
+          if (!view.phone) await member.field.press("Enter");
+          expect(await member.launches(), `${run} nothing starts without a project`).toEqual([]);
+          await member.pick("harbor-docs");
+          expect(await member.field.inputValue(), `${run} the text outlives the choice`).toBe(QUESTION[lang]);
+          await member.send();
+          await member.conversation.waitFor({ timeout: 10_000 });
+          expect((await member.launches()).map((launch) => launch.cwd), `${run} the project picked last`).toEqual(["/srv/projects/harbor-docs"]);
+          expect(member.pageErrors, run).toEqual([]);
+        } finally { await member.context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
+      await browser.close();
+      server.stop();
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+    if (failures.length) throw new Error(failures.join("\n"));
+  }, 2_400_000);
+});
+
 describe("the left sidebar: one tidy panel with a compact system block", () => {
   /*
    * Rendered evidence for the built sidebar (docs/design/sidebar-redesign.md, variant 1):

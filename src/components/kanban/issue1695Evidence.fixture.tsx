@@ -618,11 +618,11 @@ const ROLE_AVATARS = SCENARIO === "role-avatars";
    them too), so the blocks that read lane rows keep their setup. */
 const CALM = SCENARIO === "calm-cards";
 setKanbanCardsOpenByDefault(!CALM && new URLSearchParams(location.search).get("cards") !== "closed");
-/* Five states no single press reaches (`?naseed=`): a handoff draft, restored the way the product restores
+/* Six states no single press reaches (`?naseed=`): a handoff draft, restored the way the product restores
    a tab's drafts, continuing the conversation «Worker waiting for a seat»; the same draft when the source's
    folder is on no record; the engine's active account signed out; a launch the server refuses by name; and
-   two Copilot accounts to choose between. */
-const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot"] as const;
+   two Copilot accounts to choose between; and a person who may not start an agent in the home folder. */
+const NEW_AGENT_SEEDS = ["handoff", "handoff-lost", "signed-out", "refused", "copilot", "no-home"] as const;
 const NEW_AGENT_SEED = NEW_AGENT ? NEW_AGENT_SEEDS.find((seed) => seed === new URLSearchParams(location.search).get("naseed")) ?? null : null;
 if (NEW_AGENT_SEED === "handoff" || NEW_AGENT_SEED === "handoff-lost") {
   sessionStorage.setItem("llvDrafts:atlas", JSON.stringify(["na-handoff"]));
@@ -4271,8 +4271,12 @@ const launchRun = {
   accountId: null as string | null,
   /* How many pictures the first message carried, which the server projects beside its words. */
   images: 0,
+  /* The project of the folder the launch was sent to, as the route reads it. */
+  project: PROJECT,
   requests: [] as Record<string, unknown>[],
 };
+/* The home folder's own project, where «New agent» of the sidebar starts with no project picked. */
+const HOME_PROJECT = `dir-${"e".repeat(32)}`;
 /* The new-agent frames read the pane between the press and the receipt, so that scenario holds the receipt longer. */
 const LAUNCH_HOLD_MS = NEW_AGENT ? 1_500 : 0;
 const LAUNCH_RECEIPT_MS = 700 + LAUNCH_HOLD_MS;
@@ -4307,7 +4311,7 @@ function launchAdvance() {
   for (let index = files.length - 1; index >= 0; index -= 1) if (files[index]!.conversationId === launchRun.conversationId) files.splice(index, 1);
   const adopted = elapsed >= LAUNCH_ADOPT_MS;
   const ended = elapsed >= LAUNCH_END_MS;
-  const common = { model: launchRun.model, launchModel: launchRun.model, effort: launchRun.effort, fast: null, mtime: nowSeconds };
+  const common = { project: launchRun.project, ...(launchRun.project === HOME_PROJECT ? { projectName: "home-demo" } : {}), model: launchRun.model, launchModel: launchRun.model, effort: launchRun.effort, fast: null, mtime: nowSeconds };
   files.push(adopted
     ? conversation("launch-cls", SEAT_CLS ? SEAT_TITLE : launchName(), {
       ...common, path: launchRun.path, size: new TextEncoder().encode(launchTranscript()).length,
@@ -4340,7 +4344,7 @@ function launchAdvance() {
   }
   const index = tasks.findIndex((entry) => entry.id === "t-launch");
   const placeholder = {
-    id: "t-launch", project: PROJECT, text: launchName(), status: "assigned", placement: "unplaced",
+    id: "t-launch", project: launchRun.project, text: launchName(), status: "assigned", placement: "unplaced",
     origin: { kind: "launch", key: launchRun.clientAttemptId ?? launchRun.launchId, refinement: "pending" },
     assignments: [{
       launchId: launchRun.launchId, clientAttemptId: launchRun.clientAttemptId, conversationId: launchRun.conversationId, path: adopted ? launchRun.path : null,
@@ -4965,7 +4969,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const images = { supported: true, reason: null, formats: ["image/png", "image/jpeg"], maxImages: 8, maxRawBytesPerImage: 5_000_000, maxEncodedBytesPerRequest: 20_000_000 };
     /* A handoff's source names its own checkout, as the route reads it from the source transcript. */
     const sourceCwd = url.searchParams.get("src") && NEW_AGENT_SEED !== "handoff-lost" ? "/repo/worktrees/export-csv" : null;
-    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
+    return json({ dirs: ["/repo", "/repo/worktrees/export-csv", "/srv/atlas-docs"], cwd: sourceCwd, home: NEW_AGENT_SEED === "no-home" ? null : { project: HOME_PROJECT, displayName: "home-demo" }, spawnTransport: "structured", imageInput: { claude: images, codex: images, copilot: images } });
   }
   /* Dictation in the draft's composer: no live token, so the recording is transcribed on stop, and the
      answer is the first prompt the operator spoke. */
@@ -4982,6 +4986,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     Object.assign(launchRun, {
       taskId: typeof body.taskId === "string" ? body.taskId : null,
+      project: body.cwd === "~" ? HOME_PROJECT : railCatalog.find((entry) => body.cwd === `/srv/projects/${entry.project}`)?.project ?? PROJECT,
       accountId: NEW_AGENT && typeof body.accountId === "string" ? body.accountId : null,
       images: Array.isArray(body.images) ? body.images.length : 0,
       /* A managed account's transcripts live under its own home, which is how the conversation names its account. */
@@ -5102,7 +5107,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         projectCatalog: [...new Set(shown.map((file) => file.project))].filter((project) => !railCatalog.some((entry) => entry.project === project)).map((project) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
-        }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
+        }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES || NEW_AGENT ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
+        /* The server names every project of its catalog, the home folder's own among them. */
+        ...(NEW_AGENT ? { projectDisplayNames: { [HOME_PROJECT]: "home-demo", ...Object.fromEntries(railCatalog.map((entry) => [entry.project, entry.displayName])) } } : {}),
         ...(RAIL ? { crownedProjects: [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,

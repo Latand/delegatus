@@ -284,7 +284,7 @@ privacy hints still run on every new rule.
   across projects and orchestrators working on all machines; Legatus's tick
   dot in the age slot; no menu, pin, rename or drag) and **New agent** (an
   action with the accent `MessageSquarePlus`, no columns; it opens the launch
-  window of its own lane, and today's board launch until that lands).
+  window, `docs/design/new-agent-window/README.md`).
 - The Legatus screen: the board's header bar with only the needs-you island;
   `KanbanSeat` of the Legatus seat titled «Legatus»; under its header the
   state and next wake, the CPU and RAM gauge against the 75–80 % band, the

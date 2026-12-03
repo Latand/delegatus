@@ -346,6 +346,15 @@ describe("workspace authority", () => {
     } finally { files.mockRestore(); source.mockRestore(); }
   });
 
+  test("spawn suggestions name the home folder's project, where an agent with no project picked starts, to the owner alone", async () => {
+    const files = spyOn(scanner, "listFiles").mockResolvedValue([]);
+    try {
+      const home = { project: projectForCwd(os.homedir())!, displayName: `home-${path.basename(fs.realpathSync(os.homedir()))}` };
+      expect((await (await spawnSuggestions(request("/api/spawn?project=", owner))).json()).home).toEqual(home);
+      for (const actor of [member, manager, outsider]) expect((await (await spawnSuggestions(request("/api/spawn?project=", actor))).json()).home).toBeNull();
+    } finally { files.mockRestore(); }
+  });
+
   test("scope=all with an own project redacts foreign seat identities for non-owners", async () => {
     const foreignPath = path.join(root, "foreign-seat.jsonl");
     beginOrchestratorSeatIntent({ project: "repo-beta", mandate: "fixture", clientRequestId: "seat-beta", mode: "existing", conversationId: "conversation_beta_seat", now: new Date(now).toISOString() });

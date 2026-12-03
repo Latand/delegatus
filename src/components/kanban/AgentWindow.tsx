@@ -61,12 +61,15 @@ export function OpenAgentsPill({ count, open, onOpen }: { count: number; open: b
   );
 }
 
-export function AgentWindow({ agents, current, pending, onJump, onStep, onClose, onCloseAll, onLeave, children }: {
+export function AgentWindow({ agents, current, pending, alone, onJump, onStep, onClose, onCloseAll, onLeave, children }: {
   agents: readonly OpenAgent[];
   current: string | null;
   /** A first open whose agent is not ready yet: the window is laid out and
       not drawn, so it appears with its conversation. */
   pending: boolean;
+  /** The window holds no agent yet, only the question one will be started
+      with: there is no list beside it, and this names the window. */
+  alone?: string;
   onJump: (key: string) => void;
   onStep: (step: 1 | -1) => void;
   onClose: (key: string) => void;
@@ -142,8 +145,8 @@ export function AgentWindow({ agents, current, pending, onJump, onStep, onClose,
           text shows between the window and the screen's edge. */}
       <div className="aw-field" aria-hidden="true" />
       <div className="aw-scrim" data-agent-window-scrim="" aria-hidden="true" onClick={onLeave} />
-      <section ref={frameRef} className="agent-window" role="dialog" aria-modal="true" aria-label={t("kanban.openAgents.aria", { count })} data-agent-window-frame="">
-        <nav className="aw-list" aria-label={t("kanban.openAgents.aria", { count })}>
+      <section ref={frameRef} className="agent-window" role="dialog" aria-modal="true" aria-label={alone ?? t("kanban.openAgents.aria", { count })} data-agent-window-frame="" data-alone={alone === undefined ? undefined : ""}>
+        {alone !== undefined ? null : <nav className="aw-list" aria-label={t("kanban.openAgents.aria", { count })}>
           <div className="aw-head" title={t("kanban.openAgents.shortcut")}>
             <span className="num" data-open-agents-count="">{t("kanban.openAgents.head", { count })}</span>
             {/* Stepping needs a second agent; with one open the head is its count alone. */}
@@ -159,7 +162,7 @@ export function AgentWindow({ agents, current, pending, onJump, onStep, onClose,
             ) : null}
           </div>
           <OpenAgentsList agents={agents} current={current} onJump={onJump} onClose={onClose} onCloseAll={onCloseAll} />
-        </nav>
+        </nav>}
         <div
           ref={readerRef}
           className="aw-reader"
