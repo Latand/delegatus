@@ -29,7 +29,7 @@ import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOS
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
-import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
+import { StructuredRecoveryContendedError, StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import { stagedLaunchRecovery } from "./stagedRecovery";
 import {
   failStagedResume,
@@ -879,6 +879,7 @@ async function recoverCandidate(
       if (!claimed) admissionGuard?.();
       await ownership?.authorizeAccount?.(account.accountId ?? null);
       assertAuthority();
+      if (error instanceof StructuredSetupCleanupPendingError) throw error;
       const snapshot = registry.structuredRecoveryFacts(current.key, { launchId: begun.receipt.launchId });
       const receipt = snapshot.receipts[begun.receipt.launchId];
       const entry = snapshot.entries[sessionKeyId(current.key)];

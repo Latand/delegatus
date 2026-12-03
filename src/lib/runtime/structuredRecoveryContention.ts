@@ -20,3 +20,11 @@ export class StructuredRecoveryContendedError extends Error {
     this.name = "StructuredRecoveryContendedError";
   }
 }
+
+/** The registry refused the claim before a successor could start. */
+export class StructuredSetupCleanupPendingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StructuredSetupCleanupPendingError";
+  }
+}

@@ -12,7 +12,7 @@ import type { AgentMemoryCell } from "./agentMemory";
 import { STDERR_READ_BYTES, startupStderrText, withoutUnterminatedSecret } from "./startupStderr";
 import { bindHostExitWriter } from "./hostExit";
 import { spawnNativeWaitOwner } from "./nativeWaitOwner";
-import { beforeStructuredSetupExecOffLoop, retainStructuredSetupProcessOffLoop } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupContainment, retainStructuredSetupProcessOffLoop } from "./structuredSetupCustody";
 
 export interface AgentSignalDomain {
   policyVersion: 1;
@@ -77,7 +77,14 @@ export async function spawnManagedEngine(command: string, args: string[], option
   const capabilityEnv = sourceEnv.LLV_GATE_SLOT_LEASE ? { ...(options.env ?? process.env), LLV_GATE_SLOT_LEASE: sourceEnv.LLV_GATE_SLOT_LEASE } : undefined;
   try {
     const child = await spawnSignalSandbox(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }, base as typeof spawn, scope, capabilityEnv, assertCurrent) as ChildProcessWithoutNullStreams;
-    for (const waiter of waiters) waiter.retainExit(!signalDomain(child));
+    const domain = signalDomain(child);
+    if (domain) {
+      // The waiter launches one monitor. Only bind the waiter for this handle.
+      const waiter = waiters.find(handle => handle.pid === domain.monitor.pid);
+      recordStructuredSetupContainment([domain.native, ...(waiter ? [waiter.waiterIdentity] : [])],
+        [domain.monitor, domain.bubblewrap, domain.init, domain.native]);
+    }
+    for (const waiter of waiters) waiter.retainExit(!domain);
     return child;
   } catch (error) {
     // Setup owns cleanup and its refusal. No host row will retain these slots.

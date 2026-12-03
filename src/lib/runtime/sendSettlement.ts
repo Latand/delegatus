@@ -1356,13 +1356,20 @@ async function settleSendReceipt(
   let file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
   let subject = settlementSubject(file, operationId, ports);
   const now = (ports.now ?? Date.now)();
-  if (subject?.settleable && !subject.failedSwitch && now >= (parseTime(subject.acceptedAt) ?? 0) + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)) {
+  if (subject?.settleable && !subject.failedSwitch) {
     const entry = recipientEntry(file, subject.conversationId);
-    if (entry && entry.pendingAction === null && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch && structuredHostOrphaned(entry)) {
-      await registry.observeOrphanRecovery(entry, now);
-      ports.assertActive?.();
-      file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-      subject = settlementSubject(file, operationId, ports);
+    if (entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch) {
+      const ordinaryDue = now >= (parseTime(subject.acceptedAt) ?? 0) + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS);
+      const orphan = entry.pendingAction === null && ordinaryDue && structuredHostOrphaned(entry);
+      const native = entry.structuredHost?.process ?? entry.hostExitProcess;
+      const checkCut = !orphan && receipt && pristineJournalAdmission(receipt) && native && processIdentityStatus(native) === "dead";
+      if (orphan || checkCut) {
+        if (orphan) await registry.observeOrphanRecovery(entry, now);
+        else await registry.observeDeployStop(entry, now);
+        ports.assertActive?.();
+        file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+        subject = settlementSubject(file, operationId, ports);
+      }
     }
   }
   /* Still in flight: the journal's receipt already says how this send is

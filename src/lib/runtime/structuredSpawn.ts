@@ -44,6 +44,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
+import { StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import { structuredResumeClaimRefusal, RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -2975,7 +2976,7 @@ type SetupTreeCapture = Pick<StructuredSetupCleanupEvidence,
  * whole walk. A root already dead, or one that exits during the walk, may have
  * reparented detached descendants beyond any later census, so it is recorded
  * as unresolved and unverified. */
-export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentity[]): SetupTreeCapture {
+export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentity[], requireContainment = false): SetupTreeCapture {
   const evidence: SetupTreeCapture = {};
   const unresolvedRoot = (root: ProcessIdentity) => {
     evidence.cleanupUnresolvedPids ??= [];
@@ -2989,7 +2990,7 @@ export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentit
       const tree = captureProcessTree(root.pid);
       evidence.cleanupSurvivors ??= [];
       evidence.cleanupSurvivors.push(...tree.identities);
-      if (processIdentityStatus(root) !== "alive") unresolvedRoot(root);
+      if (requireContainment || processIdentityStatus(root) !== "alive") unresolvedRoot(root);
       else (evidence.cleanupCovered ??= []).push(root);
       if (tree.unresolved.length) {
         evidence.cleanupUnresolvedPids ??= [];
@@ -3036,7 +3037,8 @@ export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanup
  * proved gone. This is the only place the launch owner turns roots into
  * cleanup evidence; the registry decides whether that evidence is proof. */
 function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, evidence: StructuredSetupCleanupEvidence): void {
-  const setup = registry.spawnReceipt(launchId)?.hostSetup;
+  const receipt = registry.spawnReceipt(launchId);
+  const setup = receipt?.hostSetup;
   const known = new Set<string>();
   const roots: ProcessIdentity[] = [];
   for (const root of [...(setup?.processes ?? []), ...(evidence.refused ?? []).map(item => item.identity)]) {
@@ -3046,8 +3048,10 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
-  mergeStructuredSetupCleanupEvidence(evidence,
-    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
+  const remaining = roots.filter(root => !proven.has(processKey(root)));
+  // An uncontained resume can fork during TERM, after the last census.
+  const requireContainment = receipt?.engine === "claude" && receipt.purpose === "resume-successor";
+  mergeStructuredSetupCleanupEvidence(evidence, captureStructuredSetupCleanupTree(remaining, requireContainment));
 }
 
 /** A refused terminal write leaves the original receipt starting. Replay that
@@ -3705,11 +3709,16 @@ export async function spawnStructuredConversation(
       const claimResume = () => input.registry.deliveryWriteOrBusy({ label: "registry.resume-claim" }, () => {
         assertResumeSurvivorsRetired();
         input.resumeAdmission?.beforeClaim();
-        return input.registry.claimStructuredHost(resumeKey, processIdentity(), {
+        const claim = input.registry.claimStructuredHost(resumeKey, processIdentity(), {
           allowUnhosted: true, setupHost: pendingColumns(input.engine), decision: claimDecision,
           setupEntry: { artifactPath: resumeIdentity.artifactPath, cwd: input.spec.cwd,
             accountId: input.account.accountId, launchProfile: input.spec.launchProfile },
         });
+        if (!claim && claimDecision.refusal === "resume-cleanup") {
+          adoptionClaimContended = true;
+          throw new StructuredSetupCleanupPendingError(claimDecision.detail ?? structuredResumeClaimRefusal(claimDecision.refusal));
+        }
+        return claim;
       });
       adoptionClaim = await claimResume();
       /* Retire the exact orphan custody before retrying a refused claim.
@@ -3884,7 +3893,13 @@ export async function spawnStructuredConversation(
           try { captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence); }
           catch { setupCleanupEvidence.cleanupTreeUnverified = true; }
         },
+        contain: (roots: ProcessIdentity[], members: ProcessIdentity[]) => {
+          if (input.engine === "claude" && resumeKey)
+            mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: roots, cleanupSurvivors: members });
+        },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
+          // Native wait-owner abort reports the processes from a census.
+          if (input.engine === "claude" && resumeKey) return;
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         } }
       : null;

@@ -8,6 +8,7 @@ import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:tes
 
 import { ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -21,7 +22,7 @@ import {
   type StructuredHostRecovery,
 } from "./structuredDeliveryQueue";
 import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError } from "./structuredRecovery";
-import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
+import { StructuredRecoveryContendedError, StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import type { spawnStructuredConversation } from "./structuredSpawn";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-recovery-contention-"));
@@ -392,6 +393,38 @@ for (const engine of ["codex", "claude"] as const) {
     }
   });
 }
+
+test("cleanup contention keeps the journal operation queued until its recorded survivor exits", async () => {
+  const started = Date.parse("2026-11-18T12:00:00Z");
+  setSystemTime(started);
+  const survivor = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  const identity = captureProcessIdentity(survivor.pid);
+  let starts = 0;
+  const fixture = contendedBatch(1, () => {
+    if (processIdentityStatus(identity) !== "dead") throw new StructuredSetupCleanupPendingError("Wait for process cleanup.");
+    starts++;
+    return false;
+  });
+  const original = fixture.originals[0]!;
+  try {
+    await fixture.queue.drain();
+    expect(starts).toBe(0);
+    expect(fixture.receipt(original.operationId)).toMatchObject({ status: "queued", revision: original.admitted.revision });
+    expect(fixture.sends).toEqual([]);
+    survivor.kill("SIGTERM");
+    await survivor.exited;
+    setSystemTime(started + 1000);
+    await fixture.queue.drain();
+    await fixture.queue.drain();
+    expect(starts).toBe(1);
+    expect(fixture.sends).toEqual([original.operationId]);
+    expect(fixture.receipt(original.operationId).status).toBe("delivered");
+  } finally {
+    if (survivor.exitCode === null && survivor.signalCode === null) survivor.kill("SIGKILL");
+    await survivor.exited;
+    fixture.journal.close();
+  }
+});
 
 test("the reservation refusal is marked where the reservation is made, with the lock's own sentence", async () => {
   const fixture = recoveryFixture("codex");

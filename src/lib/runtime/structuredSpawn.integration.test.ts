@@ -17,6 +17,9 @@ import { AgentRegistry, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
 import { stopAgentScope } from "./agentScope";
+import { fixtureReport, ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { beforeStructuredSetupExecOffLoop, retainStructuredSetupProcessOffLoop, structuredSetupCleanupCapture } from "./structuredSetupCustody";
+import { StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { conversationTurnLiveness } from "./liveness";
 import { resolveSpawnRole } from "@/lib/roles/registry";
@@ -3922,6 +3925,62 @@ for (const parked of [true, false]) {
     }
   }, 15_000);
 }
+
+test("a failed resume holds its writer when the engine forks a detached tool after the pre-stop census", async () => {
+  const sessionId = ["10000000", "0000", "4000", "8000", "000000000002"].join("-");
+  const cwd = fs.mkdtempSync(path.join(sandbox, "resume-shutdown-"));
+  const artifactPath = path.join(cwd, sessionId + ".jsonl");
+  fs.writeFileSync(artifactPath, "");
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+  const conversation = registry.ensureConversation("claude", artifactPath, "default");
+  const launchProfile = emptyLaunchProfile({ cwd });
+  const run = (startHost: NonNullable<import("./structuredSpawn").StructuredSpawnDependencies["startHost"]>) => {
+    const { receipt } = beginLegacySpawnFixture(registry, { engine: "claude", cwd, transport: "structured", accountId: "default",
+      conversationId: conversation.id, purpose: "resume-successor", expectedArtifactPath: artifactPath, launchProfile });
+    return spawnStructuredConversation({ engine: "claude", receipt, registry, client: runtimeClient(journal), prompt: "",
+      account: { engine: "claude", accountId: "default", home: cwd, transcriptRoot: cwd, kind: "managed", env: { NODE_ENV: "test" } },
+      spec: { command: "claude", cwd, windowName: "resume", engine: "claude", transcript: artifactPath, launchProfile },
+    }, { startHost });
+  };
+  const pidFile = path.join(cwd, "descendant");
+  let descendant: ProcessIdentity | undefined;
+  try {
+    await expect(run(async () => {
+      await beforeStructuredSetupExecOffLoop();
+      const engine = ownFixtureTree(spawn(process.execPath, ["-e", `
+        process.stdin.resume();
+        process.stdin.on("end", () => {
+          const tool = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"],
+            { detached: true, stdio: "ignore" });
+          require("node:fs").writeFileSync(process.argv.at(-1), String(tool.pid));
+          tool.unref();
+        });
+        console.log(JSON.stringify({ready: true}));
+      `, "--", pidFile], { stdio: ["pipe", "pipe", "pipe"] }));
+      try {
+        await fixtureReport(engine, "setup engine", []);
+        await retainStructuredSetupProcessOffLoop(engine.pid);
+        structuredSetupCleanupCapture()!();
+        const exited = new Promise<void>(resolve => engine.once("exit", () => resolve()));
+        engine.stdin.end();
+        await exited;
+        descendant = captureProcessIdentity(Number(fs.readFileSync(pidFile, "utf8")));
+      } finally { await stopFixtureTree(engine); }
+      throw new Error("discovery failed during setup");
+    })).rejects.toThrow("discovery failed");
+    expect(descendant?.startIdentity).toBeTruthy();
+    let starts = 0;
+    await expect(run(async () => { starts++; throw new Error("unexpected successor"); })).rejects.toBeInstanceOf(StructuredSetupCleanupPendingError);
+    expect(starts).toBe(0);
+    expect(procBackend.processIdentity(descendant!.pid)).toBe(descendant!.startIdentity);
+    expect(registry.hostEntry({ engine: "claude", sessionId })).toMatchObject({ claimEpoch: 1, pendingAction: "resume" });
+  } finally {
+    if (descendant) await stopFixtureIdentity(descendant);
+    registry.close();
+    journal.close();
+  }
+});
 
 test("a resume claim loser leaves the winning writer projection and ownership intact", async () => {
   const sessionId = crypto.randomUUID();

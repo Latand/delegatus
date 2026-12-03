@@ -31,7 +31,7 @@ import {
   structuredContent,
   type StructuredMessageContent,
 } from "./structuredContent";
-import { StructuredRecoveryContendedError } from "./structuredRecoveryContention";
+import { StructuredRecoveryContendedError, StructuredSetupCleanupPendingError } from "./structuredRecoveryContention";
 import { withLiveReconfigureHost } from "./structuredReconfigure";
 import { StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredStageHostGoneError, StructuredRecoveryHeldForUpdateError, StructuredRecoverySynchronizingError, type StructuredRecoveryRequest } from "./structuredRecovery";
 import { StageAttemptSettledError } from "./stageGitEnvironment";
@@ -3931,10 +3931,11 @@ export class StructuredDeliveryQueue {
         return;
       }
       let reason = `structured host recovery failed: ${failureReason(error)}`;
-      if (error instanceof StructuredRecoveryContendedError) {
+      if (error instanceof StructuredRecoveryContendedError || error instanceof StructuredSetupCleanupPendingError) {
         const attempts = this.port.progress?.get(effect.operationId)?.attempt
           ?? (this.contendedRecoveries.get(effect.operationId)?.attempts ?? 0) + 1;
         if (attempts < CONTENDED_RECOVERY_ATTEMPTS) {
+          if (error instanceof StructuredSetupCleanupPendingError) this.noteWait(effect, "recovering-host", { wake: "retry", detail: error.message });
           this.deferContendedRecovery(effect, attempts);
           return;
         }
@@ -3966,7 +3967,7 @@ export class StructuredDeliveryQueue {
   private deferContendedRecovery(effect: Pick<DeliveryEffect, "conversationId" | "operationId">, attempts: number): void {
     const spacingMs = Math.min(CONTENDED_RECOVERY_FIRST_SPACING_MS * 2 ** (attempts - 1), CONTENDED_RECOVERY_MAX_SPACING_MS);
     this.contendedRecoveries.set(effect.operationId, { attempts, nextAt: Date.now() + spacingMs });
-    this.diagnosticError("[structured delivery] host recovery deferred by account mutation contention", {
+    this.diagnosticError("[structured delivery] host recovery deferred by contention", {
       conversationId: effect.conversationId,
       operationId: effect.operationId,
       attempts,

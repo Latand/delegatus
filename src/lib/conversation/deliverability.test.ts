@@ -102,3 +102,21 @@ test.each([true, false])("a processless resume names its writer while its identi
     expect(registry.hostEntry(key)?.claimEpoch).toBe(entry.claimEpoch);
   } finally { registry.close(); }
 });
+
+test.each(["dead", "unhosted"] as const)("a terminal %s host waits for its live writer and engine to release", async status => {
+  const identity = captureProcessIdentity(process.pid);
+  const { registry, conversation } = recordHost("claude", identity, identity);
+  const target = { conversationId: conversation.id };
+  const key = { engine: "claude" as const, sessionId: conversation.generations.at(-1)!.id };
+  const read = () => conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(target), target);
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status });
+    const waiting = await read();
+    expect(waiting).toMatchObject({ condition: "synchronizing", resumeRequired: false, deliverable: false });
+    expect(waiting.reason).toContain(`Viewer process ${process.pid}`);
+    expect(waiting.reason).toContain("retry");
+    registry.upsert({ ...entry, status, claimOwner: null, structuredHost: { ...entry.structuredHost!, process: null } });
+    expect(await read()).toMatchObject({ condition: "reclaimed", resumeRequired: true });
+  } finally { registry.close(); }
+});

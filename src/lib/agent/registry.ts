@@ -155,7 +155,7 @@ import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting"
 
 export type AgentHostStatus = "starting" | "live" | "idle" | "handoff" | "unhosted" | "dead";
 
-const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host",
+const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "resume-cleanup", "missing-host",
   "termination-survivors", "signal-domain", "agent-scope", "unhosted", "live-native", "writer-owned", "archived-writer"] as const;
 export type StructuredHostClaimRefusal = typeof STRUCTURED_CLAIM_REFUSALS[number];
 
@@ -173,6 +173,7 @@ export function structuredResumeClaimRefusal(reason: StructuredHostClaimRefusal 
     }
     case "live-native": return `The recorded engine process ${pid} still holds the session. Wait for it to finish or stop its host, then retry.`;
     case "termination-survivors": return `Host cleanup still holds recorded processes (${entry?.structuredTerminationSurvivors?.slice(0, 8).map(p => p.pid).join(", ")}). Wait for cleanup to confirm their exit, then retry.`;
+    case "resume-cleanup": return "A previous resume still holds the conversation. Wait for process cleanup, then retry.";
     case "adoption-pending": return "A previous host adoption still owns setup. Wait for its cleanup to finish, then retry.";
     case "signal-domain": return "The recorded host signal domain still holds the session. Wait for verified host cleanup, then retry.";
     case "agent-scope": return "The recorded host process scope still holds the session. Wait for verified host cleanup, then retry.";
@@ -323,7 +324,7 @@ export interface AgentRegistryEntry {
   /** Names the newest capture of those identities. A capture withdrawn after
       a later one re-captured them leaves them to that later stop. */
   structuredTerminationCaptureId?: string;
-  /** First observation of this orphan. Pending sends get a bounded window
+  /** First observation of an orphan or deploy stop. Pending sends get a bounded window
       across its stop and its immediate successor's publication. */
   orphanRecovery?: { claimEpoch: number; observedAt: number; stopped?: true };
   claimEpoch: number;
@@ -2513,14 +2514,28 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root)));
 }
 
+/** All descendants share the kernel boot of the launch, including children
+    reparented before cleanup could identify them. A different PID namespace
+    on the same kernel supplies no such proof. */
+function setupBootEnded(receipt: Pick<SpawnReceipt, "admissionOwner">, setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  const linuxBoot = (epoch?: string | null) => /^linux:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):pidns:pid:\[\d+\]$/.exec(epoch ?? "")?.[1];
+  const recorded = linuxBoot(setup.processes[0]?.bootEpoch);
+  const current = linuxBoot(systemBootEpoch());
+  return !!current && !!recorded && current !== recorded
+    && (!receipt.admissionOwner || linuxBoot(receipt.admissionOwner.bootEpoch) === recorded)
+    && setup.processes.every(identity => linuxBoot(identity.bootEpoch) === recorded)
+    && (setup.cleanupSurvivors ?? []).every(identity => linuxBoot(identity.bootEpoch) === recorded);
+}
+
 /** The one predicate for "this launch's setup tree is gone". The launch
     owner's confirmation, failure settlement and reconciliation write
     cleanupConfirmed only through it, and retiring a failed launch or releasing
     its owner after a setup failure asks it again. A pending incomplete cleanup
-    can still settle once its captured survivors exit; an unverified tree never
-    can. */
-export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+    can settle once its captured survivors exit. An unverified tree needs
+    proof that its entire kernel boot ended. */
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key" | "admissionOwner">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  if (setupBootEnded(receipt, setup)) return true;
   return !setup.cleanupTreeUnverified && !missingSetupProcess(setup)
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
@@ -2561,8 +2576,8 @@ export function pendingResumeSetupReason(receipt: SpawnReceipt): string {
 
 /** The single write decision for setup cleanup confirmation. The launch owner
     reports what it observed; a dead root it could not prove is persisted as an
-    unresolved, unverified tree, so no later reconciliation can confirm it. */
-function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key">, setup: NonNullable<SpawnReceipt["hostSetup"]>,
+    unresolved, unverified tree until the launch boot is proven over. */
+function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key" | "admissionOwner">, setup: NonNullable<SpawnReceipt["hostSetup"]>,
   evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean): boolean {
   if (evidence) recordSetupCleanupEvidence(setup, evidence);
   if (owner) {
@@ -2637,6 +2652,7 @@ function releaseFailedResumeWriter(file: RegistryFile, receipt: SpawnReceipt): v
   const entry = failedResumeWriterEntry(file, receipt, writer);
   if (entry) {
     entry.claimOwner = null;
+    if (entry.pendingAction === "resume") entry.pendingAction = null;
     entry.updatedAt = now();
   }
   receipt.admissionOwner = null;
@@ -8113,7 +8129,7 @@ export class AgentRegistry {
         if (!receipt) continue;
         const setup = unconfirmedLaunchSetup(receipt);
         const admission = launchSetupAdmissionOwner(receipt);
-        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
+        if ((setup && !setupBootEnded(receipt, setup) && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
           || setup.cleanupSurvivors?.some(setupProcessMayOwn)
           || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)) || setup.cleanupTreeUnverified))
           || (admission && processIdentityMayOwn(admission))) {
@@ -10905,7 +10921,7 @@ export class AgentRegistry {
         ...entry,
         structuredHost: normalizedHost,
         status,
-        ...(completesHandoff ? { pendingAction: null } : {}),
+        ...((completesHandoff || releaseClaim && status === "dead" && entry.pendingAction === "resume") ? { pendingAction: null } : {}),
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
@@ -10971,6 +10987,30 @@ export class AgentRegistry {
       && entry.claimEpoch === claimEpoch
       && entry.structuredHost?.writerClaimEpoch === claimEpoch;
     });
+  }
+
+  /** Settlement can first see a planned cut after both processes exited.
+      Keep one window on this epoch even when its native column was cleared. */
+  async observeDeployStop(entry: AgentRegistryEntry, observedAt: number): Promise<void> {
+    const native = entry.structuredHost?.process ?? entry.hostExitProcess;
+    if (!native || native.startIdentity === null || processIdentityStatus(native) !== "dead") return;
+    const wasDeployStop = (row: AgentRegistryEntry) => {
+      if (row.pendingAction && row.pendingAction !== "handoff") return false;
+      const saved = row.previousHostExit;
+      const exit = readHostExit(native);
+      if (exit?.unavailable) return false;
+      const stop = exit?.stop ?? (saved && sameRecordedProcessIdentity(saved.process, native) ? saved.stop : null);
+      return stop ? stop.path === "deploy-cut" : row.structuredHost?.releaseHandoffClaimEpoch === row.claimEpoch;
+    };
+    if (!wasDeployStop(entry)) return;
+    await this.deliveryWriteOrBusy({ label: "registry.observe-deploy-stop" }, () => this.mutate(file => {
+      const current = file.entries[sessionKeyId(entry.key)];
+      const process = current?.structuredHost?.process ?? current?.hostExitProcess;
+      if (!current || current.claimEpoch !== entry.claimEpoch || current.claimOwner !== entry.claimOwner
+        || current.orphanRecovery?.claimEpoch === current.claimEpoch || !process || !sameRecordedProcessIdentity(process, native)
+        || !wasDeployStop(current)) return;
+      current.orphanRecovery = { claimEpoch: current.claimEpoch, observedAt, stopped: true };
+    }));
   }
 
   async observeOrphanRecovery(entry: AgentRegistryEntry, observedAt: number): Promise<void> {
@@ -11059,7 +11099,7 @@ export class AgentRegistry {
       }
       const setup = resumeSetupCustody(file, entry);
       if (setup && (setup.state === "pending" || !settleSetupCleanup(setup.receipt, setup.receipt.hostSetup!, undefined, false))) {
-        refuse("adoption-pending");
+        refuse("resume-cleanup");
         if (options.decision) options.decision.detail = pendingResumeSetupReason(setup.receipt);
         return null;
       }

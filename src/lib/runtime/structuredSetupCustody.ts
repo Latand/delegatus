@@ -16,6 +16,9 @@ interface SetupCustody {
   startWithheld?(waiter: ProcessIdentity): void;
   /** Capture setup descendants while the native roots can still identify them. */
   captureBeforeStop?(): void;
+  /** A verified PID namespace contains the engine and every descendant.
+   * Its init must exit before these launch roots can be released. */
+  contain?(roots: ProcessIdentity[], members: ProcessIdentity[]): void;
   /** Roots whose whole tree the adapter stopped and verified gone. */
   cleanupCovered?(roots: readonly ProcessIdentity[]): void;
   /** An adapter that already awaits readiness retains the same process while
@@ -77,4 +80,8 @@ export async function retainStructuredSetupWaiterOffLoop(pid: number | undefined
 /** Bind the setup owner before native stream callbacks can leave its async context. */
 export function structuredSetupCleanupCapture(): (() => void) | undefined {
   return activeCustody()?.captureBeforeStop;
+}
+
+export function recordStructuredSetupContainment(roots: ProcessIdentity[], members: ProcessIdentity[]): void {
+  activeCustody()?.contain?.(roots, members);
 }

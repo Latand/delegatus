@@ -577,11 +577,11 @@ test("a dropped send settles as failed, and the fence stops the queue from deliv
   }
 });
 
-test("a queued send survives the open-turn orphan stop and reaches the replacement host once", async () => {
+test.each(["orphan", "deploy", "handoff"] as const)("a queued send survives the %s stop and reaches the replacement host once", async mode => {
   const started = Date.parse("2026-11-18T12:00:00Z");
   let now = started;
   setSystemTime(now);
-  const active = fixture("orphan-queued-send", { engine: "claude", sqlite: true, now: () => now });
+  const active = fixture(mode + "-queued-send", { engine: "claude", sqlite: true, now: () => now });
   const native = ownFixtureTree(spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }));
   const key = { engine: "claude" as const, sessionId: active.generationId };
   const entry = active.registry.hostEntry(key)!;
@@ -599,13 +599,26 @@ test("a queued send survives the open-turn orphan stop and reaches the replaceme
     const clientMessageId = "accepted-before-stop";
     const { operationId } = acceptSend(active, { clientMessageId, text });
     const abandoned = acceptSend(active, { clientMessageId: "bounded-wait" });
-    now += SETTLEMENT_WINDOW_MS + 1;
+    now += mode === "deploy" ? 1 : SETTLEMENT_WINDOW_MS + 1;
     const observed = now;
-    expect(await stop()).toMatchObject({ state: "grace", until: observed + graceMs });
     const ports = { registry: active.registry, client: active.client, now: () => now };
-    expect((await resolveSendReceipt(operationId, ports))?.state).toBe("in-flight");
-    now += graceMs;
-    expect(await stop()).toEqual({ state: "stopped" });
+    if (mode === "orphan") {
+      expect(await stop()).toMatchObject({ state: "grace", until: observed + graceMs });
+      expect((await resolveSendReceipt(operationId, ports))?.state).toBe("in-flight");
+      now += graceMs;
+      expect(await stop()).toEqual({ state: "stopped" });
+    } else {
+      const identity = captureProcessIdentity(native.pid!);
+      if (mode === "handoff") expect(active.registry.markStructuredHostHandoff(key, identity)).toBe(true);
+      else {
+        const { recordHostStop } = await import("./hostExit");
+        recordHostStop(identity, "SIGTERM", "deploy-cut");
+      }
+      await stopFixtureTree(native);
+      expect(active.registry.hostEntry(key)?.orphanRecovery).toBeUndefined();
+      expect((await resolveSendReceipt(operationId, ports))?.state).toBe("in-flight");
+      expect(active.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    }
     expect(active.registry.hostEntry(key)?.orphanRecovery).toEqual({ claimEpoch: entry.claimEpoch, observedAt: observed, stopped: true });
     expect((await settleDueSends(ports)).settled).toEqual([]);
 
