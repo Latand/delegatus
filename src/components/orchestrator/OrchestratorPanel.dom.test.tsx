@@ -106,6 +106,7 @@ const feedDependencies = {
 
 const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH, UNBOUND_STATUS_RETRY_MS } = await import("./OrchestratorPanel");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
+const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("./openSeatTick");
 const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("./useSeatFile");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
@@ -173,7 +174,7 @@ function installFetch(): void {
       incumbentReads += 1;
       if (incumbentReadDown) return { ok: false, status: 503, json: async () => ({}) } as Response;
       const target = new URL(url, "http://localhost").searchParams.get("project");
-      return { ok: true, status: 200, json: async () => (target === "atlas" ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
+      return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
     if (url.startsWith("/api/orchestrator/seat?")) {
@@ -2244,7 +2245,7 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
     belowHeader: <p data-test-legatus-lines="">state, gauge, disclosure</p>,
     column: (tab: string) => { columns.push(tab); return <div data-test-legatus-column={tab} />; },
     count: 4,
-    workersFact: <span data-test-legatus-workers="">workers 14 / 30</span>,
+    facts: <p data-test-legatus-facts="">Tick every 20 min Codex workers 14 / 30</p>,
   };
   /* A press before the seat is drawn: the column opens when it is. */
   requestLegatusNeeds();
@@ -2265,9 +2266,9 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   expect(head.querySelector("[data-role-mark]")!.getAttribute("data-role-mark")).toBe("legatus");
   expect(head.querySelector('[data-role-avatar="orchestrator"]')).toBeNull();
   expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
-  /* The header's facts row counts the machine's workers in the project limit chip's place. */
-  expect(head.querySelector("[data-orchestrator-identity] [data-test-legatus-workers]")).not.toBeNull();
-  expect(head.querySelector("[data-worker-limit-chip]")).toBeNull();
+  /* The header's second row is the facts alone: no control and no incident row of a project's seat in it. */
+  expect([...head.querySelector(".seat-meta")!.children].map((child) => child.hasAttribute("data-test-legatus-facts"))).toEqual([true]);
+  expect(head.querySelector("[data-orchestrator-incumbent], [data-seat-tick-switch], [data-orchestrator-rotate], [data-worker-limit-chip]")).toBeNull();
   /* Four forms wait across projects, and the seat's word is still its own turn's: the column counts the forms. */
   expect(head.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("needs-you");
   /* The pending press opened the column on «Needs you», once. Too narrow to stand
@@ -2284,6 +2285,67 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   await act(async () => { requestLegatusNeeds(); await settle(); });
   expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();
   resetDecisionSurfacesForTests();
+});
+
+test("the Legatus seat's controls stand behind its settings button: opened by it and by a request for the tick panel, closed by Escape with the focus back", async () => {
+  resetDecisionSurfacesForTests();
+  resetPendingSeatTickPanel();
+  incumbentStatus = incumbent({ project: "legatus:install-1" });
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const legatus = { belowHeader: null, column: () => null, count: 0, facts: <p>facts</p> };
+  const host = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.append(host as never);
+  const root = createRoot(host);
+  roots.add(root);
+  flushSync(() => root.render(
+    <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
+  ));
+  await settle();
+  flushSync(() => undefined);
+  const settings = host.querySelector("[data-seat-settings]") as HTMLButtonElement;
+  expect(settings.getAttribute("aria-label")).toBe("Legatus controls: rotate, model, account and mandate");
+  const popover = () => dom.document.querySelector("[data-seat-settings-popover]") as unknown as HTMLElement | null;
+  expect(popover()).toBeNull();
+  settings.focus();
+  await act(async () => { settings.click(); await settle(); });
+  expect(settings.getAttribute("aria-expanded")).toBe("true");
+  /* Every control of a project seat's row, one labelled row each, the tick as a button with no slider. */
+  expect([...popover()!.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Model", "Account", "Context", "Tick", "Reports", "Read aloud"]);
+  expect(popover()!.querySelector("[role=slider], [data-seat-tick-switch]")).toBeNull();
+  for (const control of ["[data-orchestrator-rotate]", "[data-seat-reports-chip]", "button[data-seat-tick-chip]", "[data-orchestrator-context]"]) expect(popover()!.querySelector(control)).not.toBeNull();
+  await act(async () => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never); });
+  expect(popover()).toBeNull();
+  expect(dom.document.activeElement as unknown).toBe(settings);
+  /* The board's notice asks for the tick panel: the settings open and their tick answers. */
+  await act(async () => { requestSeatTickPanel("legatus:install-1"); await settle(); });
+  expect(popover()).not.toBeNull();
+  expect(dom.document.querySelector('[data-seat-tick-popover="legatus:install-1"]')).not.toBeNull();
+  resetPendingSeatTickPanel();
+});
+
+test("an open incident takes the Legatus seat's word and dot, on the open head and on the folded strip, and never a project seat's", async () => {
+  incumbentStatus = incumbent();
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const word = async (slots: { incident?: boolean } | null, collapsed = false) => {
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    dom.document.body.append(host as never);
+    const root = createRoot(host);
+    roots.add(root);
+    const legatus = slots ? { belowHeader: null, column: () => null, count: 0, facts: null, ...slots } : undefined;
+    flushSync(() => root.render(
+      <OrchestratorPanel project={slots ? "legatus:install-1" : "atlas"} projectName="Seat" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" collapsed={collapsed} seatRead={read} {...(legatus ? { legatus: legatus as never } : {})} />,
+    ));
+    await settle();
+    flushSync(() => undefined);
+    const state = host.querySelector(".seat-title .state")!;
+    return { text: state.textContent, danger: state.classList.contains("failed") };
+  };
+  expect(await word({ incident: true })).toEqual({ text: "incident", danger: true });
+  expect(await word({ incident: true }, true)).toEqual({ text: "incident", danger: true });
+  const calm = await word({ incident: false });
+  expect(calm.text).not.toBe("incident");
+  expect(calm.danger).toBe(false);
+  expect(await word(null)).toEqual(calm);
 });
 
 test("a panel handed its host's seat read shows that seat and never polls the seat route itself (#1695 kanban seat)", async () => {
