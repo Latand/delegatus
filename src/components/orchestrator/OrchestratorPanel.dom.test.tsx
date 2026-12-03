@@ -2287,6 +2287,26 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   resetDecisionSurfacesForTests();
 });
 
+/** A browser commits React's update between two listeners of one native event;
+    a dispatch from script does not. Every window listener bound while this is on
+    flushes after it runs. */
+function flushBetweenWindowListeners(): { restore: () => void } {
+  const target = dom as unknown as { addEventListener: (...args: unknown[]) => void; removeEventListener: (...args: unknown[]) => void };
+  const add = target.addEventListener;
+  const remove = target.removeEventListener;
+  const wrapped = new Map<unknown, unknown>();
+  target.addEventListener = function (this: unknown, type, listener, options) {
+    if (type !== "keydown" && type !== "pointerdown") return add.call(this, type, listener, options);
+    const flushing = wrapped.get(listener) ?? ((event: unknown) => { flushSync(() => (listener as (event: unknown) => void)(event)); });
+    wrapped.set(listener, flushing);
+    return add.call(this, type, flushing, options);
+  };
+  target.removeEventListener = function (this: unknown, type, listener, options) {
+    return remove.call(this, type, wrapped.get(listener) ?? listener, options);
+  };
+  return { restore: () => { target.addEventListener = add; target.removeEventListener = remove; } };
+}
+
 test("the Legatus seat's controls stand behind its settings button: opened by it and by a request for the tick panel, closed by Escape with the focus back", async () => {
   resetDecisionSurfacesForTests();
   resetPendingSeatTickPanel();
@@ -2297,9 +2317,12 @@ test("the Legatus seat's controls stand behind its settings button: opened by it
   dom.document.body.append(host as never);
   const root = createRoot(host);
   roots.add(root);
-  flushSync(() => root.render(
+  const listeners = flushBetweenWindowListeners();
+  /* New callbacks and arrays each time, as a poll hands the header. */
+  const render = () => root.render(
     <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
-  ));
+  );
+  flushSync(render);
   await settle();
   flushSync(() => undefined);
   const settings = host.querySelector("[data-seat-settings]") as HTMLButtonElement;
@@ -2313,9 +2336,36 @@ test("the Legatus seat's controls stand behind its settings button: opened by it
   expect([...popover()!.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Model", "Account", "Context", "Tick", "Reports", "Read aloud"]);
   expect(popover()!.querySelector("[role=slider], [data-seat-tick-switch]")).toBeNull();
   for (const control of ["[data-orchestrator-rotate]", "[data-seat-reports-chip]", "button[data-seat-tick-chip]", "[data-orchestrator-context]"]) expect(popover()!.querySelector(control)).not.toBeNull();
-  await act(async () => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never); });
+  /* Dispatched outside `act`, so React commits between two listeners as it does in a browser. */
+  const dismiss = async (event: unknown, target: unknown = window) => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    (target as EventTarget).dispatchEvent(event as Event);
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    await act(async () => { await settle(); });
+  };
+  const escape = () => dismiss(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const pressOutside = () => dismiss(new dom.MouseEvent("pointerdown", { bubbles: true }), dom.document.body);
+  /* A panel opened from the settings, with the header re-rendered under it: each press closes one window. */
+  for (const [chipSelector, panelSelector] of [["button[data-seat-tick-chip]", "[data-seat-tick-popover]"], ["[data-seat-reports-chip]", "[data-seat-reports-popover]"]] as const) {
+    for (const press of [escape, pressOutside]) {
+      if (!popover()) await act(async () => { settings.focus(); settings.click(); await settle(); });
+      const chip = popover()!.querySelector(chipSelector) as HTMLButtonElement;
+      await act(async () => { chip.focus(); chip.click(); await settle(); });
+      expect(dom.document.querySelector(panelSelector)).not.toBeNull();
+      await act(async () => { render(); await settle(); });
+      await press();
+      expect(dom.document.querySelector(panelSelector)).toBeNull();
+      expect(popover()).not.toBeNull();
+      if (press === escape) expect(dom.document.activeElement as unknown).toBe(chip);
+      await press();
+      expect(popover()).toBeNull();
+    }
+  }
+  await act(async () => { settings.focus(); settings.click(); await settle(); });
+  await escape();
   expect(popover()).toBeNull();
   expect(dom.document.activeElement as unknown).toBe(settings);
+  listeners.restore();
   /* The board's notice asks for the tick panel: the settings open and their tick answers. */
   await act(async () => { requestSeatTickPanel("legatus:install-1"); await settle(); });
   expect(popover()).not.toBeNull();

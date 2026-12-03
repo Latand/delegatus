@@ -41201,8 +41201,23 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
           await page.waitForTimeout(400);
           await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
-          await page.keyboard.press("Escape");
-          await page.waitForSelector("[data-seat-tick-popover]", { state: "detached", timeout: 10_000 });
+          /* One Escape closes the panel alone, also once a poll has re-rendered the header
+             under it. The first combination waits that poll out, for both panels. */
+          const polled = base === "1440-uk-light";
+          const escapeNested = async (panel: string) => {
+            if (polled) await page.waitForTimeout(12_000);
+            await page.keyboard.press("Escape");
+            await page.waitForSelector(panel, { state: "detached", timeout: 10_000 });
+            await page.waitForTimeout(200);
+            if (!await page.locator("[data-seat-settings-popover]").count()) {
+              fail("settings", `one Escape on ${panel} closed the settings too`);
+              await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
+            }
+          };
+          await escapeNested("[data-seat-tick-popover]");
+          await page.click("[data-seat-settings-popover] [data-seat-reports-chip]");
+          await page.waitForSelector("[data-seat-reports-popover]", { timeout: 10_000 });
+          await escapeNested("[data-seat-reports-popover]");
           await page.keyboard.press("Escape");
           await page.waitForSelector("[data-seat-settings-popover]", { state: "detached", timeout: 10_000 });
           await page.click('[data-legatus-column] [data-decision-tab="reports"]');

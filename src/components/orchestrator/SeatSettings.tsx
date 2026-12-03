@@ -1,7 +1,7 @@
 "use client";
 
 import { CornerDownRight, SlidersHorizontal } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import type { LaunchAccountCatalog } from "@/components/draft/AgentLaunchControls";
@@ -54,6 +54,11 @@ export function SeatSettings(props: SeatSettingsProps) {
   const [openFor, setOpenFor] = useState<string | null>(() => hasPendingSeatTickPanel(project) ? project : null);
   const open = openFor === project;
   useEffect(() => onSeatTickPanelRequest((target) => { if (target === project) setOpenFor(project); }), [project]);
+  /* One identity across re-renders: the settings' key and outside-press
+     listeners then stay registered ahead of those of a panel opened from here,
+     and yield to it. A listener bound again after the panel's would run once
+     the panel is gone, and the same press would close both. */
+  const close = useCallback(() => setOpenFor(null), []);
   return (
     <>
       <button
@@ -69,7 +74,7 @@ export function SeatSettings(props: SeatSettingsProps) {
       >
         <SlidersHorizontal aria-hidden />
       </button>
-      {open ? <SeatSettingsPopover {...props} anchorRef={anchorRef} onClose={() => setOpenFor(null)} /> : null}
+      {open ? <SeatSettingsPopover {...props} anchorRef={anchorRef} onClose={close} /> : null}
     </>
   );
 }
