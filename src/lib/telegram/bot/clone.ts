@@ -185,19 +185,16 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       ...(common.publication_kind ? { onPublicationRefused } : {}),
       ...(payload ? { payload } : {}),
       beforeSend: async () => {
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
+        try {
+          await authorize();
+          await port.refreshAuthority?.();
+          await authorize();
+          if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
+          await beforeDispatch?.();
+        } catch (error) {
+          if (error instanceof TelegramBotError && (error.code === "confirmation_invalid" || error.code === "forbidden")) confirmationRefusal = error;
           throw error;
         }
-        await port.refreshAuthority?.();
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
-          throw error;
-        }
-        if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
-        await beforeDispatch?.();
       } }, original);
     if (result.kind === "sent") {
       const messages = (result.messageIds ?? [result.messageId]).map(message_id => ({ message_id, date: result.sentAt,
