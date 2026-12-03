@@ -265,8 +265,8 @@ function decidedBy(request: PrototypeDeliveryContext, project: string, expectedP
   if (inProcess(request)) {
     if (request.kind === "legatus") {
       try {
-        const ruleId = legatusDecisionRule(project, request.conversationId, request.ruleId);
-        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}), ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
+        const citation = legatusDecisionRule(project, request.conversationId, request.ruleId);
+        return { kind: "legatus", conversationId: request.conversationId, ...citation, ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
       } catch (error) {
         if (error instanceof RoleMemoryRefusal) throw new PrototypeError(error.message, 409);
         throw error;
