@@ -1,3 +1,4 @@
+import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
@@ -575,6 +576,7 @@ export interface SeatTickSources {
   seatEverHeld?: (project: string) => boolean;
   /** Projects that currently hold an active seat. */
   activeSeats: () => string[];
+  capacityGovernor?: typeof checkCapacity;
   workerCounts?: typeof projectWorkerCounts;
   pipelines: () => readonly Pipeline[];
   /** Settled lanes the hot store has already let go of (#1289). Cold storage,
@@ -874,6 +876,7 @@ export function defaultSeatTickSources(): SeatTickSources {
        folder's old identity is the seat of the key its lanes are written to. */
     seatEverHeld: (project) => orchestratorSeatEverHeld(project),
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
+    capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
     pipelines: () => deepFreeze(loadPipelinesForList()),
     archivedPipelines: () => loadArchivedPipelinesForList(),

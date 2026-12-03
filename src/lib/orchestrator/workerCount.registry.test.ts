@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,6 +78,21 @@ test("live children stay counted through seat rotation in JSON and SQLite regist
       beginOrchestratorSeatIntent({ project: "one", mandate: "Coordinate work", clientRequestId: `new-${sqliteMode}`, mode: "spawn" });
       completeOrchestratorSeatIntent({ project: "one", clientRequestId: `new-${sqliteMode}`, conversationId: "conversation_seat_new", path: null });
       expect(projectWorkerCounts({ pipelines: () => [] }).byProject.get("one")).toBe(1);
+      const count = () => projectWorkerCounts({ pipelines: () => [] }, { resolveSeatDirectories: false });
+      const lookups = spyOn(registry, "workerConversationAliases");
+      try {
+        expect(count().byProject.get("one")).toBe(1);
+        for (let n = 0; n < 8; n++) {
+          const key = `rotation-${n}`;
+          beginOrchestratorSeatIntent({ project: "other", mandate: "Coordinate work", clientRequestId: key, mode: "spawn" });
+          completeOrchestratorSeatIntent({ project: "other", clientRequestId: key, conversationId: `conversation_rotation_${n}`, path: null });
+        }
+        expect(count().byProject.get("one")).toBe(1);
+        expect(lookups.mock.calls.map(([ids]) => [...ids].sort())).toEqual(
+          Array(2).fill([childId, "conversation_seat_old"].sort()));
+        expect(projectWorkerCounts({ pipelines: () => [], children: () => [] }, { resolveSeatDirectories: false }).machine).toBe(0);
+        expect(lookups).toHaveBeenCalledTimes(2);
+      } finally { lookups.mockRestore(); }
       const entry = registry.readOnlySnapshot().entries[`codex:${childSession}`]!;
       registry.upsert({ ...entry, status: "dead" });
       expect(projectWorkerCounts({ pipelines: () => [] }).machine).toBe(0);

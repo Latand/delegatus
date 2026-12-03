@@ -41,6 +41,7 @@ function sources(over: Partial<LegatusScreenSources> = {}): LegatusScreenSources
       ? [peerRow("repo-shared", "install-pc", "PC"), peerRow("repo-shared", "install-staging", "staging", { st: "waiting", stale: true })]
       : [peerRow("repo-private", "install-pc", "PC")],
     peerUrls: () => new Map([["install-pc", "https://pc.example.test/"]]),
+    capacityGauge: () => null,
     machineWorkers: () => ({ running: 14, limit: 30 }),
     ticks: () => () => null,
     ...over,
@@ -158,4 +159,16 @@ test("an unreadable settings store leaves the cards without a tick and the scree
   const summaries = seatTickSummaries(() => { throw new Error("store busy"); }, ports);
   const read = legatusScreenRead(() => true, true, sources({ ticks: () => summaries }));
   expect(read.orchestrators.filter((card) => !card.remote).every((card) => card.tick === undefined)).toBe(true);
+});
+
+test("the owner sees the last capacity sample and a member never opens the machine gauge", () => {
+  const gauge = { at: NOW, targetPercent: { min: 75, max: 80 }, cpuPercent: 79, memoryPercent: 75, availableBytes: 4 * 1024 ** 3,
+    swapPercent: 5, userPercent: 10, psi: 30, temperatureC: 70, decision: "hold" as const,
+    reason: "In target band", criticalSince: null, limitHold: null };
+  let reads = 0;
+  const local = sources({ capacityGauge: () => { reads++; return gauge; } });
+  expect(legatusScreenRead(() => true, false, local).capacity).toBeNull();
+  expect(reads).toBe(0);
+  expect(legatusScreenRead(() => true, true, local).capacity).toEqual(gauge);
+  expect(reads).toBe(1);
 });
