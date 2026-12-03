@@ -131,14 +131,18 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
     });
     let stderr = "";
     const decoder = new TextDecoder();
+    const reader = child.stderr.getReader();
     try {
-      for await (const chunk of child.stderr) {
-        stderr += decoder.decode(chunk, { stream: true });
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        stderr += decoder.decode(value, { stream: true });
         if (/^\[runtime journal\] vacuum (?:reclaimed|failed).*\n/m.test(stderr)) {
           child.kill();
         }
       }
     } finally {
+      reader.releaseLock();
       if (child.exitCode === null) child.kill();
       await child.exited;
     }
