@@ -22,7 +22,7 @@ import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFen
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { previewAgentMemoryCap, PIPELINE_MEMORY_DEFAULT_ROLE } from "@/lib/runtime/agentMemorySettings";
-import { readSelf } from "@/lib/links/self";
+import { backgroundPublicOrigin } from "@/lib/links/self";
 import { readFileConfirmationLink } from "@/lib/telegram/bot/fileConfirmationContract";
 import { STAGE_RETIREMENT } from "@/lib/flows/retirement";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -925,6 +925,7 @@ async function dispatchViewerControl(
       ...(pathname === "/api/external-relay/clone-requests" && result.code === "clone_request_open" && objectRecord(result.open) ? { open: result.open } : {}),
       ...(Array.isArray(result.sentMessageIds) && result.sentMessageIds.every((id) => typeof id === "number") ? { sentMessageIds: result.sentMessageIds } : {}),
       ...(readFileConfirmationLink(result.confirmation) ? { confirmation: readFileConfirmationLink(result.confirmation) } : {}),
+      ...(readFileConfirmationLink(result.confirmation) && reportedOrigin(result.confirmationOrigin) ? { confirmationOrigin: reportedOrigin(result.confirmationOrigin) } : {}),
       ...(text(result.secretClass) ? { secretClass: text(result.secretClass) } : {}),
       ...(refusals.length ? { refusals } : {}),
     });
@@ -6483,17 +6484,22 @@ async function telegramBotSend(args: McpToolArgs, control: ViewerControlDependen
   return redactPayload(result);
 }
 
-function telegramFileConfirmation(value: unknown) {
+/** A bare http(s) origin, as the Viewer route reports it; anything else is ignored. */
+function reportedOrigin(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") && url.origin === value ? url.origin : null;
+  } catch { return null; }
+}
+
+/** The owner opens this link from wherever the agent relays it (often Telegram):
+ * the origin the Viewer reported (its configured public origin or saved
+ * address), else the saved address read here, else the local control origin. */
+function telegramFileConfirmation(value: unknown, viewerOrigin?: unknown) {
   const link = readFileConfirmationLink(value);
   if (!link) return null;
-  const published = readSelf()?.publicUrl;
-  let origin = viewerControlOrigin();
-  if (published) {
-    try {
-      const url = new URL(published);
-      if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) origin = url.origin;
-    } catch { /* An invalid saved address keeps the local control origin. */ }
-  }
+  const origin = reportedOrigin(viewerOrigin) ?? backgroundPublicOrigin() ?? viewerControlOrigin();
   return { ...link, url: new URL(link.url, origin).href };
 }
 
@@ -6510,7 +6516,7 @@ async function telegramBotSendMedia(args: McpToolArgs, control: ViewerControlDep
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
       const code = error.details.code;
-      const confirmation = telegramFileConfirmation(error.details.confirmation);
+      const confirmation = telegramFileConfirmation(error.details.confirmation, error.details.confirmationOrigin);
       throw new McpToolRefusal(confirmation ? error.message.replace(readFileConfirmationLink(error.details.confirmation)!.url, confirmation.url) : error.message, { code, retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
         ...(confirmation ? { confirmation } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals) } : {}) });
@@ -6535,7 +6541,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
       const code = error.details.code;
-      const confirmation = telegramFileConfirmation(error.details.confirmation);
+      const confirmation = telegramFileConfirmation(error.details.confirmation, error.details.confirmationOrigin);
       const { retryAfterSeconds, secretClass } = error.details;
       throw new McpToolRefusal(confirmation ? error.message.replace(readFileConfirmationLink(error.details.confirmation)!.url, confirmation.url) : error.message, {
         code,

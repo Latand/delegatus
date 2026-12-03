@@ -3,12 +3,13 @@
 import { Check, ChevronRight, Copy, Eye, EyeOff, MoreHorizontal } from "lucide-react";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { copyText } from "@/components/feed/CopyButton";
+import { CopyButton, copyText } from "@/components/feed/CopyButton";
 import { OpenAiServicesList, type ServiceFeature } from "@/components/keys/OpenAiServices";
 import { CHATGPT_SETTINGS_URL, PASTE_LIMIT, PASTE_REFUSALS, PLAN_USAGE_URL, type PasteRefusal, type PlanStatus } from "@/lib/chatgptPlan/public";
 import { KEYS_CHANGED_EVENT } from "@/components/keys/openKeys";
 import { ValueField } from "@/components/keys/ValueField";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
+import { loopbackPage, useLoopbackPage } from "@/hooks/useLoopbackPage";
 import { useLocale } from "@/lib/i18n";
 import {
   KEY_PROVIDER_NAME, maskedTail, maskKey, maskPastedLines, validKeyValue,
@@ -590,6 +591,11 @@ const authorizeLink = (value: string | undefined) => {
   } catch { return undefined; }
 };
 
+/** The loopback port an authorization page returns to, so a link is only offered for the attempt that still listens there. */
+const returnPort = (authorizeUrl: string) => {
+  try { return Number(new URL(new URL(authorizeUrl).searchParams.get("redirect_uri") ?? "").port); } catch { return undefined; }
+};
+
 function useChatGPTPlan(open: boolean) {
   const [status, setStatus] = useState<PlanStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -653,10 +659,16 @@ function useChatGPTPlan(open: boolean) {
     setManualUrl(undefined);
     setPasteRefusal(undefined);
     const signingIn = action === "sign-in" || action === "sign-in-again" || action === "enable-plan";
+    /*
+     * A browser on another computer opens no tab yet. Its sign-in ends on an
+     * error page, so the row first says what to expect and shows the tunnel to
+     * this attempt's port; the person then opens the page from the row's link.
+     */
+    const remote = !loopbackPage();
     // Open from the click itself so the asynchronous request survives popup blockers.
     let tab: Window | null = null;
     try {
-      if (signingIn) {
+      if (signingIn && !remote) {
         tab = window.open("about:blank", "_blank");
         if (tab) tab.opener = null;
       }
@@ -665,10 +677,11 @@ function useChatGPTPlan(open: boolean) {
         : post({ action: action === "sign-in-again" ? "sign-in" : action }));
       if (!response.ok) throw new Error("action refused");
       if (signingIn) {
-        const url = authorizeLink((await response.json()).authorizeUrl);
+        const started = await response.json() as { authorizeUrl?: string; callbackPort?: number };
+        const url = authorizeLink(started.authorizeUrl);
         if (!url) throw new Error("authorization unavailable");
         if (tab && !tab.closed) tab.location.replace(url); else setManualUrl(url);
-        setStatus({ state: "connecting", awaitingCallback: true });
+        setStatus({ state: "connecting", awaitingCallback: true, callbackPort: started.callbackPort });
       } else if (action === "acknowledge") {
         setStatus(previous => previous && { ...previous, acknowledged: true });
       } else setStatus(null);
@@ -710,34 +723,75 @@ function useChatGPTPlan(open: boolean) {
  * The address of the page a browser on another computer reaches after
  * sign-in. Shown whenever an attempt still waits for its callback, because
  * whether the browser is local cannot be told reliably. The field is
- * write-only and empties when sent.
+ * write-only and empties when sent. `remote` has its instruction above the row's
+ * buttons and adds a clipboard button; a refused clipboard leaves the field to
+ * the person's own paste.
  */
-function PlanAddressPaste({ size, plan: { busy, paste, pasteRefusal: refusal, clearPasteRefusal } }: { size: Size; plan: ReturnType<typeof useChatGPTPlan> }) {
+function PlanAddressPaste({ size, remote, plan: { busy, paste, pasteRefusal: refusal, clearPasteRefusal } }: { size: Size; remote: boolean; plan: ReturnType<typeof useChatGPTPlan> }) {
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const input = useRef<HTMLInputElement>(null);
   const fieldId = useId();
   const [has, setHas] = useState(false);
+  const [clipboard, setClipboard] = useState<"denied" | "empty">();
   const control = coarse ? "min-h-11 text-body" : size === "menu" ? "h-7 text-[11.5px]" : "h-8 text-ui";
   const send = async () => {
     const value = input.current?.value ?? "";
     if (input.current) input.current.value = "";
     setHas(false);
+    setClipboard(undefined);
     await paste(value);
   };
+  const fromClipboard = async () => {
+    clearPasteRefusal();
+    let text: string | undefined;
+    // Absent on a plain-HTTP address, and refused when the person or the browser says no.
+    try { text = (await navigator.clipboard.readText()).trim(); } catch { /* the field below takes a manual paste */ }
+    const field = input.current;
+    if (!field) return;
+    if (text) {
+      field.value = text.slice(0, PASTE_LIMIT);
+      setHas(true);
+    }
+    setClipboard(text ? undefined : text === undefined ? "denied" : "empty");
+    field.focus();
+  };
+  const button = `${control} shrink-0 whitespace-nowrap rounded-control border border-border bg-card px-2.5 font-semibold text-primary hover:bg-sunken disabled:opacity-45 ${FOCUS}`;
   return (
     <div data-chatgpt-plan-paste="" className="flex w-full flex-col gap-1">
-      <p className="text-ui text-secondary">{t("chatgptPlan.paste.hint")}</p>
+      {remote ? null : <p className="text-ui text-secondary">{t("chatgptPlan.paste.hint")}</p>}
       <label htmlFor={fieldId} className="text-ui font-semibold text-primary">{t("chatgptPlan.paste.label")}</label>
       {/* An address is long: the field takes the whole line at every size and its button goes under it. */}
       <form className="flex w-full flex-wrap items-center gap-1" onSubmit={(event) => { event.preventDefault(); void send(); }}>
         <ValueField ref={input} id={fieldId} maxLength={PASTE_LIMIT} disabled={busy} placeholder="http://127.0.0.1:…"
-          onChange={(event) => { setHas(Boolean(event.target.value.trim())); clearPasteRefusal(); }}
+          onChange={(event) => { setHas(Boolean(event.target.value.trim())); setClipboard(undefined); clearPasteRefusal(); }}
           className={`${control} min-w-0 flex-1 basis-full rounded-control border bg-canvas px-2 font-mono text-primary placeholder:text-muted ${FOCUS} ${refusal ? "border-danger" : "border-border"}`} />
-        <button type="submit" disabled={!has || busy} data-chatgpt-plan-paste-submit=""
-          className={`${control} shrink-0 whitespace-nowrap rounded-control border border-border bg-card px-2.5 font-semibold text-primary hover:bg-sunken disabled:opacity-45 ${FOCUS}`}>{t("chatgptPlan.paste.submit")}</button>
+        {remote ? <button type="button" disabled={busy} data-chatgpt-plan-clipboard="" onClick={() => void fromClipboard()} className={button}>{t("chatgptPlan.paste.clipboard")}</button> : null}
+        <button type="submit" disabled={!has || busy} data-chatgpt-plan-paste-submit="" className={button}>{t("chatgptPlan.paste.submit")}</button>
       </form>
+      {clipboard ? <p role="status" data-chatgpt-plan-clipboard-state={clipboard} className="text-ui text-warning">{t(`chatgptPlan.paste.clipboard.${clipboard}`)}</p> : null}
       {refusal ? <PasteRefusalLine refusal={refusal} /> : null}
+    </div>
+  );
+}
+
+/**
+ * The way to finish without pasting: a tunnel from this browser's computer to
+ * the port the current attempt listens on, so the 127.0.0.1 page loads. The
+ * SSH name of the server is not known here (Delegatus's public address can
+ * belong to a proxy), so the command leaves a placeholder. It holds the port
+ * alone, nothing of the sign-in itself.
+ */
+function PlanTunnel({ port }: { port: number }) {
+  const { t } = useLocale();
+  const command = `ssh -N -L ${port}:127.0.0.1:${port} <server>`;
+  return (
+    <div data-chatgpt-plan-tunnel={port} className="flex w-full flex-col gap-1">
+      <p className="text-ui text-secondary">{t("chatgptPlan.remote.tunnel")}</p>
+      <div className="flex w-full items-center gap-1">
+        <code className="block min-w-0 flex-1 select-all whitespace-pre-wrap break-words rounded-control bg-sunken px-2 py-1 font-mono text-ui leading-5 text-primary">{command}</code>
+        <CopyButton text={command} label={t("chatgptPlan.remote.copyTunnel")} />
+      </div>
     </div>
   );
 }
@@ -756,6 +810,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const remote = !useLoopbackPage();
   const { status, busy, failed, actionFailed, action, pasteRefusal, manualUrl, load } = plan;
   // `LLV_CHATGPT_PLAN_CLIENT_ID=off`: the person who set it turned the row off.
   if (!status || status.state === "off") return null;
@@ -767,7 +822,10 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
   const sheet = size === "sheet";
   const connected = state === "connected";
   const modelMissing = connected && status.planModels?.voiceBackend === false;
-  const authenticationUrl = state === "connecting" ? authorizeLink(status.authorizeUrl) ?? manualUrl : undefined;
+  const waiting = state === "connecting" && status.awaitingCallback === true;
+  const remoteWaiting = remote && waiting;
+  const startedUrl = manualUrl && (!remote || (waiting && (!status.callbackPort || returnPort(manualUrl) === status.callbackPort))) ? manualUrl : undefined;
+  const authenticationUrl = state === "connecting" ? authorizeLink(status.authorizeUrl) ?? startedUrl : undefined;
   const canStart = state === "not_connected" || state === "reconnect_required" || state === "plan_disabled";
   const canSignOut = connected || state === "plan_disabled" || state === "reconnect_required" || state === "plan_limit" || state === "retry_later";
   const button = `${coarse ? "min-h-11 text-label" : "min-h-7 text-ui"} self-start rounded-control px-2 py-1 font-semibold disabled:opacity-60 ${FOCUS}`;
@@ -783,7 +841,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         <div className="flex min-w-0 flex-1 flex-col gap-px">
           <span className="font-semibold text-body text-primary">{t("chatgptPlan.title")}</span>
           <span className={`break-words font-medium leading-4 ${owner && rejected ? "text-warning" : "text-muted"} ${sheet ? "text-label" : "text-ui"}`} role="status">
-            {!owner ? t("chatgptPlan.ownerOnly") : rejected ? t("chatgptPlan.reason.client_rejected") : modelMissing ? t("chatgptPlan.modelMissing") : t(`chatgptPlan.state.${state}`)}
+            {!owner ? t("chatgptPlan.ownerOnly") : rejected ? t("chatgptPlan.reason.client_rejected") : modelMissing ? t("chatgptPlan.modelMissing") : remoteWaiting ? t("chatgptPlan.remote.state") : t(`chatgptPlan.state.${state}`)}
             {owner && !rejected && status.account?.email ? <> · {status.account.email}</> : null}
           </span>
         </div>
@@ -802,13 +860,16 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         onClick={() => void action(state === "plan_disabled" ? "enable-plan" : rejected ? "sign-in-again" : "sign-in")}>
         {t(state === "plan_disabled" ? "chatgptPlan.enable" : rejected ? "chatgptPlan.signInAgain" : "chatgptPlan.continue")}
       </button> : null}
+      {owner && remoteWaiting ? <p data-chatgpt-plan-remote="" className="text-ui text-primary">{t("chatgptPlan.remote.hint")}</p> : null}
       {owner && state === "connecting" ? (
         <div className="flex flex-wrap gap-1">
-          {authenticationUrl ? <a className={`${button} underline`} href={authenticationUrl} target="_blank" rel="noopener noreferrer">{t("chatgptPlan.continue")}</a> : null}
+          {authenticationUrl ? <a data-chatgpt-plan-open="" className={`${button} ${remoteWaiting ? "inline-flex items-center bg-brand text-on-brand" : "underline"}`} href={authenticationUrl} target="_blank" rel="noopener noreferrer">
+            {t(remoteWaiting ? "chatgptPlan.remote.open" : "chatgptPlan.continue")}</a> : null}
           <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("cancel")}>{t("keys.cancel")}</button>
         </div>
       ) : null}
-      {owner && state === "connecting" && status.awaitingCallback ? <PlanAddressPaste size={size} plan={plan} /> : null}
+      {owner && waiting ? <PlanAddressPaste size={size} remote={remote} plan={plan} /> : null}
+      {owner && remoteWaiting && status.callbackPort ? <PlanTunnel port={status.callbackPort} /> : null}
       {owner && connected && !modelMissing && !status.acknowledged ? (
         <div className="flex flex-col gap-1">
           <p className="text-ui text-secondary">{t("chatgptPlan.firstUse")}</p>

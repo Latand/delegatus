@@ -33,6 +33,8 @@ export type PlanStatus = {
   authorizeUrl?: string;
   /** The pending attempt can still take its callback, including a pasted address. */
   awaitingCallback?: boolean;
+  /** The current attempt's loopback callback port, for an SSH tunnel from the browser's computer. */
+  callbackPort?: number;
 };
 
 export type PlanBilling = { source: "plan" } | { source: "key"; reason: PlanFallback }

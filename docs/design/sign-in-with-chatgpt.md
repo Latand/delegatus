@@ -707,6 +707,29 @@ the button, and sends it with
   callback has not been taken, and the row shows the field whenever it does,
   for a local browser too. A local browser's callback reaches the listener
   first and the field goes away on the next poll.
+- **A page opened at a public address explains first.** When the page's own
+  host is not loopback (`src/hooks/useLoopbackPage.ts`), **Continue with
+  ChatGPT** starts the attempt and opens no tab. The row then shows, together:
+  what the tab will look like after sign-in and that this is expected, the
+  link **Open the sign-in page**, the address field with **Paste from
+  clipboard**, and the tunnel command below. The clipboard button calls
+  `navigator.clipboard.readText()` from the click and only fills the field;
+  the person still presses **Finish sign-in**, and the address goes through
+  the same `paste` action. A clipboard that is refused, missing (plain HTTP)
+  or empty is explained, and the field takes a manual paste. The link is
+  offered only while the status names the port its own `redirect_uri` carries,
+  so an attempt replaced in another tab loses it. This choice picks words and
+  steps and grants nothing. A loopback page opens the tab from the click.
+- **An SSH tunnel finishes without pasting.** `callbackPort`, in the answer
+  that starts the attempt and in the owner's status while the callback is
+  awaited, is the port this attempt's listener holds. The row turns it into
+  `ssh -N -L <port>:127.0.0.1:<port> <server>`, visible before the sign-in
+  page is opened. Run on the browser's computer, it carries the redirect to
+  the listener with the exact `Host` it checks. `<server>` stays a placeholder:
+  no setting records an SSH name, and the public address can belong to a
+  proxy. The command holds nothing from the authorization request. The port
+  changes with every attempt and with a retry, and a closed attempt's port
+  refuses connections. `redirect_uri` and its validation are the same either way.
 - **The same protection as the callback** (`PlanOAuth.paste` in `oauth.ts`):
   the owner gate of every write; the pending attempt of this Viewer
   generation; `http`, host `127.0.0.1`, the attempt's exact port and
@@ -968,6 +991,8 @@ It uses the existing `KeyRow` layout and the row menu of
 | Not connected | What the sign-in is for: Voice Delegatus's text turns run on the ChatGPT plan instead of the OpenAI API key. It names no other feature while only Voice reaches `src/lib/chatgptPlan/session.ts`; memory and Asks you still need a key. The row says nothing about the agents' Codex accounts: the line under the OpenAI services list says it once, when a key is saved. | **Continue with ChatGPT** |
 | Connecting | "Finish sign-in in the browser tab." | Cancel |
 | Connecting, callback not taken | the same, then: if the tab shows an error page after sign-in, copy its address and paste it here; this happens when Delegatus runs on another computer | address field with **Finish sign-in** under it, at every size |
+| Connecting, callback not taken, page opened at a public address | what the tab shows after sign-in and that it is expected, then the optional tunnel command with this attempt's port | **Open the sign-in page**, Cancel, address field with **Paste from clipboard** and **Finish sign-in**, copy button for the command |
+| Clipboard refused, missing or empty | what to do instead | the same field |
 | Pasted address refused | the reason in words, with what to do next | the same field |
 | Pasted address refused because no attempt waits (`paste_no_attempt`) | the status read that follows ends the attempt and the field goes; the reason stays in the row until the next action | **Continue with ChatGPT** |
 | Connected | email (owner only) and "Using ChatGPT plan" | Menu: Manage usage (opens `https://chatgpt.com/settings/usage`), Sign out |
@@ -1096,6 +1121,9 @@ runs by path through `scripts/gate-slot.sh`.
     staging gives `off_staging`;
   - a remote Host and a Host rewritten to 127.0.0.1 both get
     `awaitingCallback` while pending;
+  - a TCP forwarder standing in for `ssh -L` finishes the current attempt
+    through its `callbackPort`, while the port of a cancelled attempt refuses
+    connections and its address is refused at the current port;
   - the pasted address: success with one exchange, reuse, wrong scheme,
     host, user info, path or port, another or a repeated `state`, a cut
     address, an expired attempt, a member, a spawn-capability caller, and a

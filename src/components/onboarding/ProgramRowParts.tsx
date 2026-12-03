@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { RectangleGoggles, RefreshCw } from "lucide-react";
 
@@ -8,6 +8,7 @@ import { EngineMark } from "@/components/EngineMark";
 import { CopyButton } from "@/components/feed/CopyButton";
 import { DOT_CLASS, StatusDot, type DotTone } from "@/components/settings/StatusDot";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useLoopbackPage } from "@/hooks/useLoopbackPage";
 import { useLocale } from "@/lib/i18n";
 
 /**
@@ -43,9 +44,6 @@ export function programInstalls(value: unknown): ProgramInstalls {
 /** A state's words take the tone of the dot that leads them. */
 export const TONE_INK: Record<DotTone, string> = { ok: "text-success", warn: "text-warning", off: "text-secondary" };
 
-const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[?::1\]?)$/i;
-const noSubscription = () => () => {};
-
 /**
  * Whether "this computer" is true: the browser runs on the computer that runs
  * Delegatus: the page was reached at a loopback address. A phone is always
@@ -54,7 +52,7 @@ const noSubscription = () => () => {};
  */
 export function useOnHost(): boolean {
   const phone = useIsMobile();
-  const loopback = useSyncExternalStore(noSubscription, () => LOOPBACK.test(window.location.hostname), () => false);
+  const loopback = useLoopbackPage();
   return loopback && !phone;
 }
 

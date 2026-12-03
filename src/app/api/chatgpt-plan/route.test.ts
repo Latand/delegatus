@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { request as httpRequest } from "node:http";
+import { createServer as createTcpServer, connect, type Server as TcpServer, type Socket } from "node:net";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { discovery, grant, jwks, label, modelsUrl, now, planFixture, synth, until } from "@/lib/chatgptPlan/plan.fixture";
@@ -157,6 +159,92 @@ test("a Host rewritten to 127.0.0.1 still gets the paste field, and the loopback
   await until(() => globals.__delegatusChatGPTPlan?.oauth.pending === false);
   expect(await status()).toMatchObject({ state: "connected" });
   expect(await status()).not.toHaveProperty("awaitingCallback");
+});
+
+/**
+ * `ssh -N -L <port>:127.0.0.1:<port> <server>` as the person's computer runs it:
+ * a local listener whose bytes reach the attempt's listener unchanged. The
+ * forwarder takes port 0 here because the real port is busy on this machine;
+ * the browser still sends the redirect's own Host, as it would through SSH.
+ */
+async function sshStyleTunnel(remotePort: number) {
+  const sockets = new Set<Socket>();
+  const server: TcpServer = createTcpServer(local => {
+    const remote = connect({ host: "127.0.0.1", port: remotePort });
+    for (const socket of [local, remote]) { sockets.add(socket); socket.on("error", () => { local.destroy(); remote.destroy(); }); }
+    local.pipe(remote).pipe(local);
+  });
+  await new Promise<void>(resolve => server.listen({ host: "127.0.0.1", port: 0 }, resolve));
+  const port = (server.address() as { port: number }).port;
+  /** The browser's request for the page OpenAI redirected it to, sent into the tunnel. */
+  const open = (address: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const target = new URL(address);
+    const req = httpRequest({ host: "127.0.0.1", port, path: target.pathname + target.search, headers: { host: target.host } }, res => {
+      let body = "";
+      res.setEncoding("utf8").on("data", chunk => { body += chunk; }).on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject).end();
+  });
+  const close = async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  };
+  return { open, close };
+}
+
+test("a remote browser's SSH tunnel to the current attempt's port finishes sign-in; an earlier attempt's port does not", async () => {
+  const saved = process.env.LLV_TS_HOST;
+  const host = "viewer.example";
+  process.env.LLV_TS_HOST = host;
+  const remote = { host, origin: `https://${host}` };
+  const logs = spyOn(console, "info").mockImplementation(() => {});
+  const tunnels: Array<Awaited<ReturnType<typeof sshStyleTunnel>>> = [];
+  const held = createTcpServer(socket => socket.destroy());
+  try {
+    const first = await POST(raw("POST", { action: "sign-in" }, remote));
+    const firstBody = await first.json() as { authorizeUrl: string; callbackPort: number };
+    const firstAuthorize = new URL(firstBody.authorizeUrl).searchParams;
+    // The answer that starts the attempt already names its port, before any tab opens.
+    expect(firstBody.callbackPort).toBe(Number(new URL(firstAuthorize.get("redirect_uri")!).port));
+    expect(await status(remote)).toMatchObject({ state: "connecting", awaitingCallback: true, callbackPort: firstBody.callbackPort });
+    expect((await POST(raw("POST", { action: "cancel" }, remote))).status).toBe(200);
+    // The cancelled attempt's listener is gone: a tunnel to its port reaches nothing.
+    const stale = await sshStyleTunnel(firstBody.callbackPort);
+    tunnels.push(stale);
+    await expect(stale.open(pageAddress(firstAuthorize))).rejects.toThrow();
+    // Held by someone else meanwhile, so the next attempt cannot be given the same port.
+    await new Promise<void>((resolve, reject) => { held.once("error", reject).listen({ host: "127.0.0.1", port: firstBody.callbackPort }, resolve); });
+
+    const authorize = await signIn(remote);
+    const port = Number(new URL(authorize.get("redirect_uri")!).port);
+    const current = await status(remote);
+    expect(current).toMatchObject({ state: "connecting", callbackPort: port });
+    expect(port).not.toBe(firstBody.callbackPort);
+    const tunnel = await sshStyleTunnel(current.callbackPort);
+    tunnels.push(tunnel);
+    // The earlier attempt's page, carried to the current port, is refused and sends nothing.
+    const foreign = new URL(pageAddress(firstAuthorize));
+    foreign.port = String(port);
+    expect((await tunnel.open(foreign.href)).status).toBe(400);
+    expect(exchanges()).toHaveLength(0);
+    expect(await status(remote)).toMatchObject({ state: "connecting", awaitingCallback: true });
+
+    const reached = await tunnel.open(pageAddress(authorize));
+    expect(reached).toEqual({ status: 200, body: "Return to Delegatus. You can close this tab." });
+    await until(() => globals.__delegatusChatGPTPlan?.oauth.pending === false);
+    expect(await status(remote)).toMatchObject({ state: "connected", account: { email: label } });
+    expect(await status(remote)).not.toHaveProperty("callbackPort");
+    expect(exchanges()).toHaveLength(1);
+    expect((exchanges()[0].init?.body as URLSearchParams).get("redirect_uri")).toBe(authorize.get("redirect_uri"));
+    // Nothing logged carries the callback's parameters.
+    const output = JSON.stringify(logs.mock.calls);
+    for (const secret of [synth("code"), authorize.get("state")!, firstAuthorize.get("state")!]) expect(output).not.toContain(secret);
+  } finally {
+    for (const tunnel of tunnels) await tunnel.close();
+    if (held.listening) await new Promise<void>(resolve => held.close(() => resolve()));
+    logs.mockRestore();
+    if (saved === undefined) delete process.env.LLV_TS_HOST; else process.env.LLV_TS_HOST = saved;
+  }
 });
 
 test("wrong, foreign and cut addresses are refused in words and leave the attempt pending", async () => {

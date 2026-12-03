@@ -95,6 +95,8 @@ const PLAN_SCENES: Record<string, PlanStatus> = {
   connecting: { state: "connecting" },
   waiting: { state: "connecting", awaitingCallback: true },
   refused: { state: "connecting", awaitingCallback: true },
+  remote: { state: "not_connected" },
+  "remote-denied": { state: "not_connected" },
   ended: { state: "connecting", awaitingCallback: true },
   connected: { state: "connected", account: { email: "Example account" }, acknowledged: true },
   firstUse: { state: "connected", acknowledged: false },
@@ -244,6 +246,12 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     if (method === "DELETE") {
       planStatus = { state: "not_connected", revocationConfirmed: true };
       return json({ revocationConfirmed: true });
+    }
+    if (body.action === "sign-in" && planScene.startsWith("remote")) {
+      planStatus = { state: "connecting", awaitingCallback: true, callbackPort: 53682 };
+      const authorize = new URL("https://auth.openai.com/api/accounts/authorize");
+      authorize.searchParams.set("redirect_uri", "http://127.0.0.1:53682/auth/callback");
+      return json({ authorizeUrl: authorize.href, callbackPort: 53682 });
     }
     if (body.action === "cancel") planStatus = { state: "not_connected" };
     // A pasted address from another attempt is refused and the attempt keeps waiting.

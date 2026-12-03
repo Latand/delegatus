@@ -57,6 +57,18 @@ export class PlanOAuth {
   get retryUrl() { return this.attempt?.retryUrl; }
   /** True while a pending attempt can still take a callback, from its listener or pasted by the person. */
   get awaitingCallback() { return !!this.attempt?.listener && !this.attempt.listener.accepted; }
+  /**
+   * The port the pending attempt's loopback listener holds while it can still
+   * take its callback. The redirect URI stays `http://127.0.0.1:<port>/auth/callback`;
+   * a browser on another computer reaches it through `ssh -L <port>:127.0.0.1:<port>`.
+   * A retry listens again, so the port is read per status, never kept.
+   */
+  get callbackPort(): number | undefined {
+    const listener = this.attempt?.listener;
+    if (!listener || listener.accepted) return undefined;
+    const port = Number(listener.address.slice(listener.address.lastIndexOf(":") + 1));
+    return Number.isInteger(port) && port > 0 && port < 65_536 ? port : undefined;
+  }
 
   constructor(private readonly store: PlanStore, private readonly oidc: PlanOidc,
     private readonly now = Date.now, private readonly timeoutMs = 10 * 60_000, private readonly platform = process.platform) {}

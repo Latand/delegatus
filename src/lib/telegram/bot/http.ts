@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { backgroundPublicOrigin } from "@/lib/links/self";
 import { UnsafeTelegramSessionError } from "../sessionStore";
 
 import type { TelegramBotErrorCode } from "./contracts";
@@ -74,6 +75,9 @@ export function telegramBotFailure(error: unknown): NextResponse {
       ...(error.extra.sentMessageIds ? { sentMessageIds: error.extra.sentMessageIds } : {}),
       ...(error.extra.refusals ? { refusals: error.extra.refusals } : {}),
       ...(error.extra.confirmation ? { confirmation: error.extra.confirmation } : {}),
+      // The MCP server runs without the Viewer's public-origin settings, so
+      // the Viewer names the origin the owner's confirmation link should use.
+      ...(error.extra.confirmation && backgroundPublicOrigin() ? { confirmationOrigin: backgroundPublicOrigin() } : {}),
       ...(error.extra.secretClass ? { secretClass: error.extra.secretClass } : {}),
     }, { status: STATUS[error.code] ?? 400 });
   }

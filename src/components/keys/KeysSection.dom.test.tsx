@@ -795,3 +795,133 @@ test("the address field stays hidden once the callback was taken, and the off se
   expect(host.querySelector("[data-keys-row='chatgpt-plan']")).toBeNull();
   expect([...host.querySelectorAll("[data-keys-row]")].map(node => node.getAttribute("data-keys-row"))).toContain("openai");
 });
+
+const authorizeAt = (port: number) => `https://auth.openai.com/api/accounts/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${port}/auth/callback`)}`;
+
+/** The page as a browser at `address` sees it, with every tab it opens and every clipboard read recorded. */
+async function atAddress(address: string, readText: (() => Promise<string>) | undefined, body: (opened: unknown[][]) => Promise<void>) {
+  const was = dom.location.href;
+  dom.happyDOM.setURL(address);
+  const opened: unknown[][] = [];
+  const open = window.open;
+  window.open = ((...args: unknown[]) => { opened.push(args); return { opener: null, closed: false, close: () => {}, location: { replace: (url: string) => { opened.push([url]); } } }; }) as unknown as typeof window.open;
+  const writer = dom.navigator.clipboard;
+  Object.defineProperty(dom.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { clipboard.push(text); }, ...(readText ? { readText } : {}) } });
+  try { await body(opened); } finally {
+    window.open = open;
+    Object.defineProperty(dom.navigator, "clipboard", { configurable: true, value: writer });
+    dom.happyDOM.setURL(was);
+  }
+}
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: a remote page explains the sign-in, shows this attempt's tunnel and only then offers the sign-in page; the clipboard button fills the field`, async () => {
+  setLocale(lang);
+  const address = "http://127.0.0.1:41234/auth/callback?state=fixture-state&code=fixture-code";
+  let plan: Record<string, unknown> = { state: "not_connected" };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    const { action } = call.body as { action: string };
+    if (action === "cancel") { plan = { state: "not_connected" }; return Response.json({ ok: true, revocationConfirmed: true }); }
+    if (action === "paste") { plan = { state: "connected", acknowledged: true }; return Response.json({ ok: true }); }
+    /* A second attempt listens on another port. */
+    const port = calls.filter(made => (made.body as { action?: string } | null)?.action === "sign-in").length === 1 ? 40111 : 41234;
+    plan = { state: "connecting", awaitingCallback: true, callbackPort: port };
+    return Response.json({ authorizeUrl: authorizeAt(port), callbackPort: port });
+  });
+  await atAddress("https://delegatus.example.net/", async () => ` ${address}\n`, async opened => {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    const plan = () => row(host, "chatgpt-plan");
+    await click(plan().querySelector("[data-chatgpt-plan-start]"));
+    expect(opened).toEqual([]);
+    expect(plan().querySelector("[data-chatgpt-plan-remote]")!.textContent).toBe(translate(lang, "chatgptPlan.remote.hint"));
+    if (lang === "uk") expect(plan().textContent).toContain("Після входу вкладка покаже помилку з адресою 127.0.0.1, це нормально. Скопіюйте адресу з рядка браузера й вставте сюди");
+    expect(plan().querySelector("label")!.textContent).toBe(translate(lang, "chatgptPlan.paste.label"));
+    expect(plan().querySelector("[data-chatgpt-plan-clipboard]")!.textContent).toBe(translate(lang, "chatgptPlan.paste.clipboard"));
+    expect(plan().querySelector("[data-chatgpt-plan-tunnel] code")!.textContent).toBe("ssh -N -L 40111:127.0.0.1:40111 <server>");
+    expect(plan().querySelector("[data-chatgpt-plan-open]")!.getAttribute("href")).toBe(authorizeAt(40111));
+    expect(plan().querySelector("[data-chatgpt-plan-open]")!.getAttribute("target")).toBe("_blank");
+
+    await click([...plan().querySelectorAll("button")].find(button => button.textContent === translate(lang, "keys.cancel"))!);
+    await settle(); await settle();
+    expect(plan().getAttribute("data-chatgpt-plan-state")).toBe("not_connected");
+    expect(plan().querySelector("[data-chatgpt-plan-tunnel]")).toBeNull();
+    await click(plan().querySelector("[data-chatgpt-plan-start]"));
+    expect(plan().querySelector("[data-chatgpt-plan-tunnel] code")!.textContent).toBe("ssh -N -L 41234:127.0.0.1:41234 <server>");
+    await click(plan().querySelector("[data-chatgpt-plan-tunnel] button"));
+    expect(clipboard).toEqual(["ssh -N -L 41234:127.0.0.1:41234 <server>"]);
+
+    const submit = plan().querySelector<HTMLButtonElement>("[data-chatgpt-plan-paste-submit]")!;
+    expect(submit.disabled).toBe(true);
+    await click(plan().querySelector("[data-chatgpt-plan-clipboard]"));
+    expect(submit.disabled).toBe(false);
+    /* Nothing is sent until the person finishes, and then it is the same paste action. */
+    expect(calls.some(call => (call.body as { action?: string } | null)?.action === "paste")).toBe(false);
+    await act(async () => { plan().querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+    await settle(); await settle();
+    expect(calls.filter(call => (call.body as { action?: string } | null)?.action === "paste").map(call => call.body)).toEqual([{ action: "paste", address }]);
+    expect(plan().getAttribute("data-chatgpt-plan-state")).toBe("connected");
+    expect(host.innerHTML).not.toContain("fixture-code");
+    expect(opened).toEqual([]);
+  });
+});
+
+for (const [name, readText, state] of [
+  ["denied", async () => { throw new DOMException("denied", "NotAllowedError"); }, "denied"],
+  ["unavailable on plain HTTP", undefined, "denied"],
+  ["empty", async () => "", "empty"],
+] as const) test(`a clipboard that is ${name} is explained, and a manual paste still finishes the sign-in`, async () => {
+  const address = "http://127.0.0.1:41234/auth/callback?state=fixture-state&code=fixture-code";
+  serve(answer(), call => call.url !== "/api/chatgpt-plan" ? undefined
+    : Response.json(call.method === "GET" ? { state: "connecting", awaitingCallback: true, callbackPort: 41234 } : { ok: true }));
+  await atAddress("http://delegatus.example.net/", readText, async () => {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    const field = row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-paste]")!;
+    await click(field.querySelector("[data-chatgpt-plan-clipboard]"));
+    expect(field.querySelector("[data-chatgpt-plan-clipboard-state]")!.textContent).toBe(translate("en", `chatgptPlan.paste.clipboard.${state}`));
+    const input = field.querySelector<HTMLInputElement>("input")!;
+    expect(input.disabled).toBe(false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(input, address);
+      input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    expect(field.querySelector("[data-chatgpt-plan-clipboard-state]")).toBeNull();
+    await act(async () => { field.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+    await settle(); await settle();
+    expect(calls.filter(call => call.method === "POST").map(call => call.body)).toEqual([{ action: "paste", address }]);
+  });
+});
+
+test("a sign-in page of an attempt that another tab replaced is no longer offered", async () => {
+  let plan: Record<string, unknown> = { state: "not_connected" };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    /* The next status read already describes the attempt another tab started. */
+    plan = { state: "connecting", awaitingCallback: true, callbackPort: 41234 };
+    return Response.json({ authorizeUrl: authorizeAt(40111), callbackPort: 40111 });
+  });
+  await atAddress("https://delegatus.example.net/", undefined, async () => {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")).not.toBeNull();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 2_100)); });
+    await settle();
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-tunnel]")!.getAttribute("data-chatgpt-plan-tunnel")).toBe("41234");
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")).toBeNull();
+  });
+});
+
+for (const address of ["http://localhost/", "http://127.0.0.1:8898/"]) test(`a page at ${address} opens the sign-in tab from the click and keeps its own words`, async () => {
+  serve(answer(), call => call.url !== "/api/chatgpt-plan" ? undefined
+    : Response.json(call.method === "GET" ? { state: "not_connected" } : { authorizeUrl: authorizeAt(40111), callbackPort: 40111 }));
+  await atAddress(address, undefined, async opened => {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
+    expect(opened).toEqual([["about:blank", "_blank"], [authorizeAt(40111)]]);
+    const plan = row(host, "chatgpt-plan");
+    expect(plan.querySelector("[role=status]")!.textContent).toBe(translate("en", "chatgptPlan.state.connecting"));
+    expect(plan.querySelector("[data-chatgpt-plan-paste]")!.textContent).toContain(translate("en", "chatgptPlan.paste.hint"));
+    expect(plan.querySelector("[data-chatgpt-plan-remote], [data-chatgpt-plan-tunnel], [data-chatgpt-plan-clipboard]")).toBeNull();
+  });
+});

@@ -4,6 +4,7 @@ import { ChevronDown, KeyRound, Loader2, Lock } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { ValueField } from "@/components/keys/ValueField";
+import { loopbackPage } from "@/hooks/useLoopbackPage";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { SecretRefusal } from "@/lib/secretRequests/types";
 import { SECRET_BODY_TYPE, SECRET_REVISION_HEADER, secretFilename, secretTarget, type SecretActionAnswer, type SecretRequestView } from "@/lib/secretRequests/view";
@@ -34,7 +35,7 @@ function inputProblem(value: string, request: SecretRequestView): InputProblem |
 
 function unencrypted(): boolean {
   if (typeof window === "undefined" || window.isSecureContext) return false;
-  return !/^(?:localhost\.?|.*\.localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location.hostname);
+  return !loopbackPage();
 }
 
 export function SecretRequestCard({ request, onCollapse, onUpdate }: {
