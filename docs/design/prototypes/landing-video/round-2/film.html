@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A software factory that learns · Short film · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="round.css">
+  <script defer src="../assets/en/captions.js"></script>
+  <script defer src="player.js"></script>
+</head>
+<body class="film">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Navigation"><a href="#board">Interface</a><a href="#install">Install</a>
+      <span class="langs"><a lang="en" hreflang="en" href="film.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Your coding agents carry lessons from past mistakes into the next task.</p></div>
+      <figure class="cinema">
+            <video playsinline preload="none" poster="../../../../../public/brand/schemes/en/06-orchestrator-map.svg" aria-label="Short film" src="media/Delegatus-Arc-EN.mp4"></video>
+            <figcaption><button class="watch" data-watch type="button"><span aria-hidden="true">▶</span> Play film</button><span>English · 1:21</span></figcaption>
+            <label class="pick" hidden>Choose the English film file <input type="file" accept="video/mp4"></label>
+          </figure>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>The project Board</h2><p>The orchestrator runs each request through independent review. On the Board, you can see where work stands and which decisions need you.</p></div>
+        <img class="board" width="1200" height="590" src="board-en.svg" alt="Board with refund tasks in Inbox, In progress and Waiting. The refunds card shows its build, review and verification stages.">
+      </div>
+    </section>
+    <section class="lesson wrap" id="learning">
+      <div class="lesson-intro"><h2>How agents learn from review</h2><p>After the report, the Builder keeps the lesson. A curator merges duplicate rules and archives stale ones. Each new Builder starts with the current set.</p></div>
+      <ol class="record">
+        <li><h3>Reviewer’s finding</h3><p>Searching for “Lamp” missed the lamp because of the capital L.</p></li>
+        <li class="rule"><h3>Rule saved by the Builder after the fix</h3><p>Test search with mixed-case input</p></li>
+        <li><h3>Next task · filter a report</h3><p>Another Builder starts with that rule and checks that “Draft” and “draft” find the same reports.</p></li>
+      </ol>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Install Delegatus</h2><p>Install the CLI with Bun, then start Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+</body>
+</html>

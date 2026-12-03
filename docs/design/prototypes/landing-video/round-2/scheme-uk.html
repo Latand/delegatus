@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Фабрика ПЗ, що вчиться · Анімована схема · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="round.css">
+  <script defer src="player.js"></script>
+</head>
+<body class="scheme">
+  <a class="skip" href="#main">Перейти до вмісту</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Навігація"><a href="#board">Інтерфейс</a><a href="#install">Встановлення</a>
+      <span class="langs"><a lang="en" hreflang="en" href="scheme.html">EN</a> <a lang="uk" hreflang="uk" href="scheme-uk.html" aria-current="page">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>Фабрика ПЗ, <span>що вчиться</span></h1><p>Ваші агенти розробки застосовують уроки попередніх помилок у наступній задачі.</p></div>
+      <section class="guide" aria-label="Анімована схема">
+            <div class="scene" >
+                <div class="map">
+                  <svg class="wires" viewBox="0 0 800 360" preserveAspectRatio="none" aria-hidden="true">
+                    <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z"/></marker></defs>
+                    <g fill="none" stroke-width="2" marker-end="url(#arrow)">
+                      <path d="M178 171H330"/>
+                      <path d="M432 161C507 161 515 79 603 79"/>
+                      <path d="M656 137V218"/>
+                      <path d="M605 263C515 263 511 185 432 185"/>
+                    </g>
+                  </svg>
+                  <div class="node orchestrator"><i aria-hidden="true"></i><span>Оркестратор</span></div>
+                  <div class="node board-node"><i aria-hidden="true"></i><span>Дошка</span></div>
+                  <div class="node builder"><i aria-hidden="true"></i><span>Розробник</span></div>
+                  <div class="node reviewer"><i aria-hidden="true"></i><span>Рев’юер</span></div>
+                </div>
+                <div class="scene-copy"><h2>Хто працює над запитом</h2><p>Оркестратор приймає запит, координує агентів і надсилає вам перевірені зміни.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><div class="project-art"><img src="../../../../../public/brand/schemes/uk/01-project.svg" width="1440" height="660" alt="Підготовка проєкту">
+                  <svg viewBox="0 0 1440 660" aria-hidden="true" focusable="false">
+            <rect x="820" y="530" width="243" height="31" rx="15" fill="#39314b"/>
+            <circle cx="838" cy="545" r="4" fill="#77d59b"/>
+            <text x="852" y="552" font-size="16" font-weight="600" fill="#fbefde">Оркестратор на зв’язку</text>
+          </svg></div></div>
+                <div class="scene-copy"><h2>Підготовка проєкту</h2><p>Відкрийте теку з кодом і створіть оркестратора для цього проєкту.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/uk/02-tasks.svg" width="1440" height="660" alt="План на Дошці"></div>
+                <div class="scene-copy"><h2>План на Дошці</h2><p>Оркестратор розкладає запит на задачі. Тут один агент створює поле пошуку, а другий під’єднує його до каталогу.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/uk/03-legat.svg" width="1440" height="660" alt="Відповідь на запитання"></div>
+                <div class="scene-copy"><h2>Відповідь на запитання</h2><p>Агент потребує рішення. Можете відповісти самі або дозволити Легату скористатися вашим попереднім вибором.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/uk/04-review.svg" width="1440" height="660" alt="Перевірка змін"></div>
+                <div class="scene-copy"><h2>Перевірка змін</h2><p>Незалежний Рев’юер перевіряє зміни. Після виправлення їх перевіряє новий Рев’юер.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/uk/05-ticker.svg" width="1440" height="660" alt="Пробудження оркестратора"></div>
+                <div class="scene-copy"><h2>Пробудження оркестратора</h2><p>Рев’ю пройдено. Тікер помічає, що звіту ще немає, і будить оркестратора.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/uk/06-orchestrator-map.svg" width="1440" height="660" alt="Звіт про роботу"></div>
+                <div class="scene-copy"><h2>Звіт про роботу</h2><p>У звіті є посилання на перевірений пул-реквест. Ви вирішуєте, коли зливати зміни.</p></div>
+              </div>
+            <div class="transport"><span>Анімована схема</span><div>
+              <button type="button" data-back aria-label="Попередня сцена">←</button>
+              <output aria-live="off">1 / 7</output>
+              <button type="button" data-next aria-label="Наступна сцена">→</button>
+              <button type="button" data-toggle data-play="Старт" data-pause="Пауза">Старт</button>
+            </div></div></section>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>Дошка проєкту</h2><p>Оркестратор веде кожен запит до незалежного рев’ю. На Дошці видно, як просувається робота й де потрібне ваше рішення.</p></div>
+        <img class="board" width="1200" height="590" src="board-uk.svg" alt="Дошка із задачами про повернення платежів у колонках «Вхідні», «У роботі» й «Очікують». На картці видно етапи розробки та перевірки.">
+      </div>
+    </section>
+    <section class="lesson wrap" id="learning">
+      <div class="lesson-intro"><h2>Як агенти вчаться на рев’ю</h2><p>Після звіту Розробник зберігає урок. Куратор об’єднує дублікати й архівує застарілі правила. Кожен новий Розробник починає роботу з чинними правилами.</p></div>
+      <ol class="record">
+        <li><h3>Знахідка Рев’юера</h3><p>За запитом «Лампа» пошук пропустив лампу через велику літеру.</p></li>
+        <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
+        <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник отримує це правило й перевіряє, що «Чернетка» і «чернетка» знаходять ті самі звіти.</p></li>
+      </ol>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Встановити Delegatus</h2><p>Встановіть CLI за допомогою Bun і запустіть Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+</body>
+</html>
