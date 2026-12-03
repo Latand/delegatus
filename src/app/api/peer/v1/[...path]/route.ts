@@ -7,6 +7,9 @@ import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
 import { sharedProjects, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
+import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
+import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
+import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,28 +19,59 @@ const answer = (body: object, status = 200) => {
 };
 const unauthorized = unauthorizedPeer;
 
+/** `limit` names the check the body failed. */
+class BodyRefusal extends Error { constructor(readonly limit: string) { super("malformed"); } }
 async function json(req: NextRequest): Promise<unknown> {
-  if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") throw new Error("malformed");
-  if (Number(req.headers.get("content-length") ?? 0) > 1_048_576) throw new Error("malformed");
+  if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") throw new BodyRefusal("content-type");
+  if (Number(req.headers.get("content-length") ?? 0) > SYNC_BODY_BYTES) throw new BodyRefusal("request-bytes");
   const reader = req.body?.getReader();
-  if (!reader) throw new Error("malformed");
+  if (!reader) throw new BodyRefusal("json");
   let length = 0;
   const chunks: Uint8Array[] = [];
   while (true) {
     const part = await reader.read();
     if (part.done) break;
     length += part.value.byteLength;
-    if (length > 1_048_576) { await reader.cancel(); throw new Error("malformed"); }
+    if (length > SYNC_BODY_BYTES) { await reader.cancel(); throw new BodyRefusal("request-bytes"); }
     chunks.push(part.value);
   }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new BodyRefusal("json"); }
+}
+/** Records what a sync of this grant ended with, and says why in the log. */
+function served(grant: Parameters<typeof markGrantSync>[0], error: string | null, detail?: string): void {
+  if (error) console.warn(`[linked boards] sync serve failed: ${error}${detail ? ` (${detail})` : ""}`);
+  markGrantSync(grant, error, detail ?? null);
+}
+/** A page that failed a check, with the check's name for the caller. */
+function refusedPage(limit: string): NextResponse {
+  const response = answer({ error: "malformed" }, 400);
+  const name = syncDetail(limit);
+  if (name) response.headers.set(SYNC_LIMIT_HEADER, name);
+  return response;
 }
 
 export async function POST(req: NextRequest, context: Context): Promise<NextResponse> {
+  const rejection = rejectCrossOrigin(req);
+  if (rejection) return rejection;
   const path = (await context.params).path.join("/");
   if (path === "pair/probe") {
     try { const result = probePair((await json(req) as { id?: unknown }).id, req.headers.get("authorization")); return answer(result.body, result.status); }
     catch { return unauthorized(); }
+  }
+  // One-click linking (M.14): filed and collected before any grant exists.
+  if (path === "link/request" || path === "link/claim") {
+    let input: unknown;
+    try { input = await json(req); } catch { return unauthorized(); }
+    try {
+      const result = path === "link/request" ? createLinkRequest(input) : await claimLinkRequest(input);
+      const response = answer(result.body, result.status);
+      if (result.status === 429) response.headers.set("retry-after", "60");
+      return response;
+    } catch (error) {
+      console.warn(`[linked installs] ${path} failed: ${syncCause(error)}`);
+      return answer({ error: "busy" }, 503);
+    }
   }
   if (path === "pair") {
     try { const result = pairIncoming(await json(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
@@ -47,13 +81,13 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
   if (!grant) return unauthorized();
   if (path === "boards/sync") {
     let input: unknown;
-    let malformed = false;
-    try { input = await json(req); } catch { malformed = true; }
+    let refusal: string | null = null;
+    try { input = await json(req); } catch (error) { refusal = error instanceof BodyRefusal ? error.limit : "json"; }
     // A body can arrive long after the headers; a grant revoked meanwhile
     // gets the same 401 as any stranger and writes nothing.
     const current = authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync");
     if (current?.id !== grant.id) return unauthorized();
-    if (malformed) { markGrantSync(current, "malformed"); return answer({ error: "malformed" }, 400); }
+    if (refusal) { served(current, "malformed", refusal); return refusedPage(refusal); }
     try {
       const result = await incomingSync(current, input);
       if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
@@ -83,13 +117,29 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
           if (!finalLink || finalLink.install !== freshLink.install || finalLink.projects.size !== freshLink.projects.size
             || [...freshLink.projects].some(project => !finalLink.projects.has(project))) return unauthorized();
         }
-        (result.body as Record<string, unknown>).sm = result.agreed ? seatMessagesPart(freshLink) : { v: 1 };
+        let waited = false;
+        (result.body as Record<string, unknown>).sm = result.agreed ? await linkStoreStep("seat-part", () => {
+          const live = linkedPeer("grant", current.id);
+          return live && live.install === freshLink.install ? seatMessagesPart(live) : { v: 1 as const };
+        }, () => { waited = true; }) : { v: 1 };
+        // A wait for the store yields: the answer leaves only while the grant
+        // and the sharing it was built under still hold.
+        if (waited) {
+          if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+          if ((result.body as { s?: unknown }).s !== sharedDigest(sharedProjects())) { served(current, "sharing-changed"); return answer({ error: "sharing-changed" }, 409); }
+        }
       }
-      markGrantSync(current, result.status === 200 ? null : String((result.body as { error?: string }).error ?? "unavailable"));
-      return answer(result.body, result.status);
+      if (result.status === 200) served(current, null);
+      else served(current, (result.body as { error?: string }).error ?? "unavailable", result.limit);
+      return result.limit ? refusedPage(result.limit) : answer(result.body, result.status);
     } catch (error) {
-      const code = error instanceof SeatMessageRefusal ? error.code : "malformed";
-      markGrantSync(current, code); return answer({ error: code }, code === "quota" ? 429 : 400);
+      if (error instanceof SeatMessageRefusal) { served(current, error.code); return answer({ error: error.code }, error.code === "quota" ? 429 : 400); }
+      // A writer that outlasted the wait is the caller's to try again; anything
+      // else is this machine's failure, said by its fixed cause.
+      if (linkStoreBusy(error)) { served(current, "busy"); const busy = answer({ error: "busy" }, 503); busy.headers.set("retry-after", "2"); return busy; }
+      const cause = syncCause(error);
+      served(current, "peer-failed", cause);
+      return answer({ error: "peer-failed", cause }, 500);
     }
   }
   usedGrant(grant, false);
@@ -110,6 +160,8 @@ export async function GET(req: NextRequest, context: Context): Promise<NextRespo
 }
 
 export async function DELETE(req: NextRequest, context: Context): Promise<NextResponse> {
+  const rejection = rejectCrossOrigin(req);
+  if (rejection) return rejection;
   const path = (await context.params).path.join("/");
   const grant = authorizePeer(req.headers.get("x-delegatus-peer"));
   if (!grant) return unauthorized();

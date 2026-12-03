@@ -21,6 +21,9 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
+@import "../components/onboarding/explainers/explainers.css";
+
 /* Role frames on agent conversations: drawn only under
    `html[data-role-frame]`, see src/lib/roleFrames.ts. */
 @import "../styles/roleFrames.css";
@@ -394,6 +397,8 @@ body {
 :root[data-composer-focused] [data-attention-pulse][data-attention-pulse],
 :root[data-composer-focused] .mglyph[data-live="1"]::before,
 :root[data-composer-focused] .mglyph[data-live="1"] *,
+:root[data-composer-focused] .emark-neon[data-live="1"]::before,
+:root[data-composer-focused] .emark-neon[data-live="1"] *,
 :root[data-composer-focused] .animate-pulse {
   animation-play-state: paused;
 }
@@ -904,3 +909,5 @@ body {
    chip and the own-message navigator. Both are drawn into it from elsewhere
    (the receipts, the feed), so the row takes no room while it holds neither. */
 [data-composer-status-line]:not(:has([data-receipts-chip], [data-own-steps])) { display: none; }
+
+textarea[data-composer-field] { field-sizing: content; }

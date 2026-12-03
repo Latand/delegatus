@@ -88,3 +88,24 @@ test("ignore strips parts; a media-only reply keeps its local references for sta
   expect(checkedAnswerV2({ ...reply(""), action: "ignore", buttons: [[{text:"x",url:"https://example.com"}]] }, request, caps)).toEqual({ action: "ignore", text: "", reply_to: null, format: "plain", buttons: [] });
   expect(checkedAnswerV2(reply("", "plain", { attachments: [{path:"exec-1.png",kind:"photo",caption:"x"}] }), request, caps)).not.toBeNull();
 });
+
+test("rich replies keep formatting around mention labels and still refuse unsafe targets", () => {
+  const mention = "[Person](tg://user?id=7)";
+  const literal = "`" + mention + "`";
+  const rest = `**update** [source](https://example.org) ${literal}`;
+  expect(checkedAnswerV2(reply(`${mention}, ${rest}`), request, caps))
+    .toMatchObject({ format: "rich_markdown", text: `Person, ${rest}` });
+  for (const unsafe of ["[bad](https://localhost)", "[bad](tg://user?id=invalid)", "[bad](http://example.org)"]) {
+    const drops: import("./answerV2").AnswerDrop[] = [];
+    expect(checkedAnswerV2(reply(`${mention} **update** ${unsafe}`), request, caps, undefined, drops))
+      .toMatchObject({ format: "plain" });
+    expect(drops).toEqual([{ part: "text", reason: "link" }]);
+  }
+});
+
+test("removing a Telegram link keeps typed relay mentions on their original person", () => {
+  const prefix = "😀 [𐐷](tg://user?id=7) ";
+  const mention = { author_key: "u1", offset: [...prefix].length, length: 6 };
+  expect(checkedAnswerV2(reply(prefix + "Person", "rich_markdown", { mentions: [mention] }), request, caps))
+    .toMatchObject({ format: "rich_markdown", text: "😀 𐐷 Person", mentions: [{ ...mention, offset: 4 }] });
+});

@@ -890,7 +890,7 @@ test.each(["child", "deploy", "maintenance", "stall"] as const)("legacy retained
     label: "Settlement ".padEnd(500, "s"),
     ...(kind === "child" ? { outcomeId: id, stateTokens: [`${id}@one`] } : {}),
     ...(kind === "deploy" ? { deploy: { deploymentId: id, phase: "succeeded", sha: "a".repeat(40), error: null } } : {}),
-    ...(kind === "maintenance" ? { maintenance: { runId: id } } : {}),
+    ...(kind === "maintenance" ? { maintenance: { runId: id, page: 0, pages: 1 } } : {}),
     ...(kind === "stall" ? { stallToken: `${id}@one` } : {}),
   }));
   const verdict: Extract<import("./types").SeatTickVerdict, { kind: "wake" }> = {
@@ -907,6 +907,7 @@ test.each(["child", "deploy", "maintenance", "stall"] as const)("legacy retained
   delete commit.acknowledgmentLines;
   delete commit.itemLines;
   delete commit.itemsShown;
+  if (kind === "maintenance") commit.announcedMaintenance = ids;
   const outstandingWake = {
     clientMessageId: `legacy-${kind}-wake`, conversationId: CONVERSATION, seatEpoch: 7, operationId: null,
     preparedAt: new Date(NOW - MINUTE).toISOString(), text, commit,
@@ -966,10 +967,11 @@ test.each([30, 200])("full report ledgers deliver a complete maintenance settlem
     rig.deps.sources!.now = () => NOW + round * 70 * MINUTE;
     await runSeatTickCheck(PROJECT, rig.deps);
     expect(rig.sent.at(-1)!.text.length).toBeLessThanOrEqual(wakeLimit);
-    expect(rig.written.at(-1)!.reportsOwed).toEqual(reportsOwed);
-    expect(rig.sent.at(-1)!.text).toContain(`key ${reportsOwed[0]!.key} and coversOwed: true`);
+    const requestKey = rig.written.at(-1)!.reportsOwed![0]!.requestedBy![0]!;
+    expect(rig.written.at(-1)!.reportsOwed).toEqual(reportsOwed.map(entry => ({ ...entry, requestedBy: [requestKey] })));
+    expect(rig.sent.at(-1)!.text).toContain(`key ${requestKey} and coversOwed: true`);
   }
-  const bullet = `- [maintenance] ${run.taskId} — ${maintenanceItemLabel(run)}`;
+  const bullet = `- [maintenance] ${run.taskId}:1 — ${maintenanceItemLabel(run)}`;
   expect(bullet.length).toBeGreaterThan(1_200);
   /* Both ledgers leave room for the whole item within the two wakes; the
      short labels fit it into the first. */
@@ -1001,6 +1003,117 @@ test("the controller keeps unpaid report reminders after the delivered agenda dr
   expect((await runSeatTickCheck(PROJECT, rig.deps))!.reasons).toEqual(["interval"]);
   expect(rig.sent.at(-1)!.text).not.toContain(`key ${key}`);
   expect(rig.written.at(-1)!.reportsOwed).toEqual([]);
+});
+
+test("a recorded wake report settles its delivered set and its key is skipped on later wakes", async () => {
+  const { setSystemTime } = await import("bun:test");
+  const { readBridgeReportLog, scopedReportId } = await import("@/lib/bridge/store");
+  const { createMcpToolService, SqliteMcpReceiptStore } = await import("@/lib/mcp/server");
+  const { productionDomainDependencies, viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+  const { setReportTelegram } = await import("@/lib/projects/settings");
+  const { seatTickReportRows } = await import("./seatTickReports");
+  const previousState = process.env.LLV_STATE_DIR;
+  const directory = fs.mkdtempSync(path.join(SANDBOX, "wake-report-"));
+  process.env.LLV_STATE_DIR = path.join(directory, "state");
+  const stateFile = path.join(directory, "seat-tick.json");
+  const receipts = new SqliteMcpReceiptStore(path.join(directory, "receipts.sqlite"));
+  try {
+    setReportTelegram(PROJECT, { chat: "report-room", name: "Project" }, "operator");
+    const sends: string[] = [];
+    const service = () => createMcpToolService(viewerMcpBindings(undefined, {
+      get: async () => { throw new Error("unexpected control read"); },
+      post: async () => { throw new Error("unexpected control write"); },
+    }, {
+      ...productionDomainDependencies,
+      callerProject: () => PROJECT,
+      callerAttribution: () => ({ kind: "manager", conversationId: CONVERSATION, role: "orchestrator" }),
+      authorizedSeats: () => [{ conversationId: CONVERSATION, path: null, project: PROJECT }],
+      operatorLocale: () => "en",
+      operatorTimeZone: () => "UTC",
+      publicDenyList: () => ({ accounts: [], people: [], local: [], projects: [] }),
+      sendReportTelegram: async ({ clientRequestId }) => {
+        sends.push(clientRequestId);
+        return { ok: true, messageIds: [70 + sends.length] };
+      },
+    }), receipts, { permit: () => ({ allowed: true }) });
+    const fileReport = async (key: string, clientRequestId: string, now: number, coversOwed = true) => {
+      setSystemTime(new Date(now));
+      try {
+        return await service().callTool("bridge_report", {
+          key, clientRequestId, class: "status", summary: "Reviewed the delivered lane outcomes.", coversOwed,
+        });
+      } finally {
+        setSystemTime();
+      }
+    };
+    const at = (now: number) => new Date(now).toISOString();
+    const parked = { ...settledLane, id: "park-first", state: "needs_decision" };
+    const second = { ...settledLane, id: "park-second", state: "needs_decision", movedAt: at(NOW - 4 * MINUTE) };
+    const firstKey = "lane:park-first:parked";
+    const secondKey = "lane:park-second:parked";
+    const laterKey = "lane:park-later:parked";
+    const state = () => readSeatTickState(PROJECT, stateFile);
+    const tick = async (now: number, pipelines: Parameters<typeof harness>[0]["pipelines"]) => {
+      const rig = harness({ pipelines, now, stateFile });
+      rig.deps.sources!.reports = { ...reportPort(() => []), log: seatTickReportRows };
+      const record = await runSeatTickCheck(PROJECT, rig.deps);
+      return { record, sent: rig.sent };
+    };
+    writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, lastWakeAt: at(NOW - 70 * MINUTE), lastProposalAt: at(NOW) }, stateFile);
+    const first = await tick(NOW, [parked, second]);
+    expect(first.record?.delivery).toMatchObject({ outcome: "delivered", clientMessageId: first.sent[0]!.clientMessageId });
+    const firstRequestKey = first.sent[0]!.text.match(/File one report with key ([^ ]+) and coversOwed: true/)?.[1] ?? "";
+    expect(firstRequestKey).not.toBe("");
+    expect(firstRequestKey).not.toBe(firstKey);
+    expect(first.sent[0]!.text).toContain(`lane park-fir parked, lane park-sec parked. File one report with key ${firstRequestKey}`);
+    expect(state().reportsOwed?.map(entry => entry.key)).toEqual([firstKey, secondKey]);
+    expect(state().announcedLanes).toEqual(["park-first:needs_decision", "park-second:needs_decision"]);
+
+    const filed = await fileReport(firstRequestKey, "first-wake-report", NOW + MINUTE, false);
+    expect(filed).toMatchObject({ recorded: true, replayed: false, seq: 1,
+      destinations: { telegram: { state: "sent", messageIds: [71] } } });
+    expect(readBridgeReportLog().reports[0]).toMatchObject({
+      id: scopedReportId(PROJECT, firstRequestKey), at: at(NOW + MINUTE),
+    });
+    expect(readBridgeReportLog().reports[0]).not.toHaveProperty("coversOwedAt");
+    const unchanged = await tick(NOW + 2 * MINUTE, [parked, second]);
+    expect(unchanged.sent).toEqual([]);
+    expect(state().reportsOwed).toEqual([]);
+
+    const later = await tick(NOW + 71 * MINUTE, [
+      { ...parked, state: "needs_review", movedAt: at(NOW + 70 * MINUTE) },
+      { ...second, id: "park-later", movedAt: at(NOW + 69 * MINUTE) },
+    ]);
+    expect(later.record?.delivery).toMatchObject({ outcome: "delivered", clientMessageId: later.sent[0]!.clientMessageId });
+    expect(later.sent[0]!.clientMessageId).not.toBe(first.sent[0]!.clientMessageId);
+    expect(later.sent[0]!.text).toContain(`File one report with key ${laterKey}`);
+    expect(state().reportsOwed?.map(entry => entry.key)).toEqual([laterKey]);
+    expect(state().announcedLanes).toContain("park-first:needs_review");
+
+    expect(await fileReport(firstRequestKey, "first-wake-report", NOW + 72 * MINUTE, false)).toEqual({ ...filed, replayed: true });
+    expect(await fileReport(firstRequestKey, "duplicate-wake-report", NOW + 72 * MINUTE)).toMatchObject({
+      recorded: false, alreadyRecorded: true, seq: 1, reportId: filed.ok ? filed.reportId : undefined,
+    });
+    const stillOwed = await tick(NOW + 73 * MINUTE, []);
+    expect(stillOwed.sent).toEqual([]);
+    expect(state().reportsOwed?.map(entry => entry.key)).toEqual([laterKey]);
+    expect(sends).toHaveLength(1);
+    expect(readBridgeReportLog().reports.map(row => row.coversOwedAt)).toEqual([undefined]);
+
+    expect(await fileReport(laterKey, "later-wake-report", NOW + 74 * MINUTE)).toMatchObject({ recorded: true, seq: 2,
+      destinations: { telegram: { state: "sent", messageIds: [72] } } });
+    const settled = await tick(NOW + 145 * MINUTE, []);
+    expect(settled.sent).toEqual([]);
+    expect(state().reportsOwed).toEqual([]);
+    expect(readBridgeReportLog().reports.map(row => row.seq)).toEqual([1, 2]);
+    expect(sends).toHaveLength(2);
+  } finally {
+    receipts.close();
+    await shutdownTaskPageWorker();
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+  }
 });
 
 test("deploy snapshots are taken in the pass before the decision and the send, whether or not a wake goes out", async () => {
@@ -1218,33 +1331,65 @@ test("a wake's journal settlement waits for the lock off the loop, and a write t
 });
 
 // Authentication recovery drives the actual transcript, selector, seat command,
-// bridge and Telegram service. Only process launch and bot HTTP are replaced.
+// bridge and Telegram service, with the Telegram providers on fixture transports.
 describe("seat authentication recovery through production seams", () => {
   const REMOTE = "https://example.invalid/fixtures/seat-auth.git";
   const PROJECT = projectIdentityFromRemote(REMOTE, SANDBOX)!.project;
   const AUTH_AT = "2026-10-08T00:05:00.000Z";
   const AUTH_TS = Date.parse(AUTH_AT);
   const ERROR_TEXT = "Failed to authenticate: OAuth session expired and could not be refreshed";
+  type CloneSendError = "send_uncertain" | "chat_not_allowed" | "rate_limited" | "telegram_unavailable";
 
   async function authFixture(allowed: boolean, run: (fixture: Awaited<ReturnType<typeof makeAuthFixture>>) => Promise<void>, engine: "claude" | "codex" = "claude", history = false) {
+    const { startTestRelay } = await import("@/lib/externalRelay/testRelay");
+    const { cloneReceipt } = await import("@/lib/externalRelay/clone.fixture");
+    const { destinationRelay } = await import("@/lib/externalRelay/ownerDestination.fixture");
+    const cloneSends: Array<{ chat_id: number; client_key: string; text: string }> = [];
+    let catalogAvailable = true;
+    let sendError: CloneSendError | null = null;
+    const relay = await startTestRelay((req, body) => {
+      if (req.url === "/api/relay/v1/targets?include=chats") return catalogAvailable
+        ? { body: { targets: [{ target_id: "first", active: true, name: "Fixture clone", chats: [] }] } }
+        : { status: 503 };
+      expect(req.url).toBe("/api/relay/v1/targets/first/send");
+      cloneSends.push(body as typeof cloneSends[number]);
+      if (sendError === "chat_not_allowed") return { status: 403, body: { error: { code: sendError, key_state: "unused" } } };
+      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 2 } } };
+      if (sendError === "telegram_unavailable") return { status: 503, body: { error: { code: sendError, key_state: "unused" } } };
+      if (sendError) return { status: 409, body: { error: { code: sendError, key_state: "uncertain" } } };
+      return { body: cloneReceipt(cloneSends.length) };
+    });
+    const clone = { pairing: { ...destinationRelay(), api_base: `${relay.origin}/api/relay/v1` }, cloneSends,
+      setCatalogAvailable: (available: boolean) => { catalogAvailable = available; },
+      setCloneSendError: (error: CloneSendError | null) => { sendError = error; } };
     const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
     const dir = fs.mkdtempSync(path.join(SANDBOX, "auth-case-"));
     process.env.LLV_STATE_DIR = path.join(dir, "state");
     process.env.LLV_CLAUDE_HOME = path.join(dir, "legacy-claude");
     process.env.LLV_CODEX_HOME = path.join(dir, "legacy-codex");
     let fixture: Awaited<ReturnType<typeof makeAuthFixture>> | undefined;
-    try { fixture = await makeAuthFixture(dir, allowed, engine, history); await run(fixture); }
+    try { fixture = await makeAuthFixture(dir, allowed, engine, history, clone); await run(fixture); }
     finally {
-      await fixture?.mcp?.close();
-      await fixture?.telegram.stopPoller();
-      setAgentRegistryForTests(null);
-      for (const [key, value] of Object.entries(previous)) {
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      try {
+        await fixture?.mcp?.close();
+        await fixture?.telegram.stopPoller();
+        await fixture?.directory.idle();
+      } finally {
+        await relay.close();
+        setAgentRegistryForTests(null);
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
       }
     }
   }
 
-  async function makeAuthFixture(dir: string, allowed: boolean, engine: "claude" | "codex", history: boolean) {
+  async function makeAuthFixture(dir: string, allowed: boolean, engine: "claude" | "codex", history: boolean, clone: {
+    pairing: import("@/lib/externalRelay/store").PairedRelay;
+    cloneSends: Array<{ chat_id: number; client_key: string; text: string }>;
+    setCatalogAvailable: (available: boolean) => void;
+    setCloneSendError: (error: CloneSendError | null) => void;
+  }) {
     // Rotation resolves the predecessor's cwd through the real project gate.
     fs.mkdirSync(path.join(dir, ".git"));
     fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
@@ -1265,9 +1410,10 @@ describe("seat authentication recovery through production seams", () => {
     const { TelegramBotService, productionTelegramBotDependencies } = await import("@/lib/telegram/bot/service");
     const { FakeBotTransport, fakeBotToken, ok } = await import("@/lib/telegram/bot/fakeTransport");
     const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
-    const { updateRelayStore } = await import("@/lib/externalRelay/store");
-    const { destinationRelay } = await import("@/lib/externalRelay/ownerDestination.fixture");
-    updateRelayStore(store => ({ ...store, relays: [destinationRelay()] }));
+    const { readRelayStore, updateRelayStore } = await import("@/lib/externalRelay/store");
+    const { CloneDirectory } = await import("@/lib/externalRelay/cloneDirectory");
+    const { sendAsClone } = await import("@/lib/externalRelay/cloneSend");
+    updateRelayStore(store => ({ ...store, relays: [clone.pairing] }));
     const create = engine === "claude" ? createManagedClaudeAccount : createManagedCodexAccount;
     const a = create("Account A");
     const b = create("Account B");
@@ -1342,10 +1488,18 @@ describe("seat authentication recovery through production seams", () => {
     };
     const transport = new FakeBotTransport();
     transport.script("getMe", ok({ id: 4242424, is_bot: true, first_name: "Fixture Bot", username: "fixture_bot", can_join_groups: true }));
-    let messageId = 1;
     transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
-    transport.handlers.sendRichMessage = () => ok({ message_id: messageId++, date: 1, chat: { id: 41, type: "private", first_name: "Owner" }, text: "sent" });
+    transport.handlers.sendMessage = transport.handlers.sendRichMessage = () => ok({ message_id: 1, date: 1, chat: { id: 41, type: "private", first_name: "Owner" }, text: "sent" });
+    let clock = AUTH_TS + 2 * 60 * MINUTE;
+    let beforeCloneAuthorityRefresh: (() => void) | undefined;
+    const directory = new CloneDirectory({ file: path.join(dir, "clone-directory.json"), relays: () => readRelayStore().relays,
+      now: () => clock, origin: clone.pairing.origin });
     const telegram = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => transport,
+      clones: { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat),
+        valid: (route, chat) => directory.valid(route, chat), confirmationSender: chat => directory.confirmationSender(chat),
+        invalidate: (route, kind) => directory.invalidate(route, kind), hasPairing: () => directory.hasPairing(),
+        refreshAuthority: async () => { beforeCloneAuthorityRefresh?.(); await directory.refreshAuthoritySnapshot(); },
+        send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
       now: () => new Date(AUTH_AT), sleep: async () => {}, conversationTitle: () => null });
     await telegram.connect(fakeBotToken()); await telegram.stopPoller();
     transport.script("getUpdates", ok([{ update_id: 1, my_chat_member: { chat: { id: -1000000000101, type: "supergroup", title: "Fixture" }, date: 1, new_chat_member: { status: "member" } } }]));
@@ -1355,7 +1509,6 @@ describe("seat authentication recovery through production seams", () => {
     setReportTelegram(PROJECT, { chat, name: "Fixture" }, "fixture");
     writeSeatTickSettings(PROJECT, { ...defaultSeatTickSettings(PROJECT), monitorPrompt: "Keep reporting owed work" });
     const noteBefore = JSON.stringify(readSeatTickSettingsFile());
-    let clock = AUTH_TS + 2 * 60 * MINUTE;
     const rig = harness({ registry, now: clock });
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.seatTurnOutcome = defaultSeatTickSources().seatTurnOutcome;
@@ -1365,7 +1518,7 @@ describe("seat authentication recovery through production seams", () => {
     rig.deps.reconcileSeat = () => null;
     delete rig.deps.ensureCard;
     const sendRequests: string[] = [];
-    rig.deps.seatAuth = { rotate: (body, _dependencies, actor, admission) => executeOrchestratorRotation(body, command, actor, admission), telegram: async (input) => { sendRequests.push(String(input.clientRequestId)); return telegram.sendOwnerReview(input); } };
+    rig.deps.seatAuth = { rotate: (body, _dependencies, actor, admission) => executeOrchestratorRotation(body, command, actor, admission), telegram: async (input) => { sendRequests.push(input.clientRequestId); return telegram.sendOwnerNotice(input); } };
     function migrateAccount(accountId: string, targetPath: string, at: string) {
       const id = original.conversationId! as Parameters<typeof registry.requestConversationReseat>[0];
       const requested = registry.requestConversationReseat(id, accountId);
@@ -1379,7 +1532,7 @@ describe("seat authentication recovery through production seams", () => {
       registry.persistMigrationProviderReceipt(id, revision, starting.migration!.operationId, receipt);
       registry.commitSuccessor(id, { id: "fixture-manual-moved", path: targetPath, accountId }, revision, starting.migration!.operationId, receipt);
     }
-    async function restartAuthentication(credentialReader?: string) {
+    async function restartAuthentication(credentialReader?: string, retryTelegram = false, crashBeforeDispatch = false, crashAfterSend = false, crashBeforeSender = false) {
       const active = orchestratorSeatFor(PROJECT).active!;
       const activeTranscript = registry.conversation(active.conversationId! as Parameters<typeof registry.conversation>[0])?.generations.at(-1)?.path ?? active.path ?? transcript;
       const script = `
@@ -1391,21 +1544,44 @@ describe("seat authentication recovery through production seams", () => {
         const { readSeatTurnOutcome } = await import("./src/lib/monitor/seatAuthIncident");
         const { readSeatTickState, writeSeatTickState } = await import("./src/lib/monitor/seatTickState");
         const { defaultSeatTickSources } = await import("./src/lib/monitor/seatTickSources");
+        let bot;
+        if (${retryTelegram} || ${crashBeforeDispatch} || ${crashAfterSend} || ${crashBeforeSender}) {
+          const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("./src/lib/telegram/bot/service");
+          const { FakeBotTransport } = await import("./src/lib/telegram/bot/fakeTransport");
+          bot = new FakeBotTransport();
+          const service = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => bot,
+            now: () => new Date(${JSON.stringify(AUTH_AT)}) });
+          if (${crashAfterSend}) {
+            const send = service.sendOwnerNotice.bind(service);
+            service.sendOwnerNotice = async input => { await send(input); process.exit(0); return null; };
+          }
+          setTelegramBotServiceForTests(service);
+        }
+        if (${crashBeforeDispatch}) {
+          const { CloneDirectory } = await import("./src/lib/externalRelay/cloneDirectory");
+          CloneDirectory.prototype.refreshAuthoritySnapshot = async function () { process.exit(0); };
+        }
+        if (${crashBeforeSender}) {
+          const { BotSelector } = await import("./src/lib/telegram/bot/multiBot");
+          BotSelector.prototype.selection = function () { process.exit(0); };
+        }
         const project = ${JSON.stringify(PROJECT)};
         const input = { project, now: ${clock}, state: readSeatTickState(project),
           seat: ${JSON.stringify({ conversationId: active.conversationId, seatEpoch: active.seatEpoch, path: activeTranscript, designatedAt: active.designatedAt, turn: "idle", activity: null })} };
         const unexpected = () => { throw new Error("restart attempted another authentication effect"); };
         await recoverSeatAuthentication(input, { ...defaultSeatTickSources(), seatTurnOutcome: () => readSeatTurnOutcome(${JSON.stringify(engine)}, ${JSON.stringify(activeTranscript)}) },
           readSeatTickState, writeSeatTickState, readSeatTickState(project).authCardsOwed?.length ? () => false : unexpected, { rotate: unexpected,
-            telegram: readSeatTickState(project).authTelegramOwed?.length ? async () => { throw Object.assign(new Error("fixture restart refusal"), { code: "bot_not_connected" }); } : unexpected });
+            telegram: ${retryTelegram || crashBeforeDispatch || crashAfterSend || crashBeforeSender} ? undefined : readSeatTickState(project).authTelegramOwed?.length ? async () => { throw Object.assign(new Error("fixture restart refusal"), { code: "bot_not_connected" }); } : unexpected });
         writeSeatTickState(project, input.state);
+        if (bot?.calls.some(call => call.method.startsWith("send"))) throw new Error("restart used the Bot API");
         console.log(JSON.stringify(readSeatTickState(project)));
       `;
       const child = Bun.spawn([process.execPath, "-e", script], { cwd: process.cwd(), env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
       const output = await new Response(child.stdout).text();
       const errors = await new Response(child.stderr).text();
       expect({ status: await child.exited, errors }).toEqual({ status: 0, errors: "" });
-      return JSON.parse(output) as SeatTickProjectState;
+      if (crashBeforeDispatch || crashAfterSend || crashBeforeSender) return readSeatTickState(PROJECT);
+      return JSON.parse(output.trimEnd().split("\n").at(-1)!) as SeatTickProjectState;
     }
     // Authentication repair permits a wake only while the independent MCP
     // owner is verified. Use the real adapter and registration, with the
@@ -1443,7 +1619,9 @@ describe("seat authentication recovery through production seams", () => {
         mcp = { bind, disconnect, close };
       } catch (error) { await close(); throw error; }
     }
-    return { a, b, original, successor, transcript, registry, command, rig, spawns, telegram, transport, appendTurn, capacity, sendRequests, restartAuthentication, migrateAccount, mcp,
+    return { a, b, original, successor, transcript, registry, command, rig, spawns, telegram, transport, appendTurn, capacity, sendRequests, restartAuthentication, migrateAccount, mcp, directory, ...clone,
+      setBeforeCloneAuthorityRefresh: (fn?: () => void) => { beforeCloneAuthorityRefresh = fn; },
+      botSends: () => transport.calls.filter(call => call.method.startsWith("send")),
       check: async () => { const result = await runSeatTickCheck(PROJECT, rig.deps); clock += 5 * MINUTE; return result; },
       seat: () => orchestratorSeatFor(PROJECT).active!, row: () => readSeatTickState(PROJECT),
       reports: () => readBridgeReportLog().reports, cards: () => loadTasks(statePath("tasks.json")).filter((task) => task.text.includes("monitor-ref: seat-auth-failed")),
@@ -1458,15 +1636,17 @@ describe("seat authentication recovery through production seams", () => {
         await f.check();
         expect(f.cards()).toHaveLength(1);
         expect(f.cards()[0]!.text).toContain("Account A");
-        expect(f.transport.callsOf("sendMessage")).toHaveLength(0);
-        expect(f.transport.callsOf("sendRichMessage").map(call => call.params.chat_id)).toEqual([41]);
+        expect(f.botSends()).toHaveLength(0);
+        expect(f.cloneSends.map(call => call.chat_id)).toEqual([41]);
+        expect(f.row().authIncident?.notice?.telegram).toBe("sent");
+        expect(f.row().authTelegramOwed ?? []).toEqual([]);
         expect(f.reports().every(report => report.telegram === undefined)).toBe(true);
         expect(f.reports()[0]!.body).not.toContain("Account A");
         expect(f.reports()[0]!.body).not.toContain(ERROR_TEXT);
         await f.restartAuthentication();
         await f.check();
-        expect(f.transport.callsOf("sendMessage")).toHaveLength(0);
-        expect(f.transport.callsOf("sendRichMessage").map(call => call.params.chat_id)).toEqual([41]);
+        expect(f.botSends()).toHaveLength(0);
+        expect(f.cloneSends.map(call => call.chat_id)).toEqual([41]);
       }, engine);
     });
 
@@ -1557,7 +1737,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authIncident).toBeUndefined();
       expect(f.reports()).toHaveLength(1);
       expect(f.sendRequests.every(key => key === id)).toBe(true);
-      expect(f.transport.calls.filter(call => call.method === "sendRichMessage")).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
       expect(f.rig.sent.length).toBeGreaterThan(0);
     });
   });
@@ -1633,7 +1813,7 @@ describe("seat authentication recovery through production seams", () => {
         await f.check(); await f.check();
         expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
         expect(f.rig.sent).toHaveLength(0); expect(f.cards()[0]?.status).toBe("inbox");
-        expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+        expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
         expect((await f.restartAuthentication(`
           const { spyOn } = await import("bun:test");
           const credentials = await import("./src/lib/accounts/claudeCredentials");
@@ -1708,7 +1888,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
       expect(f.rig.sent).toHaveLength(1); expect(f.spawns).toHaveLength(0);
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident).toBeUndefined();
     });
   });
@@ -1763,36 +1943,249 @@ describe("seat authentication recovery through production seams", () => {
       ] });
       expect((await f.restartAuthentication()).authTelegramOwed ?? []).toEqual([]);
       await f.check();
-      expect(f.transport.callsOf("sendMessage")).toHaveLength(0);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.cloneSends).toHaveLength(1);
       expect(f.cards()).toHaveLength(1);
+    });
+  });
+
+  test("a private notice owed without verified clone coverage survives seat recovery and is sent after restart", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      const id = f.row().authIncident!.id;
+      expect(f.row().authIncident?.notice?.telegram).toBe("skipped");
+      const owed = f.row().authTelegramOwed!;
+      expect(owed).toEqual([{ id, audience: "operator", text: expect.stringContaining("Account A") }]);
+      expect(f.cards()).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(0);
+      expect(f.botSends()).toHaveLength(0);
+
+      fs.writeFileSync(path.join(f.a.home, ".credentials.json"), '{"repaired":true}', { mode: 0o600 });
+      await f.check();
+      expect(f.row().authIncident).toBeUndefined();
+      expect((await f.restartAuthentication()).authTelegramOwed).toEqual(owed);
+      expect(f.cloneSends).toHaveLength(0);
+
+      f.setCatalogAvailable(true);
+      const restarted = await f.restartAuthentication(undefined, true);
+      expect(restarted.authTelegramOwed).toEqual([]);
+      await f.check();
+      const { cloneClientKey } = await import("@/lib/externalRelay/cloneSend");
+      expect(f.cloneSends).toEqual([expect.objectContaining({
+        chat_id: 41, text: owed[0]!.text, client_key: cloneClientKey(f.pairing.id, "prototype-review", id, 0),
+      })]);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.reports()).toHaveLength(1);
+      expect(f.reports()[0]?.telegram).toBeUndefined();
+    });
+  });
+
+  test("an uncertain owed notice does not block later notices from reaching the verified clone", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      const first = f.row().authTelegramOwed![0]!;
+      writeSeatTickState(PROJECT, { ...f.row(), authTelegramOwed: [first,
+        { id: `${first.id}-later`, audience: "operator", text: "Later private notice" }] });
+      f.setCatalogAvailable(true);
+      f.setCloneSendError("send_uncertain");
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed?.map(notice => notice.id)).toEqual([`${first.id}-later`, first.id]);
+      expect(f.cloneSends.map(call => call.client_key)).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+
+      f.setCloneSendError(null);
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed).toEqual([first]);
+      expect(f.cloneSends.map(call => call.text)).toEqual([first.text, "Later private notice"]);
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed).toEqual([first]);
+      expect(f.cloneSends.map(call => call.text)).toEqual([first.text, "Later private notice"]);
+      expect(f.cloneSends.filter(call => call.text === "Later private notice")).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+    });
+  });
+
+  test("a restart after claim but before sender selection retries the unselected notice", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      f.setCatalogAvailable(true);
+      const id = f.row().authTelegramOwed![0]!.id;
+      const exited = await f.restartAuthentication(undefined, false, false, false, true);
+      expect(exited.authTelegramOwed).toHaveLength(1);
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try {
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject({ state: "pending", botId: null,
+          cloneSenderId: null, cloneDispatchStarted: false });
+      } finally { receipts.close(); }
+      expect(f.cloneSends).toHaveLength(0);
+
+      const recovered = await f.restartAuthentication(undefined, true);
+      expect(recovered.authTelegramOwed).toEqual([]);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.cloneSends[0]?.chat_id).toBe(41);
+      expect(f.botSends()).toHaveLength(0);
+    });
+  });
+
+  test("a process exit after clone sender and key persistence retries only after proving dispatch never began", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      const id = f.row().authIncident!.id;
+      expect(f.row().authTelegramOwed).toHaveLength(1);
+
+      f.setCatalogAvailable(true);
+      const childState = await f.restartAuthentication(undefined, false, true);
+      expect(childState.authTelegramOwed).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(0);
+
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try {
+        const row = receipts.sendRow("prototype-review", id)!;
+        expect(row).toMatchObject({ state: "pending", chatId: "41", cloneDispatchStarted: false,
+          cloneSenderId: expect.any(String) });
+        expect(receipts.postingState(db => db.query<{ clone_keys: string }, [string, string]>(
+          "SELECT clone_keys FROM sends WHERE caller_key=? AND client_request_id=?").get("prototype-review", id)?.clone_keys)).not.toBe("{}");
+      } finally { receipts.close(); }
+
+      const retried = await f.restartAuthentication(undefined, true);
+      expect(retried.authTelegramOwed).toEqual([]);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.cloneSends[0]?.chat_id).toBe(41);
+      expect(f.botSends()).toHaveLength(0);
+      await f.check();
+      expect(f.cloneSends).toHaveLength(1);
+    });
+  });
+
+  test("a sent notice receipt survives 32-day retention and restart without a duplicate Relay post", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      expect(f.row().authTelegramOwed).toHaveLength(1);
+      f.setCatalogAvailable(true);
+
+      const crashed = await f.restartAuthentication(undefined, true, false, true);
+      expect(crashed.authTelegramOwed).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try {
+        const id = crashed.authTelegramOwed![0]!.id;
+        const sentReceipt = { state: "sent", messageIds: [1], sentAt: AUTH_AT };
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject(sentReceipt);
+        receipts.retain([], new Date(AUTH_TS + 32 * 86_400_000), { messages: 100, days: 30 });
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject(sentReceipt);
+      } finally { receipts.close(); }
+
+      const recovered = await f.restartAuthentication(undefined, true);
+      expect(recovered.authTelegramOwed).toEqual([]);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+    });
+  });
+
+  test.each(["chat_not_allowed", "rate_limited"] as const)("a proved clone refusal (%s) keeps the notice owed without using a connected bot", async error => {
+    await authFixture(false, async f => {
+      f.setCloneSendError(error);
+      await f.check();
+      expect(f.row().authIncident?.notice?.telegram).toBe("failed");
+      expect(f.row().authTelegramOwed).toHaveLength(1);
+      expect(f.cloneSends.map(call => call.chat_id)).toEqual([41]);
+      expect(f.botSends()).toHaveLength(0);
+      f.setCloneSendError(null);
+      await f.check(); await f.check();
+      expect(f.row().authTelegramOwed).toEqual([]);
+      expect(f.cloneSends.map(call => call.chat_id)).toEqual([41, 41]);
+      expect(f.cloneSends[0]!.client_key).toBe(f.cloneSends[1]!.client_key);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.reports()[0]?.telegram).toBeUndefined();
+    });
+  });
+
+  test("a Relay 503 with an unused key keeps the notice owed and retries the same key", async () => {
+    await authFixture(false, async f => {
+      f.setCloneSendError("telegram_unavailable");
+      await f.check();
+      const owed = f.row().authTelegramOwed!;
+      expect(owed).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+
+      f.setCloneSendError(null);
+      await f.check();
+      expect(f.row().authTelegramOwed ?? []).toEqual([]);
+      expect(f.cloneSends).toHaveLength(2);
+      expect(f.cloneSends[0]?.client_key).toBe(f.cloneSends[1]?.client_key);
+      expect(f.cloneSends[1]?.text).toBe(owed[0]?.text);
+      expect(f.botSends()).toHaveLength(0);
+    });
+  });
+
+  test("an owner chat configured as a report alias holds the notice until reports move", async () => {
+    await authFixture(false, async f => {
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const { setReportTelegram } = await import("@/lib/projects/settings");
+      const store = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try {
+        store.recordLookedUpChat({ id: 41, type: "private", first_name: "Paired owner" }, null, new Date(AUTH_AT));
+        expect(store.setChatSettings("41", { alias: "owner-inbox", postAllowed: true })).toBe("ok");
+      } finally { store.close(); }
+      setReportTelegram(PROJECT, { chat: "OWNER-INBOX", name: "Project" }, "fixture");
+
+      await f.check();
+      const owed = f.row().authTelegramOwed!;
+      expect(owed).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(0);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.reports()).toHaveLength(1);
+
+      setReportTelegram(PROJECT, { chat: "auth-fixture", name: "Project" }, "fixture");
+      await f.check();
+      const { cloneClientKey } = await import("@/lib/externalRelay/cloneSend");
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.cloneSends[0]?.chat_id).toBe(41);
+      expect(f.cloneSends[0]?.client_key).toBe(cloneClientKey(f.pairing.id, "prototype-review", owed[0]!.id, 0));
+      expect(f.row().authTelegramOwed ?? []).toEqual([]);
+      expect(f.botSends()).toHaveLength(0);
     });
   });
 
   test.each(["absent", "paused", "group", "changed"] as const)("operator destination %s never falls back to the report chat (#4128)", async failure => {
     await authFixture(false, async f => {
       const { updateRelayStore } = await import("@/lib/externalRelay/store");
-      const { destinationRelay } = await import("@/lib/externalRelay/ownerDestination.fixture");
       if (failure === "absent") updateRelayStore(store => ({ ...store, relays: [] }));
-      if (failure === "paused") updateRelayStore(store => ({ ...store, relays: [{ ...destinationRelay(), paused: true }] }));
-      if (failure === "group") f.transport.handlers.getChat = () => ({ ok: true, result: { id: 41, type: "group", title: "Fixture group" } });
-      if (failure === "changed") f.transport.handlers.getChat = () => {
-        updateRelayStore(store => ({ ...store, relays: [] }));
-        return { ok: true, result: { id: 41, type: "private", first_name: "Owner" } };
-      };
+      if (failure === "paused") updateRelayStore(store => ({ ...store, relays: [{ ...f.pairing, paused: true }] }));
+      if (failure === "group") updateRelayStore(store => ({ ...store, relays: [
+        { ...f.pairing, owner: { ...f.pairing.owner, id: "-1000000000101" } },
+      ] }));
+      if (failure === "changed") f.setBeforeCloneAuthorityRefresh(() => updateRelayStore(store => ({ ...store, relays: [
+        { ...f.pairing, owner: { ...f.pairing.owner, id: "42" } },
+      ] })));
       await f.check();
-      expect(f.transport.callsOf("sendMessage")).toHaveLength(0);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.cloneSends).toHaveLength(0);
       expect(f.cards()).toHaveLength(1);
       const owed = f.row().authTelegramOwed!;
       expect(owed).toHaveLength(1);
       expect(owed[0]).toMatchObject({ audience: "operator" });
       expect((await f.restartAuthentication()).authTelegramOwed).toEqual(owed);
-      f.transport.handlers.getChat = () => ({ ok: true, result: { id: 41, type: "private", first_name: "Owner" } });
-      updateRelayStore(store => ({ ...store, relays: [destinationRelay()] }));
+      f.setBeforeCloneAuthorityRefresh();
+      updateRelayStore(store => ({ ...store, relays: [f.pairing] }));
       await f.check(); await f.check();
-      expect(f.transport.callsOf("sendRichMessage").map(call => call.params.chat_id)).toEqual([41]);
-      expect(f.transport.callsOf("sendMessage")).toHaveLength(0);
+      expect(f.cloneSends.map(call => call.chat_id)).toEqual([41]);
+      expect(f.botSends()).toHaveLength(0);
       expect(f.row().authTelegramOwed ?? []).toEqual([]);
     });
   });
@@ -1808,7 +2201,7 @@ describe("seat authentication recovery through production seams", () => {
       };
       await f.check();
       expect(f.row().authIncident?.notice?.telegram).toBe("failed");
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0); expect(f.reports()).toHaveLength(bridgeEnabled ? 1 : 0);
+      expect(f.cloneSends).toHaveLength(0); expect(f.reports()).toHaveLength(bridgeEnabled ? 1 : 0);
       await f.check();
       expect((await f.restartAuthentication()).authTelegramOwed).toHaveLength(1);
       if (allowed) expect(f.rig.sent.length).toBeGreaterThan(0);
@@ -1817,11 +2210,11 @@ describe("seat authentication recovery through production seams", () => {
       try {
         connected = true;
         await f.check();
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+        expect(f.cloneSends).toHaveLength(0);
         expect(f.row().authTelegramOwed).toHaveLength(1);
       } finally { releaseDrain(drainFile(), "auth-telegram-retry-drain"); }
       await f.check(); await f.check();
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1); expect(f.reports()).toHaveLength(bridgeEnabled ? 1 : 0);
+      expect(f.cloneSends).toHaveLength(1); expect(f.reports()).toHaveLength(bridgeEnabled ? 1 : 0);
       expect(f.row().authTelegramOwed ?? []).toHaveLength(0);
       if (!allowed) expect(f.row().authIncident?.notice?.telegram).toBe("sent");
       expect(new Set(f.sendRequests).size).toBe(1);
@@ -1830,12 +2223,17 @@ describe("seat authentication recovery through production seams", () => {
 
   test("an uncertain Telegram send keeps its original receipt and is never posted twice", async () => {
     await authFixture(false, async (f) => {
-      const { unreachable } = await import("@/lib/telegram/bot/fakeTransport");
-      f.transport.handlers.sendRichMessage = () => unreachable("timed_out");
+      f.setCloneSendError("send_uncertain");
       await f.check(); await f.check();
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
-      expect(f.row().authTelegramOwed ?? []).toHaveLength(0);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+      expect(f.row().authTelegramOwed).toHaveLength(1);
       expect(f.reports()).toHaveLength(1); expect(f.cards()).toHaveLength(1);
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try { expect(receipts.sendRow("prototype-review", f.row().authTelegramOwed![0]!.id)).toMatchObject({ state: "pending", cloneDispatchStarted: true }); }
+      finally { receipts.close(); }
     });
   });
 
@@ -1855,7 +2253,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authIncident?.accountId).toBe(f.b.id);
       expect(f.row().authIncident?.id).not.toBe(first);
       expect(f.reports()).toHaveLength(2); expect(f.cards().some(card => card.text.includes("Account B"))).toBe(true);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2); expect(f.rig.sent).toHaveLength(0);
+      expect(f.cloneSends).toHaveLength(2); expect(f.rig.sent).toHaveLength(0);
       expect(f.cards().filter((card) => card.status === "inbox")).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident?.accountId).toBe(f.b.id);
       await f.check(); expect(f.reports()).toHaveLength(2);
@@ -1873,11 +2271,11 @@ describe("seat authentication recovery through production seams", () => {
       f.unchangedNote(); f.unchangedBinding();
       expect(f.reports()).toHaveLength(1); expect(f.reports()[0]!.class).toBe("status");
       expect(f.reports()[0]!.origin).toMatchObject({ kind: "agent", role: "seat-tick", conversationId: null });
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
       expect(f.cards()).toHaveLength(1); expect(f.cards()[0]!.status).toBe("done");
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       for (let n = 0; n < 3; n++) await f.check();
-      expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -1889,7 +2287,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()[0]!.status).toBe("inbox"); f.unchangedBinding();
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       for (let n = 0; n < 3; n++) expect((await f.check())?.delivery?.outcome).toBe("seat-auth-failed");
-      expect(f.rig.sent).toHaveLength(0); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.rig.sent).toHaveLength(0); expect(f.cloneSends).toHaveLength(1);
       fs.writeFileSync(path.join(f.a.home, ".credentials.json"), "{\"refreshed\":true}", { mode: 0o600 });
       const login = new Date("2026-10-08T00:10:00Z");
       fs.utimesSync(path.join(f.a.home, ".credentials.json"), login, login);
@@ -1916,7 +2314,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(persisted.authIncident).toBeUndefined();
       expect(persisted.authRecoveredThrough).toBe(f.row().authRecoveredThrough);
       await f.check();
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       f.appendTurn("authentication_failed", "2026-10-08T00:30:00Z");
       await f.check();
       expect(f.row().authIncident?.lastFailedTs).toBe(Date.parse("2026-10-08T00:30:00Z"));
@@ -1933,7 +2331,7 @@ describe("seat authentication recovery through production seams", () => {
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       await f.check();
       expect(f.row().authIncident?.firstFailedAt).toBe("2026-10-08T00:08:00.000Z");
-      expect(f.reports()).toHaveLength(2); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2);
+      expect(f.reports()).toHaveLength(2); expect(f.cloneSends).toHaveLength(2);
       expect(f.rig.sent).toHaveLength(0);
       await f.check(); expect(f.reports()).toHaveLength(2);
     });
@@ -1947,7 +2345,7 @@ describe("seat authentication recovery through production seams", () => {
       const before = JSON.stringify(persistedAccountSource(BINDINGS_SOURCE));
       await f.check();
       expect(f.reports()).toHaveLength(1); expect(f.cards()).toHaveLength(1);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
       expect(f.cards()[0]!.text).toContain("не зміг автентифікуватися");
       expect(f.cards()[0]!.text).toContain("account-project-bindings.json");
       expect(f.cards()[0]!.text).not.toContain("Account B");
@@ -1955,7 +2353,7 @@ describe("seat authentication recovery through production seams", () => {
       expect((await f.restartAuthentication()).authIncident?.notice?.card).toBe(true);
       for (let n = 0; n < 3; n++) await f.check();
       expect(f.spawns).toHaveLength(0); expect(f.rig.sent).toHaveLength(0);
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       expect(JSON.stringify(persistedAccountSource(BINDINGS_SOURCE))).toBe(before);
     });
   });
@@ -1980,7 +2378,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authIncident?.rotation.state).toBe("refused");
       expect(f.seat().conversationId).toBe(f.original.conversationId);
       expect(f.rig.sent).toHaveLength(0);
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     }, "codex", true);
   });
 
@@ -2002,12 +2400,12 @@ describe("seat authentication recovery through production seams", () => {
         await f.check(); await f.check();
         expect(helpers).toBe(0); expect(f.spawns).toHaveLength(0);
         expect(f.row().authIncident?.rotation.state).toBe("held");
-        expect(f.reports()).toHaveLength(0); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+        expect(f.reports()).toHaveLength(0); expect(f.cloneSends).toHaveLength(0);
         expect(f.rig.sent).toHaveLength(0);
       } finally { releaseDrain(drainFile(), lease.id); }
       await f.check(); await f.check();
       expect(helpers).toBe(1); expect(f.spawns).toHaveLength(1);
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     }, "codex", true);
   });
 
@@ -2025,13 +2423,13 @@ describe("seat authentication recovery through production seams", () => {
       try {
         await f.check(); await f.check();
         expect(f.row().authIncident?.rotation.state).toBe("held");
-        expect(f.reports()).toHaveLength(0); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+        expect(f.reports()).toHaveLength(0); expect(f.cloneSends).toHaveLength(0);
         expect(f.spawns).toHaveLength(0); expect(f.rig.sent).toHaveLength(0);
       } finally { releaseDrain(drainFile(), lease.id); }
       f.command.spawn = spawn;
       await f.check(); await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.spawns[0]!.clientAttemptId).toBe(attempt);
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -2057,7 +2455,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().eventsThrough).toBe(refused.eventsThrough);
       expect(f.row().outstandingWake?.clientMessageId).toBe(refused.outstandingWake?.clientMessageId);
       expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       fs.writeFileSync(path.join(f.a.home, ".credentials.json"), "{\"refreshed\":true}", { mode: 0o600 });
       await f.check(); await f.check();
       expect(f.rig.sent).toHaveLength(1);
@@ -2072,7 +2470,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(f.cards()[0]!.text).toContain("увійдіть"); expect(f.cards()[0]!.text).toContain("Account B");
       expect(f.reports()[0]!.body).not.toContain("увійдіть");
-      expect(JSON.stringify(f.transport.callsOf("sendRichMessage")[0]!.params.rich_message)).toContain("увійдіть");
+      expect(f.cloneSends[0]!.text).toContain("увійдіть");
     });
   });
 
@@ -2114,7 +2512,7 @@ describe("seat authentication recovery through production seams", () => {
         releaseDrain(drainFile(), lease.id);
         await f.check(); await f.check();
         expect(f.reports()).toHaveLength(1);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+        expect(f.cloneSends).toHaveLength(1);
         expect(f.cards()).toHaveLength(1); expect(f.cards()[0]?.status).toBe("done");
         expect(f.row().authIncident).toBeUndefined(); expect(f.spawns).toHaveLength(0);
         expect(f.rig.sent.length).toBeGreaterThan(0);
@@ -2138,7 +2536,7 @@ describe("seat authentication recovery through production seams", () => {
         await f.check(); await f.check();
         expect(f.reports()).toHaveLength(1);
         expect(f.sendRequests).toEqual([id]);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+        expect(f.cloneSends).toHaveLength(1);
         expect(f.cards()).toHaveLength(1); expect(f.cards()[0]?.status).toBe("done");
         expect(f.cards()[0]?.text).toContain("Account A");
         expect(f.row().authIncident).toBeUndefined(); expect(f.spawns).toHaveLength(0);
@@ -2177,7 +2575,7 @@ describe("seat authentication recovery through production seams", () => {
         await f.check(); await f.check();
         expect(f.reports()).toHaveLength(2);
         expect(f.sendRequests).toEqual([predecessorId, successorId]);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2);
+        expect(f.cloneSends).toHaveLength(2);
         expect(f.cards()).toHaveLength(2);
         expect(f.cards().map(card => card.status).sort()).toEqual(["done", "inbox"]);
         expect(f.cards()[0]?.text).toContain("Account A"); expect(f.cards().some(card => card.text.includes("Account B"))).toBe(true);
@@ -2195,7 +2593,7 @@ describe("seat authentication recovery through production seams", () => {
     await authFixture(false, async (f) => {
       f.rig.deps.ensureCard = () => { throw Object.assign(new Error("fixture board write refused"), { code: "EACCES" }); };
       await f.check();
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       fs.writeFileSync(path.join(f.a.home, ".credentials.json"), '{"repaired":true}', { mode: 0o600 });
       await f.check(); await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.rig.sent.length).toBeGreaterThan(0);
@@ -2205,7 +2603,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check(); await f.check();
       expect(f.row().authCardsOwed).toEqual([]);
       expect(f.cards()).toHaveLength(1); expect(f.cards()[0]?.status).toBe("done");
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -2231,7 +2629,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()).toHaveLength(2);
       expect(f.cards().filter(card => card.status === "inbox")).toHaveLength(1);
       expect(f.reports()).toHaveLength(2);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2);
+      expect(f.cloneSends).toHaveLength(2);
     });
   });
 
@@ -2241,7 +2639,7 @@ describe("seat authentication recovery through production seams", () => {
       writeDrain(drainFile(), lease);
       try { await f.check(); expect(f.row().authIncident?.rotation.state).toBe("held"); expect(f.spawns).toHaveLength(0); expect(f.reports()).toHaveLength(0); expect(f.rig.sent).toHaveLength(0); }
       finally { releaseDrain(drainFile(), lease.id); }
-      await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -2260,12 +2658,12 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.spawns).toHaveLength(0);
         expect(f.rig.sent).toHaveLength(0);
         expect(f.reports()).toHaveLength(0);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+        expect(f.cloneSends).toHaveLength(0);
         expect(f.cards()).toHaveLength(0);
         releaseDrain(drainFile(), "auth-notice-drain");
         await f.check(); await f.check();
         expect(f.reports()).toHaveLength(1);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+        expect(f.cloneSends).toHaveLength(1);
         expect(f.cards()).toHaveLength(1);
       } finally { releaseDrain(drainFile(), "auth-notice-drain"); }
     });
@@ -2296,7 +2694,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()).toHaveLength(1);
       expect(f.cards()[0]?.status).toBe("done");
       expect(f.reports()).toHaveLength(1);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
       expect(f.spawns).toHaveLength(1);
     });
   });
@@ -2336,7 +2734,7 @@ describe("seat authentication recovery through production seams", () => {
           { id: predecessorId, state: "resolved" }, { id: successorId, state: "open" },
         ]);
         expect(f.reports()).toHaveLength(2);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2);
+        expect(f.cloneSends).toHaveLength(2);
         expect(f.rig.sent).toHaveLength(0);
         expect(successorRotations).toBe(1);
         delete f.rig.deps.ensureCard;
@@ -2346,7 +2744,7 @@ describe("seat authentication recovery through production seams", () => {
         expect(f.cards().map(card => card.status).sort()).toEqual(["done", "inbox"]);
         expect(f.row().authIncident?.id).toBe(successorId);
         expect(f.reports()).toHaveLength(2);
-        expect(f.transport.callsOf("sendRichMessage")).toHaveLength(2);
+        expect(f.cloneSends).toHaveLength(2);
         expect(successorRotations).toBe(1);
       } finally { releaseDrain(drainFile(), "auth-board-debt-drain"); }
     });
@@ -2481,7 +2879,7 @@ describe("seat authentication recovery through production seams", () => {
         writeSeatTickState(project, row);
       };
       await f.check(); await f.check();
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1); expect(f.cards()).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1); expect(f.cards()).toHaveLength(1);
       expect(f.row().authIncident?.notice?.card).toBe(true);
       expect(f.sendRequests).toHaveLength(2); expect(new Set(f.sendRequests).size).toBe(1);
     });
@@ -2498,7 +2896,7 @@ describe("seat authentication recovery through production seams", () => {
       };
       await f.check(); await f.check(); await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1); expect(f.cards()).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1); expect(f.cards()).toHaveLength(1);
       expect(f.cards()[0]!.status).toBe("done");
     });
   });
@@ -2510,7 +2908,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authIncident?.rotation.state).toBe("refused");
       expect(f.rig.sent).toHaveLength(0); expect(f.reports()).toHaveLength(1);
       expect(f.cards()[0]!.text).toContain("fixture launch refused");
-      expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -2578,7 +2976,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.row().authIncident?.seatEpoch).toBe(f.seat().seatEpoch);
       expect(f.cards()[0]?.status).toBe("inbox");
       expect(f.cards()[0]?.text).toContain("fixture asynchronous launch failure");
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident?.rotation.state).toBe("refused");
       if (repair === "login") {
         fs.writeFileSync(path.join(f.a.home, ".credentials.json"), "{\"repaired\":true}");
@@ -2615,7 +3013,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.rig.sent).toHaveLength(0); expect(f.row().authIncident?.rotation.state).toBe("refused");
       expect(f.row().authIncident?.seatEpoch).toBe(f.seat().seatEpoch);
       expect(f.reports()).toHaveLength(1); expect(f.reports()[0]?.class).toBe("blocked");
-      expect(f.cards()[0]?.status).toBe("inbox"); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.cards()[0]?.status).toBe("inbox"); expect(f.cloneSends).toHaveLength(1);
       expect((await f.restartAuthentication()).authIncident?.rotation.state).toBe("refused");
     });
   });
@@ -2632,7 +3030,7 @@ describe("seat authentication recovery through production seams", () => {
       reconcileActiveOrchestratorSeat(PROJECT, f.command);
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
-      expect(f.reports()).toHaveLength(1); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(1);
+      expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
     });
   });
 
@@ -2646,7 +3044,7 @@ describe("seat authentication recovery through production seams", () => {
         const result = await executeOrchestratorRotation(body, f.command, null);
         expect(result.status).toBe(409); expect(result.body.code).toBe("incumbent_changed"); return result;
       };
-      await f.check(); expect(f.spawns).toHaveLength(0); expect(f.row().authIncident).toBeUndefined(); expect(f.reports()).toHaveLength(0); expect(f.transport.callsOf("sendRichMessage")).toHaveLength(0);
+      await f.check(); expect(f.spawns).toHaveLength(0); expect(f.row().authIncident).toBeUndefined(); expect(f.reports()).toHaveLength(0); expect(f.cloneSends).toHaveLength(0);
     });
   });
 });

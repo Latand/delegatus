@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
-import { act } from "react";
+import { act, Profiler } from "react";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { Window } from "happy-dom";
@@ -7,7 +7,8 @@ import { createRoot, type Root } from "react-dom/client";
 
 import type { FileEntry } from "@/lib/types";
 import { setLocale } from "@/lib/i18n";
-import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
+import { setRuntimeBusForTests, setRuntimeUiEnabledForTests, type RuntimeBus, type RuntimeBusState, type RuntimeSubscription } from "@/hooks/runtimeBus";
+import { applyEvent, installSnapshot } from "./runtime/runtimeModel";
 
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { publishSeatProject, seatDeputiesFor, resetSeatDeputiesForTests } from "./orchestrator/seatDeputies";
@@ -17,6 +18,8 @@ import { addTaskChip, readTaskChips, resetTaskChipsForTests, reloadTaskChipsForT
 import { setComposerAdmissionTimingForTests } from "./composerAdmissionDeadline";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { translate } from "@/lib/i18n";
+import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { failingUploads } from "@/test-helpers/composerUploads";
 import { enqueueOutbox, readOutbox, resetOutboxForTests, updateOutbox } from "./conversation/outbox";
 import { useOutboxRowActions } from "./conversation/OutboxBubbles";
 import { messageRowModel } from "./conversation/messageRow";
@@ -115,6 +118,78 @@ const file = {
 } as FileEntry;
 
 
+test("the focused composer keeps its draft without a commit on twelve foreign turn events", async () => {
+  const listeners = new Map<() => void, RuntimeSubscription | undefined>();
+  const store = installSnapshot({ schemaVersion: 1, snapshotSeq: 0, retentionFloorSeq: 0, filesRevision: 1,
+    structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, attentions: [], recentOperations: [],
+    flows: [], workflows: [], tasks: [], edges: [],
+    sessions: [file.conversationId!, "foreign"].map(id => ({
+      conversationId: id, sessionKey: { engine: "claude", sessionId: id }, hostKind: "claude-broker", host: "hosted",
+      turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: null,
+      parentConversationId: null, flowId: null, workflowId: null, cwd: null, artifactPath: id === "foreign" ? "/foreign.jsonl" : file.path,
+      capabilities: { steer: false, structuredAttention: true }, activeTurnId: null,
+    })),
+  });
+  let state: RuntimeBusState = { store, connection: "live", resyncedAt: null, lastEventAt: null, enabled: true, structuredHostsEnabled: true };
+  const bus: RuntimeBus = {
+    getState: () => state, start() {}, stop() {}, refresh: async () => true,
+    subscribe(listener, interest) { listeners.set(listener,interest); return () => { listeners.delete(listener); }; },
+    subscribeFilesRevision: () => () => {},
+  };
+  setRuntimeUiEnabledForTests(true);
+  setRuntimeBusForTests(bus);
+  globalThis.fetch = Object.assign(async () => Response.json({ targets: {}, operations: [], receipts: [] }), { preconnect() {} });
+  let commits = 0;
+  const { host, root } = await renderInto(<Profiler id="composer" onRender={() => { commits++; }}>
+    <ConversationComposer file={file} />
+  </Profiler>);
+  try {
+    const field = host.querySelector("textarea")!;
+    field.focus();
+    expect(listeners.size).toBeGreaterThan(0);
+    for (const interest of listeners.values()) {
+      expect(interest?.activity).not.toBe(true);
+      expect(interest?.keys).toBeDefined();
+      expect([undefined, null, file.conversationId]).toContain(interest?.keys?.conversation);
+      expect([undefined, null, file.path]).toContain(interest?.keys?.artifact);
+    }
+    const props = Object.keys(field).find(key => key.startsWith("__reactProps$"))!;
+    const text = "type ".repeat(8).slice(0, 37);
+    let events = 0;
+    for (const [i, char] of [...text].entries()) {
+      await settle(() => {
+        field.value += char;
+        (field as unknown as Record<string, { onChange(e: { target: HTMLTextAreaElement }): void }>)[props]!.onChange({ target: field });
+      });
+      if ((i + 1) % 3 !== 0) continue;
+      const count = commits;
+      await settle(() => {
+        const seq = ++events;
+        const next = applyEvent(state.store, { schemaVersion: 1, seq, eventId: "foreign-" + seq,
+          scope: { type: "session", id: "foreign" }, revision: seq + 1, kind: seq % 2 ? "turn-started" : "turn-ended",
+          payload: { conversationId: "foreign", turnId: "turn-" + Math.ceil(seq / 2) } });
+        if (next.outcome !== "applied") throw Error("foreign event did not apply");
+        state = { ...state, store: next.store };
+        for (const notify of listeners.keys()) notify();
+      });
+      expect(state.store.sessions.foreign!.turn).toBe(events % 2 ? "running" : "idle");
+      expect(commits).toBe(count);
+    }
+    expect(events).toBe(12);
+    expect(field.value).toBe(text);
+    expect(document.activeElement).toBe(field);
+    const settledCommits = commits;
+    await settle(() => {
+      state = { ...state, connection: "offline" };
+      for (const notify of listeners.keys()) notify();
+    });
+    expect(commits).toBeGreaterThan(settledCommits);
+  } finally {
+    await act(async () => root.unmount());
+    setRuntimeBusForTests(null);
+  }
+});
+
 function parallel(host: HTMLElement) {
   const textarea = host.querySelector("textarea")!;
   const key = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
@@ -122,6 +197,49 @@ function parallel(host: HTMLElement) {
   props.onKeyDown({ key: "Enter", shiftKey: true, ctrlKey: true, metaKey: false, altKey: false,
     nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} });
 }
+
+/** The send control's context menu, where "Ask in parallel" has its row. */
+async function openParallelMenu(host: HTMLElement): Promise<void> {
+  for (const node of host.querySelectorAll("span")) {
+    const key = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
+    const props = key ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[key] : null;
+    if (typeof props?.onContextMenu !== "function") continue;
+    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
+    return;
+  }
+  throw new Error("the send control exposed no context menu");
+}
+
+test("a failed upload stops Ask in parallel: nothing is asked and the words stay", async () => {
+  publishSeatProject("conv-queuefirst", "viewer");
+  const asked: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (init?.method === "POST") asked.push(url);
+    if (url.startsWith("/api/orchestrator/seat")) return Response.json({ seat: null });
+    return Response.json({ targets: {}, operations: [], receipts: [] });
+  }) as typeof fetch;
+  const uploads = failingUploads();
+  const { host, root } = await renderInto(<ConversationComposer file={file} />);
+  try {
+    await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
+    const textarea = host.querySelector("textarea")!;
+    const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
+    await settle(() => (textarea as unknown as Record<string, { onDrop(event: unknown): void }>)[propsKey]!.onDrop({
+      dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+    }));
+    await settle(() => uploads.requests[0]!.onerror!());
+    await openParallelMenu(host);
+    const ask = [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(translate("en", "composer.askInParallel")))!;
+    await settle(() => ask.click());
+    expect(asked).toEqual([]);
+    expect(readOutbox("conv-queuefirst")).toHaveLength(0);
+    expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("keep this ask");
+  } finally {
+    uploads.restore();
+    await act(async () => root.unmount());
+  }
+});
 
 function RetryParallelFallback({ entryId }: { entryId: string }) {
   const actions = useOutboxRowActions("conv-queuefirst", readOutbox("conv-queuefirst"));
@@ -287,6 +405,66 @@ test("legacy idle fallback records refusals so Send and row Retry reuse its seal
   } finally { await act(async () => rendered.root.unmount()); }
 });
 
+
+/* A refused fallback is retained and the draft stays. A file added to that
+   draft and failing must hold every action that would retry it. */
+for (const action of ["Ask in parallel", "Send"] as const) test(`${action} retries no retained fallback while the draft shows a failed upload`, async () => {
+  publishSeatProject("conv-queuefirst", "viewer");
+  const wires: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith("/api/orchestrator/ghost?")) return Response.json({ conversationId: "conv-queuefirst", busy: true });
+    if (url === "/api/orchestrator/ghost") return Response.json({ ok: false, code: "seat_not_busy" }, { status: 409 });
+    if (url === "/api/conversation-host" && init?.method === "POST") {
+      wires.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: false, error: "refused before admission" }, { status: 400 });
+    }
+    return Response.json({ targets: {}, seat: null, operations: [], receipts: [] });
+  }) as typeof fetch;
+  const uploads = failingUploads();
+  const { host, root } = await renderInto(<ConversationComposer file={file} />);
+  const textarea = () => host.querySelector("textarea") as HTMLTextAreaElement;
+  /* A form submit arrives past the Send button's gate, and the send menu's own
+     row never reads it. */
+  const press = async () => {
+    if (action === "Send") {
+      await settle(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+      return;
+    }
+    await openParallelMenu(host);
+    await settle(() => [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(translate("en", "composer.askInParallel")))!.click());
+  };
+  try {
+    await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
+    await settle(() => parallel(host));
+    for (let i = 0; i < 60 && readOutbox("conv-queuefirst")[0]?.state !== "failed"; i++) await settle(() => {});
+    expect(wires).toHaveLength(1);
+    expect(textarea().value).toBe("keep this ask");
+    const key = wires[0]!.idempotencyKey;
+
+    const propsKey = Object.keys(textarea()).find((candidate) => candidate.startsWith("__reactProps$"))!;
+    await settle(() => (textarea() as unknown as Record<string, { onDrop(event: unknown): void }>)[propsKey]!.onDrop({
+      dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+    }));
+    await settle(() => uploads.requests[0]!.onerror!());
+    await press();
+    for (let i = 0; i < 10; i++) await settle(() => {});
+    expect(wires).toHaveLength(1);
+    expect(textarea().value).toBe("keep this ask");
+    expect(host.querySelector('[data-testid="attachment-errors"]')?.textContent).toContain("recording.ogg");
+
+    /* Removing the file gives the action back: the retained message goes again
+       under its own key. */
+    await settle(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "attach.removeAria", { name: "recording.ogg" })}"]`)!.click());
+    await press();
+    for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
+    expect(wires).toHaveLength(2);
+    expect(wires[1]!.idempotencyKey).toBe(key);
+  } finally {
+    uploads.restore();
+    await act(async () => root.unmount());
+  }
+});
 
 test("late idle fallback delivers to the original conversation after a card switch", async () => {
   publishSeatProject("conv-queuefirst", "viewer");

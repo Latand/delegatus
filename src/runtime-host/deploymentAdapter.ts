@@ -19,21 +19,27 @@ import type {
   ViewerRuntimeHostHandoffEvidence,
   ViewerRuntimeHostHealthEvidence,
   ViewerRuntimeHostProbeEvidence,
+  ViewerDeploymentRetry,
 } from "@/lib/runtime/contracts";
+import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
+import { CandidateBuildRefusal } from "@/lib/runtime/contracts";
 
-import type { ViewerDeploymentAdapter } from "./deployment";
+import type { PromotedHealth, ViewerDeploymentAdapter } from "./deployment";
+import { MAX_REHEARSAL_ATTEMPTS } from "./candidatePerformanceMetrics";
 import { candidatePerformanceDetail, candidatePerformanceEvidence, type CandidatePerformanceEvidence } from "./candidatePerformance";
+import { adapterFailureReason } from "./deploymentFailureReport";
 import { candidateLogExcerpt } from "./deploymentHealth";
-import { PROMOTE_ACTION_TIMEOUT_MS } from "./deploymentHotState";
+import { PROMOTE_ACTION_TIMEOUT_MS, ROLLBACK_ACTION_TIMEOUT_MS } from "./deploymentHotState";
 import type { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
   serveMcpHealthProbeAdmissionChannel,
 } from "./mcpHealthProbeAdmissionChannel";
+import { openMarkerWitness, closeMarkerWitness, type MarkerWitness } from "./markerWitness";
 import { runtimeHostSuccessorName } from "./hostSuccessor";
 import { parseRuntimeHostHandoffEvidence } from "./runtimeHostStartup";
 
-type CommandRunner = (action: string, input: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+type CommandRunner = (action: string, input: Record<string, unknown>, signal?: AbortSignal, onDeadline?: (deadline: number) => void) => Promise<unknown>;
 type AdapterAction = "resolve-revision" | "build-candidate" | "start-candidate" | "current-release" | "current-mcp-runtime" | "reconcile-mcp-runtime" | "verify-candidate" | "promote" | "verify-promoted" | "candidate-log" | "rollback" | "retire" | "retain-only" | "stage-host-successor" | "verify-host-successor" | "complete-host-handoff";
 
 const ACTION_TIMEOUTS: Record<AdapterAction, number | null> = {
@@ -58,7 +64,7 @@ const ACTION_TIMEOUTS: Record<AdapterAction, number | null> = {
   // PROGRESS_CEILINGS for how long a Viewer that keeps progressing may take.
   "verify-promoted": 5 * 60_000,
   "candidate-log": 10_000,
-  rollback: 90_000,
+  rollback: ROLLBACK_ACTION_TIMEOUT_MS,
   retire: 60_000,
   "retain-only": 60_000,
   "stage-host-successor": 60_000,
@@ -213,6 +219,7 @@ function release(value: unknown): ViewerReleaseIdentity {
     revision: item.revision,
     ...(item.hotStateBackend === "sqlite-v1" ? { hotStateBackend: item.hotStateBackend } : {}),
     ...(item.mcpRuntime === undefined ? {} : { mcpRuntime: mcpRuntime(item.mcpRuntime) }),
+    ...(typeof item.artifactEvidence === "boolean" ? { artifactEvidence: item.artifactEvidence } : {}),
   };
 }
 
@@ -317,7 +324,47 @@ const CANDIDATE_REHEARSALS_MISSING = {
   runtimeHost: "the candidate runtime-host rehearsal reported nothing; a candidate is promoted only after it passes",
 } as const;
 
-function evidence(value: unknown, { candidate = false }: { candidate?: boolean } = {}): ViewerHealthEvidence {
+function candidateRetry(value: unknown): ViewerDeploymentRetry | undefined {
+  if (value === undefined) return undefined;
+  const retry = object(value);
+  if ((retry.reason !== "artifact-evidence" && retry.reason !== "candidate-rehearsal")
+    || typeof retry.after !== "string" || !Number.isFinite(Date.parse(retry.after))) throw new Error("deployment adapter returned an invalid retry");
+  return { reason: retry.reason, after: retry.after };
+}
+
+function artifactCheck(value: unknown): ViewerHealthEvidence["artifactPerformance"] {
+  if (value === undefined) return undefined;
+  const item = object(value);
+  if (item.expected === false) return { expected: false };
+  if (item.expected !== true || ![item.revision, item.tree].every(field => typeof field === "string" && /^[a-f0-9]{40}$/.test(field))
+    || ![item.measuredImage, item.candidateImage].every(field => typeof field === "string" && /^sha256:[a-f0-9]{64}$/.test(field))
+    || !Number.isSafeInteger(item.scenarioVersion) || Number(item.scenarioVersion) < 1
+    || !Number.isSafeInteger(item.producerRunId) || Number(item.producerRunId) < 1) throw new Error("deployment adapter returned invalid artifact evidence");
+  return item as ViewerHealthEvidence["artifactPerformance"];
+}
+
+function localChecksEvidence(value: unknown): ViewerHealthEvidence["localChecks"] {
+  if (value === undefined) return undefined;
+  const item = object(value);
+  for (const key of ["readiness", "storage", "board", "timing", "rollback", "handoff"] as const) {
+    const raw = item[key];
+    if (raw === undefined || (raw === null && (key === "board" || key === "timing"))) continue;
+    const check = object(raw);
+    if (typeof check.ok !== "boolean" || (check.detail !== undefined && typeof check.detail !== "string")) throw new Error(`deployment adapter returned an invalid ${key} check`);
+    if (key === "handoff" && (![check.total, check.completed].every(count => count === null || (Number.isSafeInteger(count) && Number(count) >= 0))
+      || (check.ok && (check.total === null || check.completed !== check.total)))) throw new Error("deployment adapter returned an invalid handoff census");
+  }
+  if (item.rehearsal !== undefined) {
+    const rehearsal = object(item.rehearsal);
+    if (!Array.isArray(rehearsal.attempts) || rehearsal.attempts.length > MAX_REHEARSAL_ATTEMPTS || typeof rehearsal.copyCpuSeconds !== "number"
+      || !Number.isFinite(rehearsal.copyCpuSeconds) || rehearsal.copyCpuSeconds < 0) throw new Error("deployment adapter returned invalid rehearsal measurements");
+  }
+  return item as ViewerHealthEvidence["localChecks"];
+}
+
+function evidence(
+  value: unknown, context: { candidate?: ViewerReleaseIdentity; promoted?: ViewerReleaseIdentity } = {},
+): ViewerHealthEvidence {
   const item = object(value);
   const assets = Array.isArray(item.assets) ? item.assets.map((asset) => object(asset)) : [];
   if (
@@ -338,10 +385,21 @@ function evidence(value: unknown, { candidate = false }: { candidate?: boolean }
   } catch {
     throw new Error("deployment adapter returned invalid candidate performance evidence");
   }
-  const missing = !candidate ? null
-    : gate === undefined ? CANDIDATE_REHEARSALS_MISSING.performance
-    : item.runtimeHost === undefined ? CANDIDATE_REHEARSALS_MISSING.runtimeHost
-    : null;
+  const artifactPerformance = artifactCheck(item.artifactPerformance);
+  const localChecks = localChecksEvidence(item.localChecks);
+  const retry = candidateRetry(item.retry);
+  const candidate = context.candidate;
+  let missing: string | null = null;
+  if (candidate?.artifactEvidence === true) {
+    if (!artifactPerformance?.expected || artifactPerformance.revision !== candidate.revision) missing = "the candidate did not report matching artifact performance evidence";
+    else if (!localChecks?.readiness || !localChecks.storage || !localChecks.board || !localChecks.timing || !localChecks.rollback) {
+      missing = "the candidate did not report all required local checks";
+    }
+  } else if (candidate && !gate) missing = CANDIDATE_REHEARSALS_MISSING.performance;
+  if (candidate && !missing && item.runtimeHost === undefined) missing = CANDIDATE_REHEARSALS_MISSING.runtimeHost;
+  if (context.promoted?.artifactEvidence === true && !localChecks?.handoff) missing = "the promoted release did not report live-work handoff";
+  const failedLocal = localChecks && [localChecks.readiness, localChecks.storage, localChecks.board, localChecks.timing, localChecks.rollback, localChecks.handoff]
+    .find(check => check?.ok === false);
   return {
     checkedAt: item.checkedAt,
     endpoint: item.endpoint,
@@ -356,12 +414,16 @@ function evidence(value: unknown, { candidate = false }: { candidate?: boolean }
     ...(item.mcpRuntime === undefined ? {} : { mcpRuntime: mcpHealthEvidence(item.mcpRuntime) }),
     ...(item.runtimeHost === undefined ? {} : { runtimeHost: runtimeHostEvidence(item.runtimeHost) }),
     ...(gate === undefined ? {} : { performance: gate }),
+    ...(artifactPerformance ? { artifactPerformance } : {}),
+    ...(localChecks ? { localChecks } : {}),
+    ...(retry && !item.ok ? { retry } : {}),
     /* A refused performance gate refuses the candidate, whatever else passed. */
-    ok: item.ok && gate?.ok !== false && missing === null,
+    ok: item.ok && gate?.ok !== false && !failedLocal && missing === null,
     /* A failed probe names its own cause; a missing rehearsal or a refused
        gate is the cause only when nothing else failed. */
     ...(item.ok && gate?.ok === false ? { detail: candidatePerformanceDetail(gate) }
-      : item.ok && missing ? { detail: missing }
+      : item.ok && failedLocal ? { detail: failedLocal.detail ?? "a local candidate check refused the release" }
+        : item.ok && missing ? { detail: missing }
         : typeof item.detail === "string" ? { detail: item.detail } : {}),
   };
 }
@@ -492,36 +554,43 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
     private readonly run: CommandRunner,
     private readonly reconcileProcess: () => Promise<void> = async () => {},
     readonly servingProgress: () => string | null = () => null,
+    private readonly markerContext?: () => { directory: string; witness?: MarkerWitness; release(): void },
   ) {}
 
   static fromExecutable(executable: string, options: HostCommandViewerDeploymentAdapterOptions = {}): HostCommandViewerDeploymentAdapter {
     if (!executable.startsWith("/")) throw new Error("viewer deployment adapter path must be absolute");
     const stateFile = options.stateFile ?? statePath("viewer-deployment-adapter-process.json");
-    const phaseFile = `${stateFile}.phase`;
+    const lookupFile = `${stateFile}.resolve`;
     const proc = options.proc ?? procBackend;
     const log = options.log ?? console.error;
     const phaseLogIntervalMs = Math.max(1, options.phaseLogIntervalMs ?? PHASE_LOG_INTERVAL_MS);
     const timeouts = { ...ACTION_TIMEOUTS, ...options.timeouts };
     const progressCeilings = { ...PROGRESS_CEILINGS, ...options.progressCeilings };
-    const reconcile = async () => {
-      const previous = readProcessRecord(stateFile);
+    const reconcile = async (processFile: string) => {
+      const phaseFile = `${processFile}.phase`;
+      const previous = readProcessRecord(processFile);
       if (!previous) {
-        clearProcessRecord(stateFile);
+        clearProcessRecord(processFile);
         fs.rmSync(phaseFile, { force: true });
         return;
       }
       await terminateAdapterProcess(previous, proc);
-      clearProcessRecord(stateFile, previous);
+      clearProcessRecord(processFile, previous);
       fs.rmSync(phaseFile, { force: true });
     };
+    let markerWatch: MarkerWitness | undefined;
     const runAction = async (
       action: AdapterAction,
       input: Record<string, unknown>,
+      processFile: string,
       healthAdmissions?: Pick<McpHealthProbeAdmissions, "consume">,
       signal?: AbortSignal,
+      onDeadline?: (deadline: number) => void,
     ): Promise<unknown> => {
+      const phaseFile = `${processFile}.phase`;
       signal?.throwIfAborted();
       const timeoutMs = timeouts[action] === null ? null : Math.max(1, timeouts[action]!);
+      if (timeoutMs === null) onDeadline?.(Infinity);
       const ceilingMs = timeoutMs === null || progressCeilings[action] === undefined
         ? null : Math.max(timeoutMs, progressCeilings[action]!);
       const admissionChannel = healthAdmissions
@@ -530,6 +599,17 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
       const stdio: StdioOptions = admissionChannel
         ? ["pipe", "pipe", "pipe", admissionChannel.childFd]
         : ["pipe", "pipe", "pipe"];
+      if (action === "promote" || action === "rollback" || action === "retire") {
+        closeMarkerWitness(markerWatch);
+        const candidate = input.candidate as ViewerReleaseIdentity | undefined;
+        markerWatch = action === "promote" && candidate?.artifactEvidence === true && candidate.hotStateBackend === "sqlite-v1"
+          ? openMarkerWitness() : undefined;
+      }
+      if (markerWatch && (action === "promote" || action === "verify-promoted")) {
+        const queue = stdio.length;
+        stdio.push(markerWatch.queue, markerWatch.mount, markerWatch.rules);
+        input = { ...input, markerWitness: { token: markerWatch.token, queue, mount: queue + 1, rules: queue + 2 } };
+      }
       let child: ReturnType<typeof spawn>;
       try {
         fs.rmSync(phaseFile, { force: true });
@@ -582,7 +662,7 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
         throw error;
       }
       const record: AdapterProcessRecord = { pid: child.pid, startIdentity, action };
-      try { writeProcessRecord(stateFile, record); }
+      try { writeProcessRecord(processFile, record); }
       catch (error) {
         await terminateAdapterProcess(record, proc);
         await exitPromise;
@@ -600,7 +680,9 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
         if (timer) clearTimeout(timer);
         const toCeiling = ceilingMs === null ? Infinity : startedAt + ceilingMs - Date.now();
         deadlineIsCeiling = toCeiling <= timeoutMs;
-        timer = setTimeout(expire, Math.max(0, Math.min(timeoutMs, toCeiling)));
+        const remaining = Math.max(0, Math.min(timeoutMs, toCeiling));
+        onDeadline?.(performance.now() + remaining);
+        timer = setTimeout(expire, remaining);
       };
       const seenPhases = new Set<string>();
       let onAbort: (() => void) | undefined;
@@ -647,7 +729,7 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
           throw new Error(`deployment adapter ${action} timed out while ${phase}${bound}`);
         }
         const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
-        if (outcome.exitCode !== 0) throw new Error((stderr.trim() || `deployment adapter ${action} failed`).slice(0, 500));
+        if (outcome.exitCode !== 0) throw new Error(adapterFailureReason(stderr) || `deployment adapter ${action} failed`);
         try { return JSON.parse(stdout) as unknown; }
         catch { throw new Error(`deployment adapter ${action} returned invalid JSON`); }
       } finally {
@@ -655,38 +737,54 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
         if (onAbort) signal?.removeEventListener("abort", onAbort);
         clearInterval(phaseLog);
         closeHealthAdmission?.();
-        clearProcessRecord(stateFile, record);
+        clearProcessRecord(processFile, record);
         fs.rmSync(phaseFile, { force: true });
       }
     };
-    const run: CommandRunner = async (rawAction, input, signal) => {
+    const run: CommandRunner = async (rawAction, input, signal, onDeadline) => {
       const action = rawAction as AdapterAction;
-      await reconcile();
+      const processFile = action === "resolve-revision" ? lookupFile : stateFile;
+      await reconcile(processFile);
       if (!MCP_HEALTH_PROBE_ACTIONS.has(action) || !options.mcpHealthProbeAdmissions) {
-        return runAction(action, input, undefined, signal);
+        return runAction(action, input, processFile, undefined, signal, onDeadline);
       }
       const healthProbeCapability = options.mcpHealthProbeAdmissions.issue();
       try {
-        return await runAction(action, { ...input, healthProbeCapability }, options.mcpHealthProbeAdmissions, signal);
+        return await runAction(action, { ...input, healthProbeCapability }, processFile, options.mcpHealthProbeAdmissions, signal, onDeadline);
       } finally {
         options.mcpHealthProbeAdmissions.revoke(healthProbeCapability);
       }
     };
-    return new HostCommandViewerDeploymentAdapter(run, reconcile, () =>
+    return new HostCommandViewerDeploymentAdapter(run, async () => {
+      await reconcile(lookupFile);
+      await reconcile(stateFile);
+    }, () =>
       readProcessRecord(stateFile)?.action === "verify-promoted"
-        ? readAdapterPhase(phaseFile, "verify-promoted") : null);
+        ? readAdapterPhase(`${stateFile}.phase`, "verify-promoted") : null,
+    () => {
+      const witness = markerWatch;
+      return { directory: path.dirname(stateFile), witness, release() {
+        if (witness && markerWatch === witness) {
+          markerWatch = undefined;
+          closeMarkerWitness(witness);
+        }
+      } };
+    });
   }
 
   reconcile(): Promise<void> { return this.reconcileProcess(); }
 
-  async resolveRevision(revision: string): Promise<string> {
-    const result = object(await this.run("resolve-revision", { revision }));
+  async resolveRevision(revision: string, trackedBranch = false): Promise<string> {
+    const result = object(await this.run("resolve-revision", trackedBranch ? { trackedRevision: revision } : { revision }));
+    if (typeof result.revisionRefused === "string") throw new DeploymentRevisionRefused(result.revisionRefused);
     if (typeof result.revision !== "string") throw new Error("deployment adapter did not resolve a revision");
     return result.revision;
   }
 
   async buildCandidate(deploymentId: string, revision: string): Promise<ViewerReleaseIdentity> {
-    const candidate = release(await this.run("build-candidate", { deploymentId, revision }));
+    const result = object(await this.run("build-candidate", { deploymentId, revision }));
+    if (typeof result.buildRefused === "string") throw new CandidateBuildRefusal(result.buildRefused, candidateRetry(result.retry));
+    const candidate = release(result);
     if (candidate.mcpRuntime?.source !== "managed" || candidate.mcpRuntime.revision !== revision) {
       throw new Error("deployment adapter candidate MCP runtime does not match its revision");
     }
@@ -711,15 +809,35 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
   }
 
   async verifyCandidate(candidate: ViewerReleaseIdentity): Promise<ViewerHealthEvidence> {
-    return evidence(await this.run("verify-candidate", { candidate }), { candidate: true });
+    return evidence(await this.run("verify-candidate", { candidate }), { candidate });
   }
 
   async promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence> {
     return publication(await this.run("promote", { candidate }));
   }
 
-  async verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<ViewerHealthEvidence> {
-    return evidence(await this.run("verify-promoted", { candidate }, signal));
+  async verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<PromotedHealth> {
+    let deadline = performance.now() + ACTION_TIMEOUTS["verify-promoted"]!;
+    const result = object(await this.run("verify-promoted", { candidate }, signal, value => { deadline = value; }));
+    const health = evidence(result, { promoted: candidate });
+    const context = this.markerContext?.();
+    if (!health.ok || result.markerAcceptance === undefined) {
+      context?.release();
+      return health;
+    }
+    const acceptance = object(result.markerAcceptance);
+    const { censusDigest, activation } = acceptance;
+    if (!context?.witness || typeof censusDigest !== "string" || !/^[a-f0-9]{64}$/.test(censusDigest)
+      || typeof activation !== "string" || !activation) throw new Error("historical handoff commit evidence is missing");
+    const { guardHistoricalHandoffCommit } = await import("./historicalMarkerScope");
+    const { directory, witness } = context;
+    return { ...health, handoffCommit: {
+      deadline, release: context.release,
+      guard: (commit, journal) => {
+        if (this.markerContext?.().witness !== witness) throw new Error("historical handoff witness expired");
+        guardHistoricalHandoffCommit(directory, candidate, censusDigest, activation, witness, commit, journal);
+      },
+    } };
   }
 
   async candidateLog(candidate: ViewerReleaseIdentity): Promise<string[]> {

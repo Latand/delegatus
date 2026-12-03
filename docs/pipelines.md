@@ -93,7 +93,7 @@ A read-only `run` stage may declare repository-relative `outputs`, such as a rep
 
 `role` is optional. When present, `role.roleId` is a durable reference to one of ten pipeline roles: orchestrator, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer (release mode only), merger, visual-critic. `engine`, `model`, `effort`, and `access` live on the stage as explicit overrides.
 
-Resolution follows this order for each runtime field: explicit stage value, referenced role preset, Builder preset from the shared role registry. The Builder row of the role registry (shown under **Roles: engine and model** in Settings, and read with `role_presets`) decides it. Pipeline creation fails closed when the registry cannot provide Builder, preventing a second embedded default from drifting away from the registry. A raw-prompt stage receives the task/spec context and structured verdict contract without a role scaffold. A referenced role receives its registry scaffold. Creation persists one immutable effective-role snapshot on each stage, and every attempt clones that snapshot so later registry edits cannot change first execution or retries.
+Resolution follows this order for each runtime field: explicit stage value, referenced role preset, Builder preset from the shared role registry. The Builder row of the role registry (shown under **Agent mapping** in Settings, and read with `role_presets`) decides it. Pipeline creation fails closed when the registry cannot provide Builder, preventing a second embedded default from drifting away from the registry. A raw-prompt stage receives the task/spec context and structured verdict contract without a role scaffold. A referenced role receives its registry scaffold. Creation persists one immutable effective-role snapshot on each stage, and every attempt clones that snapshot so later registry edits cannot change first execution or retries.
 
 ### UI lane order
 
@@ -212,6 +212,20 @@ turn before the restart retains its scheduled recovery. Codex settings replay
 and native abort prose are bookkeeping; authenticated agent notifications keep
 recovery automatic. Operator stop, pause, close and delivered operator messages
 retain their cancellation fences. Unknown message authorship stays external.
+
+A stage attempt Codex ends with its cybersecurity refusal is relaunched by the
+controller once its host is idle: the controller stops that host, keeps the
+checkout, and starts a fresh attempt. Refusals are counted per refused turn
+across the stage's attempts in the lane, so a refusal of a turn the agent
+continued after an earlier refusal counts too. The first refusal relaunches on
+Codex. The second moves the stage to the role's Claude equivalent at Opus,
+with the account chosen by the project's normal selection, and every later
+attempt of the stage in that lane stays there. The move is a recorded
+`override-stage` graph edit by the pipeline controller with the cause
+`codex-cybersecurity-refusal`; the lane's graph-edit line names the controller
+and that cause in the interface language, and the refused attempt's provider
+recoveries show the switch. The lane parks for a
+decision only when that move cannot be made or the Opus attempt cannot run.
 
 After a Delegatus restart, startup adoption consults the pipeline record before re-hosting a structured conversation: a conversation whose stage attempt has already settled (passed, failed, parked or skipped) is not resumed on the strength of its unfinished-turn claim alone, because no controller would accept its verdict or advance it. Work owed to it — a held delivery, a pending operation, an orchestrator recovery — can still make it eligible, subject to the evidence fences below.
 

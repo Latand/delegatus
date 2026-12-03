@@ -8,6 +8,7 @@ import { discover, isolatedEnvironment, pinnedBunVersion, plan, viewerBuildEnvir
 import { type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
+import { pipelinePublicationHookEnv } from "../src/lib/pipelines/git";
 import { createGateTestFixtures } from "./gateTest.fixture";
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -32,6 +33,25 @@ test("push checks commits, types and all sibling test variants, excluding browse
   expect(tests.isolated).toBeTrue();
   for (const step of steps.filter(step => step.command[1] === "test")) for (const file of step.command.slice(2)) expect(file).toMatch(/\.test\.[jt]sx?$/);
 });
+test("overlapping Linux and touched tests run once under the same comparator", () => {
+  const shared = "src/example.test.ts";
+  const c = context({ linux: true, linuxTests: [shared, "src/platform.test.ts"] });
+  const checks = plan("pre-push", [shared], c);
+  expect(checks.filter(step => step.command[1] === "scripts/local-gate-tests.ts" && step.command.includes("./" + shared)).map(step => step.name)).toEqual(["Linux tests"]);
+  expect(checks.find(step => step.name === "Linux tests")?.command).toContain("./src/platform.test.ts");
+});
+
+test("privacy tool, catalog and imported source changes select the self-tests", () => {
+  const suite = "scripts/privacy-canonical-text.test.ts";
+  for (const file of ["scripts/privacy-known-value-fingerprints.json", "src/lib/privacy/canonicalText.ts", ".github/workflows/privacy-publication.yml"]) {
+    const selected = discover(root, "HEAD", [file]);
+    expect(selected.privacySelfTests).toContain(suite);
+    expect(plan("pre-push", [file], selected).find(step => step.name === "touched tests")?.command).toContain("./" + suite);
+  }
+  expect(discover(root, "HEAD", ["docs/operator-guide.md"]).privacySelfTests).toEqual([]);
+  expect(discover(root, "HEAD", [suite], "pre-commit").privacySelfTests).toEqual([]);
+});
+
 test("the measured pipeline file families reserve comparison time without changing selection", () => {
   const now = 1_000;
   for (const file of ["src/lib/pipelines/engine.ts", "src/lib/pipelines/engine.fixture.ts", "src/lib/pipelines/engine.providerBudget.test.ts", "src/lib/pipelines/git.ts", "src/lib/pipelines/parkedPublication.test.ts"]) {
@@ -86,12 +106,11 @@ test("dependency candidate installs the frozen graph before later verification",
   expect(steps[1]?.name).toBe("frozen install");
   expect(steps[1]?.command).toEqual(["bun", "install", "--frozen-lockfile", "--ignore-scripts"]);
 });
-test("media deferral preserves the commit selection when the whole diff is media", () => {
-  const steps = plan("pre-push", ["image.png"], context({ skippedMedia: ["image.png"] }));
+test("media-only pushes inspect the full commit selection", () => {
+  const steps = plan("pre-push", ["image.png"], context());
   const privacy = steps.find(step => step.name === "privacy")!.command;
   expect(privacy).not.toContain("image.png"); expect(privacy).toContain("--check-commits");
   expect(privacy).toContain("--added-lines");
-  expect(privacy).toContain("--defer-unavailable-media");
   expect(privacy).not.toContain("--paths");
 });
 test("state isolation replaces inherited roots and removes the live owner claim", () => {
@@ -105,6 +124,25 @@ test("state isolation replaces inherited roots and removes the live owner claim"
   expect(env.LLV_GATE_LOCK_DIR).toBeUndefined();
   expect(isolatedEnvironment(sandbox, { NODE_ENV: "test", LLV_GATE_LOCK_DIR: sandbox }).LLV_GATE_LOCK_DIR).toBe(sandbox);
   expect(env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
+});
+test("independent publication workers keep the machine package caches through HOME isolation", () => {
+  const viewer = pipelinePublicationHookEnv({ NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" });
+  const firstRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-a-")), secondRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-b-"));
+  roots.push(firstRoot, secondRoot);
+  const first = isolatedEnvironment(firstRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  const second = isolatedEnvironment(secondRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  expect(first.HOME).not.toBe(second.HOME);
+  expect([first.BUN_INSTALL_CACHE_DIR, first.UV_CACHE_DIR, first.GOMODCACHE]).toEqual([
+    second.BUN_INSTALL_CACHE_DIR, second.UV_CACHE_DIR, second.GOMODCACHE,
+  ]);
+  expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
+    GOMODCACHE: "/machine/go/pkg/mod" });
+});
+test("isolated publication checks preserve the container host-user lookup shim", () => {
+  const sandbox = mkdtempSync(path.join(tmpdir(), "gate-container-env-")); roots.push(sandbox);
+  const env = isolatedEnvironment(sandbox, { NODE_ENV: "test", LLV_DOCKER_NSENTER_SHIMS: "1" });
+  expect(env.LLV_DOCKER_NSENTER_SHIMS).toBe("1");
+  expect(env.HOME).toStartWith(sandbox + path.sep);
 });
 test("scope uses executed import closure and the workflow test lists", () => {
   const doc = discover(root, "HEAD", ["CONTRIBUTING.md"]);
@@ -126,11 +164,14 @@ test("scope uses executed import closure and the workflow test lists", () => {
   expect(() => pinnedBunVersion("npm install -g bun@1.4.0\nnpm install -g bun@1.3.3")).toThrow();
 }, 20_000);
 
-test("the hook prints the admitted runner refusal before preserving its exit", () => {
+test.each([false, true])("the hook prints admitted runner refusals and preserves exit status (capture=%s)", capture => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-admitted-output-")); roots.push(dir);
   const script = `import { runAdmittedChecks, endHook } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
-try { await runAdmittedChecks(["bash", "-c", "exit 17"], ${JSON.stringify(root)}, process.env, null); }
+try { await runAdmittedChecks(["bash", "-c", "echo 'pre-push: touched tests: failed (17)' >&2; exit 17"],
+  ${JSON.stringify(root)}, process.env, null, undefined, ${JSON.stringify(capture ? path.join(dir, "admitted.log") : undefined)}); }
 catch (error) { endHook("pre-push", error); }`;
   const result = spawnSync(process.execPath, ["-e", script], { env: process.env, encoding: "utf8", timeout: 10_000 });
   expect(result.status).toBe(17);
+  expect(result.stderr).toContain("pre-push: touched tests: failed (17)");
   expect(result.stderr).toContain("admitted checks exited 17");
 });

@@ -4,7 +4,7 @@ import type { EphemeralAgentResult } from "@/lib/agent/ephemeral";
 import { accountManager } from "@/lib/accounts/manager";
 import * as client from "./client";
 import { runClaimedRequest } from "./runner";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { updateRelayStore, type PairedRelay } from "./store";
 import { setRelaySwitch } from "./switches";
 
@@ -15,7 +15,7 @@ const flush = () => { jest.advanceTimersByTime(1); return fs.promises.stat(proce
 
 function setupRelay(): PairedRelay {
   const relay: PairedRelay = { id: "owner_lifecycle", origin: "http://127.0.0.1:1", api_base: "http://127.0.0.1:1/v1",
-    name: "Fixture", description: "", credential: "fixture", owner: { namespace: "test", id: "owner", display_name: "Owner", handle: null },
+    name: "Fixture", description: "", credential: "fixture", owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
     pairedAt: new Date().toISOString(), paused: false, limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
     targets: [{ id: "target_1", name: "Target", answered_by: "install", fallback: "none", enabled: true, engine: "codex", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 30, ownerTier: true }] };
   updateRelayStore(store => ({ ...store, relays: [relay] }));
@@ -67,7 +67,7 @@ for (const media of [false, true]) test(`owner outlives the service deadline and
   { leaseWorker: false, ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_late", initialMessage: "delivered" } }),
     observe: async () => { observing = true; await gate;
       if (media) expect(await relayAnswerOp("conversation_late", { attachments: [{ path: file, kind: "document" }] })).not.toBeNull();
-      return { state: "ended", finalText: "Finished" }; }, stop: async (_id, action) => { stops.push(action); } } });
+      return { state: "ended", finalText: relayReply("Finished") }; }, stop: async (_id, action) => { stops.push(action); } } });
   void pending.finally(() => { ended = true; });
   try {
     for (let i = 0; i < 2000 && !observing && !ended; i++) await flush();
@@ -139,7 +139,7 @@ for (const legacy of [false, true]) test(`restart retries once from ${legacy ? "
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const ports = { launch: async (body: Record<string, unknown>) => { launches.push(String(body.clientAttemptId)); return { status: 202, body: { conversationId: "conversation_retry", initialMessage: "delivered" } }; },
-    observe: async () => { await gate; return { state: "ended" as const, finalText: "Done" }; }, stop: async (id: string) => { stops.push(id); } };
+    observe: async () => { await gate; return { state: "ended" as const, finalText: relayReply("Done") }; }, stop: async (id: string) => { stops.push(id); } };
   try {
     await sweepExternalRelayOrphans(ports);
     for (let i = 0; i < 2000 && !launches.length; i++) await fs.promises.stat(dir);
@@ -186,7 +186,7 @@ test("member still loses execution when the service deadline closes", async () =
     if (route.endsWith("/heartbeat") && now >= epoch + 120000) throw new client.ExternalRelayError("lease_lost", 409);
     return { status: 200, body: { status: "ok" } } as never;
   });
-  const pending = runClaimedRequest(relay, { ...contextRequest, request_id: "member_deadline", owner_delivery: delivery, deadline_at: new Date(epoch + 120000).toISOString(),
+  const pending = runClaimedRequest(relay, { ...contextRequest, request_id: "member_deadline", deadline_at: new Date(epoch + 120000).toISOString(),
     input: { ...contextRequest.input, tools: [] } }, undefined, { leaseWorker: false });
   try {
     for (let i = 0; i < 2000 && !launched; i++) await flush();
@@ -412,7 +412,7 @@ test("a refused restart-budget write leaves the next sweep able to retry", async
     engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { ...process.env } } });
   const wire = spyOn(client, "relayCall").mockResolvedValue({ status: 200, body: cloneReceipt() } as never);
   const ports = { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_retry_write", initialMessage: "delivered" } }; },
-    observe: async () => ({ state: "ended" as const, finalText: "Done" }), stop: async () => {} };
+    observe: async () => ({ state: "ended" as const, finalText: relayReply("Done") }), stop: async () => {} };
   try {
     await expect(sweepExternalRelayOrphans(ports)).rejects.toThrow("fixture restart-budget write refused");
     expect(launches).toBe(0);

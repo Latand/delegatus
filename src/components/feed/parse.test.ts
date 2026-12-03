@@ -397,6 +397,17 @@ describe("feed session parity with one-shot parse", () => {
     expect(JSON.stringify(feed.items)).not.toContain(marker);
   });
 
+  test("codex session note leaves out a model field the session_meta does not carry", () => {
+    const note = (payload: Record<string, unknown>) => itemsOfKind(buildFeed(codexFile, [JSON.stringify({ type: "session_meta", timestamp: "t0", payload })], false, ""), "note").map((item) => (item as { text: string }).text);
+    const [withModel] = note({ model: "gpt-5.2", cwd: "/tmp" });
+    const [withoutModel] = note({ cwd: "/tmp" });
+    const [bare] = note({});
+    expect(withModel).toMatch(/ · gpt-5\.2 · \/tmp$/);
+    expect(withoutModel).toMatch(/^[^·]+ · \/tmp$/);
+    expect(withoutModel).not.toContain(" ·  · ");
+    expect(bare).not.toMatch(/·\s*$/);
+  });
+
   test("codex rollout: echo dedup, shell calls, compaction pair, service rows", () => {
     const lines = [
       JSON.stringify({ type: "session_meta", timestamp: "t0", payload: { model: "gpt-5.2", cwd: "/tmp" } }),
@@ -886,6 +897,14 @@ describe("Codex user-turn coalescing", () => {
     expect(JSON.stringify(feed.items)).not.toContain(opaqueValue);
     expect(feed.hiddenServiceCount).toBe(0);
     assertParity(codexFile, lines, { chunks: [1] });
+  });
+
+  test("a picture in the operator's message is theirs; one an agent relayed is not", () => {
+    const picture = { type: "input_image", image_url: "data:image/png;base64,AA==" };
+    const own = (text: string) => itemsOfKind(buildFeed(codexFile, [codexUserResponse("t1", [{ type: "input_text", text }, picture])], false, ""), "image")
+      .map((item) => (item as { own?: true }).own === true);
+    expect(own("<!-- llv:structured-user -->\nlook at this")).toEqual([true]);
+    expect(own("<!-- llv:structured-user origin=agent sender=builder -->\nlook at this")).toEqual([false]);
   });
 
   test("keeps changed and typeless non-empty parts visible through safe notes", () => {
@@ -2564,8 +2583,26 @@ describe("tool results carry their images (#1498)", () => {
       message: { role: "user", content: [{ type: "text", text: "compare with this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: frameData } }] },
     });
     const feed = buildFeed(claudeFile, [pasted], false, "");
-    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", media: "image/png", data: frameData, w: undefined, h: undefined, bytes: undefined }]);
+    /* It is the operator's own picture, so it is drawn on their side. */
+    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", media: "image/png", data: frameData, w: undefined, h: undefined, bytes: undefined, own: true }]);
     expect(itemsOfKind(feed, "user")).toHaveLength(1);
+  });
+
+  test("a picture is the operator's own only in a message the operator sent", () => {
+    const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: frameData } };
+    const record = (extra: Record<string, unknown>) => JSON.stringify({
+      type: "user", timestamp: "2026-09-03T23:50:00.000Z", uuid: "user-picture",
+      message: { role: "user", content: [{ type: "text", text: "look at this" }, picture] }, ...extra,
+    });
+    const own = (line: string) => itemsOfKind(buildFeed(claudeFile, [line], false, ""), "image").map((item) => (item as { own?: true }).own === true);
+    /* Typed by the operator. */
+    expect(own(record({}))).toEqual([true]);
+    /* Delivered through the SDK: the delivery ledger names its author later
+       (splitInboxBatchFeed), so the record alone claims nothing. */
+    expect(own(record({ promptSource: "sdk" }))).toEqual([false]);
+    expect(own(record({ promptSource: "sdk", origin: { kind: "peer" } }))).toEqual([false]);
+    /* The harness's own meta record. */
+    expect(own(record({ isMeta: true }))).toEqual([false]);
   });
 
   test("a Codex typed output keeps text and images in order, neither replacing the other", () => {
@@ -2817,7 +2854,7 @@ describe("every image an agent looks at (#2075)", () => {
   test("shape 14: a thread-item localImage outside the inbox is a picture by path, with no attachment note", () => {
     const line = event({ type: "item_completed", item: { type: "UserMessage", id: "user-14", content: [{ type: "text", text: "look at this" }, { type: "localImage", path: "/w/shot.png" }] } });
     const feed = buildFeed(codexFile, [line], false, "");
-    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", path: "/w/shot.png" }]);
+    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", path: "/w/shot.png", own: true }]);
     expect(itemsOfKind(feed, "note")).toHaveLength(0);
   });
 });

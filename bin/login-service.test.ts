@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { loginServiceHost, renderLoginService, runServiceCommand, serviceEnvironment, SERVICE_MARKER } from "./login-service.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
+import { managerConfigHome } from "./service-manager.mjs";
 import { readStartIdentity } from "./self-update-supervisor.mjs";
 
 const roots: string[] = [];
@@ -21,7 +22,7 @@ function fixture(platform: "linux" | "darwin" = "linux") {
   writeFileSync(path.join(root, "dist", "runtime-host.mjs"), "");
   const file = platform === "linux" ? path.join(managerConfig, "systemd/user/delegatus.service") : path.join(home, "Library/LaunchAgents/org.delegatus.server.plist");
   const calls: string[][] = [], output: string[] = [];
-  const manager = { load: "not-found", enabled: "disabled", active: "inactive", fragment: "", graphical: true, loaded: false, disabled: false, environment: `XDG_CONFIG_HOME=${managerConfig}\n`, fail: "" };
+  const manager = { load: "not-found", enabled: "disabled", active: "inactive", fragment: "", graphical: true, loaded: false, disabled: false, environment: `XDG_CONFIG_HOME=${managerConfig}\n`, fail: "", priority: new Map<string, { cpu: string; io: string; file: string }>() };
   const host: ReturnType<typeof loginServiceHost> = {
     ...loginServiceHost(), platform, uid: 501, home, accountHome: home, container: false,
     temp: path.join(base, "tmp"), bun: process.execPath,
@@ -33,7 +34,15 @@ function fixture(platform: "linux" | "darwin" = "linux") {
       const cmd = platform === "linux" ? args[1] : args[0];
       let stdout = "";
       if (cmd === "show-environment") stdout = manager.environment;
-      if (cmd === "show") stdout = args.includes("--property=Version") ? "Version=252\n" : `LoadState=${manager.load}\nFragmentPath=${manager.fragment}\nUnitFileState=${manager.enabled}\nActiveState=${manager.active}\n`;
+      if (cmd === "show") {
+        if (args.includes("--property=Version")) stdout = "Version=252\n";
+        else {
+          const unitName = args[2]!;
+          const loaded = manager.priority.get(unitName);
+          stdout = `LoadState=${manager.load}\nFragmentPath=${manager.fragment}\nUnitFileState=${manager.enabled}\nActiveState=${manager.active}\nNeedDaemonReload=no\n`;
+          if (loaded) stdout += `DropInPaths=${loaded.file.replaceAll(" ", "\\x20")}\n${unitName === "delegatus.service" ? "Slice=delegatus.slice\n" : ""}CPUWeight=${loaded.cpu}\nIOWeight=${loaded.io}\n`;
+        }
+      }
       if (cmd === "print") return { code: args[1] === "gui/501" ? Number(!manager.graphical) : Number(!manager.loaded), stdout, stderr: "" };
       if (cmd === "list") stdout = manager.active === "active" ? '{ "PID" = 123; "LastExitStatus" = 0; }' : '{ "LastExitStatus" = 0; }';
       if (cmd === "print-disabled") stdout = `disabled services = {\n "org.delegatus.server" => ${manager.disabled}\n}\n`;
@@ -41,7 +50,18 @@ function fixture(platform: "linux" | "darwin" = "linux") {
       if (cmd === "start") manager.active = "active";
       if (cmd === "reset-failed") manager.active = "inactive";
       if (cmd === "disable") { manager.enabled = "disabled"; manager.active = "inactive"; }
-      if (cmd === "daemon-reload" && !existsSync(file)) { manager.load = "not-found"; manager.fragment = ""; }
+      if (cmd === "daemon-reload") {
+        manager.priority.clear();
+        const activeManagerConfig = managerConfigHome(manager.environment, path.join(home, ".config"));
+        for (const unitName of ["delegatus.service", "delegatus-agents.slice"] as const) {
+          const dropIn = path.join(activeManagerConfig, "systemd/user", `${unitName}.d/cpu.conf`);
+          if (!existsSync(dropIn)) continue;
+          const text = readFileSync(dropIn, "utf8");
+          manager.priority.set(unitName, { cpu: /CPUWeight=(\d+)/.exec(text)?.[1] ?? "", io: /IOWeight=(\d+)/.exec(text)?.[1] ?? "", file: dropIn });
+        }
+        if (existsSync(file)) { manager.load = "loaded"; manager.fragment = file; }
+        else { manager.load = "not-found"; manager.fragment = ""; }
+      }
       if (cmd === "bootstrap" || cmd === "kickstart") {
         if (manager.disabled) return { code: 5, stdout: "", stderr: "disabled" };
         manager.loaded = true; manager.active = "active";
@@ -87,16 +107,34 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("packaged 
   writeFileSync(path.join(commands, "systemctl"), `#!${process.execPath}
 const fs = require("node:fs");
 const file = ${JSON.stringify(state)}, calls = ${JSON.stringify(callFile)};
+const config = ${JSON.stringify(path.dirname(path.dirname(path.dirname(f.file))))};
 const args = process.argv.slice(2), command = args[1];
 fs.appendFileSync(calls, JSON.stringify(args) + "\\n");
 let value = { LoadState: "not-found", FragmentPath: "", ActiveState: "inactive", UnitFileState: "disabled" };
 if (fs.existsSync(file)) value = JSON.parse(fs.readFileSync(file, "utf8"));
-if (command === "show-environment") console.log("XDG_CONFIG_HOME=" + ${JSON.stringify(path.dirname(path.dirname(path.dirname(f.file))))});
-if (command === "show") console.log(args.includes("--property=Version") ? "Version=252" : Object.entries(value).map(([k,v]) => k + "=" + v).join("\\n"));
+if (command === "show-environment") console.log("XDG_CONFIG_HOME=" + config);
+if (command === "show") {
+  if (args.includes("--property=Version")) console.log("Version=252");
+  else {
+    const unit = args[2], loaded = value.priority?.[unit];
+    let output = Object.entries(value).filter(([key]) => key !== "priority").map(([k,v]) => k + "=" + v).join("\\n");
+    if (loaded) output += "\\nDropInPaths=" + loaded.file + (unit === "delegatus.service" ? "\\nSlice=delegatus.slice" : "") + "\\nCPUWeight=" + loaded.cpu + "\\nIOWeight=" + loaded.io;
+    console.log(output);
+  }
+}
 if (command === "enable") Object.assign(value, { LoadState: "loaded", FragmentPath: ${JSON.stringify(f.file)}, UnitFileState: "enabled" });
 if (command === "start") value.ActiveState = "active";
 if (command === "disable") Object.assign(value, { ActiveState: "inactive", UnitFileState: "disabled" });
-if (command === "daemon-reload" && !fs.existsSync(${JSON.stringify(f.file)})) value.LoadState = "not-found";
+if (command === "daemon-reload") {
+  value.priority = {};
+  for (const unit of ["delegatus.service", "delegatus-agents.slice"]) {
+    const dropin = config + "/systemd/user/" + unit + ".d/cpu.conf";
+    if (!fs.existsSync(dropin)) continue;
+    const text = fs.readFileSync(dropin, "utf8");
+    value.priority[unit] = { file: dropin, cpu: /^CPUWeight=(\\d+)/m.exec(text)?.[1], io: /^IOWeight=(\\d+)/m.exec(text)?.[1] };
+  }
+  if (!fs.existsSync(${JSON.stringify(f.file)})) value.LoadState = "not-found";
+}
 fs.writeFileSync(file, JSON.stringify(value));
 `, { mode: 0o755 });
   const runtime = path.join(f.base, "runtime"); mkdirSync(runtime, { mode: 0o700 });
@@ -107,7 +145,7 @@ fs.writeFileSync(file, JSON.stringify(value));
   const first = readFileSync(callFile, "utf8").trim().split("\n").length;
   expect(command("install").status).toBe(0);
   const later = readFileSync(callFile, "utf8").trim().split("\n").slice(first).map(line => JSON.parse(line)[1]);
-  expect(later).toEqual(["show", "show-environment", "show"]);
+  expect(later).toEqual(["show", "show-environment", "show", "show", "show"]);
   expect(command("remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(command("remove").stdout).toContain("Not installed");
 });
@@ -125,6 +163,8 @@ test("Linux install captures only settings, preserves state identity and is idem
   expect(bytes).not.toContain("STATE_OWNER");
   expect(bytes).toContain("StartLimitIntervalSec=600\nStartLimitBurst=5");
   expect(bytes).toContain("KillMode=process\nTimeoutStopSec=120\nOOMPolicy=continue");
+  expect(readFileSync(path.join(`${f.file}.d`, "cpu.conf"), "utf8")).toContain("IOWeight=1000");
+  expect(readFileSync(path.join(path.dirname(f.file), "delegatus-agents.slice.d", "cpu.conf"), "utf8")).toContain("IOWeight=20");
   expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload", "enable", "start"]);
   const serviceEnv = unitEnvironment(bytes);
   const service = cliRuntimeHostConfig(f.root, { env: serviceEnv, home: f.home });
@@ -213,14 +253,38 @@ test("changing a running service rewrites and reloads without restarting it", as
   expect(f.output.join("\n")).toContain("next start");
 });
 
+test("Linux install refuses conflicting retained priority and confirms both loaded units on reinstall", async () => {
+  const conflict = fixture();
+  const dropIn = path.join(path.dirname(conflict.file), "delegatus.service.d/cpu.conf");
+  mkdirSync(path.dirname(dropIn), { recursive: true });
+  writeFileSync(dropIn, "[Service]\nSlice=delegatus.slice\nCPUAccounting=yes\nCPUWeight=300\nIOAccounting=yes\nIOWeight=300\n");
+  expect(await conflict.run()).toBe(1);
+  expect(conflict.output.join("\n")).toContain("retained CPU priority drop-in conflicts");
+  expect(conflict.output.join("\n")).toContain("rerun `delegatus service install`");
+  expect(conflict.mutations().map(args => args[1])).not.toContain("start");
+
+  const correct = fixture();
+  expect(await correct.run()).toBe(0);
+  const cpu = path.join(path.dirname(correct.file), "delegatus-agents.slice.d/cpu.conf");
+  expect(readFileSync(path.join(path.dirname(correct.file), "delegatus.service.d/cpu.conf"), "utf8")).toContain("CPUWeight=1000\n");
+  expect(readFileSync(cpu, "utf8")).toContain("IOWeight=20\n");
+  expect(correct.manager.priority.get("delegatus.service")).toMatchObject({ cpu: "1000", io: "1000" });
+  expect(correct.manager.priority.get("delegatus-agents.slice")).toMatchObject({ cpu: "20", io: "20" });
+  correct.calls.length = 0;
+  expect(await correct.run()).toBe(0);
+  expect(correct.manager.priority.get("delegatus.service")).toMatchObject({ cpu: "1000", io: "1000" });
+  expect(correct.manager.priority.get("delegatus-agents.slice")).toMatchObject({ cpu: "20", io: "20" });
+});
+
 test("manager configuration uses its quoted XDG path or account home, independently of the shell", async () => {
   for (const configured of [true, false]) {
     const f = fixture(); const run = f.host.run;
     const config = configured ? path.join(f.base, "manager's config") : path.join(f.home, ".config");
+    f.manager.environment = configured ? `XDG_CONFIG_HOME='${config.replaceAll("'", "'\\''")}'\n` : "";
     f.host.run = async (...args) => args[1].includes("show-environment")
       ? { code: 0, stdout: configured ? `XDG_CONFIG_HOME='${config.replaceAll("'", "'\\''")}'\n` : "", stderr: "" }
       : run(...args);
-    expect(await f.run()).toBe(0);
+    expect(await f.run(), `${f.output.join("\n")} ${JSON.stringify([...f.manager.priority])}`).toBe(0);
     expect(existsSync(path.join(config, "systemd/user/delegatus.service"))).toBe(true);
     expect(existsSync(path.join(f.host.env.XDG_CONFIG_HOME!, "systemd/user/delegatus.service"))).toBe(false);
   }
@@ -249,7 +313,7 @@ test("macOS writes a parseable user agent, bootstraps once and removes twice", a
 });
 
 test("Linux removal leaves drop-ins, and second removal changes nothing", async () => {
-  const f = fixture(); await f.run(); mkdirSync(`${f.file}.d`); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
+  const f = fixture(); await f.run(); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
   f.calls.length = 0;
   expect(await f.run(["remove"])).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(f.mutations().map(args => args[1])).toEqual(["disable", "daemon-reload", "reset-failed"]);

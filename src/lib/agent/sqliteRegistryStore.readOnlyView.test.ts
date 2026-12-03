@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as sqliteReads from "@/lib/sqliteReadAttribution";
 
 import { AgentRegistry, normalizeRegistry, type RegistryFile } from "./registry";
 import { registryHasLookupIndex, registryRowProjection, registryRowsMatching, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
@@ -12,6 +13,7 @@ import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
 import { performanceSites, performanceSpans } from "@/lib/performanceSpans";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 import { registryLockHolder } from "./registryLockHolderFixture";
+import { RegistryTransactionError } from "./registryTransaction";
 
 /* The shared read-only registry view (viewer-hot-path-clones): every reader of
    `readOnlySnapshot` holds the same objects, so none may change them, and every
@@ -48,6 +50,156 @@ function fixture() {
 function transactionState(store: SqliteAgentRegistryStore) {
   return store as unknown as { db: Database; writerHeld: boolean };
 }
+
+test("a synchronous all-hot snapshot bounds receipt batches by rows and text size", () => {
+  const { initial, kept, open, filename } = fixture();
+  const template = initial.receipts[kept]!;
+  const keys = Array.from({ length: 36 }, (_, index) => `page-receipt-${35 - index}`);
+  const receipts = Object.fromEntries(keys.map((id, index) => [id, {
+    launchId: id, engine: template.engine, cwd: template.cwd, conversationId: template.conversationId,
+    createdAt: template.createdAt, state: template.state, title: index === 19 ? "x".repeat(20_000) : id,
+  }]));
+  initial.conversationRevision.codex = 37;
+  const expected = normalizeRegistry({ ...initial, receipts });
+  const reader = open();
+  const peer = new Database(filename);
+  try {
+    expect(peer.query("SELECT COUNT(*) AS n FROM registry_cold").get()).toEqual({ n: 0 });
+    // Compact stored receipts reach the row limit. One large title reaches the text limit.
+    peer.transaction(() => {
+      peer.run("DELETE FROM registry_rows WHERE collection='receipts'");
+      const insert = peer.query("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES ('receipts',?,?,?)");
+      keys.forEach((key, index) => insert.run(key, JSON.stringify(receipts[key]), index));
+    })();
+  } finally { peer.close(); }
+  const batches = spyOn(sqliteReads, "nextSqliteRows");
+  try {
+    const snapshot = reader.readOnlySnapshot();
+    expect(Object.keys(snapshot.file.receipts)).toEqual(keys);
+    expect(snapshot.file.receipts).toEqual(expected.receipts);
+    expect(snapshot.file.conversationRevision).toEqual(expected.conversationRevision);
+    const pages = batches.mock.results.map(r => r.value as { row_key: string; value_json: string }[])
+      .filter(rows => Array.isArray(rows) && rows[0]?.row_key?.startsWith("page-receipt-") && typeof rows[0].value_json === "string");
+    expect(pages.flatMap(rows => rows.map(row => row.row_key))).toEqual(keys);
+    expect(pages.some(rows => rows.length === 16)).toBe(true);
+    expect(pages.some(rows => rows.length < 16 && rows.at(-1)!.value_json.length >= 16_384)).toBe(true);
+    for (const rows of pages) {
+      expect(rows.length).toBeLessThanOrEqual(16);
+      expect(rows.slice(0, -1).reduce((n, row) => n + row.value_json.length, 0)).toBeLessThan(16_384);
+    }
+  } finally { batches.mockRestore(); }
+});
+
+test("a nested snapshot during stepwise journal replay borrows the open read transaction", () => {
+  const { open, kept } = fixture();
+  const reader = open(), peer = open();
+  reader.readOnlySnapshot();
+  peer.mutate(file => { file.receipts[kept]!.error = "peer replay"; }, false);
+  const replay = (reader as unknown as { refreshSnapshotSteps(): Generator<void, unknown> }).refreshSnapshotSteps();
+  try {
+    expect(replay.next().done).toBe(false);
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+    expect(transactionState(reader).writerHeld).toBe(false);
+    peer.mutate(file => { file.receipts[kept]!.error = "later peer commit"; }, false);
+    expect(reader.snapshot().file.receipts[kept]!.error).toBe("peer replay");
+    expect(reader.readOnlySnapshot().file.receipts[kept]!.error).toBe("peer replay");
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+    while (!replay.next().done) { /* Resume the real cooperative reader. */ }
+    expect(transactionState(reader).db.inTransaction).toBe(false);
+  } finally {
+    replay.return(undefined);
+  }
+  expect(reader.readOnlySnapshot().file.receipts[kept]!.error).toBe("later peer commit");
+  expect(open().read(file => file.receipts[kept]!.error)).toBe("later peer commit");
+});
+
+test.each(["snapshot", "readOnlySnapshot", "worktreeProtectionSnapshot", "mcpCallerSnapshot", "spawnDiagnosticAttempt",
+  "conversationRetentionSnapshot", "snapshotSpawns", "pageSeatChildren", "liveWorkerChildren", "workerSeatContexts",
+  "retirementSubject", "snapshotTitleConversations"] as const)("stepwise replay keeps ownership through nested %s and its failure", method => {
+  const { open, kept, conversation } = fixture();
+  const reader = open(), peer = open();
+  reader.readOnlySnapshot();
+  peer.mutate(file => { file.receipts[kept]!.error = "journal change"; }, false);
+  const replay = (reader as unknown as { refreshSnapshotSteps(): Generator<void, unknown> }).refreshSnapshotSteps();
+  expect(replay.next().done).toBe(false);
+  const args: Record<string, unknown[]> = {
+    mcpCallerSnapshot: [conversation.id, [], null], spawnDiagnosticAttempt: [kept],
+    conversationRetentionSnapshot: [conversation.id], snapshotSpawns: [[kept]],
+    pageSeatChildren: [conversation.id, null, 10], workerSeatContexts: [[conversation.id]],
+    retirementSubject: [conversation.id, "codex:missing"], snapshotTitleConversations: [[conversation.id]],
+  };
+  try {
+    Reflect.apply(reader[method], reader, args[method] ?? []);
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+    expect(() => reader.read(() => { throw new Error("nested failure"); })).toThrow("nested failure");
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+    let writes = 0;
+    expect(() => reader.mutate(() => { writes++; }, false)).toThrow(RegistryTransactionError);
+    expect(reader.tryWriter(() => { writes++; })).toEqual({ acquired: false });
+    expect(writes).toBe(0);
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+  } finally { replay.return(undefined); }
+  expect(transactionState(reader).db.inTransaction).toBe(false);
+  expect(open().read(file => file.receipts[kept]!.error)).toBe("journal change");
+});
+
+test.each([false, true])("aborting cooperative preparation preserves a borrowed transaction: %s", async borrowed => {
+  const { open, kept } = fixture();
+  const reader = open(), peer = open();
+  reader.readOnlySnapshot();
+  peer.mutate(file => { file.receipts[kept]!.error = "before abort"; }, false);
+  const state = transactionState(reader);
+  if (borrowed) state.db.exec("BEGIN");
+  const abort = new AbortController();
+  abort.abort(new Error("preparation cancelled"));
+  const prepare = reader as unknown as { refreshSnapshotForPreparation(signal: AbortSignal): Promise<unknown> };
+  await expect(prepare.refreshSnapshotForPreparation(abort.signal)).rejects.toThrow("preparation cancelled");
+  expect(state.db.inTransaction).toBe(borrowed);
+  if (borrowed) state.db.exec("ROLLBACK");
+  expect(reader.read(file => file.receipts[kept]!.error)).toBe("before abort");
+});
+
+test("the cooperative full reload admits a nested read and releases its own transaction", async () => {
+  const { open, kept } = fixture();
+  let enabled = false, inside = false, nested = 0;
+  const reader = open({ onRowPayloadRead: () => {
+    if (!enabled || inside) return;
+    inside = true;
+    try {
+      expect(transactionState(reader).db.inTransaction).toBe(true);
+      expect(reader.read(file => file.receipts[kept]!.error)).toBeNull();
+      expect(transactionState(reader).db.inTransaction).toBe(true);
+      nested++;
+    } finally { inside = false; }
+  } });
+  enabled = true;
+  const prepare = reader as unknown as { refreshSnapshotForPreparation(): Promise<unknown> };
+  await prepare.refreshSnapshotForPreparation();
+  expect(nested).toBeGreaterThan(1);
+  expect(transactionState(reader).db.inTransaction).toBe(false);
+  expect(reader.readOnlySnapshot().file.receipts[kept]!.error).toBeNull();
+});
+
+test.each([false, true])("a cooperative full reload permits nested reads and preserves ownership, borrowed=%s", async borrowed => {
+  const { open, kept } = fixture();
+  let enabled = false, nested = 0;
+  const reader = open({ onRowPayloadRead: () => {
+    if (!enabled) return;
+    enabled = false;
+    nested++;
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+    expect(reader.snapshot().file.receipts[kept]!.error).toBeNull();
+    expect(transactionState(reader).db.inTransaction).toBe(true);
+  } });
+  const state = transactionState(reader);
+  if (borrowed) state.db.exec("BEGIN");
+  enabled = true;
+  const prepare = reader as unknown as { refreshSnapshotForPreparation(): Promise<{ file: RegistryFile }> };
+  expect((await prepare.refreshSnapshotForPreparation()).file.receipts[kept]!.error).toBeNull();
+  expect(nested).toBe(1);
+  expect(state.db.inTransaction).toBe(borrowed);
+  if (borrowed) state.db.exec("ROLLBACK");
+});
 
 for (const prepared of [false, true]) {
   for (const admission of ["optimistic", "async", "immediate"] as const) {
@@ -196,13 +348,13 @@ test("nested reservation guards enforce the total deadline without blocking and 
           for (;;) {
             const next = [...timers.values()].filter(timer => timer.at <= at).sort((a, b) => a.at - b.at)[0];
             if (!next) break;
-            clock = next.at;
+            clock = Math.max(clock, next.at);
             timers.delete(next);
             next.run();
             await flush();
           }
-          clock = at;
         }
+        if (command === "advance" || command === "elapse") clock = at;
         const state = registry.sqliteStore;
         process.send({ command, clock, pending, results, completedAt, admitted,
           reservations: Object.keys(registry.snapshot().heldDeliveries).length,
@@ -249,19 +401,32 @@ test("nested reservation guards enforce the total deadline without blocking and 
     expect((await request("ping")).pending).toBe(2);
     const beforeDeadline = await request("advance", 79);
     expect(beforeDeadline).toMatchObject({ clock: 79, pending: 2, results: null, reservations: 0 });
-    const expired = await request("advance", 80);
+    // Release after the cutoff, before the caller can run its overdue retry.
+    expect((await request("elapse", 81)).pending).toBe(2);
+    await holder.release();
+    const expired = await request("advance", 81);
+    const expiredKeys = Object.values(registry.snapshot().heldDeliveries).map(row => row.clientMessageId);
+
+    await holder.hold();
+    const queued = await request("accept");
+    await holder.release();
+    const accepted = await request("advance", 86);
+    const acceptedKeys = Object.values(registry.snapshot().heldDeliveries)
+      .sort((left, right) => left.admissionSeq! - right.admissionSeq!)
+      .map(row => row.clientMessageId);
+    console.info(JSON.stringify({ case: "nested-reservation-bound", beforeDeadline, expired, expiredKeys,
+      queued, accepted, acceptedKeys }));
     expect(expired).toMatchObject({
-      clock: 80, pending: 0, results: [null, null], completedAt: 80,
+      clock: 81, pending: 0, results: [null, null], completedAt: 81,
       admitted: [], reservations: 0, writerHeld: false, inTransaction: false,
     });
-    expect(Object.keys(registry.snapshot().heldDeliveries)).toEqual([]);
-    await holder.release();
-    const accepted = await request("accept");
+    expect(expiredKeys).toEqual([]);
+    expect(queued).toMatchObject({ pending: 2, results: null, reservations: 0 });
     expect(accepted).toMatchObject({
       pending: 0, results: ["assigned", "assigned"], admitted: ["first", "second"],
       reservations: 2, writerHeld: false, inTransaction: false,
     });
-    console.info(JSON.stringify({ case: "nested-reservation-bound", beforeDeadline, expired, accepted }));
+    expect(acceptedKeys).toEqual(["first", "second"]);
   } finally {
     // Kill only this recorded child, including a mutant stuck in synchronous SQLite.
     if (child.exitCode === null) child.kill("SIGKILL");
@@ -400,6 +565,18 @@ test("cooperative preparation publishes one complete frozen view and follows pee
       ('registry_lookup_requestDigest','registry_lookup_supersedes_conversationId','registry_archive_request_digest','registry_archive_supersedes',
        'registry_lookup_structuredHost_kind','registry_archive_structured_host_kind')`).get()?.count).toBe(6);
   } finally { db.close(); }
+});
+
+test("a caller joining snapshot preparation sees its completed slices", async () => {
+  const { open } = fixture();
+  const store = open();
+  let slices = 0;
+  const preparation = store.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
+  const concurrent = store.prepareReadOnlySnapshot(undefined, {
+    recoveryIndexes: false, onSlice: () => { slices++; },
+  });
+  expect((await concurrent).file).toBe((await preparation).file);
+  expect(slices).toBeGreaterThan(0);
 });
 
 test("a prepared reader cooperatively rebuilds its view after a peer archives a row", async () => {
@@ -834,9 +1011,9 @@ test("cooperative cold headers use an iterator and retain ordered rows after res
     expect(plan.some(row => row.detail.includes("SEARCH a USING INTEGER PRIMARY KEY"))).toBe(true);
   }
   finally { expected.close(); }
-  const query = Database.prototype.query;
+  const query = Database.prototype.prepare;
   let iterations = 0;
-  const probe = spyOn(Database.prototype, "query").mockImplementation(function(this: Database, sql: string) {
+  const probe = spyOn(Database.prototype, "prepare").mockImplementation(function(this: Database, sql: string) {
     const statement = query.call(this, sql);
     if (sql.startsWith("SELECT c.collection,c.row_key,c.archive_id")) {
       expect(sql).not.toContain("ORDER BY");
@@ -1686,6 +1863,109 @@ test("a traversal of archived rows asks the filesystem for the file identity onc
     expect(traverse()).toBe(300);
     expect(stat.mock.calls.filter(call => call[0] === filename).length).toBeGreaterThan(0);
   } finally { stat.mockRestore(); }
+});
+
+test("the first prepared read after a same-counter database replacement sees the new rows", async () => {
+  const { open, filename, kept } = fixture();
+  let loads = 0;
+  const store = open({ onSnapshotLoad: () => { loads++; } });
+  const archived = "archived-replacement-receipt";
+  store.mutate(file => {
+    file.receipts[archived] = {
+      ...file.receipts[kept]!, launchId: archived, state: "failed", error: "original archive",
+      createdAt: "2020-01-01T00:00:00Z",
+    };
+  }, false);
+  expect(store.archiveInactive(1024)).toBeGreaterThan(0);
+  {
+    using checkpoint = new Database(filename);
+    checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  const original = await store.prepareReadOnlySnapshot();
+  expect(original.file.receipts[archived]?.error).toBe("original archive");
+  const initialLoads = loads;
+  expect(await store.prepareReadOnlySnapshot()).toBe(original);
+  expect(loads).toBe(initialLoads);
+
+  // Replace one immutable payload in the copy, keeping the revision, journal
+  // counters and archive version IDs from the original database.
+  const replacement = `${filename}.replacement`;
+  fs.copyFileSync(filename, replacement);
+  {
+    using edited = new Database(replacement);
+    edited.exec("DROP TRIGGER registry_archive_immutable_update");
+    edited.query("UPDATE registry_archive SET value_json = replace(value_json, ?, ?)").run("original archive", "replacement archive");
+  }
+  const counters = (file: string) => {
+    using db = new Database(file, { readonly: true });
+    return db.query("SELECT (SELECT data_version FROM pragma_data_version) AS version, total_changes() AS changes").get();
+  };
+  expect(counters(replacement)).toEqual(counters(filename));
+  fs.renameSync(replacement, filename);
+
+  const first = await store.prepareReadOnlySnapshot();
+  expect(first.file.receipts[archived]?.error).toBe("replacement archive");
+  expect(() => original.file.receipts[archived]).toThrow(DatabaseReplacedError);
+  expect(first.revision).toBe(original.revision);
+  expect(loads - initialLoads).toBe(1);
+  expect(await store.prepareReadOnlySnapshot()).toBe(first);
+  expect(loads - initialLoads).toBe(1);
+});
+
+function stageReceiptReplacement({ filename, initial, kept }: ReturnType<typeof fixture>) {
+  const replacement = `${filename}.replacement`;
+  const next = new SqliteAgentRegistryStore(replacement, { initialSnapshot: initial, normalize: normalizeRegistry });
+  try {
+    next.mutate(file => { file.receipts[kept]!.error = "replacement receipt"; }, false);
+  } finally { next.close(); }
+  return () => {
+    const previous = `${filename}.old`;
+    fs.renameSync(filename, previous);
+    for (const suffix of ["-wal", "-shm"]) fs.renameSync(filename + suffix, previous + suffix);
+    fs.renameSync(replacement, filename);
+    return previous;
+  };
+}
+
+test("a database replaced inside prepared reading refuses the in-flight snapshot", async () => {
+  const setup = fixture();
+  const swap = stageReceiptReplacement(setup);
+  let replaced = false;
+  const store = setup.open({ onRowPayloadRead: (collection, count) => {
+    if (replaced || collection !== "receipts" || count === 0) return;
+    swap();
+    replaced = true;
+  } });
+  const prepare = () => store.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
+  await expect(prepare()).rejects.toMatchObject({ code: "LLV_DATABASE_REPLACED" });
+  expect(replaced).toBe(true);
+  expect((await prepare()).file.receipts[setup.kept]?.error).toBe("replacement receipt");
+});
+
+test("a database replaced during an admitted mutation rolls back the moved writer", () => {
+  const setup = fixture();
+  const swap = stageReceiptReplacement(setup);
+  const store = setup.open();
+  const { filename, kept } = setup;
+  let previous: string | undefined;
+  expect(() => store.tryWriter(() => store.mutate(file => {
+    file.receipts[kept]!.error = "refused write";
+    previous = swap();
+  }, false))).toThrow(DatabaseReplacedError);
+  expect(previous).toBeDefined();
+
+  const receiptError = (file: string) => {
+    using db = new Database(file, { readonly: true });
+    return db.query<{ error: string | null }, [string]>(
+      "SELECT json_extract(value_json, '$.error') AS error FROM registry_rows WHERE collection='receipts' AND row_key=?",
+    ).get(kept)?.error;
+  };
+  expect(receiptError(previous!)).toBeNull();
+  expect(receiptError(filename)).toBe("replacement receipt");
+  store.mutate(file => { file.receipts[kept]!.error = "current write"; }, false);
+  expect(receiptError(filename)).toBe("current write");
+  expect(receiptError(previous!)).toBeNull();
 });
 
 for (const replacement of ["other payloads under the same version ids", "no archived versions"] as const) {

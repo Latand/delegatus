@@ -9,6 +9,10 @@ and no open pull request or lane touches the files named here (checked with
 
 ## Implementation record
 
+This section records the original Bot API selector. The current sender first
+checks for a paired clone, then uses the selection below for eligible Bot API
+fallbacks. A sender-bound file confirmation admits only the approved sender.
+
 The implementation keeps the existing receiving-bot token and adds the sending
 bots' owner-only token file. `multiBot.ts` owns per-chat selection, rights
 checks, expiry, refusal commits and delivery details. Every content send uses

@@ -10,11 +10,10 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { identityAlive, livenessProbe } from "@/lib/agent/accountLiveness";
 import { headlessRoundProcess, productionLivenessSources, type AgentLivenessSources } from "@/lib/lifecycle/liveness";
 import { activityProcessReader } from "@/lib/lifecycle/agentActivityProcesses";
-import { censusIndex, ownerProcessAlive, registryOwners, rowKeyId, type OwnerlessRecord, type RecordedOwner } from "@/lib/lifecycle/owners";
+import { ownerProcessAlive, readOwnerCensus, rowKeyId, type OwnerlessRecord, type RecordedOwner } from "@/lib/lifecycle/owners";
 import type { EngineHost, HostState } from "@/lib/runtime/engineHost";
 import { structuredDeliveryHeldHosts } from "@/lib/runtime/structuredDeliveryController";
 import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
-import type { Engine } from "@/lib/types";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { viewerOwnProjectKeys } from "@/lib/monitor/seatTickSources";
 import { flowPipelineController } from "@/lib/pipelines/controller";
@@ -36,9 +35,10 @@ import { requestRestart } from "./launcher";
 import { detectMode, productionModePorts } from "./mode";
 import { sameProcess } from "./pid";
 import { procBackend } from "@/lib/proc";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 import { SelfUpdateService, type ServiceDeps } from "./service";
 import { registryAdmissionEvidence, sessionClaimsOpenTurn, type OwnerlessReading, type OwnerReading, type QuietPorts, type TailReading } from "./quiet";
-import { readWorkOffThread } from "./workReads";
+import { readWorkOffThread, runWorkReader, workReadsWorkerLaunch } from "./workReads";
 import { memAvailableMb, realPorts, UpdateRunner } from "./steps";
 import type { Snapshot } from "./types";
 
@@ -358,13 +358,8 @@ export function ownerCensusReader(
         page = await readEvents(cursor);
       }
     })());
-    const census = registryOwners(registry, flows, probe, { identity: viewer(), heldKeys: held });
-    const index = censusIndex(registry);
+    const { census, index } = readOwnerCensus(registry, flows, probe, { identity: viewer(), heldKeys: held });
     const tails = new Map<string, Promise<TailReading | null>>();
-    const engines = new Map<string, Engine>();
-    for (const conversation of Object.values(registry.conversations)) {
-      for (const generation of conversation.generations) engines.set(generation.path, conversation.engine);
-    }
     /* A missing file or a torn tail reads as null: R8 holds an answering
        owner and bounds an ownerless launch that never proved work. A read
        that fails on anything else (a denied open, an I/O error) is no
@@ -375,7 +370,7 @@ export function ownerCensusReader(
        engine at the same path reads its own (R3, R12). */
     const tail = (path: string | null, engine?: string | null): Promise<TailReading | null> => {
       if (!path) return Promise.resolve(null);
-      const known = engine ?? engines.get(path) ?? null;
+      const known = engine ?? index.generationEngine(path) ?? null;
       const memo = `${known ?? ""}\0${path}`;
       if (!tails.has(memo)) tails.set(memo, (async () => {
         const kind = known ?? (await liveness.describeTranscript(path, { strict: true }))?.engine ?? null;
@@ -603,6 +598,17 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
   const port = Number(env.PORT);
   return {
     now: () => Date.now(),
+    protectedWork: {
+      ...checkoutWorkEvidence(),
+      prepare(file, id, generation, now) {
+        const launch = workReadsWorkerLaunch();
+        return runWorkReader({ launch: { ...launch, args: ["deployment-census", file, id, generation, String(now)] }, timeoutMs: 10_000 }, raw => {
+          const verdict = JSON.parse(raw.trim().split("\n").at(-1) ?? "");
+          if (verdict.state !== "observing" || Date.parse(verdict.cutAt) !== now) throw new Error("Invalid deployment census");
+          return verdict;
+        });
+      },
+    },
     env,
     dir,
     remote,
@@ -661,6 +667,8 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
       dispatchVersion: () => createHash("sha256")
         .update(JSON.stringify([...registryAdmissionEvidence(agentRegistry().readOnlySnapshot()), flowPipelineController().idle(), seatTickIdle()]))
         .digest("hex"),
+      launchSetupBlocker: () => agentRegistry().launchSetupBlocker(),
+      reconcileLaunchSetup: (deadlineAt) => agentRegistry().reconcileFailedLaunchSetup(deadlineAt),
       runtimeSnapshot: async () => {
         const client = runtimeHostClient();
         if (!client) throw new Error("runtime host is unavailable");

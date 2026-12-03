@@ -124,8 +124,11 @@ const NAMELESS_WORKER = "/sessions/nameless-worker.jsonl";
 const FILES: FileEntry[] = [
   conversation(LEDGER_BUILDER, LEDGER, "Builder of the ledger export"),
   conversation(ATLAS_REVIEWER, ATLAS, "Reviewer of the atlas legend"),
+  /* A planner a lane started in a project with no seat: «Needs you» holds its
+     question (docs/design/legatus/build-plan.md, slice 1). */
   conversation(MESH_PLANNER, MESH, "Planner of the mesh migration", {
     activity: "idle", proc: null, lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 },
+    durableLineage: { kind: "spawn", role: "planner", depth: 1, parentConversationId: null, reviewsConversationId: null, memberships: [] },
     pendingQuestion: { kind: "question", toolUseId: "tool-mesh", transcriptPath: MESH_PLANNER, pid: 1, askedAt: iso(540), questions: [{ question: "Which schema stays?", header: "Schema", multiSelect: false, options: [] }] },
   } as Partial<FileEntry>),
   conversation(MESH_LOOSE, MESH, "Sweep the stale mesh caches"),
@@ -393,7 +396,7 @@ test("the Needs-you sheet over the Overview opens its conversation full screen o
 
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
   /* Overview groups by project, so select the intended conversation explicitly. */
-  const row = dom.document.querySelector('[data-attention-row="tool-mesh"]') as unknown as HTMLElement | null;
+  const row = dom.document.querySelector('[data-legatus-wait-id="tool-mesh"]') as unknown as HTMLElement | null;
   expect(row).not.toBeNull();
   await tap(row);
   await until(() => Boolean(conversationScreen(host, MESH_PLANNER)));
@@ -484,7 +487,7 @@ test("the Overview's ⚠ counts what its tabs mark, and a lane in its sheet open
   expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
   expect(badge()).toBe(marks());
 
-  const laneRow = () => dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement | null;
+  const laneRow = () => dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement | null;
   const pipelineScreen = () => host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`);
 
   /* From the Overview's board. */
@@ -538,7 +541,7 @@ test("a conversation opened from a task screen over the Overview keeps the Overv
   expect(inlineConversation(host)).toBeFalsy();
 
   await tap(host.querySelector('[data-mobile2-open="attention"]'));
-  await tap(dom.document.querySelector(`[data-attention-row="${LANE}"]`) as unknown as HTMLElement);
+  await tap(dom.document.querySelector(`[data-legatus-wait-id="${LANE}"]`) as unknown as HTMLElement);
   await until(() => Boolean(host.querySelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${LANE}"]`)));
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "task", id: "t-mesh" }, { kind: "chat", id: MESH_PLANNER }, { kind: "pipeline", id: LANE }]);
 
@@ -626,4 +629,69 @@ test("a search result on the Overview opens its conversation over it, and ‹ co
   expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("inbox");
   expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
   expect(dom.location.hash).toBe("");
+});
+
+/* F5 after closing a conversation: the phone's close is ‹, and the address it
+   lands on must no longer name the conversation, or a reload reopens it. */
+async function reloadPhone(): Promise<HTMLElement> {
+  const entry = dom.history.state;
+  const href = dom.location.href;
+  await act(async () => { mounted!.unmount(); });
+  mounted = null;
+  resetMobileNavForTests();
+  resetFilesClientCacheForTests();
+  dom.history.replaceState(entry, "", href);
+  dom.document.body.replaceChildren();
+  const again = dom.document.createElement("div");
+  dom.document.body.append(again);
+  const root = createRoot(again as unknown as HTMLElement);
+  mounted = root;
+  await act(async () => { root.render(<Viewer />); });
+  await act(async () => { await Bun.sleep(300); });
+  return again as unknown as HTMLElement;
+}
+
+test("F5 on an open conversation reopens it; after ‹ closes it, F5 shows the Overview", async () => {
+  const host = await mountOverview();
+  await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
+  await tap(cardTitled(host, "Sweep the stale mesh caches"));
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  expect(dom.location.hash).toContain("#c=");
+
+  const reopened = await reloadPhone();
+  await until(() => Boolean(conversationScreen(reopened, MESH_LOOSE)));
+  expect(dom.location.hash).toContain("#c=");
+
+  await back(reopened);
+  await until(() => Boolean(reopened.querySelector("[data-phone-kanban]")));
+  await act(async () => { await Bun.sleep(120); });
+  expect(dom.location.hash).not.toContain("#c=");
+
+  const afterClose = await reloadPhone();
+  await until(() => Boolean(afterClose.querySelector("[data-phone-kanban]")));
+  expect(conversationScreen(afterClose, MESH_LOOSE)).toBeNull();
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }]);
+  expect(dom.location.hash).not.toContain("#c=");
+});
+
+test("a link opened in a fresh tab: ‹ closes the conversation and F5 shows the Overview", async () => {
+  dom.history.replaceState(null, "", transcriptFocusHash(MESH_LOOSE));
+  const mountedHost = dom.document.createElement("div");
+  dom.document.body.append(mountedHost);
+  const root = createRoot(mountedHost as unknown as HTMLElement);
+  mounted = root;
+  await act(async () => { root.render(<Viewer />); });
+  const host = mountedHost as unknown as HTMLElement;
+  await until(() => Boolean(conversationScreen(host, MESH_LOOSE)));
+  await act(async () => { await Bun.sleep(120); });
+
+  await back(host);
+  await until(() => Boolean(host.querySelector("[data-phone-kanban]")));
+  await act(async () => { await Bun.sleep(120); });
+  expect(dom.location.hash).not.toContain("#f=");
+  expect(dom.location.hash).not.toContain("#c=");
+
+  const reloaded = await reloadPhone();
+  await until(() => Boolean(reloaded.querySelector("[data-phone-kanban]")));
+  expect(conversationScreen(reloaded, MESH_LOOSE)).toBeNull();
 });

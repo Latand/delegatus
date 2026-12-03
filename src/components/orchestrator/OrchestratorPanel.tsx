@@ -1,7 +1,7 @@
 "use client";
 
 import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   AgentLaunchControls,
@@ -14,6 +14,7 @@ import {
   type LaunchDraftStorage,
 } from "@/components/draft/AgentLaunchControls";
 import { refreshRuntime } from "@/hooks/useRuntime";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { requestFilesRefresh } from "@/lib/filesEvents";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import {
@@ -22,6 +23,7 @@ import {
   ORCHESTRATOR_SYSTEM_PROMPT,
 } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import type { FileEntry } from "@/lib/types";
@@ -45,11 +47,11 @@ import {
   deriveRotateDraftState,
   mandateSummaryOf,
   orchestratorQuietBannerEligible,
-  resolveSeatFile,
   rotateMandateBase,
   rotateMandateLine,
   rotateMandateView,
   SEAT_BIND_TIMEOUT_MS,
+  SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
   seatFailureCopy,
@@ -67,9 +69,10 @@ import {
 import { useOrchestratorIncumbent } from "./useOrchestratorIncumbent";
 import { useOrchestratorSeat, type OrchestratorSeatRead } from "./useOrchestratorSeat";
 import { useSeatConfirm, type SeatConfirmFlow } from "./useSeatConfirm";
+import { useSeatFile } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
-import { useDecisionSurface } from "@/components/decisions/decisionSurface";
+import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { speedBody } from "@/components/ReasoningControls";
 
 /* The report log beside the chat (#2146). It first opened at a 720 px seat
@@ -177,6 +180,18 @@ const flowStorage = (flow: string, project: string): LaunchDraftStorage => ({
  * NOTHING here rotates on its own. The recommendation is words; the button is
  * the only rotation in the product.
  */
+/** What the Legatus screen hands its seat (docs/design/legatus/build-plan.md, slice 4). */
+export interface LegatusSeatSlots {
+  /** Under the header: the state and next wake, the load gauge, the autonomy disclosure. */
+  belowHeader: ReactNode;
+  /** The column beside the chat: every project's forms, the reports, «Answered for you». */
+  column: (tab: DecisionTab, onTab: (tab: DecisionTab) => void, focus: { reviewId?: string; nonce: number } | null) => ReactNode;
+  /** The forms waiting across projects: the header button's own number. */
+  count: number;
+  /** The machine's workers, in the header's facts row beside the engine and the tick. */
+  workersFact?: ReactNode;
+}
+
 export function OrchestratorPanel({
   project,
   projectName,
@@ -191,6 +206,7 @@ export function OrchestratorPanel({
   onSeatSignal,
   seatTasks,
   seatRead,
+  legatus,
 }: {
   project: string;
   projectName: string;
@@ -219,8 +235,12 @@ export function OrchestratorPanel({
   /** A read of this project's seat its host already keeps (the kanban board,
       for the same project and cwd): the panel uses it and polls nothing. */
   seatRead?: OrchestratorSeatRead;
+  /** The Legatus seat (docs/design/legatus/build-plan.md, slice 4): its own
+      title and mark, the lines under its header, and a column over every
+      project's forms in place of the project's own. */
+  legatus?: LegatusSeatSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const ownRead = useOrchestratorSeat(seatRead ? null : project, projectCwd);
   const { status, failed, refresh } = seatRead ?? ownRead;
   const liveDeputy = liveSeatDeputy(status?.deputies);
@@ -256,7 +276,7 @@ export function OrchestratorPanel({
   };
 
   const seatConversationId = status?.seat?.conversationId ?? null;
-  const seated = Boolean(seatConversationId && status?.exists);
+  const seated = Boolean(seatConversationId && status?.seat);
   /* The incumbent's wear is only a question while there IS an incumbent; a
      project sitting on its draft asks nothing. */
   const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = useOrchestratorIncumbent(project, seated);
@@ -272,10 +292,10 @@ export function OrchestratorPanel({
      recorded path stays a hint, tried last. */
   const seatPath = status?.seat?.path ?? null;
   const currentPath = incumbent?.transcriptPath ?? null;
-  const file = useMemo(
-    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath }),
-    [files, seatConversationId, seatPath, currentPath],
-  );
+  const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
+    project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
+    enabled: seated && !collapsed,
+  });
   const surface = useSeatSurface(file);
 
   /* The report log (#2146): a column right of the chat while the seat sits on
@@ -310,7 +330,8 @@ export function OrchestratorPanel({
   /* The same column holds the project's open decisions (variant 3 of
      docs/design/operator-decision-forms.md): «Рішення» while any wait,
      «Звіти» otherwise, until the operator picks a tab. */
-  const openDecisionCount = useOpenDecisionCount(project);
+  const projectDecisionCount = useOpenDecisionCount(project);
+  const openDecisionCount = legatus ? legatus.count : projectDecisionCount;
   const [tabChoice, setTabChoice] = useState<{ project: string; tab: DecisionTab } | null>(null);
   const columnTab = tabChoice?.project === project ? tabChoice.tab : defaultDecisionTab(openDecisionCount);
   const chooseTab = (tab: DecisionTab) => setTabChoice({ project, tab });
@@ -374,32 +395,15 @@ export function OrchestratorPanel({
     const timer = setInterval(() => void refreshIncumbent(), UNBOUND_STATUS_RETRY_MS);
     return () => clearInterval(timer);
   }, [unboundWithoutFreshReading, refreshIncumbent]);
-  /* Liveness is only evidence while someone is still answering for it. The
-     header may keep a cached reading — an engine and a context percent from a
-     minute ago beat a row of dashes — but a cached «alive» carried across the
-     very restart this panel is waiting out, with every refresh since failing, is
-     a MEMORY. Accusing the seat of failing to bind on it would report a fault
-     the server was never asked to confirm, so the bound stays silent and
-     «opening…» stands until a status read answers again (issue #1182). */
+  /* Runtime binding needs fresh host evidence. Transcript lookup has its own deadline. */
   const hostLive = !readStale && incumbentHostLive(incumbent);
   /**
-   * Re-bind: re-run EVERY read resolution is composed of.
-   *
-   * The two orchestrator endpoints say which conversation the seat holds and
-   * where its current generation lives; neither one is what a bounded wait is
-   * missing. `catalog` is missing the file catalog — the board's own read, which
-   * `requestFilesRefresh()` re-runs through the seam `useFiles` listens on — and
-   * `surface` is missing the runtime plane's host for a transcript already in
-   * hand, which is `refreshRuntime()`. Re-reading only the seat and the status
-   * would leave whichever half was actually absent exactly as absent, so the
-   * button would spin and change nothing (issue #1182).
-   *
-   * It designates, rotates and spawns nothing: recovering from a restart must
-   * never cost the operator a seat.
+   * Re-bind refreshes the seat, transcript, board and runtime observations.
    */
   const rebind = () => {
     void refresh();
     void refreshIncumbent();
+    retryTranscript();
     requestFilesRefresh();
     void refreshRuntime();
   };
@@ -420,6 +424,12 @@ export function OrchestratorPanel({
     incumbent,
     hostLive,
     unboundForMs,
+    transcriptMissing,
+    transcriptPending,
+    /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
+       Legatus's seat says only what its own turn does: its card's «Needs you N»
+       already counts every form, and the phone card reads the same word. */
+    formsWaiting: !legatus && openDecisionCount > 0,
   });
   /**
    * A rotation whose outcome is not yet settled KEEPS the panel, even after the
@@ -513,6 +523,19 @@ export function OrchestratorPanel({
     }
   };
 
+  /* A press on «Needs you» anywhere opens the Legatus column on its first tab. */
+  const needsNonce = useLegatusNeedsRequest();
+  const isLegatus = Boolean(legatus);
+  /* The seat's role and name follow its project: Legatus's own seat is Legatus, in the dock too. */
+  const role = seatRole(project);
+  useEffect(() => {
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a press on «Needs you» elsewhere opens this column once */
+    if (isLegatus && takeLegatusNeedsRequest()) openDecisions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens the column once
+  }, [isLegatus, needsNonce]);
+  const decisionColumn = legatus
+    ? legatus.column(columnTab, chooseTab, decisionFocus)
+    : <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} />;
   const reportsAvailable = state.kind === "live" && !rotating && Boolean(file) && !collapsed;
   /* While this panel can draw the column, a request for the project's
      decisions («Чекають на вас», a pointer in a feed) opens it here. */
@@ -543,7 +566,7 @@ export function OrchestratorPanel({
       data-orchestrator-state={state.kind}
       data-orchestrator-mode={rotating ? "rotate" : "default"}
       aria-label={t("orchPanel.regionAria", { project: projectName })}
-      {...(variant === "dock" ? { "data-role-host": "dock", "data-role": "orchestrator" } : {})}
+      {...(variant === "dock" ? { "data-role-host": "dock", "data-role": role } : {})}
     >
       {variant === "seat" && collapsed && placement === "side" ? (
         /* Side, collapsed: a 44 px rail, one button whose dots keep the state
@@ -558,9 +581,13 @@ export function OrchestratorPanel({
           title={t("orchPanel.seatExpand")}
           onClick={onClose}
         >
-          <span className={`av ${seatEngine === "codex" ? "codex" : "claude"}`} aria-hidden>
-            <Bot />
-          </span>
+          {role === "legatus" ? (
+            <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={26} /></span>
+          ) : (
+            <span className={`av ${seatEngine === "codex" ? "codex" : "claude"}`} aria-hidden>
+              <Bot />
+            </span>
+          )}
           <i className={`rail-dot ${signal.tone}`} title={signal.label} data-seat-rail-state={signal.tone} />
           {unreadReply ? <i className="rail-dot unread" title={t("orchPanel.seatUnreadReply")} data-seat-unread="" /> : null}
           <span className="grow" />
@@ -568,24 +595,27 @@ export function OrchestratorPanel({
         </button>
       ) : variant === "seat" ? (
         <header className="seat-head" data-seat-head={collapsed ? "strip" : "full"}>
-          <RoleFrameMark role="orchestrator" />
+          <RoleFrameMark role={role} />
           {/* docs/design/ghost-seat.md §6.5: while the seat's parallel self
               runs, the avatar gains its outline twin and a chip beside the
               state points at the block in the feed. The avatar is Delegatus
-              in the orchestrator's headset (docs/design/role-avatars.md); the
-              engine and model keep their chips in the incumbent row. */}
+              in the orchestrator's headset (docs/design/role-avatars.md), or
+              in Legatus's crested helmet on Legatus's seat; the engine and
+              model keep their chips in the incumbent row. */}
           <span className="relative inline-flex shrink-0">
-            <RoleAvatar role="orchestrator" size={26} />
-            {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
+            {role === "legatus"
+              ? <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={26} /></span>
+              : <RoleAvatar role="orchestrator" size={26} />}
+            {liveDeputy ? <DeputyTwin project={project} engine={seatEngine ?? "claude"} avatarPx={26} /> : null}
           </span>
           <span className="seat-title">
-            <strong>{t("orchPanel.title")}</strong>
-            {collapsed ? null : <span className="proj" title={projectName}>{projectName}</span>}
+            <strong>{t(seatTitleKey(project))}</strong>
+            {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
             <StateBadge state={state} file={file} word />
-            {liveDeputy && !collapsed ? <SeatDeputyChip deputy={liveDeputy} /> : null}
+            {liveDeputy && !collapsed ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
           </span>
           {state.kind === "loading" || failed ? null : (
-            <PreviousSeatsControl status={status} tasks={seatTasks} compact={collapsed || placement === "side"} currentEngine={seatEngine} />
+            <PreviousSeatsControl project={project} status={status} tasks={seatTasks} compact={collapsed || placement === "side"} currentEngine={seatEngine} />
           )}
           {/* Who holds the seat and its host control: the header's second
               row, under the title, in both placements. On one row they drew
@@ -608,6 +638,7 @@ export function OrchestratorPanel({
                 opening={rotateOpening}
                 onRotate={() => void openRotate(state.conversationId)}
                 hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
+                {...(legatus?.workersFact ? { workersFact: legatus.workersFact } : {})}
               />
             </span>
           ) : null}
@@ -670,16 +701,18 @@ export function OrchestratorPanel({
         </header>
       ) : (
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3" data-seat-head="dock">
-        <RoleFrameMark role="orchestrator" />
+        <RoleFrameMark role={role} />
         <span className="relative inline-flex shrink-0">
-          <RoleAvatar role="orchestrator" size={28} />
-          {liveDeputy ? <DeputyTwin engine={seatEngine ?? "claude"} avatarPx={28} /> : null}
+          <RoleAvatar role={role} size={28} />
+          {liveDeputy ? <DeputyTwin project={project} engine={seatEngine ?? "claude"} avatarPx={28} /> : null}
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-body font-semibold text-primary">{t("orchPanel.title")}</span>
-          <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
+          <span className="truncate text-body font-semibold text-primary">{t(seatTitleKey(project))}</span>
+          {/* Legatus's project name is the seat's own title («Легат»), so its
+              dock names the holder once; a project seat keeps its project. */}
+          {role === "legatus" ? null : <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>}
         </span>
-        {liveDeputy ? <SeatDeputyChip deputy={liveDeputy} /> : null}
+        {liveDeputy ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
         <StateBadge state={state} file={file} />
         {reportsToggle}
         <button
@@ -693,6 +726,7 @@ export function OrchestratorPanel({
         </button>
       </header>
       )}
+      {legatus && !collapsed ? legatus.belowHeader : null}
 
       {state.kind === "loading" ? (
         /* The conversation it will show, in its shape (#2071). */
@@ -770,8 +804,8 @@ export function OrchestratorPanel({
               a retry and once without, so the draft's own block is the one. */}
           {/* Decisions wait and the column is out of sight: one line says so and opens it. */}
           {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} /> : null}
-          {state.transition && !rotating ? <TransitionBanner transition={state.transition} /> : null}
-          {state.rotation ? <RotationBanner rotation={state.rotation} /> : null}
+          {state.transition && !rotating ? <TransitionBanner project={project} transition={state.transition} /> : null}
+          {state.rotation ? <RotationBanner project={project} rotation={state.rotation} /> : null}
           {telegramLine ? (
             <p className="shrink-0 border-b border-border bg-warning-soft px-3 py-1.5 text-ui text-warning" role="status" data-orchestrator-telegram={incumbent?.telegram ?? undefined}>
               {telegramLine}
@@ -832,20 +866,25 @@ export function OrchestratorPanel({
                 className="flex min-h-0 shrink-0 flex-col border-l border-border"
                 style={{ width: `clamp(${REPORT_LOG_MIN_WIDTH}px, 34%, ${REPORT_LOG_MAX_WIDTH}px)` }}
               >
-                <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} />
+                {decisionColumn}
               </div>
             </div>
+          ) : file && legatus && reportsOpen && reportsAvailable ? (
+            /* The Legatus column in the chat's place, where the seat is too
+               narrow to hold it beside: it takes the whole height, and the
+               composer stays with the chat the toggle brings back. */
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-legatus-column-alone="">{decisionColumn}</div>
           ) : file ? (
             <OrchestratorConversation
               file={file}
               projectName={projectName}
               hostControls={variant !== "seat"}
-              transcriptSlot={reportsOpen && reportsAvailable ? <DecisionColumn project={project} tab={columnTab} onTab={chooseTab} focus={decisionFocus} /> : undefined}
+              transcriptSlot={reportsOpen && reportsAvailable ? decisionColumn : undefined}
             />
           ) : (
             <Centered>
               {state.bindFailure ? (
-                <BindFailure reason={state.bindFailure} onRebind={rebind} />
+                <BindFailure reason={state.bindFailure} seatPath={state.seat.path} onRebind={rebind} />
               ) : (
                 <>
                   <LoaderCircle className="h-5 w-5 animate-spin text-muted" aria-hidden />
@@ -859,6 +898,7 @@ export function OrchestratorPanel({
         </div>
       ) : (
         <OrchestratorDraft
+          owner={project}
           mode="create"
           project={project}
           state={state}
@@ -915,7 +955,7 @@ function RotateDraft({
   status: OrchestratorSeatStatus | null;
   onCancel: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const [formError, setFormError] = useState<string | null>(null);
   /* The text starts from the CURRENT default when the incumbent's mandate is
      based on an older version (#1452) — a seat created under v3 used to rotate
@@ -978,6 +1018,7 @@ function RotateDraft({
 
   return (
     <OrchestratorDraft
+      owner={project}
       mode="rotate"
       state={state}
       mandate={mandate}
@@ -1005,6 +1046,7 @@ function RotateDraft({
  * screen — and a rotation that fails behaves exactly like a create that fails.
  */
 function OrchestratorDraft({
+  owner,
   mode,
   project,
   state,
@@ -1022,6 +1064,8 @@ function OrchestratorDraft({
   onConfirm,
   onCancel,
 }: {
+  /** The project whose seat this draft is for: the words naming its holder follow it. */
+  owner: string;
   mode: "create" | "rotate";
   /** Set on the create draft: the setup guide's hand-off reveals its launch choices. */
   project?: string;
@@ -1044,7 +1088,7 @@ function OrchestratorDraft({
   onConfirm: () => void;
   onCancel?: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(owner);
   const errored = state.kind === "intent-error";
   const rotate = mode === "rotate";
   /* A cause with a plain sentence replaces the recorded text and the hint. */
@@ -1313,15 +1357,16 @@ const WARNING_BADGE = "border-warning/45 bg-warning-soft text-warning";
     is claimed ONLY by a conversation that is actually hosted, and the warning
     tone the rest of the app spends on a wait is what «needs you» wears. */
 const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
-  "needs-you": { tone: WARNING_BADGE, key: "orchPanel.badgeNeedsYou" },
-  working: { tone: "border-success/45 bg-success-soft text-success", key: "orchPanel.badgeWorking" },
+  "needs-you": { tone: WARNING_BADGE, key: SEAT_BADGE_WORD["needs-you"] },
+  working: { tone: "border-success/45 bg-success-soft text-success", key: SEAT_BADGE_WORD.working },
   /* Hosted and idle. Not green: green is the word for a turn that is running,
      and an agent awaiting input is a state the operator may want to act on. */
-  waiting: { tone: QUIET_BADGE, key: "orchPanel.badgeWaiting" },
-  stalled: { tone: WARNING_BADGE, key: "orchPanel.badgeStalled" },
-  resumable: { tone: QUIET_BADGE, key: "orchPanel.badgeResumable" },
-  dead: { tone: DANGER_BADGE, key: "orchPanel.badgeDead" },
-  resolving: { tone: QUIET_BADGE, key: "orchPanel.badgeResolving" },
+  waiting: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.waiting },
+  stalled: { tone: WARNING_BADGE, key: SEAT_BADGE_WORD.stalled },
+  resumable: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resumable },
+  dead: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.dead },
+  resolving: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resolving },
+  missing: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.missing },
 };
 
 /**
@@ -1393,7 +1438,7 @@ function StateBadge({ state, file, word = false }: { state: OrchestratorPanelSta
   /* The tooltip follows the badge: a seat the badge calls «needs you» carries
      the decision behind it, and every other badge is already its own whole
      answer. */
-  const decision = seatBadge === "needs-you" && file ? decisionLine(t, file) : null;
+  const decision = seatBadge === "needs-you" && state.kind === "live" && state.attention && file ? decisionLine(t, file) : null;
   if (word) {
     /* The seat header's form: a dot and the word, toned the same way. */
     const wordTone = tone.includes("success") ? "working" : tone.includes("warning") ? "needs" : tone.includes("danger") ? "failed" : tone.includes("accent") ? "accent" : "quiet";
@@ -1415,8 +1460,8 @@ function StateBadge({ state, file, word = false }: { state: OrchestratorPanelSta
   );
 }
 
-function TransitionBanner({ transition }: { transition: SeatTransition }) {
-  const { t } = useLocale();
+function TransitionBanner({ project, transition }: { project: string; transition: SeatTransition }) {
+  const { t } = useSeatLocale(project);
   if (transition.kind === "creating") {
     return (
       <p className="flex shrink-0 items-center gap-1.5 border-b border-border bg-accent-soft px-3 py-1.5 text-ui text-accent" role="status">
@@ -1447,8 +1492,8 @@ function TransitionBanner({ transition }: { transition: SeatTransition }) {
  * the Rotate button acts when the operator presses it. Automatic rotation
  * belongs to the opted-in seat tick controller.
  */
-function RotationBanner({ rotation }: { rotation: RotationHint }) {
-  const { t, locale } = useLocale();
+function RotationBanner({ project, rotation }: { project: string; rotation: RotationHint }) {
+  const { t, locale } = useSeatLocale(project);
   const lines = rotationBannerLines(t, locale, rotation);
   return (
     <div className="shrink-0 border-b border-warning/45 bg-warning-soft px-3 py-1.5" role="status" data-orchestrator-rotation={rotation.level}>
@@ -1501,9 +1546,7 @@ function OpenOnBoardLink({ conversationId }: { conversationId: string }) {
   );
 }
 
-/** Re-run resolution — all four of its reads, including the two a bounded wait
-    is actually missing (see `rebind`). It re-reads and nothing else: recovering
-    from a restart must never cost the operator a rotation (issue #1182). */
+/** Retry the reads used for binding (issue #1182). */
 function RebindButton({ onRebind }: { onRebind: () => void }) {
   const { t } = useLocale();
   return (
@@ -1514,18 +1557,15 @@ function RebindButton({ onRebind }: { onRebind: () => void }) {
   );
 }
 
-/** «Opening the conversation…» has run past its bound and the status read says
-    the host is alive: what the panel owes the operator now is the reason, not a
-    longer spin (issue #1182). */
-function BindFailure({ reason, onRebind }: { reason: SeatBindFailure; onRebind: () => void }) {
+function BindFailure({ reason, seatPath, onRebind }: { reason: SeatBindFailure; seatPath: string | null; onRebind: () => void }) {
   const { t } = useLocale();
   return (
     <div data-orchestrator-bind={reason} className="flex flex-col items-center gap-2">
       <TriangleAlert className="h-6 w-6 text-warning" aria-hidden />
-      <p className="max-w-[300px] text-body font-semibold text-primary" role="status">{t("orchPanel.bindStalled")}</p>
-      <p className="max-w-[300px] text-ui text-muted">
-        {t(reason === "surface" ? "orchPanel.bindStalledSurface" : "orchPanel.bindStalledCatalog")}
+      <p className="max-w-[300px] text-body font-semibold text-primary" role="status">
+        {t(reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}
       </p>
+      {reason === "catalog" && seatPath ? <p className="max-w-full break-all font-mono text-ui text-muted">{seatPath}</p> : null}
       <RebindButton onRebind={onRebind} />
     </div>
   );

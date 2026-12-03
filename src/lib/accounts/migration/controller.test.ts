@@ -11,7 +11,8 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
-const { AccountMigrationController, createMigrationDeliveryPort, reconcileAccountMigrationCycle, startAccountMigrationController } = await import("./controller");
+const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, reconcileAccountMigrationCycle,
+  startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -803,4 +804,20 @@ test("the inventory sidecar prepares its shared read view before it starts polli
     else process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = worker;
     prepare.mockRestore(); setAgentRegistryForTests(original); registry.close();
   }
+});
+
+test("each inventory pass reports how it ended", async () => {
+  const reports: string[] = [];
+  const pending: Array<() => void> = [];
+  let polls = 0;
+  const stop = pollAccountMigrationInventory({ poll: async () => { if (++polls === 2) throw new Error("fixture pass failure"); } },
+    run => { pending.push(run); return () => {}; }, outcome => reports.push(outcome));
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (let pass = 0; pass < 3; pass++) {
+      pending.shift()!();
+      for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+    }
+    expect(reports).toEqual(["done", "failed", "done"]);
+  } finally { stop(); log.mockRestore(); }
 });

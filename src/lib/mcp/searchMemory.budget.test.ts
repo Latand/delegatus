@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { shortId } from "@/lib/shortIds";
+
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-budget-"));
 const previousState = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
@@ -22,15 +24,19 @@ const sources = Array.from({ length: 20 }, (_, n) => {
 });
 await index.refresh(sources);
 
+// A memory open with the headers the MCP control client puts on the wire. The
+// route's write fence refuses a request whose Host it cannot admit.
+const memoryOpenRequest = (body: unknown) => new Request("http://localhost/api/search/memory", {
+  method: "POST", headers: { host: "localhost", origin: "http://localhost", "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify(body),
+});
+
 const control = {
   get: async (pathname: string) => {
     const response = await GET(new Request(`http://viewer${pathname}`));
     return response.json();
   },
   post: async (_pathname: string, body: unknown) => {
-    const response = await POST(new Request("http://viewer/api/search/memory", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    }));
+    const response = await POST(memoryOpenRequest(body));
     return response.json();
   },
 };
@@ -56,6 +62,7 @@ test("search_memory open stays bounded, and rejects an overlong caller key", asy
   for (const clientRequestId of ["open-key", `o${"\u0002".repeat(255)}`]) {
     const result = await service.callTool("search_memory", { clientRequestId, id });
     expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(result).toMatchObject({ item: { id: shortId(id) } });
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(16_000);
   }
   const rejected = await service.callTool("search_memory", { clientRequestId: "r".repeat(20_000), query: "widget" });
@@ -73,6 +80,7 @@ test("search_memory budgets clamped limit metadata when opening an escaped topic
     const result = await service.callTool("search_memory", { clientRequestId: `clamped-open-${limit}`, id, limit });
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error("search_memory open must succeed");
+    expect(result).toMatchObject({ item: { id: shortId(id) } });
     expect(result.clamped).toBeDefined();
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(16_000);
   }
@@ -88,10 +96,7 @@ test("discovery and indexing refuse a hit whose source metadata alone exceeds th
   expect(inventory.sources.some(source => source.path === sourcePath), JSON.stringify({ count: inventory.sources.length, complete: inventory.complete })).toBe(true);
   await index.refresh(inventory.sources);
   const id = "m_" + crypto.createHash("sha256").update(`shared\0${sourcePath}\0skill`).digest("hex").slice(0, 24);
-  const response = await POST(new Request("http://viewer/api/search/memory", {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id, requestId: "metadata-overflow" }),
-  }));
+  const response = await POST(memoryOpenRequest({ id, requestId: "metadata-overflow" }));
   expect(response.status).toBe(404);
   expect(Buffer.byteLength(await response.text())).toBeLessThanOrEqual(16_000);
   expect(index.offers(id)).toEqual([]);
@@ -115,7 +120,7 @@ test("live role-rule search and open share the complete escaped-response budget"
     expect((result.items as unknown[]).length).toBeGreaterThan(0);
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(16000);
     for (const id of [ids[0], ids[0].toUpperCase()]) {
-      const response = await POST(new Request("http://viewer/api/search/memory", { method: "POST", body: JSON.stringify({ id, requestId: "role-budget-open", maxBytes: 512 }) }));
+      const response = await POST(memoryOpenRequest({ id, requestId: "role-budget-open", maxBytes: 512 }));
       expect(response.status).toBe(200);
       const text = await response.text();
       expect(Buffer.byteLength(text)).toBeLessThanOrEqual(512);

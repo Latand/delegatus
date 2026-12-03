@@ -1,5 +1,11 @@
 X1 service fixtures copied byte for byte at revision `a0d9245bcac2c2246f29f180f8bd21aa825d478c`. All identities are synthetic placeholders.
 
+The private-task tests validate relay traffic against `dm-task-schemas.json`.
+It contains the unchanged `RequestChat`, `RelayButtonChoice`, `ClaimRequest`
+and `AnswerV2` definitions, plus the `Claimed` and `CompletionV2` envelopes
+and their referenced definitions from `apps/backend/api/schemas/relay_v1.json`
+at Celestia revision `48a47c7c`.
+
 ```text
 sha256 bytes file
 2fdc03a4de10fbdc2df73322fc8e11fa4b240acb680962a70b2fce30b44c2a7d 10825 claimed_tools_member.json
@@ -68,6 +74,11 @@ was removed; the immutable wire captures remain checked byte for byte.
 was captured from the original Delegatus revision `39f654248666faa6e5deb01d59eeae305e64573f`
 through the existing runner test, under isolated state. It pins each role's
 prompts, schemas and calls, plus the OFF claim capabilities.
+
+The guest requester schema changes keep those historical captures intact.
+`actions-off-x2-2a-guest-schema-hashes.json` and
+`owner-tools-off-runner-guest-schema-hashes.json` pin the corresponding current
+runner schemas while guest answer negotiation is present.
 
 `evidence/external-relay/install_tool_loop_owner.json` extends the existing
 X2 runner capture format: its root is the reads run; `actions` contains
@@ -150,7 +161,7 @@ distinct request identities and advisory poll publications.
 
 | File | Bytes | SHA-256 |
 |---|---:|---|
-| `install_owner_private_loop.json` | 7146 | `495e43237f086390d2e64caf4ac21e1bc3ba7241af8f4107065fdaecf4fe41b5` |
+| `install_owner_private_loop.json` | 5008 | `02195c28f0f323a6233ddf544d07d540297e29c75400ff109da838f747676a29` |
 
 The ordinary test compares each complete captured payload to its stored case. Set
 `LLV_RELAY_PRIVATE_LOOP_OUTPUT` to a scratch file to export it through the

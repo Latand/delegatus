@@ -29,8 +29,8 @@ export function reuseGateSlot(env = process.env) {
   // Leave that pool's ordinary admission path to acquire its own real slot.
   try {
     const lease = JSON.parse(env.LLV_GATE_SLOT_LEASE);
-    const slot = typeof lease?.slot === "string" && /^llv-heavy-gate\.slot([1-9]\d*)\.lock$/.exec(path.basename(lease.slot));
-    if (!slot || !path.isAbsolute(lease.slot) || Number(slot[1]) > Number(env.LLV_GATE_SLOTS ?? 6)
+    const slot = typeof lease?.slot === "string" && /^llv-heavy-gate\.slot[1-9]\d*\.lock$/.test(path.basename(lease.slot));
+    if (!slot || !path.isAbsolute(lease.slot)
       || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(env.LLV_GATE_LOCK_DIR ?? "/var/tmp")) return Promise.resolve(false);
   } catch { return Promise.resolve(false); }
   const broker = JSON.parse(env.LLV_GATE_SLOT_BROKER);

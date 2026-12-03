@@ -6,6 +6,11 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper } from "@/lib/helperLease";
+import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
+import { FILE_SCAN_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
+import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { watchProcessMemory } from "@/lib/maintenance/processUsage";
+import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 import { scheduleTranscriptIndex, type TranscriptIndexFeed } from "@/lib/search/transcriptFeed";
 import { MCP_PROBE_READ_ONLY_ENV } from "@/lib/stateOwnership";
 
@@ -39,6 +44,7 @@ export interface FileScanWorkerRuntime {
   signal?: AbortSignal | null;
   scheduler?: DeadlineScheduler;
   transcriptIndexScheduler?: (feed: TranscriptIndexFeed) => void;
+  memory?: { capBytes: number; intervalMs?: number };
 }
 
 function abortError(reason?: unknown): Error {
@@ -166,25 +172,29 @@ function collectFileScanAttempt(
   /* Nothing created after the worker starts listing is in its inventory. */
   const listedAt = Date.now();
   /* Full-corpus scans are background freshness work. Keep the interactive
-     Next process ahead of their CPU demand on a busy operator host. Explicit
-     test/runtime launch seams retain their exact command. */
-  const useNice = runtime.launch === undefined && fs.existsSync("/usr/bin/nice");
+     Next process ahead of their CPU and disk demand on a busy operator host.
+     Explicit test/runtime launch seams retain their exact command. */
+  const production = runtime.launch === undefined;
   /* Under a lease: the scan ends with this Viewer however it exits, and the
      deadline below ends the worker's whole group (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("file-scanner", {
-    command: useNice ? "/usr/bin/nice" : launch.executable,
-    args: [...(useNice ? ["-n", "10", launch.executable] : []), launch.workerPath],
+    command: launch.executable,
+    args: [launch.workerPath],
     cwd: runtime.cwd ?? process.cwd(),
     env: {
       ...withoutUnsupportedApiCredentials(runtime.env ?? process.env),
       LLV_FILE_SCANNER_WORKER: "1",
     },
-  }, undefined, { input: true, stdout: "pipe", stderr: "pipe", followRelease: false });
+  }, undefined, { input: true, stdout: "pipe", stderr: "pipe", followRelease: false,
+    ...(production ? { background: { memoryCapBytes: runtime.memory?.capBytes ?? FILE_SCAN_RSS_CAP_BYTES } } : {}) });
+  trackBackgroundWorker("file-scan", child).job("file-scan");
+  const startedAt = Date.now();
+  let overMemory = false;
   const input = leasedHelperInput(child);
   return new Promise<FileCatalogScan>((resolve, reject) => {
     let settled = false;
     let listening = false;
-    let stdout = "";
+    const frameParts: string[] = [];
     let stderr = "";
     let diagnosticLine = "";
     let outputBytes = 0;
@@ -196,6 +206,14 @@ function collectFileScanAttempt(
     const finish = (error?: Error, snapshot?: FileCatalogScan) => {
       if (settled) return;
       settled = true;
+      memory?.stop();
+      // A cancelled scan says nothing about the scanner.
+      if (!runtime.signal?.aborted || overMemory) {
+        const outcome: PassOutcome = !error ? "done" : overMemory ? "memory-cap" : "failed";
+        const peak = memory?.peak();
+        recordPass("file-scan", { at: new Date().toISOString(), outcome, removed: 0, errors: error ? 1 : 0, durationMs: Date.now() - startedAt,
+          ...(typeof peak === "number" ? { peakRssBytes: peak } : {}) }, { backoff: false, persist: false });
+      }
       if (listening) {
         runtime.signal?.removeEventListener("abort", onAbort);
         listening = false;
@@ -212,13 +230,28 @@ function collectFileScanAttempt(
     const fail = (message: string) => {
       terminate(new Error(message));
     };
+    const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, runtime.memory?.capBytes ?? FILE_SCAN_RSS_CAP_BYTES, () => {
+      overMemory = true;
+      fail("file scanner worker exceeded its memory cap");
+    }, { intervalMs: runtime.memory?.intervalMs });
     const onAbort = () => terminate(abortError(runtime.signal?.reason));
-    const consume = () => performanceSpans.sync("scanner.ipc-frame", () => {
+    const consume = (chunk: string, bytes: number) => performanceSpans.sync("scanner.ipc-frame", () => {
+      // Search each chunk once. A catalog line can span hundreds of pipe
+      // reads; join its fragments only when its terminating newline arrives.
+      let start = 0;
       while (true) {
-        const newline = stdout.indexOf("\n");
-        if (newline < 0) return;
-        const raw = stdout.slice(0, newline);
-        stdout = stdout.slice(newline + 1);
+        const newline = chunk.indexOf("\n", start);
+        if (newline < 0) {
+          if (start < chunk.length) frameParts.push(chunk.slice(start));
+          return;
+        }
+        let raw = chunk.slice(start, newline);
+        start = newline + 1;
+        if (frameParts.length) {
+          frameParts.push(raw);
+          raw = frameParts.join("");
+          frameParts.length = 0;
+        }
         if (!raw) continue;
         let parsed: unknown;
         try {
@@ -245,17 +278,18 @@ function collectFileScanAttempt(
           completed = snapshot;
         }
       }
-    });
+    }, 0, bytes);
     child.once("error", (error) => finish(error));
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
-      outputBytes += Buffer.byteLength(chunk);
+      if (settled || terminationError) return;
+      const bytes = Buffer.byteLength(chunk);
+      outputBytes += bytes;
       if (outputBytes > FILE_SCAN_WORKER_OUTPUT_MAX_BYTES) {
         fail("file scanner worker exceeded output limit");
         return;
       }
-      stdout += chunk;
-      consume();
+      consume(chunk, bytes);
     });
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", (chunk: string) => {
@@ -282,7 +316,7 @@ function collectFileScanAttempt(
         finish(terminationError);
         return;
       }
-      consume();
+      overMemory ||= endedByKernel(code, signal);
       if (code !== 0 || !completed) {
         const detail = stderr.trim() || inputError?.message || "";
         // Retry only a bootstrap refusal before any resource was published.

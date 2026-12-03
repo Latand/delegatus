@@ -1,0 +1,793 @@
+{
+  "readings": {
+    "stages-1024-en-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1024-en-light-narrow-structure": {
+      "current": [
+        0
+      ],
+      "wrapped": [
+        24
+      ]
+    },
+    "stages-1024-en-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1024-uk-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1024-uk-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 948,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 888,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1272-en-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1272-en-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1272-uk-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1272-uk-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1196,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1136,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1440-en-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1440-en-light-copy": {
+      "commandCopies": 1,
+      "outputCopies": 1,
+      "inPre": true,
+      "covered": [],
+      "cmdSize": [
+        22,
+        22
+      ],
+      "edgeDelta": 1056.9,
+      "dot": {
+        "before": 4,
+        "after": 4
+      }
+    },
+    "stages-1440-en-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1440-en-dark-copy": {
+      "commandCopies": 1,
+      "outputCopies": 1,
+      "inPre": true,
+      "covered": [],
+      "cmdSize": [
+        22,
+        22
+      ],
+      "edgeDelta": 1056.9,
+      "dot": {
+        "before": 4,
+        "after": 4
+      }
+    },
+    "stages-1440-uk-light": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1440-uk-light-copy": {
+      "commandCopies": 1,
+      "outputCopies": 1,
+      "inPre": true,
+      "covered": [],
+      "cmdSize": [
+        22,
+        22
+      ],
+      "edgeDelta": 1056.9,
+      "dot": {
+        "before": 4,
+        "after": 4
+      }
+    },
+    "stages-1440-uk-dark": {
+      "rows": [
+        {
+          "stage": "plan",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "review-api",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        },
+        {
+          "stage": "build-ui",
+          "rowHeight": 24,
+          "rowWidth": 1364,
+          "chipLines": 2,
+          "menuOnFirstLine": true,
+          "controlsTopFromRow": 0,
+          "menuTopFromRow": 0,
+          "controlsAtEnd": true,
+          "menuInside": true,
+          "ctx": true,
+          "chipsWidth": 1304,
+          "controlsWidth": 54
+        }
+      ]
+    },
+    "stages-1440-uk-dark-copy": {
+      "commandCopies": 1,
+      "outputCopies": 1,
+      "inPre": true,
+      "covered": [],
+      "cmdSize": [
+        22,
+        22
+      ],
+      "edgeDelta": 1056.9,
+      "dot": {
+        "before": 4,
+        "after": 4
+      }
+    }
+  },
+  "failures": []
+}

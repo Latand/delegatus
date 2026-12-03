@@ -95,7 +95,7 @@ async function sdk() {
   let readSequence = 0;
   return { client, prepare: (change: () => void) => { preparation = change; }, authorize: (value: boolean) => { authorized = value; },
     call: async (args: Record<string, unknown>) => {
-      const result = await client.callTool({ name: "dismiss_attention", arguments: { clientRequestId: `panel-read-${++readSequence}`, ...args, full: true } });
+      const result = await client.callTool({ name: "dismiss_attention", arguments: { clientRequestId: `panel-read-${++readSequence}`, ...args } });
       return result.structuredContent ?? JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
     },
     close: async () => { await client.close(); listener.stop(true); } };

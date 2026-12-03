@@ -4,7 +4,7 @@ import path from "node:path";
 import { expect, spyOn, test } from "bun:test";
 
 import type { RuntimeEvent } from "./engineHost";
-import { durableRuntimeEventTailSeq, FileRuntimeEventStore, readHostTurnRecord, reconcileRuntimeEventCursor } from "./eventStore";
+import { durableRuntimeEventTailSeq, FileRuntimeEventStore, readCodexRetirementTurnLedger, readHostTurnRecord, reconcileRuntimeEventCursor } from "./eventStore";
 import { streamingVoiceDelivery } from "./voiceDelivery";
 
 test("runtime event store durably replays ordered events and ignores a partial tail", () => {
@@ -58,6 +58,28 @@ test("runtime event store durably replays realtime delivery progress and acknowl
       seq: 2,
     },
   ]);
+});
+
+test("a full native read retains voice receipt bodies and detects a missing prefix before the latest turn", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "native-boundaries-"));
+  try {
+    const store = new FileRuntimeEventStore(directory);
+    const key = "voice-fixture";
+    store.append(key, { seq: 1, kind: "turn-started", turnId: "first" });
+    store.append(key, { seq: 2, kind: "realtime-delivery-acknowledged", deliveryId: "spoken", digest: "first-body" });
+    store.append(key, { seq: 3, kind: "turn-started", turnId: "next" });
+    store.append(key, { seq: 4, kind: "realtime-delivery-progress", deliveryId: "spoken", digest: "edited-body", responseIndex: 0, offset: 1 });
+    const seen: string[] = [];
+    const read = () => readHostTurnRecord(key, { directory, frames: false, visitNewestFirst(event) {
+      if (event.kind === "realtime-delivery-acknowledged" || event.kind === "realtime-delivery-progress") seen.push(event.digest);
+    } });
+    expect(read()).toMatchObject({ state: "read", lastSeq: 4, complete: true, turn: { turnId: "next", closed: null } });
+    expect(seen).toEqual(["edited-body", "first-body"]);
+    const filename = path.join(directory, key + ".jsonl");
+    const records = fs.readFileSync(filename, "utf8").split("\n");
+    fs.writeFileSync(filename, records.slice(1).join("\n"));
+    expect(read()).toMatchObject({ state: "read", lastSeq: 4, complete: false });
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("runtime event store durably replays a bounded streaming voice chunk", () => {
@@ -378,6 +400,37 @@ function turnLedger(events: Array<Record<string, unknown>>): { directory: string
 function frame(uuid: string, type: "user" | "assistant", turnId: string | null): Record<string, unknown> {
   return { kind: "item", turnId, phase: "completed", item: { type, uuid, timestamp: "2026-10-07T00:00:00.000Z", message: { content: "x" } } };
 }
+
+test.each(["idle-before-terminal", "idle-after-terminal"] as const)("Codex retirement correlates a large turn's %s checkpoint", async order => {
+  const events = [
+    { kind: "turn-started", turnId: "turn-one" },
+    { kind: "delta", turnId: "turn-one", text: "x".repeat(256 * 1024) },
+    ...(order === "idle-before-terminal" ? [{ kind: "session-status", status: "idle" }] : []),
+    { kind: "turn-ended", turnId: "turn-one", status: "completed" },
+    ...(order === "idle-after-terminal" ? [{ kind: "session-status", status: "idle" }] : []),
+  ];
+  const { directory } = turnLedger(events);
+  expect(await readCodexRetirementTurnLedger("session", "turn-one", events.length, directory)).toMatchObject({ status: "completed" });
+});
+
+test("Codex retirement rejects a mismatched idle checkpoint and newer work", async () => {
+  for (const events of [
+    [
+      { kind: "turn-started", turnId: "turn-one" },
+      { kind: "session-status", status: "active" },
+      { kind: "turn-ended", turnId: "turn-one", status: "completed" },
+    ],
+    [
+      { kind: "turn-started", turnId: "turn-one" },
+      { kind: "turn-ended", turnId: "turn-one", status: "completed" },
+      { kind: "session-status", status: "idle" },
+      { kind: "turn-started", turnId: "turn-two" },
+    ],
+  ]) {
+    const { directory } = turnLedger(events);
+    expect(await readCodexRetirementTurnLedger("session", "turn-one", events.length, directory)).toBeNull();
+  }
+});
 
 test("the host turn record of a session with no ledger is absent", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-host-turn-record-"));

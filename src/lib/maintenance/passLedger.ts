@@ -1,0 +1,170 @@
+/*
+ * The last pass of every background maintenance job, and the back-off a pass
+ * that removed nothing and failed earns (docs/design/background-maintenance.md).
+ * One small file per job, written by the one process that runs the job, so a
+ * restarted Viewer keeps the back-off and the System panel can read the result.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+import { statePath } from "@/lib/configDir";
+import { diskWorsened, validDiskBaseline, type DiskBaseline } from "./diskWorsening";
+
+export const MAINTENANCE_PASS_KINDS = ["disk-cleaner", "attempt-temp", "worktrees", "temp", "temporary-data",
+  "release-retention", "file-scan", "account-migrations"] as const;
+export type MaintenancePassKind = typeof MAINTENANCE_PASS_KINDS[number];
+export const PASS_OUTCOMES = ["done", "failed", "memory-cap", "time-cap", "owners-unreadable"] as const;
+export type PassOutcome = typeof PASS_OUTCOMES[number];
+export type PassResult = {
+  at: string;
+  outcome: PassOutcome;
+  removed: number;
+  errors: number;
+  durationMs?: number;
+  peakRssBytes?: number;
+};
+export type PassState = {
+  last: PassResult | null;
+  /** Consecutive passes that removed nothing and failed. */
+  failures: number;
+  notBefore: number | null;
+  /** What the back-off belongs to, such as a project and mode. */
+  scope?: string;
+  /** The volumes as the pass that started this wait left them. */
+  disk?: DiskBaseline;
+  /** Why the job's latest attempt did not run, kept by the running process. */
+  waiting?: { reason: PassWaiting; at: string };
+};
+export type PassWaiting = "memory" | "busy";
+
+/** 1 h, then 4 h, then 16 h, then once a day. */
+export const BACKOFF_STEPS_MS = [3_600_000, 4 * 3_600_000, 16 * 3_600_000, 24 * 3_600_000] as const;
+
+export function passBacksOff(result: Pick<PassResult, "outcome" | "removed" | "errors">): boolean {
+  return result.removed === 0 && (result.errors > 0 || result.outcome !== "done");
+}
+
+const empty = (): PassState => ({ last: null, failures: 0, notBefore: null });
+const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<string, PassState>;
+  __delegatusDiskObservation?: DiskBaseline };
+const cache = () => shared.__delegatusPassLedger ??= new Map();
+const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
+
+function decode(raw: string): PassState {
+  try {
+    const value = JSON.parse(raw) as Partial<PassState>;
+    const last = value.last as Partial<PassResult> | null | undefined;
+    const valid = !!last && typeof last.at === "string" && Number.isFinite(Date.parse(last.at))
+      && (PASS_OUTCOMES as readonly string[]).includes(last.outcome as string)
+      && Number.isFinite(last.removed) && Number.isFinite(last.errors);
+    return {
+      last: valid ? last as PassResult : null,
+      failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
+      notBefore: Number.isFinite(value.notBefore) ? value.notBefore! : null,
+      ...(typeof value.scope === "string" ? { scope: value.scope } : {}),
+      ...(validDiskBaseline(value.disk) ? { disk: value.disk } : {}),
+    };
+  } catch { return empty(); }
+}
+
+/** This process's view of a job it runs itself. */
+export function passState(kind: MaintenancePassKind): PassState {
+  const file = ledgerFile(kind);
+  let state = cache().get(file);
+  if (!state) {
+    try { state = decode(fs.readFileSync(file, "utf8")); }
+    catch { state = empty(); }
+    cache().set(file, state);
+  }
+  return state;
+}
+
+/** A job another process may run (the account-migration inventory), read off
+ * the loop; this process's own record wins while it is newer. */
+export async function readPassState(kind: MaintenancePassKind): Promise<PassState> {
+  const file = ledgerFile(kind);
+  const own = cache().get(file);
+  try {
+    const stored = decode(await fs.promises.readFile(file, "utf8"));
+    if (own?.last && !(stored.last && Date.parse(stored.last.at) > Date.parse(own.last.at))) return own;
+    return { ...stored, ...(own?.waiting ? { waiting: own.waiting } : {}) };
+  } catch { return own ?? empty(); }
+}
+
+function store(kind: MaintenancePassKind, state: PassState): void {
+  const file = ledgerFile(kind);
+  cache().set(file, state);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${process.pid}.tmp`;
+    // No fsync: a lost record only shortens a back-off, and this runs on the Viewer loop.
+    fs.writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    console.error("[maintenance] pass record not written", error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** The newest disk reading this process has: what a failing pass is judged
+ * against, and what a held wait is compared with. */
+export function noteDiskObservation(disk: DiskBaseline): void {
+  shared.__delegatusDiskObservation = disk;
+}
+
+/** `backoff: false` records a job that has nothing to remove, such as a scan.
+ * `persist: false` keeps a frequent record in memory only. A record is
+ * advisory: failing to write one never fails the job it describes. */
+export function recordPass(kind: MaintenancePassKind, result: PassResult, options: {
+  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline;
+} = {}): void {
+  try {
+    const previous = passState(kind);
+    const failed = options.backoff !== false && passBacksOff(result);
+    const sameScope = previous.scope === options.scope;
+    const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
+    const disk = failed ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const state: PassState = {
+      last: result, failures,
+      notBefore: failed ? Date.parse(result.at) + BACKOFF_STEPS_MS[Math.min(failures, BACKOFF_STEPS_MS.length) - 1]! : null,
+      ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(disk ? { disk } : {}),
+    };
+    if (options.persist === false) cache().set(ledgerFile(kind), state);
+    else store(kind, state);
+  } catch (error) {
+    console.error("[maintenance] pass record refused", error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** The job was deferred before it could run; its last result stands. */
+export function recordWaiting(kind: MaintenancePassKind, reason: PassWaiting, at: string): void {
+  try { cache().set(ledgerFile(kind), { ...passState(kind), waiting: { reason, at } }); }
+  catch (error) { console.error("[maintenance] deferral note refused", error instanceof Error ? error.message : String(error)); }
+}
+
+/** Whether a failed pass of this job is still waiting, whatever the disk reads. */
+export function passWaitHeld(kind: MaintenancePassKind, now = Date.now(), scope?: string): boolean {
+  const state = passState(kind);
+  return state.notBefore !== null && state.notBefore > now && (scope === undefined || state.scope === scope);
+}
+
+/** Epoch ms until which this job waits, or null when it may run. A disk that
+ * got worse since the failed pass ends the wait early (diskWorsening.ts). */
+export function backoffUntil(kind: MaintenancePassKind, now = Date.now(), scope?: string,
+  disk: DiskBaseline | undefined = shared.__delegatusDiskObservation): number | null {
+  if (!passWaitHeld(kind, now, scope)) return null;
+  const state = passState(kind);
+  if (disk && state.disk && state.last && diskWorsened(state.disk, disk, now - Date.parse(state.last.at))) return null;
+  return state.notBefore;
+}
+
+/** An explicit operator action runs the job on its next beat. */
+export function clearBackoff(kind: MaintenancePassKind): void {
+  const state = passState(kind);
+  if (state.failures || state.notBefore !== null) store(kind, { last: state.last, failures: 0, notBefore: null });
+}
+
+export function resetPassLedgerForTests(): void {
+  cache().clear();
+  delete shared.__delegatusDiskObservation;
+}

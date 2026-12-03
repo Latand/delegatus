@@ -76,9 +76,11 @@ async function render(node: React.ReactNode) {
 }
 const click = async (element: Element | null) => { expect(element).not.toBeNull(); await act(async () => (element as HTMLElement).click()); };
 
-test("the Decisions tab counts the same waiting forms and undelivered cards as the panel", async () => {
+test("the Decisions tab and the strip count the waiting forms and leave out an answer whose delivery is stuck", async () => {
   const notice: PrototypeReviewNotice = { id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT,
     title: "Deploy tonight?", createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project: "project-a", reviewId: SEAT } };
+  const stuck: PrototypeReviewNotice = { ...notice, id: "prototype:pr_stuck", reviewId: "pr_stuck", title: "Move the release?", undelivered: true,
+    target: { kind: "seat-decision", project: "project-a", reviewId: "pr_stuck" } };
   function Counts() {
     const count = DecisionColumn.useOpenDecisionCount("project-a");
     return <><output>{count}</output><DecisionStripLine count={count} onOpen={() => {}} />
@@ -87,13 +89,35 @@ test("the Decisions tab counts the same waiting forms and undelivered cards as t
   publishPrototypeNotices([notice, { ...notice, id: "other", project: "project-b" }]);
   const host = await render(<Counts />);
   expect(host.querySelector("output")!.textContent).toBe("1");
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("1");
+  expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
+  /* The same form answered and stuck in delivery: nothing waits, so no badge and no strip. */
   await act(async () => publishPrototypeNotices([{ ...notice, undelivered: true }]));
+  expect(host.querySelector("output")!.textContent).toBe("0");
+  expect(host.querySelector("[data-decision-strip]")).toBeNull();
+  expect(host.querySelector("[data-decision-tab-count]")).toBeNull();
+  /* A stuck answer beside a waiting form: the waiting one alone counts. */
+  await act(async () => publishPrototypeNotices([stuck, notice]));
   expect(host.querySelector("output")!.textContent).toBe("1");
-  expect(host.querySelector("[data-decision-strip]")).not.toBeNull();
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("1");
   expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
-  await act(async () => publishPrototypeNotices([notice]));
-  expect(host.querySelector("output")!.textContent).toBe("1");
-  expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
+});
+
+test("an answer whose delivery is stuck counts nothing and stays in the Decisions list as its record with Retry", async () => {
+  publishPrototypeNotices([{ id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT, title: "Deploy tonight?",
+    createdAt: "2026-10-11T14:42:00.000Z", undelivered: true, target: { kind: "seat-decision", project: "project-a", reviewId: SEAT } }]);
+  const held = seatDecision({ decision: { chosen: [], comment: "", answers: [{ questionId: "when", options: [0] }, { questionId: "why", options: [0] }], at: "2026-10-16T08:00:00Z", delivery: { state: "failed", retryable: true } } });
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [held] }))) as unknown as typeof fetch;
+  function Column() {
+    const count = DecisionColumn.useOpenDecisionCount("project-a");
+    return <><output>{count}</output><DecisionColumn.DecisionTabs count={count} tab="decisions" onTab={() => {}} />
+      <DecisionList project="project-a" initial={[held]} /></>;
+  }
+  const host = await render(<Column />);
+  expect(host.querySelector("output")!.textContent).toBe("0");
+  expect(host.querySelector("[data-decision-tab-count]")).toBeNull();
+  expect(host.querySelector('[data-decision-card="answered"] [data-decision-delivery="failed"]')).not.toBeNull();
+  expect(host.querySelectorAll("[data-decision-retry]")).toHaveLength(1);
 });
 
 test("rejecting variants in a decision form requires corrections and keeps the rejected draft after a refused write", async () => {
@@ -818,4 +842,56 @@ for (const lang of ["en", "uk"] as const) for (const state of ["pending", "uncer
   expect(host.querySelector("[data-decision-delivery]")?.textContent).toBe(lang === "uk" ? "припинено" : "retired");
   expect(host.querySelector("[data-decision-retired]")?.textContent).toContain(lang === "uk" ? "30 хвилин" : "30 minutes");
   expect(host.querySelector("[data-decision-retry]")).toBeNull();
+});
+
+test("the cross-project list reads every project's forms, names each one's author and project, and answers each through its own project", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const legatusForm = seatDecision({ id: `pr_${"c".repeat(32)}`, title: "Roll back the release?", project: "legatus:install-1", createdAt: "2026-10-11T14:50:00.000Z" });
+  const otherSeat = seatDecision({ id: `pr_${"d".repeat(32)}`, title: "Rotate the seat?", project: "project-b", createdAt: "2026-10-11T14:10:00.000Z" });
+  let served = [taskDecision(), otherSeat, seatDecision(), legatusForm];
+  const reads: string[] = [];
+  const posts: Array<{ project: string; reviewId: string }> = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { project: string; reviewId: string };
+      posts.push(body);
+      served = served.filter((row) => row.id !== body.reviewId);
+      return new Response(JSON.stringify({ project: body.project, decisions: served.filter((row) => row.project === body.project) }));
+    }
+    reads.push(String(url));
+    return new Response(JSON.stringify({ project: "*", decisions: served }));
+  }) as unknown as typeof fetch;
+  const names: Record<string, string> = { "project-a": "Alpha", "project-b": "Beta" };
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: (project) => project.startsWith("legatus:") ? "Legatus" : names[project] ?? project }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  expect(reads[0]).toBe("/api/projects/decisions?scope=all");
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("4");
+  /* Every row says who asked and where from: Legatus's own form by its badge alone, an orchestrator's by its project, a task round by its project and task. */
+  const origin = (id: string) => host.querySelector(`[data-decision-row="${id}"] [data-decision-origin], [data-decision-review="${id}"] [data-decision-origin]`)!;
+  expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
+  expect(origin(legatusForm.id).textContent).toBe("Legatus");
+  expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
+  expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
+  expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
+  expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");
+
+  /* The newest, Legatus's own form, stands open; its answer goes to Legatus's project. */
+  expect(host.querySelector("[data-decision-expanded]")!.getAttribute("data-decision-expanded")).toBe(legatusForm.id);
+  await click(host.querySelector(`[data-decision-review="${legatusForm.id}"] [data-decision-send]`));
+  expect(posts).toEqual([expect.objectContaining({ project: "legatus:install-1", reviewId: legatusForm.id })]);
+  /* The other projects' forms stay listed; only the answered one leaves. */
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("3");
+  await click(host.querySelector(`[data-decision-row="${otherSeat.id}"]`));
+  await click(host.querySelector(`[data-decision-review="${otherSeat.id}"] [data-decision-send]`));
+  expect(posts[1]).toMatchObject({ project: "project-b", reviewId: otherSeat.id });
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("2");
 });

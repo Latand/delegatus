@@ -37,6 +37,18 @@ test("isolated checks remove the stage Git command shim from PATH", () => {
   expect(checkEnvironment({ PATH: [guard, "/usr/bin"].join(path.delimiter) }).PATH).toBe("/usr/bin");
 });
 
+test("package cache locations reach checks without changing their reusable inputs", () => {
+  const base = { PATH: "/usr/bin", LLV_GATE_CHECK_ENV: "BUN_INSTALL_CACHE_DIR,UV_CACHE_DIR" };
+  const caches = { BUN_INSTALL_CACHE_DIR: "/fixture/cache/bun", UV_CACHE_DIR: "/fixture/cache/uv", GOMODCACHE: "/fixture/cache/go" };
+  const producer = checkEnvironment({ ...base, ...caches });
+  const publisher = checkEnvironment(base);
+  expect(producer).toMatchObject(caches);
+  expect(environmentFingerprint(producer)).toBe(environmentFingerprint(publisher));
+  expect(checkInputEnvironment(producer)).toEqual({ LLV_GATE_CHECK_ENV: base.LLV_GATE_CHECK_ENV });
+  expect(checkInputEnvironment(publisher)).toEqual(checkInputEnvironment(producer));
+  expect(checkEnvironment(caches)).toMatchObject(caches);
+});
+
 test("pre-push isolation preserves the public CPU headroom setting", () => {
   const isolated = checkEnvironment({ PATH: "/usr/bin", DELEGATUS_GATE_CPU_HEADROOM: "23" });
   expect(isolated.DELEGATUS_GATE_CPU_HEADROOM).toBe("23");
@@ -48,6 +60,16 @@ test("check isolation retains admission transport without keying its per-run cap
   const second = { ...first, DELEGATUS_CHECK_BROKER: "second" };
   expect(checkEnvironment(first).DELEGATUS_CHECK_BROKER).toBe("first");
   expect(environmentFingerprint(first)).toBe(environmentFingerprint(second));
+});
+
+test("declared check inputs under a transport prefix bind there by value", () => {
+  const env = { PATH: "/usr/bin", LLV_GATE_REVIEW_MODE: "green", LLV_GATE_CHECK_ENV: "LLV_GATE_REVIEW_MODE" };
+  const key = (input: Partial<NodeJS.ProcessEnv>) => environmentFingerprint(checkEnvironment(input));
+  const changed = { ...env, LLV_GATE_REVIEW_MODE: "red" };
+  expect(checkEnvironment(env).LLV_GATE_REVIEW_MODE).toBe("green");
+  expect(key(env)).not.toBe(key(changed));
+  expect(key({ ...env, LLV_GATE_REVIEW_MODE: "" })).not.toBe(key({ ...env, LLV_GATE_REVIEW_MODE: undefined }));
+  expect(key({ ...env, LLV_GATE_CHECK_ENV: undefined })).toBe(key({ ...changed, LLV_GATE_CHECK_ENV: undefined }));
 });
 
 test("check isolation retains an explicitly selected private admission database as transport", () => {

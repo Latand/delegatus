@@ -945,19 +945,20 @@ test("phone: switching project through the project sheet paints the revisited bo
   expect(probe.snapshot().mounts.BranchPane ?? 0).toBe(1);
 });
 
-test("phone: the bar's badge counts THIS project's queue and its pipelines, not the other project's", async () => {
-  /* The bar's badge, the sheet it opens and that sheet's «Next ›» are one
-     list (mobile v2 §4.1, §4.6), and the board under the bar shows one
-     project — so the list is the project's. Counting every project's rows made
-     the badge promise items the screen it sits on could not reach: a home with
-     a second busy project read «⚠ 2» over a board with one queued row.
-     A pipeline waiting on a decision is a queue item like any other, and it is
-     counted from the same answer that puts it on the board below. */
+test("phone: the bar's badge counts every project's waits, the one list the Legatus sheet behind it holds", async () => {
+  /* Since slice 4 of docs/design/legatus/build-plan.md the ⚠ counts what the
+     desktop's «Needs you» counts, every project's, and opens the Legatus
+     column as a sheet that lists each of them: a wait in another project is
+     reached from there, not from the board under the bar. A pipeline waiting
+     on a decision is a wait like any other. */
   mobile = true;
-  const asked = { since: 4_102_487_400, screenTail: "", target: "", menu: null };
+  /* Workers that ask in projects with no seat: «Needs you» holds their
+     questions (docs/design/legatus/build-plan.md, slice 1). */
+  const worker = { kind: "spawn", role: "builder", depth: 1, parentConversationId: null, reviewsConversationId: null, memberships: [] } as unknown as NonNullable<FileEntry["durableLineage"]>;
+  const asked = (path: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, askedAt: new Date(4_102_487_400_000).toISOString(), questions: [{ question: "Which layout stays?", header: "Layout", multiSelect: false, options: [] }] }) as unknown as FileEntry["pendingQuestion"];
   waiting = [
-    fileEntryFor(SHORT, { path: "/sessions/alpha/waiting.jsonl", conversationId: "conv-alpha-waiting", title: "Alpha needs a decision", waitingInput: asked }),
-    fileEntryFor(BETA_A, { path: "/sessions/beta/waiting.jsonl", conversationId: "conv-beta-waiting", title: "Beta needs a decision", waitingInput: asked }),
+    fileEntryFor(SHORT, { path: "/sessions/alpha/waiting.jsonl", conversationId: "conv-alpha-waiting", title: "Alpha needs a decision", durableLineage: worker, pendingQuestion: asked("/sessions/alpha/waiting.jsonl") }),
+    fileEntryFor(BETA_A, { path: "/sessions/beta/waiting.jsonl", conversationId: "conv-beta-waiting", title: "Beta needs a decision", durableLineage: worker, pendingQuestion: asked("/sessions/beta/waiting.jsonl") }),
   ];
   pipelines = [{
     id: "pipeline_alpha_lane", task: "Rebuild the board status projection", taskIds: [], project: "alpha",
@@ -979,21 +980,26 @@ test("phone: the bar's badge counts THIS project's queue and its pipelines, not 
   const badge = () => host.querySelector("[data-mobile2-attention-count]");
   await until(() => badge() !== null);
 
-  /* One queued conversation in this project and one pipeline: two, and the
-     other project's queued row is not one of them. */
-  expect(badge()!.getAttribute("data-mobile2-attention-count")).toBe("2");
+  /* This project's queued conversation, the other project's and this project's lane: three. */
+  expect(badge()!.getAttribute("data-mobile2-attention-count")).toBe("3");
+  /* The board under the bar still shows its own project's two. */
   const queuedRows = Array.from(host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]'));
   expect(queuedRows).toHaveLength(2);
   expect(host.querySelector('[data-phone-card-agent="/sessions/beta/waiting.jsonl"]')).toBeNull();
 
-  /* The sheet the badge opens lists exactly those two, in the same words. */
+  /* The sheet the badge opens lists all three, in the same words. */
   await click(badge()!);
   const sheet = host.querySelector('[data-mobile2-sheet="attention"]')!;
   expect(sheet).not.toBeNull();
+  expect(sheet.querySelector("[data-legatus-sheet]")).not.toBeNull();
   expect(sheet.textContent).toContain("Alpha needs a decision");
+  expect(sheet.textContent).toContain("Beta needs a decision");
   expect(sheet.textContent).toContain("Rebuild the board status projection");
-  expect(sheet.textContent).not.toContain("Beta needs a decision");
-  expect(sheet.querySelectorAll('[data-mobile2-row="pipeline"]')).toHaveLength(1);
+  expect(sheet.querySelectorAll('[data-legatus-wait="conversation"]')).toHaveLength(2);
+  expect(sheet.querySelectorAll('[data-legatus-wait="pipeline"]')).toHaveLength(1);
+  /* Each waiting conversation says how long it has waited, as the panel these rows replace did. */
+  expect(sheet.querySelectorAll('[data-legatus-wait="conversation"] [data-attention-age]')).toHaveLength(2);
+  expect(sheet.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");
 });
 
 

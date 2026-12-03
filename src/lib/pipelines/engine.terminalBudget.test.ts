@@ -1,14 +1,15 @@
 import { spyOn } from "bun:test";
 import { pipelineRoleLookup } from "./roles";
 import { expect, test, create, BUDGET_STAGES, movingHeadHarness, driveWithController,
-  loadPipelines, realExec, pipelineCompletedUnreviewed } from "./engine.fixture";
+  loadPipelines, savePipelines, realExec, pipelineCompletedUnreviewed, LIMITED_ACCOUNT,
+  structuredLatest, tickPipelines } from "./engine.fixture";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 import { prototypeCriticGate } from "@/lib/prototypeReview/criticGate";
 
 async function createFixedLane(h: ReturnType<typeof movingHeadHarness>, stages: unknown, caseId: string) {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
-    `${caseId}-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`);
+    `${caseId}-0000-0000-0000-${(++sequence).toString(16).padStart(12, "0")}`);
   try { await create(h.ports, stages as never); }
   finally { ids.mockRestore(); }
 }
@@ -27,6 +28,169 @@ function recordReviewLaunches(h: ReturnType<typeof movingHeadHarness>) {
   };
   return observed;
 }
+
+type CriticPolicy = "park" | "advance" | "stop-after-fix" | undefined;
+type Intermediate = "prepare" | "validate";
+
+function prototypeStages(policy: CriticPolicy, intermediate?: Intermediate) {
+  const builder = { kind: "run", role: { roleId: "builder" }, prompt: "{{task}}" };
+  return [
+    { ...builder, id: "prototype", next: "critic" },
+    { kind: "run", role: { roleId: "visual-critic" }, prompt: "{{prev.output}}", id: "critic",
+      next: intermediate === "prepare" ? "prepare" : "publish",
+      onFail: { to: "protofix", maxRounds: 2, onExhausted: policy } },
+    { ...builder, id: "protofix", next: intermediate === "validate" ? "validate" : "publish" },
+    ...(intermediate ? [{ ...builder, id: intermediate, next: "publish" }] : []),
+    { ...builder, id: "publish", next: null },
+  ];
+}
+
+const prototypeCases: Array<{ caseId: string; policy: CriticPolicy; criticPasses: boolean; intermediate?: Intermediate }> = [
+  { caseId: "00000011", policy: "park", criticPasses: true },
+  { caseId: "00000012", policy: "park", criticPasses: false },
+  { caseId: "00000013", policy: "advance", criticPasses: false },
+  { caseId: "00000014", policy: "stop-after-fix", criticPasses: false },
+  { caseId: "00000015", policy: undefined, criticPasses: false },
+  { caseId: "00000016", policy: "park", intermediate: "prepare", criticPasses: true },
+  { caseId: "00000017", policy: "park", intermediate: "prepare", criticPasses: false },
+  { caseId: "00000018", policy: "park", intermediate: "validate", criticPasses: true },
+  { caseId: "00000019", policy: "park", intermediate: "validate", criticPasses: false },
+];
+
+test.each(prototypeCases)("prototype routing ($policy, intermediate=$intermediate, re-review passes=$criticPasses)", async ({ caseId, policy, intermediate, criticPasses }) => {
+  const h = movingHeadHarness(() => "1".repeat(40));
+  h.ports.roleLookup = pipelineRoleLookup;
+  await createFixedLane(h, prototypeStages(policy, intermediate), caseId);
+  if (policy === undefined) {
+    // Older lanes predate the default that creation now writes to the critic edge.
+    const lane = loadPipelines()[0]!;
+    delete lane.stages.find(stage => stage.id === "critic")!.onFail!.onExhausted;
+    savePipelines([lane]);
+  }
+  const route: string[] = [];
+  const { pipeline } = await driveWithController(h, (id, n) => {
+    route.push(id);
+    if (id === "publish") expect(prototypeCriticGate(loadPipelines()[0]!, id).ok).toBe(true);
+    return id === "critic" && (n === 1 || !criticPasses);
+  });
+  const repair = intermediate === "validate" ? ["protofix", "validate"] : ["protofix"];
+  const expected = ["prototype", "critic", ...repair];
+  if (policy === "park") {
+    expected.push("critic");
+    if (!criticPasses) expected.push(...repair, "critic");
+  }
+  const publishes = policy !== "park" || criticPasses;
+  if (publishes && intermediate === "prepare") expected.push("prepare");
+  if (publishes) expected.push("publish");
+  expect(route).toEqual(expected);
+  expect(pipeline.state).toBe(publishes ? "completed" : "needs_decision");
+  const gate = prototypeCriticGate(pipeline, "publish");
+  if (publishes) {
+    expect(gate).toMatchObject({ ok: true, pass: { stageId: "critic", outcome: criticPasses ? "passed" : "fixed" } });
+  } else {
+    expect(pipeline.cursor?.stageId).toBe("critic");
+    expect(pipeline.stateDetail).toContain("fail-edge budget exhausted after 2 round(s)");
+    expect(pipeline.runs.find(run => run.stageId === "publish")?.attempts ?? []).toHaveLength(0);
+    expect(gate.ok).toBe(false);
+  }
+});
+
+test("a prototype critic that loses both re-review retries still gates publication after the second fix", async () => {
+  const h = movingHeadHarness(() => "1".repeat(40));
+  h.ports.roleLookup = pipelineRoleLookup;
+  await createFixedLane(h, prototypeStages("park"), "00000021");
+  await driveWithController(h, id => id === "critic", 0, (id, n) => id === "critic" && n === 2);
+
+  h.setConversationActive(false);
+  for (const n of [2, 3, 4]) {
+    const running = loadPipelines()[0]!;
+    expect(running.cursor).toMatchObject({ stageId: "critic", state: "running" });
+    const index = running.runs.findIndex(run => run.stageId === "critic");
+    expect(running.runs[index]!.attempts.at(-1)!.n).toBe(n);
+    structuredLatest(index);
+    const lostAt = h.ports.now();
+    h.ports.conversationHostUnavailableSince = async () => lostAt;
+    h.advanceWallClock(5 * 60_000);
+    await tickPipelines([], h.ports);
+    const routed = loadPipelines()[0]!;
+    expect(routed.runs[index]!.attempts.at(-1)).toMatchObject({ state: "failed", verdict: null });
+    expect(routed.cursor).toMatchObject({ stageId: n < 4 ? "critic" : "protofix", state: "pending" });
+    if (n < 4) await tickPipelines([], h.ports);
+  }
+  h.setConversationActive(null);
+  const { pipeline: reviewing } = await driveWithController(h, new Set(), 0, (id, n) => id === "critic" && n === 5);
+  expect(reviewing.cursor).toMatchObject({ stageId: "critic", state: "running" });
+  expect(reviewing.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)).toMatchObject({ n: 2, state: "passed" });
+  expect(reviewing.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(0);
+  expect(prototypeCriticGate(reviewing, "publish").ok).toBe(false);
+
+  const { pipeline } = await driveWithController(h, new Set());
+  expect(pipeline.state).toBe("completed");
+  expect(prototypeCriticGate(pipeline, "publish")).toMatchObject({ ok: true, pass: { attempt: 5, outcome: "passed" } });
+  expect(pipeline.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(1);
+});
+
+const restartCase = "a fresh controller returns to the prototype critic from a";
+test.each(["running repair", "pending publisher"])(`${restartCase} %s`, async checkpoint => {
+  const h = movingHeadHarness(() => "1".repeat(40));
+  h.ports.roleLookup = pipelineRoleLookup;
+  const savedState = process.env.PROTOTYPE_RESTART_STATE;
+  if (savedState) {
+    const fixtureState = process.env.LLV_STATE_DIR!;
+    try {
+      process.env.LLV_STATE_DIR = savedState;
+      const lane = loadPipelines()[0]!;
+      const fix = lane.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)!;
+      expect(fix).toMatchObject({ n: 2, state: checkpoint === "running repair" ? "running" : "passed",
+        activatedBy: { stageId: "critic", attempt: 2, edge: "fail" } });
+      h.advanceWallClock(Date.parse(fix.completedAt ?? fix.startedAt!) + 1_000 - Date.parse(h.ports.now()));
+      h.beforeBuildPass();
+      // The new process must reserve a fresh conversation for the third review.
+      h.ports.spawnAgent = async (input, reserve) => {
+        expect(loadPipelines()[0]!.cursor?.stageId).toBe("critic");
+        const identity = { launchId: "launch-resumed", conversationId: "conversation_resumed", accountId: input.requestedAccountId ?? LIMITED_ACCOUNT };
+        await reserve(identity);
+        return { ...identity, sessionId: "session-resumed", transcript: "/codex/resumed.jsonl", paneId: "%9" };
+      };
+      await driveWithController(h, id => id === "critic");
+    } finally {
+      process.env.LLV_STATE_DIR = fixtureState;
+    }
+    return;
+  }
+
+  await createFixedLane(h, prototypeStages("park"), checkpoint === "running repair" ? "00000020" : "00000022");
+  const { pipeline } = await driveWithController(h, id => id === "critic", 0, (id, n) => id === "protofix" && n === 2);
+  expect(pipeline.cursor).toMatchObject({ stageId: "protofix", state: "running" });
+  if (checkpoint === "pending publisher") {
+    const fix = pipeline.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)!;
+    h.beforeBuildPass();
+    const passed = h.finish(fix.agentPath!, "pass");
+    await tickPipelines([passed], h.ports);
+    const saved = loadPipelines()[0]!;
+    expect(saved.cursor).toMatchObject({ stageId: "critic", state: "pending",
+      activatedBy: { stageId: "protofix", attempt: 2, edge: "pass" } });
+    expect(saved.runs.find(run => run.stageId === "critic")!.attempts.at(-1)!.state).toBe("failed");
+    expect(saved.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(0);
+    // The previous controller wrote the same pass relay with the fix's declared successor.
+    saved.cursor!.stageId = "publish";
+    savePipelines([saved]);
+  }
+  const child = await realExec(process.execPath, ["test", import.meta.filename, "--test-name-pattern", `${restartCase} ${checkpoint}`], process.cwd(), {
+    LLV_STATE_DIR: "", PROTOTYPE_RESTART_STATE: process.env.LLV_STATE_DIR!,
+    LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_RUNTIME_HOST_CONTROL_URL: "http://127.0.0.1:1",
+  }, { timeoutMs: 30_000 });
+  expect(child.code, child.stderr).toBe(0);
+  const parked = loadPipelines().find(lane => lane.id === pipeline.id)!;
+  expect(parked).toMatchObject({ state: "needs_decision", cursor: { stageId: "critic" } });
+  expect(parked.stateDetail).toContain("fail-edge budget exhausted after 2 round(s)");
+  expect(parked.runs.find(run => run.stageId === "protofix")!.attempts.map(a => a.state)).toEqual(["passed", "passed"]);
+  const reviews = parked.runs.find(run => run.stageId === "critic")!.attempts;
+  expect(reviews).toHaveLength(3);
+  expect(reviews[2]).toMatchObject({ verdict: { status: "fail" }, activatedBy: { stageId: "protofix", attempt: 2, edge: "pass" } });
+  expect(parked.runs.find(run => run.stageId === "publish")?.attempts ?? []).toHaveLength(0);
+  expect(prototypeCriticGate(parked, "publish").ok).toBe(false);
+}, 45_000);
 
 test.each([null, "ship"] as const)("an unconfigured visual critic parks at its budget before %s", async next => {
   const h = movingHeadHarness();

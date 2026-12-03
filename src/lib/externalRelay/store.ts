@@ -9,10 +9,14 @@ import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import type { OwnerTurnDiagnostic } from "./diagnostic";
 import { ACTION_VERIFICATION_READS } from "./actionOutcome";
 import { ExternalRelayError } from "./errors";
+import { canonicalRelayProject, requesterEntries, type RelayRunEntry, type TrustedRequesterEntry, type TrustedRequesterSettings } from "./trustedRequesters";
+import type { RelayGrantStatus } from "./settingsView";
 
 export type RelayTargetSettings = {
   id: string;
   name: string;
+  username?: string;
+  active?: boolean;
   answered_by: "install" | "service";
   answered_elsewhere?: boolean;
   fallback: "service" | "none";
@@ -28,8 +32,9 @@ export type RelayTargetSettings = {
   memberLimitPerHour?: number | null;
   /** Absent is off; only the operator can enable full owner agent runs. */
   ownerTier?: boolean;
+  requesters?: TrustedRequesterSettings;
 };
-/** The open «Створити клона» request (cloneCreate.ts), until it ends. */
+/** The open clone request, until Telegram or the owner ends it. */
 export type RelayCloneRequest = {
   request_id: string;
   create_url: string;
@@ -37,13 +42,20 @@ export type RelayCloneRequest = {
   name: string;
   username: string;
   requestedAt: string;
+  photo?: { kind: "candidate" | "file"; preview: string };
 };
-/**
- * A clone the relay reported created while its request was open here. It
- * stays until the settings card has given the new target this install's
- * engine and route and says so, so a page closed or reloaded while the
- * relay answered still finishes the setup when it opens again.
- */
+export type RelayCloneAvatarJob = {
+  id: string;
+  requestId: string;
+  startedAt: number;
+  promptTruncated?: true;
+} & (
+  | { state: "generating"; pid: number; identity: string | null }
+  | { state: "ready"; candidates: string[]; remainingToday: number }
+  | { state: "failed"; code: string; retryAfterSeconds?: number; remainingToday?: 0 }
+);
+export type RelayCloneSetupFailure = { failed: "engine" | "route" | "forget"; code: string };
+/** Durable setup work for a clone confirmed in Telegram. */
 export type RelayCloneCreated = {
   request_id: string;
   target_id: string | null;
@@ -52,7 +64,14 @@ export type RelayCloneCreated = {
   username: string;
   photo_failed: boolean;
   createdAt: string;
+  setup?: RelayCloneSetupFailure;
+  /** A routing write may have reached the service. Refresh before retrying it. */
+  routeUnconfirmed?: true;
 };
+/** The latest finished request for the card, independent of pending setup work. */
+export type RelayCloneResult =
+  | (Omit<RelayCloneCreated, "setup" | "routeUnconfirmed"> & { status: "created" })
+  | { request_id: string; status: "expired" | "failed"; reason?: string };
 export type PairedRelay = {
   id: string;
   origin: string;
@@ -72,6 +91,8 @@ export type PairedRelay = {
   targets: RelayTargetSettings[];
   cloneRequest?: RelayCloneRequest;
   cloneCreated?: RelayCloneCreated;
+  cloneResult?: RelayCloneResult;
+  avatarJob?: RelayCloneAvatarJob;
 };
 export type PendingRelay = {
   id: string;
@@ -109,6 +130,10 @@ export type RunRecord = {
   conversationId?: string;
   /** Durable custody survives a lost lease, cutoff, or Viewer restart. */
   ownerTurn?: { rawRequest?: unknown; context?: import("./profile").OwnerInstruction; restartRetries?: 1; restartPending?: true;
+    seatHandoff?: true;
+    handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
+    entry?: RelayRunEntry;
+    leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
     /** Persisted before /complete; an absent ACK never authorizes /send. */
     completionAttempt?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[] };
@@ -117,7 +142,10 @@ export type RunRecord = {
       parts?: { payload: import("./cloneSend").CloneSendInput; firstAttemptAt?: number;
         receipt?: Extract<import("./cloneSend").CloneSendResult, { kind: "sent" }> }[];
       status?: "retry" | "pending-delivery-context" | "uncertain" | "retry-expired" | "refused" };
-    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"] }; clientAttemptId: string; prototype?: true; request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
+    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"] }; clientAttemptId: string; prototype?: true;
+    /** A carried switch still has to be present when a prototype decision is written. */
+    prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
+    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
     /** When the cutoff was first written; older rows are stamped on recovery. */
     cancelledAt?: string;
     /** Terminal local recovery; executor termination is still unproven. The
@@ -186,6 +214,19 @@ export function writeRelayFile(file: string, data: unknown): void {
     fs.rmSync(temp, { force: true });
   }
 }
+/** Atomic cache snapshots may take the asynchronous path without holding the
+ * relay settings lock. Their directory owner serializes replacements. */
+export async function writeRelaySnapshot(file: string, data: unknown): Promise<void> {
+  const text = JSON.stringify(data) + "\n";
+  await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.promises.writeFile(temp, text, { flag: "wx", mode: 0o600 });
+    await fs.promises.rename(temp, file);
+  } finally {
+    await fs.promises.rm(temp, { force: true });
+  }
+}
 // A pending pairing past its expiry can no longer be confirmed, so it and its
 // poll secret leave the store on the next read or write, whether or not a
 // check ever reached the service after it ran out.
@@ -199,9 +240,28 @@ function withoutExpired(store: RelayStore): RelayStore {
 }
 export function readRelayStore(): RelayStore {
   const store = readStoredRelays();
-  return store.pending.some((item) => expired(item, Date.now()))
-    ? updateRelayStore((current) => current)
-    : store;
+  const current = withoutExpired(store);
+  if (current === store) return store;
+  try {
+    return updateRelayStore(value => value, 0);
+  } catch (error) {
+    // A concurrent writer prunes expired pairings before it writes. Hide
+    // them from readers immediately without waiting on that writer.
+    if (error instanceof RelayStoreBusy) return current;
+    throw error;
+  }
+}
+/** Async authority snapshot for long-lived loops; never prunes or writes relay settings. */
+export async function readRelayStoreAsync(): Promise<RelayStore> {
+  const file = externalRelayFile("relays");
+  let store: RelayStore;
+  try { store = JSON.parse(await fs.promises.readFile(file, "utf8")) as RelayStore; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { v: 1, installId: randomUUID(), label: "Delegatus", relays: [], pending: [] };
+    throw error;
+  }
+  if (store.v !== 1 || !Array.isArray(store.relays) || !Array.isArray(store.pending)) throw new Error("invalid relay store");
+  return store;
 }
 /** Authority reads never create settings or prune pending pairings. */
 export function pairedTelegramOwner(userId: string): boolean {
@@ -232,13 +292,27 @@ function readStoredRelays(): RelayStore {
 }
 export function updateRelayStore(
   change: (store: RelayStore) => RelayStore,
+  waitMs?: number,
 ): RelayStore {
   const file = externalRelayFile("relays");
   return withFileLock(file, () => {
     const next = withoutExpired(change(withoutExpired(readStoredRelays())));
     writeRelayFile(file, next);
     return next;
+  }, waitMs);
+}
+export async function updateRelayStoreAsync(change: (store: RelayStore) => RelayStore | Promise<RelayStore>): Promise<RelayStore> {
+  return withRelayStoreLock(async (store, replace) => {
+    const next = withoutExpired(await change(store));
+    replace(next);
+    return next;
   });
+}
+
+export async function withRelayStoreLock<T>(action: (store: RelayStore, replace: (next: RelayStore) => void) => T | Promise<T>,
+  until = Date.now() + 5_000): Promise<T> {
+  const file = externalRelayFile("relays");
+  return withFileLockAsync(file, () => action(withoutExpired(readStoredRelays()), next => writeRelayFile(file, next)), until);
 }
 export function readRunLedger(): RunLedger {
   const ledger = read(externalRelayFile("runs"), () => ({
@@ -289,7 +363,7 @@ export function withFileLock<T>(file: string, action: () => T, waitMs = 5_000): 
           fs.rmSync(lock, { force: true });
         }
       }
-      if (Date.now() >= deadline) throw new Error("relay store is busy");
+      if (Date.now() >= deadline) throw new RelayStoreBusy();
       // eslint-disable-next-line no-restricted-syntax -- Legacy relay-store write lock during serving relay mutations.
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
@@ -557,18 +631,22 @@ export async function reserveRelayActionVerificationAsync(requestId: string, lea
   return result;
 }
 /** New targets use Cloud; existing settings are retained when targets refresh. */
+export const RELAY_DEFAULT_MODEL = CODEX_GPT62_SOL_MODEL;
+
 export function newTargetSettings(
   target: ExternalRelayTarget,
 ): RelayTargetSettings {
   return {
     id: target.target_id,
     name: target.name,
+    ...(target.username !== undefined ? { username: target.username } : {}),
+    ...(target.active !== undefined ? { active: target.active } : {}),
     answered_by: target.answered_by,
     answered_elsewhere: target.answered_elsewhere,
     fallback: target.fallback,
     enabled: true,
     engine: "codex-cloud",
-    model: CODEX_GPT62_SOL_MODEL,
+    model: RELAY_DEFAULT_MODEL,
     effort: null,
     project: null,
     concurrency: 1,
@@ -592,6 +670,8 @@ export function mergeRelayTargets(
       ? {
           ...kept,
           name: target.name,
+          ...(target.username !== undefined ? { username: target.username } : {}),
+          ...(target.active !== undefined ? { active: target.active } : {}),
           answered_by: target.answered_by,
           answered_elsewhere: target.answered_elsewhere,
           fallback: target.fallback,
@@ -599,11 +679,18 @@ export function mergeRelayTargets(
       : newTargetSettings(target);
   });
 }
-export function publicRelay(
-  relay: PairedRelay,
-): Omit<PairedRelay, "credential"> {
-  const { credential: _credential, ...publicRecord } = relay;
-  return publicRecord;
+export function publicRelay(relay: PairedRelay) {
+  const { credential: _credential, avatarJob: _avatarJob, ...publicRecord } = relay;
+  const targets = relay.targets.map(target => {
+    const entries = requesterEntries(relay, target);
+    const project = canonicalRelayProject(target.project);
+    const active = relay.paused === false && target.enabled === true && target.answered_by === "install"
+      && entries.some(entry => canonicalRelayProject(entry.project) === project);
+    const grantStatus: RelayGrantStatus = active ? "active" : entries.length ? "suspended" : "none";
+    const { ownerTier: _ownerTier, requesters: _requesters, ...settings } = target;
+    return { ...settings, grantStatus };
+  });
+  return { ...publicRecord, targets };
 }
 export function publicPending(
   pending: PendingRelay,

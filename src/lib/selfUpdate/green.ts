@@ -1,13 +1,18 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 /* An exact-tree, merged-PR check for unattended checkout updates. */
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { readBranchRequiredChecks, type RequiredCheck } from "@/lib/forge/requiredChecks";
 import { rollupLatestChecksByName } from "@/lib/forge/checkRollup";
+import {
+  CANDIDATE_ARTIFACT_WORKFLOW, expectedCandidateArtifactRepository, readCandidateArtifactEvidence,
+} from "@/runtime-host/candidateArtifactEvidence";
 import { runGit } from "./git";
 
-export type GreenVerdict = { state: "green" | "red" | "pending" | "checks-timeout" | "no-checks" | "no-pull-request" | "untested-tree" | "unknown" | "unavailable"; detail?: string; checks?: string[]; done?: number; total?: number; nextAt?: string; firstReadAt?: string };
+export type GreenVerdict = { state: "green" | "red" | "pending" | "checks-timeout" | "no-checks" | "no-pull-request" | "untested-tree" | "unknown" | "unavailable"; detail?: string; checks?: string[]; optionalCheckFailures?: string[]; done?: number; total?: number; nextAt?: string; firstReadAt?: string };
 export interface GreenPorts {
   fetch: typeof fetch;
   treeOf(repo: string, sha: string): Promise<string>;
+  containsArtifactWorkflow?(repo: string, sha: string): Promise<boolean>;
   now(): number;
 }
 const defaultPorts: GreenPorts = {
@@ -17,11 +22,15 @@ const defaultPorts: GreenPorts = {
     if (result.code !== 0) throw new Error("target tree is unreadable");
     return result.stdout.trim();
   },
+  async containsArtifactWorkflow(repo, sha) {
+    const result = await runGit(["ls-tree", sha, "--", CANDIDATE_ARTIFACT_WORKFLOW], repo);
+    if (result.code !== 0) throw new Error("could not read the target's artifact workflow");
+    return Boolean(result.stdout.trim());
+  },
   now: Date.now,
 };
 const TIMEOUT_MS = 15_000;
 const WAIT_MS = 90 * 60_000;
-type RequiredCheck = { name: string; appId: number | null };
 class GitHubReadError extends Error {
   constructor(message: string, readonly nextAt?: string) { super(message); }
 }
@@ -31,6 +40,24 @@ export class GreenReader {
   private readonly firstPending = new Map<string, number>();
   private readonly required = new Map<string, { at: number; checks: RequiredCheck[] }>();
   constructor(private readonly ports: GreenPorts = defaultPorts) {}
+
+  async readArtifact(remote: string, target: string, checkout: string): Promise<GreenVerdict> {
+    if (!/^[a-f0-9]{40}$/.test(target)) return { state: "unknown", detail: "artifact revision is not an exact commit" };
+    try {
+      const contains = this.ports.containsArtifactWorkflow ?? defaultPorts.containsArtifactWorkflow!;
+      const repository = await expectedCandidateArtifactRepository(remote, () => contains(checkout, target));
+      if (!repository) return { state: "green" };
+      const verdict = await readCandidateArtifactEvidence(repository, {
+        revision: target, tree: await this.ports.treeOf(checkout, target),
+      }, this.ports.fetch, { pendingLookup: false });
+      return verdict.state === "pass" ? { state: "green" } : {
+        state: verdict.state === "refused" ? "red" : verdict.state === "unavailable" ? "unknown" : "pending",
+        detail: verdict.detail, ...(verdict.retryAfter ? { nextAt: verdict.retryAfter } : {}),
+      };
+    } catch {
+      return { state: "unknown", detail: "artifact evidence could not be checked against the target tree" };
+    }
+  }
 
   private async page(url: string): Promise<{ body: unknown; next: string | null }> {
     const response = await this.ports.fetch(url, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -87,34 +114,20 @@ export class GreenReader {
     const key = `${repository}:${branch}`;
     const cached = this.required.get(key);
     if (!fresh && cached && this.ports.now() - cached.at < 30 * 60_000) return cached.checks;
-    const branchView = (await this.page(`https://api.github.com/repos/${repository}/branches/${encodeURIComponent(branch)}`)).body as { protected?: unknown; protection?: { required_status_checks?: { contexts?: unknown; checks?: unknown } } };
-    if (typeof branchView?.protected !== "boolean" || (branchView.protected && (!branchView.protection || typeof branchView.protection !== "object"))) {
-      throw new Error("GitHub returned an invalid branch protection response");
-    }
-    const contexts = branchView?.protection?.required_status_checks?.contexts;
-    const configured = branchView?.protection?.required_status_checks?.checks;
-    if (contexts !== undefined && (!Array.isArray(contexts) || !contexts.every((name) => typeof name === "string"))) {
-      throw new Error("GitHub returned invalid required checks");
-    }
-    if (configured !== undefined && (!Array.isArray(configured) || !configured.every((check) =>
-      check && typeof check === "object" && typeof check.context === "string"
-      && (check.app_id === null || Number.isInteger(check.app_id))))) {
-      throw new Error("GitHub returned invalid required check sources");
-    }
-    const checks = ((configured as { context: string; app_id: number | null }[] | undefined) ?? [])
-      .map(({ context, app_id }) => ({ name: context, appId: app_id === -1 ? null : app_id }));
-    for (const name of (contexts as string[] | undefined) ?? []) {
-      if (!checks.some((check) => check.name === name)) checks.push({ name, appId: null });
-    }
+    const checks = await readBranchRequiredChecks(repository, branch,
+      async path => (await this.page(`https://api.github.com/${path}`)).body,
+      path => this.list(`https://api.github.com/${path}`));
     this.required.set(key, { at: this.ports.now(), checks });
     return checks;
   }
   async read(remote: string, branch: string, target: string, checkout: string, firstReadAt?: string, fresh = false,
-    policy: "automatic" | "exact-deploy" = "automatic"): Promise<GreenVerdict> {
+    policy: "automatic" | "manual-update" | "exact-deploy" = "automatic"): Promise<GreenVerdict> {
     const repository = githubRepositoryOfRemote(remote);
     if (!repository) return { state: "unavailable" };
     const exactDeploy = policy === "exact-deploy";
-    const cacheKey = exactDeploy ? `${target}:exact-deploy` : target;
+    const manualUpdate = policy === "manual-update";
+    const requiredPolicy = exactDeploy || manualUpdate;
+    const cacheKey = requiredPolicy ? `${target}:${policy}` : target;
     const cached = this.final.get(cacheKey);
     if (cached && !fresh) return cached;
     const finish = (verdict: GreenVerdict) => {
@@ -199,7 +212,7 @@ export class GreenReader {
       });
       const checks = [
         ...[...runGroups].flatMap(([appId, entries]) => {
-          if (!exactDeploy) return rollupLatestChecksByName(entries).map(check => ({ ...check, kind: "run" as const, appId }));
+          if (!requiredPolicy) return rollupLatestChecksByName(entries).map(check => ({ ...check, kind: "run" as const, appId }));
           // A queued rerun has no started_at yet. REST ids still establish
           // which same-app run is newer; a missing timestamp cannot revive
           // the preceding run's failure.
@@ -211,31 +224,40 @@ export class GreenReader {
         }),
         ...rollupLatestChecksByName(latestStatuses).map((check) => ({ ...check, kind: "status" as const, appId: null })),
       ];
-      const requiredOnly = exactDeploy && required.length > 0;
+      const requiredOnly = requiredPolicy && required.length > 0;
       if (!checks.length) {
         if (runtimeGateRed) return finish({ state: "red", detail: "runtime-gate",
-          checks: [...new Set([...required.map(check => check.name), "runtime-gate"])].sort() });
+          checks: manualUpdate ? ["runtime-gate"] : [...new Set([...required.map(check => check.name), "runtime-gate"])].sort() });
         return requiredOnly ? { state: "pending", done: 0, total: required.length, checks: required.map(check => check.name).sort() }
           : finish({ state: "no-checks", checks: required.map(check => check.name).sort() });
       }
-      // Exact deployment follows the tracked branch's required checks on the
-      // requested commit. Automatic updates retain their merged-PR policy.
-      const relevant = requiredOnly ? checks.filter(check => required.some(({ name, appId }) => check.name === name
-        && (appId === null || (check.kind === "run" && check.appId === appId)))) : checks;
-      const red = relevant.find((check) => check.verdict === "red");
+      // Manual updates and exact deploys use the same branch protection. An
+      // exact deploy with an empty required set keeps every observed check in
+      // scope. A manual update gates on the required checks alone, so a branch
+      // that confirms none (a readable answer, never an unreadable one, which
+      // is "unknown" above) leaves nothing to gate on: every observed check is
+      // optional there, and a red one is the warning, not a refusal.
+      const isRequired = (check: (typeof checks)[number]) => required.some(({ name, appId }) => check.name === name
+        && (appId === null || (check.kind === "run" && check.appId === appId)));
+      const relevant = requiredOnly ? checks.filter(isRequired) : manualUpdate ? [] : checks;
+      const red = relevant.filter(check => check.verdict === "red").map(check => check.name);
       const notGreen = [...new Set([...relevant.filter(check => check.verdict !== "green").map(check => check.name),
         ...required.filter(({ name, appId }) => !checks.some(check => check.name === name && check.verdict === "green"
           && (appId === null || (check.kind === "run" && check.appId === appId)))).map(check => check.name)])].sort();
-      if (red || runtimeGateRed) return finish({ state: "red", detail: red?.name ?? "runtime-gate",
-        checks: [...new Set([...notGreen, ...(runtimeGateRed ? ["runtime-gate"] : []), ...(runtimeGatePending ? ["runtime-gate"] : [])])].sort() });
+      if (red.length || runtimeGateRed) return finish({ state: "red", detail: red[0] ?? "runtime-gate",
+        checks: [...new Set([...(manualUpdate ? red : notGreen), ...(runtimeGateRed || (!manualUpdate && runtimeGatePending) ? ["runtime-gate"] : [])])].sort() });
       const done = requiredOnly ? required.filter(({ name, appId }) => checks.some(check => check.name === name && check.verdict === "green"
         && (appId === null || (check.kind === "run" && check.appId === appId)))).length : relevant.filter(check => check.verdict === "green").length;
       const total = requiredOnly ? required.length : relevant.length;
       const missing = required.find(({ name, appId }) => !checks.some((check) => check.name === name && check.verdict === "green"
         && (appId === null || (check.kind === "run" && check.appId === appId))));
-      if (done === total && !missing && !runtimeGatePending) return finish({ state: "green", done, total });
+      if (done === total && !missing && !runtimeGatePending) {
+        const optionalCheckFailures = manualUpdate
+          ? [...new Set(checks.filter(check => check.verdict === "red" && !isRequired(check)).map(check => check.name))].sort() : [];
+        return finish({ state: "green", done, total, ...(optionalCheckFailures.length ? { optionalCheckFailures } : {}) });
+      }
       if (runtimeGatePending) return { state: "pending", done, total, detail: "runtime-gate", checks: [...new Set([...notGreen, "runtime-gate"])].sort() };
-      if (exactDeploy) return { state: "pending", done, total, detail: missing?.name, checks: notGreen };
+      if (requiredPolicy) return { state: "pending", done, total, detail: missing?.name, checks: notGreen };
       const persistedFirst = firstReadAt ? Date.parse(firstReadAt) : NaN;
       const first = this.firstPending.get(target) ?? (Number.isFinite(persistedFirst) ? persistedFirst : this.ports.now());
       this.firstPending.set(target, first);

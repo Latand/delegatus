@@ -44,13 +44,13 @@ run tells you where to look without republishing what it found.
 
 ## Commits from launched agents
 
-Delegatus sets the author and committer environment for every launched agent,
-including pipeline stages and plain spawns. User repositories use their
-configured Git user identity with Delegatus as a no-reply co-author. Missing or
-incomplete user configuration retains the Delegatus machine identity. This
-repository's checked-in publication configuration retains its machine identity
-and existing attribution policy. Git configuration stays untouched. See
-[Pipeline dependencies and commit identity](docs/design/pipeline-package-installs.md).
+Delegatus sets the Git author and committer for lane commits to the GitHub
+noreply address of the installation's active GitHub CLI account. Sign in with
+`gh auth login --hostname github.com` to enable commits. Settings → Privacy
+controls the Delegatus co-author trailer, which is on by default. Standalone
+tools such as the batch merger keep this repository's machine policy.
+Delegatus leaves Git configuration untouched.
+See [Pipeline dependencies and commit identity](docs/design/pipeline-package-installs.md).
 
 An agent must add a new commit on top of work authored by someone else. The
 launch environment installs Git hooks that refuse
@@ -96,7 +96,7 @@ the Deployer's `mode=release` stage can publish. A moved checkout requires revie
 
 Run `bun scripts/release-verify.ts --preflight --cut <cut-sha> --tag vX.Y.Z --pr <number>`.
 An open PR stops publication. Preflight refreshes `origin/main` and requires the
-merged commit to be an ancestor of main with the reviewed checkout's tree. It
+reviewed checkout to be at the PR's exact integrated commit on main. It
 checks release-only changes against the merge's first parent so inherited main
 changes do not block an older cut. Create the annotated tag on its explicit
 `tagCommit`, then use `git push origin refs/tags/vX.Y.Z`. The native stage guard
@@ -217,12 +217,12 @@ alias the operator defined with `gh alias set` is not expanded.
 - **The engine** (`src/lib/forge/autoMerge.ts`) merges through
   `AutoMergePorts.write`: `forgeAppWriter` for a declared repository,
   the plain `gh` runner for any other. A refusal blocks the merge with the
-  refusal as its reason. A branch that is only behind is updated by the
-  runner itself: a merge of the base tip under the machine identity, pushed
-  as a fast-forward with hooks skipped, gated by the required checks on that
+  refusal as its reason. When a branch is only behind, the runner merges the
+  base tip with the owner's GitHub noreply identity and pushes it as a
+  fast-forward with hooks skipped. The required checks run on the updated
   head. A conflicting branch refreshes through an owned pipeline that merges
-  the base locally under the enforced machine identity and publishes through
-  the gate; the runner never calls GitHub update-branch. The push that publishes a lane's branch
+  the base locally with the same owner identity and publishes through the gate.
+  The runner never calls GitHub update-branch. The push that publishes a lane's branch
   (`src/lib/pipelines/git.ts`) and the push and `gh pr create` that finish a
   workflow (`src/lib/workflows/provision.ts`) run with `engineForgeWriteEnv()`,
   the same push rewrite and the same `gh` and `git` shims.
@@ -275,62 +275,21 @@ shims are POSIX shell; on Windows a launched agent keeps the environment it had.
 The shipped Merger lands reviewed pull requests through the batch procedure a
 project's instruction files name. This repository's procedure is
 `scripts/merge-batch.ts`. Install frozen dependencies in the caller checkout,
-then use the script: build with the pairs, gate, then land. The script owns a
-temporary batch worktree and records its run in `$TMPDIR/merge-batch.json`;
-inspect that record and its report. The script runs every gate command one at
-a time; follow the assembled gate guidance for checks you run yourself, using
-the project's own commands. After the batch lands, run `resolve N` for each
-deferred PR, resolve its conflicts in the recorded worktree, stage only those
-resolutions and run `resolve N` again to gate and fast-forward its branch.
+then `build` with the reviewed PR pairs and run `land`. The script owns a
+temporary worktree and records the run in `$TMPDIR/merge-batch.json`.
+Landing requires the reviewed heads, their clean patches on current main and
+all required GitHub checks green on the published tip. The script scans the
+candidate and generated PR body for privacy before publishing.
 
-Full local validation belongs to the ordered PR numbers, exact reviewed heads
-and immutable stable patch-ids. A main-only move rebuilds those same patches,
-preserves the actual validated tuple and records the carried main, tip and time.
-Trusted candidate and PR-body privacy run before each publication; all required
-hosted checks must finish green on the newest tip under strict protection.
-Any membership change voids the validation: restart every gate, native test
-inventory, changed reviewed detector snapshots and fresh native-main baseline;
-carry no corpus, samples, pass list or detector selection into that validation.
-Rebuild the touched-path union from the candidate diff and every input PR's immutable
-reviewed patch base and head, including withheld, moved and deferred PRs. Use
-`touchedTests` to select changed tests and adjacent `.test.ts`/`.test.tsx` files
-from the actual merged candidate. Select reviewed test blobs only for files a
-candidate PR changed in its immutable `reviewBase..head`; all other selected
-files retain their native merged contents. Rediscover restored native files.
-A reviewed detector of a PR outside the candidate is skipped with a note.
-See [the batch procedure](docs/merge-batch.md) for changed-detector contract
-adaptation and corpus selection. Full browser campaigns are opt-in
-(`gate --browser`): each UI PR ran its own browser checks in review. Unrelated repository tests are
-outside this gate. Deduplicate identical file versions only within that
-validation.
+A required check failing on a member's reviewed head as well as the batch tip
+identifies that member. The script removes the culprit, rebuilds, and waits
+for required checks on the replacement tip. An unattributable red stops the
+pass. Use `gate --local` for optional local diagnostics, with `--browser` for
+full browser campaigns. See [the batch procedure](docs/merge-batch.md).
 
-Membership revalidation retains its three-round cap. Main-only refreshes spend
-the finite `land` polling budget, persisted across command restarts. An
-unattributable hosted red on a carried tip gets one full local attribution
-gate within the revalidation cap; a red on a locally validated tip still stops.
-Immediately before merging, the script rechecks paginated human reviews for
-each member and the batch PR. An outstanding member request returns that PR
-to its lane as a review culprit and fully gates the remainder. A human request
-on the batch PR prevents its merge; bot requests alone do not veto it.
-
-Failures, errors and between-test errors that a test file produces on native
-main are pre-existing and never stop the batch; a file main cannot complete is
-compared on the cases both sides completed. Candidate-only files and assertions
-have no baseline evidence. New failures need three subsequent file
-observations, including identities first seen during confirmation, within six
-total rounds. A passing observation permits intermittency; missing or skipped
-assertions provide no passing evidence. Removal probes preserve only the detector
-being judged: the native merged test or a reviewed test its PR actually changed,
-including any clean main-contract adaptation. All other files retain each
-removal subject's native contents, and each probe installs its own dependencies.
-This applies to single omissions, combined removals and the all-removed control.
-Clearing omissions name the culprit or integration: needs both. A case that
-passes on main and breaks on the candidate, a new between-test error included, drops only the PR
-whose removal clears it; the script rebuilds and lands the rest. Record
-attribution in an append-only log with its establishing tuple, failing
-identities, confirmations and removal evidence; retain and print it after every
-main refresh. A PR the batch landed is closed with a "Landed on main as <sha>
-through #B" comment.
+After the batch lands or becomes empty, run `resolve N` for each deferred PR.
+Stage the conflict resolution in the recorded worktree, then run `resolve N`
+again to check and fast-forward the original branch for independent review.
 
 ## Review exports
 
@@ -383,11 +342,30 @@ On Unix the sandbox lives under `/var/tmp`, including when a pipeline inherits
 a `TMPDIR` under the operator's scratch tree. Browser tests keep their rendered
 capture drivers and are not selected by the hook.
 
-Touched tests run the branch first, up to eight explicit head files at once, each
+Pre-push prints and applies a cap of four concurrent Bun test runners per
+invocation. Set `LLV_GATE_TEST_RUNNERS` to an integer from 1 to 4 to supply an
+explicit cap. The touched-test, Linux and native shared-contract comparators
+each reserve the hook's test slots while they run, including both sides of
+retries and confirmations.
+
+Touched tests run the branch first.
+Gate-harness and privacy files reserve up to three slots. A file's Bun test
+runner occupies one of those slots. Its nested comparator shares the rest
+across all comparison phases. Ordinary files can use unreserved slots.
+Live nested process fixtures run in direct checks and nightly CI. A one-slot
+hook uses report-based or in-process fixtures for those contracts when
+available. When Linux portable runners share their parent service, a selection
+containing gate-harness or privacy files uses one worker. Each file runs
 in its own owned process and isolated roots. A green branch skips the baseline
-entirely. For a red branch, only failing files run on the merge base, filtered
-to failing assertions; runner diagnostics need the whole file. Both kinds share
-one three-worker baseline pool, with the filter chosen per file.
+entirely. For a red branch, the comparator samples whole files on the merge
+base, using up to three of the available slots for the initial baseline sample.
+When a gate fixture needs a baseline sample, the baseline comparator must
+support descendant reservations before that fixture can start.
+
+For Cloud runs, the setup checkout's trusted comparator must support the
+requested runner cap. The Cloud command checks compatibility before starting
+admitted checks. Update the setup checkout and rerun environment setup if
+the compatibility check fails.
 
 The publisher and direct hook share `src/lib/pipelines/gateBudget.ts`.
 Changes to `src/lib/pipelines/engine.ts` and its `engine.*.ts` siblings,
@@ -578,6 +556,19 @@ settings take precedence. The slot locks live in
 `/var/tmp`, the files the installed `/var/tmp/llv-gate` uses, so both gates
 share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
 the head can start under sustained pressure, with two seconds between admissions.
+A prepared push gives its pre-push hook 180 seconds because the remote closes
+an idle SSH push after about 360 seconds.
+
+The Viewer sees the same lock inodes through its read-only `/var/tmp` bind.
+On a new host, provision the claim file and at least one slot and matching
+cap file from the writable host side using the configured `LLV_GATE_SLOTS`
+value. For the default cap of six, those files are
+`llv-heavy-gate.claim.lock`, `llv-heavy-gate.slot1.lock` and
+`llv-heavy-gate.slot1.cap6.lock`. Each additional pair gives the Viewer
+another slot to use. The hook reports an unavailable lock pool if it cannot
+use the claim file or any pair. Container checks use the image's Bun and the
+portable owned runner when a user systemd manager is unavailable.
+
 A test, a driver or any instance on a state directory of its own queues its
 stage starts in `<state>/cpu-gate`, never in the machine queue; a stage ticket
 nobody polls for a minute is passed over, and so is a command ticket whose
@@ -727,9 +718,7 @@ script also publishes its own batch branch and deferred resolutions after
 trusted privacy with hooks skipped, like the engine's base updates; publish
 integration branches through the script. A fetch failure uses
 the last `origin/main`; a missing merge base fails the push. The hook warns
-when main is ahead. Missing tesseract/ffmpeg/ffprobe defers named media paths to
-CI OCR. The two required privacy checks remain strict and unchanged; local
-hooks do not replace trusted CI enforcement. macOS and Windows CI keep scoped
+when main is ahead. The local hook and both required privacy checks inspect media metadata and provenance. macOS and Windows CI keep scoped
 jobs with timeouts, and Bun verification remains available by dispatch.
 Docker PR builds are limited to image inputs, push nothing, end at the
 45-minute job timeout, and are cancelled when superseded or closed. Merge-batch branches skip image verification. App changes verify

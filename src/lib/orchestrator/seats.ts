@@ -1,4 +1,7 @@
-import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { MEMBER_WORKSPACE_SET, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { existingTeamStore } from "@/lib/team/store";
+import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { TeamError } from "@/lib/team/members";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { reportHeaderName } from "@/lib/projects/settings";
@@ -219,6 +222,7 @@ function recordTerminalization(
     subsequent canonical reads see one active seat and the former one in the
     ordinary previous-seat history. */
 export function reconcileOrchestratorSeatSuccession(sourceInput: string, targetInput: string, revokedAt: string): boolean {
+  if (isLegatusProject(sourceInput.trim()) || isLegatusProject(targetInput.trim())) return false;
   return withAccountMutationLock(() => {
     /* Validate every strict migration field first, then retain fields such as
        provisional rollback custody that the strict retirement projection does
@@ -318,6 +322,19 @@ export function orchestratorSeatFor(project: string): {
     active: active ? cloneOrchestratorSeat(active) : null,
     pending: pending ? cloneOrchestratorSeat(pending) : null,
     history: history.map(cloneOrchestratorSeatTerminalization),
+  };
+}
+
+/** The transcript endpoint needs only the active slot, and its final race
+    check needs that slot again. Keep terminalized history out of both reads. */
+export function orchestratorSeatSlotFor(project: string): {
+  active: OrchestratorSeat | null;
+  pending: OrchestratorSeat | null;
+} {
+  const { active, pending } = orchestratorSeatIn(readSeatParts(["slots"]), project);
+  return {
+    active: active ? cloneOrchestratorSeat(active) : null,
+    pending: pending ? cloneOrchestratorSeat(pending) : null,
   };
 }
 
@@ -574,6 +591,7 @@ export type BeginSeatIntentResult =
 export type NotReplayedSeatIntent = { kind: "not_replayed" };
 
 export interface BeginSeatIntentInput {
+  assertOwner?: () => void;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   /** See `OrchestratorSeat.workspaceFromMessage`. */
   workspaceFromMessage?: boolean;
@@ -619,8 +637,14 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput & { repl
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent;
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent {
   return withAccountMutationLock(() => {
-    if (input.workspace && !workspacePrincipalAllows(input.workspace, input.project)) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    const store = input.workspace?.workspaceId === MEMBER_WORKSPACE_SET ? existingTeamStore() : null;
+    const memberLegatusDesignation = !!store && input.workspace?.workspaceId === MEMBER_WORKSPACE_SET && isLegatusProject(input.project)
+      && store.member(input.workspace.memberId)?.status === "active"
+      && workspaceScope(store, input.workspace.memberId).projectFilter.allowed.length > 0;
+    if (input.workspace && !memberLegatusDesignation && !workspacePrincipalAllows(input.workspace, input.project))
+      throw new TeamError("workspace_forbidden", "workspace access denied", 403);
     return mutateSeats<BeginSeatIntentResult | NotReplayedSeatIntent>((file) => {
+    input.assertOwner?.();
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
     if (active && active.intent.clientRequestId === input.clientRequestId) {
@@ -1065,6 +1089,8 @@ export function seatWorkspaceFromMessage(seat: Pick<OrchestratorSeat, "workspace
 export interface SeatWorkspaceBinding {
   workspace: OrchestratorSeat["workspace"];
   fromMessage: boolean;
+  /** Shared durable evidence for the current-seat authority resolver. */
+  authority: Pick<import("./authority").ManagerAuthoritySources, "activeSeats" | "revocations">;
 }
 
 // One map per process, keyed by the seat store's committed revision: peer
@@ -1078,9 +1104,11 @@ export function orchestratorWorkspacePrincipalsOrUnknown(): ReadonlyMap<string |
   const signature = orchestratorSeatStoreSignature();
   if (signature === null) { workspacePrincipalsCache = undefined; return null; }
   if (workspacePrincipalsCache?.signature === signature) return workspacePrincipalsCache.principals;
-  const read = readOrchestratorSeatStore(["slots"]);
-  const principals = read.file === null ? null : new Map(Object.values(read.file.seats).map(seat => [seat.conversationId,
-    { workspace: seat.workspace ? { ...seat.workspace } : undefined, fromMessage: seatWorkspaceFromMessage(seat) }]));
+  const read = readOrchestratorSeatStore(["slots", "revocations"]);
+  const records = Object.values(read.file?.seats ?? {});
+  const authority = { activeSeats: () => records, revocations: () => read.file?.revocations ?? [] };
+  const principals = read.file === null ? null : new Map(records.map(seat => [seat.conversationId,
+    { workspace: seat.workspace ? { ...seat.workspace } : undefined, fromMessage: seatWorkspaceFromMessage(seat), authority }]));
   workspacePrincipalsCache = principals === null || read.signature === null ? undefined : { signature: read.signature, principals };
   return principals;
 }

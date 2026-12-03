@@ -32,7 +32,7 @@ the named window must be strictly below the threshold. Stale or missing
 evidence leaves the condition unproven. Reading a condition makes no provider
 request. An agent pause without a condition, including a legacy pause, is due
 after 24 hours from `pausedAt` (or its last recorded movement). Operator pauses
-remain excluded. A reminder asks the seat to review or resume the lane; it
+remain excluded from this pause reminder. A reminder asks the seat to review or resume the lane; it
 does not resume anything itself. The existing deployment-settlement reminder
 still carries legacy seat pauses, while a recorded condition must be met.
 The delivered deployment wake records its cutoff so a pause instruction beyond
@@ -58,6 +58,13 @@ Regression coverage lives in `src/lib/monitor/seatTick.test.ts`,
 `src/lib/monitor/seatTickSources.test.ts` and
 `src/lib/pipelines/engine.pauseMetadata.test.ts`.
 
+
+A stopped lane is also raised again by the stuck-lane rule once it has stood
+more than 6 hours, then once a day, operator pauses included, with one summary of
+the lanes standing over 24 hours; see
+[Stuck lanes](board-maintainer.md#stuck-lanes). For a paused lane that row and
+this pause reminder share the 24-hour spacing, apart from a newly met resume
+condition.
 
 Waiting work is now reviewed separately in the reserved Tasks section, including
 blocked tasks and holds without an expiry. This preserves hold suppression for

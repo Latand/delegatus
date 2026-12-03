@@ -1,5 +1,7 @@
+import { StructuredAnswerError } from "./engineHost";
+import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
+import { CLAUDE_NATIVE_INPUT_LIMIT, supportsClaudeNativeDelivery, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -492,6 +494,8 @@ export interface ClaudeStreamBrokerHostOptions {
   systemPrompt?: string;
   permissionMode?: string;
   tools?: string[];
+  /** Durable guest owner grant. Viewer rechecks live authority on every send. */
+  ownerRelayHandoffOnly?: boolean;
   env?: NodeJS.ProcessEnv;
   /** Only the resolved provider account may forward its Anthropic endpoint. */
   providerAccount?: boolean;
@@ -556,6 +560,7 @@ const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
 /** Records the tree a stop read, and true only once it is durable (#2790). */
 export type TerminationCaptureListener = (root: number, tree: readonly ProcessIdentity[]) => boolean | Promise<boolean>;
+type ReleaseGuard = () => Promise<{ status: 403 | 409 | 500; error: string } | null>;
 
 export { claudeHostEndText };
 
@@ -954,6 +959,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly captureProcessTree: (root: number) => ProcessTreeCapture;
   private readonly terminationCaptureRetryMs: number;
   private terminationCapture: TerminationCaptureListener | null = null;
+  private releaseGuard: ReleaseGuard | null = null;
   private treeCaptured = false;
   private captureRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly childStartIdentity: string | null;
@@ -1097,7 +1103,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.protocolVersion = auth.version ?? null;
     // Batch admission is exact-version scoped. A contained zero-byte retry
     // can bind its writer later without enabling sends during a running turn.
-    this.nativeWriter = auth.version === "2.1.325" ? this.bindNativeWriter() : null;
+    this.nativeWriter = supportsClaudeNativeDelivery(auth.version) ? this.bindNativeWriter() : null;
     const nativeSetting = (options.env ?? process.env).LLV_CLAUDE_NATIVE_QUEUED_SEND;
     this.nativeAdmission = !!this.nativeWriter && !!this.deliveryLedger.recordNativeTerminal && !!this.deliveryLedger.recordNativeTurnBoundary
       && options.nativeQueuedSend !== false
@@ -1266,7 +1272,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--include-partial-messages", "--replay-user-messages",
       "--permission-prompt-tool", "stdio",
-      "--permission-mode", effectiveClaudePermissionMode(options),
+      "--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options),
       ...(options.restricted ? ["--restricted"] : []),
     ];
     const disallowedTools = [
@@ -1309,13 +1315,15 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
     const appended = [options.cleanMemory ? "" : options.appendSystemPrompt, telegram.unavailable ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
     if (appended) args.push("--append-system-prompt", appended);
-    if (options.tools) args.push("--tools", options.tools.join(","));
+    if (options.ownerRelayHandoffOnly) {
+      args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
+    } else if (options.tools) args.push("--tools", options.tools.join(","));
     let child: ChildProcessWithoutNullStreams;
     let initialDeliveries: ClaudeDeliveryState[];
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };
     try {
       initialDeliveries = options.deliveryLedger!.loadDurable
-        ? await options.deliveryLedger!.loadDurable(sessionId, auth.version === "2.1.325")
+        ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
@@ -1649,7 +1657,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (!this.nativeCurrent()) return { receipt: { outcome: "rejected", reason: "dead-host", refusal: "claude-native-broker/admission: writer-unavailable" } };
       if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction || this.backgroundTurn(this.activeTurnId)
-        || this.protocolVersion !== "2.1.325" && this.activeTurnId !== null
+        || !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null
         || this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2)
         || this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId)
         || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
@@ -1660,7 +1668,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           : this.manualCompaction ? "compaction-pending"
           : this.backgroundTurn(this.activeTurnId) ? "background-turn"
           : this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2) ? "input-window-full"
-          : this.protocolVersion !== "2.1.325" && this.activeTurnId !== null ? "protocol-window-contained"
+          : !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null ? "protocol-window-contained"
           : this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId) ? "foreign-turn"
           : "turn-fence-mismatch";
         return { receipt: this.nativeRefusal(entry, reason) };
@@ -2118,6 +2126,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (this.unavailable()) throw new Error("Claude stream host is unavailable");
     if (!this.attentions.has(attentionRef)) throw new Error("attention request is missing or already answered");
     const attention = this.attentions.get(attentionRef)!;
+    if (!this.agentStateLiveAttentions.has(attention)) throw new StructuredAnswerError("attention belongs to a previous host generation", "unavailable");
     const response = record(value);
     const answer = response?.behavior === "allow"
       ? { ...response, updatedInput: { ...(record(attention.input) ?? {}), ...(record(response.updatedInput) ?? {}) } }
@@ -2193,7 +2202,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** Resource cleanup may release only the exact child the operator's row
       authorized. The kernel identity is checked here and again inside the
       synchronous signal boundary. */
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, authorizeAsync?: ReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
@@ -2201,10 +2210,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       || this.childStartIdentity !== expected.startIdentity
       || this.processIdentity(pid) !== expected.startIdentity) return false;
     this.releaseFence = expected;
+    this.releaseGuard = authorizeAsync ?? null;
     try {
       await this.release();
       return true;
     } finally {
+      this.releaseGuard = null;
       if (this.releaseFence === expected) this.releaseFence = null;
     }
   }
@@ -2235,13 +2246,22 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private agentStateDeliveredNativePromptId: string | null | undefined;
   private readonly agentStateLiveAttentions = new WeakSet<object>();
 
+  agentControlState() {
+    const facts = hostControlFacts(this.identity.sessionId,
+      this.dead ? "dead" : this.released ? "unhosted" : "idle",
+      this.activeTurnId, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
+    const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
+    return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
+      endpoint: `stdio:${pid}` } : null };
+  }
+
+  agentAttentionRequest(id: string): object | undefined {
+    return this.attentions.get(id);
+  }
+
   private currentState(): HostState {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
-    const status: HostState["status"] = this.dead ? "dead"
-      : this.released ? "unhosted"
-      : this.attentions.size ? "attention"
-      : this.activeTurnId ? "active"
-      : "idle";
+    const { status, turnId } = this.agentControlState();
     return {
       status,
       sessionKey: this.identity.sessionId,
@@ -2253,7 +2273,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...(signalBoundaryOff(this.child) ? { signalBoundary: signalBoundaryOff(this.child) } : {}),
       eventCursor: this.cursor,
       protocolVersion: this.protocolVersion,
-      activeTurnRef: this.activeTurnId,
+      activeTurnRef: turnId,
       agentStateTurnStartedAt: this.agentStateTurnStartedAt,
       agentStateNativeTurnId: this.activeTurnId ? this.agentStateNativePromptId : null,
       agentStateAttention: { pending: [...this.attentions.keys()], unverified: this.agentStateMemory().attentionUnverified },
@@ -3068,6 +3088,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       return true;
     }
     if (this.terminationStarted || this.reaped) return true;
+    // Capture admission can await a durable registry writer. Recheck the
+    // caller's retirement authority after that boundary, immediately before
+    // closing stdin or signalling the native process.
+    if (this.releaseGuard && await this.releaseGuard()) return false;
     if (!this.releaseFenceHolds()) return false;
     this.clearCaptureRetry();
     let withdrawEof: (() => void) | undefined;

@@ -9,6 +9,7 @@ export interface PublishedRelayReference {
   messageKey: string;
   chatId: string;
   messageId: number;
+  senderId?: string;
   /** Absent on legacy mappings: it cannot prove a topic. */
   topicId?: number | null;
 }
@@ -27,6 +28,7 @@ function collection(create = false) {
       const row = raw as Partial<PublishedRelayReference> | null;
       return row && typeof row.key === "string" && typeof row.apiBase === "string" && typeof row.targetId === "string"
         && typeof row.messageKey === "string" && typeof row.chatId === "string" && Number.isSafeInteger(row.messageId)
+        && (row.senderId === undefined || typeof row.senderId === "string" && row.senderId.startsWith("clone:"))
         && (row.topicId === undefined || row.topicId === null || (Number.isSafeInteger(row.topicId) && row.topicId > 0)) ? row as PublishedRelayReference : null;
     } });
   stores.set(file, opened);
@@ -35,7 +37,7 @@ function collection(create = false) {
 
 /** The publish endpoint returns the opaque reference used in later claims.
  * Keep its Telegram receipt; never infer a reference from message text. */
-export function recordPublishedRelayReference(apiBase: string, route: string, method: string, outgoing: unknown, status: number, response: unknown): void {
+export function recordPublishedRelayReference(apiBase: string, route: string, method: string, outgoing: unknown, status: number, response: unknown, senderId?: string): void {
   const match = /^\/targets\/([^/]+)\/messages$/.exec(route);
   if (!match || method !== "POST" || status !== 200) return;
   const body = outgoing as { chat_id?: number; message_id?: number; message_thread_id?: number } | null;
@@ -47,8 +49,10 @@ export function recordPublishedRelayReference(apiBase: string, route: string, me
   const row = { key: key(apiBase, targetId, reply.message_key), apiBase, targetId, messageKey: reply.message_key, chatId: String(body.chat_id), messageId: body.message_id!, topicId: body.message_thread_id ?? null };
   collection(true)!.boundedPatch(2, tx => {
     const held = tx.get(row.key);
-    if (held && (held.chatId !== row.chatId || held.messageId !== row.messageId || (held.topicId !== undefined && held.topicId !== row.topicId))) throw new Error("relay publication reference conflict");
-    tx.put(row);
+    if (held && (held.chatId !== row.chatId || held.messageId !== row.messageId || (held.topicId !== undefined && held.topicId !== row.topicId)
+      || (held.senderId && senderId && held.senderId !== senderId))) throw new Error("relay publication reference conflict");
+    const sender = senderId ?? held?.senderId;
+    tx.put({ ...row, ...(sender ? { senderId: sender } : {}) });
   });
 }
 
@@ -59,8 +63,8 @@ export function publishedRelayReference(apiBase: string, targetId: string, messa
 /** Clone sends already have the partner's publication reference. Reuse the
  * same validator and conflict check without issuing a publish request. */
 export function recordSentRelayReference(apiBase: string, targetId: string,
-  sent: { messageKey: string; chatId: string; messageId: number; topicId: number | null }): void {
+  sent: { messageKey: string; chatId: string; messageId: number; topicId: number | null; senderId: string }): void {
   recordPublishedRelayReference(apiBase, `/targets/${encodeURIComponent(targetId)}/messages`, "POST",
     { chat_id: Number(sent.chatId), message_id: sent.messageId, ...(sent.topicId === null ? {} : { message_thread_id: sent.topicId }) },
-    200, { message_key: sent.messageKey, replayed: false });
+    200, { message_key: sent.messageKey, replayed: false }, sent.senderId);
 }

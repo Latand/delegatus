@@ -44,7 +44,7 @@ test.each(["write-boundary", "open-ack", "closed-merged", "hidden-merged", "clos
         mergeCommit: state === "MERGED" ? { oid: "f".repeat(40) } : null }); }
       if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
       if (args[1]?.includes("/reviews") || args[1]?.includes("/comments")) return "";
-      if (args[1]?.includes("/branches/")) return args[1].includes("/rules/") ? "[]" : '["ci"]';
+      if (args[1]?.includes("/branches/")) return args[1].includes("/rules/") ? "[]" : '[{"context":"ci","app_id":null}]';
       throw new Error(`unexpected read ${args.join(" ")}`);
     },
     write: async (_args, _repo, beforeDispatch) => {
@@ -63,7 +63,7 @@ test.each(["write-boundary", "open-ack", "closed-merged", "hidden-merged", "clos
   for (let n = 0; n < 10 && !writes; n++) { await sweepAutoMerge(ports); now += MERGE_SETTLE_MS + MERGE_POLL_MS; }
   if (kind === "head-changed" || kind === "review-changed") {
     expect(writes).toBe(0);
-    expect(f.current().merge).toMatchObject({ state: "blocked", reason: expect.stringContaining("result-review evidence") });
+    expect(f.current().merge).toMatchObject({ state: "cancelled", reason: "review evidence does not bind the published commit" });
     expect(f.current().merge?.effectUncertain).toBeUndefined();
     return;
   }

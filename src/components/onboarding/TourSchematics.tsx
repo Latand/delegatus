@@ -1,5 +1,5 @@
 /**
- * The tour's five pictures (#1876 slice 3, design §2.4 "Schematics"): inline
+ * The tour's pictures (#1876 slice 3, design §2.4 "Schematics"): inline
  * SVG on a 160 × 100 box, strokes in `currentColor` over `text-muted`, fills
  * from the app's own tokens, and no text inside, so nothing needs translating
  * and nothing can overflow. Decorative: the card's title and body carry the
@@ -35,26 +35,6 @@ export function BoardSchematic() {
       {card(62, 32)}
       {card(112, 16, "var(--color-success)")}
       {card(112, 32, "var(--color-success)")}
-    </Frame>
-  );
-}
-
-/** 2. The seat: one agent in the middle, the work around it, a message in
-    and a small "z" for sleep. */
-export function SeatSchematic() {
-  const corners: Array<[number, number, number, number]> = [[14, 12, 46, 22], [110, 12, 114, 22], [14, 76, 46, 78], [110, 76, 114, 78]];
-  return (
-    <Frame>
-      {corners.map(([x, y, tx, ty]) => (
-        <g key={`${x}-${y}`}>
-          <rect x={x} y={y} width={36} height={12} rx={2.5} fill="var(--color-card)" stroke="currentColor" strokeWidth={1} />
-          <path d={`M80 50 L${tx} ${ty}`} {...STROKE} strokeWidth={1} />
-        </g>
-      ))}
-      <circle cx={80} cy={50} r={14} fill="var(--color-accent)" />
-      <path d="M80 98 L80 68" {...STROKE} strokeDasharray="3 3" />
-      <path d="M76 72 L80 66 L84 72" {...STROKE} />
-      <path d="M92 26 h6 l-6 6 h6 M100 18 h4 l-4 4 h4 M105 12 h3 l-3 3 h3" {...STROKE} strokeWidth={1.2} />
     </Frame>
   );
 }

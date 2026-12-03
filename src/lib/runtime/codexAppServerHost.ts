@@ -1,4 +1,5 @@
 import { CODEX_GPT61_SOL_MODEL, modelForLaunch } from "@/lib/agent/models";
+import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -30,7 +31,7 @@ import { codexAnswerMatchesDispatch, codexRequestDigest, codexRequestIdentity, s
 import { normalizeCodexProtocolReceipt } from "./codexProtocolReceipt";
 import { assertCatalogOffersTier, codexTurnProfile } from "./codexTurnProfile";
 import { StringDecoder } from "node:string_decoder";
-import { NativeCodexQueue, NativeQueueProtocolRefusal } from "./nativeCodexQueue";
+import { NativeCodexQueue, NativeQueueNotSubmittedError, NativeQueueProtocolRefusal } from "./nativeCodexQueue";
 import { readCodexDeliveryHistory, findCodexHistoryDelivery, type CodexDeliveryHistoryResult } from "./codexHistoryReader";
 import type { NativeQueueHost } from "./nativeQueueExecutor";
 import type { NativeQueueRecord } from "./nativeQueueContracts";
@@ -38,7 +39,7 @@ import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "n
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import fs from "node:fs";
 import { recordedOwnerHeld } from "@/lib/recordedChecks/store";
-import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
+import { currentRecordedHostFenceExit, outsideRecordedHostFence, withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 
 import type { ProcessIdentity } from "@/lib/agent/registry";
 import { procBackend } from "@/lib/proc";
@@ -119,6 +120,11 @@ import {
   type VoicePersonaVariant,
   type VoiceSessionPersona,
 } from "./voicePersona";
+
+const OWNER_HANDOFF_DISABLED_FEATURES = {
+  shell_tool: false, shell_snapshot: false, unified_exec: false, unified_exec_tty: false,
+  experimental_use_unified_exec_tool: false, image_generation: false, computer_use: false,
+};
 
 type JsonObject = Record<string, unknown>;
 type PendingRpc = {
@@ -244,6 +250,8 @@ export interface CodexAppServerHostOptions {
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
   omitSkillsInstructions?: boolean;
+  /** The verified owner guest worker can only relay to its project seat. */
+  ownerRelayHandoffOnly?: boolean;
   /** Effective native-memory decision shared with the delivery ledger. */
   nativeMemoryEnabled?: boolean;
   developerInstructions?: string;
@@ -1501,6 +1509,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private resolveTermination: (() => void) | null = null;
   private failureCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private releasePromise: Promise<void> | null = null;
+  private releaseFenceExit?: () => Promise<void> | undefined;
   private releaseCleanup: (() => void) | null;
   private openingAuthority: (() => void) | undefined;
   private writerFence: (() => boolean) | null = null;
@@ -1648,6 +1657,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     catch (error) { options.releaseCleanup?.(); throw error; }
     const subagentFeatures = codexSubagentConfig(features, options.allowSubagents === true);
+    if (options.ownerRelayHandoffOnly) Object.assign(subagentFeatures, OWNER_HANDOFF_DISABLED_FEATURES);
     const granted = grantedPlugins(options.plugins);
     if (!options.allowSubagents) subagentFeatures.plugins = granted.length > 0;
     /* Clean launches and the installation's Delegatus choice disable native memory. */
@@ -1782,10 +1792,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       provisional.viewerMcpTransport = viewer?.enabled === true
         ? typeof viewer.command === "string" ? "stdio" : typeof viewer.url === "string" ? "http" : null
         : null;
-      config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy, options.env ?? process.env);
+      // A reconnected listener keeps its verified launch root across Viewer restarts.
+      config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
+        options.env ?? process.env, provisional.gateCheckRoot);
       const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
       if (questionPolicy) config.tools = questionPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
+      if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);
       const memoryConfig = memoryHook ? codexMemoryHookConfig(memoryHook) : null;
       config.hooks = { ...cleanup.hooks, ...memoryConfig,
         state: { ...cleanup.hooks.state, ...memoryConfig?.state } };
@@ -2092,10 +2105,16 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const queue = this.nativeQueue?.queue;
     const snapshot = queue?.read();
     const head = snapshot && !snapshot.stale ? snapshot.items?.[0] : null;
-    if (!queue || !head || this.engineStatus !== "idle" || this.activeTurnId || this.hasBlockingAttention()) return;
+    if (!queue || !head || !this.idleQueueRecoveryAllowed()) return;
     try {
-      await queue.start(head.id);
+      await queue.start(head.id, () => {
+        /* NativeCodexQueue invokes this synchronously in its final microtask,
+           immediately before calling the transport. Recheck facts that may
+           have changed since the observed head and idle snapshot. */
+        if (!this.idleQueueRecoveryAllowed()) throw new NativeQueueNotSubmittedError("thread/queue/start", queue.threadId);
+      });
     } catch (error) {
+      if (error instanceof NativeQueueNotSubmittedError) return;
       // Auto-dispatch may win after the snapshot. An authoritative refusal
       // needs a fresh observation of that race; other faults fail adoption.
       // An uncertain write is never retried.
@@ -2105,6 +2124,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       }
       throw error;
     }
+  }
+
+  private idleQueueRecoveryAllowed(): boolean {
+    const facts = this.agentControlState();
+    return facts.status === "idle" && facts.idle && facts.turnId === null && !this.hasBlockingAttention();
   }
 
   private async readDeliveryHistory(clientIds: string[], timeoutMs = this.requestTimeoutMs,
@@ -2255,8 +2279,26 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     return null;
   }
 
+  private readonly blockingAttentions = new Set<string>();
+
+  private setAttention(id: string, attention: PendingAttention): void {
+    this.attentions.set(id, attention);
+    if (attention.isBlocking === false) this.blockingAttentions.delete(id);
+    else this.blockingAttentions.add(id);
+  }
+
+  private deleteAttention(id: string): void {
+    this.attentions.delete(id);
+    this.blockingAttentions.delete(id);
+  }
+
+  private clearAttentions(): void {
+    this.attentions.clear();
+    this.blockingAttentions.clear();
+  }
+
   private hasBlockingAttention(): boolean {
-    return [...this.attentions.values()].some(attention => attention.isBlocking !== false);
+    return this.blockingAttentions.size > 0;
   }
 
   private prepareDelivery(normalized: ReturnType<typeof normalizeQueueEntry>): QueueEntry {
@@ -3672,8 +3714,21 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   agentStateMemory() {
     return { activeTurnRef: this.activeTurnId,
-      pendingAttention: [...this.attentions].filter(([, attention]) => attention.isBlocking !== false).map(([id]) => id),
+      pendingAttention: [...this.blockingAttentions],
       attentionUnverified: [...this.attentions.values()].some(attention => attention.isBlocking !== false && attention.origin === "restored"), eventCursor: this.cursor };
+  }
+
+  agentControlState() {
+    const facts = hostControlFacts(this.identity.threadId,
+      this.dead ? "dead" : this.released ? "unhosted" : this.engineStatus,
+      this.activeTurnId, this.hasBlockingAttention(), this.attentions.size > 0, [...this.activeFlags, ...(this.injectCapability === "supported" ? [NATIVE_INJECT_CAPABILITY] : []), ...(this.nativeQueue ? [NATIVE_QUEUE_CAPABILITY] : [])]);
+    const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
+    return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
+      endpoint: this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` } : null };
+  }
+
+  agentAttentionRequest(id: string): object | undefined {
+    return this.attentions.get(id);
   }
 
   private currentState(): HostState {
@@ -3681,11 +3736,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const processStartIdentity = pid && this.childProcessOwnership() === "owned"
       ? this.childStartIdentity
       : null;
-    const status: HostState["status"] = this.dead ? "dead"
-      : this.released ? "unhosted"
-      : this.hasBlockingAttention() ? "attention"
-      : this.activeTurnId ? "active"
-      : this.engineStatus;
+    const { status, turnId } = this.agentControlState();
     return {
       status,
       ...(this.viewerMcp ? { viewerMcp: structuredClone(this.viewerMcp) } : {}),
@@ -3698,7 +3749,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...(signalBoundaryOff(this.child) ? { signalBoundary: signalBoundaryOff(this.child) } : {}),
       eventCursor: this.cursor,
       protocolVersion: this.protocolVersion,
-      activeTurnRef: this.activeTurnId,
+      activeTurnRef: turnId,
       agentStateAttention: { pending: this.agentStateMemory().pendingAttention, unverified: this.agentStateMemory().attentionUnverified },
       pendingAttention: [...this.attentions].filter(([, attention]) => attention.params.tool !== gateCheckTool.name).map(([id]) => id),
       nativeQueueRevision: this.nativeQueueRevision,
@@ -3717,6 +3768,16 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       || !this.writerFenceAllowsActuation() || this.childProcessOwnership() !== "owned") return false;
     this.disconnectSocketConnection();
     return true;
+  }
+
+  /** A replacement can claim the same native listener. Relinquish this
+      connection locally because process termination belongs to its writer. */
+  detachAfterStartupCustodyLoss(): void {
+    if (!(this.child instanceof CodexSocketTransport) || this.releasing || this.released) return;
+    this.disconnectSocketConnection();
+    const cleanup = this.releaseCleanup;
+    this.releaseCleanup = null;
+    cleanup?.();
   }
 
   private disconnectSocketConnection(): void {
@@ -3775,10 +3836,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     this.nativeQueue?.queue.dispose();
     if (!this.releasePromise) {
+      this.releaseFenceExit = this.exitProcess ? currentRecordedHostFenceExit() : undefined;
       const attempt = this.releaseAndReap();
       this.releasePromise = attempt;
       void attempt.catch(() => {
-        if (this.releasePromise === attempt) this.releasePromise = null;
+        if (this.releasePromise === attempt) {
+          this.releasePromise = null;
+          this.releaseFenceExit = undefined;
+        }
       });
     }
     return this.releasePromise;
@@ -3886,7 +3951,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.released = true;
     this.releasing = false;
     this.activeTurnId = null;
-    this.attentions.clear();
+    this.clearAttentions();
     this.setSessionStatus("unhosted", []);
     if (this.ledgerFailed || !this.eventLedgerRestored) this.notifyStateListeners();
     this.closeSubscribers();
@@ -4105,7 +4170,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private restoreEvents(): number {
     const stored = this.storedEvents();
     const currentAttentions = new Map([...this.attentions].filter(([, attention]) => attention.origin === "current"));
-    this.attentions.clear();
+    this.clearAttentions();
     this.clearVoiceStreamTimers();
     this.voiceStreams.clear();
     this.pendingVoiceChunks.clear();
@@ -4183,10 +4248,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         if (event.status !== "completed") this.cancelledVoiceTurns.add(event.turnId);
       }
       if (event.kind === "attention") {
-        this.attentions.set(event.id, { rpcId: event.codexReceipt?.identity.requestId ?? "restored", method: event.method, origin: "restored", params: record(event.attention) ?? {}, receipt: event.codexReceipt, isBlocking: !event.codexReceipt?.gateWait && !isNonblockingCodexQuestion(event.method, event.attention) });
+        this.setAttention(event.id, { rpcId: event.codexReceipt?.identity.requestId ?? "restored", method: event.method, origin: "restored", params: record(event.attention) ?? {}, receipt: event.codexReceipt, isBlocking: !event.codexReceipt?.gateWait && !isNonblockingCodexQuestion(event.method, event.attention) });
       }
       if ((event.kind === "attention" || event.kind === "attention-resolved") && event.codexReceipt) this.callbackReceipts.set(event.id, event.codexReceipt);
-      if (event.kind === "attention-resolved") this.attentions.delete(event.id);
+      if (event.kind === "attention-resolved") this.deleteAttention(event.id);
       if (event.kind === "realtime-delivery-progress") {
         this.realtimeDeliveries.set(event.deliveryId, {
           digest: event.digest,
@@ -4213,7 +4278,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         }
       }
     }
-    for (const [id, attention] of currentAttentions) this.attentions.set(id, attention);
+    for (const [id, attention] of currentAttentions) this.setAttention(id, attention);
     boundMap(this.callbackReceipts, SETTLED_CALLBACK_RECEIPT_MEMORY, settledCallbackReceipt);
     boundMap(this.realtimeDeliveries, ACKNOWLEDGED_REALTIME_DELIVERY_MEMORY, delivery => delivery.acknowledged);
     this.eventLedgerRestored = true;
@@ -4851,7 +4916,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const attentionId = `item/tool/call:${String(id)}:${codexRequestDigest(identity)}`;
     const attention: PendingAttention = { rpcId: id, method: "item/tool/call", origin: "current", params, isBlocking: false,
       receipt: { identity, requestDigest, receivedAt: receivedAt ?? new Date().toISOString(), gateWait } };
-    this.attentions.set(attentionId, attention);
+    this.setAttention(attentionId, attention);
     this.persistAttention(attentionId, attention);
     if (!this.ledgerFailed) this.startGateCheck(attentionId, attention);
   }
@@ -4872,7 +4937,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       try {
         this.openingAuthority?.();
         decodeCodexServerRequest(this.protocol, id, attention.method, params);
-        if (!current() || this.gateCheckRequests.size > 1) throw new Error("gate wait does not belong to the current native turn or another wait is active");
+        if (!current()) throw new Error("gate wait does not belong to the current native turn");
         result = replayResult ?? await runGateCheckTool(params.arguments, this.gateCheckRoot,
           AbortSignal.any([this.gateCheckAbort.signal, waitAbort.signal]), attention.receipt?.gateWait?.runId);
       } catch (error) {
@@ -4904,7 +4969,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ? { ...attention.receipt, recovery: attention.receipt.recovery ?? recovery }
       : { ...attention.receipt, serverResolution: { at: new Date().toISOString(), outcome: "answered" } };
     attention.receipt = receipt;
-    this.attentions.delete(attentionId);
+    this.deleteAttention(attentionId);
     this.emit({ kind: "attention-resolved", id: attentionId, resolution: recovery ? "host-restarted" : "answered", codexReceipt: receipt });
     if (!this.ledgerFailed) this.rememberCallbackReceipt(attentionId, receipt);
   }
@@ -4980,7 +5045,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const attention: PendingAttention = { rpcId: id, method, origin: "current", params, isBlocking: !isNonblockingCodexQuestion(method, params), receipt: {
         identity, requestDigest, receivedAt: receivedAt ?? new Date().toISOString(), ...(protocolError ? { protocolError } : {}),
       } };
-      this.attentions.set(attentionId, attention);
+      this.setAttention(attentionId, attention);
       this.persistAttention(attentionId, attention);
       return;
     }
@@ -5102,7 +5167,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const previous = resolved[1].receipt;
       const resolution = previous?.dispatch ? "answered" : "server-resolved";
       const receipt: CodexRequestReceipt | undefined = previous ? { ...previous, serverResolution: { at: receivedAt ?? new Date().toISOString(), outcome: resolution } } : undefined;
-      this.attentions.delete(resolved[0]);
+      this.deleteAttention(resolved[0]);
       this.emit({ kind: "attention-resolved", id: resolved[0], resolution, ...(receipt ? { codexReceipt: receipt } : {}) });
       if (this.ledgerFailed) {
         if (answer) { clearTimeout(answer.timer); answer.reject(new StructuredAnswerError("Codex resolution could not be persisted; delivery is uncertain", "uncertain")); }
@@ -5284,7 +5349,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.rejectPendingDeliveries(error);
     this.rejectPendingCompactions(error);
     this.settleArmedTierCut("host-gone");
-    this.attentions.clear();
+    this.clearAttentions();
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
       request.reject(new Error(safeError(error)));
@@ -5306,7 +5371,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     this.rejectPendingAnswers(error);
     this.rejectPendingDeliveries(error);
     this.rejectPendingCompactions(error);
-    this.attentions.clear();
+    this.clearAttentions();
     for (const request of this.pending.values()) {
       clearTimeout(request.timer);
       request.reject(new Error(safeError(error)));
@@ -5318,7 +5383,19 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private startFailureCleanup(): void {
-    void this.release().catch(() => {
+    // Socket failure and child close can arrive outside the active release's
+    // async context. The admitted attempt owns every remaining signal. Keep
+    // the observer's checkpoint on the same side of the outer retirement.
+    const admitted = this.releasePromise;
+    const fenceExit = this.releaseFenceExit;
+    const releaseWithOwnTicket = () => outsideRecordedHostFence(() => this.release());
+    const cleanup = admitted && fenceExit
+      ? admitted.then(async () => {
+        await fenceExit();
+        await this.persistenceFlush?.();
+      }, releaseWithOwnTicket)
+      : releaseWithOwnTicket();
+    void cleanup.catch(() => {
       if (this.released || this.failureCleanupTimer) return;
       this.failureCleanupTimer = setTimeout(() => {
         this.failureCleanupTimer = null;

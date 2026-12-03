@@ -1,7 +1,10 @@
+import { runtimeControlFacts } from "@/lib/agentState/control";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateTimingChange } from "@/runtime-host/candidatePerformanceMetrics";
+import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
 import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
@@ -23,33 +26,45 @@ export interface RuntimeScope {
 export type RuntimeScopeString = `${RuntimeScopeKind}:${string}`;
 export type RuntimeScopeInput = RuntimeScope | RuntimeScopeString;
 
-export type RuntimeEngine = "codex" | "claude" | "copilot";
-export type RuntimeHostKind = "codex-app-server" | "claude-broker" | "copilot-acp" | "unhosted";
+export type RuntimeEngine = "codex" | "claude" | "copilot" | "antigravity";
+export type RuntimeHostKind = "codex-app-server" | "claude-broker" | "copilot-acp" | "antigravity-acp" | "unhosted";
 
 /** The structured host kind each engine runs under. */
-export function runtimeHostKindForEngine(engine: RuntimeEngine): Extract<RuntimeHostKind, "codex-app-server" | "claude-broker" | "copilot-acp"> {
-  return engine === "codex" ? "codex-app-server" : engine === "copilot" ? "copilot-acp" : "claude-broker";
+export function runtimeHostKindForEngine(
+  engine: RuntimeEngine,
+): Extract<RuntimeHostKind, "codex-app-server" | "claude-broker" | "copilot-acp" | "antigravity-acp"> {
+  if (engine === "codex") return "codex-app-server";
+  if (engine === "copilot") return "copilot-acp";
+  if (engine === "antigravity") return "antigravity-acp";
+  return "claude-broker";
 }
 
 /** Whether a host kind is a structured (pane-less) engine host. */
-export function isStructuredHostKind(kind: string | null | undefined): kind is "codex-app-server" | "claude-broker" | "copilot-acp" {
-  return kind === "codex-app-server" || kind === "claude-broker" || kind === "copilot-acp";
+export function isStructuredHostKind(
+  kind: string | null | undefined,
+): kind is "codex-app-server" | "claude-broker" | "copilot-acp" | "antigravity-acp" {
+  return kind === "codex-app-server" || kind === "claude-broker" || kind === "copilot-acp" || kind === "antigravity-acp";
 }
 
 /** The engine a structured host kind belongs to, or null for a non-structured one. */
 export function runtimeEngineForHostKind(kind: string | null | undefined): RuntimeEngine | null {
-  return kind === "codex-app-server" ? "codex" : kind === "copilot-acp" ? "copilot" : kind === "claude-broker" ? "claude" : null;
+  if (kind === "codex-app-server") return "codex";
+  if (kind === "copilot-acp") return "copilot";
+  if (kind === "antigravity-acp") return "antigravity";
+  if (kind === "claude-broker") return "claude";
+  return null;
 }
 
 /**
- * How a message for a running turn reaches this engine (docs/design/copilot-engine.md 3.4).
- * Codex steers into the turn. Copilot's ACP has no steer, so a steer is
- * delivered by interrupt-and-resend. Claude's broker declares neither and
- * refuses a steer.
+ * How a message for a running turn reaches this engine (docs/design/copilot-engine.md 3.4,
+ * docs/design/antigravity-engine.md 3.3).
+ * Codex steers into the turn. Copilot and Antigravity ACP have no documented steer,
+ * so a steer is delivered by interrupt-and-resend. Claude's broker declares neither
+ * and refuses a steer.
  */
 export function runtimeSteerCapability(engine: RuntimeEngine): { steer: boolean; steerMode?: "interrupt" } {
   if (engine === "codex") return { steer: true };
-  if (engine === "copilot") return { steer: false, steerMode: "interrupt" };
+  if (engine === "copilot" || engine === "antigravity") return { steer: false, steerMode: "interrupt" };
   return { steer: false };
 }
 export type RuntimeHostAxis = "registering" | "hosted" | "recovering" | "unhosted" | "conflict" | "dead";
@@ -159,7 +174,7 @@ export interface RuntimeEventInput {
       writer that decides from a reading, with no host of its own behind the
       event, names the reading here so a row a new owner has published since
       is left as that owner wrote it. */
-  expectedSessionRevision?: number;
+  expectedSessionRevision?: number | null;
   /** A delta folded from consecutive engine deltas names the text length of
       each one, oldest first; the last belongs to the sequence in its producer
       key and each earlier one to the sequence before. The journal keeps only
@@ -292,6 +307,8 @@ export interface RuntimeOperationReceipt {
   /** A send may already have reached the engine. Retained across requeues;
       the current reason only describes the latest wait or transition. */
   deliveryUnverified?: boolean;
+  /** Pending sends captured by the first kill admission, retained on replay. */
+  pendingSendIds?: string[];
   imageCount?: number;
   /** The per-turn runtime settings snapshot a send/steer was admitted with
       (issue #499): the durable audit record that the selected model/effort/fast
@@ -464,6 +481,8 @@ export interface RuntimeInterruptCommand extends RuntimeCommandBase {
 export interface RuntimeIdleKillFence {
   revision: number;
   writerClaim: string;
+  /** Explicitly fences the dead/unhosted registry fallback projection. */
+  releasedSession?: true;
 }
 
 /** Engine recovery authority for one provider-cut attempt. Requires an idle fence. */
@@ -480,20 +499,34 @@ export function runtimeIdleKillMatches(
   key: RuntimeKillCommand["sessionKey"],
   fence: RuntimeIdleKillFence,
 ): boolean {
-  return !!session && session.host === "hosted" && session.turn === "idle"
-    && session.activeTurnId === null && session.attentionIds.length === 0
-    && session.sessionKey.engine === key.engine && session.sessionKey.sessionId === key.sessionId
-    && session.revision === fence.revision && session.writerClaim === fence.writerClaim
-    && session.retirementBlocked !== true;
+  if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
+    || session.revision !== fence.revision || session.retirementBlocked === true) return false;
+  const control = runtimeControlFacts(session);
+  if (control.attentionPending) return false;
+  return fence.releasedSession === true
+    ? fence.writerClaim === "released-session" && session.writerClaim === null
+      && (session.host === "dead" || session.host === "unhosted") && control.turn === "unknown" && control.turnId === null
+    : session.host === "hosted" && control.idle && session.writerClaim === fence.writerClaim;
 }
 
 export interface RuntimeKillCommand extends RuntimeCommandBase {
   kind: "kill";
+  /** Viewer-derived cohort; the first admission owns it across retries. */
+  pendingSendIds?: string[];
+  /** Viewer admission snapshot for an explicit conversation stop. Older and
+      idle-only commands retain their single-generation fence. */
+  targets?: RuntimeKillTarget[];
   /** Authenticated control authorship; an automatic recovery is system custody. */
   origin?: MessageOrigin;
   onlyIfIdle?: RuntimeIdleKillFence;
   providerRecovery?: RuntimeProviderRecoveryRef;
   sessionKey: { engine: RuntimeEngine; sessionId: string };
+}
+
+export interface RuntimeKillTarget {
+  sessionId: string;
+  claimEpoch: number | null;
+  process: import("@/lib/processIdentity").ProcessIdentity | null;
 }
 
 export interface RuntimeReconfigureCommand extends RuntimeCommandBase {
@@ -559,8 +592,8 @@ export interface RuntimeControlCapability {
  * button that lies about the engine.
  */
 export function runtimeCompactCapability(engine: RuntimeEngine): RuntimeControlCapability {
-  if (engine === "copilot") {
-    return { control: "compact", engine, supported: false, reason: "the Copilot ACP host exposes no compact control" };
+  if (engine === "copilot" || engine === "antigravity") {
+    return { control: "compact", engine, supported: false, reason: `the ${engine === "antigravity" ? "Antigravity" : "Copilot"} ACP host exposes no compact control` };
   }
   return engine === "codex"
     ? { control: "compact", engine, supported: true, confirmation: "observed" }
@@ -665,6 +698,8 @@ export interface RuntimeWriterStatus {
 }
 
 export interface RuntimeSession {
+  /** Sticky dispatch evidence survives compaction of the turn event pair. */
+  nativeTurnSeen?: true;
   /** Unsettled native admissions, retained independently of events and display
       receipts. Only a matching terminal from the recorded writer clears one.
       Absence or null means the journal predates this custody checkpoint. */
@@ -795,6 +830,8 @@ export interface ViewerReleaseIdentity {
   revision: string;
   hotStateBackend?: "sqlite-v1";
   mcpRuntime?: ViewerMcpRuntimeIdentity;
+  /** The candidate was built under the per-artifact evidence protocol. */
+  artifactEvidence?: boolean;
 }
 
 /** What one refused probe read actually answered. `calls` says which read
@@ -960,6 +997,8 @@ export interface ViewerHealthReadiness {
 }
 
 export interface ViewerHealthEvidence {
+  /** Cold provisioning verified through the candidate's served bundle. */
+  provisioning?: { ok: boolean; workerEntry?: string; runtime?: string; readyFrame?: boolean };
   checkedAt: string;
   endpoint: string;
   processReady: boolean;
@@ -977,8 +1016,31 @@ export interface ViewerHealthEvidence {
   /** The candidate's registry and projection performance against retained
       history, measured before promotion (#2761). */
   performance?: CandidatePerformanceEvidence;
+  artifactPerformance?: { expected: false } | {
+    expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
+    scenarioVersion: number; producerRunId: number; notes?: CandidateTimingChange[];
+  };
+  localChecks?: {
+    readiness?: CandidateLocalCheck;
+    storage?: CandidateLocalCheck;
+    board?: CandidateLocalCheck | null;
+    timing?: CandidateRehearsalOutcome["timing"];
+    rollback?: CandidateLocalCheck;
+    handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
+    rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };
+  };
+  retry?: ViewerDeploymentRetry;
   ok: boolean;
   detail?: string;
+}
+
+export interface ViewerDeploymentRetry {
+  reason: "artifact-evidence" | "candidate-rehearsal";
+  after: string;
+}
+
+export class CandidateBuildRefusal extends Error {
+  constructor(message: string, readonly retry?: ViewerDeploymentRetry) { super(message); }
 }
 
 export interface ViewerDeploymentOwner {
@@ -986,7 +1048,34 @@ export interface ViewerDeploymentOwner {
   startIdentity: string | null;
 }
 
+/** Native checkout recovery is observed independently of release health. */
+export interface DeploymentWorkItem {
+  conversationId: string | null;
+  hostKey: string | null;
+  stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
+  owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
+  state: "recovered" | "owed" | "given_up";
+  reason: string;
+}
+
+export interface DeploymentWorkVerdict {
+  noRestart?: true;
+  state: "observing" | "recovered" | "needs_decision";
+  cutAt: string;
+  deadlineAt: string;
+  settledAt: string | null;
+  recovered: number;
+  owed: number;
+  givenUp: number;
+  inventoryError?: string;
+  /** A bounded sample, with unresolved identities first. */
+  items: DeploymentWorkItem[];
+  /** Relative to the installation state directory. */
+  inventory: string;
+}
+
 export interface ViewerDeploymentStatus {
+  protectedWork?: DeploymentWorkVerdict;
   /** Live adapter observation; does not authorize readiness or terminal state. */
   servingProgress?: string;
   /** Request keys that joined this deployment while it was already active. */
@@ -1008,6 +1097,8 @@ export interface ViewerDeploymentStatus {
   candidateLogError?: string;
   runtimeHostHandoff?: ViewerRuntimeHostHandoffEvidence;
   error: string | null;
+  retryReason?: ViewerDeploymentRetry["reason"];
+  retryAfter?: string;
   owner: ViewerDeploymentOwner;
   createdAt: string;
   updatedAt: string;
@@ -1023,6 +1114,10 @@ export class DeploymentAdmissionClosedError extends Error {
 export interface ViewerDeploymentRequest {
   /** Settle the original key without ever starting a deployment. */
   reconcileOnly?: boolean;
+  /** Resolve this SHA on the tracked branch, including full-length requests. */
+  trackedRevision?: string;
+  /** A deployer launch can admit only its granted immutable commit. */
+  approvedRevision?: string;
   revision?: string;
   /** A branch of the canonical repository (`refs/heads/<branch>`), resolved to
       its exact commit by the host adapter (#1033). Takes precedence over
@@ -1038,6 +1133,7 @@ export interface ViewerDeploymentListOptions {
 }
 
 export interface ViewerDeploymentSummary {
+  protectedWork?: DeploymentWorkVerdict;
   deploymentId: string;
   phase: ViewerDeploymentPhase;
   sha: string;
@@ -1107,6 +1203,7 @@ export function viewerDeploymentSummary(row: ViewerDeploymentStatus): ViewerDepl
   return { deploymentId: row.deploymentId, phase: row.phase, sha: row.revision, terminal: row.terminal,
     startedAt: row.createdAt ?? null, finishedAt: row.terminal ? row.updatedAt ?? null : null,
     error: compactViewerDeploymentError(row.error),
+    ...(row.protectedWork ? { protectedWork: row.protectedWork } : {}),
     ...(row.servingProgress ? { servingProgress: compactViewerDeploymentError(row.servingProgress)! } : {}) };
 }
 
@@ -1124,7 +1221,7 @@ export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 
@@ -1270,4 +1367,17 @@ export function assertRuntimeEvent(input: RuntimeEventInput): void {
 export interface RuntimeSessionRead {
   conversationId?: string;
   artifactPath?: string;
+}
+
+export const STARTUP_SESSION_VERSION_BATCH = 128;
+export type StartupRuntimeSession = Pick<RuntimeSession, "conversationId" | "host" | "turn" | "recentReceipts">;
+export type RuntimeStartupOperationCursor = { eventSeq: number; rowId: number };
+export interface RuntimeStartupSessionEvidence {
+  generation: string;
+  version: string;
+  effectsVersion: string;
+  sessions: (number | null)[];
+  evidence?: StartupRuntimeSession | null;
+  pendingOperations?: RuntimeOperationReceipt[];
+  pendingOperationsNext?: RuntimeStartupOperationCursor;
 }

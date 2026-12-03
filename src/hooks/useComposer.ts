@@ -6,7 +6,7 @@ import { useImageAttachments } from "@/components/imageAttachments";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { cardComposerCeiling, keyboardInset, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { cardComposerCeiling, keyboardInset, MOBILE_STAGED_STRIP_PX, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 /* Live VISIBLE viewport height, tracked the same way as `useIsMobile`
@@ -81,6 +81,12 @@ export interface UseComposerOptions {
       in the message, so it takes any file. A composer without that road refuses
       one by name instead of dropping it. */
   acceptFiles?: boolean;
+  /** The project a streamed upload is made for (the conversation's). */
+  uploadProject?: string;
+  /** An attachment held outside this hook's tray (the task composer's
+      upload-on-add store) is unfinished or failed: Send waits for it as it does
+      for the tray's own. */
+  blocked?: boolean;
   /** Whether an in-flight delivery locks the text field. Queue-first composers
       (issue #561) pass `false`: a submitted message is already in the durable
       queue, so the input must stay typable while it is delivered — there is no
@@ -105,6 +111,11 @@ export interface UseComposerOptions {
       accessory region — the phone's undelivered chip and own-message
       navigator (2026-10-11) — whose height comes off the field's ceiling. */
   innerRows?: number;
+  /** Whether the caller's phone box grows by the staged pictures' row
+      (`MOBILE_STAGED_STRIP_PX`) while any are staged. Then the transcript
+      gives that row up and the field keeps the height it had without them;
+      `stripRoom` is how much the box grows right now. */
+  stripGrowsBox?: boolean;
 }
 
 /**
@@ -115,7 +126,7 @@ export interface UseComposerOptions {
  * own delivery (`submit`) and its own surrounding chrome; everything below the
  * text lives in `ComposerBar`.
  */
-export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0 }: UseComposerOptions) {
+export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0, stripGrowsBox = false }: UseComposerOptions) {
   /* A remount mid-typing (column reshuffles, draft handovers) restores the
      draft from storage; the ref always holds the latest text so async
      dictation callbacks append to what the user typed meanwhile instead of
@@ -233,8 +244,19 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   const isMobile = useIsMobile(viewActive);
   const viewportH = useViewportHeight(viewActive);
   const layoutH = useLayoutViewportHeight(viewActive);
+  const attachments = useImageAttachments({
+    onError: (message) => setStatus({ kind: "err", text: message }),
+    onAdded: () => setStatus(null),
+    imageCapability,
+    acceptFiles,
+    uploadProject,
+  });
+
+  /* A caller whose phone box grows by the staged strip (`stripGrowsBox`) has
+     that row from the transcript, so it costs the field nothing in the box. */
+  const stripRoom = isMobile && stripGrowsBox && attachments.attachments.length > 0 ? MOBILE_STAGED_STRIP_PX : 0;
   const ceiling = isMobile
-    ? mobileComposerCeiling(viewportH, layoutH, accessorySurfaces, boxBudget, innerRows)
+    ? mobileComposerCeiling(viewportH, layoutH, accessorySurfaces, boxBudget, innerRows, stripRoom)
     : cardComposerCeiling(boxHeight, accessorySurfaces, boxBudget === null ? null : boxBudget - innerRows);
   /* On the phone the field stops at a whole line, so the top line of a long
      draft is never cut by the field's edge. */
@@ -247,13 +269,6 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       : 0;
     return wholeLineCeiling(ceiling, parseFloat(style.lineHeight), chrome);
   }, [isMobile, field, ceiling]);
-
-  const attachments = useImageAttachments({
-    onError: (message) => setStatus({ kind: "err", text: message }),
-    onAdded: () => setStatus(null),
-    imageCapability,
-    acceptFiles,
-  });
 
   const insertSpoken = (spoken: string) => {
     setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
@@ -300,6 +315,13 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     [viewActive, field, maxPx, dictation.liveText],
   );
 
+  /* The Send button and Enter read `canSend`; dictation and a surface's own
+     menu actions do not, so each asks this before it takes the draft: a send
+     with a slot unfinished or failed would leave without it. The reason is the
+     line already standing under the field. */
+  const attachmentsUnsent = () => attachments.attachmentsRef.current.some((slot) => slot.status !== "ready");
+  const submitDraft = (overrideText?: string) => (attachmentsUnsent() ? undefined : submit(overrideText));
+
   /* One-tap voice send: stop the recording in flight, wait for the transcript,
      append it to whatever is already typed, then hand off to submit — no
      second tap on a separate send button. A transcription failure leaves the
@@ -316,7 +338,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     stop: dictation.stop,
     currentText: () => textRef.current,
     setText,
-    submit,
+    submit: submitDraft,
   });
 
   const dictationRecording = dictation.phase === "rec";
@@ -325,7 +347,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   /* An attachment still decoding, or one that failed to read, blocks Send with a
      visible reason (issue #419): a send now would silently drop that image, so
      the composer waits for every slot to settle (or be removed/retried). */
-  const attachmentsBlocked = attachments.hasReading || attachments.hasError;
+  const attachmentsBlocked = blocked || attachments.hasReading || attachments.hasError;
   const canSend =
     !fieldsDisabled && !dictationBusy && !attachmentsBlocked
     && (dictationRecording || hasText || attachments.images.length > 0 || attachments.files.length > 0);
@@ -354,9 +376,11 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     voiceSending,
     dictation,
     attachments,
+    stripRoom,
     insertSpoken,
     stopAndSend,
-    submit,
+    submit: submitDraft,
+    attachmentsUnsent,
     dictationRecording,
     dictationBusy,
     fieldsDisabled,

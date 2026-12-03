@@ -3,11 +3,14 @@
 import { ChevronUp } from "lucide-react";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
+import { COMPOSER_FIELD_RESIZE_EVENT } from "@/lib/composerFocus";
 import { seatGrowth } from "@/lib/composerScroll";
-import { useLocale } from "@/lib/i18n";
+import { observeSeatGrowthInputs } from "./seatGrowthInputs";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import { seatRole } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
-import { OrchestratorPanel, type SeatSignal } from "@/components/orchestrator/OrchestratorPanel";
+import { OrchestratorPanel, type LegatusSeatSlots, type SeatSignal } from "@/components/orchestrator/OrchestratorPanel";
 import { onSeatTickPanelRequest } from "@/components/orchestrator/openSeatTick";
 import type { OrchestratorSeatRead } from "@/components/orchestrator/useOrchestratorSeat";
 
@@ -47,7 +50,7 @@ function seatRoom(section: HTMLElement | null): number {
  * so both edges move and the one under the pointer follows it. The width is
  * the project's, and a double-click puts the default back.
  */
-export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boardId, seatRead }: {
+export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boardId, seatRead, legatus }: {
   project: string;
   projectName: string;
   projectCwd?: string;
@@ -58,8 +61,10 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
   boardId: string;
   /** The board's read of this project's seat, shared so the page polls it once. */
   seatRead?: OrchestratorSeatRead | null;
+  /** The Legatus screen's seat: its title, the lines under its header and its cross-project column. */
+  legatus?: LegatusSeatSlots;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const seat = useKanbanSeat(project);
   /* The board's agent window, where the head's expand button opens the seat's conversation. */
   const openInWindow = useContext(AgentWindowOpener);
@@ -96,8 +101,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
      is not always the whole of it: a seat dragged to the grip's lower stop is
      too short for the transcript's minimum and the control strip alone, and
      the form cannot report more overflow than its own content, so the step
-     repeats until it changes nothing. It runs on every change inside the seat and before the frame is
-     painted, so the form is never drawn cut. The side seat is the full height
+     repeats until it changes nothing. Changes to the field, transcript or form rows can
+     change this budget. The side seat is the full height
      of the page and a folded one draws no conversation. */
   useLayoutEffect(() => {
     const section = sectionRef.current;
@@ -105,7 +110,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     let grown = 0;
     const step = () => {
       const conversation = section.querySelector<HTMLElement>("[data-orchestrator-conversation]");
-      const form = conversation?.querySelector<HTMLElement>("form");
+      const form = conversation?.querySelector<HTMLElement>(":scope > form");
       const transcript = conversation?.querySelector<HTMLElement>("[data-composer-yields]");
       let next = 0;
       if (form && transcript) {
@@ -130,14 +135,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
       for (let pass = 0; pass < SEAT_GROWTH_PASSES && step(); pass += 1);
     };
     measure();
-    /* A transcript that streams changes nothing here: its row is held at its
-       minimum whatever is in it, so its own mutations are not measured. */
-    const observer = new MutationObserver((records) => {
-      const transcript = section.querySelector("[data-composer-yields]");
-      if (transcript && records.every((record) => transcript.contains(record.target))) return;
-      measure();
-    });
-    observer.observe(section, { subtree: true, childList: true, attributes: true, attributeFilter: ["style"] });
+    const stopObserving = observeSeatGrowthInputs(section, measure);
+    section.addEventListener(COMPOSER_FIELD_RESIZE_EVENT, measure);
     window.addEventListener("resize", measure);
     /* The seat eases its height, so the commit that sets a new height is
        measured against the old one: what the form lacks at the grip's lower
@@ -145,7 +144,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
     const arrived = (event: TransitionEvent) => { if (event.target === section && event.propertyName === "height") measure(); };
     section.addEventListener("transitionend", arrived);
     return () => {
-      observer.disconnect();
+      stopObserving();
+      section.removeEventListener(COMPOSER_FIELD_RESIZE_EVENT, measure);
       window.removeEventListener("resize", measure);
       section.removeEventListener("transitionend", arrived);
       section.style.removeProperty("--seat-grow");
@@ -364,7 +364,8 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
         data-collapsed={seat.collapsed ? "1" : "0"}
         data-placement={seat.placement}
         data-role-host="seat"
-        data-role="orchestrator"
+        data-role={seatRole(project)}
+        {...(legatus ? { "data-legatus-seat": "" } : {})}
         {...(side || seat.collapsed ? {} : { "data-composer-grows": "" })}
         style={style}
       >
@@ -382,6 +383,7 @@ export function KanbanSeat({ project, projectName, projectCwd, files, tasks, boa
           files={files}
           seatTasks={tasks}
           {...(seatRead ? { seatRead } : {})}
+          {...(legatus ? { legatus } : {})}
         />
         {seat.collapsed ? null : side ? (
           <div

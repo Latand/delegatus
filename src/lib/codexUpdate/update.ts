@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FileTransactionBusyError, withFileTransaction } from "@/lib/state/fileTransaction";
-import { installedTarget, prepareSwitch, switchCli, updateDirectory, withCliSwitch } from "./installation";
+import { firstInstallLocationTaken, installedTarget, linkFirstInstall, prepareSwitch, switchCli, updateDirectory, withCliSwitch } from "./installation";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 
 export const CHECK_INTERVAL_MS = 24 * 60 * 60_000;
@@ -61,6 +61,41 @@ export function newer(candidate: string, installed: string): boolean {
   const a = candidate.split(".").map(Number), b = installed.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
   return false;
+}
+
+/** The install location already holds a command this updater did not put there. */
+export class CodexFirstInstallRefused extends Error {}
+export type CodexFirstInstallStage = "fetch" | "probe" | "link";
+
+/** The first install of the CLI on a machine that has none (docs/design/onboarding-v2.md §12.4). `updateCodex` begins
+ * from an installed binary, so this is the entry before it: the updater's own isolated install and compatibility
+ * probe of one reviewed version, then the executable link at `binary`. The link is the last step and the only shared
+ * write; a failure before it removes the prefix this attempt owns and leaves no command behind. */
+export async function installCodexFirst(binary: string, version: string, ports: Pick<UpdatePorts, "install" | "version" | "probe" | "prune">,
+  onStage: (stage: CodexFirstInstallStage) => void = () => {}): Promise<void> {
+  if (!path.isAbsolute(binary) || path.basename(binary) !== "codex") throw new CodexFirstInstallRefused("unknown install location");
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("invalid CLI version");
+  const directory = updateDirectory(binary);
+  // The folder the command lands in keeps the mode a user's own folder gets; only the updater's is private.
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  await withFileTransaction(path.join(directory, "job"), "Codex update already running", async () => {
+    if (firstInstallLocationTaken(binary)) throw new CodexFirstInstallRefused("a codex command already stands at the install location");
+    // No command is installed, so no prefix is in use: what an earlier attempt left is removed first.
+    await ports.prune?.([]);
+    try {
+      onStage("fetch");
+      const target = await ports.install(version, path.join(directory, "versions"));
+      if (await ports.version(target) !== version) throw new Error("version mismatch");
+      onStage("probe");
+      await ports.probe(version, target);
+      onStage("link");
+      await withCliSwitch(binary, () => linkFirstInstall(binary, target));
+    } catch (error) {
+      try { await ports.prune?.([]); } catch { /* The next attempt prunes again. */ }
+      throw error;
+    }
+  });
 }
 
 /** Durable daily budget, candidate and report outbox survive process replacement.

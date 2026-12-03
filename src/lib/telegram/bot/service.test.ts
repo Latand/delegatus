@@ -4,13 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
+import { Database } from "bun:sqlite";
 import { fileConfirmationReason } from "./fileConfirmationContract";
+import { officeParts, officeZip } from "./officeDocuments.fixture";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-telegram-bot-service-"));
 const OLD_STATE = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 
 const { TelegramBotError, TelegramBotService, productionTelegramBotDependencies, splitMessageText } = await import("./service");
+type TelegramBotDependencies = import("./service").TelegramBotDependencies;
 const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await import("./fakeTransport");
 const { createBotApiTransport, telegramBotTokenPath } = await import("./transport");
 const { statePath } = await import("@/lib/configDir");
@@ -45,9 +48,10 @@ function me(overrides: Record<string, unknown> = {}) {
   return ok({ id: BOT_ID, is_bot: true, first_name: "Report Bot", username: "report_test_bot", can_join_groups: true, can_read_all_group_messages: false, ...overrides });
 }
 
-function newService() {
+function newService(overrides: Partial<TelegramBotDependencies> = {}) {
   return new TelegramBotService({
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: (token) => {
       tokensSeen.push(token);
       return transport;
@@ -57,6 +61,7 @@ function newService() {
     sleep: async (ms) => { sleeps.push(ms); },
     conversationTitle: (id) => (id === "conversation_writer" ? "Weekly report writer" : null),
     documentEnvironment: () => ({ home: HOME, stateDir: process.env.LLV_STATE_DIR! }),
+    ...overrides,
   });
 }
 
@@ -126,6 +131,39 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   const serialized = JSON.stringify(status) + JSON.stringify(service.listChats());
   expect(serialized).not.toContain(TOKEN_TAIL);
   expect(serialized).not.toContain(String(BOT_ID));
+});
+
+test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
+  service = newService({ signInHook: () => "Sign-in refused" });
+  transport.script("getMe", me());
+  await service.connect(TOKEN);
+  await service.stopPoller();
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("getUpdates", ok([{
+    update_id: 1,
+    message: { message_id: 1, date: T0 + 1, chat: privateChat, from: SENDER, text: "/start fixture-code" },
+  }]));
+
+  const writer = new Database(statePath("telegram", "bot.sqlite"), { strict: true });
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  transport.handlers.sendMessage = () => {
+    writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+    releaseTimer = setTimeout(() => writer.exec("COMMIT"), 60);
+    return refused(429, "temporary refusal", { retryAfterSeconds: 1 });
+  };
+
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  try {
+    expect(await service.pollOnce(new AbortController().signal)).toEqual({ next: "continue", delayMs: 0 });
+    expect(beats).toBeGreaterThan(2);
+    expect(transport.callsOf("sendMessage")).toHaveLength(1);
+  } finally {
+    clearInterval(heartbeat);
+    if (releaseTimer) clearTimeout(releaseTimer);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
 });
 
 test("a webhook set elsewhere is never deleted: the bot connects, posts, and says reading is blocked", async () => {
@@ -371,6 +409,7 @@ test("a truncated HTTP success stays pending across a service restart", async ()
   let httpCalls = 0;
   const dependencies = {
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: () => createBotApiTransport(TOKEN, async (url) => {
       if (url.endsWith("/getChatMember")) return Response.json({ ok: true, result: { status: "administrator" } });
       httpCalls += 1;
@@ -458,6 +497,61 @@ const FORGE_TOKEN = ["gh", "p_", "Fx7".repeat(12)].join("");
 function sendDocument(document: unknown, extra: Record<string, unknown> = {}) {
   return service.sendDocument({ conversationId: "conversation_writer", clientRequestId: "doc", chat: "team-reports", document, ...extra });
 }
+
+test("Office imported parts and alternate displayed text stay behind confirmation", async () => {
+  await allowedTeam();
+  const fixtureText = FORGE_TOKEN;
+  const docx = (document: string, additions: Record<string, string> = {}) => officeZip({
+    ...officeParts("docx"), "word/document.xml": document, ...additions,
+  });
+  const wordDocument = (content: string, paragraphStyle = "", tableStyle = "") => `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${tableStyle
+    ? `<w:tbl><w:tblPr><w:tblStyle w:val="${tableStyle}"/></w:tblPr><w:tr><w:tc><w:p>${content}</w:p></w:tc></w:tr></w:tbl>`
+    : `<w:p>${paragraphStyle ? `<w:pPr><w:pStyle w:val="${paragraphStyle}"/></w:pPr>` : ""}${content}</w:p>`}</w:body></w:document>`;
+  const run = (text: string, properties = "") => `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ""}<w:t>${text}</w:t></w:r>`;
+  const fixtures: Array<[string, string, Buffer]> = [
+    ["rtf-import.docx", "docx", docx(wordDocument('<w:altChunk r:id="rIdA"/>'), {
+      "word/_rels/document.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.rtf"/></Relationships>',
+      "word/afchunk.rtf": `{\\rtf1\\ansi ${fixtureText.slice(0, 16)}\r\n${fixtureText.slice(16)}\\par}`,
+    })],
+    ["html-import.docx", "docx", docx(wordDocument('<w:altChunk r:id="rIdA"/>'), {
+      "word/_rels/document.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdA" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk" Target="afchunk.htm"/></Relationships>',
+      "word/afchunk.htm": `x${fixtureText.slice(0, 15)}<b></b>${fixtureText.slice(15)}`,
+    })],
+    ["paragraph-style.docx", "docx", docx(wordDocument(run(fixtureText.slice(0, 15), '<w:vanish w:val="0"/>') + run(".", '<w:rStyle w:val="Visible"/>') + run(fixtureText.slice(15), '<w:vanish w:val="0"/>'), "HiddenParagraph"), {
+      "word/styles.xml": '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="HiddenParagraph"><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type="character" w:styleId="Visible"><w:rPr><w:vanish w:val="0"/></w:rPr></w:style></w:styles>',
+      "word/_rels/document.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    })],
+    ["table-style.docx", "docx", docx(wordDocument(run(fixtureText.slice(0, 15), '<w:vanish w:val="0"/>') + run(".", '<w:rStyle w:val="Visible"/>') + run(fixtureText.slice(15), '<w:vanish w:val="0"/>'), "", "Grid"), {
+      "word/styles.xml": '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="table" w:styleId="Grid"><w:tblStylePr w:type="wholeTable"><w:rPr><w:vanish/></w:rPr></w:tblStylePr></w:style><w:style w:type="character" w:styleId="Visible"><w:rPr><w:vanish w:val="0"/></w:rPr></w:style></w:styles>',
+      "word/_rels/document.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    })],
+    ["tracked-format.docx", "docx", docx(wordDocument(run(fixtureText.slice(0, 15), '<w:vanish w:val="0"/>') + run(".", '<w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange>') + run(fixtureText.slice(15), '<w:vanish w:val="0"/>')))],
+  ];
+  const xlsxEntries = officeParts("xlsx");
+  const xlsx = (sheet: string, extraStyles = "", forceRecalc = false) => officeZip({
+    ...xlsxEntries,
+    "xl/workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>${forceRecalc ? '<calcPr fullCalcOnLoad="1"/>' : ""}</workbook>`,
+    "xl/worksheets/sheet1.xml": sheet,
+    "xl/styles.xml": extraStyles || '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    "xl/_rels/workbook.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+  });
+  fixtures.push(
+    ["format-literal.xlsx", "xlsx", xlsx(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" s="1"><v>1</v></c></row></sheetData></worksheet>`, `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="${fixtureText.split("").join("\\")}"/></numFmts><cellXfs count="2"><xf/><xf numFmtId="164"/></cellXfs></styleSheet>`)],
+    ["formula-literal.xlsx", "xlsx", xlsx(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1"><f>\"${fixtureText.slice(0, 15)}\"&amp;\"${fixtureText.slice(15)}\"</f></c></row></sheetData></worksheet>`)],
+    ["forced-recalc.xlsx", "xlsx", xlsx(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" t="inlineStr"><is><t>${fixtureText.slice(0, 15)}</t></is></c><c r="B1" t="inlineStr"><is><t>${fixtureText.slice(15)}</t></is></c><c r="C1"><f>CONCAT(A1,B1)</f></c></row></sheetData></worksheet>`, "", true)],
+  );
+  for (const [name, extension, bytes] of fixtures) {
+    const file = documentFile(path.join(HANDOFF, name), bytes);
+    const error = await refusal(() => sendDocument({ path: file }, { clientRequestId: name }));
+    expect([name, error.code]).toEqual([name, extension === "docx" && name.includes("import") ? "document_invalid" : "document_secret"]);
+  }
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+
+  const neutral = documentFile(path.join(HANDOFF, "neutral.xlsx"), officeZip(officeParts("xlsx")));
+  transport.script("sendDocument", ok({ message_id: 199, date: T0 + 100 }));
+  expect(await sendDocument({ path: neutral }, { clientRequestId: "neutral-office" })).toMatchObject({ messageIds: [199] });
+  expect(transport.callsOf("sendDocument")).toHaveLength(1);
+});
 
 test("a document receipt has its own namespace: the same key under text, photo and document posts three times", async () => {
   await allowedTeam();
@@ -996,15 +1090,18 @@ test("a connection that fails during a send is uncertain too: it may have been p
   expect(again.code).toBe("send_uncertain");
   expect(transport.callsOf("sendMessage")).toHaveLength(1);
 
-  /* A later part cut the same way reports the parts that did go out and
-     says the rest may or may not have. */
+  /* A later part cut keeps the known prefix and fences the original key. */
   let id = 80;
   let calls = 0;
   transport.handlers.sendMessage = () => (calls++ === 0 ? ok({ message_id: id++, date: T0 }) : unreachable("network_failed"));
   const partial = await refusal(() => service.send({ conversationId: "conversation_writer", clientRequestId: "req-cut-2", chat: "team-reports", text: `${"x".repeat(3000)}\n\n${"y".repeat(3000)}` }));
-  expect(partial.code).toBe("send_partial");
+  expect(partial.code).toBe("send_uncertain");
   expect(partial.extra.sentMessageIds).toEqual([80]);
-  expect(partial.message).toContain("may or may not have been posted");
+  expect(partial.message).toContain("same clientRequestId");
+  expect(Reflect.get(service, "storeCache")?.sendRow("text:conversation_writer", "req-cut-2"))
+    .toMatchObject({ state: "pending", messageIds: [80] });
+  await refusal(() => service.send({ conversationId: "conversation_writer", clientRequestId: "req-cut-2", chat: "team-reports", text: "retry" }));
+  expect(calls).toBe(2);
 });
 
 test("long plain text is split into at most four parts; only the first replies; html is never split", async () => {
@@ -1111,6 +1208,7 @@ test("privacy turned off after the bot joined a group asks for a re-add until th
   transport.script("getMe", me({ can_read_all_group_messages: true }));
   const later = new TelegramBotService({
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: () => transport,
     now: () => new Date(NOW.getTime() + 60_000),
     sleep: async () => {},
@@ -1352,4 +1450,113 @@ test("a hidden undecodable photo keeps its hard refusal and offers no confirmati
   expect(error.message).toContain("decodable");
   expect(error.extra.confirmation).toBeUndefined();
   expect(transport.callsOf("sendPhoto")).toHaveLength(0);
+});
+
+test("plain text sends only link entities, using UTF-16 offsets after astral characters", async () => {
+  await allowedTeam();
+  const url = "https://example.org/a_(b)";
+  const input = { chat: "team-reports", conversationId: null, clientRequestId: "linked-text",
+    text: `😀𐐷 [Person](tg://user?id=123) & [site](${url}) **literal**` };
+  transport.script("sendMessage", ok({ message_id: 81, date: T0 }));
+  await service.send(input);
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: "😀𐐷 Person & site **literal**",
+    entities: [{ type: "text_mention", offset: 5, length: 6, user: { id: 123 } },
+      { type: "text_link", offset: 14, length: 4, url }] });
+  expect(await service.send(input)).toMatchObject({ messageIds: [81], alreadySent: true });
+  expect(transport.callsOf("sendMessage")).toHaveLength(1);
+});
+
+test("plain text keeps code and unsupported targets literal and shows the name for an invalid mention", async () => {
+  await allowedTeam();
+  const example = "[example](https://example.org)";
+  const literal = [
+    "array[index] [incomplete](here", `\`${example}\` \\${example}`, "~~~", example, "~~~",
+    "see [step 1](note: do this) now", String.raw`file [cfg](C:\config\cfg.ini)`, "arr[i](x:y) call",
+    "[docs](mailto:info@example.org)", '[x](https://example.org "title")', "[web](https://)", "[unsupported](file:///example)",
+  ].join("\n");
+  transport.script("sendMessage", ok({ message_id: 82, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "literal",
+    text: `${literal}\n[person](tg://user?id=x)` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text: `${literal}\nperson` });
+});
+
+test("plain sends keep invalid web authorities visible and link an IPv6 destination", async () => {
+  await allowedTeam();
+  const literal = "[app](http://localhost:3000) ok [wiki](https://intranet/) [bad](https://bad{host}.example)";
+  const url = "https://[::1]:3000/app";
+  transport.script("sendMessage", ok({ message_id: 83, date: T0 }));
+  const result = await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-authority",
+    text: `${literal} [app](${url})` });
+  expect(result).toMatchObject({ messageIds: [83] });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{
+    chat_id: TEAM.id, text: `${literal} app`, entities: [{ type: "text_link", offset: literal.length + 1, length: 3, url }],
+  }]);
+});
+
+test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
+  await allowedTeam();
+  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
+  const sameHost = "https://example.org/x";
+  const url = "https://example.org";
+  const text = `${literal} ${sameHost} site 1`;
+  transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
+    text: `${literal} [${sameHost}](${url}/y) [site](${url}) [1](${url})` });
+  expect(transport.callsOf("sendMessage")[0]!.params).toEqual({ chat_id: TEAM.id, text, entities: [
+    { type: "text_link", offset: literal.length + 1, length: sameHost.length, url: `${url}/y` },
+    { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
+    { type: "text_link", offset: text.length - 1, length: 1, url },
+  ] });
+});
+
+test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {
+  await allowedTeam();
+  transport.script("sendMessage", ok({ message_id: 71, date: T0 }), ok({ message_id: 72, date: T0 }));
+  const prefix = "x".repeat(4093);
+  const url = "http://example.org";
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "split-link",
+    text: `${prefix}[😀site](${url}) [P](tg://user?id=7)` });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([
+    { chat_id: TEAM.id, text: prefix },
+    { chat_id: TEAM.id, text: "😀site P", entities: [{ type: "text_link", offset: 0, length: 6, url },
+      { type: "text_mention", offset: 7, length: 1, user: { id: 7 } }] },
+  ]);
+  expect(splitMessageText("z".repeat(4095) + "😀!", "plain")).toEqual(["z".repeat(4095), "😀!"]);
+});
+
+test("a rejected mention leaves its name and the other link, and a lost reply never resends", async () => {
+  await allowedTeam();
+  const url = "https://example.org";
+  const input = { chat: "team-reports", conversationId: null, clientRequestId: "mention-refusal",
+    text: `[Person](tg://user?id=123) [site](${url})` };
+  transport.script("sendMessage", refused(400, "Bad Request: USER_ID_INVALID"), ok({ message_id: 90, date: T0 }));
+  expect(await service.send(input)).toMatchObject({ messageIds: [90] });
+  expect(transport.callsOf("sendMessage")[1]!.params).toEqual({ chat_id: TEAM.id, text: "Person site",
+    entities: [{ type: "text_link", offset: 7, length: 4, url }] });
+  transport.script("sendMessage", unreachable("timed_out"));
+  const lost = { ...input, clientRequestId: "mention-lost" };
+  for (let attempt = 0; attempt < 2; attempt++)
+    await expect(service.send(lost)).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(transport.callsOf("sendMessage")).toHaveLength(3);
+});
+
+test("documents, photos and each album item carry native caption entities", async () => {
+  await allowedTeam();
+  const common = { conversationId: null, chat: "team-reports" };
+  const path = await validImage("caption.png", "png");
+  const mention = { path, caption: "[Person](tg://user?id=7)" };
+  const link = { path, caption: "[site](https://example.org)" };
+  const personCaption = { caption: "Person", caption_entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 7 } }] };
+  const siteCaption = { caption: "site", caption_entities: [{ type: "text_link", offset: 0, length: 4, url: "https://example.org" }] };
+  transport.script("sendPhoto", ok({ message_id: 81, date: T0 }));
+  transport.script("sendDocument", ok({ message_id: 82, date: T0 }));
+  transport.script("sendMediaGroup", ok([{ message_id: 83, date: T0 }, { message_id: 84, date: T0 }]));
+  await service.sendMedia({ ...common, clientRequestId: "photo-caption", images: [mention] });
+  await service.sendDocument({ ...common, clientRequestId: "doc-caption", document: link });
+  await service.sendMedia({ ...common, clientRequestId: "album-caption", images: [link, mention] });
+  expect(transport.callsOf("sendPhoto")[0]!.params).toMatchObject(personCaption);
+  expect(transport.callsOf("sendDocument")[0]!.params).toMatchObject(siteCaption);
+  expect(JSON.parse(String(transport.callsOf("sendMediaGroup")[0]!.params.media))).toEqual([
+    { type: "photo", media: "attach://photo0", ...siteCaption }, { type: "photo", media: "attach://photo1", ...personCaption },
+  ]);
 });

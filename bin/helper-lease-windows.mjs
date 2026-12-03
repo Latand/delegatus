@@ -22,12 +22,15 @@ public static class HelperJob {
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, [Out] byte[] info, uint length, out uint returned);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
   static void Require(bool success) { if (!success) throw new Win32Exception(Marshal.GetLastWin32Error()); }
-  public static long Install(Process guardian) {
+  public static long Install(Process guardian, string name) {
     // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on supported 64-bit Windows.
     if (IntPtr.Size != 8) throw new PlatformNotSupportedException();
-    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    if (String.IsNullOrEmpty(name)) name = null;
+    IntPtr job = CreateJobObject(IntPtr.Zero, name);
+    int error = Marshal.GetLastWin32Error();
     Require(job != IntPtr.Zero);
     try {
+      if (name != null && error == 183) return 0; // ERROR_ALREADY_EXISTS: the prior job still owns the slot.
       byte[] limits = new byte[144];
       BitConverter.GetBytes((uint)0x2000).CopyTo(limits, 16); // KILL_ON_JOB_CLOSE
       Require(SetInformationJobObject(job, 9, limits, (uint)limits.Length));
@@ -85,10 +88,18 @@ public static class HelperJob {
   }
 }
 '@
+
 `;
 
-/** @param {(command: string, args: string[], options: import("node:child_process").SpawnSyncOptionsWithStringEncoding) => import("node:child_process").SpawnSyncReturns<string>} [run] */
-export function windowsJobSetup(run = spawnSync) {
+export class WindowsJobBusy extends Error {}
+
+/**
+ * @param {(command: string, args: string[], options: import("node:child_process").SpawnSyncOptionsWithStringEncoding) => import("node:child_process").SpawnSyncReturns<string>} [run]
+ * @param {string} [sweepKey] Hash of the sweep worker's state directory.
+ */
+export function windowsJobSetup(run = spawnSync, sweepKey) {
+  if (sweepKey !== undefined && !/^[a-f0-9]{64}$/.test(sweepKey)) throw new Error("invalid Windows sweep slot key");
+  const name = sweepKey === undefined ? "$null" : `'Global\\DelegatusSweep-${sweepKey}'`;
   const script = `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; ${windowsJobNative}
     $guardian=$null;
     try {
@@ -96,7 +107,8 @@ export function windowsJobSetup(run = spawnSync) {
       $caller=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID) -Property ParentProcessId;
       if ($guardian.HasExited -or $caller.ParentProcessId -ne $guardian.Id) { exit 1 }
       $start=$guardian.StartTime.ToFileTimeUtc();
-      $handle=[HelperJob]::Install($guardian);
+      $handle=[HelperJob]::Install($guardian, ${name});
+      if ($handle -eq 0) { exit 75 }
       [Console]::Out.Write($handle.ToString() + ':' + $start.ToString()); exit 0
     } catch { exit 1 } finally { if ($guardian) { $guardian.Dispose() } }`;
   const result = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
@@ -105,6 +117,7 @@ export function windowsJobSetup(run = spawnSync) {
     // allowing 15 seconds within the query lane's 30-second request deadline.
     { encoding: "utf8", windowsHide: true, timeout: 15_000 });
   const match = /^([1-9][0-9]*):([0-9]{18,19})$/.exec(result.stdout?.trim() ?? "");
+  if (result.status === 75) throw new WindowsJobBusy("Windows sweep slot is busy");
   if (result.status !== 0 || !match) {
     throw new Error("helper lease could not establish Windows job ownership");
   }

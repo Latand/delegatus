@@ -20,8 +20,9 @@ activity, retention and preservation proofs. Candidate caching supplies no remov
 authority. Protected roots and dry-run removals retain their pass scheduling clock
 without recreating deferred rows during later slices.
 
-A separate leased helper owns pressure observations. Polls coalesce and retain the
-existing observation TTL and deadline. A full pass that actually freed zero bytes
+The one sweep helper also reads disk pressure; a reading asked for during a walk
+answers from the last one ([background maintenance](../design/background-maintenance.md)).
+Polls coalesce and retain the existing observation TTL and deadline. A full pass that actually freed zero bytes
 holds pressure requests until the normal interval, including after a scheduler
 restart. Pressure cannot advance a continuation or repeatedly replace an already
 advanced timer.

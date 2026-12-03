@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { hasActiveGateSandbox } from "./gateSandboxRecords";
 import { createHookFixture } from "./local-gate.fixture";
 import { isolatedEnvironment } from "./local-gate";
 
@@ -103,3 +104,95 @@ test("an explicitly retained sandbox survives outer owned-runner cleanup", async
   roots.push(sandbox);
   expect(fs.readFileSync(path.join(sandbox, "input.txt"), "utf8")).toBe("held for an unconfirmed consumer");
 }, 30_000);
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+  "the owned runner removes an abandoned sealed cache without changing its linked targets", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gate-sandbox-sealed-"));
+    roots.push(directory);
+    const env = isolatedEnvironment(directory, process.env);
+    delete env.LLV_GATE_SANDBOX_RECORD;
+    const outside = path.join(directory, "unowned");
+    fs.mkdirSync(outside);
+    const keeper = path.join(outside, "keep");
+    fs.writeFileSync(keeper, "retain", { mode: 0o444 });
+    fs.chmodSync(outside, 0o555);
+    const allocation = path.join(directory, "allocation"), script = path.join(directory, "sealed.ts");
+    fs.writeFileSync(script, [
+      'import fs from "node:fs"; import path from "node:path";',
+      "import { createGateSandbox } from " + JSON.stringify(path.join(root, "scripts/local-gate.ts")) + ";",
+      "const sandbox = createGateSandbox();",
+      "fs.writeFileSync(" + JSON.stringify(allocation) + ", sandbox);",
+      'const modules = path.join(sandbox, "node_modules"), pkg = path.join(modules, "fixture");',
+      "fs.mkdirSync(pkg, { recursive: true });",
+      "fs.symlinkSync(" + JSON.stringify(outside) + ', path.join(pkg, "link"), "dir");',
+      "fs.linkSync(" + JSON.stringify(keeper) + ', path.join(pkg, "file"));',
+      "fs.chmodSync(pkg, 0o555); fs.chmodSync(modules, 0o555);",
+    ].join("\n"));
+    try {
+      const child = Bun.spawn([process.execPath, path.join(root, "scripts/owned-runner.ts"), process.execPath, script],
+        { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [out, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      const sandbox = fs.readFileSync(allocation, "utf8");
+      try {
+        expect({ out, error, code }).toMatchObject({ code: 0 });
+        expect(fs.existsSync(sandbox)).toBeFalse();
+        expect(fs.statSync(outside).mode & 0o777).toBe(0o555);
+        expect(fs.statSync(keeper).mode & 0o777).toBe(0o444);
+        expect(fs.readFileSync(keeper, "utf8")).toBe("retain");
+      } finally {
+        const modules = path.join(sandbox, "node_modules");
+        for (const target of [modules, path.join(modules, "fixture")]) {
+          if (fs.existsSync(target)) fs.chmodSync(target, 0o700);
+        }
+        fs.rmSync(sandbox, { recursive: true, force: true });
+      }
+    } finally { fs.chmodSync(outside, 0o700); }
+  }, 30_000);
+
+function activeJournalFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-journal-"));
+  roots.push(root);
+  const directory = path.join(root, "delegatus-local-gate-private");
+  fs.mkdirSync(directory, { mode: 0o700 });
+  fs.chmodSync(directory, 0o700);
+  const journal = path.join(root, "sandboxes.ndjson");
+  fs.writeFileSync(journal, "", { mode: 0o600 });
+  const stat = fs.lstatSync(directory);
+  const row = { directory: fs.realpathSync(directory), dev: stat.dev, ino: stat.ino, generation: "generation-a" };
+  return { directory, journal, row };
+}
+
+test("an active journal entry recognizes its exact private directory allocation", () => {
+  const fixture = activeJournalFixture();
+  fs.writeFileSync(fixture.journal, JSON.stringify(fixture.row) + "\n");
+  expect(hasActiveGateSandbox(fixture.directory, fixture.journal)).toBe(true);
+});
+
+test.each([
+  ["missing journal", "missing"],
+  ["journal without an allocation", "empty"],
+  ["released allocation", "released"],
+  ["retained allocation", "retained"],
+] as const)("does not recognize a private gate-shaped directory with %s", (_name, state) => {
+  const fixture = activeJournalFixture();
+  if (state !== "missing" && state !== "empty") {
+    fs.writeFileSync(fixture.journal, [
+      JSON.stringify(fixture.row),
+      JSON.stringify({ ...fixture.row, [state]: true }),
+    ].join("\n") + "\n");
+  }
+  const journal = state === "missing" ? path.join(path.dirname(fixture.journal), "absent.ndjson") : fixture.journal;
+  expect(hasActiveGateSandbox(fixture.directory, journal)).toBe(false);
+});
+
+test("does not recognize a journal entry for an earlier inode at the same path", () => {
+  const fixture = activeJournalFixture();
+  const old = fixture.directory + ".old";
+  fs.renameSync(fixture.directory, old);
+  fs.mkdirSync(fixture.directory, { mode: 0o700 });
+  fs.chmodSync(fixture.directory, 0o700);
+  const replacement = fs.lstatSync(fixture.directory);
+  expect(replacement.ino).not.toBe(fixture.row.ino);
+  fs.writeFileSync(fixture.journal, JSON.stringify(fixture.row) + "\n");
+  expect(hasActiveGateSandbox(fixture.directory, fixture.journal)).toBe(false);
+});

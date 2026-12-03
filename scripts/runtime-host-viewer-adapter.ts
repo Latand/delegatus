@@ -7,15 +7,17 @@ import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolatio
    adapter inherits it; this admits a standalone run. */
 import "../src/lib/state/owner/deployAdapter";
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
 import { probeHeadersFrom } from "../bin/internalService.mjs";
-import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity } from "../src/lib/processIdentity";
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
+import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
+import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
 
 import type {
   ViewerHealthEvidence,
@@ -25,7 +27,9 @@ import type {
   ViewerMcpRuntimeReconciliation,
   ViewerReleaseIdentity,
   ViewerRuntimeHostHealthEvidence,
+  ViewerDeploymentRetry,
 } from "../src/lib/runtime/contracts";
+import { CandidateBuildRefusal } from "../src/lib/runtime/contracts";
 import { admittedMcpHealthProbe } from "../src/lib/mcp/healthProbeAdmission";
 import {
   acknowledgeHotStateFence,
@@ -45,11 +49,12 @@ import {
   viewerRegistryBackendMode,
 } from "../src/runtime-host/candidateContainer";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
-import { isExactRevision } from "../src/lib/runtime/canonicalRevision";
+import { DeploymentRevisionRefused, isExactRevision, isRevisionPrefix } from "../src/lib/runtime/canonicalRevision";
 import { connectionFailure, retryTransientNetwork } from "../src/lib/git/transientFailure";
 import { allocateBuiltCandidatePort, candidatePortsFromEnvironmentLists, isCandidatePortAvailable } from "../src/runtime-host/candidatePort";
 import { withBootstrapMcpHealthProbeAdmission } from "../src/runtime-host/bootstrapMcpHealthProbeAdmission";
-import { viewerCandidateContainerName, viewerCandidateImageName, viewerComposeSnapshotPath } from "../src/runtime-host/deploymentArtifacts";
+import { ensureReleaseBuilder, retainReleaseDockerData } from "../src/runtime-host/releaseDockerRetention";
+import { artifactKey, viewerCandidateContainerName, viewerCandidateImageName, viewerComposeSnapshotPath } from "../src/runtime-host/deploymentArtifacts";
 import { runtimeHostServiceImageTag } from "../src/runtime-host/dockerNames";
 import { bootstrapViewerRelease } from "../src/runtime-host/deploymentBootstrap";
 import {
@@ -66,6 +71,19 @@ import {
   parseCandidatePerformanceReport,
   type CandidatePerformanceEvidence,
 } from "../src/runtime-host/candidatePerformance";
+import {
+  CANDIDATE_ARTIFACT_WORKFLOW, candidateArtifactAttemptBreaches, candidateArtifactVerdict,
+  expectedCandidateArtifactRepository, parseCandidateArtifactEvidence, readCandidateArtifactEvidence,
+} from "../src/runtime-host/candidateArtifactEvidence";
+import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtime-host/candidateLoadSampler";
+import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
+import { measureLocalCandidateState } from "./candidate-state-rehearsal";
+import {
+  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, isHandoffEpochMap, readCandidateHandoffRows, readyActivation,
+  retiredHandoffHosts, observeHistoricalDeaths, type MarkerDeathObservation, type CandidateHandoffFence,
+} from "../src/runtime-host/candidateLiveHandoff";
+import { adapterMarkerWitness, type MarkerWitness } from "../src/runtime-host/markerWitness";
+import type { MarkerFenceObservations } from "../src/runtime-host/historicalMarkerScope";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import type { McpHealthProbeAdmissionConsumer } from "../src/runtime-host/mcpHealthProbeAdmissionChannel";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
@@ -105,7 +123,11 @@ import {
   INCUMBENT_RELEASE_POLL_MS,
   INCUMBENT_RELEASE_TIMEOUT_MS,
   PROMOTE_ACTION_TIMEOUT_MS,
+  PROMOTE_PUBLICATION_BUDGET_MS,
+  ROLLBACK_ACTION_TIMEOUT_MS,
+  ROLLBACK_READINESS_TIMEOUT_MS,
 } from "../src/runtime-host/deploymentHotState";
+import { adapterFailureOutput } from "../src/runtime-host/deploymentFailureReport";
 import {
   candidateLogExcerpt,
   hasViewerDeploymentCapability,
@@ -162,6 +184,7 @@ function removeDurableFile(filename: string): void {
 
 let reportedAdapterPhase: string | null = null;
 let adapterAction = "unknown";
+let adapterActionStarted = 0;
 
 function reportAdapterPhase(action: string, phase: string): void {
   if (!adapterPhaseFile) return;
@@ -226,10 +249,11 @@ async function command(argv: string[], options: { cwd?: string; timeoutMs?: numb
   return stdout;
 }
 
-async function ensureMirror(): Promise<void> {
+async function ensureMirror(requireCompleteHistory = false): Promise<void> {
   await ensureCanonicalMirror(
     { deploymentDir, mirrorDir, remote: canonicalRemote },
     { run: command, onRetry: reportNetworkRetry },
+    requireCompleteHistory,
   );
 }
 
@@ -265,8 +289,47 @@ function retryBuildNetwork(argv: string[], options: { cwd?: string } = {}): Prom
   });
 }
 
-async function resolveRevision(requested: string): Promise<string> {
-  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote }, { run: command, ensureMirror });
+async function resolveRevision(requested: string, trackedBranch = false): Promise<string> {
+  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote,
+    trackedRef: trackedBranch || isRevisionPrefix(requested) ? `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` : undefined }, { run: command, ensureMirror });
+}
+
+async function mirrorEntry(revision: string, filename: string): Promise<boolean> {
+  return Boolean(await command(["git", "--git-dir", mirrorDir, "ls-tree", revision, "--", filename]));
+}
+
+export async function candidateRehearsalBaseline(
+  previous: ViewerReleaseIdentity | null,
+  readEntry: (revision: string, filename: string) => Promise<boolean>,
+): Promise<{ state: "none" } | { state: "read"; previous: ViewerReleaseIdentity | null } | { state: "unavailable"; detail: string }> {
+  if (!previous) return { state: "none" };
+  try {
+    return await readEntry(previous.revision, CANDIDATE_REHEARSAL_ENTRY)
+      ? { state: "read", previous }
+      : { state: "read", previous: null };
+  } catch (error) {
+    return { state: "unavailable", detail: error instanceof Error ? error.message : "mirror read failed" };
+  }
+}
+
+async function mirrorTree(revision: string): Promise<string> {
+  return command(["git", "--git-dir", mirrorDir, "rev-parse", "--verify", `${revision}^{tree}`]);
+}
+
+function artifactFile(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.json`);
+}
+
+function handoffFile(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.handoff.json`);
+}
+
+function candidateRehearsalDirectory(container: string): string {
+  return path.join(deploymentDir, "artifact-evidence", `${artifactKey(container)}.rehearsal`);
+}
+
+function retryCandidate(reason: ViewerDeploymentRetry["reason"], later?: string): ViewerDeploymentRetry {
+  return { reason, after: new Date(Math.max(Date.now() + 30 * 60_000, Date.parse(later ?? "") || 0)).toISOString() };
 }
 
 function composeConfigFile(container: string): string {
@@ -312,6 +375,7 @@ function release(value: unknown): ViewerReleaseIdentity {
     revision: item.revision,
     ...(item.hotStateBackend === HOT_STATE_BACKEND ? { hotStateBackend: item.hotStateBackend } : {}),
     ...(item.mcpRuntime === undefined ? {} : { mcpRuntime: mcpRuntime(item.mcpRuntime) }),
+    ...(typeof item.artifactEvidence === "boolean" ? { artifactEvidence: item.artifactEvidence } : {}),
   };
 }
 
@@ -349,6 +413,11 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
   if (isExactRevision(revision)) await resolveRevision(revision);
   else await ensureMirror();
   await command(["git", "--git-dir", mirrorDir, "cat-file", "-e", `${revision}^{commit}`]);
+  const repository = await expectedCandidateArtifactRepository(canonicalRemote, () => mirrorEntry(revision, CANDIDATE_ARTIFACT_WORKFLOW));
+  const binding = repository ? { revision, tree: await mirrorTree(revision) } : null;
+  const artifact = repository && binding ? await readCandidateArtifactEvidence(repository, binding) : null;
+  if (artifact && artifact.state !== "pass") throw new CandidateBuildRefusal(artifact.detail,
+    artifact.state === "refused" ? undefined : retryCandidate("artifact-evidence", artifact.retryAfter));
   const sourceDir = path.join(deploymentDir, deploymentId, "source");
   fs.rmSync(path.dirname(sourceDir), { recursive: true, force: true });
   fs.mkdirSync(path.dirname(sourceDir), { recursive: true, mode: 0o700 });
@@ -366,10 +435,13 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
       "--profile", "*", "config", "--format", "json",
     ]);
     writeComposeConfig(container, composeConfig);
+    const builder = await ensureReleaseBuilder(stateDir, args => command(["docker", ...args]));
+    writeJsonDurably(path.join(deploymentDir, deploymentId, "docker-build.json"), { image, builder, startedAt: Date.now() });
     await retryBuildNetwork([
-      "docker", "build", "--pull",
+      "docker", "build", "--pull", "--builder", builder, "--load",
       "--build-arg", `LLV_RUNTIME_HOME=${runtimeHome}`,
       "--label", `dev.live-log-viewer.revision=${revision}`,
+      ...(binding ? ["--label", `dev.live-log-viewer.tree=${binding.tree}`] : []),
       "-t", image, sourceDir,
     ]);
     /* #2761: the performance gate's image, the candidate plus a browser, from
@@ -377,13 +449,18 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
        it and removes it. */
     let dockerfile = "";
     try { dockerfile = fs.readFileSync(path.join(sourceDir, "Dockerfile"), "utf8"); } catch { /* the build above read its own */ }
-    if (dockerfileHasCandidateGate(dockerfile)) {
+    if (!artifact && dockerfileHasCandidateGate(dockerfile)) {
       await retryBuildNetwork([
-        "docker", "build", "--target", CANDIDATE_GATE_TARGET,
+        "docker", "build", "--target", CANDIDATE_GATE_TARGET, "--builder", builder, "--load",
         "--build-arg", `LLV_RUNTIME_HOME=${runtimeHome}`,
         "--label", `dev.live-log-viewer.revision=${revision}`,
         "-t", candidateGateImageName(image), sourceDir,
       ]);
+    }
+    if (artifact?.state === "pass") {
+      const candidateImage = await candidateImageBinding(image);
+      if (candidateImage.tree !== binding?.tree || candidateImage.revision !== revision) throw new Error("candidate image build identity disagrees with its artifact evidence");
+      writeDurableJson(artifactFile(container), { candidateImage: candidateImage.id, evidence: artifact.evidence });
     }
     await retryBuildNetwork([process.execPath, "install", "--frozen-lockfile", "--production"], { cwd: sourceDir });
     await command([process.execPath, "run", "build:mcp"], { cwd: sourceDir });
@@ -393,6 +470,7 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
     if (mcpRuntime) mcpRuntimeStore.retire(mcpRuntime);
     try { await command(["docker", "image", "rm", image]); } catch { /* image construction may have failed */ }
     await removeCandidateGateImage(image);
+    fs.rmSync(artifactFile(container), { force: true });
     fs.rmSync(composeConfigFile(container), { force: true });
     throw error;
   } finally {
@@ -416,6 +494,7 @@ async function buildCandidate(deploymentId: string, revision: string): Promise<V
       endpoint: `http://127.0.0.1:${port}`,
       ...(hotStateBackend ? { hotStateBackend } : {}),
       mcpRuntime,
+      artifactEvidence: artifact !== null,
     };
   } catch (error) {
     if (mcpRuntime) mcpRuntimeStore.retire(mcpRuntime);
@@ -432,23 +511,131 @@ async function containerExists(container: string): Promise<boolean> {
   }
 }
 
-async function startCandidate(candidate: ViewerReleaseIdentity): Promise<void> {
+async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
+    await bindCandidateContainer(candidate, true);
     const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
+    beforeStart?.();
     await command(["docker", "start", candidate.container]);
     return;
   }
-  if (!await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before start");
+  await createCandidateContainer(candidate, beforeStart);
+  await bindCandidateContainer(candidate, true);
+}
+
+async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIfMissing = false): Promise<void> {
+  if (candidate.artifactEvidence !== true) return;
+  const filename = artifactFile(candidate.container);
+  const saved = JSON.parse(fs.readFileSync(filename, "utf8")) as { candidateImage?: unknown; containerId?: unknown; evidence?: unknown };
+  const built = await candidateImageBinding(candidate.image);
+  const actual = JSON.parse(await command(["docker", "container", "inspect", "--format", "{{json .}}", candidate.container])) as {
+    Id?: unknown; Image?: unknown;
+  };
+  if (built.revision !== candidate.revision || saved.candidateImage !== built.id || actual.Image !== built.id
+    || typeof actual.Id !== "string" || !/^[a-f0-9]{64}$/.test(actual.Id)) {
+    throw new Error("candidate container image does not match the artifact-bound build");
+  }
+  const tree = await mirrorTree(candidate.revision);
+  const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(saved.evidence)), { revision: candidate.revision, tree });
+  if (verdict.state !== "pass") throw new Error(`candidate container has no valid saved artifact envelope: ${verdict.detail}`);
+  if (typeof saved.containerId === "string" && saved.containerId !== actual.Id) {
+    throw new Error("candidate container ID differs from the artifact-bound container");
+  }
+  if (typeof saved.containerId !== "string") {
+    if (!recordIfMissing) throw new Error("artifact evidence has no bound candidate container ID");
+    writeDurableJson(filename, { ...saved, containerId: actual.Id });
+  }
+}
+
+async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
+  if (!await isCandidatePortAvailable(Number(new URL(candidate.endpoint).port))) throw new Error("candidate Viewer port is unavailable before start");
   const composeService = viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(candidate.container), "utf8"));
+  beforeStart?.();
   await command(viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket }));
+}
+
+interface RollbackIncumbent {
+  id: string;
+  startedAt: string;
+  status: "created" | "exited" | "restarting" | "running";
+}
+
+async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity): Promise<RollbackIncumbent | null> {
+  const result = await commandResult(["docker", "container", "inspect", "--format",
+    '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
+    previous.container], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
+  try {
+    if (result.code !== 0) throw new Error("container inspection failed");
+    const value = JSON.parse(result.stdout) as Partial<RollbackIncumbent & ManagedContainerIdentity>;
+    if (typeof value.id !== "string" || !/^[a-f0-9]{64}$/.test(value.id)
+      || value.image !== previous.image || value.revision !== previous.revision || value.managed !== "1"
+      || typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.startedAt)
+      || !Number.isFinite(Date.parse(value.startedAt))
+      || (value.status !== "created" && value.status !== "exited" && value.status !== "restarting" && value.status !== "running")
+      || (value.status === "running" && value.startedAt.startsWith("0001-"))) throw new Error("container identity did not match");
+    return { id: value.id, startedAt: value.startedAt, status: value.status };
+  } catch (error) {
+    throw new Error("rollback incumbent identity is unverifiable", { cause: error });
+  }
+}
+
+async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRestored: () => void): Promise<void> {
+  if (previous.hotStateBackend !== HOT_STATE_BACKEND) {
+    await startCandidate(previous, assertRestored);
+    return;
+  }
+  const incumbent = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (!incumbent) {
+    await createCandidateContainer(previous, assertRestored);
+    return;
+  }
+  if (incumbent.status === "restarting") return;
+  const running = incumbent.status === "running";
+  let restart = false;
+  if (running) {
+    // Older instrumentation fails once for the lifetime of its process. Use
+    // the current Docker generation's logs so a successful restart erases the
+    // authorization to restart again, even if the adapter itself restarts.
+    const logs = await commandResult(["docker", "logs", "--since", incumbent.startedAt, "--tail", "200", incumbent.id],
+      { timeoutMs: PROBE_TIMEOUT_MS });
+    assertRestored();
+    if (logs.code !== 0) throw new Error("rollback incumbent identity has no verifiable generation logs");
+    const fenceFailure = "hot-state cutover cannot replace an active rollback fence";
+    if ([logs.stdout, logs.stderr].some(output => output.includes(fenceFailure))) {
+      // Next can wrap the error, and a newer Viewer can recover after logging
+      // it. Require a fresh 500 from this release before restarting it.
+      const { root } = viewerHealthRequestPlan(previous.endpoint, optionalServiceToken(previous), probeHeadersFrom(stateDir));
+      const response = await fetchStatus(root.url, root.headers, { readBody: false });
+      assertRestored();
+      restart = response.status === 500;
+    }
+  } else {
+    const port = Number(new URL(previous.endpoint).port);
+    const available = await isCandidatePortAvailable(port);
+    assertRestored();
+    if (!available) throw new Error("rollback incumbent port is unavailable before start");
+  }
+  const current = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (current?.id !== incumbent.id || current.startedAt !== incumbent.startedAt || current.status !== incumbent.status) {
+    throw new Error("rollback incumbent identity changed before start or restart");
+  }
+  if (running && !restart) return;
+  await command(restart ? ["docker", "restart", "--time", "5", incumbent.id] : ["docker", "start", incumbent.id],
+    { timeoutMs: restart ? 12_000 : PROBE_TIMEOUT_MS });
 }
 
 async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
   if (await containerExists(candidate.container)) await command(["docker", "container", "rm", "-f", candidate.container]);
   try { await command(["docker", "image", "rm", candidate.image]); } catch { /* another retained release may use this image */ }
   await removeCandidateGateImage(candidate.image);
+  fs.rmSync(artifactFile(candidate.container), { force: true });
+  fs.rmSync(handoffFile(candidate.container), { force: true });
+  fs.rmSync(candidateRehearsalDirectory(candidate.container), { recursive: true, force: true });
   fs.rmSync(composeConfigFile(candidate.container), { force: true });
   if (candidate.mcpRuntime) mcpRuntimeStore.retire(candidate.mcpRuntime);
 }
@@ -462,6 +649,9 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     const image = await command(["docker", "container", "inspect", "--format", "{{.Config.Image}}", container]);
     await command(["docker", "container", "rm", "-f", container]);
     fs.rmSync(composeConfigFile(container), { force: true });
+    fs.rmSync(artifactFile(container), { force: true });
+    fs.rmSync(handoffFile(container), { force: true });
+    fs.rmSync(candidateRehearsalDirectory(container), { recursive: true, force: true });
     if (image && !retainedImages.has(image)) {
       try { await command(["docker", "image", "rm", image]); } catch { /* another container may use this image */ }
     }
@@ -475,6 +665,20 @@ async function retainOnly(releases: ViewerReleaseIdentity[]): Promise<void> {
     }
   }
   mcpRuntimeStore.retainOnly(releases.flatMap((item) => item.mcpRuntime ? [item.mcpRuntime] : []));
+  const reportFile = path.join(deploymentDir, "docker-retention.json");
+  const deadline = Date.now() + 25_000;
+  try {
+    const report = await retainReleaseDockerData(stateDir, releases, args => {
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0) throw new Error("Docker retention deadline");
+      return command(["docker", ...args], { timeoutMs });
+    });
+    writeJsonDurably(reportFile, { ...report, at: new Date().toISOString() });
+  } catch {
+    // Release health already passed. Keep retention failures out of rollback.
+    writeJsonDurably(reportFile, { state: "incomplete", at: new Date().toISOString() });
+    console.warn("[deployment] Docker retention incomplete");
+  }
 }
 
 function serviceToken(candidate: ViewerReleaseIdentity): string | null {
@@ -513,11 +717,16 @@ function probeFailureReason(error: unknown): string {
   return "transport failure";
 }
 
-async function fetchStatus(url: string, headers: Record<string, string> = {}): Promise<ProbeResponse> {
+async function fetchStatus(
+  url: string,
+  headers: Record<string, string> = {},
+  { readBody = true }: { readBody?: boolean } = {},
+): Promise<ProbeResponse> {
   const startedAt = Date.now();
   try {
     const response = await fetch(url, { headers: { connection: "close", ...headers }, redirect: "manual", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    const text = await response.text();
+    const text = readBody ? await response.text() : "";
+    if (!readBody) await response.body?.cancel();
     return { status: response.status, text, elapsedMs: Date.now() - startedAt };
   } catch (error) {
     return { status: 0, text: "", elapsedMs: Date.now() - startedAt, error: probeFailureReason(error) };
@@ -634,12 +843,12 @@ async function probeRoutes(
     && registryBackendMatches
     && releaseReady
     && expectedAssetsMatch;
-  if (expectedAssetsEndpoint !== undefined) {
-    const startup = viewerDeploymentStructuredHostStartup(capability.status, capability.text);
+  const startup = expectedAssetsEndpoint === undefined ? null : viewerDeploymentStructuredHostStartup(capability.status, capability.text);
+  if (startup) {
     // Keep the last readable startup phase through transient probe failures.
     // The host's bounded phase reader accepts this fixed diagnostic vocabulary;
     // appending HTTP detail made it reject the entire timeout diagnostic.
-    if (startup) reportPhase?.(promotedViewerReadinessPhase(startup));
+    reportPhase?.(promotedViewerReadinessPhase(startup));
   }
   return {
     checkedAt: new Date().toISOString(), endpoint, processReady, rootStatus: root.status,
@@ -660,21 +869,75 @@ async function probeRoutes(
   };
 }
 
+function rehearsalRegistryMode(release: ViewerReleaseIdentity) {
+  return viewerRegistryBackendMode(viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(release.container), "utf8")));
+}
+
+function handoffRows(release: ViewerReleaseIdentity, selection: Parameters<typeof readCandidateHandoffRows>[2]) {
+  const mode = rehearsalRegistryMode(release);
+  return readCandidateHandoffRows(stateDir, mode === "read" || mode === "sqlite", selection);
+}
+
+interface LiveHandoffRecord {
+  revision: string;
+  census: CandidateHandoffFence;
+  preFenceDeaths?: MarkerDeathObservation;
+  markerSources?: MarkerFenceObservations;
+  fenced: boolean;
+  fenceEpoch?: number;
+  predecessor?: ViewerReleaseIdentity | null;
+}
+
+function readHandoff(candidate: ViewerReleaseIdentity, observed?: (bytes: string) => void): LiveHandoffRecord | null {
+  const file = handoffFile(candidate.container);
+  if (!fs.statSync(file, { throwIfNoEntry: false })) return null;
+  const bytes = fs.readFileSync(file, "utf8");
+  const value = JSON.parse(bytes);
+  observed?.(bytes);
+  if (value.revision !== candidate.revision || typeof value.fenced !== "boolean"
+    || (value.fenceEpoch !== undefined && (!Number.isSafeInteger(value.fenceEpoch) || value.fenceEpoch < 1))) {
+    throw new Error("the saved host census does not match this release");
+  }
+  // A previous controller stored one epoch map. Every one of its keys still owes adoption.
+  if (value.predecessor === undefined && value.fenceEpoch === undefined && isHandoffEpochMap(value.census)) {
+    return { ...value, census: { hosts: value.census, pendingMarkers: {} } };
+  }
+  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)) {
+    throw new Error("the saved host census is unreadable");
+  }
+  const predecessor = value.predecessor === null ? null : release(value.predecessor);
+  if (value.fenced && predecessor?.hotStateBackend === HOT_STATE_BACKEND && predecessor.revision !== candidate.revision
+    && value.fenceEpoch === undefined) throw new Error("the saved host census has no promotion epoch");
+  return { ...value, predecessor };
+}
+
 async function verifyViewer(
   candidate: ViewerReleaseIdentity,
   endpoint: string,
   expectedAssetsEndpoint?: string,
   reportPhase?: (phase: string) => void,
+  restartBudgetMs?: number,
+  assertRestored?: () => void,
 ): Promise<ViewerHealthEvidence> {
   const evidence = await waitForViewerReadiness({
     endpoint,
-    inspect: () => containerState(candidate.container),
-    probe: () => probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase),
+    inspect: async () => {
+      assertRestored?.();
+      const state = await containerState(candidate.container);
+      assertRestored?.();
+      return state;
+    },
+    probe: async () => {
+      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase);
+      assertRestored?.();
+      return health;
+    },
     ...(expectedAssetsEndpoint ? {
       // The host bounds the entire verify-promoted action, including MCP
       // retries. Individual probes can keep retrying while startup progresses.
       timeoutMs: null,
     } : {}),
+    ...(restartBudgetMs === undefined ? {} : { timeoutMs: restartBudgetMs, awaitRestart: true }),
   });
   if (evidence.ok) return evidence;
   const containerLog = await candidateContainerLog(candidate.container);
@@ -760,6 +1023,15 @@ async function candidateGateImage(candidate: ViewerReleaseIdentity): Promise<str
   }
 }
 
+async function candidateImageBinding(image: string): Promise<{ id: string; revision: string; tree: string }> {
+  const output = await command(["docker", "image", "inspect", "--format",
+    '{{.Id}} {{index .Config.Labels "dev.live-log-viewer.revision"}} {{index .Config.Labels "dev.live-log-viewer.tree"}}', image],
+    { timeoutMs: PROBE_TIMEOUT_MS });
+  const [id, revision, tree] = output.split(/\s+/);
+  if (!id || !/^sha256:[a-f0-9]{64}$/.test(id) || !revision || !tree) throw new Error("candidate image identity is unreadable");
+  return { id, revision, tree };
+}
+
 /** The gate's image never outlives its candidate. */
 async function removeCandidateGateImage(image: string): Promise<void> {
   try { await command(["docker", "image", "rm", candidateGateImageName(image)]); } catch { /* never built, or already removed */ }
@@ -784,12 +1056,30 @@ export async function measureCandidatePerformance(
   let stdout = "";
   let stderr = "";
   try {
-    ({ stdout, stderr } = await commandResult(candidatePerformanceDockerArgs(gateImage), { timeoutMs: CANDIDATE_PERFORMANCE_TIMEOUT_MS }));
-  } finally {
-    await removeCandidateGateImage(candidate.image);
-  }
-  try {
-    return parseCandidatePerformanceReport(`${stdout}\n${stderr}`);
+    const deadline = performance.now() + CANDIDATE_PERFORMANCE_TIMEOUT_MS;
+    let last: CandidatePerformanceEvidence | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const left = () => Math.max(0, Math.floor(deadline - performance.now()));
+      if (left() <= 0) break;
+      if (candidate.artifactEvidence !== undefined && !await awaitCandidateLoadPreflight(Math.min(120_000, left()))) break;
+      const name = `delegatus-legacy-gate-${randomUUID()}`;
+      const options = candidate.artifactEvidence === undefined ? [] : ["--name", name];
+      const run = await commandResult(candidatePerformanceDockerArgs(gateImage, options), { timeoutMs: left() });
+      ({ stdout, stderr } = run);
+      if (run.code !== 0 && stderr.includes("timed out after") && options.length) {
+        await commandResult(["docker", "container", "rm", "--force", name], { timeoutMs: 2_000 }).catch(() => undefined);
+      }
+      last = parseCandidatePerformanceReport(`${stdout}\n${stderr}`);
+      // A pre-workflow image cannot report load. Its full correctness gate
+      // still applies when an operator explicitly deploys that old revision.
+      if (!last.load || !candidateLoadSignals(last.load, "local").length
+        || candidateArtifactAttemptBreaches(last).some(({ kind }) => kind === "state" || kind === "scenario")) return last;
+    }
+    return {
+      ...(last ?? { checkedAt: new Date().toISOString(), runtime: "unknown", bounds: CANDIDATE_PERFORMANCE_BOUNDS, measurements: null }),
+      breaches: [], ok: false,
+      detail: `local performance measurement inconclusive: ${last ? candidateLoadSignals(last.load, "local").join(", ") : "CPU pressure did not clear before measurement"}`,
+    };
   } catch (error) {
     return {
       checkedAt: new Date().toISOString(),
@@ -801,6 +1091,8 @@ export async function measureCandidatePerformance(
       detail: `the candidate performance gate did not report: ${error instanceof Error ? error.message : String(error)}`,
       log: stderr.split("\n").filter(Boolean).slice(-20),
     };
+  } finally {
+    await removeCandidateGateImage(candidate.image);
   }
 }
 
@@ -815,6 +1107,83 @@ export function candidateRehearsalVerdict(
   return performance.ok ? { ok: true } : { ok: false, detail: candidatePerformanceDetail(performance) };
 }
 
+async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): Promise<NonNullable<ViewerHealthEvidence["provisioning"]>> {
+  const { code, stdout } = await commandResult(["docker", "run", "--rm", "--network", "none",
+    "--entrypoint", "/usr/local/bin/bun-container", candidate.image, "--no-env-file", "scripts/verify-provisioning-release.mjs"],
+  { timeoutMs: 100_000 });
+  if (code !== 0) return { ok: false };
+  const prefix = "provisioning-release ";
+  const line = stdout.split("\n").findLast(line => line.startsWith(prefix));
+  if (!line) return { ok: false };
+  try {
+    const { workerEntry, runtime, readyFrame, graph } = JSON.parse(line.slice(prefix.length));
+    if (workerEntry !== ".next/server/provision-toolchain-worker.js" || runtime !== "bun-container"
+      || readyFrame !== true || typeof graph !== "string" || !/^[a-f0-9]{64}$/.test(graph)) return { ok: false };
+    return { ok: true, workerEntry, runtime, readyFrame };
+  } catch { return { ok: false }; }
+}
+
+async function verifyArtifactCandidate(
+  candidate: ViewerReleaseIdentity, bootstrap: boolean, reportPhase?: (phase: string) => void,
+): Promise<Pick<ViewerHealthEvidence, "artifactPerformance" | "localChecks" | "retry" | "ok" | "detail">> {
+  const localChecks: NonNullable<ViewerHealthEvidence["localChecks"]> = { readiness: { ok: true } };
+  let artifactPerformance: ViewerHealthEvidence["artifactPerformance"];
+  try {
+    const stored = JSON.parse(fs.readFileSync(artifactFile(candidate.container), "utf8")) as { candidateImage: string; evidence: unknown };
+    const image = await candidateImageBinding(candidate.image);
+    const tree = await mirrorTree(candidate.revision);
+    if (image.revision !== candidate.revision || image.tree !== tree || image.id !== stored.candidateImage) {
+      throw new Error("the candidate image no longer matches its recorded build identity");
+    }
+    const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(stored.evidence)), { revision: candidate.revision, tree });
+    if (verdict.state !== "pass") throw new Error(verdict.detail);
+    const envelope = verdict.evidence;
+    artifactPerformance = {
+      expected: true, revision: candidate.revision, tree, candidateImage: image.id,
+      measuredImage: envelope.artifact.image.id, scenarioVersion: envelope.scenario.version, producerRunId: envelope.producer.runId,
+      notes: verdict.notes,
+    };
+  } catch (error) {
+    const cause = (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "the saved envelope is missing" : error instanceof Error ? error.message : "the saved envelope is invalid";
+    return { ok: false, detail: `artifact evidence could not be verified: ${cause}; retry the deployment to rebuild the candidate`, localChecks };
+  }
+  reportPhase?.("checking rollback availability");
+  let previous: ViewerReleaseIdentity | null = null;
+  try {
+    previous = bootstrap ? null : await preflightCandidateRollback();
+    localChecks.rollback = previous ? { ok: true } : { ok: true, detail: "bootstrap keeps the legacy release available until publication" };
+  } catch (error) {
+    const detail = `rollback unavailable: ${error instanceof Error ? error.message : "preflight failed"}`;
+    return { artifactPerformance, localChecks: { ...localChecks, rollback: { ok: false, detail } }, ok: false, detail };
+  }
+  reportPhase?.("rehearsing the candidate on a copy of local state");
+  const rehearsalRoot = candidateRehearsalDirectory(candidate.container);
+  fs.rmSync(rehearsalRoot, { recursive: true, force: true });
+  fs.mkdirSync(rehearsalRoot, { mode: 0o700 });
+  const baseline = await candidateRehearsalBaseline(previous, mirrorEntry);
+  if (baseline.state === "unavailable") {
+    const detail = `local performance measurement inconclusive: serving release baseline could not be read (${baseline.detail}); retry the deployment`;
+    return { artifactPerformance, localChecks, ok: false, detail, retry: retryCandidate("candidate-rehearsal") };
+  }
+  const rehearsal = await measureLocalCandidateState({
+    state: stateDir, directory: rehearsalRoot, candidate: { image: candidate.image, registryMode: rehearsalRegistryMode(candidate) },
+    previous: baseline.state === "read" && baseline.previous
+      ? { image: baseline.previous.image, registryMode: rehearsalRegistryMode(baseline.previous) } : null,
+    deadline: Math.min(performance.now() + 420_000, bootstrap ? Infinity : adapterActionStarted + hostActionDeadlineMs() - 5_000),
+    command: commandResult,
+  }).finally(() => fs.rmSync(rehearsalRoot, { recursive: true, force: true }));
+  localChecks.storage = rehearsal.storage;
+  localChecks.board = rehearsal.board;
+  localChecks.timing = rehearsal.timing;
+  localChecks.rehearsal = { attempts: rehearsal.attempts, copyCpuSeconds: rehearsal.copyCpuSeconds };
+  const failure = [rehearsal.storage, rehearsal.board, rehearsal.timing].find(check => check?.ok === false);
+  return {
+    artifactPerformance, localChecks, ok: !failure,
+    ...(failure ? { detail: failure.detail ?? "local candidate rehearsal failed" } : {}),
+    ...(rehearsal.retryable ? { retry: retryCandidate("candidate-rehearsal") } : {}),
+  };
+}
+
 async function verify(
   candidate: ViewerReleaseIdentity,
   endpoint: string,
@@ -823,12 +1192,14 @@ async function verify(
     healthProbeCapability?: string;
     healthProbeAdmissions?: McpHealthProbeAdmissionConsumer;
     reportPhase?: (phase: string) => void;
+    bootstrap?: boolean;
   } = {},
 ): Promise<ViewerHealthEvidence> {
   const viewer = await verifyViewer(candidate, endpoint, options.expectedAssetsEndpoint, options.reportPhase);
-  if (!viewer.ok) return viewer;
+  if (!viewer.ok) return { ...viewer, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail: viewer.detail } } };
   if (!candidate.mcpRuntime || candidate.mcpRuntime.source !== "managed") {
-    return { ...viewer, ok: false, detail: "candidate MCP runtime identity is missing" };
+    const detail = "candidate MCP runtime identity is missing";
+    return { ...viewer, ok: false, detail, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail } } };
   }
   const promoted = options.expectedAssetsEndpoint !== undefined;
   const probeTarget = promoted
@@ -851,19 +1222,34 @@ async function verify(
     try { fs.fsyncSync(state); } finally { fs.closeSync(state); }
   }
   if (!mcpRuntime.ok) {
-    return { ...viewer, mcpRuntime, ok: false, detail: mcpRuntime.detail ?? "MCP runtime health gate failed" };
+    const detail = mcpRuntime.detail ?? "MCP runtime health gate failed";
+    return { ...viewer, mcpRuntime, ok: false, detail, localChecks: { ...viewer.localChecks, readiness: { ok: false, detail } } };
   }
   /* The promoted check reads the release that is already serving; the host
      rehearsal belongs to the candidate, before anything is switched. */
-  if (promoted) return { ...viewer, mcpRuntime, ok: true };
+  if (promoted) return { ...viewer, mcpRuntime };
   const runtimeHost = await rehearseCandidateRuntimeHost(candidate, options.reportPhase);
+  if (runtimeHost.ok) options.reportPhase?.("rehearsing candidate pipeline provisioning");
+  const provisioning = runtimeHost.ok ? await rehearseCandidateProvisioning(candidate).catch(() => ({ ok: false })) : null;
+  if (provisioning?.ok === false) {
+    const detail = "candidate provisioning rehearsal did not verify a cold dependency receipt";
+    return { ...viewer, mcpRuntime, runtimeHost, provisioning, ok: false, detail, localChecks: { readiness: { ok: false, detail } } };
+  }
+  if (runtimeHost.ok && candidate.artifactEvidence === true) {
+    return { ...viewer, mcpRuntime, runtimeHost, ...(provisioning ? { provisioning } : {}),
+      ...await verifyArtifactCandidate(candidate, options.bootstrap ?? false, options.reportPhase) };
+  }
   const performance = runtimeHost.ok ? await measureCandidatePerformance(candidate, options.reportPhase) : null;
   const verdict = candidateRehearsalVerdict(runtimeHost, performance);
   return {
     ...viewer,
     mcpRuntime,
     runtimeHost,
+    ...(provisioning ? { provisioning } : {}),
     ...(performance ? { performance } : {}),
+    ...(candidate.artifactEvidence === false ? { artifactPerformance: { expected: false } as const } : {}),
+    ...(performance?.detail?.startsWith("local performance measurement inconclusive:") ? { retry: retryCandidate("candidate-rehearsal") } : {}),
+    localChecks: { readiness: { ok: runtimeHost.ok, ...(runtimeHost.detail ? { detail: runtimeHost.detail } : {}) } },
     ok: verdict.ok,
     ...(verdict.detail ? { detail: verdict.detail } : {}),
   };
@@ -898,6 +1284,7 @@ function readCurrentRelease(): ViewerReleaseIdentity | null {
 interface ViewerReleaseSwitchIntent {
   schemaVersion: 1;
   action: "activate" | "restore";
+  restoringAuthority?: HotStateAuthority | null;
   previousTarget: ViewerReleaseIdentity | null;
   previousAuthority: HotStateAuthority | null;
   target: ViewerReleaseIdentity;
@@ -959,6 +1346,7 @@ function readReleaseSwitchIntent(): ViewerReleaseSwitchIntent | null {
     action: intent.action,
     previousTarget: intent.previousTarget === null ? null : release(intent.previousTarget),
     previousAuthority: authorityFromIntent(intent.previousAuthority),
+    ...(intent.restoringAuthority === undefined ? {} : { restoringAuthority: authorityFromIntent(intent.restoringAuthority) }),
     target: release(intent.target),
     recordedAt: intent.recordedAt,
   };
@@ -978,7 +1366,8 @@ function expectedTransitionAuthority(intent: ViewerReleaseSwitchIntent, authorit
   const expectedMode = intent.action === "restore"
     ? intent.target.hotStateBackend === HOT_STATE_BACKEND ? "sqlite" : "legacy"
     : intent.target.hotStateBackend === HOT_STATE_BACKEND
-      ? intent.previousAuthority?.mode === "sqlite" ? "sqlite" : "preparing"
+      ? intent.previousAuthority?.mode === "sqlite"
+        || (intent.previousAuthority?.mode === "fencing" && !!intent.previousAuthority.checkpoint) ? "sqlite" : "preparing"
       : "legacy";
   return authority.epoch === (intent.previousAuthority?.epoch ?? 0) + 1
     && authority.mode === expectedMode
@@ -990,6 +1379,19 @@ function authorityServesTarget(authority: HotStateAuthority | null, target: View
     && (target.hotStateBackend === HOT_STATE_BACKEND
       ? authority.mode === "preparing" || authority.mode === "sqlite"
       : authority.mode === "legacy");
+}
+
+function censusRestoreIntent(intent: ViewerReleaseSwitchIntent): boolean {
+  return intent.action === "activate" && intent.target.artifactEvidence === true
+    && intent.previousTarget?.hotStateBackend === HOT_STATE_BACKEND
+    && intent.previousAuthority?.mode === "fencing" && !!intent.previousAuthority.checkpoint
+    && intent.previousAuthority.releaseRevision === intent.previousTarget.revision;
+}
+
+function restoreSwitchAuthority(intent: ViewerReleaseSwitchIntent, transition: HotStateAuthority) {
+  return restoreHotStateAuthority(stateDir, intent.previousAuthority, transition, censusRestoreIntent(intent) ? next => {
+    writeDurableJson(releaseSwitchIntentFile, { ...intent, restoringAuthority: next });
+  } : undefined);
 }
 
 function recoverInterruptedReleaseSwitch(): void {
@@ -1004,18 +1406,38 @@ function recoverInterruptedReleaseSwitch(): void {
     removeDurableFile(releaseSwitchIntentFile);
     return;
   }
-  if (!targetMatches(currentTarget, intent.previousTarget)) {
+  if (!targetMatches(currentTarget, intent.previousTarget) || (censusRestoreIntent(intent)
+    && JSON.stringify(currentTarget) !== JSON.stringify(intent.previousTarget))) {
     throw new Error("interrupted Viewer release switch conflicts with the durable target");
   }
   if (sameAuthority(currentAuthority, intent.previousAuthority)) {
     removeDurableFile(releaseSwitchIntentFile);
     return;
   }
-  if (!expectedTransitionAuthority(intent, currentAuthority)) {
-    throw new Error("interrupted Viewer release switch has unexpected hot-state authority");
+  let restored = currentAuthority;
+  if (!censusRestoreIntent(intent) || !intent.restoringAuthority || !sameAuthority(restored, intent.restoringAuthority)) {
+    if (!expectedTransitionAuthority(intent, currentAuthority)) {
+      throw new Error("interrupted Viewer release switch has unexpected hot-state authority");
+    }
+    restored = restoreSwitchAuthority(intent, currentAuthority!);
+    if (!restored) throw new Error("interrupted Viewer release switch authority changed during recovery");
   }
-  const restored = restoreHotStateAuthority(stateDir, intent.previousAuthority, currentAuthority!);
-  if (!restored) throw new Error("interrupted Viewer release switch authority changed during recovery");
+  // A retry can enter through any adapter action. Save the reconciled epoch
+  // before consuming the intent, including after a crash in recovery itself.
+  if (censusRestoreIntent(intent)) {
+    const previous = intent.previousAuthority!;
+    if (restored?.mode !== "fencing" || restored.epoch !== previous.epoch + 2 || restored.releaseRevision !== previous.releaseRevision
+      || JSON.stringify(restored.checkpoint) !== JSON.stringify(previous.checkpoint)
+      || JSON.stringify(restored.activationOwner) !== JSON.stringify(previous.activationOwner)
+      || restored.activationReadyAt !== previous.activationReadyAt || restored.releaseReadyAt !== previous.releaseReadyAt) {
+      throw new Error("interrupted Viewer release switch restored a different checkpoint");
+    }
+    const saved = readHandoff(intent.target);
+    if (saved?.fenced && saved.fenceEpoch === previous.epoch
+      && JSON.stringify(saved.predecessor) === JSON.stringify(intent.previousTarget)) {
+      writeDurableJson(handoffFile(intent.target.container), { ...saved, markerSources: undefined, fenceEpoch: restored.epoch });
+    }
+  }
   removeDurableFile(releaseSwitchIntentFile);
 }
 
@@ -1039,16 +1461,29 @@ function switchTarget(
   fallbackRuntime?: ViewerMcpRuntimeIdentity,
   fence?: HotStateAuthority | null,
   phase?: (value: string) => void,
-): ViewerMcpRuntimePublicationEvidence {
+  expectedBoundary?: Pick<ViewerReleaseSwitchIntent, "previousTarget" | "previousAuthority">,
+): { publication: ViewerMcpRuntimePublicationEvidence; authority: HotStateAuthority | null } {
   const runtime = target.mcpRuntime ?? fallbackRuntime;
   if (!runtime) throw new Error("release MCP runtime identity is missing");
   if (runtime.source === "managed" && runtime.revision !== target.revision) {
     throw new Error("release MCP runtime revision does not match the Viewer revision");
   }
   const currentTarget = readCurrentRelease();
-  const sameRelease = currentTarget?.revision === target.revision
-    && currentTarget.endpoint === target.endpoint;
   const previousAuthority = readHotStateAuthority(stateDir);
+  const direction = action === "restore" ? "rollback" : "promotion";
+  if (expectedBoundary) {
+    if (JSON.stringify(currentTarget) !== JSON.stringify(expectedBoundary.previousTarget)) throw new Error(`${direction} target changed before ${action}`);
+    if (!sameAuthority(previousAuthority, expectedBoundary.previousAuthority)) throw new Error(`${direction} authority changed before ${action}`);
+  }
+  const sameRelease = currentTarget?.revision === target.revision
+    && currentTarget.endpoint === target.endpoint && authorityMatchesRelease(previousAuthority, target);
+  if (!sameRelease && currentTarget?.hotStateBackend === HOT_STATE_BACKEND
+    && currentTarget.revision !== target.revision
+    && previousAuthority?.releaseRevision === currentTarget.revision
+    && (previousAuthority.mode === "sqlite" || previousAuthority.mode === "fencing")
+    && (fence?.mode !== "fencing" || fence.releaseRevision !== currentTarget.revision || !fence.checkpoint)) {
+    throw new Error("the current provisioning controller has no acknowledged release fence; refusing the Viewer switch");
+  }
   let transitionAuthority: HotStateAuthority | null = null;
   const intent: ViewerReleaseSwitchIntent | null = sameRelease
     ? null
@@ -1064,26 +1499,39 @@ function switchTarget(
     phase?.("recording the Viewer release switch intent");
     writeDurableJson(releaseSwitchIntentFile, intent);
   }
+  let targetWriteAttempted = false;
   try {
     if (!sameRelease) {
       phase?.("publishing hot-state authority");
       if (action === "restore") {
+        const restoresFencedRelease = fence?.mode === "fencing"
+          && fence.releaseRevision === target.revision && !!fence.checkpoint;
         transitionAuthority = publishHotStateAuthority(
           stateDir,
           target.hotStateBackend === HOT_STATE_BACKEND ? "sqlite" : "legacy",
           target.revision,
-          fence?.checkpoint ? { checkpoint: fence.checkpoint } : {},
+          {
+            expectedCurrent: previousAuthority,
+            ...(fence?.checkpoint ? { checkpoint: fence.checkpoint } : {}),
+            ...(restoresFencedRelease && fence.activationReadyAt ? { activationReadyAt: fence.activationReadyAt } : {}),
+            ...(restoresFencedRelease && fence.releaseReadyAt ? { releaseReadyAt: fence.releaseReadyAt } : {}),
+            ...(restoresFencedRelease && fence.activationOwner ? { activationOwner: fence.activationOwner } : {}),
+          },
         );
-      } else if (target.hotStateBackend === HOT_STATE_BACKEND && previousAuthority?.mode !== "sqlite") {
-        transitionAuthority = publishHotStateAuthority(stateDir, "preparing", target.revision);
       } else if (target.hotStateBackend === HOT_STATE_BACKEND) {
-        transitionAuthority = publishHotStateAuthority(stateDir, "sqlite", target.revision);
+        const acknowledgedFence = fence?.mode === "fencing"
+          && fence.releaseRevision === currentTarget?.revision && !!fence.checkpoint;
+        const previousSqliteWriter = previousAuthority?.mode === "sqlite"
+          && previousAuthority.releaseRevision === currentTarget?.revision;
+        transitionAuthority = publishHotStateAuthority(stateDir,
+          acknowledgedFence || previousSqliteWriter ? "sqlite" : "preparing", target.revision,
+          { ...(acknowledgedFence ? { checkpoint: fence!.checkpoint } : {}), ...(expectedBoundary ? { expectedCurrent: previousAuthority } : {}) });
       } else if (target.hotStateBackend !== HOT_STATE_BACKEND) {
         transitionAuthority = publishHotStateAuthority(
           stateDir,
           "legacy",
           target.revision,
-          fence?.checkpoint ? { checkpoint: fence.checkpoint } : {},
+          { ...(fence?.checkpoint ? { checkpoint: fence.checkpoint } : {}), ...(expectedBoundary ? { expectedCurrent: previousAuthority } : {}) },
         );
       }
     }
@@ -1091,26 +1539,38 @@ function switchTarget(
       && process.env.NODE_ENV === "test"
       && process.env.LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY === "1") process.exit(86);
     phase?.("publishing the Viewer release target");
+    if (expectedBoundary) {
+      if (!sameAuthority(readHotStateAuthority(stateDir), transitionAuthority ?? previousAuthority)) {
+        throw new Error(`${direction} authority changed before target publication`);
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) throw new Error(`${direction} target changed before publication`);
+    }
+    targetWriteAttempted = true;
     writeReleaseTarget(targetFile, target);
     if (intent) removeDurableFile(releaseSwitchIntentFile);
   } catch (error) {
     let restoreError: unknown = null;
     try {
-      if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
-      else removeReleaseTarget(targetFile);
+      if (targetWriteAttempted) {
+        if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
+        else removeReleaseTarget(targetFile);
+      }
     } catch (failure) {
       restoreError = failure;
     }
     try {
-      if (transitionAuthority) {
-        const restored = restoreHotStateAuthority(stateDir, previousAuthority, transitionAuthority);
+      if (transitionAuthority && intent) {
+        const restored = restoreSwitchAuthority(intent, transitionAuthority);
         if (!restored) throw new Error("hot-state authority changed before target restore");
       }
     } catch (failure) {
       restoreError ??= failure;
     }
     if (!restoreError && intent) {
-      try { removeDurableFile(releaseSwitchIntentFile); }
+      try {
+        if (transitionAuthority && censusRestoreIntent(intent)) recoverInterruptedReleaseSwitch();
+        else removeDurableFile(releaseSwitchIntentFile);
+      }
       catch (failure) { restoreError = failure; }
     }
     if (restoreError) {
@@ -1121,10 +1581,13 @@ function switchTarget(
     throw error;
   }
   return {
-    action,
-    ...runtime,
-    publishedAt: new Date().toISOString(),
-    durable: true,
+    publication: {
+      action,
+      ...runtime,
+      publishedAt: new Date().toISOString(),
+      durable: true,
+    },
+    authority: transitionAuthority ?? previousAuthority,
   };
 }
 
@@ -1133,33 +1596,90 @@ function authorityMatchesRelease(authority: HotStateAuthority | null, target: Vi
     && (target.hotStateBackend === HOT_STATE_BACKEND ? authority.mode === "sqlite" : authority.mode === "legacy");
 }
 
+// Keep a slice of publication for durable authority, intent and target writes.
+const FENCE_PUBLICATION_RESERVE_MS = 15_000;
+// The lease guardian may spend 1.5s on TERM and another 1s on KILL.
+const CHECKPOINT_REAP_RESERVE_MS = 3_000;
+const MIRROR_BUDGET_UNIT = 8 * 1024 * 1024;
+const MISSING_MIRROR_BYTES = 15 * MIRROR_BUDGET_UNIT; // Rounded up from the observed four-mirror total.
+
+function checkpointFenceDeadline(): number {
+  const now = performance.now();
+  const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const window = Math.min(1, hostActionDeadlineMs() / defaultDeadline)
+    * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS);
+  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
+  return started + window;
+}
+
+async function priorRollbackMirrorSizes() {
+  const sizes: Partial<Record<keyof typeof CORE_ROLLBACK_MIRRORS, number>> = {};
+  await Promise.all((Object.keys(CORE_ROLLBACK_MIRRORS) as Array<keyof typeof CORE_ROLLBACK_MIRRORS>).map(async collection => {
+    try {
+      const file = await fs.promises.lstat(path.join(stateDir, CORE_ROLLBACK_MIRRORS[collection]));
+      if (file.isFile() && Number.isSafeInteger(file.size)) sizes[collection] = file.size;
+    } catch { /* An unreadable or missing mirror contributes the measured default. */ }
+  }));
+  return sizes;
+}
+
+async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
+  const previous = readCurrentRelease();
+  if (!previous) throw new Error("the serving release identity is missing");
+  const image = await command(["docker", "image", "inspect", "--format", "{{.Id}}", previous.image], { timeoutMs: PROBE_TIMEOUT_MS })
+    .catch(() => "");
+  if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error("the serving image is unavailable");
+  const incumbent = await inspectRollbackIncumbent(previous);
+  if (!incumbent || previous.artifactEvidence === true) {
+    const snapshot = fs.readFileSync(composeConfigFile(previous.container), "utf8");
+    viewerComposeServiceFromConfig(snapshot);
+  }
+  const mirrors = Object.values(await priorRollbackMirrorSizes());
+  const measured = mirrors.reduce((total, size) => total + size, 0);
+  const needed = mirrors.length === Object.keys(CORE_ROLLBACK_MIRRORS).length ? measured : Math.max(MISSING_MIRROR_BYTES, measured);
+  const disk = fs.statfsSync(stateDir);
+  if (disk.bavail * disk.bsize < needed) throw new Error("there is insufficient state volume space for the rollback mirrors");
+  const current = readCurrentRelease();
+  if (!current || !releasesEqual(current, previous)) throw new Error("the serving release changed during preflight");
+  return previous;
+}
+
 async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
+  deadline: number,
   candidate?: ViewerReleaseIdentity,
 ): Promise<HotStateAuthority> {
-  const deadline = Date.now() + 30_000;
+  const readFence = () => {
+    const current = readHotStateAuthority(stateDir);
+    if (current?.mode !== "fencing" || current.epoch !== request.epoch
+      || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence or checkpoint");
+    return current;
+  };
+  const withinFence = (ceilingMs: number, step: string) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error(`hot-state fence deadline exhausted during ${step}`);
+    return Math.min(ceilingMs, remaining);
+  };
   if (request.activationOwner) {
-    const started = Date.now();
+    const started = performance.now();
     for (;;) {
-      const current = readHotStateAuthority(stateDir);
-      if (!current || current.mode !== "fencing" || current.epoch !== request.epoch
-        || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence");
+      const current = readFence();
       if (current.checkpoint) return current;
       // Only positive death permits the adapter to checkpoint for the Viewer.
       // A live or unreadable identity keeps its startup/release barrier.
       if (processIdentityStatus(request.activationOwner) === "dead") break;
-      if (candidate && Date.now() - started >= 10_000) {
+      if (candidate && performance.now() - started >= 10_000) {
         reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
         await retireFencedManagedViewer(candidate, request.activationOwner, {
           inspect: async container => {
             const result = await command(["docker", "container", "inspect", "--format",
-              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: 2_000 });
+              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
             return JSON.parse(result) as ManagedContainerIdentity;
           },
-          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: 8_000 }); },
+          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
           preserveNativeProcesses: async (owner, id) => {
-            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: 5_000 });
+            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
           },
           fenceStands: () => {
             const current = readHotStateAuthority(stateDir);
@@ -1170,6 +1690,7 @@ async function checkpointHotStateFence(
             const [{ SqliteAgentRegistryStore }, { normalizeRegistry }] = await Promise.all([
               import("../src/lib/agent/sqliteRegistryStore"), import("../src/lib/agent/registry"),
             ]);
+            withinFence(Infinity, "managed retirement boundary");
             const registry = new SqliteAgentRegistryStore(path.join(stateDir, "agent-registry.sqlite"), {
               readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
             });
@@ -1184,34 +1705,44 @@ async function checkpointHotStateFence(
         });
         break;
       }
-      if (Date.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      if (performance.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
+      await Bun.sleep(withinFence(25, "Viewer quiescence"));
     }
   }
   const previousExplicitRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
   process.env[HOT_STATE_RELEASE_REVISION_ENV] = revision;
   try {
-    const { checkpointHotStateRollbackMirrorsInWorker } = await import("../src/lib/state/durability");
+    const [{ checkpointHotStateRollbackMirrorsInWorker }, mirrorSizes] = await Promise.all([
+      import("../src/lib/state/durability"), priorRollbackMirrorSizes(),
+    ]);
     /* The adapter reaches this only for a Viewer it has established is dead,
        carrying that release's own revision. It owns the fence for this step,
        so the barrier (#1905) admits the mirror writes — and only these. */
-    const remaining = deadline - Date.now() - 2_000; // Reserve helper cleanup.
-    if (remaining <= 0) throw new Error("hot-state checkpoint exhausted its quiescence deadline");
-    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, Math.min(10_000, remaining));
-    const current = readHotStateAuthority(stateDir);
-    if (current?.mode === "fencing"
-      && current.epoch === request.epoch
-      && current.releaseRevision === revision
-      && current.checkpoint) return current;
-    try {
-      return acknowledgeHotStateFence(stateDir, request, revisions);
-    } catch (error) {
-      const acknowledged = readHotStateAuthority(stateDir);
-      if (acknowledged?.mode === "fencing"
-        && acknowledged.epoch === request.epoch
-        && acknowledged.releaseRevision === revision
-        && acknowledged.checkpoint) return acknowledged;
-      throw error;
+    const ready = readFence();
+    if (ready.checkpoint) return ready;
+    const sizes = Object.values(mirrorSizes);
+    const totalBytes = sizes.reduce((total, bytes) => total + bytes, 0);
+    const sizedBytes = sizes.length === Object.keys(CORE_ROLLBACK_MIRRORS).length
+      ? totalBytes : Math.max(totalBytes, MISSING_MIRROR_BYTES);
+    const timeoutMs = 10_000 + 1_000 * Math.ceil(sizedBytes / MIRROR_BUDGET_UNIT);
+    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, {
+      timeoutMs, mirrorSizes, workerDeadline: deadline - CHECKPOINT_REAP_RESERVE_MS,
+    })
+      .catch((error: unknown) => {
+        throw new Error(`hot-state fence checkpoint for release ${revision.slice(0, 12)} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      });
+    for (;;) {
+      withinFence(Infinity, "checkpoint acknowledgement");
+      const current = readFence();
+      if (current.checkpoint) return current;
+      try {
+        return acknowledgeHotStateFence(stateDir, request, revisions, { wait: false });
+      } catch (error) {
+        const acknowledged = readFence();
+        if (acknowledged.checkpoint) return acknowledged;
+        if (!(error instanceof FileTransactionBusyError)) throw error;
+        await Bun.sleep(withinFence(25, "checkpoint acknowledgement"));
+      }
     }
   } finally {
     if (previousExplicitRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
@@ -1230,10 +1761,17 @@ async function fenceCurrentSqliteRelease(
   if (previous.releaseRevision !== revision) {
     throw new Error("active hot-state authority differs from the rollback source release");
   }
+  if (previous.mode === "fencing" && previous.checkpoint) return previous;
+  const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
-    retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {});
+    {
+      expectedCurrent: previous,
+      ...(previous.activationReadyAt ? { activationReadyAt: previous.activationReadyAt } : {}),
+      ...(previous.releaseReadyAt ? { releaseReadyAt: previous.releaseReadyAt } : {}),
+      ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
+    });
   try {
-    return await checkpointHotStateFence(request, revision, retiringCandidate);
+    return await checkpointHotStateFence(request, revision, deadline, retiringCandidate);
   } catch (error) {
     // A failed containment attempt retains the fence. Unknown owner death
     // cannot restore writer authority or authorize the rollback checkpoint.
@@ -1252,8 +1790,9 @@ function budgetMs(name: string, fallback: number, floor: number): number {
     that number, so a configured budget cannot restore the inversion of #1216
     where the host killed the adapter before the adapter could report. */
 function hostActionDeadlineMs(): number {
-  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || PROMOTE_ACTION_TIMEOUT_MS);
-  return Number.isFinite(published) && published > 0 ? published : PROMOTE_ACTION_TIMEOUT_MS;
+  const fallback = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || fallback);
+  return Number.isFinite(published) && published > 0 ? published : fallback;
 }
 
 /* #1216. An SQLite promote hands hot state from a live incumbent to the
@@ -1308,14 +1847,71 @@ async function handOverHotState(
 async function promoteTarget(
   candidate: ViewerReleaseIdentity,
   phase: (value: string) => void = () => {},
+  witness?: MarkerWitness,
 ): Promise<ViewerMcpRuntimePublicationEvidence> {
+  // This runs before the journal can fence or switch, including recovery from
+  // a journal already at "promoting".
+  await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
+  const initialAuthority = candidate.artifactEvidence === true ? readHotStateAuthority(stateDir) : null;
+  const published = !!current && releasesEqual(current, candidate);
+  let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
+  if (candidate.artifactEvidence === true && current?.hotStateBackend === HOT_STATE_BACKEND
+    && current.revision === candidate.revision && !published) {
+    throw new Error("a different container at the same revision has no distinct SQLite promotion fence");
+  }
+  if (candidate.artifactEvidence === true && !handoff) {
+    if (published) throw new Error("live-work handoff census is missing after publication");
+    const empty = { hosts: {}, pendingMarkers: {} };
+    const claimOwner = initialAuthority?.activationOwner && initialAuthority.releaseRevision === current?.revision
+      ? `structured-host:${JSON.stringify(initialAuthority.activationOwner)}` : undefined;
+    const rows = current ? handoffRows(current, { purpose: "census", claimOwner }) : new Map();
+    const census = candidateHandoffAtFence(empty, rows, processIdentityStatus, {}, claimOwner);
+    const preFenceDeaths = current?.hotStateBackend === HOT_STATE_BACKEND && initialAuthority?.releaseRevision === current.revision
+      ? observeHistoricalDeaths(rows, initialAuthority, processIdentityStatus, current, candidate) : undefined;
+    handoff = { revision: candidate.revision, predecessor: current, census, fenced: false,
+      ...(preFenceDeaths && sameAuthority(initialAuthority, readHotStateAuthority(stateDir)) ? { preFenceDeaths } : {}) };
+    writeDurableJson(handoffFile(candidate.container), handoff);
+  }
+  if (handoff?.predecessor !== undefined && !(handoff.fenced && published)
+    && !targetMatches(handoff.predecessor, current)) throw new Error("the predecessor changed after the host census");
+  const savedEpoch = handoff?.fenceEpoch;
+  if (savedEpoch !== undefined) {
+    const matches = published
+      ? initialAuthority?.epoch === savedEpoch + 1 && authorityMatchesRelease(initialAuthority, candidate)
+      : initialAuthority?.epoch === savedEpoch && initialAuthority.mode === "fencing" && initialAuthority.checkpoint
+        && initialAuthority.releaseRevision === current?.revision;
+    if (!matches) throw new Error("the saved host census belongs to another promotion fence");
+  }
   phase("fencing the current SQLite release");
-  const fence = current?.hotStateBackend === HOT_STATE_BACKEND
-    && candidate.hotStateBackend !== HOT_STATE_BACKEND
-    ? await fenceCurrentSqliteRelease(current.revision, candidate)
-    : null;
-  const publication = switchTarget(candidate, "activate", undefined, fence, phase);
+  let fence: HotStateAuthority | null = null;
+  if (current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision) {
+    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate) : initialAuthority;
+  }
+  if (handoff && current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
+    && (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint)) {
+    throw new Error("the predecessor has no acknowledged host census fence");
+  }
+  if (handoff && (!handoff.fenced || (handoff.predecessor === undefined && !published))) {
+    if (published) throw new Error("the host census was not fenced before publication");
+    const retired = fence?.mode === "fencing" ? retiredHandoffHosts(stateDir, fence) : {};
+    const claimOwner = fence?.mode === "fencing" && fence.activationOwner ? `structured-host:${JSON.stringify(fence.activationOwner)}` : undefined;
+    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers), ...Object.keys(retired)])];
+    const census = current ? candidateHandoffAtFence(
+      handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }), processIdentityStatus, retired, claimOwner,
+    ) : handoff.census;
+    const markerSources = current && fence && handoff.preFenceDeaths
+      && JSON.stringify(current) === JSON.stringify(handoff.predecessor)
+      && ["read", "sqlite"].includes(String(rehearsalRegistryMode(current)))
+      ? (await import("../src/runtime-host/historicalMarkerScope")).readMarkerFenceObservations(
+        stateDir, candidate, current, fence, census, handoff.preFenceDeaths, processIdentityStatus, witness,
+      ) : undefined;
+    handoff = { ...handoff, preFenceDeaths: undefined, markerSources, predecessor: current, census, fenced: true,
+      ...(fence?.mode === "fencing" ? { fenceEpoch: fence.epoch } : {}) };
+    writeDurableJson(handoffFile(candidate.container), handoff);
+  }
+  const { publication } = switchTarget(candidate, "activate", undefined, fence, phase,
+    handoff ? { previousTarget: current, previousAuthority: fence ?? initialAuthority } : undefined);
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
      deployment journal keeps it even when the promote finishes between two
@@ -1352,7 +1948,7 @@ async function reconcileMcpRuntime(
   const runtime = mcpRuntimeStore.stagePreparedPackage(deploymentPackageRoot, `runtime-host-bootstrap-${revision}`, revision);
   try {
     mcpRuntimeStore.installStableLauncher(deploymentPackageRoot);
-    const publication = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
+    const { publication } = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
     const probeEnvironment = mcpProbeEnvironment(stableEndpoint, targetFile, process.env, optionalServiceToken(previous));
     const health = await probeMcpRuntime({
       command: process.execPath,
@@ -1437,7 +2033,7 @@ export async function runBootstrapRelease(
     buildCandidate,
     startCandidate,
     verifyCandidate: (candidate, healthProbeCapability, healthProbeAdmissions) =>
-      verify(candidate, candidate.endpoint, { healthProbeCapability, healthProbeAdmissions }),
+      verify(candidate, candidate.endpoint, { healthProbeCapability, healthProbeAdmissions, bootstrap: true }),
     publishTarget: async (candidate) => {
       await promoteTarget(candidate);
     },
@@ -1473,15 +2069,30 @@ async function main(): Promise<unknown> {
   if (process.env.LLV_DEPLOYMENT_ADAPTER_PROTOCOL !== "1") throw new Error("deployment adapter protocol is required");
   const action = process.argv[2];
   adapterAction = String(action ?? "unknown");
+  adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
-  reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
-  recoverInterruptedReleaseSwitch();
+  if (action !== "resolve-revision") {
+    reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
+    recoverInterruptedReleaseSwitch();
+  }
   if (action === "bootstrap-release") return runBootstrapRelease(input);
   const healthProbeCapability = typeof input.healthProbeCapability === "string"
     ? input.healthProbeCapability
     : undefined;
-  if (action === "resolve-revision") return { revision: await resolveRevision(String(input.revision ?? "")) };
-  if (action === "build-candidate") return buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? ""));
+  if (action === "resolve-revision") {
+    try { return { revision: await resolveRevision(String(input.trackedRevision ?? input.revision ?? ""), input.trackedRevision !== undefined) }; }
+    catch (error) {
+      if (error instanceof DeploymentRevisionRefused) return { revisionRefused: error.message };
+      throw error;
+    }
+  }
+  if (action === "build-candidate") {
+    try { return await buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? "")); }
+    catch (error) {
+      if (!(error instanceof CandidateBuildRefusal)) throw error;
+      return { buildRefused: error.message, retry: error.retry };
+    }
+  }
   if (action === "start-candidate") { await startCandidate(release(input.candidate)); return {}; }
   if (action === "current-release") {
     const current = readCurrentRelease();
@@ -1506,48 +2117,118 @@ async function main(): Promise<unknown> {
       ...(healthProbe ?? {}),
     });
   }
+  const witness = adapterMarkerWitness(input.markerWitness);
   if (action === "promote") {
     const candidate = release(input.candidate);
     if (candidate.mcpRuntime?.source !== "managed") throw new Error("candidate MCP runtime identity is missing");
-    return promoteTarget(candidate, (phase) => reportAdapterPhase(action, phase));
+    return promoteTarget(candidate, (phase) => reportAdapterPhase(action, phase), witness);
   }
   if (action === "verify-promoted") {
     reportAdapterPhase(action, promotedViewerReadinessPhase(null));
     const candidate = release(input.candidate);
     const healthProbe = await delegatedHealthProbeAdmission(healthProbeCapability);
-    while (true) {
-      // Each MCP attempt consumes its admission. Retrying readiness needs a
-      // fresh child admission after the host delegation was authenticated.
-      const admissions = healthProbe ? new McpHealthProbeAdmissions() : null;
-      const health = await verify(candidate, stableEndpoint, {
-        expectedAssetsEndpoint: candidate.endpoint,
-        reportPhase: (phase) => reportAdapterPhase(action, phase),
-        ...(admissions ? { healthProbeCapability: admissions.issue(), healthProbeAdmissions: admissions } : {}),
-      });
-      if (health.ok || !health.processReady) return health;
-      reportAdapterPhase(action, "waiting for promoted MCP readiness");
-      await Bun.sleep(1_000);
-    }
+    const reportPhase = (phase: string) => reportAdapterPhase(action, phase);
+    const ready = async () => {
+      while (true) {
+        const admissions = healthProbe ? new McpHealthProbeAdmissions() : null;
+        const health = await verify(candidate, stableEndpoint, {
+          expectedAssetsEndpoint: candidate.endpoint, reportPhase,
+          ...(admissions ? { healthProbeCapability: admissions.issue(), healthProbeAdmissions: admissions } : {}),
+        });
+        if (health.ok || !health.processReady) return health;
+        reportPhase("waiting for promoted MCP readiness");
+        await Bun.sleep(1_000);
+      }
+    };
+    if (candidate.artifactEvidence !== true) return ready();
+    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
+    const { settledMarkerKeys } = await import("../src/runtime-host/historicalMarkerScope");
+    let record: LiveHandoffRecord | null = null;
+    let censusDigest = "";
+    let markerAcceptance: { censusDigest: string; activation: string } | undefined;
+    const health = await awaitPromotedHandoff(ready, poll => {
+      markerAcceptance = undefined;
+      record ??= readHandoff(candidate, bytes => { censusDigest = createHash("sha256").update(bytes).digest("hex"); });
+      if (!record?.fenced) throw new Error("the predecessor's fenced host census is missing");
+      if (record.predecessor === undefined && candidate.hotStateBackend === HOT_STATE_BACKEND) {
+        throw new Error("the legacy host census cannot identify the published SQLite fence");
+      }
+      const authority = readHotStateAuthority(stateDir);
+      if (!releasesEqual(readTarget(), candidate) || (record.fenceEpoch !== undefined
+        && (authority?.releaseRevision !== candidate.revision || authority.epoch !== record.fenceEpoch + 1))) {
+        throw new Error("the active release differs from the fenced handoff");
+      }
+      const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
+      if (record.fenceEpoch !== undefined && candidate.hotStateBackend === HOT_STATE_BACKEND
+        && (!owner || processIdentityStatus(owner) !== "alive")) throw new Error("the promoted activation owner is unavailable");
+      const pollKeys = poll ? [...Object.keys(record.census.hosts), ...Object.keys(record.census.pendingMarkers)] : undefined;
+      const rows = handoffRows(candidate, { purpose: "adoption", pollKeys });
+      const owns = (claimOwner: string, process: Parameters<typeof processIdentityStatus>[0]) => {
+        const claimant = structuredClaimIdentity(claimOwner);
+        return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
+          && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
+      };
+      const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
+      const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, processIdentityStatus, witness) : []);
+      const pending = Object.fromEntries(Object.entries(record.census.pendingMarkers).filter(([key]) => !settled.has(key)));
+      const adopted = candidateHandoffAdopted(pending, rows, owns);
+      const markers = { total: adopted.total + settled.size, completed: adopted.completed + settled.size };
+      const after = readHotStateAuthority(stateDir);
+      const unchanged = sameAuthority(after, authority);
+      const sameActivationEpoch = candidate.hotStateBackend === HOT_STATE_BACKEND && authority?.mode === "sqlite"
+        && after?.mode === "sqlite" && after.epoch === authority.epoch && after.releaseRevision === candidate.revision;
+      if (!releasesEqual(readTarget(), candidate) || (!unchanged && !sameActivationEpoch)) {
+        throw new Error("the active release changed while verifying handoff");
+      }
+      const activation = unchanged ? readyActivation(after, candidate.revision, processIdentityStatus) : null;
+      if (settled.size && activation) markerAcceptance = { censusDigest, activation };
+      return { hosts, markers, activation };
+    }, reportPhase, () => Bun.sleep(5_000), candidate.hotStateBackend === HOT_STATE_BACKEND
+      ? () => readyActivation(readHotStateAuthority(stateDir), candidate.revision, processIdentityStatus) : undefined);
+    return health.ok && markerAcceptance ? { ...health, markerAcceptance } : health;
   }
   if (action === "candidate-log") return candidateContainerLog(release(input.candidate).container, 200);
   if (action === "rollback") {
     const previous = release(input.previous);
-    reportAdapterPhase(action, "starting the rollback Viewer release");
-    await startCandidate(previous);
-    reportAdapterPhase(action, "verifying the rollback Viewer release");
-    const evidence = await verifyViewer(previous, previous.endpoint);
-    if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
     const previousMcpRuntime = mcpRuntime(input.previousMcpRuntime);
     const candidate = release(input.candidate);
     reportAdapterPhase(action, "fencing the promoted SQLite release");
-    const fence = await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
-    return switchTarget(
+    const currentTarget = readCurrentRelease();
+    if (currentTarget && !targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous)) {
+      throw new Error("rollback target belongs to a different release");
+    }
+    const currentAuthority = readHotStateAuthority(stateDir);
+    const restoredFence = currentAuthority?.mode === "fencing"
+      && currentAuthority.releaseRevision === previous.revision && currentAuthority.checkpoint
+      && targetMatches(currentTarget, previous)
+      ? currentAuthority : null;
+    const fence = restoredFence ?? await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
+    const { publication, authority } = switchTarget(
       previous,
       "restore",
       previousMcpRuntime,
       fence,
       (phase) => reportAdapterPhase(action, phase),
+      { previousTarget: currentTarget, previousAuthority: fence ?? currentAuthority },
     );
+    const assertRestored = () => {
+      const current = readHotStateAuthority(stateDir);
+      if (!authorityMatchesRelease(current, previous) || current?.epoch !== authority?.epoch) {
+        throw new Error("rollback authority changed after restore");
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(previous)) throw new Error("rollback target changed after restore");
+    };
+    assertRestored();
+    reportAdapterPhase(action, "starting the rollback Viewer release");
+    await startRollbackIncumbent(previous, assertRestored);
+    assertRestored();
+    reportAdapterPhase(action, "verifying the rollback Viewer release");
+    const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
+    const evidence = await verifyViewer(previous, previous.endpoint, undefined, undefined,
+      Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertRestored);
+    assertRestored();
+    if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
+    return publication;
   }
   if (action === "stage-host-successor") {
     const candidate = release(input.candidate);
@@ -1588,7 +2269,7 @@ if (import.meta.main) {
   try {
     output = `${JSON.stringify(await main())}\n`;
   } catch (error) {
-    output = `${error instanceof Error ? error.message : "deployment adapter failed"}\n`;
+    output = adapterFailureOutput(error instanceof Error ? error.message : "deployment adapter failed");
     exitCode = 1;
   }
   const stream = exitCode === 0 ? process.stdout : process.stderr;

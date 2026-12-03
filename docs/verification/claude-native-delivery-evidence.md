@@ -1,7 +1,7 @@
 # Claude input during a running turn
 
-Send the decision and follow-ups through the existing composer. On verified
-Claude Code **2.1.325**, a foreground turn accepts two pending native inputs.
+Send the decision and follow-ups through the existing composer. Delegatus admits two pending
+inputs during a foreground turn on Claude Code **2.1.325** and **2.1.334**.
 Both follow-ups reach stdin during the turn and its next supported tool
 boundary reads them in submission order. The existing seat inbox composer
 retains its member manifest, original operations and image ranges; arrivals
@@ -33,7 +33,8 @@ The installed binary advanced from 2.1.323 to 2.1.325 during this fix round.
 The gate correctly refused the unverified version. The final campaign uses a
 byte-identical scratch copy of the installed 2.1.325 executable, retaining its
 version and digest with the check receipts. Version 2.1.323 observations below
-remain historical; current native admission is scoped to 2.1.325.
+remain historical. The 2.1.334 Linux CI job uses the same loopback fixture
+for queued inputs, missing membership and process restart.
 
 ## Reproduce in isolation
 

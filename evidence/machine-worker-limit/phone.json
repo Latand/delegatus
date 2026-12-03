@@ -50,117 +50,216 @@
       "name": "390-en-light-machine-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project7 here · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-light-machine-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
+      }
+    },
+    {
+      "name": "390-en-light-machine-legatus-off",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "false",
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer."
+    },
+    {
+      "name": "390-en-light-machine-legatus-off",
+      "rect": [
+        0,
+        190,
+        390,
+        56
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 56
+      }
+    },
+    {
+      "name": "390-en-light-machine-legatus-on",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "true",
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands."
+    },
+    {
+      "name": "390-en-light-machine-legatus-on",
+      "rect": [
+        0,
+        190,
+        390,
+        83
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 83
+      }
+    },
+    {
+      "name": "390-en-light-machine-settings-legatus-on",
+      "rect": [
+        0,
+        0,
+        390,
+        844
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(28, 28, 34)",
+        "titleX": 16,
+        "stateWeight": 400,
+        "stateColor": "rgb(108, 108, 121)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 326,
+        "inputY": 148,
+        "inputH": 34,
+        "stateRight": 314,
+        "stateTop": 167.5,
+        "stateBottom": 184
+      },
+      "dot": null,
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 844
       }
     },
     {
       "name": "390-en-light-machine-overview",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
@@ -216,78 +315,76 @@
       "name": "390-en-light-own-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project7 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-light-own-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -343,78 +440,76 @@
       "name": "390-en-light-over-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project11 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-light-over-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -467,117 +562,216 @@
       "name": "390-en-dark-machine-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project7 here · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-dark-machine-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
+      }
+    },
+    {
+      "name": "390-en-dark-machine-legatus-off",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "false",
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer."
+    },
+    {
+      "name": "390-en-dark-machine-legatus-off",
+      "rect": [
+        0,
+        190,
+        390,
+        56
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 56
+      }
+    },
+    {
+      "name": "390-en-dark-machine-legatus-on",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "true",
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands."
+    },
+    {
+      "name": "390-en-dark-machine-legatus-on",
+      "rect": [
+        0,
+        190,
+        390,
+        83
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 83
+      }
+    },
+    {
+      "name": "390-en-dark-machine-settings-legatus-on",
+      "rect": [
+        0,
+        0,
+        390,
+        844
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(232, 232, 236)",
+        "titleX": 16,
+        "stateWeight": 400,
+        "stateColor": "rgb(139, 139, 152)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 326,
+        "inputY": 148,
+        "inputH": 34,
+        "stateRight": 314,
+        "stateTop": 167.5,
+        "stateBottom": 184
+      },
+      "dot": null,
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 844
       }
     },
     {
       "name": "390-en-dark-machine-overview",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
@@ -633,78 +827,76 @@
       "name": "390-en-dark-own-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project7 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-dark-own-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -760,78 +952,76 @@
       "name": "390-en-dark-over-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Workers per project11 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-en-dark-over-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasBack·SettingsSound alertsKeep screen awakeThe screen sleeps on this device's usual timer.Shared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsSections·Roles and workersRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -884,117 +1074,216 @@
       "name": "390-uk-light-machine-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-light-machine-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
+      }
+    },
+    {
+      "name": "390-uk-light-machine-legatus-off",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "false",
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь."
+    },
+    {
+      "name": "390-uk-light-machine-legatus-off",
+      "rect": [
+        0,
+        190,
+        390,
+        66.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 66.5
+      }
+    },
+    {
+      "name": "390-uk-light-machine-legatus-on",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "true",
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь."
+    },
+    {
+      "name": "390-uk-light-machine-legatus-on",
+      "rect": [
+        0,
+        190,
+        390,
+        99.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 99.5
+      }
+    },
+    {
+      "name": "390-uk-light-machine-settings-legatus-on",
+      "rect": [
+        0,
+        0,
+        390,
+        844
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(28, 28, 34)",
+        "titleX": 16,
+        "stateWeight": 400,
+        "stateColor": "rgb(108, 108, 121)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 326,
+        "inputY": 148,
+        "inputH": 34,
+        "stateRight": 314,
+        "stateTop": 167.5,
+        "stateBottom": 184
+      },
+      "dot": null,
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 844
       }
     },
     {
       "name": "390-uk-light-machine-overview",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
@@ -1050,78 +1339,76 @@
       "name": "390-uk-light-own-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-light-own-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -1177,78 +1464,76 @@
       "name": "390-uk-light-over-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт11 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-light-over-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -1301,117 +1586,216 @@
       "name": "390-uk-dark-machine-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-dark-machine-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
+      }
+    },
+    {
+      "name": "390-uk-dark-machine-legatus-off",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "false",
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь."
+    },
+    {
+      "name": "390-uk-dark-machine-legatus-off",
+      "rect": [
+        0,
+        190,
+        390,
+        66.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 66.5
+      }
+    },
+    {
+      "name": "390-uk-dark-machine-legatus-on",
+      "labelX": 16,
+      "siblingX": 16,
+      "switchW": 48,
+      "switchH": 44,
+      "checked": "true",
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь."
+    },
+    {
+      "name": "390-uk-dark-machine-legatus-on",
+      "rect": [
+        0,
+        190,
+        390,
+        99.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 190,
+        "width": 390,
+        "height": 99.5
+      }
+    },
+    {
+      "name": "390-uk-dark-machine-settings-legatus-on",
+      "rect": [
+        0,
+        0,
+        390,
+        844
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(232, 232, 236)",
+        "titleX": 16,
+        "stateWeight": 400,
+        "stateColor": "rgb(139, 139, 152)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 326,
+        "inputY": 148,
+        "inputH": 34,
+        "stateRight": 314,
+        "stateTop": 167.5,
+        "stateBottom": 184
+      },
+      "dot": null,
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 0,
+        "y": 0,
+        "width": 390,
+        "height": 844
       }
     },
     {
       "name": "390-uk-dark-machine-overview",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
@@ -1467,78 +1851,76 @@
       "name": "390-uk-dark-own-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-dark-own-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     },
     {
@@ -1594,78 +1976,76 @@
       "name": "390-uk-dark-over-settings-row",
       "rect": [
         0,
-        568,
+        140,
         390,
-        46
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
       "text": "Воркерів на проєкт11 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 568,
+        "y": 140,
         "width": 390,
-        "height": 46
+        "height": 50
       }
     },
     {
       "name": "390-uk-dark-over-settings",
       "rect": [
         0,
-        220.875,
+        0,
         390,
-        623.125
+        844
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 18,
         "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 46,
-        "stateWeight": 500,
+        "titleX": 16,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
         "inputX": 326,
-        "inputY": 574,
+        "inputY": 148,
         "inputH": 34,
         "stateRight": 314,
-        "stateTop": 591.25,
-        "stateBottom": 607.75
+        "stateTop": 167.5,
+        "stateBottom": 184
       },
       "dot": null,
-      "text": "atlasНазад·НалаштуванняЗвукові сповіщенняНе гасити екранЕкран гасне за звичайним таймером цього пристрою.Спільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняРозділи·Ролі й воркериРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
         "x": 0,
-        "y": 220.875,
+        "y": 0,
         "width": 390,
-        "height": 623.125
+        "height": 844
       }
     }
   ],

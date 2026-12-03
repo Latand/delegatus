@@ -246,7 +246,7 @@ test("issue 1033: a ref outside the canonical repository's branches is refused b
   const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
 
   await expect(coordinator.requestViewerDeployment({ ref: "refs/tags/v1", idempotencyKey: "deploy-tag" }))
-    .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, or a full commit SHA");
+    .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, a full commit SHA, or a unique tracked-branch prefix of at least 7 hex characters");
 
   expect(adapter.calls).toEqual([]);
   store.close();

@@ -66,6 +66,9 @@ test("username and name checks follow the link's rules", () => {
   expect(validCloneName("  ")).toBe(false);
   expect(validCloneName("a".repeat(65))).toBe(false);
   expect(validCloneName("Сова\nдруга")).toBe(false);
+  expect(validCloneName("Night\u0085Owl")).toBe(false);
+  expect(validCloneName("Night\u009fOwl")).toBe(false);
+  expect(validCloneName("NightOwl")).toBe(true);
 });
 
 test("only a t.me newbot link is opened", () => {

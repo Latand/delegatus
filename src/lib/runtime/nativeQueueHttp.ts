@@ -11,13 +11,17 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
 import { admitConversationMember } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
+import { limitedImageReach } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
+import type { NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
 import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord, type DeliveryProgressPort } from "./recordWait";
@@ -98,6 +102,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   let files: InboxFileUpload[] = [];
   let batch = "";
+  let inlinePictures = false;
   /* #1629: the composer stages attachments as bytes, exactly as it does for an
      ordinary send, so a queued message must be able to carry them. The bytes are
      admitted and content-addressed HERE and the command carries refs — the same
@@ -119,6 +124,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
       body = { ...(body as Record<string, unknown>), images: dependencies.storeImages(admitted.images) };
+      inlinePictures = true;
     }
     /* #1652: a general attachment takes the road it takes on an ordinary send.
        The same admission refuses a bad file with its reason, the bytes land in
@@ -147,6 +153,23 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   }
   try { command = parseRuntimeCommand("native-queue", body); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "invalid native queue command" }, { status: 400 }); }
+  /* Stored refs are held to the project, as on a send. This conversation's own
+     queue also vouches for the pictures it holds, whoever queued them and
+     whether or not they were ever noted. */
+  if (command.kind === "native-queue" && command.images?.length) {
+    const reach = inlinePictures ? null : limitedImageReach(request);
+    const unnoted = reach ? command.images.filter((image) => !imageWithinProjects(image.sha256, reach.allows)) : [];
+    if (unnoted.length) {
+      let entries: NativeQueueRecord[];
+      try { entries = await client.nativeQueueRead(command.conversationId); }
+      catch { return NextResponse.json({ error: "native queue history is unavailable", retryable: true }, { status: 503 }); }
+      const held = new Set(entries.flatMap((entry) => entry.versions.flatMap((version) => version.images.map((image) => image.sha256))));
+      if (!unnoted.every((image) => held.has(image.sha256))) {
+        return NextResponse.json({ error: "a stored image is outside your projects", code: ATTACHMENT_OUTSIDE_PROJECT }, { status: 403 });
+      }
+    }
+    await noteConversationImages(command.conversationId, command.images);
+  }
   /* A8: the composer's Queue-for-Codex hand-off is an accepted message the
      moment the journal commits it. Its owner row and record exist before the
      command leaves this process, under an operation id the row mints and every
