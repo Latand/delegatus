@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
-import WebSocket from "ws";
+import type WebSocket from "ws";
 import { procBackend } from "@/lib/proc";
 import { redactBounded } from "@/lib/monitor/redact";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
@@ -15,6 +15,10 @@ import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import type { ProcessIdentity, StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
 import { startupStderrText } from "./startupStderr";
 import { bindSignalDomain, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
+
+// Keep socket initialization behind the vacuum worker dispatch in the Bun bundle.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const CallbackWebSocket = require("ws") as typeof WebSocket;
 
 export interface CodexSocketOwner { endpoint: string; process: ProcessIdentity; signalDomain?: AgentSignalDomain; signalBoundary?: SignalBoundaryOff }
 export type CodexTransport = Pick<ChildProcessWithoutNullStreams, "pid" | "stdin" | "stdout" | "stderr" | "kill"> & EventEmitter;
@@ -170,7 +174,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     this.durableExitExpected = hostExitWriterPending(owner.process) || Boolean(readHostExit(owner.process)?.exit);
     this.directoryIdentity = fs.lstatSync(path.dirname(codexSocketPath(owner.endpoint)!));
     this.stdin = new Writable({ write: (chunk, _encoding, callback) => {
-      if (this.socket?.readyState !== WebSocket.OPEN) { callback(new Error("Codex callback connection is closed")); return; }
+      if (this.socket?.readyState !== CallbackWebSocket.OPEN) { callback(new Error("Codex callback connection is closed")); return; }
       this.socket.send(String(chunk).trimEnd(), callback);
     }, final: callback => { this.socket?.close(); callback(); } });
     // Install connection error handlers before a caller can send any bytes.
@@ -490,7 +494,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     const physical = verifiedSocket({ endpoint: this.endpoint, process: { pid: this.pid, startIdentity: this.startIdentity, bootEpoch: this.bootEpoch } });
     if (!physical) throw new Error("Codex callback socket changed before connection");
     // Older reviewed servers reject compression extension negotiation.
-    const socket = new WebSocket(`ws+unix://${physical}:/`, { perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 64 * 1024 * 1024 });
+    const socket = new CallbackWebSocket(`ws+unix://${physical}:/`, { perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 64 * 1024 * 1024 });
     this.socket = socket;
     socket.on("error", error => this.emit("error", error));
     socket.on("message", data => this.stdout.write(`${data.toString()}\n`));

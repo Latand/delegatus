@@ -108,20 +108,23 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
       globalThis.setInterval = (callback, ms, ...args) =>
         interval(callback, ms === 60_000 ? 10 : ms, ...args);
     `);
+    const isolatedEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      TMPDIR: process.env.TMPDIR,
+      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+    };
     const child = Bun.spawn([process.execPath, "run", "--preload", preload, bundle], {
       cwd: directory,
       env: {
-        PATH: process.env.PATH,
-        HOME: process.env.HOME,
-        USERPROFILE: process.env.USERPROFILE,
-        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-        TMPDIR: process.env.TMPDIR,
+        ...isolatedEnv,
         LLV_STATE_DIR: directory,
         LLV_RUNTIME_JOURNAL: filename,
         LLV_RUNTIME_HOST_SOCKET: process.platform === "win32"
           ? `\\\\.\\pipe\\${path.basename(directory)}`
           : "./host.sock",
-        LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
       },
       stdin: "ignore",
       stdout: "ignore",
@@ -150,6 +153,22 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
     expect(stderr).toContain("[runtime journal] vacuum reclaimed");
     expect(inspectRuntimeJournalFreelist(filename).freelistPages).toBeLessThan(before.freelistPages);
     expect(fs.statSync(filename).size).toBeLessThan(beforeBytes);
+
+    const importProbe = path.join(directory, "vacuum-import-probe.mjs");
+    fs.writeFileSync(importProbe, `
+      const ws = require.resolve("ws");
+      const report = () => console.log("ws loaded:", Object.hasOwn(require.cache, ws));
+      report();
+      process.on("exit", report);
+    `);
+    const workerState = path.join(directory, "worker-state");
+    fs.mkdirSync(workerState);
+    const worker = Bun.spawnSync([
+      process.execPath, "run", "--preload", importProbe, bundle, "--journal-vacuum", filename,
+    ], { cwd: directory, env: { ...isolatedEnv, LLV_STATE_DIR: workerState }, timeout: 5_000 });
+    if (!worker.success) throw new Error(worker.stderr.toString());
+    expect(worker.stdout.toString().trim().split(/\r?\n/)).toEqual(["ws loaded: false", "ws loaded: false"]);
+    expect(fs.readdirSync(workerState)).toEqual([]);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
