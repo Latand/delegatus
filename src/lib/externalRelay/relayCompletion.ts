@@ -47,6 +47,9 @@ export async function completeRelayRequest(
     if (attempted && Date.now() >= until()) return result("unconfirmed");
     attempted = true;
     authorizedBody();
+    const choiceKeyboard = body.outcome === "answered" && !!body.answer.choice_buttons;
+    const plainKeyboard = body.outcome === "answered" && body.answer.format === undefined
+      && (choiceKeyboard || !!body.answer.buttons?.length);
     let responseStatus = 0;
     try {
       await relayCall(relay.api_base, `/requests/${encodeURIComponent(requestId)}/complete`, "POST", body, relay.credential,
@@ -64,6 +67,14 @@ export async function completeRelayRequest(
         if (allowOwnerReply && error.status === 409 && error.code === "already_completed") return result("unconfirmed");
         if (unresolved && error.status >= 400 && error.status < 500) return refused();
         if (tooLong && error.status >= 400 && error.status < 500 && error.status !== 429) return refused();
+        if (plainKeyboard && body.outcome === "answered" && (error.status === 413 || error.status === 415
+          || error.status === 400 && error.code === "malformed" || error.status === 422 && error.code === "invalid_format")) {
+          downgraded = true;
+          const { action, text, reply_to } = body.answer;
+          body = { ...body, answer: { action, text, reply_to } };
+          markDowngrade(refusal);
+          continue;
+        }
         const v2 = body.outcome === "answered" && body.answer.format !== undefined;
         if (v2 && body.outcome === "answered" && (error.status === 400 && error.code === "malformed" && body.answer.mentions?.length
           || error.status === 422 && (body.answer.attachments?.some(file => file.kind === "photo") || hasActiveMediaReference(body.answer.text)))) return refused();
@@ -93,11 +104,11 @@ export async function completeRelayRequest(
           markDowngrade(refusal);
           continue;
         }
-        if (v2 && [415, 422].includes(error.status)) return refused();
+        if ((v2 || downgraded) && [415, 422].includes(error.status)) return refused();
         if (error.status === 413 && body.outcome === "answered") {
           const answer = body.answer;
           if ([...answer.text].length <= plainMax && (answer.format !== "plain"
-            || answer.buttons?.length || answer.mentions?.length || answer.attachments?.length)) {
+            || answer.buttons?.length || answer.choice_buttons || answer.mentions?.length || answer.attachments?.length)) {
             const { action, text, reply_to } = answer;
             body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [] } };
             markDowngrade(refusal);
@@ -113,7 +124,8 @@ export async function completeRelayRequest(
         }
         if ([400, 401, 404, 409, 413, 426].includes(error.status)) return refused();
       }
-      unresolved = !!allowOwnerReply;
+      // An uncertain keyboard delivery keeps its original body on retries.
+      unresolved ||= !!allowOwnerReply || choiceKeyboard || plainKeyboard;
       if (Date.now() >= until()) return result("unconfirmed");
       if (body.outcome === "answered" && (body.answer.format !== undefined || tooLong) && error instanceof ExternalRelayError && error.status === 429 && error.retryAfterSeconds !== null) wait = Math.max(1, error.retryAfterSeconds * 1000);
       await new Promise(resolve => setTimeout(resolve, Math.min(wait, Math.max(0, until() - Date.now()))));

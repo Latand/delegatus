@@ -18,7 +18,7 @@ import { readOperatorSettings } from "@/lib/operator/settings";
 export interface SeatAgendaEntry {
   seq: number;
   id: string;
-  kind: "legatus-question" | "operator-launch" | "legatus-message";
+  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message";
   target: string;
   source_project: string;
   ref: string;
@@ -183,6 +183,19 @@ export async function reconcileOperatorLaunchAgenda(registry: AgentRegistry, lim
   const remaining = seatTickWorkRemainingMs();
   await registry.recordOperatorLaunchWakes(pending.map(wake => wake.launchId),
     remaining === undefined ? undefined : Date.now() + remaining);
+}
+
+export async function queueCapacityIncident(project: string, generation: string, since: number, reason: string, current: () => boolean) {
+  const id = `capacity-critical:${generation}:${since}`;
+  const db = readableAgenda();
+  if (db?.query("SELECT 1 FROM seat_agenda WHERE id=?").get(id)) return;
+  if (!db) await initializeStateCollectionsAsync(filename(), []);
+  await stateTransactionAsync(filename(), "seat-agenda", writer => {
+    if (!current()) return;
+    writer.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text)
+      VALUES (?, 'capacity-critical', '', ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
+      .run(id, project, id, reason);
+  });
 }
 
 function legatusFormAgendaGeneration(): string | null {
