@@ -12,7 +12,8 @@ import { pipelineDeliveryLookup } from "@/lib/pipelines/store";
 import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSuccessor";
 import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
-import { releaseCutFromTag } from "../../../scripts/release-verify";
+import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { readmeCaptureSeal, releaseCutFromTag } from "../../../scripts/release-verify";
 import { readReleaseProject, terminalReleasePreparation } from "./store";
 import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import { MAX_STAGE_PROMPT_LENGTH } from "@/lib/pipelines/limits";
@@ -244,6 +245,15 @@ function mergeActive(lane: Pipeline): boolean {
     && ["queued", "checking", "waiting-checks", "updating", "merging", "refreshing"].includes(lane.merge.state);
 }
 
+/** Resolve only the controller's recorded capture head, including a visual recapture. */
+export async function preparationCaptureSeal(preparation: Pipeline, repoDir: string): Promise<string | undefined> {
+  const attempt = latestOperationalStageAttempt(preparation, "shots-fix") ?? latestOperationalStageAttempt(preparation, "capture");
+  const observed = attempt?.report?.provenance;
+  if (attempt?.state !== "passed" || !observed?.head || observed.uncommitted?.length !== 0) return undefined;
+  try { return await readmeCaptureSeal(repoDir, observed.head); }
+  catch { return undefined; }
+}
+
 export function releaseControllerForSources(sources: SeatTickSources) {
   // The original preparation can retain a cancelled merge after ownership moves.
   const lanes = () => {
@@ -310,6 +320,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       }
       let recovery: { commit: string; pr: number; cut: string | null } | null = null;
       let recoveryForPipeline: string | undefined;
+      let captureSeal: string | undefined;
       if (releasePrs.length) {
         const { live, history } = releaseProject();
         const recorded = versionMismatch ? [live, ...history] : [live];
@@ -345,13 +356,14 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const proof = unique[0]!;
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
           recoveryForPipeline = proof.preparationId;
+          captureSeal = await preparationCaptureSeal(snapshot.find(proof.preparationId)!, repoDir);
         } else if (versionMismatch && releasePrs.length === 1) {
           // Preserve the named missing-cut blocker when GitHub has a candidate
           // but no recorded preparation proves it.
           recovery = { commit: releasePrs[0]!.commit, pr: releasePrs[0]!.pr, cut: null };
         }
       }
-      return { repoDir, src, recovery, recoveryForPipeline, policy: { now: sources.now(), enabled: setting.enabled, requested: false,
+      return { repoDir, src, recovery, recoveryForPipeline, captureSeal, policy: { now: sources.now(), enabled: setting.enabled, requested: false,
         tickEnabled: effectiveSeatTickSettings(sources.settings(project), sources.now(), SEAT_TICK_WAKE_INTERVAL_MS).enabled,
         mergeEnabled: mergeOnReviewEnabled(project),
         live: snapshot.current.some(p => {

@@ -444,7 +444,7 @@ and seed hashes, and each vector's hash. A full capture copies this record to
 `capture-run.json` and `provenance.json` in the README media directory.
 
 The driver builds the preparation checkout at the verified cut. The publication
-reviewer checks the evidence against the final integrated checkout.
+reviewer checks the retained record against the run ID and digest sealed by the controller from the successful capture commit. Preflight compares both manifests and all eight SVGs in the integrated Git tree.
 
 **`capture`** (builder). Its brief:
 
@@ -506,7 +506,7 @@ with `needs_decision` until a quoted operator go names them. Its brief:
 
 - The merged release PR, its integrated main commit and the version name the
   tag action. Review and publish both run
-  `bun scripts/release-verify.ts --preflight --cut <cut> --tag vX.Y.Z --pr <number>`
+  `bun scripts/release-verify.ts --preflight --cut <cut> --tag vX.Y.Z --pr <number> --capture-seal <approved-seal>`
   at that exact commit. Preflight rejects a moved checkout, a commit off
   main, invalid provenance (compared with the reviewed PR head's capture inputs),
   conflicting release tags or a product path in

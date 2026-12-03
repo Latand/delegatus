@@ -914,6 +914,11 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     lane.runs.find(run => run.stageId === id)!.attempts.push({ n: 1, state: "passed", effectiveRole: stage.effectiveRole, completedAt: lane.closedAt,
       outputBaseHead: reviewed } as never);
   }
+  const captureAttempt = lane.runs.find(run => run.stageId === "capture")!;
+  captureAttempt.attempts.push({ state: "passed", report: { provenance: { head: reviewed, uncommitted: [] } } } as never);
+  const { preparationCaptureSeal } = await import("./production");
+  const approved = await preparationCaptureSeal(lane, root);
+  expect(approved).toBe(`llv-readme-sample:${createHash("sha256").update(fs.readFileSync(path.join(directory, "llv-readme-sample.json"))).digest("hex")}`);
   let merged: string | null = null; const writes: string[][] = [];
   const head = () => git("ls-remote", remote, "refs/heads/release").split(/\s+/)[0];
   const forgeRead: AutoMergePorts["run"] = async args => {
@@ -949,6 +954,8 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   h.lanes.release = { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,
     declined: false, mergeCommit: lane.merge?.mergeCommit, pr: lane.merge?.prNumber };
   mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, cut } }));
+  const observePreparation = h.ports.observe;
+  h.ports.observe = async (...args) => ({ ...(await observePreparation(...args))!, captureSeal: approved });
   h.policy.deployments = [{ revision: cut, at: 0 }];
   h.policy.isAncestor = (a, b) => { try { git("merge-base", "--is-ancestor", a, b); return true; } catch { return false; } };
   await productionReleaseController(h.ports).reconcile(h.project);
@@ -965,14 +972,14 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   const { readmeProvenance } = await import("../../../scripts/release-verify");
   const ports = { now: () => 0, wait: async () => {}, registry: async () => null,
     readFileAt: async (revision: string, file: string) => execFileSync("git", ["show", `${revision}:${file}`], { cwd: root, env }),
-    provenance: (inputs?: { generatorSha256: string; seedSha256: string }) => readmeProvenance(root, inputs, directory),
+    provenance: (inputs: { generatorSha256: string; seedSha256: string }, commit: string, seal?: string) => readmeProvenance(root, commit, inputs, seal, directory),
     command: async (file: string, args: string[]) => {
       if (file === "git") return git(...args);
       expect(args.slice(0, 3)).toEqual(["pr", "view", "7"]);
       return JSON.stringify({ state: "MERGED", baseRefName: "main", headRefOid: reviewed, mergeCommit: { oid: merged } });
     } };
   expect(await verifyRelease("v1.1.0", cut, ports)).toEqual({ errors: ["release preflight requires --pr with the merged release PR number"] });
-  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber));
+  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber), approved);
   expect(result.errors).toEqual([]);
   expect(result.nextStep).toBe("create-and-push");
   expect(git("tag", "--list", "v1.1.0")).toBe("");

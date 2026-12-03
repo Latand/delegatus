@@ -61,9 +61,12 @@ test("a frozen release cut refreshes its tools and the verifier accepts the refr
     });
     writer.writeReadmeCaptureRecord(evidence, media, "llv-readme-frozen", 0, writer.readmeCaptureInputs(cut), assets);
     // Execute the refreshed verifier from the old checkout, using real Git.
-    const { readmeProvenance, verifyRelease } = await import(pathToFileURL(path.join(cut, "scripts/release-verify.ts")).href);
-    expect(readmeProvenance(cut, undefined, evidence)).toBe(true);
+    const { readmeCaptureSeal, readmeProvenance, verifyRelease } = await import(pathToFileURL(path.join(cut, "scripts/release-verify.ts")).href);
+    checkout(cut, "add", ...tools, "docs/media/readme");
+    checkout(cut, "commit", "-m", "refreshed release capture");
     const cutSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: cut, env, encoding: "utf8" }).trim();
+    const approved = await readmeCaptureSeal(cut, cutSha);
+    expect(await readmeProvenance(cut, cutSha, writer.readmeCaptureInputs(cut), approved, evidence)).toBe(true);
     const ports = { command: async (file: string, args: string[]) => file === "git"
       ? execFileSync(file, args, { cwd: cut, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
       : JSON.stringify({ state: "OPEN", headRefOid: cutSha, baseRefName: "main", mergeCommit: null }),
