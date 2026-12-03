@@ -287,8 +287,8 @@ wait for the next deployment. A project with no deployment ledger has
 no cut, and the release setting is not offered there (Deferred).
 
 **Where the tag goes.** The controller starts the preparation branch at the
-cut. Preparation refreshes the verifier and hook with
-`scripts/bootstrap-release-tools.ts` without merging or rebasing newer product
+cut. Preparation refreshes the capture driver, verifier and hook with
+the current main copy of `scripts/bootstrap-release-tools.ts` without merging or rebasing newer product
 work into the branch. The ordinary queue can squash the PR onto a newer main
 tree. Preflight requires the merged PR number, verifies that the tagged commit
 is on current `origin/main`, checks the release PR's own delta, and verifies
@@ -438,9 +438,10 @@ outside the repository, and a vector SVG, which is what the README uses and
 what the publication gate admits. It already refuses a shot whose required text
 is missing or whose forbidden text shows, runs the gate's text classifier and
 its raster inspection with OCR on every frame, and keeps a vector only when
-Chrome renders it back to what its PNG shows. It writes `provenance.json` with
-each file's hash and the hashes of the driver and the seed. Nothing new is
-needed to take the pictures.
+Chrome renders it back to what its PNG shows. The driver saves a record named
+for the run ID beside the review PNGs. It includes the ID, start time, driver
+and seed hashes, and each vector's hash. A full capture copies this record to
+`capture-run.json` and `provenance.json` in the README media directory.
 
 The driver builds the preparation checkout at the verified cut. The publication
 reviewer checks the evidence against the final integrated checkout.
@@ -452,16 +453,16 @@ reviewer checks the evidence against the final integrated checkout.
 - Run `bun run build`, then `bun scripts/capture-readme-media.ts`, one at a
   time through `scripts/gate-slot.sh`, with a private HOME, XDG, TMPDIR and
   `LLV_STATE_DIR`, the Viewer control URL on a closed port, Chrome through a
-  wrapper that records its PID, and `LLV_README_EVIDENCE_DIR` in the stage's
-  scratch so two lanes never share review frames.
+  wrapper that records its PID, and `LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/readme"`
+  so the publication lane can verify the retained capture record.
 - When the driver refuses a shot because the screen moved (a renamed label, a
   control in a new place, a panel of a new size), update that shot's definition
   or the demo seed, run `scripts/capture-readme-media.test.ts` by path, and
   capture again. Never loosen a privacy check, the render-back limit, or a
   required text the README caption still promises.
 - Read all eight review PNGs before committing. Commit the vectors,
-  `provenance.json` and any driver or seed change; push. Close every browser by
-  its recorded PID.
+  `capture-run.json`, `provenance.json` and any driver or seed change; push.
+  Close every browser by its recorded PID.
 - The set of shots stays as it is. A new or a dropped picture is the seat's
   task (Deferred).
 

@@ -1,9 +1,112 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { releaseCutFromTag, releasePreflight, releasePublished, verifyRelease, type ReleasePreflight, type VerifyPorts } from "./release-verify";
+import { readmeCaptureInputs, sha256, writeReadmeCaptureRecord } from "./capture-readme-media";
+import { readmeProvenance, releaseCutFromTag, releasePreflight, releasePublished, verifyRelease, type ReleasePreflight, type VerifyPorts } from "./release-verify";
+describe("README capture provenance", () => {
+  let scratch: string, evidenceDir: string, root: string, mediaDir: string, provenance: string, record: string;
+  const runId = "llv-readme-sample";
+  const time = "2026-01-01T00:00:00.000Z";
+  const save = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+  const readManifest = () => JSON.parse(fs.readFileSync(provenance, "utf8"));
+  function expectVerified(result: boolean) {
+    expect(readmeProvenance(root, undefined, evidenceDir)).toBe(result);
+    expect(readmeProvenance(root, readmeCaptureInputs(root), evidenceDir)).toBe(result);
+  }
+
+  beforeEach(() => {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), "readme-release-"));
+    root = path.join(scratch, "checkout");
+    evidenceDir = path.join(scratch, "retained");
+    fs.mkdirSync(evidenceDir);
+    mediaDir = path.join(root, "docs/media/readme");
+    provenance = path.join(mediaDir, "provenance.json");
+    record = path.join(mediaDir, "capture-run.json");
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.mkdirSync(path.join(root, "scripts"));
+    fs.writeFileSync(path.join(root, "scripts/capture-readme-media.ts"), "original driver");
+    fs.writeFileSync(path.join(root, "scripts/readme-demo-state.ts"), "original seed");
+    const assets = Array.from({ length: 8 }, (_, i) => {
+      const name = `frame-${i}.svg`;
+      const svg = `<svg><desc>${i}</desc></svg>`;
+      fs.writeFileSync(path.join(mediaDir, name), svg);
+      return { path: name, sha256: sha256(svg) };
+    });
+    writeReadmeCaptureRecord(evidenceDir, mediaDir, runId, Date.parse(time), readmeCaptureInputs(root), assets);
+  });
+  afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  test("accepts the record emitted by a complete capture", () => {
+    expect(readManifest()).toMatchObject({ runId, capturedAt: time });
+    expect(fs.readFileSync(record)).toEqual(fs.readFileSync(path.join(evidenceDir, `${runId}.json`)));
+    expectVerified(true);
+  });
+
+  test("refuses a hand-edited hash matching a replacement driver", () => {
+    const manifest = readManifest();
+    fs.writeFileSync(path.join(root, manifest.generator), "changed driver");
+    manifest.generatorSha256 = readmeCaptureInputs(root).generatorSha256;
+    save(provenance, manifest);
+    expectVerified(false);
+    save(record, manifest);
+    expectVerified(false);
+  });
+
+  test("refuses a hand-edited hash matching a replacement SVG", () => {
+    const manifest = readManifest();
+    const asset = manifest.assets[7];
+    const svg = "<svg><desc>changed frame</desc></svg>";
+    fs.writeFileSync(path.join(mediaDir, asset.path), svg);
+    asset.sha256 = sha256(svg);
+    save(provenance, manifest);
+    expectVerified(false);
+    save(record, manifest);
+    expectVerified(false);
+  });
+
+  test("requires a capture record", () => {
+    fs.unlinkSync(record);
+    expectVerified(false);
+  });
+
+  test("requires the independently retained record even when the checkout agrees", () => {
+    fs.unlinkSync(path.join(evidenceDir, `${runId}.json`));
+    expectVerified(false);
+  });
+
+  test("refuses a checkout used as the evidence directory", () => {
+    fs.copyFileSync(record, path.join(mediaDir, `${runId}.json`));
+    expect(readmeProvenance(root, undefined, mediaDir)).toBe(false);
+  });
+
+  test("refuses a retained filename linked to a checkout copy", () => {
+    const original = path.join(evidenceDir, `${runId}.json`);
+    fs.unlinkSync(original);
+    fs.symlinkSync(record, original);
+    expectVerified(false);
+    fs.unlinkSync(original);
+    fs.linkSync(record, original);
+    expectVerified(false);
+  });
+
+  test("refuses a run id that points outside the evidence directory", () => {
+    const manifest = { ...readManifest(), runId: "../checkout/docs/media/readme/capture-run" };
+    save(provenance, manifest);
+    save(record, manifest);
+    expectVerified(false);
+  });
+
+  test.each(["runId", "capturedAt"])("requires %s even when both files agree", field => {
+    const manifest = readManifest();
+    delete manifest[field];
+    save(record, manifest);
+    save(provenance, manifest);
+    expectVerified(false);
+  });
+});
+
 const valid = (): ReleasePreflight => ({ tag: "v1.2.0", version: "1.2.0", localTag: "absent", remoteTag: "absent", npmVersion: false,
   files: ["CHANGELOG.md", "package.json", "docs/media/readme/board.svg"], provenance: true, clean: true });
 test("preflight refuses product changes, existing tags or packages, stale frames and dirty heads", () => {
