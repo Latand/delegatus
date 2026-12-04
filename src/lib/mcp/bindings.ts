@@ -9792,6 +9792,11 @@ function prototypeSeatReceiptScope(mode: "publish" | "read", args: McpToolArgs, 
   if (projects.size !== 1) return null;
   const project = [...projects][0];
   if (!project) return null;
+  if (args.taskId !== undefined && (typeof args.taskId !== "string" || !args.taskId)) return null;
+  const stage = prototypeStageForConversation(caller.conversationId,
+    dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines);
+  if (stage && stage.taskIds.length !== 1 && (mode === "publish" || args.taskId === undefined)) return null;
+  if (mode === "publish" && stage && args.taskId !== undefined && args.taskId !== stage.taskIds[0]) return null;
   if (mode === "publish" && typeof args.issueReport === "string") {
     const directory = dependencies.issueReportsDir?.();
     const digest = resolveIssueReportDigestForReplay(args.issueReport, directory);
@@ -9800,11 +9805,6 @@ function prototypeSeatReceiptScope(mode: "publish" | "read", args: McpToolArgs, 
       reconcilePendingIssueReportForms(project, preview);
     }
   }
-  if (args.taskId !== undefined && (typeof args.taskId !== "string" || !args.taskId)) return null;
-  const stage = prototypeStageForConversation(caller.conversationId,
-    dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines);
-  if (stage && stage.taskIds.length !== 1 && (mode === "publish" || args.taskId === undefined)) return null;
-  if (mode === "publish" && stage && args.taskId !== undefined && args.taskId !== stage.taskIds[0]) return null;
   return prototypeProjectReceiptScope(caller.conversationId, (args.taskId as string | undefined) ?? stage?.taskIds[0] ?? null, project);
 }
 
