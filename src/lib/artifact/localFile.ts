@@ -198,15 +198,18 @@ function privateAreas(): PrivateArea[] {
   return areas;
 }
 
+type FilePurpose = "evidence-html" | "agent-markdown";
+
 /**
  * Whether no private area vetoes a path. A file candidate passes a passage of
  * its class; a project root candidate passes only a passage that serves every
  * file, because a project root inside evidence would serve its other files.
  */
-function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | "evidence-html"): boolean {
+function privatePathAllowed(candidate: string, areas: readonly PrivateArea[], purpose?: "project-root" | FilePurpose): boolean {
   const passes = (passage: Passage) => underRoot(candidate, passage.root)
     && (!passage.restrictedEvidence || (purpose !== "project-root" && isEvidenceImage(candidate))
-      || (purpose === "evidence-html" && isHtmlReport(candidate)));
+      || (purpose === "evidence-html" && isHtmlReport(candidate))
+      || (purpose === "agent-markdown" && /\.(?:md|markdown)$/i.test(candidate)));
   return areas.every(({ root, passages }) => !underRoot(candidate, root) || passages.some(passes));
 }
 
@@ -232,7 +235,7 @@ export type Admission = "project" | "evidence" | "evidence-html";
  * The picture writer supplies temp roots only for paths outside served roots.
  * With no surviving root, still refuse a hidden name before kept-copy lookup.
  */
-export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: "evidence-html"): boolean {
+export function hiddenPathAllowed(candidate: string, roots: AllowedRoots, temp: readonly string[] = [], purpose?: FilePurpose): boolean {
   if (!privatePathAllowed(candidate, roots.privateAreas ?? [], purpose)) return false;
   const containing = (group: readonly string[]) => group.filter(root => underRoot(candidate, root));
   const projects = containing(roots.projects);
