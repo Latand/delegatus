@@ -534,6 +534,50 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   expect(await (await log()).json()).toEqual({ decisions: [], nextBefore: null });
 });
 
+test("the Legatus log names the card, says whether Legatus took the recommended option, and shows a later change by the operator", async () => {
+  const clock = fakeClock();
+  const onTask = await taskForm("task-titled", "Task asked", { text: "Ship the decision list\nwith its details" });
+  const seat = await seatForm("Seat asked");
+  await setDeadline(onTask.id, 5);
+  await setDeadline(seat.id, 6);
+  startFormDeadlineClock(clock.ports);
+  clock.advance(6 * MINUTE);
+  await clock.elapse();
+  await settlePrototypeDeliveriesForTests();
+  const read = async () => (await (await decisionLogGET(operatorGET("/api/legatus/decisions"))).json()).decisions as Array<Record<string, unknown> & { reviewId: string }>;
+  const row = async (id: string) => (await read()).find(entry => entry.reviewId === id)!;
+  const taskRow = await row(onTask.id);
+  expect(taskRow).toMatchObject({ taskId: "task-titled", taskTitle: "Ship the decision list",
+    chosen: [{ questionId: "place", labels: ["Existing review"], recommended: true }, { questionId: "scope", labels: ["Desktop"], recommended: true },
+      { questionId: "timing", labels: ["After answering"], recommended: true }] });
+  expect(taskRow.current).toBeUndefined();
+  const seatRow = await row(seat.id);
+  expect(seatRow.taskTitle).toBeUndefined();
+  expect(seatRow.current).toBeUndefined();
+
+  // A logged choice that is not the form's recommendation never reads as one.
+  using db = new Database(path.join(STATE(), "state.sqlite"));
+  db.query("UPDATE legatus_decision_log SET answers = ? WHERE review_id = ?").run(JSON.stringify([
+    { questionId: "place", options: [1] }, { questionId: "scope", options: [0, 1] }, { questionId: "timing", options: [] }]), seat.id);
+  expect((await row(seat.id)).chosen).toMatchObject([{ labels: ["New window"], recommended: false }, { labels: ["Desktop", "Phone"], recommended: false },
+    { labels: [], recommended: false }]);
+
+  // The operator changes Legatus's decision: the log keeps Legatus's choice and the row adds the current one.
+  clock.advance(MINUTE);
+  const amended = await operatorPOST({ project: PROJECT, reviewId: onTask.id, chosen: [], comment: "",
+    answers: [{ questionId: "place", options: [1] }, { questionId: "scope", options: [1] }, { questionId: "timing", options: [1] }] });
+  expect(amended.status).toBe(200);
+  const changed = await row(onTask.id);
+  expect(changed).toMatchObject({ decidedBy: { kind: "legatus" }, chosen: [{ labels: ["Existing review"] }, { labels: ["Desktop"] }, { labels: ["After answering"] }],
+    current: { author: "operator", at: new Date(NOW + 7 * MINUTE).toISOString(),
+      chosen: [{ questionId: "place", labels: ["New window"] }, { questionId: "scope", labels: ["Phone"] }, { questionId: "timing", labels: ["Later"] }] } });
+  expect((await row(seat.id)).current).toBeUndefined();
+
+  // A task that is gone leaves the row without a title, and the read still answers.
+  saveTasks([]);
+  expect(await row(onTask.id)).not.toHaveProperty("taskTitle");
+});
+
 test.each(["retry", "cancel", "extend"] as const)("a held decision lock lets another expired form decide before release (%s)", async action => {
   const clock = fakeClock();
   const first = await seatForm("Earlier deadline");

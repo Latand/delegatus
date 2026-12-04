@@ -6,7 +6,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 
 import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
+import { AnsweredForYou } from "@/components/decisions/AnsweredForYou";
+import { DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
@@ -73,8 +74,12 @@ export interface LegatusWaits {
   onOpen: (entry: MobileAttentionEntry) => void;
 }
 
-export function LegatusColumn({ project, tab, onTab, focus, count, touch = false, waits }: {
+export function LegatusColumn({ project, tab, onTab, focus, count, touch = false, waits, member = false, chat = null }: {
   project: string | null;
+  /** A workspace member: the server shows Legatus's decisions to the owner alone, so the tab is not offered. */
+  member?: boolean;
+  /** Legatus's conversation, where «Change» leaves a draft when a form cannot open in the list. */
+  chat?: string | null;
   waits?: LegatusWaits;
   tab: DecisionTab;
   onTab: (tab: DecisionTab) => void;
@@ -84,13 +89,14 @@ export function LegatusColumn({ project, tab, onTab, focus, count, touch = false
 }) {
   const others = waits ? nonFormWaits(waits.entries) : [];
   const tail = waits && others.length ? { count: others.length, node: <NeedsYouWaitRows entries={others} onOpen={waits.onOpen} touch={touch} /> } : undefined;
+  const shown = member && tab === "answered" ? "decisions" : tab;
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-card" data-decision-column={tab} data-legatus-column="">
-      <DecisionTabs tab={tab} onTab={onTab} count={count} touch={touch} answered />
-      {tab === "decisions"
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-card" data-decision-column={shown} data-legatus-column="">
+      <DecisionTabs tab={shown} onTab={onTab} count={count} touch={touch} answered={!member} />
+      {shown === "decisions"
         ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} {...(tail ? { tail } : {})} />
-        : tab === "answered"
-          ? <AnsweredForYou touch={touch} />
+        : shown === "answered"
+          ? <AnsweredForYou touch={touch} chat={chat} />
           : project
             ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
             : <ReportsNone touch={touch} />}
@@ -253,6 +259,9 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   const workers = read?.workers ?? null;
   const engine = read?.seat?.engine ?? null;
   const incident = read?.incident ?? null;
+  /* Legatus's chat, where «Change» in «Answered for you» leaves a draft when a form cannot open in the list. */
+  const chat = read?.seat ? read.seat.conversationId ?? read.seat.path : null;
+  const member = state === "member";
   const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
     belowHeader: (
       <>
@@ -262,9 +271,9 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
     ),
     facts: <LegatusFacts project={legatusKey} now={now} engine={engine} workers={workers} />,
     incident: incident !== null,
-    column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,
+    column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} chat={chat} {...(waits ? { waits } : {})} />,
     count: waitingCount,
-  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers, engine, incident]);
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers, engine, incident, chat]);
 
   /* The orchestrators stand in the seat's own column: its width, whether the
      default or one the operator dragged, so the screen has one left and one right edge. */
@@ -337,7 +346,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
             {/* The column grows with its rows under the screen's one scroll: a
                 form opened here is read and answered without a second scroller. */}
             <section data-legatus-column-flow="" className="flex shrink-0 flex-col overflow-clip rounded-surface border border-border bg-card">
-              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} focus={formFocus} count={waitingCount} {...(waits ? { waits } : {})} touch />
+              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} focus={formFocus} count={waitingCount} member={member} chat={chat} {...(waits ? { waits } : {})} touch />
             </section>
             {grid}
           </div>
@@ -359,7 +368,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         </header>
         {notStarted}
         <div className="flex min-h-0 flex-1 flex-col border-t border-border">
-          <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} />
+          <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} member={member} {...(waits ? { waits } : {})} />
         </div>
       </section>
     );
