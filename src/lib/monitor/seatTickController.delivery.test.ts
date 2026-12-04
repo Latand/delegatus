@@ -1,8 +1,15 @@
-import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSettings, writeSeatTickState, readSeatTickState, emptySeatTickState, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, CONVERSATION, NOW, MINUTE, harness, OVERDUE, RECENT, outstandingWake, OPEN_LANE, childFixture, childRig, ago, successorSeat, frozen, hostedSeat } from "./seatTickController.fixture";
+import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSettings, writeSeatTickState, readSeatTickState, emptySeatTickState, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, CONVERSATION, NOW, MINUTE, harness, OVERDUE, RECENT, outstandingWake, OPEN_LANE, childFixture, childRig, ago, successorSeat, frozen, hostedSeat, RuntimeJournal, journalClient } from "./seatTickController.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
-import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { cancelSeatQuotaOnControl } from "./seatQuotaRecovery";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorRevocations, orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { executeOrchestratorRotation, productionSeatCommandDependencies, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
+import { reconcileSeatChannel, seatChannelRecord, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
+import { createManagedClaudeAccount } from "@/lib/accounts/claude";
+import { createManagedCodexAccount } from "@/lib/accounts/codex";
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
+import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuota } from "./seatQuotaRecovery";
+import { writeSeatTickSettings } from "./seatTickSettings";
 import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeResponse } from "./seatWakeResponse";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -548,6 +555,200 @@ test.each(["exhausted", "unknown", "available"])("%s quota recovery still accoun
   expect(state.outstandingWake).toBeNull(); expect(state.lastWakeAt).toBe(new Date(NOW).toISOString());
   expect(state.wakeResponse?.clientMessageId).toBe(wake.clientMessageId);
   if (capacity !== "available") expect(rig.sent).toHaveLength(0);
+});
+
+test.each([
+  ["legatus", "claude", "rotate"],
+  ["project", "claude", "rotate"],
+  ["project", "codex", "rotate"],
+  ["project", "claude", "manual"],
+  ["project", "claude", "binding-changed"],
+  ["project", "claude", "wait"],
+  ["legatus", "claude", "other-account"],
+] as const)("%s %s quota rotation and input custody (%s)", async (kind, engine, scenario) => {
+  const root = fs.mkdtempSync(path.join(SANDBOX, "quota-rotation-"));
+  const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  process.env.LLV_CLAUDE_HOME = path.join(root, "legacy-claude");
+  process.env.LLV_CODEX_HOME = path.join(root, "legacy-codex");
+  const project = kind === "legatus" ? "legatus:fixture-install" : "fixture-project";
+  const model = engine === "claude" ? "opus" : "gpt-5.6-sol";
+  const iso = (at = NOW) => new Date(at).toISOString();
+  const incumbentPath = path.join(root, "incumbent.jsonl");
+  const successorPath = path.join(root, "successor.jsonl");
+  const started = NOW - 2000, cut = NOW - 1000;
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  setAgentRegistryForTests(registry);
+  try {
+    setSystemTime(NOW - MINUTE);
+    const make = (id: string) => {
+      const account = engine === "claude" ? createManagedClaudeAccount(id, undefined, { id }) : createManagedCodexAccount(id, { id });
+      fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), "{}", { mode: 0o600 });
+      return account.id;
+    };
+    const [main, best, alternate, reserve, outside, aged] = ["fixture-a", "fixture-b", "fixture-c", "fixture-d", "fixture-e", "fixture-f"].map(make);
+    if (kind === "project") {
+      for (const id of scenario === "wait" ? [main!, aged!] : [main!, best!, alternate!, reserve!, aged!]) {
+        expect(bindAccountToProject(engine, id, project, () => iso(), id === reserve).ok).toBe(true);
+      }
+    }
+    const sample = (accountId: string, weekly: number, session: number, at = NOW): DurableQuotaObservation => ({
+      engine, accountId, authenticated: true, observedAt: iso(at), authCheckedAt: iso(at), bootId: "fixture",
+      limits: { session: { usedPercent: session, resetsAt: (NOW + MINUTE) / 1000 },
+        weekly: { usedPercent: weekly, resetsAt: (NOW + 60 * MINUTE) / 1000 }, plan: null, capturedAt: at / 1000 },
+      provenance: { source: "live", reason: null, staleSince: null },
+    });
+    registry.recordQuotaObservations([
+      sample(main!, 100, 25), sample(best!, 15, 85), sample(alternate!, 40, 10),
+      sample(reserve!, kind === "project" ? 0 : 100, 10), sample(outside!, kind === "project" ? 0 : 100, 10),
+      sample(aged!, 0, 0, NOW - 10 * MINUTE),
+    ]);
+    const register = (artifact: string, accountId: string, state: "idle" | "terminal") => {
+      registry.reconcileConversations([{ engine, path: artifact, accountId,
+        launchProfile: emptyLaunchProfile({ cwd: root, project, model }),
+        turn: { state, source: "assistant", terminalAt: state === "terminal" ? iso(cut) : null }, observedAt: iso(Date.now()) }]);
+      return registry.conversationForPath(artifact)!.id;
+    };
+    const text = "Inspect the saved result.";
+    const native = engine === "claude" ? [
+      { type: "user", timestamp: iso(started), message: { role: "user", content: text } },
+      scenario === "other-account"
+        ? { type: "assistant", timestamp: iso(cut), message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Result inspected." }] } }
+        : { type: "assistant", timestamp: iso(cut), isApiErrorMessage: true, error: "rate_limit",
+          message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your weekly limit" }] } },
+    ] : [
+      { type: "event_msg", timestamp: iso(started), payload: { type: "user_message", message: text } },
+      { type: "event_msg", timestamp: iso(started), payload: { type: "task_started" } },
+      { type: "event_msg", timestamp: iso(cut), payload: { type: "task_complete", error: { message: "usage limit", codex_error_info: "usage_limit_exceeded" } } },
+    ];
+    fs.writeFileSync(incumbentPath, native.map(row => JSON.stringify(row)).join("\n") + "\n");
+    fs.writeFileSync(successorPath, "");
+    const incumbent = register(incumbentPath, scenario === "other-account" ? best! : main!, "terminal");
+    beginOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", mandate: "Coordinate the work.", mode: "existing", engine, model, now: iso(NOW - MINUTE) });
+    const completed = completeOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", conversationId: incumbent,
+      path: incumbentPath, now: iso(NOW - MINUTE) });
+    if (completed.kind !== "activated") throw new Error("fixture seat was not activated");
+    const sourceEpoch = completed.seat.seatEpoch;
+    setSystemTime(started - 1);
+    const original = registry.holdDelivery(incumbent, text, "fixture-original", "text", [], null, { operationId: "fixture-original-operation" });
+    setSystemTime(NOW);
+    registry.recordDeliveryOutcome(original.id, "delivered");
+    const queued = registry.holdDelivery(incumbent, "Keep the next input.", "fixture-queued", "text", [], null,
+      { operationId: "fixture-queued-operation", origin: { kind: "operator" } });
+    journal.append({ scope: { type: "session", id: incumbent }, kind: "session-status",
+      payload: { conversationId: incumbent, sessionKey: { engine, sessionId: registry.conversation(incumbent)!.generations[0]!.id },
+        hostKind: engine === "claude" ? "claude-broker" : "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", artifactPath: incumbentPath, capabilities: { steer: true, structuredAttention: true } } });
+    journal.executeOperation({ kind: "send", operationId: queued.command.operationId, idempotencyKey: "fixture-queued",
+      conversationId: incumbent, text: queued.text, policy: "queue" });
+
+    const settings = { ...defaultSeatTickSettings(project), autoRotate: { enabled: false, thresholdPercent: 70 } };
+    writeSeatTickSettings(project, settings);
+    const launches: { accountId: unknown; role: unknown; prompt: unknown }[] = [];
+    const commands: SeatCommandDependencies = {
+      ...productionSeatCommandDependencies,
+      resolveProject: named => ({ project: named, displayName: named }),
+      projectRoot: () => root,
+      resolvedConversation: () => ({ conversationId: incumbent, cwd: root, path: incumbentPath, holdsTurns: true }),
+      engineReadiness: () => "connected",
+      startBoardReport: undefined,
+      spawn: async (body, _autonomous, admission) => {
+        const accountId = String(body.accountId);
+        if (scenario === "binding-changed") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
+        const commit = await admission?.prepareAccount?.(accountId);
+        commit?.();
+        launches.push({ accountId, role: body.role, prompt: body.prompt });
+        return { status: 201, body: { ok: true, conversationId: register(successorPath, accountId, "idle"), path: successorPath } };
+      },
+    };
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    const client = { ...journalClient(journal), readSnapshot: async () => journal.snapshot() };
+    const ports = defaultSeatQuotaRecoveryPorts(() => client, async (body, _commands, actor, admission) => {
+      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual")) {
+        entered.resolve();
+        await release.promise;
+      }
+      return executeOrchestratorRotation(body, commands, actor, admission);
+    });
+    const continuations: string[] = [];
+    ports.send = async request => { continuations.push(request.conversationId); };
+    const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
+    rig.deps.sources!.seatFor = orchestratorSeatFor;
+    rig.deps.sources!.now = Date.now;
+    rig.deps.sources!.recoverQuota = key => recoverSeatQuota(key, ports);
+    const tick = () => runSeatTickCheck(project, rig.deps);
+    const first = tick();
+    if (scenario === "rotate" || scenario === "manual") {
+      try {
+        if (await Promise.race([first.then(() => false), entered.promise.then(() => true)])) {
+          if (scenario === "manual") {
+            const manual = await executeOrchestratorRotation({ project, engine, model, accountId: alternate,
+              clientRequestId: "fixture-manual-rotation", expectedIncumbentSeatEpoch: sourceEpoch }, commands);
+            expect(manual.status).toBe(201);
+          } else {
+            await tick();
+          }
+        }
+      } finally { release.resolve(); }
+    }
+    await first;
+    await tick();
+
+    const active = orchestratorSeatFor(project).active!;
+    expect(continuations).toEqual([]);
+    if (scenario === "wait" || scenario === "other-account" || scenario === "binding-changed") {
+      expect(active.seatEpoch).toBe(sourceEpoch);
+      expect(launches).toEqual([]);
+      expect(orchestratorSeatFor(project).pending).toBeNull();
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      expect(journal.operationResult(queued.command.operationId)?.receipt.status).toBe("queued");
+      expect(readSeatQuotaObligation(project)?.state ?? null).toBe(scenario === "other-account" ? null : "owed");
+      if (scenario === "wait") {
+        expect(rig.journal.at(-1)?.detail).toContain(iso(NOW + 60 * MINUTE));
+        setSystemTime(NOW + 60 * MINUTE);
+        await tick();
+        expect(continuations).toEqual([incumbent]);
+        expect(readSeatQuotaObligation(project)?.state).toBe("submitted");
+      }
+      return;
+    }
+    const target = scenario === "manual" ? alternate : best;
+    expect(active.seatEpoch).toBe(sourceEpoch + 1);
+    expect(active.predecessorConversationId).toBe(incumbent);
+    expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
+    if (scenario === "rotate") expect(launches[0]?.prompt).toContain(original.command.operationId);
+    expect(readSeatQuotaObligation(project)?.state).toBe("cancelled");
+    const redirected: string[] = [];
+    const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;
+    const reconcile = () => reconcileSeatChannel(revocation, { registry, client, ownsTraffic: () => true, now: () => NOW,
+      enqueue: async request => {
+        request.admissionGuard?.();
+        redirected.push(request.text);
+        const row = registry.holdDelivery(request.conversationId as ViewerConversationId, request.text, request.clientMessageId!,
+          "text", [], null, { operationId: request.operationId!, origin: request.origin });
+        registry.recordDeliveryOutcome(row.id, "delivered");
+        return { ok: true, structured: true, outcome: "held", target: "structured", operationId: row.command.operationId };
+      } });
+    expect(await reconcile()).toBe(true);
+    expect(await reconcile()).toBe(true);
+    expect(redirected).toEqual([expect.stringContaining("Keep the next input.")]);
+    expect(registry.heldDeliveryById(original.id)?.state).toBe("delivered");
+    expect(registry.heldDeliveryById(queued.id)).toMatchObject({ state: "failed", error: SEND_SEAT_REVOKED_REASON });
+    expect(journal.operationResult(queued.command.operationId)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
+    expect(seatChannelRecord(queued.command.operationId)).toMatchObject({ outcome: "redirected", toConversationId: active.conversationId });
+  } finally {
+    journal.close();
+    registry.close();
+    setAgentRegistryForTests(null);
+    setSystemTime();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    fs.rmSync(root, { force: true, recursive: true });
+  }
 });
 
 

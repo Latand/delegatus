@@ -7,7 +7,7 @@ error, leaving no queued delivery to wake after reset. Stage account-guard
 recovery also operates on attempts and cannot recover this seat turn.
 
 `src/lib/monitor/seatQuotaRecovery.ts` runs through the existing seat ticker,
-before ordinary agenda delivery. It accepts native Claude usage-limit evidence
+before ordinary agenda delivery. It accepts native Claude and Codex usage-limit evidence
 for the active designation and joins it to the delivered request whose native
 turn started before that failure. Without that join, recovery grants no send.
 Pipeline members keep their existing stage recovery.
@@ -27,9 +27,21 @@ eligible sample newer than its exhaustion evidence. A newer exhausted sample
 updates the durable hold, including an unknown reset. Aging that sample cannot
 restore an earlier reset, even when the first recovery check reads the durable
 sample after it has aged. Positive capacity still requires a fresh live sample.
-No account is selected or changed by this recovery.
 Dispatch preparation persists newer exhaustion through the same update as the
 ticker, so a restart between the refusal and the next tick preserves the hold.
+
+Before a same-account continuation becomes due, the ticker can rotate an owed
+request through the normal seat command. This applies to Legatus and project
+orchestrators independently of the context threshold setting. The failed
+delivery must belong to the still-designated generation. Replacement accounts
+come from the project's effective pool for that engine. Within the applicable
+primary or fallback pool, fresh available readings are ranked by remaining
+weekly capacity, including the selected model's tier. Session and credit
+policy still govern eligibility. The spawn reservation checks the choice again
+after launch preparation. The rotation key and incumbent epoch fence retries
+and competing replacements. The successor's mandate points to the delivered
+request, and undelivered input follows the seat channel. When there is no
+eligible replacement, the original provider wait stays in effect.
 
 Intent is persisted before delivery. Lost acknowledgements replay the same
 delivery key, using the existing registry and runtime-journal receipts. Unknown

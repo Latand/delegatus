@@ -2574,10 +2574,13 @@ async function check(
 
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
-    const detail = `Seat quota recovery retains the unanswered request. ${quotaDiagnostic ?? quota?.reason ?? "Capacity or control evidence pending"}; provider reset ${quota?.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}`;
-    ensureCard(canonical, { ref: "seat-quota-recovery", kind: "host-recovery", state: "open", detail }, new Date(sources.now()).toISOString());
+    const active = sources.seatFor(canonical).active;
+    const replaced = quota && active && active.seatEpoch !== quota.seat.seatEpoch;
+    const detail = replaced ? "Seat changed during quota recovery. Pending input follows the normal seat handoff."
+      : `Seat quota recovery retains the unanswered request. ${quotaDiagnostic ?? quota?.reason ?? "Capacity or control evidence pending"}; provider reset ${quota?.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}`;
+    ensureCard(canonical, { ref: "seat-quota-recovery", kind: "host-recovery", state: replaced ? "resolved" : "open", detail }, new Date(sources.now()).toISOString());
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
-      seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
+      seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
     appendRecord(record); return record;
   }
