@@ -84,25 +84,26 @@ export function renderStagePrompt(
 ): string {
   let body = replaceAll(stage.prompt, "{{task}}", pipeline.task);
   body = replaceAll(body, RELAY_PLACEHOLDER, previousOutput);
-  let roleScaffold = role.promptScaffold ? replaceAll(role.promptScaffold, "{{task}}", pipeline.task) : null;
-  if (roleScaffold && role.roleId === "orchestrator" && workerLimit !== undefined) {
-    roleScaffold = replaceAll(roleScaffold, "{{maxWorkers}}", String(workerLimit));
-    roleScaffold = roleScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
+  const storedScaffold = role.roleId ? role.promptScaffold : null;
+  // Named scaffolds can already carry the common duty, including inside the
+  // numbered working rules. Every launch gets it even without a scaffold.
+  let stageScaffold = storedScaffold?.includes(OPERATOR_CORRECTION_RULE)
+    ? storedScaffold : [OPERATOR_CORRECTION_RULE, storedScaffold].filter(Boolean).join("\n\n");
+  stageScaffold = replaceAll(stageScaffold, "{{task}}", pipeline.task);
+  if (role.roleId === "orchestrator" && workerLimit !== undefined) {
+    stageScaffold = replaceAll(stageScaffold, "{{maxWorkers}}", String(workerLimit));
+    stageScaffold = stageScaffold.replace(/\bat most \d+ workers\b/gu, `at most ${workerLimit} workers`);
   }
-  if (roleScaffold) roleScaffold = replaceAll(roleScaffold, RELAY_PLACEHOLDER, previousOutput);
-  if (roleScaffold) {
-    // Retained pipelines carry the scaffold they were created with.
-    roleScaffold = roleScaffold
-      .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
-      .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
-    if (!roleScaffold.includes(OPERATOR_CORRECTION_RULE)) roleScaffold = `${OPERATOR_CORRECTION_RULE}\n\n${roleScaffold}`;
-  }
+  // Retained pipelines carry the scaffold they were created with.
+  stageScaffold = replaceAll(stageScaffold, RELAY_PLACEHOLDER, previousOutput)
+    .replace("Change role memory only through curate_rules.", "Change role memory through curate_rules; use leave_lesson correction:true for an operator correction of your own work.")
+    .replace("Never publish: the only write is issue_report with action preview.", "Never publish: writes are issue_report with action preview and leave_lesson correction:true for an operator correction.");
 
   /* The controller persists the predecessor's output on the attempt whether or
      not the author placed the placeholder (#1678): a prompt that never names it
      used to render nothing, and the stage truthfully reported a missing input.
      A prompt or scaffold that places the relay keeps sole control of where. */
-  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (role.promptScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
+  const relayPlaced = stage.prompt.includes(RELAY_PLACEHOLDER) || (storedScaffold?.includes(RELAY_PLACEHOLDER) ?? false);
   const relayed = previousOutput.trim();
   const relaySection = !relayPlaced && relayed
     ? ["", "Relayed by the controller (a previous stage's output, or the answer to this stage's earlier question):", relayed]
@@ -140,7 +141,7 @@ export function renderStagePrompt(
   const roleContext = role.roleId
     ? [
         `Role preset: ${role.roleId} (${role.engine}${role.model ? `/${role.model}` : ""}${role.effort ? `, ${role.effort}` : ""}).`,
-        ...(roleScaffold ? ["", "Role prompt scaffold:", roleScaffold] : []),
+        "", "Role prompt scaffold:",
       ]
     : [];
   return [
@@ -157,6 +158,7 @@ export function renderStagePrompt(
     ...(context?.skillPaths?.length ? ["", "Read the referenced tracked skills:", ...context.skillPaths] : []),
     ...(context?.handoffDigest ? ["", "Source conversation handoff digest:", context.handoffDigest] : []),
     ...roleContext,
+    stageScaffold,
     ...(PROTOTYPE_STAGE_ROLES.includes(role.roleId)
       ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment."]
       : []),

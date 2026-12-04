@@ -558,7 +558,8 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const outcome = appendWithPolicy(active, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
       for (const changed of outcome.changed) tx.put(changed);
       const revision = current.revision + 1;
-      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged: outcome.merged, archived: outcome.archived }));
+      const merged = outcome.merged.map(edge => ({ ...edge, operatorCorrection: !!incoming.operatorCorrection }));
+      tx.put(scopeRowWithEntry(current, { revision, active: outcome.active.map((entry) => entry.id) }, { revision, revisionScope: current.revisionScope ?? scope, at: now, by: "agent" as const, added: outcome.added, merged, archived: outcome.archived }));
       const stored = outcome.changed.find((entry) => entry.id === incoming.id)!;
       left.push({ action: "lesson", id: incoming.id, scope, state: stored.state, ...(stored.mergedInto ? { mergedInto: stored.mergedInto } : {}), scopeChars: scopeChars(outcome.active), archived: outcome.archived, hints });
     }
@@ -737,30 +738,38 @@ function taskCounter(all: readonly RoleMemoryRow[], byId: ReadonlyMap<string, Ro
 }
 
 type AgentRuleChange = { revision: number; at: string; order: number };
+type CuratorRuleReview = { revision: number; order: number };
 
 /** Curation records agent edits by rule and keeps the latest scope review. */
-function curationRevisions(history: RoleMemoryScopeRow["history"]) {
+function curationRevisions(history: RoleMemoryScopeRow["history"], rules: ReadonlyMap<string, RoleMemoryRule>) {
   let curator = 0;
   const agent = new Map<string, AgentRuleChange>();
-  const curatorByRule = new Map<string, number>();
+  const curatorByRule = new Map<string, CuratorRuleReview>();
   const changed = (id: string, { revision, at, order }: AgentRuleChange) => {
     const previous = agent.get(id);
     agent.set(id, { revision: Math.max(previous?.revision ?? 0, revision), at: previous && previous.at > at ? previous.at : at, order });
   };
   for (const [order, change] of history.entries()) {
-    if (change.by === "curator" && !change.revertedAt) {
-      curator = Math.max(curator, change.revision);
+    if (change.by === "curator") {
+      const skipped = change.revertedAt ? new Set(change.undoSkipped ?? []) : null;
+      if (skipped?.size === 0) continue;
+      if (!skipped) curator = Math.max(curator, change.revision);
       const reviewed = new Set([
         ...(change.before ?? []), ...(change.created ?? []),
         ...change.added, ...change.archived, ...(change.restored ?? []), ...(change.rewritten ?? []).map(row => row.id),
         ...(change.moved ?? []).map(row => row.id), ...(change.split ?? []).flatMap(row => [row.id, ...row.parts]),
         ...change.merged.flatMap(row => [row.from, row.into]),
       ]);
-      for (const id of reviewed) curatorByRule.set(id, order);
+      const review = { revision: change.revision, order };
+      for (const id of reviewed) if (!skipped || skipped.has(id)) curatorByRule.set(id, review);
     }
     if (change.by !== "agent") continue;
     for (const id of change.added) changed(id, { ...change, order });
-    for (const merge of change.merged) changed(merge.into, { ...change, order });
+    for (const merge of change.merged) {
+      // Older merge entries keep the evidence on the incoming rule itself.
+      const correction = merge.operatorCorrection ?? rules.get(merge.from)?.operatorCorrection;
+      if (correction || !rules.get(merge.into)?.operatorCorrection) changed(merge.into, { ...change, order });
+    }
     for (const rewrite of change.rewritten ?? []) changed(rewrite.id, { ...change, order });
   }
   return { agent, curator, curatorByRule };
@@ -954,8 +963,12 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
     const active = (held?.active ?? []).flatMap((id) => { const found = rulesById.get(id); return found ? [found] : []; });
     const left = (leftByScope.get(scope) ?? [])
       .sort((a, b) => b.changedAt.localeCompare(a.changedAt));
-    const revisions = curationRevisions(active.length || left.length ? held?.history ?? [] : []);
-    const render = (row: RoleMemoryRule) => view(row, now, rulesById, ruleTasks(row.id), revisions.agent.get(row.id), revisions.curator, revisions.curatorByRule.get(row.id));
+    const revisions = curationRevisions(active.length || left.length ? held?.history ?? [] : [], rulesById);
+    const render = (row: RoleMemoryRule) => {
+      const review = revisions.curatorByRule.get(row.id);
+      return view(row, now, rulesById, ruleTasks(row.id), revisions.agent.get(row.id),
+        Math.max(revisions.curator, review?.revision ?? 0), review?.order);
+    };
     return {
       scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: held?.revision ?? 0,
       chars: scopeChars(active), bound: ROLE_MEMORY_BOUND,
