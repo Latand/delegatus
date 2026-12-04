@@ -1,3 +1,4 @@
+import { structuredHostOrphaned } from "./orphanedHost";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
@@ -810,6 +811,25 @@ function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPo
   return Math.min(acceptedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
 }
 
+function recipientEntry(file: RegistryFile, id: ViewerConversationId) {
+  const conversation = file.conversations[resolveConversationAlias(file, id)];
+  const generation = conversation?.generations.at(-1);
+  return generation ? file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })] : undefined;
+}
+
+/** Recovery is part of delivering the original send. Give the orphan and its
+    first successor one ordinary settlement window measured from observation.
+    An explicit kill and a failed account switch retain their own deadlines. */
+function orphanRecoveryDeadline(file: RegistryFile, subject: SettlementSubject, ports: SendSettlementPorts, now: number): number | null {
+  if (subject.failedSwitch) return null;
+  const entry = recipientEntry(file, subject.conversationId);
+  const marker = entry?.orphanRecovery;
+  if (!entry || !marker || entry.claimEpoch < marker.claimEpoch || entry.claimEpoch > marker.claimEpoch + 1
+    || !Number.isSafeInteger(marker.observedAt) || marker.observedAt > now) return null;
+  const until = Math.min(marker.observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
+  return now < until ? until : null;
+}
+
 /** A terminal host row or an exact process identity proven dead. Missing
  * publication alone is insufficient: startup and account switches publish later. */
 function recipientProvenDead(registry: AgentRegistry, file: RegistryFile, conversationId: ViewerConversationId): boolean {
@@ -832,8 +852,9 @@ function pastSettlementDeadline(
   ports: SendSettlementPorts,
 ): boolean {
   if (!subject.settleable) return false;
-  if (recipientProvenDead(registry, file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
+  if (orphanRecoveryDeadline(file, subject, ports, now) !== null) return false;
+  if (recipientProvenDead(registry, file, subject.conversationId)) return true;
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (subject.failedSwitch) return acceptedAt === null || now >= failedSwitchDeadlineAt(acceptedAt, ports);
@@ -878,6 +899,9 @@ function settlementDeadline(
   const boundary = settlementProgress(ports, subject.operationId);
   const boundaryDeadline = boundary?.deadlinePolicy === "turn-boundary" ? parseTime(boundary.deadlineAt) : null;
   const ordinaryDeadline = dead ? now : Math.max(acceptedAt + span, boundaryDeadline ?? 0);
+  const recoveringUntil = orphanRecoveryDeadline(file, subject, ports, now);
+  if (recoveringUntil !== null && recoveringUntil > ordinaryDeadline)
+    return { deadlineAt: new Date(recoveringUntil).toISOString(), policy: "settlement-window" };
   const deadline = ports.absoluteDeadline === undefined ? ordinaryDeadline : Math.min(ordinaryDeadline, ports.absoluteDeadline);
   return { deadlineAt: new Date(deadline).toISOString(), policy: boundaryDeadline !== null && boundaryDeadline >= acceptedAt + span ? "turn-boundary" : inTurn ? "in-turn-ceiling" : "settlement-window" };
 }
@@ -1043,6 +1067,9 @@ export function settlementDeadlineForRow(
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
+  const recoveringUntil = orphanRecoveryDeadline(recipient, subject, ports, Date.now());
+  if (recoveringUntil !== null && (recoveringUntil > acceptedAt + span || recipientProvenDead(registry, recipient, subject.conversationId)))
+    return { deadlineAt: new Date(recoveringUntil).toISOString(), policy: "settlement-window" };
   return { deadlineAt: new Date(acceptedAt + span).toISOString(), policy: inTurn ? "in-turn-ceiling" : "settlement-window" };
 }
 
@@ -1326,8 +1353,25 @@ async function settleSendReceipt(
   const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
-  const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const subject = settlementSubject(file, operationId, ports);
+  let file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+  let subject = settlementSubject(file, operationId, ports);
+  const now = (ports.now ?? Date.now)();
+  if (subject?.settleable && !subject.failedSwitch) {
+    const entry = recipientEntry(file, subject.conversationId);
+    if (entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch) {
+      const ordinaryDue = now >= (parseTime(subject.acceptedAt) ?? 0) + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS);
+      const orphan = entry.pendingAction === null && ordinaryDue && structuredHostOrphaned(entry);
+      const native = entry.structuredHost?.process ?? entry.hostExitProcess;
+      const checkCut = !orphan && receipt && pristineJournalAdmission(receipt) && native && processIdentityStatus(native) === "dead";
+      if (orphan || checkCut) {
+        if (orphan) await registry.observeOrphanRecovery(entry, now);
+        else await registry.observeDeployStop(entry, now);
+        ports.assertActive?.();
+        file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+        subject = settlementSubject(file, operationId, ports);
+      }
+    }
+  }
   /* Still in flight: the journal's receipt already says how this send is
      reaching a running turn, recorded when its delivery began. */
   if (!subject) return { ...projected, ...routeFields(receipt) };

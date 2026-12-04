@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
 /* Isolated state only: this suite writes real registry files and a real runtime
    journal, neither of which may be the operator's. Nothing here addresses a
@@ -46,6 +46,7 @@ const {
   mirrorSettledReceiptsAsync,
 } = await import("./sendSettlement");
 const { handleRuntimeOperationQuery, handleRuntimeRetry } = await import("./http");
+const { bindStructuredDeliveryQueue, hasStructuredDeliveryController } = await import("./structuredDeliveryController");
 const { NextRequest } = await import("next/server");
 type AgentRegistry = InstanceType<typeof AgentRegistry>;
 type RuntimeJournal = InstanceType<typeof RuntimeJournal>;
@@ -56,6 +57,20 @@ type HostState = import("./engineHost").HostState;
 type QueueEntry = import("./engineHost").QueueEntry;
 type DeliveryReceipt = import("./engineHost").DeliveryReceipt;
 type ViewerConversationId = `conversation_${string}`;
+
+let startupRegistry: AgentRegistry | undefined;
+async function bindStartupReader(registry: AgentRegistry, client: RuntimeHostClient): Promise<void> {
+  startupRegistry = registry;
+  await bindStructuredDeliveryQueue([], { registry, client, settlementSweepMs: 0 });
+}
+
+afterEach(async () => {
+  const registry = startupRegistry;
+  startupRegistry = undefined;
+  if (registry && hasStructuredDeliveryController(registry)) {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+  }
+});
 
 afterAll(() => {
   for (const [name, value] of Object.entries(ambientEnvironment)) {
@@ -676,8 +691,7 @@ for (const mode of ["status", "startup", "original-key"] as const) {
       try {
         const reopened = new AgentRegistry(active.registryPath);
         if (mode === "startup") {
-          const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
-          await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
+          await bindStartupReader(reopened, active.client);
         } else if (mode === "original-key") {
           expect(await resolveOriginalSend({ conversationId: active.conversationId, clientMessageId: "race-a" }, {
             registry: reopened, client: active.client,
@@ -723,8 +737,7 @@ for (const evidence of ["echo", "transcript", "startup"] as const) {
       fs.writeFileSync(active.transcriptPath, JSON.stringify({ type: "user", uuid, timestamp: new Date().toISOString(), message: { role: "user", content: text } }) + "\n");
       const reopened = new AgentRegistry(active.registryPath);
       if (evidence === "startup") {
-        const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
-        await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
+        await bindStartupReader(reopened, active.client);
         expect(sendReceiptFor(reopened.readOnlySnapshot(), operationId)?.state).toBe("delivered");
         expect(new FileClaudeDeliveryLedger().load(active.generationId).find((state) => state.entry.id === operationId))
           .toMatchObject({ delivered: true, engineMessageId: uuid, confirmation: "inferred" });
@@ -1466,8 +1479,7 @@ for (const reader of ["receipt", "projection", "startup", "original-key", "retry
     const { confirmedSend } = await import("./confirmedSend");
     for (const m of members) expect(await confirmedSend(reopened.readOnlySnapshot(), m.id)).toBe(true);
     if (reader === "startup") {
-      const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
-      await bindStructuredDeliveryQueue([], { registry: reopened, client: active.client });
+      await bindStartupReader(reopened, active.client);
     }
     for (const m of members) {
       if (reader === "projection" || reader === "original-key") {

@@ -451,12 +451,12 @@ function refusedBeforeReservation<T extends Extract<StructuredMessageResult, { o
   return { ...result, admission: "refused" };
 }
 
-function ownershipUnavailable(condition: ConversationDeliverabilityCondition = "synchronizing"): Extract<StructuredMessageResult, { ok: false }> {
+function ownershipUnavailable(condition: ConversationDeliverabilityCondition = "synchronizing", reason?: string): Extract<StructuredMessageResult, { ok: false }> {
   return refusedBeforeReservation({
     ok: false,
     structured: true,
     outcome: "failed",
-    error: deliverabilityFailureMessage({ condition }),
+    error: condition === "synchronizing" && reason ? reason : deliverabilityFailureMessage({ condition }),
     status: 503,
   });
 }
@@ -672,11 +672,11 @@ async function holdDuringRuntimeSynchronization(
     && activeAccountId !== null
     && unresolvedGeneration.accountId !== activeAccountId;
   if (!owner && !accountReseatWithoutOwner && !allowReclaimed) {
-    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
+    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
     });
-    return ownershipUnavailable(deliverability.condition);
+    return ownershipUnavailable(deliverability.condition, deliverability.reason);
   }
   const persistedConversation = owner?.conversation ?? unresolvedConversation!;
   const rejectedHold = supersededRejection(registry, persistedConversation);
@@ -1243,7 +1243,7 @@ async function deliverHeldAttempt(
   if (afterRuntimeRead !== undefined) return afterRuntimeRead;
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
   if (!session || (isStructuredHostKind(session.hostKind) && (session.host === "dead" || session.host === "unhosted"))) {
-    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
+    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
     });
@@ -1653,7 +1653,7 @@ export async function enqueueStructuredMessage(
   }
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
   if (!session) {
-    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
+    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
     });
@@ -1666,18 +1666,19 @@ export async function enqueueStructuredMessage(
       dependencies.requestMigrationTick ?? requestAccountMigrationTick,
       false,
       synchronizationImageAdmission(dependencies, rawImages),
-      { progress, reason: "awaiting-host", detail: "no runtime session is registered for the conversation" },
+      { progress, reason: "awaiting-host", detail: deliverability.condition === "synchronizing"
+        ? deliverability.reason : "no runtime session is registered for the conversation" },
     );
   }
   if (!isStructuredHostKind(session.hostKind)) {
-    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
+    const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
     });
     if (deliverabilityRequiresRecovery(deliverability.condition)) {
       return recoverReclaimedMessage(request, registry, client, dependencies, rawImages);
     }
-    return ownershipUnavailable(deliverability.condition);
+    return ownershipUnavailable(deliverability.condition, deliverability.reason);
   }
   try {
     assertStructuredTextEnvelope(request.text);

@@ -15,7 +15,7 @@ import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { recordedScopeProcess } from "./agentScope";
 import type { RuntimeHostClient } from "./client";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
+import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
 import { surfaceOrphanedHosts } from "./orphanedHostAlarm";
 import { startupRowRetries } from "./startupRowRetries";
 import { StructuredDeliveryQueue, type StructuredDeliveryEffect } from "./structuredDeliveryQueue";
@@ -91,8 +91,31 @@ function sendQueue(row: ReturnType<typeof orphanRow>, admittedAt: string) {
     transition: async (_operationId, next, details) => { transitions.push([next, details?.reason]); status = next; },
   }, () => (row.spawns() > 0 ? resumed : null), undefined, () => {}, async (_conversationId, admission) =>
     (await row.recover({ operationId: admission?.operationId, admittedAt: admission?.admittedAt }))?.spawned === true);
-  return { queue, transitions, status: () => status };
+  return { queue, transitions, writes: resumed.ledger.writes, status: () => status };
 }
+
+test("the first message after handover waits for the open turn, resumes once and reaches the replacement", async () => {
+  const engine = child();
+  const identity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("open-turn", identity, await ended());
+  const now = Date.parse("2026-11-18T12:00:00Z");
+  setSystemTime(now);
+  try {
+    const entry = row.registry.hostEntry(row.key)!;
+    row.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, activeTurnRef: "interrupted" } });
+    const send = sendQueue(row, new Date(now).toISOString());
+    await send.queue.drain();
+    expect(send.status()).toBe("queued");
+    expect(row.spawns()).toBe(0);
+    setSystemTime(now + ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
+    await send.queue.drain();
+    await send.queue.drain();
+    expect(processIdentityStatus(identity)).toBe("dead");
+    expect(send.status()).toBe("delivered");
+    expect(send.writes.map(write => write.text)).toEqual(["the merge gate finished"]);
+    expect(row.spawns()).toBe(1);
+  } finally { row.registry.close(); await stopFixtureTree(engine); }
+});
 
 /* The engine's start identity cannot be read, so no signal can be fenced to
    it and its stop is refused. The send used to fail within milliseconds as

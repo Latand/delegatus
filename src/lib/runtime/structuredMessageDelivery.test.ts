@@ -23,6 +23,7 @@ import { DeliveryProgressStore } from "./deliveryProgress";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
 
+const departedWriter = `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`;
 const artifactPath = "/sessions/11111111-1111-\x34111-8111-111111111111.jsonl";
 const conversationId = "conversation_11111111-1111-\x34111-8111-111111111111";
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-structured-message-"));
@@ -68,7 +69,7 @@ function recordStructuredOwner(registry: AgentRegistry, conversation: ReturnType
       activeFlags: [],
     },
     claimEpoch: 4,
-    claimOwner: "structured-host:runtime-before-restart",
+    claimOwner: departedWriter,
     pendingAction: null,
   });
 }
@@ -1644,7 +1645,7 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
       activeFlags: [],
     },
     claimEpoch: 8,
-    claimOwner: "structured-host:stale-owner",
+    claimOwner: departedWriter,
     pendingAction: null,
   });
   let recovered = false;
@@ -1908,7 +1909,7 @@ test("a durable dead host resumes even while the runtime still projects it as un
       activeFlags: [],
     },
     claimEpoch: 8,
-    claimOwner: "structured-host:departed-owner",
+    claimOwner: departedWriter,
     pendingAction: null,
   });
   const projected = snapshot(conversation.id);
@@ -2054,7 +2055,7 @@ test("a reclaimed send stays durably held while its accepted resume has no proce
       throw new Error("a publishing resume was started again");
     },
   });
-  expect(drainOutcome).toMatchObject({ outcome: "held", cause: "the durable host record is still publishing ownership" });
+  expect(drainOutcome).toMatchObject({ outcome: "held", cause: "Host ownership is synchronizing. Wait for publication to finish, then retry." });
   expect(duplicateRecoveries).toBe(0);
 });
 
@@ -2123,7 +2124,7 @@ test("delivery failures name reclaimed recovery separately from host synchroniza
   expect(synchronizing).toMatchObject({
     ok: false,
     status: 503,
-    error: "conversation host ownership is synchronizing; no deliverable process is recorded yet",
+    error: "Host ownership is synchronizing. Wait for publication to finish, then retry.",
   });
 });
 
@@ -2183,7 +2184,7 @@ test("reclaimed-host recovery never repeats an instruction whose delivery fate i
       activeFlags: [],
     },
     claimEpoch: 6,
-    claimOwner: "structured-host:stale-owner",
+    claimOwner: departedWriter,
     pendingAction: null,
   });
   const reservation = registry.holdDelivery(
@@ -3173,7 +3174,7 @@ test("a held drain names the host's recovery on the send's record before awaitin
     launchProfile: generation.launchProfile, status: "idle", host: null,
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 11, protocolVersion: "v2",
       writerClaimEpoch: 8, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-    claimEpoch: 8, claimOwner: "structured-host:stale-owner", pendingAction: null,
+    claimEpoch: 8, claimOwner: departedWriter, pendingAction: null,
   });
   const held = registry.holdDelivery(conversation.id, "deliver after the host recovers", "drain-recovery-key");
   registry.beginDeliveryAttempt(held.id, generation.id);
@@ -3778,7 +3779,7 @@ for (const projection of ["missing-session", "unhosted-projection"] as const) {
         activeFlags: [],
       },
       claimEpoch: 8,
-      claimOwner: "structured-host:stale-owner",
+      claimOwner: departedWriter,
       pendingAction: null,
     });
     expect((await conversationDeliverabilityFromRecord(registry.readOnlySnapshot(), {
@@ -4413,7 +4414,7 @@ function reclaimedOwner(registry: AgentRegistry, conversation: ReturnType<typeof
     launchProfile: generation.launchProfile, status: "idle", host: null,
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 11, protocolVersion: "v2",
       writerClaimEpoch: 8, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-    claimEpoch: 8, claimOwner: "structured-host:stale-owner", pendingAction: null,
+    claimEpoch: 8, claimOwner: departedWriter, pendingAction: null,
   });
 }
 
@@ -4905,7 +4906,9 @@ test.each([
   const generation = conversation.generations.at(-1)!;
   const key = { engine: conversation.engine, sessionId: generation.id };
   const entry = registry.readOnlySnapshot().entries[`codex:${generation.id}`]!;
-  registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(process.pid) } });
+  const liveProcess = captureProcessIdentity(process.pid);
+  const claimOwner = `structured-host:${JSON.stringify(liveProcess)}`;
+  registry.upsert({ ...entry, claimOwner, structuredHost: { ...entry.structuredHost!, process: liveProcess } });
   let missing = true;
   let republications = 0;
   let recoveries = 0;
@@ -4915,6 +4918,7 @@ test.each([
     recoveries++;
     return recoverDeadStructuredConversation(request, {
       ...dependencies, transportAvailable: () => true, park: () => null,
+      orphanStop: { signal: () => { throw new Error("republication tried to stop a live host"); } },
       spawn: async () => { spawns++; throw new Error("a live owner must not spawn a successor"); },
     });
   };
@@ -4948,6 +4952,7 @@ test.each([
     expect(republications).toBe(1);
     expect(recoveries).toBe(scenario === "unavailable" ? 1 : 0);
     expect(spawns).toBe(0);
+    expect(registry.hostEntry(key)).toMatchObject({ claimOwner, claimEpoch: entry.claimEpoch, structuredHost: { process: liveProcess } });
     if (reason) {
       expect(result).toMatchObject({ ok: false, status: 409, admission: "refused", error: expect.stringContaining(reason) });
       expect(Object.values(registry.readOnlySnapshot().heldDeliveries)).toHaveLength(0);
@@ -5265,7 +5270,7 @@ test("a proven dead stage fails its held follow-up once without rearming later d
 });
 
 
-test.each(["live", "unknown", "unreadable", "publishing", "first-prompt", "journaled", "journal-unreadable", "reconciling", "replaced-attempt", "replaced-generation", "republished-after-read", "replaced-after-read"] as const)(
+test.each(["live", "unknown", "unreadable", "publishing", "orphan-stop", "first-prompt", "journaled", "journal-unreadable", "reconciling", "replaced-attempt", "replaced-generation", "republished-after-read", "replaced-after-read"] as const)(
   "dead-stage refusal retains the existing deferral for %s evidence", async mode => {
     const { isolatedStageRegistry, stageFollowup } = await import("./deadStageDelivery.fixture");
     const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
@@ -5286,6 +5291,8 @@ test.each(["live", "unknown", "unreadable", "publishing", "first-prompt", "journ
       }
       if (mode === "publishing") registry.upsert({ ...entry, status: "starting", pendingAction: "spawn",
         structuredHost: { ...entry.structuredHost!, process: null } });
+      if (mode === "orphan-stop") registry.upsert({ ...entry,
+        orphanRecovery: { claimEpoch: entry.claimEpoch, observedAt: Date.now(), stopped: true } });
       if (mode === "first-prompt") {
         registry.recordDeliveryOutcome(f.held.id, "failed", "replaced fixture operation", "lost");
         f.held = registry.holdDelivery(conversation.id, "Stage initial work", "stage-initial-key", "text", [], null,

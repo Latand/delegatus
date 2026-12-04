@@ -63,7 +63,7 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:released",
       process: { pid: 4040, startIdentity: "departed-process" }, eventCursor: 9, protocolVersion: "v2",
       writerClaimEpoch: 3, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-    claimEpoch: 3, claimOwner: "structured-host:departed-owner", pendingAction: null });
+    claimEpoch: 3, claimOwner: `structured-host:${JSON.stringify({ pid: process.pid, startIdentity: "previous-writer" })}`, pendingAction: null });
   if (options.stage !== false) {
     const pipeline = buildPipeline({ id: pipelineId, task: "Settled stage delivery", project: "fixture",
       repoDir: path.join(directory, "repo"), stages: [

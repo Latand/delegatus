@@ -82,3 +82,41 @@ test.each(["claude", "codex"] as const)("a %s host whose recorded owner process 
     await Promise.all([stopFixtureTree(host), stopFixtureTree(owner)]);
   }
 });
+
+test.each([true, false])("a processless resume names its writer while its identity may own the claim, complete=%s", async complete => {
+  const identity = captureProcessIdentity(process.pid);
+  const writer = complete ? identity : { ...identity, startIdentity: null };
+  const { registry, conversation } = recordHost("claude", identity, writer);
+  const key = { engine: "claude" as const, sessionId: conversation.generations.at(-1)!.id };
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status: "dead", structuredHost: { ...entry.structuredHost!, process: null } });
+    const target = { conversationId: conversation.id };
+    const read = await conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(target), target);
+    const decision: import("@/lib/agent/registry").StructuredHostClaimDecision = { refusal: null };
+    expect(registry.claimStructuredHost(key, identity, { allowUnhosted: true, decision })).toBeNull();
+    expect(decision.refusal).toBe("writer-owned");
+    expect(read).toMatchObject({ condition: "synchronizing", resumeRequired: false, deliverable: false, reason: decision.detail });
+    expect(read.reason).toContain(`Viewer process ${process.pid}`);
+    expect(read.reason).toContain("retry");
+    expect(registry.hostEntry(key)?.claimEpoch).toBe(entry.claimEpoch);
+  } finally { registry.close(); }
+});
+
+test.each(["dead", "unhosted"] as const)("a terminal %s host waits for its live writer and engine to release", async status => {
+  const identity = captureProcessIdentity(process.pid);
+  const { registry, conversation } = recordHost("claude", identity, identity);
+  const target = { conversationId: conversation.id };
+  const key = { engine: "claude" as const, sessionId: conversation.generations.at(-1)!.id };
+  const read = () => conversationDeliverabilityFromRecord(registry.conversationDeliverabilitySnapshot(target), target);
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status });
+    const waiting = await read();
+    expect(waiting).toMatchObject({ condition: "synchronizing", resumeRequired: false, deliverable: false });
+    expect(waiting.reason).toContain(`Viewer process ${process.pid}`);
+    expect(waiting.reason).toContain("retry");
+    registry.upsert({ ...entry, status, claimOwner: null, structuredHost: { ...entry.structuredHost!, process: null } });
+    expect(await read()).toMatchObject({ condition: "reclaimed", resumeRequired: true });
+  } finally { registry.close(); }
+});

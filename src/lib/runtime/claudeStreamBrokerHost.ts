@@ -1,3 +1,4 @@
+import { structuredSetupCleanupCapture } from "./structuredSetupCustody";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -1341,8 +1342,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
     try {
-      if (options.claudeConfigDir) await host.verifyViewerMcp();
+      // Discovery can emit session events as soon as initialize is written.
+      // Restore the durable tail and close the interrupted turn before that write.
       host.restore(initialDeliveries);
+      if (options.claudeConfigDir) await host.verifyViewerMcp();
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
@@ -2169,6 +2172,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       sent until the listener answers that the tree it was told is durable. */
   setTerminationCapture(listener: TerminationCaptureListener | null): void {
     this.terminationCapture = listener;
+    // The durable host row now owns pre-stop capture. Until binding reached
+    // this point the launch receipt was the only owner of the setup tree.
+    if (listener) this.captureSetupBeforeStop = undefined;
   }
 
   async release(): Promise<void> {
@@ -3060,6 +3066,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.captureRetryTimer = null;
   }
 
+  private captureSetupBeforeStop = structuredSetupCleanupCapture();
   private terminationPending: Promise<boolean> | null = null;
 
   private startTermination(): Promise<boolean> {
@@ -3093,6 +3100,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     // closing stdin or signalling the native process.
     if (this.releaseGuard && await this.releaseGuard()) return false;
     if (!this.releaseFenceHolds()) return false;
+    this.captureSetupBeforeStop?.();
     this.clearCaptureRetry();
     let withdrawEof: (() => void) | undefined;
     if (!this.reaped && this.childStartIdentity !== null && this.processIdentity(nativeProcessId(this.child)!) === this.childStartIdentity
