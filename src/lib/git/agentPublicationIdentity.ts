@@ -9,6 +9,7 @@ import type { GateCheckRoot } from "../runtime/gateCheckTool";
 import { installedGateAdmissionEnv } from "../runtime/agentSignalSandbox";
 import path from "node:path";
 import { appDirIn } from "../../../bin/appDir.mjs";
+import { PACKAGE_CACHE_KEYS } from "@/lib/packageCacheEnv";
 
 /** Publication settings belong to the launching process, before child-env
     filtering. Git identity variables from that process never choose an agent's
@@ -70,10 +71,11 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
   };
 }
 
-export function agentCodexPublicationPolicy(policy: unknown, source: AgentEnvironment, gateRoot?: GateCheckRoot | null): Record<string, unknown> {
+export function agentCodexPublicationPolicy(policy: unknown, source: AgentEnvironment, gateRoot?: GateCheckRoot | null,
+  cacheEnvironment: AgentEnvironment = source): Record<string, unknown> {
   const identity = agentPublicationIdentityEnv(source);
-  const packageCaches = Object.fromEntries(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"]
-    .flatMap(key => source[key] === undefined ? [] : [[key, source[key]]]));
+  const packageCaches = Object.fromEntries(PACKAGE_CACHE_KEYS
+    .flatMap(key => cacheEnvironment[key] === undefined ? [] : [[key, cacheEnvironment[key]]]));
   const shellBindings = source.LLV_GATE_CPU_PRIORITY_SOURCE === undefined
     ? {} : { LLV_GATE_CPU_PRIORITY_SOURCE: source.LLV_GATE_CPU_PRIORITY_SOURCE };
   const storage = Object.fromEntries(["TMPDIR", "LLV_EVIDENCE_DIR"].flatMap(key => source[key] === undefined ? [] : [[key, source[key]]]));

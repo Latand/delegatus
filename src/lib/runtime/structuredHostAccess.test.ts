@@ -110,7 +110,7 @@ test("full-access stages pin package caches before isolating their working direc
   const bunInstall = path.join(root, "bun-install");
   const bunCache = path.join(root, "bun-cache");
   const uvCache = path.join(root, "uv-cache");
-  const explicit = { BUN_INSTALL_CACHE_DIR: bunCache, UV_CACHE_DIR: uvCache };
+  const explicit = { BUN_INSTALL_CACHE_DIR: bunCache, UV_CACHE_DIR: uvCache, PIP_CACHE_DIR: path.join(root, "pip-cache") };
   const originalState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(root, "state");
   try {
@@ -124,7 +124,7 @@ test("full-access stages pin package caches before isolating their working direc
     for (const { env, bun, uv } of cases) {
       const full = materializeStructuredHostAccess(false, { ...base, ...env }, null, scratch, owner);
       expect(full.env.BUN_INSTALL_CACHE_DIR).toBe(path.join(bun, "install", "cache"));
-      expect(full.env.UV_CACHE_DIR).toBe(uv);
+      expect(full.env.UV_CACHE_DIR).toBe(process.platform === "win32" ? path.join(home, "AppData", "Local", "uv", "cache") : uv);
     }
     const source = { ...base, XDG_CACHE_HOME: xdg, BUN_INSTALL: bunInstall, ...explicit };
     const full = materializeStructuredHostAccess(false, source, null, scratch, owner);
@@ -136,6 +136,24 @@ test("full-access stages pin package caches before isolating their working direc
     else process.env.LLV_STATE_DIR = originalState;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test.each([false, true])("an attempt-local XDG cache cannot become the shared cache (restricted=%s)", restricted => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-cache-parent-"));
+  try {
+    const scratch = path.join(root, "scratch");
+    const home = path.join(scratch, "isolated-home");
+    const source = { NODE_ENV: "test" as const, HOME: home, XDG_CACHE_HOME: path.join(home, ".cache"), TMPDIR: home };
+    const first = materializeStructuredHostAccess(restricted, source, null, scratch);
+    const second = materializeStructuredHostAccess(restricted, { ...source, HOME: path.join(scratch, "another-home") }, null, scratch);
+    const shared = { BUN_INSTALL_CACHE_DIR: path.join(root, "package-cache", "bun"),
+      UV_CACHE_DIR: path.join(root, "package-cache", "uv"), PIP_CACHE_DIR: path.join(root, "package-cache", "pip") };
+    expect(first.env).toMatchObject(shared);
+    expect(second.env).toMatchObject(shared);
+    expect(first.env.TMPDIR).not.toBe(second.env.TMPDIR);
+    const override = path.join(root, "caller-cache");
+    expect(materializeStructuredHostAccess(restricted, { ...source, UV_CACHE_DIR: override }, null, scratch).env.UV_CACHE_DIR).toBe(override);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("full-access stages retain the machine Go module cache across distinct isolated homes", () => {

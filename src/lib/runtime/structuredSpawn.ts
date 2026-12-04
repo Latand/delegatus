@@ -26,6 +26,7 @@ import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
 import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
 import { attemptTempConfigParent } from "./attemptTempPaths";
+import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -227,6 +228,8 @@ export function materializeStructuredHostAccess(
   }
 
   const resolvedScratchParent = scratchParent ?? statePath("scratch");
+  const caches = packageCacheDefaults(sourceEnv, resolvedScratchParent);
+  for (const name of PACKAGE_CACHE_KEYS) baseEnv[name] ||= caches[name];
   fs.mkdirSync(resolvedScratchParent, { recursive: true, mode: 0o700 });
   const scratchDirectory = fs.mkdtempSync(path.join(resolvedScratchParent, restricted ? "llv-read-only-stage-" : "llv-stage-"));
   let configDirectory: string | undefined;
@@ -263,17 +266,6 @@ export function materializeStructuredHostAccess(
     } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;
     if (!restricted) {
-      if (owner?.pipelineId) {
-        const home = sourceEnv.HOME || os.homedir();
-        const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-        const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-          ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-          : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-        baseEnv.BUN_INSTALL_CACHE_DIR = sourceEnv.BUN_INSTALL_CACHE_DIR || path.join(bunRoot, "install", "cache");
-        baseEnv.UV_CACHE_DIR = sourceEnv.UV_CACHE_DIR || uvRoot;
-        const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-        baseEnv.GOMODCACHE = sourceEnv.GOMODCACHE || path.join(goPath, "pkg", "mod");
-      }
       return {
         env: {
           ...baseEnv,
@@ -292,15 +284,6 @@ export function materializeStructuredHostAccess(
     // Restricted stages may read the shared caches. The sandbox still denies
     // writes outside its granted roots, so package-manager cache paths do not
     // silently fall back beneath this attempt's isolated HOME/XDG roots.
-    const home = sourceEnv.HOME || os.homedir();
-    const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-    const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-      ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-      : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-    baseEnv.BUN_INSTALL_CACHE_DIR ||= path.join(bunRoot, "install", "cache");
-    baseEnv.UV_CACHE_DIR ||= uvRoot;
-    const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-    baseEnv.GOMODCACHE ||= path.join(goPath, "pkg", "mod");
     const codex = ownerRelayHandoffOnly
       ? { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE,
           permissionProfileConfig: `permissions.${READ_ONLY_STAGE_PERMISSION_PROFILE}={extends=":read-only",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
