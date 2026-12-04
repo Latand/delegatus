@@ -176,7 +176,7 @@ import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RES
 import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
-import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportFormWasRead, readIssueReportPreview, readIssueReportText, recordIssueReportFormRead, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
+import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportFormWasRead, readIssueReportPreview, readIssueReportText, recordIssueReportFormRead, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, resolveIssueReportDigestForReplay, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
 import { ForgeAppWriteRefused } from "@/lib/forge/appWrite";
 import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
@@ -9792,8 +9792,10 @@ function prototypeSeatReceiptScope(mode: "publish" | "read", args: McpToolArgs, 
   if (projects.size !== 1) return null;
   const project = [...projects][0];
   if (!project) return null;
-  if (mode === "publish" && typeof args.issueReport === "string" && /^[a-f0-9]{64}$/i.test(args.issueReport)) {
-    const preview = readIssueReportPreview(args.issueReport, dependencies.issueReportsDir?.());
+  if (mode === "publish" && typeof args.issueReport === "string") {
+    const directory = dependencies.issueReportsDir?.();
+    const digest = resolveIssueReportDigestForReplay(args.issueReport, directory);
+    const preview = digest ? readIssueReportPreview(digest, directory) : null;
     if (preview?.project && canonicalProject(preview.project) === project) {
       reconcilePendingIssueReportForms(project, preview);
     }

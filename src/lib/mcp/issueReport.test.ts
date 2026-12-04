@@ -1183,7 +1183,8 @@ test("replaying a settled MCP form receipt still retires retained duplicate form
   const digest = await previewed(h);
   const receipts = new MemoryMcpReceiptStore();
   const seat = h.as(SEAT_CALLER, receipts);
-  const original = await seat.callTool("publish_prototype_review", { clientRequestId: "settled-form-replay", issueReport: digest });
+  const replayArgs = { clientRequestId: "settled-form-replay", issueReport: shortId(digest) };
+  const original = await seat.callTool("publish_prototype_review", replayArgs);
   expect(original).toMatchObject({ ok: true });
   const originalId = resolvePrototypeReviewId(loadSeatRounds(PROJECT), original.reviewId as string)!;
   const replacementId = await h.asks(digest);
@@ -1191,7 +1192,7 @@ test("replaying a settled MCP form receipt still retires retained duplicate form
   expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id).sort())
     .toEqual([originalId, replacementId].sort());
 
-  expect(await seat.callTool("publish_prototype_review", { clientRequestId: "settled-form-replay", issueReport: digest }))
+  expect(await seat.callTool("publish_prototype_review", replayArgs))
     .toMatchObject({ ok: true, replayed: true });
   expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id)).toEqual([replacementId]);
 });

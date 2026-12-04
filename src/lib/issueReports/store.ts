@@ -330,3 +330,17 @@ export async function resolveIssueReportDigest(given: string, directory = issueR
     return result.kind === "match" ? { ...result, reference: uniqueShortId(result.value, candidates) } : result;
   });
 }
+
+/** Synchronous read-side resolution for receipt replay, which must settle before
+ * a stored response can bypass the report-form recovery path. */
+export function resolveIssueReportDigestForReplay(given: string, directory = issueReportsDir()): string | null {
+  if (!/^[a-f0-9]{7,64}$/i.test(given)) return null;
+  let files: string[];
+  try { files = fs.readdirSync(directory); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const candidates = files.filter(file => /^[a-f0-9]{64}\.json$/.test(file)).map(file => file.slice(0, -5));
+  const result = resolveShortId(candidates, given);
+  return result.kind === "match" ? result.value : null;
+}
