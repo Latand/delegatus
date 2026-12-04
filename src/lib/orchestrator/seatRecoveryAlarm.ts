@@ -1,0 +1,115 @@
+import type { TFunction } from "@/lib/i18n/core";
+
+/**
+ * The operator-facing reading of a blocked seat recovery: who is silent, since
+ * when, what that means for the messages sent to it, and the one action that
+ * helps. The server builds it from durable seat-tick state and the delivery
+ * registry; every surface renders the same fields through the same words.
+ * Nothing here claims a restore, a wait or a retry the fields do not prove.
+ */
+export type SeatRecoveryAlarmKind = "unfinished-session" | "replacement-failed" | "unconfirmed-messages";
+
+export interface SeatRecoveryAlarmView {
+  kind: SeatRecoveryAlarmKind;
+  /** The seat's real role: Legatus, or the orchestrator of one project. */
+  role: "legatus" | "orchestrator";
+  /** The project as the operator reads it; empty for Legatus. */
+  projectName: string;
+  conversationId: string;
+  seatEpoch: number;
+  /** First loss of response the receipts establish, else the first check that saw the block. Stable across checks. */
+  since: string;
+  /** Latest check that still found the session silent. Only a recovered session shows it. */
+  lastUnresponsiveAt: string | null;
+  /** The session answered again and the existing host-loss settlement confirmed it. */
+  recovered: boolean;
+  /** Deliveries whose outcome is unverified right now; null when unreadable. */
+  unconfirmed: number | null;
+  /** Messages waiting in the seat's queue; null when unreadable or beyond one page. */
+  waiting: number | null;
+  /** The recorded automatic retry, only while it lies ahead. */
+  nextAttemptAt: string | null;
+}
+
+const KINDS: readonly SeatRecoveryAlarmKind[] = ["unfinished-session", "replacement-failed", "unconfirmed-messages"];
+const iso = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** Crash-safe read of the alarm as a route carries it. Anything malformed reads as no alarm. */
+export function parseSeatRecoveryAlarmView(value: unknown): SeatRecoveryAlarmView | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const row = value as Record<string, unknown>;
+  if (!KINDS.includes(row.kind as SeatRecoveryAlarmKind) || (row.role !== "legatus" && row.role !== "orchestrator")
+    || typeof row.projectName !== "string" || typeof row.conversationId !== "string" || !Number.isSafeInteger(row.seatEpoch)
+    || !iso(row.since)) return;
+  return {
+    kind: row.kind as SeatRecoveryAlarmKind, role: row.role, projectName: row.projectName, conversationId: row.conversationId,
+    seatEpoch: row.seatEpoch as number, since: row.since,
+    lastUnresponsiveAt: iso(row.lastUnresponsiveAt) ? row.lastUnresponsiveAt : null,
+    recovered: row.recovered === true,
+    unconfirmed: count(row.unconfirmed) ? row.unconfirmed : null,
+    waiting: count(row.waiting) ? row.waiting : null,
+    nextAttemptAt: iso(row.nextAttemptAt) ? row.nextAttemptAt : null,
+  };
+}
+
+/** A local clock time; the date joins it only when it is not today's. 24-hour in every locale. */
+export function seatRecoveryAlarmTime(at: string, locale: "uk" | "en", now: number, timeZone?: string | null): string {
+  const tag = locale === "uk" ? "uk-UA" : "en-GB";
+  const zone = timeZone ? { timeZone } : {};
+  const day = (ms: number) => new Intl.DateTimeFormat("en-CA", { ...zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
+  const time = new Intl.DateTimeFormat(tag, { ...zone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(Date.parse(at));
+  if (day(Date.parse(at)) === day(now)) return time;
+  return `${new Intl.DateTimeFormat(tag, { ...zone, day: "numeric", month: "short" }).format(Date.parse(at))}, ${time}`;
+}
+
+export interface SeatRecoveryAlarmCopy {
+  title: string;
+  /** For a block with messages already sent: when the session last did not respond, or when the block was noticed. */
+  timeLine: string | null;
+  /** What happened, what it means for the messages, and the retry only when one is recorded. */
+  lines: string[];
+  /** The one action that helps, with its words. */
+  action: { kind: "replace" | "review"; label: string; hint: string };
+}
+
+export function seatRecoveryAlarmCopy(
+  view: SeatRecoveryAlarmView, t: TFunction, locale: "uk" | "en", now: number, timeZone?: string | null,
+): SeatRecoveryAlarmCopy {
+  const at = (value: string) => seatRecoveryAlarmTime(value, locale, now, timeZone);
+  const subject = view.role === "legatus" ? t("seatAlarm.role.legatus") : t("seatAlarm.role.orchestrator", { project: view.projectName });
+  const loss = view.kind !== "unconfirmed-messages";
+  const lines: string[] = [];
+  let timeLine: string | null = null;
+  if (loss) {
+    lines.push(t(view.kind === "unfinished-session" ? "seatAlarm.what.unfinished" : "seatAlarm.what.failed"));
+    if (view.nextAttemptAt) lines.push(t("seatAlarm.retry", { time: at(view.nextAttemptAt) }));
+    lines.push(view.waiting === null ? t("seatAlarm.queueUnknown")
+      : view.waiting === 0 ? t("seatAlarm.queueEmpty") : t("seatAlarm.queue", { count: view.waiting }));
+  } else {
+    lines.push(view.unconfirmed === null ? t("seatAlarm.unconfirmedUnknown") : t("seatAlarm.unconfirmed", { count: view.unconfirmed }));
+    timeLine = view.recovered ? view.lastUnresponsiveAt ? t("seatAlarm.lastSilent", { time: at(view.lastUnresponsiveAt) }) : null
+      : t("seatAlarm.firstSeen", { time: at(view.since) });
+    if (timeLine) lines.push(timeLine);
+  }
+  const title = loss ? t("seatAlarm.silent", { subject, time: at(view.since) })
+    : view.recovered ? t("seatAlarm.recovered", { subject }) : t("seatAlarm.unconfirmedTitle", { subject });
+  return {
+    title, timeLine, lines,
+    action: loss
+      ? { kind: "replace", label: t(view.role === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator"), hint: t("seatAlarm.replaceTitle") }
+      : { kind: "review", label: t("seatAlarm.review"), hint: t("seatAlarm.reviewTitle") },
+  };
+}
+
+/** The board card's text: the same title and what happened, with no count or retry that would change between checks. */
+export function seatRecoveryAlarmCardText(
+  view: SeatRecoveryAlarmView, t: TFunction, locale: "uk" | "en", now: number, timeZone?: string | null,
+): string {
+  const copy = seatRecoveryAlarmCopy({ ...view, waiting: null, unconfirmed: null, nextAttemptAt: null }, t, locale, now, timeZone);
+  const loss = view.kind !== "unconfirmed-messages";
+  const body = loss
+    ? [t(view.kind === "unfinished-session" ? "seatAlarm.what.unfinished" : "seatAlarm.what.failed"), t("seatAlarm.card.action")]
+    : [copy.timeLine ?? "", t("seatAlarm.card.review")];
+  return [copy.title, body.filter(Boolean).join(" ")].join("\n");
+}

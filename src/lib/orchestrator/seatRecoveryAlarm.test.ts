@@ -1,0 +1,92 @@
+import { describe, expect, test } from "bun:test";
+
+import { translate } from "@/lib/i18n/core";
+
+import { parseSeatRecoveryAlarmView, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
+
+const NOW = Date.parse("2026-12-05T10:00:00.000Z");
+const base: SeatRecoveryAlarmView = {
+  kind: "unfinished-session", role: "orchestrator", projectName: "Atlas", conversationId: "conversation_fixture", seatEpoch: 4,
+  since: "2026-12-05T08:14:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+};
+const uk = (view: SeatRecoveryAlarmView) => seatRecoveryAlarmCopy(view, (key, params) => translate("uk", key, params), "uk", NOW, "UTC");
+const en = (view: SeatRecoveryAlarmView) => seatRecoveryAlarmCopy(view, (key, params) => translate("en", key, params), "en", NOW, "UTC");
+
+describe("the alarm's words", () => {
+  test("an unfinished previous session names the role, project, first-loss time and what waits", () => {
+    expect(uk(base)).toEqual({
+      title: "Оркестратор проєкту «Atlas» не відповідає з 08:14.", timeLine: null,
+      lines: ["Попередній сеанс не завершився, тому новий не запущено.", "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються."],
+      action: { kind: "replace", label: "Замінити оркестратора", hint: "Відкрити форму заміни. Нічого не зміниться, доки ви не підтвердите." },
+    });
+    expect(en({ ...base, role: "legatus", projectName: "" })).toMatchObject({
+      title: "Legatus has not responded since 08:14.",
+      lines: ["The previous session did not finish, so a new one has not been started.", "2 messages are waiting, kept unchanged. They are not sent again."],
+      action: { kind: "replace", label: "Replace Legatus" },
+    });
+  });
+
+  test("a failed replacement promises a retry only when one is recorded", () => {
+    const failed = { ...base, kind: "replacement-failed" as const };
+    expect(uk(failed).lines).toEqual(["Новий сеанс не вдалося запустити.", "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються."]);
+    expect(uk({ ...failed, nextAttemptAt: "2026-12-05T08:25:00.000Z" }).lines[1]).toBe("Наступна автоматична спроба о 08:25.");
+  });
+
+  test("an empty or unreadable queue is stated as such and never as waiting messages", () => {
+    expect(uk({ ...base, waiting: 0 }).lines.at(-1)).toBe("У черзі повідомлень немає.");
+    expect(uk({ ...base, waiting: null }).lines.at(-1)).toBe("Чергу повідомлень не вдалося прочитати.");
+    expect(en({ ...base, waiting: 1 }).lines.at(-1)).toBe("1 message is waiting, kept unchanged. It is not sent again.");
+  });
+
+  test.each([
+    [1, "1 повідомлення без підтвердження доставки. Повторно воно не надсилається."],
+    [2, "2 повідомлення без підтвердження доставки. Повторно вони не надсилаються."],
+    [5, "5 повідомлень без підтвердження доставки. Повторно вони не надсилаються."],
+    [21, "21 повідомлення без підтвердження доставки. Повторно воно не надсилається."],
+    [22, "22 повідомлення без підтвердження доставки. Повторно вони не надсилаються."],
+    [25, "25 повідомлень без підтвердження доставки. Повторно вони не надсилаються."],
+  ])("the true count %i is pluralised in Ukrainian", (count, line) => {
+    const recovered: SeatRecoveryAlarmView = { ...base, kind: "unconfirmed-messages", recovered: true, unconfirmed: count, waiting: null, lastUnresponsiveAt: "2026-12-05T09:40:00.000Z" };
+    expect(uk(recovered).lines[0]).toBe(line);
+  });
+
+  test("a recovered session shows the last silent time and a review action, and says nothing of a retry", () => {
+    const recovered: SeatRecoveryAlarmView = { ...base, kind: "unconfirmed-messages", role: "legatus", projectName: "", recovered: true, unconfirmed: 3, waiting: null, lastUnresponsiveAt: "2026-12-05T09:40:00.000Z" };
+    expect(uk(recovered)).toEqual({
+      title: "Легат знову відповідає.", timeLine: "Востаннє сеанс не відповідав о 09:40.",
+      lines: ["3 повідомлення без підтвердження доставки. Повторно вони не надсилаються.", "Востаннє сеанс не відповідав о 09:40."],
+      action: { kind: "review", label: "Переглянути повідомлення", hint: "Відкрити розмову цього сеансу, щоб перевірити, для яких повідомлень немає підтвердження." },
+    });
+    expect(en(recovered).title).toBe("Legatus responds again.");
+  });
+
+  test("an unconfirmed block without a confirmed recovery claims neither recovery nor an unresponsive time", () => {
+    const view: SeatRecoveryAlarmView = { ...base, kind: "unconfirmed-messages", unconfirmed: 1, waiting: null, recovered: false };
+    expect(uk(view).title).toBe("Оркестратор проєкту «Atlas»: для частини повідомлень немає підтвердження доставки.");
+    expect(uk(view).lines).toEqual(["1 повідомлення без підтвердження доставки. Повторно воно не надсилається.", "Помічено о 08:14."]);
+    expect(uk({ ...view, unconfirmed: null }).lines[0]).toContain("не вдалося прочитати");
+  });
+
+  test("the board card carries the same title with no count that would change between checks", () => {
+    expect(seatRecoveryAlarmCardText({ ...base, waiting: 9 }, (key, params) => translate("uk", key, params), "uk", NOW, "UTC")).toBe(
+      "Оркестратор проєкту «Atlas» не відповідає з 08:14.\nПопередній сеанс не завершився, тому новий не запущено. Кнопка «Замінити оркестратора» у сіті проєкту відкриває форму заміни.");
+  });
+});
+
+describe("the alarm's time", () => {
+  test("is a 24-hour local time today and carries the date on another day", () => {
+    expect(seatRecoveryAlarmTime("2026-12-05T08:14:00.000Z", "uk", NOW, "UTC")).toBe("08:14");
+    expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "uk", NOW, "UTC")).toMatch(/^4 груд\.?, 22:14$/);
+    expect(seatRecoveryAlarmTime("2026-12-05T08:14:00.000Z", "uk", NOW, "Europe/Kyiv")).toBe("10:14");
+    expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "en", NOW, "UTC")).toBe("4 Dec, 22:14");
+  });
+});
+
+describe("the route's reading", () => {
+  test("accepts what the server writes and refuses a malformed row", () => {
+    expect(parseSeatRecoveryAlarmView({ ...base })).toEqual(base);
+    for (const broken of [null, [], { ...base, kind: "other" }, { ...base, since: "yesterday" }, { ...base, role: "member" }, { ...base, seatEpoch: 1.5 }])
+      expect(parseSeatRecoveryAlarmView(broken)).toBeUndefined();
+    expect(parseSeatRecoveryAlarmView({ ...base, waiting: -1, unconfirmed: "3", nextAttemptAt: "x" })).toMatchObject({ waiting: null, unconfirmed: null, nextAttemptAt: null });
+  });
+});

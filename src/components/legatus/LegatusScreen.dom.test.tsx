@@ -398,18 +398,6 @@ const screenProps = {
   onOpenProject: () => {},
 };
 
-test.each([false, true])("the Legatus recovery alarm is visible with phone=%s", async phone => {
-  const recoveryAlarm = "Seat recovery needs attention. Unconfirmed deliveries remain fenced under their original keys.";
-  const initial: LegatusScreenRead = {
-    project: "legatus:install-1", owner: true, pending: false, workers: null, orchestrators: [],
-    seat: { conversationId: "conversation_fixture", path: null, engine: "claude", model: null, designatedAt: null, recoveryAlarm },
-  };
-  const host = await render(<LegatusScreen {...screenProps} phone={phone} initial={initial} initialSystem={null} />);
-  const alarm = host.querySelectorAll('[data-legatus-recovery-alarm][role="alert"]');
-  expect(alarm).toHaveLength(1);
-  expect(alarm[0]?.textContent).toBe(recoveryAlarm);
-});
-
 test("not started: the screen says so, «Start Legatus» sends one key per press until it is answered, and the forms still wait in the column", async () => {
   startAnswer = () => Response.json({ error: "the host has not answered yet" }, { status: 503 });
   const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, owner: true, workers: null, orchestrators: [] }} initialSystem={null} />);

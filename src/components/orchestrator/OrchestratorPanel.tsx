@@ -36,6 +36,7 @@ import { ProcessStatusControls } from "../TaskHeader";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, useOrchestratorDraftReveal, usePendingSeatConfirm } from "./draftPrefill";
 import { FailureTime } from "./FailureTime";
 import { IncumbentHeader } from "./IncumbentHeader";
+import { SeatRecoveryAlarm } from "./SeatRecoveryAlarm";
 import { MandateDiff } from "./MandateDiff";
 import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
 import { DeputyTwin, liveSeatDeputy, SeatDeputyChip } from "./SeatDeputyChip";
@@ -727,6 +728,18 @@ export function OrchestratorPanel({
       </header>
       )}
       {legatus && !collapsed ? legatus.belowHeader : null}
+      {/* A blocked recovery stays above everything else, folded or not, with its action beside it. */}
+      {state.kind === "live" && !rotating && status?.recoveryAlarm?.conversationId === state.conversationId ? (
+        <SeatRecoveryAlarm
+          alarm={status.recoveryAlarm}
+          opening={rotateOpening}
+          onReplace={() => void openRotate(state.conversationId)}
+          onReview={(from) => {
+            if (windowFile && onOpenWindow) onOpenWindow(windowFile, from, t("composer.placeholderOrchestrator", { project: projectName }));
+            else window.location.hash = "c=" + encodeURIComponent(state.conversationId);
+          }}
+        />
+      ) : null}
 
       {state.kind === "loading" ? (
         /* The conversation it will show, in its shape (#2071). */

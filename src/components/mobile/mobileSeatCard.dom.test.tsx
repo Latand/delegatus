@@ -73,7 +73,7 @@ const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrato
 const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("../orchestrator/useSeatFile");
 const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
 
-interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputies?: unknown[] }
+interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputies?: unknown[]; recoveryAlarm?: unknown }
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
 let seatAnswer: SeatAnswer = { seat: null, pending: null, exists: true };
@@ -1207,4 +1207,60 @@ test("a live seat opens no create form, so nothing can replace it from the sheet
   expect(card(host).getAttribute("data-mobile2-seat-state")).not.toBe("draft");
   expect(host.querySelector("[data-orchestrator-confirm]")).toBeNull();
   expect(seatPosts()).toHaveLength(0);
+});
+
+/* A blocked recovery stands on the card itself, with its action beside it, in
+   the operator's language and at the touch floor; no sheet has to be opened. */
+const recoveryAlarm = (over: Record<string, unknown> = {}) => ({
+  kind: "replacement-failed", role: "orchestrator", projectName: "Atlas", conversationId: "conv_orchestrator", seatEpoch: 4,
+  since: "2100-01-02T11:41:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 1, nextAttemptAt: null,
+  ...over,
+});
+
+test("a blocked recovery shows its title and a touch-size Replace button on the card, and the button opens the rotate draft", async () => {
+  const { setLocale } = await import("@/lib/i18n");
+  setLocale("uk");
+  try {
+    seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() };
+    incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", predecessorConversationId: null, engine: "claude", model: "opus", effort: "high",
+      accountId: null, cwd: null, transcriptFacts: null, context: null, rotation: { recommended: false, level: "none", advisory: null, reasons: [], threshold: null, thresholdUnknown: false } };
+    const { host, root } = await mount([conversation({}), orchestrator]);
+    const alarm = card(host).querySelector('[data-seat-recovery-alarm="replacement-failed"]') as HTMLElement;
+    expect(alarm).not.toBeNull();
+    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з \d\d:\d\d\.$/);
+    expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+      "Новий сеанс не вдалося запустити.",
+      "У черзі 1 повідомлення, збережене без змін. Повторно воно не надсилається.",
+    ]);
+    const button = alarm.querySelector('[data-seat-recovery-action="replace"]') as HTMLButtonElement;
+    expect(button.textContent).toBe("Замінити оркестратора");
+    expect(button.className).toContain("min-h-11");
+    flushSync(() => button.click());
+    await settle(root, view([conversation({}), orchestrator]), 4);
+    expect(sheet(host)).not.toBeNull();
+    expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+    expect(requests.filter((request) => request.method === "POST" && request.url.startsWith("/api/orchestrator/rotate"))).toEqual([]);
+    expect(seatPosts()).toEqual([]);
+  } finally { setLocale("en"); }
+});
+
+test("a recovered seat with unconfirmed messages shows the count and a Review button that opens its conversation", async () => {
+  const { setLocale } = await import("@/lib/i18n");
+  setLocale("uk");
+  try {
+    seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+      kind: "unconfirmed-messages", recovered: true, unconfirmed: 2, waiting: null, lastUnresponsiveAt: "2100-01-02T11:50:00.000Z" }) };
+    const files = [conversation({}), orchestrator];
+    const { host, root } = await mount(files);
+    const alarm = card(host).querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]') as HTMLElement;
+    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
+    expect(alarm.querySelector("[data-seat-recovery-line]")!.textContent).toBe("2 повідомлення без підтвердження доставки. Повторно вони не надсилаються.");
+    expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
+    const review = alarm.querySelector('[data-seat-recovery-action="review"]') as HTMLButtonElement;
+    expect(review.textContent).toBe("Переглянути повідомлення");
+    flushSync(() => review.click());
+    await settle(root, view(files), 2);
+    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/orchestrator.jsonl");
+    expect(seatPosts()).toEqual([]);
+  } finally { setLocale("en"); }
 });

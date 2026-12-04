@@ -20,6 +20,7 @@ import type { executeOrchestratorRotation } from "@/lib/orchestrator/seatCommand
 import type { recoverDeadStructuredConversation } from "@/lib/runtime/structuredRecovery";
 import type { SeatTickCard } from "./types";
 import { redactMonitorText } from "./redact";
+import { seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 
 export interface SeatHostRecovery {
   id: string;
@@ -48,41 +49,38 @@ export interface SeatHostRecovery {
   confirmedAt?: string;
 }
 
-const recoveryAlarmReasons = {
-  "orphan-retirement": {
-    en: "Seat recovery needs attention. The previous host's process tree has no verified exit.",
-    uk: "Відновлення сіта потребує уваги. Завершення дерева процесів попереднього хоста не підтверджено.",
-  },
-  "host-claim": {
-    en: "Seat recovery needs attention. The tick could not claim or start a replacement host.",
-    uk: "Відновлення сіта потребує уваги. Тіку не вдалося отримати право на запуск або запустити новий хост.",
-  },
-  "unverified-delivery": {
-    en: "Seat recovery needs attention. Unconfirmed deliveries remain fenced under their original keys.",
-    uk: "Відновлення сіта потребує уваги. Непідтверджені доставки залишаються заблокованими під початковими ключами.",
-  },
-} as const;
+const RECOVERY_ALARM_REASONS = ["orphan-retirement", "host-claim", "unverified-delivery"] as const;
 
+/** The first recorded block of a designated seat's recovery. The operator's words
+    for it come from `seatRecoveryAlarmView`; this row keeps only the evidence. */
 export interface SeatHostRecoveryAlarm {
   conversationId: string;
   seatEpoch: number;
+  /** First check that saw the block. */
   since: string;
-  reason: keyof typeof recoveryAlarmReasons;
+  reason: typeof RECOVERY_ALARM_REASONS[number];
   card?: "owed" | "open";
+  /** First loss of response: the host's exit receipt when one dates it, else the first check. Set once per episode. */
+  lostAt?: string;
+  /** The latest check that still found the session silent. */
+  lastLostAt?: string;
+  /** The check that found a live, identity-matched host after the loss and no open revival record. */
+  recoveredAt?: string;
 }
+
+export const seatHostRecoveryLossReason = (reason: SeatHostRecoveryAlarm["reason"]) => reason !== "unverified-delivery";
 
 export function normalizeSeatHostRecoveryAlarm(value: unknown): SeatHostRecoveryAlarm | undefined {
   if (!value || typeof value !== "object") return;
   const row = value as SeatHostRecoveryAlarm;
+  const date = (at: unknown): at is string => typeof at === "string" && Number.isFinite(Date.parse(at));
   if (typeof row.conversationId !== "string" || !Number.isSafeInteger(row.seatEpoch)
-    || typeof row.since !== "string" || !Number.isFinite(Date.parse(row.since))
-    || typeof row.reason !== "string" || !Object.hasOwn(recoveryAlarmReasons, row.reason)) return;
+    || !date(row.since) || !RECOVERY_ALARM_REASONS.includes(row.reason)) return;
   return { conversationId: row.conversationId, seatEpoch: row.seatEpoch, since: row.since, reason: row.reason,
-    ...(row.card === "owed" || row.card === "open" ? { card: row.card } : {}) };
-}
-
-export function seatHostRecoveryAlarmText(alarm: SeatHostRecoveryAlarm, locale: "uk" | "en"): string {
-  return recoveryAlarmReasons[alarm.reason][locale];
+    ...(row.card === "owed" || row.card === "open" ? { card: row.card } : {}),
+    ...(date(row.lostAt) ? { lostAt: row.lostAt } : {}),
+    ...(date(row.lastLostAt) ? { lastLostAt: row.lastLostAt } : {}),
+    ...(date(row.recoveredAt) ? { recoveredAt: row.recoveredAt } : {}) };
 }
 
 export interface SeatHostRecoveryPorts {
@@ -164,7 +162,8 @@ export function normalizeSeatHostRecovery(value: unknown): SeatHostRecovery | un
     ...(attempts ? { attempts } : {}), ...(retryAt ? { retryAt } : {}), ...(lost ? { lost } : {}), ...(confirmedAt ? { confirmedAt } : {}) };
 }
 
-export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "en"): SeatTickCard {
+export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "en",
+  context?: { project: string; projectName: string; lostAt?: string }): SeatTickCard {
   const title = locale === "uk" ? "Відновлення оркестратора" : "Orchestrator recovery";
   const states = locale === "uk"
     ? { revived: "Сесію відновлено. Стан MCP перевірено повторно; повідомлення зберігає початковий ключ.",
@@ -194,8 +193,12 @@ export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "e
           : record.incoming.phase === "cleanup" ? "Контрольне пробудження не дійшло. Відновлюємо хост сесії після перевірки її роботи."
             : "Хост сесії завершено. Піднімаємо його знову; недоставлена робота залишається в обліку."
     : record.incoming ? record.detail : null;
+  /* A failed start has its own words: who is silent, since when, and what waits. */
+  const failedStart = record.state === "unrevived" && context && !record.incoming
+    ? seatRecoveryAlarmBoardText({ conversationId: record.conversationId, seatEpoch: record.seatEpoch, reason: "host-claim",
+      since: context.lostAt ?? record.at, lostAt: context.lostAt ?? record.at }, context.project, context.projectName, Date.parse(record.at), locale) : null;
   return { ref: record.state === "revived" ? "seat-host-recovery-success" : "seat-host-recovery", kind: "host-recovery", instance: record.id, state: record.state === "revived" ? "resolved" : "open",
-    detail: `${title}\n${incomingText ?? states[record.state]}`, record: `${record.at}: ${record.state}; ${record.detail}${record.retryAt && hostLossNoticeOpen(record.state) ? `; next attempt ${record.retryAt}` : ""}` };
+    detail: failedStart ?? `${title}\n${incomingText ?? states[record.state]}`, record: `${record.at}: ${record.state}; ${record.detail}${record.retryAt && hostLossNoticeOpen(record.state) ? `; next attempt ${record.retryAt}` : ""}` };
 }
 
 /** Incoming failures enter the existing hostRecovery owner before ordinary

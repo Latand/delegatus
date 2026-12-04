@@ -23464,6 +23464,36 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
   }, 600_000);
 });
 
+describe("blocked seat recovery alarm on the desktop", () => {
+  /*
+   * A seat whose recovery is blocked draws one alarm with its action beside it,
+   * on the delegatus project's seat and on Legatus's screen, over
+   * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 and
+   * 1000 px, uk and en, light and dark, the clock fixed at 2026-12-05 10:00 UTC.
+   * Each frame is read (exact text, control labels, whole on the first screen,
+   * no text cut or under the button) and the action is clicked: Replace opens
+   * the rotate draft and Review opens the conversation, and the page writes
+   * nothing. Frames and `readings.json` go to
+   * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
+   * narrows a run to the frames whose name holds one of its comma-separated terms.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its action on the project's seat and on Legatus's screen", async () => {
+    const { captureSeatRecoveryAlarms } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "desktop");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, false, [1440, 1000],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen: frames and readings over the real Viewer", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over

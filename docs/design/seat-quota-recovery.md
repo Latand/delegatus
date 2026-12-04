@@ -55,11 +55,37 @@ incoming recovery and automatic wake delivery for that seat.
 The first check that observes missing retirement proof, a failed host revival
 or an unconfirmed delivery records an operator alarm for the designated epoch.
 This runs at the normal five-minute check cadence, including before the
-failure-streak threshold can admit an incoming recovery attempt. Project
-boards reuse one open card, or the existing failed revival card. Legatus has
-no board, so its owner sees the standing alarm above the seat on desktop and
-phone. The next check reconciles changes to the blocker. A replacement epoch
-has its own alarm state.
+failure-streak threshold can admit an incoming recovery attempt. The alarm row
+keeps evidence only: the first loss of response (the host's own exit or stop
+receipt when one dates it, else the first check), the latest check that still
+found the session silent, and a recovery stamp. A later check stamps recovery
+only when an identity-matched live host answers after a recorded loss and no
+revival record is open or inside its settle window. Replacing the epoch retires
+the row.
+
+The operator reads one structured view of that row
+(`src/lib/orchestrator/seatRecoveryAlarm.ts`), built on the server from the row
+and the registry's current counts. Three readings exist. An unfinished previous
+session and a failed replacement say who is silent (Legatus, or the
+orchestrator of the named project), since when in local time, and what the
+messages sent to it are: the queue count when it was read, an empty queue, or
+that it could not be read. A recorded automatic retry time appears only while it
+lies ahead. A confirmed recovery with unconfirmed deliveries shows the true
+count with plural forms, the last time the session did not respond and a review
+action. An unconfirmed block without that recovery stamp claims neither
+recovery nor an unresponsive time. No reading says restored, waiting or
+retrying without the field that proves it.
+
+Both surfaces draw the alarm beside its action. The seat read
+(`GET /api/orchestrator/seat`) carries the view to owners, and the desktop seat
+panel and the phone seat card render it with the existing controls: Replace
+opens the rotate draft (the operator still confirms, and the route still checks
+the incumbent's epoch), Review opens the seat's conversation. Neither sends,
+resends or replaces by itself. The project board also keeps one Inbox card with
+the same title and no counts; a failed host claim reuses the existing failed
+revival card with these words. Legatus has no board, so its owner sees the alarm
+on the seat alone. The next check reconciles changes to the blocker. A
+replacement epoch has its own alarm state.
 
 Intent is persisted before delivery. Lost acknowledgements replay the same
 delivery key, using the existing registry and runtime-journal receipts. Unknown

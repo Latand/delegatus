@@ -25,6 +25,12 @@
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
  *   &stopped=long         the parked lanes have stood for days, so a row's
  *                         stopped age reads in days
+ *   &alarm=               a blocked seat recovery on the delegatus seat and on Legatus's:
+ *                         `unfinished` (the previous session did not end), `failed`
+ *                         (no new session could start) or `recovered` (it answers
+ *                         again, messages still lack a confirmation). Every
+ *                         non-GET request the page makes is recorded in
+ *                         `window.__fixtureWrites`, so a click's effect is read.
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -738,9 +744,25 @@ let board = {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const serverFetch = window.fetch.bind(window);
+const ALARM = params.get("alarm");
+const fixtureWrites: Array<{ method: string; path: string }> = [];
+(window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
+/* The standing recovery alarm the seat read carries, as the server builds it. */
+function recoveryAlarmFor(project: string, conversationId: string, seatEpoch: number) {
+  if (!ALARM) return null;
+  const legatus = project === LEGATUS_KEY;
+  return {
+    kind: ALARM === "recovered" ? "unconfirmed-messages" : ALARM === "failed" ? "replacement-failed" : "unfinished-session",
+    role: legatus ? "legatus" : "orchestrator", projectName: legatus ? "" : NAMES[project] ?? project, conversationId, seatEpoch,
+    since: iso(37 * MIN), lastUnresponsiveAt: ALARM === "recovered" ? iso(12 * MIN) : null, recovered: ALARM === "recovered",
+    unconfirmed: ALARM === "recovered" ? 3 : null, waiting: ALARM === "recovered" ? null : 2,
+    nextAttemptAt: ALARM === "failed" ? new Date((now + 4 * MIN) * 1_000).toISOString() : null,
+  };
+}
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
     return json({
@@ -792,6 +814,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({
       seat: { project, seatEpoch: rotated ? 2 : 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), activatedAt: iso(86_000), predecessorConversationId: rotated ? LEGATUS_BEFORE : null, intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
       pending: null, exists: true,
+      recoveryAlarm: recoveryAlarmFor(project, idOf(path), rotated ? 2 : 1),
       ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
   }

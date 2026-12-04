@@ -5794,3 +5794,113 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", sourceDigests, files, readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
 }
+
+/**
+ * A blocked seat recovery in the browser, on the surfaces the operator reads it
+ * on: the delegatus project's seat and Legatus's screen, desktop or phone, both
+ * languages and themes, over `needsYouPanel.fixture.tsx?alarm=`. Each frame
+ * records the exact visible text, the control labels and sizes, whether the
+ * alarm and its button lie whole on the first screen, and what a click did
+ * (the rotate draft opened, or the conversation opened) and what the page wrote
+ * (nothing: no rotate, send or designation request). The clock is fixed at
+ * 2026-12-05 10:00 UTC so the times are the ones in the readings.
+ */
+export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
+  only: string[] = []) {
+  fs.mkdirSync(out, { recursive: true });
+  const readings: Record<string, unknown> = {};
+  const failures: string[] = [];
+  const alarms = ["unfinished", "failed", "recovered"] as const;
+  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
+  for (const alarm of alarms) for (const seat of ["project", "legatus"] as const) for (const width of widths)
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+      const name = `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`;
+      if (only.length && !only.some((term) => name.includes(term))) continue;
+      const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&alarm=${alarm}`,
+        { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
+      const fail = (what: string) => failures.push(`${name}: ${what}`);
+      try {
+        const page = opened.page;
+        if (phone) {
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          if (seat === "legatus") {
+            await page.click('[data-mobile2-open="projects"]');
+            await page.click("[data-mobile2-legatus]");
+            await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          } else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else {
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          if (seat === "legatus") {
+            await page.click("[data-attention-count]");
+            await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+          } else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        }
+        await page.waitForTimeout(600);
+        const read = () => page.evaluate(() => {
+          const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
+          const box = alarm.getBoundingClientRect();
+          const button = alarm.querySelector<HTMLElement>("[data-seat-recovery-action]");
+          const buttonBox = button?.getBoundingClientRect();
+          /* Each text node's own line boxes, against the alarm's frame, the viewport and the button. */
+          const ranges: DOMRect[] = [];
+          const walker = document.createTreeWalker(alarm, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (button?.contains(node) || !node.textContent?.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            ranges.push(...range.getClientRects());
+          }
+          const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+          return {
+            role: alarm.getAttribute("role"), kind: alarm.getAttribute("data-seat-recovery-alarm"),
+            title: alarm.querySelector("[data-seat-recovery-title]")?.textContent ?? null,
+            lines: [...alarm.querySelectorAll("[data-seat-recovery-line]")].map((line) => line.textContent),
+            action: button ? { kind: button.getAttribute("data-seat-recovery-action"), label: button.textContent?.trim() ?? "", width: Math.round(buttonBox!.width), height: Math.round(buttonBox!.height), disabled: (button as HTMLButtonElement).disabled } : null,
+            viewport: { width: innerWidth, height: innerHeight },
+            frame: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
+            wholeOnFirstScreen: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+            buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
+            textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
+            textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+            replaceButtons: document.querySelectorAll('[data-seat-recovery-action="replace"]').length,
+            alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
+          };
+        });
+        const reading = await read();
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        const wantsKind = action[alarm];
+        if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
+        if (reading.role !== "alert") fail(`role ${reading.role}`);
+        if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
+        if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
+        if (reading.textCut) fail("a text line is cut by the alarm's frame");
+        if (reading.textUnderButton) fail("text runs under the button");
+        if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+        if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
+        const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
+          : translate(lang, seat === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+        if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
+        // The click: open the existing flow and send nothing.
+        await page.click('[data-seat-recovery-action]');
+        await page.waitForTimeout(700);
+        const after = await page.evaluate(() => ({
+          draft: Boolean(document.querySelector("[data-orchestrator-rotate-cancel], [data-orchestrator-confirm]")),
+          hash: location.hash, writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
+          conversation: Boolean(document.querySelector('[data-testid="mobile-focused-pane"], [data-orchestrator-conversation]')),
+          sheet: Boolean(document.querySelector('[data-testid="mobile-orchestrator-sheet"]')),
+        }));
+        await page.screenshot({ path: path.join(out, `${name}-after.png`) });
+        if (wantsKind === "replace" && !after.draft) fail("Replace did not open the rotate draft");
+        if (wantsKind === "review" && !(phone ? after.conversation : after.hash.startsWith("#c="))) fail(`Review opened nothing ${JSON.stringify(after)}`);
+        const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+        if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
+        readings[name] = { ...reading, click: { opened: wantsKind === "replace" ? "rotate draft" : phone ? "conversation screen" : `conversation link ${after.hash}`, writes: after.writes } };
+        if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+      } catch (error) { fail(error instanceof Error ? error.message.split("\n")[0]! : String(error)); }
+      finally { await opened.context.close(); }
+    }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
+  expect(failures).toEqual([]);
+}

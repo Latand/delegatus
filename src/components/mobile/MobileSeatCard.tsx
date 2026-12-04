@@ -50,6 +50,7 @@ import { seatCardView, type SeatBadgeTone } from "./orchestratorRowState";
 import { deputyAskLabel, DeputyTwin, liveSeatDeputy } from "../orchestrator/SeatDeputyChip";
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import { speedBody } from "@/components/ReasoningControls";
+import { SeatRecoveryAlarm } from "../orchestrator/SeatRecoveryAlarm";
 
 /**
  * Why the sheet is open. `handoff` arms the landing: the sheet was opened to
@@ -685,6 +686,11 @@ export function MobileSeatCard({
             ? <TriangleAlert className="h-[18px] w-[18px] text-danger" aria-hidden />
             : <LoaderCircle className="h-[18px] w-[18px] animate-spin text-accent" aria-hidden />}
         </button>
+      ) : null}
+      {/* A blocked recovery, with its action beside it, before anything the card says about the seat. */}
+      {state.kind === "live" && !rotating && view.shape !== "invitation" && status?.recoveryAlarm?.conversationId === state.conversationId ? (
+        <SeatRecoveryAlarm framed touch alarm={status.recoveryAlarm} opening={rotateOpening}
+          onReplace={() => void openRotate()} onReview={() => openConversation()} />
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
           the facts, the card's one action, then the section. */}

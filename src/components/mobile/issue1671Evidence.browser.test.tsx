@@ -8630,6 +8630,30 @@ describe("Legatus identity on the phone (slice 14a)", () => {
   }, 900_000);
 });
 
+describe("blocked seat recovery alarm on the phone", () => {
+  /*
+   * The phone twin of the desktop case in `kanbanBoard.browser.test.tsx`: the
+   * alarm on the delegatus seat's card and on Legatus's card at 390 and 560 px,
+   * with the same readings, a click on its action and a check that nothing is
+   * written. Frames go to `$LLV_EVIDENCE_DIR/seat-recovery-alarm/phone/`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its touch-size action on the project's seat card and on Legatus's card", async () => {
+    const { captureSeatRecoveryAlarms } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "phone");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-phone-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, true, [390, 560],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen on the phone", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over

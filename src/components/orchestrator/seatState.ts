@@ -7,6 +7,7 @@ import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMa
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 import { taskMotion } from "@/lib/tasks/motion";
 import type { FileEntry } from "@/lib/types";
@@ -46,6 +47,8 @@ export interface OrchestratorSeatStatus {
   /** The latest terminal request, including a failure whose banner cleared. */
   settledFailureRequestId?: string | null;
   hostObservation?: SeatHostObservation | null;
+  /** The standing block on this seat's recovery, for the owner only. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
   /** False once the active seat's transcript has left the disk — the operator
       closed the conversation card, so the panel returns to the draft. */
   exists: boolean;
@@ -101,6 +104,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     lastFailure?: unknown;
     settledFailureRequestId?: unknown;
     hostObservation?: unknown;
+    recoveryAlarm?: unknown;
     exists?: unknown;
     viewerMcpRegistered?: unknown;
     previous?: unknown;
@@ -114,6 +118,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
+    recoveryAlarm: parseSeatRecoveryAlarmView(raw?.recoveryAlarm) ?? null,
     exists: raw?.exists !== false,
     viewerMcpRegistered: raw?.viewerMcpRegistered === true,
     previous: Array.isArray(raw?.previous) ? raw.previous.flatMap((entry) => previousSeatOf(entry) ?? []) : [],

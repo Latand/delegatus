@@ -287,9 +287,6 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
     />
   );
   const failedLine = legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
-  const recoveryAlarm = read?.seat?.recoveryAlarm
-    ? <p role="alert" data-legatus-recovery-alarm="" className="m-0 text-ui text-warning">{read.seat.recoveryAlarm}</p>
-    : null;
   const notStarted = state === "loading" ? (
     <p role="status" className="m-0 flex items-center gap-2 px-3 py-3 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.loading")}</p>
   ) : state === "member" ? <OwnerRuns /> : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
@@ -308,7 +305,6 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         >
           <div data-legatus-screen={state} className="kb kb-viewer flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
             {failedLine}
-            {recoveryAlarm}
             {read?.seat && read.project ? (
               <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
                 onOpenConversation={(file) => onOpenConversation?.(file)}
@@ -376,7 +372,6 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           <div className="kb-pane">
             <div className="kb-page" ref={pageRef}>
               {failedLine ? <div className={`kb-viewer pt-2 ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{failedLine}</div> : null}
-              {recoveryAlarm ? <div className={`kb-viewer pt-2 ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{recoveryAlarm}</div> : null}
               {seat}
               <div id={gridId} tabIndex={-1} data-legatus-grid-column="" className={`kb-viewer pb-6 pt-4 outline-none ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{grid}</div>
             </div>

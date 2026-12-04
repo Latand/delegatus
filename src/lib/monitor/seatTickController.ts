@@ -25,10 +25,11 @@ import { runSeatAutoRotation, type SeatAutoRotationPorts } from "./seatAutoRotat
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
 import type { SeatCommandResult } from "@/lib/orchestrator/seatCommand";
 import {
-  recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRecoveryAlarmText, seatHostRevivalBackoffMs,
+  recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRecoveryLossReason, seatHostRevivalBackoffMs,
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
   type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
 } from "./seatHostRecovery";
+import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
@@ -47,7 +48,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
 import { canonicalOrchestratorProject, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
-import { recordSeatProjectSuccessions } from "@/lib/orchestrator/seatProjectIdentity";
+import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
@@ -1908,6 +1909,8 @@ async function check(
     /* Who stopped the lost host, when anyone did: the current exit receipt, or
        the one the registry retained after reclaiming it. */
     let stop: string | null = null;
+    /* When the host's own receipts say it went away: its exit, else the stop that preceded it. */
+    let lostAt: string | null = null;
     try {
       await yieldToRuntime();
       const rows = await sources.liveness({ conversationId: seat.conversationId, stallAfterMs: policy.stallAfterMs, limit: 1 });
@@ -1920,6 +1923,8 @@ async function check(
       if (deadHost) {
         const exit = row?.hostExit ?? row?.previousHostExit;
         stop = exit?.stop?.path ?? null;
+        const receipts = [exit?.exit?.at, exit?.stop?.at].filter((at): at is string => typeof at === "string" && Number.isFinite(Date.parse(at)));
+        lostAt = receipts.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
         if (stop === ORPHANED_HOST_REAP) {
           // A stop receipt by itself only proves the native root exited. The
           // reaper records domain retirement after checking the namespace init.
@@ -1940,7 +1945,7 @@ async function check(
       return !!active && active.conversationId === seat.conversationId && active.seatEpoch === seat.seatEpoch
         && observed !== null && recoveryIdentity(seat.conversationId)?.identity === observed.identity;
     };
-    return { deadHost, live, detail, stop, current, retirementUnverified: stop === ORPHANED_HOST_REAP && !deadHost };
+    return { deadHost, live, detail, stop, lostAt, current, retirementUnverified: stop === ORPHANED_HOST_REAP && !deadHost };
   };
   let openingReachability: { conversationId: string; seatEpoch: number; observation: Awaited<ReturnType<typeof hostReachabilityFor>> } | null = null;
   let admissionDetail: string | null = null;
@@ -1997,10 +2002,19 @@ async function check(
   let retryAdmission: Awaited<ReturnType<typeof admissionFor>> = null;
   let recoveryDetail: string | null = null;
   let orphanRevivalOwnsTick = false;
+  let projectNameForAlarm: string | undefined;
+  const alarmProjectName = () => projectNameForAlarm ??= seatAlarmProjectName(canonical, () => resolveSeatProject(canonical, undefined, undefined,
+    { reconcileExistingSeats: false, includeActiveSeats: false }).displayName);
+  /** The words a failed-revival card uses for this seat: its role, project and first-loss time. */
+  const revivalCardContext = (record: SeatHostRecovery) => {
+    const alarm = readState(canonical).hostRecoveryAlarm;
+    const same = alarm?.conversationId === record.conversationId && alarm.seatEpoch === record.seatEpoch;
+    return { project: canonical, projectName: alarmProjectName(), lostAt: same ? alarm?.lostAt ?? alarm?.since : undefined };
+  };
   /** Closes the open card of a host-loss revival that failed or whose hosts
       keep getting lost. True when the board took the resolution. */
   const closeHostLossNotice = (record: SeatHostRecovery, at: string): boolean => {
-    try { return ensureCard(canonical, { ...seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk"), state: "resolved" }, at); }
+    try { return ensureCard(canonical, { ...seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), state: "resolved" }, at); }
     catch { return false; /* A stale open notice is closed by hand or by the next settlement. */ }
   };
   const persistRecovery = async (record: SeatHostRecovery) => {
@@ -2018,7 +2032,7 @@ async function check(
   const tellRecovery = async (record: SeatHostRecovery) => {
     if (record.told) return;
     try {
-      if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk"), record.at))
+      if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), record.at))
         await persistRecovery({ ...record, told: true });
     } catch { /* The durable notice is retried by the next ordinary check. */ }
   };
@@ -2216,23 +2230,39 @@ async function check(
       const prior = fresh.hostRecoveryAlarm;
       const sameSeat = prior && active && prior.conversationId === active.conversationId && prior.seatEpoch === active.seatEpoch;
       const recovery = fresh.hostRecovery;
+      const sameRecovery = !!active && recovery?.conversationId === active.conversationId && recovery.seatEpoch === active.seatEpoch;
       const currentProbe = reachability?.current() ? reachability : null;
       let reason: SeatHostRecoveryAlarm["reason"] | undefined;
       if (active?.conversationId) {
         if (currentProbe?.retirementUnverified) reason = "orphan-retirement";
-        else if (!currentProbe?.live && recovery?.conversationId === active.conversationId
-          && recovery.seatEpoch === active.seatEpoch && recovery.state === "unrevived") reason = "host-claim";
+        else if (!currentProbe?.live && sameRecovery && recovery?.state === "unrevived") reason = "host-claim";
         else if ((sources.registry().incomingDeliveryHealth?.(active.conversationId)?.uncertain ?? 0) > 0)
           reason = "unverified-delivery";
         else if (sameSeat && prior?.reason === "orphan-retirement" && !currentProbe?.live && !currentProbe?.deadHost)
           reason = prior.reason;
       }
       const at = new Date(sources.now()).toISOString();
+      /* A loss that already ended in a confirmed recovery is over: a new one
+         starts its own first-loss time instead of inheriting the old one. */
+      const episode = sameSeat && !prior?.recoveredAt ? prior : undefined;
+      const lossTimes = reason && seatHostRecoveryLossReason(reason) ? (() => {
+        const receipt = currentProbe?.lostAt && Date.parse(currentProbe.lostAt) < Date.parse(at) ? currentProbe.lostAt : at;
+        return { lostAt: episode?.lostAt ?? receipt, lastLostAt: at };
+      })() : null;
+      /* Recovered only on this check's own evidence: an identity-matched live
+         host after a recorded loss, with no revival record still open or
+         awaiting its settle window. */
+      const settled = !sameRecovery || (!!recovery && !hostLossNoticeOpen(recovery.state)
+        && (recovery.state !== "revived" || !recovery.attempts || !!recovery.confirmedAt));
+      const recoveredAt = reason === "unverified-delivery" && sameSeat && prior?.lostAt
+        ? prior.recoveredAt ?? (currentProbe?.live === true && !currentProbe.retirementUnverified && settled ? at : undefined) : undefined;
       const alarm: SeatHostRecoveryAlarm | undefined = reason && active?.conversationId ? { conversationId: active.conversationId,
-        seatEpoch: active.seatEpoch, reason, since: (sameSeat ? prior?.since : undefined) ?? at } : undefined;
+        seatEpoch: active.seatEpoch, reason, since: (sameSeat ? prior?.since : undefined) ?? at,
+        ...(lossTimes ?? (sameSeat && prior?.lostAt ? { lostAt: prior.lostAt, ...(prior.lastLostAt ? { lastLostAt: prior.lastLostAt } : {}) } : {})),
+        ...(recoveredAt ? { recoveredAt } : {}) } : undefined;
       const publishCard = (notice: SeatHostRecoveryAlarm, state: "open" | "resolved") => ensureCard(canonical, {
         ref: "seat-recovery-blocked", kind: "host-recovery", state,
-        detail: seatHostRecoveryAlarmText(notice, operatorLocale() === "en" ? "en" : "uk"),
+        detail: seatRecoveryAlarmBoardText(notice, canonical, alarmProjectName(), sources.now()),
         record: `${notice.since} ${notice.reason} (seat epoch ${notice.seatEpoch})`,
       }, at);
       // A claim failure normally has its own host-loss card. Use the alarm
@@ -2241,7 +2271,7 @@ async function check(
       if (!legatus && alarm && (alarm.reason !== "host-claim" || !recovery?.told))
         alarm.card = sameAlarm && prior?.card === "open" ? "open" : "owed";
       if (prior?.card && !alarm?.card && !publishCard(prior, "resolved")) return;
-      if ((alarm || prior) && (!sameAlarm || alarm?.card !== prior?.card))
+      if ((alarm || prior) && JSON.stringify(alarm) !== JSON.stringify(prior))
         writeState(canonical, { ...fresh, hostRecoveryAlarm: alarm });
       if (alarm?.card === "owed" && publishCard(alarm, "open")) {
         const latest = readState(canonical);
