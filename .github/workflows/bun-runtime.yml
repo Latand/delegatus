@@ -432,6 +432,9 @@ jobs:
           if [[ "$merge_base" != "$PR_HEAD_SHA" ]]; then
             git fetch --no-tags --depth=1 origin "$merge_base"
           fi
+          # Shared sample clones copy reachable refs, not FETCH_HEAD. Keep the
+          # exact event merge base reachable before the comparator makes them.
+          git update-ref refs/heads/pipeline-test-base "$merge_base"
           printf 'PR_MERGE_BASE=%s\n' "$merge_base" >> "$GITHUB_ENV"
           printf 'PR head %s, event base %s, merge base %s\n' "$PR_HEAD_SHA" "$PR_BASE_SHA" "$merge_base"
 

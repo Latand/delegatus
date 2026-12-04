@@ -108,6 +108,12 @@ test("the job proves its own checks can go red, and does not only report that th
 test("the job runs at the pull request's own commit", () => {
   const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@"));
   expect(checkout?.with?.ref).toContain("github.event.pull_request.head.sha");
+  const mergeBase = steps.find(step => step.name === "Fetch the pull request's merge base")?.run ?? "";
+  expect(mergeBase.indexOf('git fetch --no-tags --depth=1 origin "$merge_base"')).toBeGreaterThanOrEqual(0);
+  expect(mergeBase.indexOf('git update-ref refs/heads/pipeline-test-base "$merge_base"'))
+    .toBeGreaterThan(mergeBase.indexOf('git fetch --no-tags --depth=1 origin "$merge_base"'));
+  expect(steps.findIndex(step => step.run?.includes("bun scripts/ci-pr-tests.ts")))
+    .toBeGreaterThan(steps.findIndex(step => step.name === "Fetch the pull request's merge base"));
 });
 
 test("the native queue campaign is manual-only and exercises twenty cases per supported CLI", () => {
