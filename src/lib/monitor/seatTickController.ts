@@ -25,6 +25,7 @@ import { runSeatAutoRotation, type SeatAutoRotationPorts } from "./seatAutoRotat
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
 import type { SeatCommandResult } from "@/lib/orchestrator/seatCommand";
 import { recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRevivalBackoffMs, hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS, type SeatHostRecovery, type SeatHostRecoveryPorts } from "./seatHostRecovery";
+import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
 import { openSeatAuthIncident } from "./seatAuthIncident";
 import { curationForSweep, productionCurationController, type CurationController } from "@/lib/memory/curation/run";
@@ -1911,7 +1912,10 @@ async function check(
         && (row.reason === "host_gone_turn_settled" || row.reason === "host_gone_turn_open");
       live = row?.host?.state === "alive";
       if (row) detail = `${row.host?.state ?? "unknown"}/${row.reason}`;
-      if (deadHost) stop = (row?.hostExit ?? row?.previousHostExit)?.stop?.path ?? null;
+      if (deadHost) {
+        stop = (row?.hostExit ?? row?.previousHostExit)?.stop?.path ?? null;
+        if (stop === ORPHANED_HOST_REAP) deadHost = row?.verified === true && row.reason === "host_gone_turn_settled";
+      }
     } catch { detail = "host evidence unreadable"; }
     const current = () => {
       const active = sources.seatFor(canonical).active;
@@ -1969,6 +1973,7 @@ async function check(
   };
   let retryAdmission: Awaited<ReturnType<typeof admissionFor>> = null;
   let recoveryDetail: string | null = null;
+  let orphanRevivalOwnsTick = false;
   /** Closes the open card of a host-loss revival that failed or whose hosts
       keep getting lost. True when the board took the resolution. */
   const closeHostLossNotice = (record: SeatHostRecovery, at: string): boolean => {
@@ -2105,8 +2110,17 @@ async function check(
       return;
     }
     const previous = readState(canonical).hostRecovery;
-    // A rotation that is still settling owns this epoch's recovery.
-    if (previous?.state === "pending" && previous.seatEpoch === seat.seatEpoch) return;
+    const orphanReaped = reachability.stop === ORPHANED_HOST_REAP;
+    // Host-only recovery can displace an undispatched nudge after the orphan
+    // reaper verified host loss. An attempted send retains its original owner.
+    const undispatchedNudge = orphanReaped && previous?.incoming?.phase === "nudge" && !previous.incoming.dispatchPhase;
+    if (previous?.state === "pending" && previous.seatEpoch === seat.seatEpoch && !undispatchedNudge) return;
+    const stillDesignated = () => {
+      const { active, pending } = sources.seatFor(canonical);
+      return !pending && active?.seatEpoch === seat.seatEpoch && active.conversationId === seat.conversationId;
+    };
+    if (!stillDesignated() || !reachability.current()) return;
+    orphanRevivalOwnsTick = orphanReaped;
     const id = seatHostRecoveryKey(canonical, seat.seatEpoch, `host-loss:${seat.conversationId}`);
     const now = sources.now();
     const same = previous?.id === id ? previous : null;
@@ -2125,9 +2139,7 @@ async function check(
       assertSeatTickWork();
       assertTraffic();
       if (activeDrain()) throw new DeliveryAdmissionRefusedError("AUTO_UPDATE_DRAIN");
-      const active = sources.seatFor(canonical).active;
-      if (!active || active.seatEpoch !== seat.seatEpoch || active.conversationId !== seat.conversationId)
-        throw new DeliveryAdmissionRefusedError("seat-rotated");
+      if (!stillDesignated()) throw new DeliveryAdmissionRefusedError("seat-rotated");
       if (seatRequestControlled(canonical, seat, new Date(now).toISOString())) throw new DeliveryAdmissionRefusedError("seat-controlled");
     };
     let state: "revived" | "unrevived" | "unstable";
@@ -2156,6 +2168,7 @@ async function check(
       state = "unrevived";
       detail = error instanceof Error ? error.message : "host revival failed";
     }
+    if (!stillDesignated()) return;
     const at = new Date(sources.now()).toISOString();
     const record: SeatHostRecovery = { id, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, at, state,
       detail: redactMonitorText(detail).slice(0, 500), told: false, attempts, ...(lost ? { lost } : {}),
@@ -2586,7 +2599,10 @@ async function check(
   }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;
-  const failedDeliveryRecovery = await recoverFailedSeatDeliveries({ project: canonical, sources,
+  // Keep the host-only attempt and its backoff when a reaped host cannot yet
+  // be resumed. Original delivery receipts keep their own settlement fences.
+  const failedDeliveryRecovery = orphanRevivalOwnsTick && openingReachability && recoveryDetail
+    ? recoveryDetail : await recoverFailedSeatDeliveries({ project: canonical, sources,
     read: () => readState(canonical), persist: async record => {
       await persistRecovery(record); incomingRecoveryRecord = record;
     }, tell: tellRecovery,

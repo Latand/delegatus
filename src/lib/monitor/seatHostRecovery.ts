@@ -3,6 +3,7 @@ import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
+import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { statePath } from "@/lib/configDir";
@@ -74,7 +75,7 @@ export type SeatHostRevival = typeof recoverDeadStructuredConversation;
     from the `SEAT_HOST_REVIVAL_LOST_BOUND`-th lost revival on, its record is
     `unstable` and its card stays open. */
 export const SEVERING_HOST_STOPS: ReadonlySet<string> = new Set(["deploy-cut", "startup-adoption-cleanup", "host-checkpoint-failure",
-  "claude-host-fault", "codex-host-fault", "structured-orphan-stop"]);
+  "claude-host-fault", "codex-host-fault", "structured-orphan-stop", ORPHANED_HOST_REAP]);
 
 /** The wait before the next host-loss revival: one check interval, doubling
     with each attempt in the episode, never more than an hour. */
@@ -425,7 +426,8 @@ export async function recoverFailedSeatDeliveries(context: {
         return tell("host loss verified before nudge; captured cleanup is next");
       }
     }
-    return tell("held by active or unverified work");
+    const uncertain = registry.incomingDeliveryHealth(seat.conversationId!)?.uncertain ?? 0;
+    return tell(uncertain ? `held by ${uncertain} unverified delivery outcomes` : "held by active or unverified work");
   }
   if (!same()) return null;
   if (phase === "cleanup") {

@@ -10,6 +10,8 @@ import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/p
 import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuota } from "./seatQuotaRecovery";
 import { writeSeatTickSettings } from "./seatTickSettings";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { selfFile } from "@/lib/links/self";
 import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeResponse } from "./seatWakeResponse";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -267,6 +269,77 @@ test("successful recovery starts a distinct later episode even with the same clo
     expect(fixture.row().hostRecovery).toMatchObject({ state: "pending", incoming: { phase: "cleanup" } });
   } finally { journal.close(); fixture.registry.close(); setSystemTime(); }
 }, 30_000);
+
+test("an orphan reap admits a host-only retry without replaying uncertain deliveries", async () => {
+  setSystemTime(new Date(NOW));
+  const fixture = childFixture("orphan-reap-delivery-hold");
+  const { journal, client, sessionId } = hostedSeat(fixture);
+  const key = { engine: "claude" as const, sessionId };
+  const { conversationId, path: seatPath } = fixture.seat;
+  const entry = fixture.registry.hostEntry(key)!;
+  let verifiedExit = false;
+  let cleanupConfirmed = false;
+  let hostStarted = false;
+  let revivalCalls = 0;
+  const tick = async (now: number) => {
+    setSystemTime(new Date(now));
+    const process = { pid: 2_000_000_001, startIdentity: "reaped-seat-host", bootEpoch: "fixture-boot" };
+    const rig = childRig(fixture, { now, seatActivity: { conversationId, verified: verifiedExit,
+      host: { state: hostStarted ? "alive" : "gone", kind: "structured", pid: hostStarted ? 4100 : null },
+      turnState: "idle", reason: hostStarted ? "host_alive_turn_idle" : "host_gone_turn_settled",
+      previousHostExit: { process, stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL",
+        at: new Date(NOW).toISOString() }, exit: { at: new Date(NOW).toISOString(), code: null, signal: "SIGKILL" } } } });
+    rig.deps.sources!.reviveSeatHost = async request => {
+      expect(request).toMatchObject({ conversationId, path: seatPath! });
+      request.admissionGuard?.();
+      revivalCalls++;
+      if (!cleanupConfirmed) throw new Error("structured resume host claim is unavailable");
+      fixture.registry.upsert({ ...entry, status: "idle", structuredHost: { ...entry.structuredHost!,
+        process: { pid: 4100, startIdentity: "successor-seat-host", bootEpoch: "fixture-boot" } } });
+      hostStarted = true;
+      return { conversationId: conversationId as never, path: seatPath!, target: null, spawned: true };
+    };
+    rig.deps.seatRecovery = { client, rotate: async () => { throw new Error("rotation must stay fenced"); },
+      cleanup: async () => { throw new Error("delivery recovery must not stop another host"); } };
+    const result = await runSeatTickCheck(fixture.project, rig.deps);
+    expect(rig.sent).toEqual([]);
+    return result;
+  };
+  try {
+    fixture.registry.upsert({ ...entry, status: "dead", structuredHost: null, claimOwner: null });
+    fixture.registry.reconcileConversations([{ engine: "claude", path: seatPath!, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: fixture.cwd }), turn: { state: "idle", source: "assistant", terminalAt: null },
+      observedAt: new Date(NOW).toISOString() }]);
+    fixture.seed({ lastWakeAt: new Date(NOW + 19 * MINUTE).toISOString() });
+    const inputs = (["unverified", "unverified", ...Array<"lost">(9).fill("lost")] as const).map((outcome, index) => {
+      const input = fixture.registry.holdDelivery(conversationId as never, "fixture input", `orphan-input-${index}`);
+      fixture.registry.recordDeliveryOutcome(input.id, "failed", "fixture failed delivery", outcome);
+      return input.id;
+    });
+    inputs.push(fixture.registry.holdDelivery(conversationId as never, "pending fixture input", "orphan-input-pending").id);
+    const before = inputs.map(id => fixture.registry.heldDeliveryById(id));
+    expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
+    expect((await tick(NOW + 20 * MINUTE))?.detail).toContain("held by 2 unverified delivery outcomes");
+    expect(fixture.row().hostRecovery?.incoming?.dispatchPhase).toBeUndefined();
+    expect(revivalCalls).toBe(0);
+
+    verifiedExit = true;
+    expect((await tick(NOW + 21 * MINUTE))?.detail).toContain("structured resume host claim is unavailable");
+    const held = fixture.row().hostRecovery!;
+    expect(held).toMatchObject({ state: "unrevived", attempts: 1 });
+    const retryAt = Date.parse(held.retryAt!);
+    await tick(retryAt - 1);
+    expect(revivalCalls).toBe(1);
+
+    cleanupConfirmed = true;
+    await tick(retryAt);
+    await tick(retryAt + MINUTE);
+    expect(hostStarted).toBe(true);
+    expect(revivalCalls).toBe(2);
+    expect(inputs.map(id => fixture.registry.heldDeliveryById(id))).toEqual(before);
+    expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
+  } finally { journal.close(); fixture.registry.close(); setSystemTime(); }
+});
 
 test("a pending nudge rebinds to a verified idle successor after reconciling its original key", async () => {
   const { setSystemTime } = await import("bun:test"); setSystemTime(new Date(NOW));
@@ -571,7 +644,6 @@ test.each([
   process.env.LLV_STATE_DIR = path.join(root, "state");
   process.env.LLV_CLAUDE_HOME = path.join(root, "legacy-claude");
   process.env.LLV_CODEX_HOME = path.join(root, "legacy-codex");
-  const project = kind === "legatus" ? "legatus:fixture-install" : "fixture-project";
   const model = engine === "claude" ? "opus" : "gpt-5.6-sol";
   const iso = (at = NOW) => new Date(at).toISOString();
   const incumbentPath = path.join(root, "incumbent.jsonl");
@@ -581,6 +653,12 @@ test.each([
   const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
   setAgentRegistryForTests(registry);
   try {
+    let project = "fixture-project";
+    if (kind === "legatus") {
+      fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+      fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "Fixture", publicUrl: null, check: null }));
+      project = localLegatusProject()!;
+    }
     setSystemTime(NOW - MINUTE);
     const make = (id: string) => {
       const account = engine === "claude" ? createManagedClaudeAccount(id, undefined, { id }) : createManagedCodexAccount(id, { id });
