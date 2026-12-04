@@ -62,6 +62,8 @@ export interface PublicDenyList {
   accounts: readonly string[];
   /** People the bot has seen in its chats: display names and handles. */
   people: readonly string[];
+  /** Explicit team-directory names, including short names and common words. */
+  teamNames?: readonly string[];
   /** The OS user name, the home directory's name and the machine's host names. */
   local: readonly string[];
   /** Other projects: their `owner/repo` and their repository or folder names. */
@@ -186,6 +188,10 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   };
   names("account", deny.accounts);
   names("person", deny.people);
+  for (const value of new Set(deny.teamNames)) {
+    const name = value.trim();
+    if (name) scan("person", wholeWord(name));
+  }
   names("host", deny.local);
   for (const project of deny.projects) {
     if (project.repository?.includes("/")) scan("project", new RegExp(escape(project.repository), "i"));

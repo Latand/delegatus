@@ -353,7 +353,9 @@ export function confirmTelegram(store: TeamStore, challenge: Challenge, codeInpu
         store.updateChallenge(fresh);
         return { state: "taken" };
       }
-      store.updateMember({ ...member, telegram: { userId: telegramUserId, username, firstName, linkedAt: new Date(nowMs).toISOString() } });
+      const linkedAt = new Date(nowMs).toISOString();
+      store.invalidateTelegramSignIns(member.id, linkedAt);
+      store.updateMember({ ...member, telegram: { userId: telegramUserId, username, firstName, linkedAt } });
       fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member.id };
       store.updateChallenge(fresh);
       appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "telegram.linked", subject: { kind: "member", id: member.id, title: member.name }, detail: { username } }, nowMs);
@@ -469,11 +471,13 @@ export function answerJoinRequest(store: TeamStore, owner: Member, id: string, a
 }
 
 export function unlinkTelegram(store: TeamStore, member: Member, nowMs = Date.now()): Member {
-  if (!member.telegram) return member;
-  const next = { ...member, telegram: null };
-  store.transaction(() => {
+  return store.transaction(() => {
+    const current = store.member(member.id) ?? member;
+    if (!current.telegram) return current;
+    const next = { ...current, telegram: null };
+    store.invalidateTelegramSignIns(current.id, new Date(nowMs).toISOString());
     store.updateMember(next);
-    appendTeamEvent(store, { actor: { kind: "member", memberId: member.id }, action: "telegram.unlinked", subject: { kind: "member", id: member.id, title: member.name } }, nowMs);
+    appendTeamEvent(store, { actor: { kind: "member", memberId: current.id }, action: "telegram.unlinked", subject: { kind: "member", id: current.id, title: current.name } }, nowMs);
+    return next;
   });
-  return next;
 }

@@ -7,7 +7,7 @@ import { teamGate } from "@/lib/team/gate";
 import { OPERATOR_COOKIE } from "@/lib/agent/operatorSession";
 import { createHash } from "node:crypto";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
-import { completeTelegram, confirmTelegram, handleTelegramStart, startTelegram, telegramState } from "@/lib/team/telegramSignIn";
+import { completeTelegram, confirmTelegram, handleTelegramStart, startTelegram, telegramState, unlinkTelegram } from "@/lib/team/telegramSignIn";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { destinationRelay } from "@/lib/externalRelay/ownerDestination.fixture";
 import { updateRelayStore } from "@/lib/externalRelay/store";
@@ -131,14 +131,23 @@ test("a team owner also needs independent proof to enable the report policy", as
     const stale = completeTelegram(store, confirmed("sign-in", previousAccount), device);
     const pending = confirmed("sign-in", previousAccount);
     setSystemTime(new Date("2026-10-26T12:01:00.000Z"));
-    confirmed("link", Number(relay.owner.id));
+    const pairedAccount = Number(relay.owner.id);
+    confirmed("link", pairedAccount);
+    const replacedLink = confirmed("sign-in", pairedAccount);
+    confirmed("link", pairedAccount);
+    const unlinked = confirmed("sign-in", pairedAccount);
+    unlinkTelegram(store, store.member(owner.id)!);
+    expect(telegramState(store, store.challenge(unlinked.id)!)).toEqual({ state: "expired" });
+    confirmed("link", pairedAccount);
     const legacy = mintSession(store, owner.id, "telegram", device);
-    const paired = completeTelegram(store, confirmed("sign-in", Number(relay.owner.id)), device);
+    const paired = completeTelegram(store, confirmed("sign-in", pairedAccount), device);
     resetTeamStoreForTests();
     const pairedOwner = { cookie: MEMBER_COOKIE + "=" + paired.cookie };
     delete process.env.DELEGATUS_OPERATOR_TOKEN;
-    expect(telegramState(teamStore(), teamStore().challenge(pending.id)!)).toEqual({ state: "expired" });
-    expect(() => completeTelegram(teamStore(), pending, device)).toThrow("Telegram has not confirmed this sign-in");
+    for (const obsolete of [pending, replacedLink, unlinked]) {
+      expect(telegramState(teamStore(), teamStore().challenge(obsolete.id)!)).toEqual({ state: "expired" });
+      expect(() => completeTelegram(teamStore(), obsolete, device)).toThrow("Telegram has not confirmed this sign-in");
+    }
     for (const cookie of [stale.cookie, legacy.value]) {
       expect((await reportPolicy.PUT(policyRequest(false, { cookie: MEMBER_COOKIE + "=" + cookie }))).status).toBe(403);
     }

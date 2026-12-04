@@ -14,7 +14,7 @@ import { findSeatRound, reportPreviewForRound } from "./seatRounds";
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
-export function legatusFormTarget(conversationId: string | null, reviewId: string, knownTask?: string | null) {
+export function legatusFormTarget(conversationId: string | null, reviewId: string, knownTask?: string | null, directory?: string) {
   const seat = currentLegatusSeat(conversationId);
   if (!seat) throw new PrototypeError("only the current Legatus seat can read a form by review id", 403);
   if (!/^pr_[a-f0-9]{32}$/.test(reviewId)) throw new PrototypeError("invalid review id");
@@ -30,11 +30,14 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
     || (principal && !workspacePrincipalAllows(principal, project))
     || round.supersededBy || round.nativeAssociation || !round.questions?.length
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
-  const reportDigest = reportPreviewForRound(seatRound)?.digest;
+  const report = reportPreviewForRound(seatRound, directory);
+  const reportDigest = report?.digest;
   if ((!reportDigest && isLegatusProject(project)) || operatorOnlySeatQuestions(round, !!reportDigest))
     throw new PrototypeError("Legatus cannot read this form", 403);
-  if (reportDigest && (!round.source.conversationId || !issueReportWasShown(reportDigest, round.source.conversationId)))
-    throw new PrototypeError("the asking seat has no preview receipt for this report", 403);
+  if (report && (!report.project || canonicalProject(report.project) !== project
+    || !round.source.conversationId || !issueReportWasShown(report.digest, round.source.conversationId, directory))) {
+    throw new PrototypeError("the report has no proved preview in this project", 403);
+  }
   if (!round.decision || reportDigest) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
     if (readExistingPrototypeDismissals().get(`prototype:${reviewId}`)?.taskId === taskId

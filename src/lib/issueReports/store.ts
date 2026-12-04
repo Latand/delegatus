@@ -79,6 +79,8 @@ export interface IssueReportPreview extends Partial<IssueReportReview> {
   createdAt: string;
   /** The conversation that wrote it. */
   createdBy: string | null;
+  /** Server-resolved project of the original preview. */
+  project?: string;
   /** When each seat first read the stored text back, which is what it shows the operator. */
   shown: { seat: string; at: string }[];
   /** `publishing` is a claim nobody settled: the forge may hold the issue. */
@@ -208,6 +210,7 @@ export function readIssueReportText(digest: string, directory = issueReportsDir(
     schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title: parsed.title, body: parsed.body,
     createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
     createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+    ...(typeof parsed.project === "string" && parsed.project ? { project: parsed.project } : {}),
     ...(parsed.privacyJudgment ? { privacyJudgment: { ...parsed.privacyJudgment as IssueReportPrivacyJudgment,
       ...(review.reporterDisposition ? { disposition: review.reporterDisposition } : {}) } } : {}),
     ...(Array.isArray(parsed.hints) || merged.hints.length ? { hints: restoreReportHints(report, merged.hints) } : {}),
@@ -240,7 +243,7 @@ export function readIssueReportPreview(digest: string, directory = issueReportsD
 export function recordIssueReportPreview(
   report: { title: string; body: string } & Partial<IssueReportReview>,
   createdBy: string | null,
-  options: { directory?: string; now?: Date } = {},
+  options: { directory?: string; now?: Date; project?: string } = {},
 ): IssueReportPreview {
   const directory = options.directory ?? issueReportsDir();
   const now = options.now ?? new Date();
@@ -262,6 +265,7 @@ export function recordIssueReportPreview(
     createOnce(file, {
       schemaVersion: 1, consentTracked, digest, title: report.title, body: report.body, privacyJudgment: report.privacyJudgment,
       hints: report.hints, hintWarnings: report.hintWarnings, createdAt: now.toISOString(), createdBy,
+      project: options.project,
     });
     return readIssueReportPreview(digest, directory)!;
   });
@@ -269,6 +273,20 @@ export function recordIssueReportPreview(
 
 export function issueReportWasShown(digest: string, seat: string, directory = issueReportsDir()): boolean {
   return ISSUE_REPORT_DIGEST.test(digest) && readJson(shownFile(digest, seat, directory))?.seat === seat;
+}
+
+function formPreviewReceiptFile(digest: string, scope: string, directory: string): string {
+  const key = crypto.createHash("sha256").update(scope).digest("hex");
+  return path.join(directory, "form-reads", `${digest}.${key}.json`);
+}
+
+/** A scoped MCP read is proof for this form and Legatus designation. */
+export function recordIssueReportFormRead(digest: string, scope: string, directory = issueReportsDir()): void {
+  createOnce(formPreviewReceiptFile(digest, scope, directory), { scope });
+}
+
+export function issueReportFormWasRead(digest: string, scope: string, directory = issueReportsDir()): boolean {
+  return readJson(formPreviewReceiptFile(digest, scope, directory))?.scope === scope;
 }
 
 /** Notes that a seat read the stored text back. The first reading is the one

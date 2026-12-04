@@ -192,12 +192,16 @@ export function clearSeatRoundsForTests(): void {
   histories.clear();
 }
 
+function seatRoundOrder(a: PrototypeReviewRound, b: PrototypeReviewRound): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+}
+
 /** Every seat round, oldest first; one project's when named. */
 export function loadSeatRounds(project?: string): PrototypeReviewRound[] {
   const rounds = collection("read")?.snapshot() ?? [];
   const key = project ? canonicalProject(project) : null;
   return rounds.filter(round => !key || canonicalProject(round.project) === key)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    .sort(seatRoundOrder);
 }
 
 /** Keyset page for the background worker; cold reads decode at most sixteen
@@ -246,6 +250,41 @@ function supersedePendingReports(
       || canonicalProject(round.project) !== project || !issueReportFormLanguage(round, preview)) continue;
     put({ ...round, supersededBy: replacement.id });
   }
+}
+
+/** Retire pending duplicates from older writers. Use the same order as
+ * publication and leave answered rounds and their history intact. */
+export function reconcilePendingIssueReportForms(project?: string, report?: { digest: string; title: string }): void {
+  const store = collection("read");
+  if (!store) return;
+  const target = project ? canonicalProject(project) : null;
+  const replacements = () => {
+    const groups = new Map<string, { digest: string; rounds: PrototypeReviewRound[] }>();
+    for (const round of store.snapshot()) {
+      if (round.decision || round.supersededBy || round.nativeAssociation || round.questions?.[0]?.id !== ISSUE_REPORT_QUESTION_ID) continue;
+      const digest = issueReportOptionDigest(round.questions[0].options[0]?.label);
+      if (!digest || (report && report.digest !== digest)) continue;
+      const key = canonicalProject(round.project);
+      if (target && key !== target) continue;
+      const groupKey = JSON.stringify([key, digest]);
+      const group = groups.get(groupKey) ?? { digest, rounds: [] };
+      group.rounds.push(round);
+      groups.set(groupKey, group);
+    }
+    return [...groups.values()].flatMap(({ digest, rounds }) => {
+      if (rounds.length < 2) return [];
+      const preview = report ?? readIssueReportText(digest);
+      if (!preview) return [];
+      const pending = rounds.filter(round => issueReportFormLanguage(round, preview))
+        .sort(seatRoundOrder);
+      const latest = pending.pop();
+      return latest ? pending.map(round => ({ ...round, supersededBy: latest.id })) : [];
+    });
+  };
+  if (!replacements().length) return;
+  store.boundedPatch(SEAT_ROUNDS_LIMIT, tx => {
+    for (const round of replacements()) tx.put(round);
+  });
 }
 
 function humanDecision(round: PrototypeReviewRound) {
