@@ -296,6 +296,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
   if (!/^pr_[a-f0-9]{32}$/.test(reviewId)) throw new PrototypeError("invalid review id");
   if (inProcess(request)) request.authorize();
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
+    if (round.supersededBy) throw new PrototypeError("report form has been replaced", 409);
     const project = task?.project ?? round.project;
     let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {

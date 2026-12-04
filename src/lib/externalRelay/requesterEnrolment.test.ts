@@ -54,7 +54,7 @@ function fixture(id: string) {
     telegram: { userId: role === "owner" ? "101" : "102", username: null, firstName: null, linkedAt: at },
   });
   const browser = (role: string, method: "telegram" | "passkey" = "telegram") => {
-    const { value } = mintSession(team, role, method, device);
+    const { value } = mintSession(team, role, method, device, undefined, team.member(role)?.telegram?.userId);
     return { cookie: `${MEMBER_COOKIE}=${value}` };
   };
   const owner = browser("owner");

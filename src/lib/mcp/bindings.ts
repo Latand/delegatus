@@ -3,7 +3,7 @@ import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } fro
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
-import { existingTeamStore } from "@/lib/team/store";
+import { existingTeamStore, teamStoreFile } from "@/lib/team/store";
 import { workspaceDirectory } from "@/lib/team/workspaces";
 import { protectNativeMediaContext } from "@/lib/externalRelay/nativeMediaContext";
 import { publicationLanguageHints } from "@/lib/forge/publicationLanguage";
@@ -2249,22 +2249,32 @@ async function issueReportDenyList(control: ViewerControlDependencies | null, de
   let own: string | null = null;
   try { own = (dependencies.viewerProjects?.() ?? viewerOwnProjects())[0] ?? null; } catch { /* No project is exempt. */ }
   try {
-    if (dependencies.publicDenyList) return dependencies.publicDenyList(own);
-    const deny = await productionPublicDenyList(own, control, true, true);
+    const deny = dependencies.publicDenyList ? dependencies.publicDenyList(own) : await productionPublicDenyList(own, control, true, true);
     const delegatus = delegatusIssueRepository(viewerPackageManifest.repository.url)?.toLowerCase() ?? null;
-    return { ...deny, projects: deny.projects.filter((project) => !delegatus || project.repository?.toLowerCase() !== delegatus) };
+    return { ...deny, people: [...deny.people, ...issueReportTeamNames()],
+      projects: dependencies.publicDenyList ? deny.projects : deny.projects.filter((project) => !delegatus || project.repository?.toLowerCase() !== delegatus) };
   } catch {
     throw new Error("Known-name hints are unavailable; review names and identities yourself.");
   }
+}
+
+function issueReportTeamNames(): string[] {
+  if (!fs.statSync(teamStoreFile(), { throwIfNoEntry: false })) return [];
+  const store = existingTeamStore();
+  if (!store) throw new Error("Team privacy names are unavailable");
+  return store.members().map(member => member.name).sort();
 }
 
 /** Capture before reading names and compare inside decision or claim admission.
  * Accounts, project names and seats can also be served by pre-import JSON. */
 function issueReportSourceRevision(dependencies: ViewerMcpDomainDependencies): string | null {
   const lessons = storedLessonRevision();
+  let teamNames: string[];
+  try { teamNames = issueReportTeamNames(); }
+  catch { return null; }
   if (dependencies.publicDenyList) {
     const own = (dependencies.viewerProjects?.() ?? viewerOwnProjects())[0] ?? null;
-    try { return JSON.stringify([lessons, dependencies.publicDenyList(own)]); }
+    try { return JSON.stringify([lessons, teamNames, dependencies.publicDenyList(own)]); }
     catch { return null; }
   }
   const database = statePath("state.sqlite");
@@ -2275,7 +2285,7 @@ function issueReportSourceRevision(dependencies: ViewerMcpDomainDependencies): s
     const stat = fs.statSync(statePath(file), { bigint: true, throwIfNoEntry: false });
     return stat ? [stat.dev, stat.ino, stat.ctimeNs, stat.size].join("/") : null;
   });
-  return JSON.stringify([lessons, databaseFileIdentity(database), [...collections], versions, os.hostname(), os.homedir(), os.userInfo().username]);
+  return JSON.stringify([lessons, teamNames, databaseFileIdentity(database), [...collections], versions, os.hostname(), os.homedir(), os.userInfo().username]);
 }
 
 function issueReportTarget(dependencies: ViewerMcpDomainDependencies) {
@@ -2418,7 +2428,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
   }
   /* A later form or amendment takes precedence throughout the seat lineage. */
   const latestForm = () => loadSeatRounds(project)
-    .filter((round) => round.taskId === null && lineage.has(round.source.conversationId ?? "")
+    .filter((round) => round.taskId === null && !round.supersededBy && lineage.has(round.source.conversationId ?? "")
       && Date.parse(round.createdAt) >= Date.parse(shownAt) && issueReportFormLanguage(round, stored) !== null)
     .at(-1);
   const form = latestForm();
@@ -2461,10 +2471,11 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     assertSources?: () => void) => mutateSeatRound(form.id, current => {
     context?.assertCaller?.();
     context?.signal?.throwIfAborted();
-    if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
-      || !permitsPublication(!!delegated)) throw operatorRequired();
     const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
     const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
+    const consentMode = delegated ? "legatus-decision" : legatusPublisher ? "legatus-publication" : "operator-form";
+    if (latestForm()?.id !== current.id || !current.decision || current.decision.revision !== approved.revision
+      || !permitsPublication(consentMode)) throw operatorRequired();
     if (delegated || legatusPublisher || current.priorDelegatedReport) {
       if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
@@ -2496,7 +2507,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       throw error;
     }
     return true;
-  });
+  }, false, validate ? stored : undefined);
 
   let claimed: boolean | "operator-review";
   if (delegated && author?.kind === "legatus") {
@@ -9265,21 +9276,23 @@ function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     if (context?.prototypeReceiptScope && context.prototypeReceiptScope !== scope)
       throw new McpToolRefusal("form receipt identity changed", { code: "workspace_forbidden", retryable: false });
     if (context) context.prototypeReceiptScope = scope;
-    retainResponseAuthority(context ?? {}, () => {
+    const assertTarget = () => {
       runWithMcpCallerResolution(() => assert(target.project));
       const current = legatusFormTarget(conversationId, reviewId, target.taskId);
-      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+      if (legatusFormReceiptScope(conversationId, current) !== scope)
         throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
-    });
-    return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
+    };
+    retainResponseAuthority(context ?? {}, assertTarget);
+    return { scope, conversationId, reportDigest: target.reportDigest, assertTarget,
+      caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
   } catch (error) {
     if (error instanceof PrototypeError) throw new McpToolRefusal(error.message, { code: "workspace_forbidden", status: error.status, retryable: false });
     throw error;
   }
 }
 
-async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext) {
-  const { scope, caller } = legatusReadTarget(args, dependencies, context);
+async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext, includePreview = true) {
+  const { scope, caller, conversationId, reportDigest, assertTarget } = legatusReadTarget(args, dependencies, context);
   const capability = callerCapability();
   const body = withoutKeys(args, ["clientRequestId"]);
   // Receipt admission and dispatch share one authenticated route read within this tool call.
@@ -9288,7 +9301,14 @@ async function readLegatusForm(args: McpToolArgs, dependencies: ViewerMcpDomainD
       ...headers, ...(capability ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } : {}),
       [PROTOTYPE_RECEIPT_SCOPE_HEADER]: encodeURIComponent(scope),
     }), "form-read"));
-  return { scope, payload };
+  if (!includePreview || !reportDigest) return { scope, payload };
+  assertTarget();
+  const preview = markIssueReportShown(reportDigest, conversationId, { directory: dependencies.issueReportsDir?.() });
+  if (!preview) throw new McpToolRefusal("The report no longer has a matching preview", { code: "issue_report_digest_mismatch", status: 409, retryable: false });
+  const language = (dependencies.operatorLocale ? dependencies.operatorLocale() : operatorLocale()) ?? "en";
+  return { scope, payload: { ...payload, issueReportPreview: {
+    digest: preview.digest, title: preview.title, body: preview.body, previewText: issueReportPreviewText(preview, language),
+  } } };
 }
 
 function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies): McpToolBinding {
@@ -9323,7 +9343,7 @@ function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control
         }
       }
       const approveIssueReport = (current: PrototypeReviewRound) =>
-        checked && revision && permitsDecision?.(true)
+        checked && revision && permitsDecision?.("legatus-decision")
           && sameReportApproval(checked, checkReport(current)) && issueReportSourceRevision(dependencies) === revision ? checked : undefined;
       const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
         assert();
@@ -10120,7 +10140,7 @@ export function viewerMcpBindings(
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
-        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context, false)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
     legatus_decide: legatusDecideBinding(domainDependencies, controlDependencies),
     /* The Viewer names the caller from its capability; the binding forwards

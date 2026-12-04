@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,8 +9,8 @@ import { NextRequest } from "next/server";
 import { authenticatedOwner, ownerTelegramGap } from "./actor";
 import { OWNER_TELEGRAM_GAPS, isOwnerTelegramGap, nullTeam } from "./contract";
 import { claimInstall } from "./members";
-import { MEMBER_COOKIE, mintSession } from "./sessions";
-import { resetTeamStoreForTests, teamStore } from "./store";
+import { MEMBER_COOKIE, mintSession, requestSession } from "./sessions";
+import { resetTeamStoreForTests, teamStore, teamStoreFile } from "./store";
 
 /* Why an owner-only Telegram action refuses a browser, against a real team
    store: the first missing step in the order a person can fix them, and the
@@ -22,6 +23,7 @@ let stateDir = "";
 const previousStateDir = process.env.LLV_STATE_DIR;
 
 beforeEach(() => {
+  setSystemTime(new Date("2026-10-26T12:00:00.000Z"));
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-owner-gap-"));
   process.env.LLV_STATE_DIR = stateDir;
   resetTeamStoreForTests();
@@ -30,6 +32,7 @@ afterEach(() => {
   resetTeamStoreForTests();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(stateDir, { recursive: true, force: true });
+  setSystemTime();
 });
 
 const asked = (cookie?: string) => new NextRequest("http://127.0.0.1/api/telegram/bot/confirmation", { headers: cookie ? { cookie: `${MEMBER_COOKIE}=${cookie}` } : {} });
@@ -40,7 +43,8 @@ function install(linked: string | null) {
   if (linked) teamStore().updateMember({ ...claimed.member, telegram: telegram(linked) });
   return claimed;
 }
-const session = (memberId: string, method: "approval" | "telegram" | "claim") => mintSession(teamStore(), memberId, method, DEVICE).value;
+const session = (memberId: string, method: "approval" | "telegram" | "claim") =>
+  mintSession(teamStore(), memberId, method, DEVICE, undefined, teamStore().member(memberId)?.telegram?.userId).value;
 
 test("an install with no team store or no owner names the team as the missing step", () => {
   expect(ownerTelegramGap(asked(), PAIRED)).toBe("team");
@@ -89,6 +93,18 @@ test("authenticatedOwner stays the yes-or-no of the gap for every kind of browse
   const answers = cookies.map(([cookie, paired]) => [ownerTelegramGap(asked(cookie), paired) === null, authenticatedOwner(asked(cookie), paired)]);
   expect(answers.map(([gap, owner]) => gap === owner)).toEqual(cookies.map(() => true));
   expect(answers.map(([, owner]) => owner)).toEqual([false, false, true, false, false, false, false, false]);
+});
+
+test("migrating an old session keeps sign-in and requires new Telegram identity proof", () => {
+  const { member } = install(PAIRED);
+  const cookie = session(member.id, "telegram");
+  resetTeamStoreForTests();
+  const prior = new Database(teamStoreFile());
+  try { prior.exec("ALTER TABLE sessions DROP COLUMN telegram_user_id"); }
+  finally { prior.close(); }
+  expect(requestSession(asked(cookie))?.member.id).toBe(member.id);
+  expect(ownerTelegramGap(asked(cookie), PAIRED)).toBe("telegram_session");
+  expect(authenticatedOwner(asked(session(member.id, "telegram")), PAIRED)).toBe(true);
 });
 
 test("every reason the page can show is a known step", () => {

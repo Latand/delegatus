@@ -5,11 +5,12 @@ import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { loadPrototypeTask } from "@/lib/tasks/store";
+import { issueReportWasShown } from "@/lib/issueReports/store";
 import { PrototypeError } from "./input";
 import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
-import { findSeatRound } from "./seatRounds";
+import { findSeatRound, reportPreviewForRound } from "./seatRounds";
 
 /** A known task (including null for a seat form) is a keyed read for media,
  * wake pages and disclosure checks. Only the initial by-id read needs discovery. */
@@ -27,19 +28,25 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const principal = legatusConversationPrincipal(seat);
   if (canonicalProject(round.project) !== project || legatusSeatForProject(conversationId, project)?.seatEpoch !== seat.seatEpoch
     || (principal && !workspacePrincipalAllows(principal, project))
-    || isLegatusProject(project) || round.nativeAssociation || !round.questions?.length || operatorOnlySeatQuestions(round)
+    || round.supersededBy || round.nativeAssociation || !round.questions?.length
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
-  if (!round.decision) {
+  const reportDigest = reportPreviewForRound(seatRound)?.digest;
+  if ((!reportDigest && isLegatusProject(project)) || operatorOnlySeatQuestions(round, !!reportDigest))
+    throw new PrototypeError("Legatus cannot read this form", 403);
+  if (reportDigest && (!round.source.conversationId || !issueReportWasShown(reportDigest, round.source.conversationId)))
+    throw new PrototypeError("the asking seat has no preview receipt for this report", 403);
+  if (!round.decision || reportDigest) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);
     if (readExistingPrototypeDismissals().get(`prototype:${reviewId}`)?.taskId === taskId
       || (task && (summary?.waitingReviewId !== reviewId || !prototypeWaitsOnOperator(summary, task)))) {
       throw new PrototypeError("form is no longer waiting", 409);
     }
   }
-  return { round, project, taskId, seatEpoch: seat.seatEpoch };
+  return { round, project, taskId, seatEpoch: seat.seatEpoch, reportDigest };
 }
 
 /** The by-id HTTP read must resolve the same seat and form as its MCP admission. */
 export function legatusFormReceiptScope(conversationId: string, target: ReturnType<typeof legatusFormTarget>): string {
-  return JSON.stringify(["legatus-form", conversationId, target.seatEpoch, target.project, target.taskId, target.round.id]);
+  return JSON.stringify(["legatus-form", conversationId, target.seatEpoch, target.project, target.taskId, target.round.id,
+    ...(target.reportDigest ? [target.reportDigest] : [])]);
 }

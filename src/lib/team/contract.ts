@@ -51,6 +51,7 @@ export interface MemberSession {
   surface: SessionSurface;
   browser: SessionBrowser;
   method: SignInMethod;
+  telegramUserId?: string;
   revokedAt: string | null;
 }
 

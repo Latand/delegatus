@@ -37,13 +37,18 @@ import { readLegatusDecisions } from "@/lib/prototypeReview/legatusDecisions";
 import { operatorDecisions } from "@/lib/prototypeReview/read";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { resetPrototypeDeliveryWorkerForTests, settlePrototypeDeliveriesForTests } from "@/lib/prototypeReview/deliveryWorker";
-import { decisionsPOST, publishPOST, reviewScopePOST } from "@/lib/prototypeReview/http";
+import { decisionsPOST, publishPOST, reviewReadPOST, reviewScopePOST } from "@/lib/prototypeReview/http";
 import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds, loadEvictedSeatRoundIdentities, SEAT_ROUNDS_LIMIT } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeQuestion } from "@/lib/prototypeReview/types";
 import { prototypeWorld, type PrototypeWorld } from "@/lib/prototypeReview/world";
+import { claimInstall } from "@/lib/team/members";
+import { MEMBER_COOKIE } from "@/lib/team/sessions";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { createWorkspace, placeProject } from "@/lib/team/workspaces";
 
-import { viewerMcpBindings, viewerMcpToolPolicy, type CallerAttribution } from "./bindings";
+import { viewerMcpBindings, viewerMcpToolPolicy, type CallerAttribution, type ViewerMcpDomainDependencies } from "./bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, SqliteMcpReceiptStore, type McpReceiptStore, MCP_TOOL_NAMES, MUTATING_MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS, type McpToolResult } from "./server";
+import { withWorkspaceMcpFence, workspaceGuardedBindings } from "./workspaceFence";
 
 /*
  * #2518 at the tool boundary: detector hints accompany the agent judgment.
@@ -80,6 +85,7 @@ afterEach(async () => {
   const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
   await shutdownTaskPageWorker();
   closeAgentRegistryForTests();
+  resetTeamStoreForTests();
   if (priorOperatorToken === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN;
   else process.env.DELEGATUS_OPERATOR_TOKEN = priorOperatorToken;
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;
@@ -133,7 +139,7 @@ const YES = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [0] }] 
 const EDIT_FIRST = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [1] }] };
 const NO = { answers: [{ questionId: ISSUE_REPORT_QUESTION_ID, options: [2] }] };
 
-function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string> } = {}) {
+function harness(options: { legatusProject?: () => string; readDenyList?: () => PublicDenyList; repository?: () => string; publisher?: Publisher; finder?: (report: { title: string; body: string }) => Promise<string | null>; deny?: PublicDenyList; privacyRead?: () => Promise<void>; controlRead?: (url: string) => Promise<Record<string, unknown>>; locale?: "en" | "uk"; projects?: Record<string, string>; memberCookie?: string; workspaceFence?: boolean } = {}) {
   updateOperatorSettings({ locale: options.locale ?? "en", source: "chosen" });
   const published: { title: string; body: string; repository: string }[] = [];
   /* Every caller gets its own service and receipt store, as every agent has
@@ -144,6 +150,8 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
         ? { kind: "worker", conversationId: caller.conversationId, role: caller.role }
         : { kind: "unidentified" }),
       callerAttribution: () => caller,
+      workspaceConversation: () => null,
+      workspaceProject: (id: string) => options.projects?.[id] ?? PROJECT,
       authorizedSeats: () => {
         const sources = productionManagerAuthoritySources();
         return authorizedManagerSeats({ ...sources, conversationFacts: id => id === legatusCaller.conversationId
@@ -164,10 +172,16 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
     /* The Viewer's own prototype routes, with the caller as the project's seat. */
     const world: PrototypeWorld = { ...prototypeWorld, caller: () => ({ conversationId: caller.conversationId, project: options.projects?.[caller.conversationId ?? ""] ?? PROJECT }), stage: () => null, orchestrator: () => caller.conversationId };
     const control = {
-      post: async (url: string, body: Record<string, unknown>) => {
-        const route = url === "/api/prototype-reviews" ? publishPOST : url === "/api/prototype-reviews/scope" ? reviewScopePOST : null;
+      post: async (url: string, body: Record<string, unknown>, headers?: Record<string, string>) => {
+        const route = url === "/api/prototype-reviews" ? publishPOST : url === "/api/prototype-reviews/scope" ? reviewScopePOST
+          : url === "/api/prototype-reviews/read" ? reviewReadPOST : null;
         if (!route) throw new Error(`unexpected control mutation ${url}`);
-        const response = await route(request(url, body), world);
+        const req = request(url, body);
+        if (options.memberCookie) req.cookies.set(MEMBER_COOKIE, options.memberCookie);
+        if (url === "/api/prototype-reviews/read") {
+          for (const [header, value] of Object.entries(headers ?? {})) req.headers.set(header, value);
+        }
+        const response = await route(req, world);
         const answer = await response.json() as Record<string, unknown>;
         if (!response.ok) throw new Error(String(answer.error));
         return answer;
@@ -179,7 +193,10 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
         return { chats: [] };
       },
     };
-    return createMcpToolService(viewerMcpBindings(undefined, control, domain as never), receipts, viewerMcpToolPolicy(domain as never));
+    const dependencies = domain as unknown as ViewerMcpDomainDependencies;
+    const bindings = viewerMcpBindings(undefined, control, dependencies);
+    const service = createMcpToolService(options.workspaceFence ? workspaceGuardedBindings(bindings) : bindings, receipts, viewerMcpToolPolicy(dependencies));
+    return options.workspaceFence ? withWorkspaceMcpFence(service, dependencies) : service;
   };
   let next = 0;
   const call = (caller: CallerAttribution, args: Record<string, unknown>) => {
@@ -224,10 +241,10 @@ function tick(): void {
   setSystemTime(new Date(Date.now() + 1_000));
 }
 
-function designate(project: string, conversationId: string): void {
+function designate(project: string, conversationId: string, workspace?: { memberId: string; workspaceId: string }): void {
   const clientRequestId = `seat-${conversationId}`;
   const now = new Date().toISOString();
-  expect(beginOrchestratorSeatIntent({ project, conversationId, clientRequestId, mode: "existing", mandate: "Run the project", now }).kind).toBe("begun");
+  expect(beginOrchestratorSeatIntent({ project, conversationId, clientRequestId, mode: "existing", mandate: "Run the project", now, workspace }).kind).toBe("begun");
   expect(completeOrchestratorSeatIntent({ project, conversationId, clientRequestId, path: null, preparedAuthCredentialBaseline: null, now }).kind).toBe("activated");
 }
 
@@ -990,6 +1007,154 @@ test("Legatus needs independent operator proof to publish from a saved human ans
   expect(readIssueReportPreview(digest, sandbox)?.publication?.approvedBy).toEqual(operator);
 });
 
+test("a Legatus publisher honors the effective operator choice across projects for the same digest", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
+  const digest = await previewed(h);
+  const proof = process.env.DELEGATUS_OPERATOR_TOKEN;
+  await h.decides(await h.asks(digest, legatusCaller), YES, proof);
+  const otherForm = await h.asks(digest);
+  const publish = () => h.call(legatusCaller, { action: "publish", digest });
+  await h.decides(otherForm, NO, proof);
+  expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  await h.decides(otherForm, YES);
+  expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  expect(h.published).toEqual([]);
+  await h.decides(otherForm, YES, proof);
+  expect(await publish()).toMatchObject({ ok: true, published: true });
+  expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
+});
+
+test("a name in the team directory keeps the exact report waiting for the operator", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const { cookie } = claimInstall(teamStore(), "Orchid Meridian", { surface: "desktop", browser: "other" });
+  const h = harness({ repository: () => ownRepository, legatusProject: () => project, memberCookie: cookie });
+  const digest = await previewed(h, { ...REPORT, body: "The form showed Orchid Meridian." });
+  expect(readIssueReportPreview(digest, sandbox)?.hints).toEqual([
+    expect.objectContaining({ class: "person", span: expect.objectContaining({ text: "Orchid Meridian" }) }),
+  ]);
+  const reviewId = await h.asks(digest);
+  await h.call(legatusCaller, { action: "show", digest });
+  expect(await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "team-name", reviewId, ...YES }))
+    .toMatchObject({ ok: false, code: "legatus_decision_refused" });
+  expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id)).toEqual([reviewId]);
+  expect(h.published).toEqual([]);
+});
+
+test("privacy handover retires duplicate pending forms and keeps Legatus's first decision", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const people: string[] = [];
+  const h = harness({ repository: () => ownRepository, legatusProject: () => project, readDenyList: () => ({ ...DENY, people }) });
+  const digest = await previewed(h);
+  const old = await h.asks(digest);
+  const reviewId = await h.asks(digest);
+  const waiting = () => operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id);
+  expect(waiting()).toEqual([reviewId]);
+  expect(pendingSeatAgenda(project, 10).map(item => item.ref)).not.toContain(old);
+  await h.call(legatusCaller, { action: "show", digest });
+  expect(await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "duplicate-report", reviewId, ...YES }))
+    .toMatchObject({ ok: true });
+  await settlePrototypeDeliveriesForTests();
+  const firstDecision = readLegatusDecisions(5).decisions[0]!;
+  expect(firstDecision).toMatchObject({ reviewId, decidedBy: { kind: "legatus" } });
+  // Restore an unresolved sibling written by a release before supersession.
+  seatRounds.mutateSeatRound(old, round => { delete round.supersededBy; });
+  expect(waiting()).toEqual([old]);
+  people.push("recipient");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, code: "issue_report_approval_required" });
+    expect(waiting()).toEqual([reviewId]);
+  }
+  expect(() => decidePrototype(request("/api/projects/decisions", {}), null, { reviewId: old, chosen: [], comment: "", ...YES }))
+    .toThrow("report form has been replaced");
+  expect(h.published).toEqual([]);
+  await h.decides(reviewId, YES, process.env.DELEGATUS_OPERATOR_TOKEN);
+  expect(readLegatusDecisions(5).decisions[0]).toMatchObject({
+    reviewId, at: firstDecision.at, decidedBy: firstDecision.decidedBy, chosen: firstDecision.chosen,
+  });
+  expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
+  expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
+});
+
+test("the fenced HTTP MCP reads exact report text only within the assigned Legatus workspace", async () => {
+  const project = ensureLegatusProject();
+  const foreign = "repo-report-other";
+  const store = teamStore();
+  const { member: owner, cookie } = claimInstall(store, "Workspace Owner", { surface: "desktop", browser: "other" });
+  const member = { ...owner, id: "m_workspace_report_fixture", name: "Workspace Member", role: "member" as const };
+  store.insertMember(member);
+  const allowed = `w_${"1".repeat(32)}`;
+  const excluded = `w_${"2".repeat(32)}`;
+  createWorkspace(store, owner, { id: allowed, name: "First workspace", projects: [PROJECT] });
+  createWorkspace(store, owner, { id: excluded, name: "Second workspace", projects: [foreign] });
+  store.putWorkspaceMember(allowed, member.id, "manager", owner.id, new Date().toISOString());
+  designate(project, legatusCaller.conversationId!, { workspaceId: allowed, memberId: member.id });
+  designate(PROJECT, SEAT);
+  designate(foreign, OTHER_SEAT);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const h = harness({ repository: () => ownRepository, legatusProject: () => project, memberCookie: cookie, workspaceFence: true,
+    projects: { [OTHER_SEAT]: foreign, [legatusCaller.conversationId!]: project } });
+  const digest = await previewed(h);
+  const reviewId = await h.asks(digest);
+  const foreignReport = { ...REPORT, body: "A distinct draft from the second workspace." };
+  const foreignDigest = await previewed(h, foreignReport);
+  const foreignReview = await h.asks(foreignDigest, OTHER_SEAT_CALLER);
+  const copied = await h.as(SEAT_CALLER).callTool("publish_prototype_review", {
+    clientRequestId: "copied-digest", issueReport: foreignDigest,
+  });
+  if (!copied.ok) throw new Error(copied.error);
+  const copiedReview = resolvePrototypeReviewId(loadSeatRounds(PROJECT), copied.reviewId as string)!;
+  const service = h.as(legatusCaller);
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+  const { setMcpHttpDependenciesForTests } = await import("./http");
+  const { POST } = await import("@/app/api/mcp/route");
+  setMcpHttpDependenciesForTests({ service: async () => service, conversationForCapability: () => legatusCaller.conversationId! });
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => POST(new NextRequest(req)) });
+  const client = new Client({ name: "workspace-report-fixture", version: "1" });
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${listener.port}/api/mcp`), {
+      requestInit: { headers: { "x-llv-spawn-capability": "a".repeat(43) } },
+    }));
+    const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args })).structuredContent;
+    const choice = { reviewId, ...YES };
+    expect(await call("legatus_decide", { ...choice, clientRequestId: "before-preview" })).toMatchObject({ ok: false });
+    expect(await call("issue_report", { action: "show", digest, clientRequestId: "unscoped-show" }))
+      .toMatchObject({ ok: false, code: "workspace_forbidden" });
+    for (const reviewId of [foreignReview, copiedReview]) {
+      const outside = await call("read_prototype_review", { reviewId });
+      expect(outside).toMatchObject({ ok: false, code: "workspace_forbidden" });
+      expect(JSON.stringify(outside)).not.toContain(foreignReport.body);
+    }
+    expect(reportStore.issueReportWasShown(foreignDigest, legatusCaller.conversationId!, sandbox)).toBe(false);
+    const read = { reviewId, clientRequestId: "scoped-preview" };
+    expect(await call("read_prototype_review", read))
+      .toMatchObject({ ok: true, issueReportPreview: { digest, ...REPORT } });
+    expect(await call("legatus_decide", { ...choice, clientRequestId: "after-preview" })).toMatchObject({ ok: true });
+    await settlePrototypeDeliveriesForTests();
+    expect(await h.call(SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: true, published: true });
+    expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
+    placeProject(store, owner, PROJECT, excluded);
+    const replay = await call("read_prototype_review", read);
+    expect(replay).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    expect(replay).not.toHaveProperty("issueReportPreview");
+  } finally {
+    await client.close();
+    listener.stop(true);
+    setMcpHttpDependenciesForTests(null);
+  }
+}, 30_000);
+
 test.each([false, true])("rotation during claim admission refuses a saved human answer with operator proof %s", async proved => {
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
@@ -1234,7 +1399,7 @@ test.each(["declined digest", "hints only", "conflict before decision", "conflic
     }
   }, 30_000);
 
-test.each(["Copilot", "Telegram"] as const)("a %s name committed during reservation reopens the operator form", async source => {
+test.each(["Copilot", "Telegram", "team directory"] as const)("a %s name committed during reservation reopens the operator form", async source => {
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
   designate(PROJECT, SEAT);
@@ -1260,9 +1425,11 @@ test.each(["Copilot", "Telegram"] as const)("a %s name committed during reservat
         const file = path.join(privacyState, "copilot-accounts.json");
         fs.writeFileSync(file + ".tmp", JSON.stringify({ version: 1, active: null, accounts: [{ id: "fixture", label: "recipient", createdAt: 0 }] }));
         fs.renameSync(file + ".tmp", file);
-      } else {
+      } else if (source === "Telegram") {
         bot.applyUpdates([{ update_id: 1, message: { message_id: 1, date: Math.floor(Date.now() / 1000),
           chat: { id: -42, type: "group" }, from: { id: 42, first_name: "recipient" }, text: "Hello" } }], new Date());
+      } else {
+        claimInstall(teamStore(), "Recipient", { surface: "desktop", browser: "other" });
       }
       return reserved;
     });

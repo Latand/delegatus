@@ -66,7 +66,8 @@ export function ownerTelegramGap(req: ActorRequest, telegramUserId: string | und
     if (!telegramUserId) return "pairing";
     if (!live.member.telegram) return "telegram_link";
     if (live.member.telegram.userId !== telegramUserId) return "telegram_account";
-    return live.session.method === "telegram" ? null : "telegram_session";
+    return live.session.method === "telegram" && live.session.telegramUserId === telegramUserId
+      && Date.parse(live.session.createdAt) >= Date.parse(live.member.telegram.linkedAt) ? null : "telegram_session";
   } catch {
     return "unverified";
   }

@@ -1870,7 +1870,7 @@ async function decideNative(fixture: CausalFixture, option: number, authenticate
       const owner = store.members().find(member => member.role === 'owner' && member.status === 'active') ?? claimInstall(store, 'Owner', device).member;
       store.updateMember({...owner,telegram:{userId:'41',username:null,firstName:null,linkedAt:new Date().toISOString()}});
       updateRelayStore(store => ({...store,relays:[destinationRelay()]}));
-      cookie = mintSession(store, owner.id, 'telegram', device).value;
+      cookie = mintSession(store, owner.id, 'telegram', device, undefined, '41').value;
     }
     const rounds = loadSeatRounds().filter(round => round.nativeAssociation && (Number(process.argv[1]) === 0 || nativeAssociationCurrent(round.nativeAssociation)));
     if (!rounds.length) throw new Error('no association approval request');

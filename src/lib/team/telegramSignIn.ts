@@ -292,7 +292,8 @@ export function telegramState(store: TeamStore, challenge: Challenge, nowMs = Da
   if (result.kind === "telegram") {
     const member = result.memberId ? store.member(result.memberId) : null;
     if (challenge.payload?.purpose === "link") return member ? { state: "linked", name: member.name } : { state: "expired" };
-    if (member && member.status === "active") return { state: "confirmed", name: member.name };
+    if (member?.status === "active") return member.telegram?.userId === result.telegramUserId
+      ? { state: "confirmed", name: member.name } : { state: "expired" };
     return { state: "needs_approval", firstName: result.firstName ?? result.username, ownerName: store.owner()?.name ?? null };
   }
   return { state: "expired" };
@@ -385,9 +386,11 @@ export function completeTelegram(store: TeamStore, challenge: Challenge, device:
       throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
     }
     const member = fresh.result.memberId ? store.member(fresh.result.memberId) : null;
-    if (!member || member.status !== "active") throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
+    if (!member || member.status !== "active" || member.telegram?.userId !== fresh.result.telegramUserId) {
+      throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
+    }
     if (!store.consumeChallenge(fresh.id, new Date(nowMs).toISOString())) throw new TeamError("not_confirmed", "already signed in", 409);
-    const { value, session } = mintSession(store, member.id, "telegram", device, nowMs);
+    const { value, session } = mintSession(store, member.id, "telegram", device, nowMs, fresh.result.telegramUserId);
     appendTeamEvent(store, {
       actor: { kind: "member", memberId: member.id },
       action: "session.signed_in",

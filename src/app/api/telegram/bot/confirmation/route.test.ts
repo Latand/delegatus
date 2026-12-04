@@ -45,7 +45,7 @@ beforeEach(async () => {
   const claimed = claimInstall(teamStore(), "Owner", { surface: "desktop", browser: "chrome" });
   bootstrap = claimed.cookie;
   teamStore().updateMember({ ...claimed.member, telegram: { userId: OWNER, username: "fixture", firstName: "Owner", linkedAt: claimed.session.createdAt } });
-  const session = mintSession(teamStore(), claimed.member.id, "telegram", { surface: "desktop", browser: "chrome" });
+  const session = mintSession(teamStore(), claimed.member.id, "telegram", { surface: "desktop", browser: "chrome" }, undefined, OWNER);
   cookie = session.value; sessionId = session.session.id;
   updateRelayStore(store => ({ ...store, relays: [{ id: "file-send-fixture", origin: knownRelay("celestia")!.origin, api_base: "https://relay.example.test/v1", name: "Fixture pairing", description: "", credential: "x".repeat(43),
     owner: { namespace: "telegram", id: OWNER, display_name: "Owner", handle: null }, pairedAt: "2026-01-01T00:00:00Z", paused: false,
@@ -124,7 +124,8 @@ test.each(["document", "media"] as const)("only the paired owner approves %s; a 
 /* What the owner page is told when the browser cannot confirm yet: the first missing step, and nothing leaves. */
 const DEVICE = { surface: "desktop", browser: "chrome" } as const;
 const ownerMember = () => teamStore().owner()!;
-const mint = (method: "approval" | "claim" | "telegram", memberId = ownerMember().id) => mintSession(teamStore(), memberId, method, DEVICE).value;
+const mint = (method: "approval" | "claim" | "telegram", memberId = ownerMember().id) =>
+  mintSession(teamStore(), memberId, method, DEVICE, undefined, teamStore().member(memberId)?.telegram?.userId).value;
 const linkOwner = (userId: string | null) => teamStore().updateMember({ ...ownerMember(), telegram: userId ? { userId, username: "fixture", firstName: "Owner", linkedAt: "2026-10-22T12:00:00.000Z" } : null });
 const pauseRelay = () => updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, paused: true })) }));
 const removeRelays = () => updateRelayStore(store => ({ ...store, relays: [] }));

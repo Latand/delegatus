@@ -156,6 +156,7 @@ export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] =
   ];
   if (matches.length !== 1) return null;
   const { task, round } = matches[0]!;
+  if (round.supersededBy) return null;
   const replay = replayReviewId === round.id && !!round.decision;
   const current = !round.decision || round.decision.decidedBy?.kind === "legatus";
   if (task ? runsElsewhere(task) || (!replay && (!current || task.prototypeReviews?.at(-1)?.id !== round.id))

@@ -212,6 +212,7 @@ function sessionFrom(row: Row): MemberSession {
     surface: (["desktop", "phone", "tablet", "other"].includes(String(row.surface)) ? row.surface : "other") as SessionSurface,
     browser: (["chrome", "safari", "firefox", "edge", "other"].includes(String(row.browser)) ? row.browser : "other") as SessionBrowser,
     method,
+    ...(method === "telegram" && typeof row.telegram_user_id === "string" ? { telegramUserId: row.telegram_user_id } : {}),
     revokedAt: str(row.revoked_at),
   };
 }
@@ -344,6 +345,7 @@ export class TeamStore {
           surface TEXT NOT NULL,
           browser TEXT NOT NULL,
           method TEXT NOT NULL,
+          telegram_user_id TEXT,
           revoked_at TEXT
         );
         CREATE TABLE IF NOT EXISTS challenges (
@@ -446,6 +448,11 @@ export class TeamStore {
       db.exec(`
         DROP INDEX IF EXISTS challenges_keyless_waiting;
       `);
+      const sessionHasTelegramIdentity = () => db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all()
+        .some(column => column.name === "telegram_user_id");
+      if (!sessionHasTelegramIdentity()) db.transaction(() => {
+        if (!sessionHasTelegramIdentity()) db.exec("ALTER TABLE sessions ADD COLUMN telegram_user_id TEXT");
+      }).immediate();
       teamIndexes.install(db, path.dirname(filename));
       const version = db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema'").get();
       if (!version) db.query("INSERT INTO meta(key, value) VALUES ('schema', ?)").run(String(SCHEMA_VERSION));
@@ -578,10 +585,10 @@ export class TeamStore {
   /* ---- sessions --------------------------------------------------------- */
 
   insertSession(session: MemberSession): void {
-    this.db.query(`INSERT INTO sessions(id, member_id, created_at, last_seen_at, expires_at, surface, browser, method, revoked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    this.db.query(`INSERT INTO sessions(id, member_id, created_at, last_seen_at, expires_at, surface, browser, method, revoked_at, telegram_user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       session.id, session.memberId, session.createdAt, session.lastSeenAt, session.expiresAt,
-      session.surface, session.browser, session.method, session.revokedAt,
+      session.surface, session.browser, session.method, session.revokedAt, session.telegramUserId ?? null,
     );
   }
 

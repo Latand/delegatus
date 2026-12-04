@@ -80,6 +80,7 @@ export async function resendTelegramPOST(request: NextRequest, world: PrototypeW
   try {
     const body = await request.json();
     const { round } = resendTarget(request, body?.reviewId, world);
+    if (round.supersededBy) throw new PrototypeError("report form has been replaced", 409);
     if (typeof body.clientRequestId !== "string" || !body.clientRequestId.trim() || body.clientRequestId.length > 200) throw new PrototypeError("clientRequestId is required");
     if (round.decision) throw new PrototypeError("Рішення вже збережено. Щоб доставити відповідь поточному координатору, натисніть «Надіслати ще раз» біля стану доставки рішення.", 409);
     // Keep the existing refusal until pairing changes what a resend can do.

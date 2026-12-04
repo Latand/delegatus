@@ -66,7 +66,7 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
 }
 /** Expose only the selected round through the existing public media and decision projection. */
 export function readFormRound(round: PrototypeReviewRound) {
-  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId), waitingReviewId: round.decision ? null : round.id };
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId), waitingReviewId: round.decision || round.supersededBy ? null : round.id };
 }
 
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
@@ -137,7 +137,7 @@ function withTimer<T extends PrototypeRoundRead>(view: T, round: PrototypeReview
     retires no other (docs/design/operator-decision-forms.md §2.2). */
 export function readSeatRounds(project: string): PrototypeReviewRead {
   const rounds = withSuperseded(localRoundViews(loadSeatRounds(project), null), null);
-  const waiting = rounds.filter(round => !round.decision && !round.hidden);
+  const waiting = rounds.filter(round => !round.decision && !round.hidden && !round.supersededBy);
   return { taskId: null, rounds, waitingReviewId: waiting.at(-1)?.id ?? null };
 }
 
@@ -181,7 +181,7 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
       .map(round => withTimer({ ...round, project, taskTitle: firstLineTitle(task.text) }, rounds.find(held => held.id === round.id), task, environment));
   });
   const visibleSeatRounds = seatRounds.filter(round => {
-    if (!allows(canonicalProject(round.project))) return false;
+    if (round.supersededBy || !allows(canonicalProject(round.project))) return false;
     const activeNativeApproval = isActiveNativeApproval(round);
     return (!index.has(`prototype:${round.id}`) || activeNativeApproval) && (!round.decision
       || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention" || activeNativeApproval);
@@ -205,7 +205,7 @@ export function operatorDecisionRound(project: string, reviewId: string, tasks: 
 /** The seat's waiting forms and undelivered answers, beside the tasks' rounds. */
 export function seatDecisionNotices(project?: string): PrototypeReviewNotice[] {
   try { const index = prototypeDismissals();
-    return loadSeatRounds(project).filter(round => !index.has(`prototype:${round.id}`) && (!round.decision || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention"))
+  return loadSeatRounds(project).filter(round => !round.supersededBy && !index.has(`prototype:${round.id}`) && (!round.decision || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention"))
     .map(round => {
       const project = canonicalProject(round.project);
       return { ...seatRoundNotice({ ...round, project }), ...(round.decision ? { undelivered: true as const } : {}) };

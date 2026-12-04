@@ -44,7 +44,7 @@ function authenticatedOwner() {
   teamStore().updateMember({ ...claimed.member, telegram: {
     userId: PAIRED_OWNER_ID, username: "paired-owner", firstName: "Owner", linkedAt: claimed.session.createdAt,
   } });
-  const session = mintSession(teamStore(), claimed.member.id, "telegram", { surface: "desktop", browser: "chrome" });
+  const session = mintSession(teamStore(), claimed.member.id, "telegram", { surface: "desktop", browser: "chrome" }, undefined, PAIRED_OWNER_ID);
   return { ...claimed, cookie: session.value, session: session.session };
 }
 const browserOwner = authenticatedOwner();

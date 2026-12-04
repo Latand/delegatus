@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { teamGate } from "@/lib/team/gate";
 import { OPERATOR_COOKIE } from "@/lib/agent/operatorSession";
 import { createHash } from "node:crypto";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { completeTelegram, confirmTelegram, handleTelegramStart, startTelegram, telegramState } from "@/lib/team/telegramSignIn";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { destinationRelay } from "@/lib/externalRelay/ownerDestination.fixture";
 import { updateRelayStore } from "@/lib/externalRelay/store";
@@ -92,6 +93,7 @@ test("an unclaimed installation without operator proof keeps delegation off", as
 });
 
 test("a team owner also needs independent proof to enable the report policy", async () => {
+  setSystemTime(new Date("2026-10-26T12:00:00.000Z"));
   const store = teamStore();
   const owner = { id: "owner-fixture", name: "Owner", role: "owner" as const, status: "active" as const,
     color: "teal" as const, telegram: null, createdAt: "2026-10-01T00:00:00.000Z", createdBy: "claim", revokedAt: null };
@@ -114,10 +116,33 @@ test("a team owner also needs independent proof to enable the report policy", as
     });
     const relay = destinationRelay();
     updateRelayStore(state => ({ ...state, relays: [relay] }));
-    store.updateMember({ ...owner, telegram: { userId: relay.owner.id, username: null, firstName: "Owner", linkedAt: owner.createdAt } });
-    const paired = mintSession(store, owner.id, "telegram", { surface: "desktop", browser: "other" });
-    const pairedOwner = { cookie: MEMBER_COOKIE + "=" + paired.value };
+    const device = { surface: "desktop", browser: "other" } as const;
+    const confirmed = (purpose: "link" | "sign-in", userId: number) => {
+      const { challenge, link } = startTelegram(store, purpose, purpose === "link" ? owner.id : null, device);
+      const reply = handleTelegramStart(store, { id: userId }, link);
+      const digits = /\b(\d{3}) (\d{3})\b/.exec(reply ?? "")!;
+      expect(confirmTelegram(store, challenge, digits[1]! + digits[2]!)).toMatchObject({
+        state: purpose === "link" ? "linked" : "confirmed",
+      });
+      return challenge;
+    };
+    const previousAccount = Number(relay.owner.id) + 1;
+    confirmed("link", previousAccount);
+    const stale = completeTelegram(store, confirmed("sign-in", previousAccount), device);
+    const pending = confirmed("sign-in", previousAccount);
+    setSystemTime(new Date("2026-10-26T12:01:00.000Z"));
+    confirmed("link", Number(relay.owner.id));
+    const legacy = mintSession(store, owner.id, "telegram", device);
+    const paired = completeTelegram(store, confirmed("sign-in", Number(relay.owner.id)), device);
+    resetTeamStoreForTests();
+    const pairedOwner = { cookie: MEMBER_COOKIE + "=" + paired.cookie };
     delete process.env.DELEGATUS_OPERATOR_TOKEN;
+    expect(telegramState(teamStore(), teamStore().challenge(pending.id)!)).toEqual({ state: "expired" });
+    expect(() => completeTelegram(teamStore(), pending, device)).toThrow("Telegram has not confirmed this sign-in");
+    for (const cookie of [stale.cookie, legacy.value]) {
+      expect((await reportPolicy.PUT(policyRequest(false, { cookie: MEMBER_COOKIE + "=" + cookie }))).status).toBe(403);
+    }
+    expect(await reportPolicy.GET(policyRequest(undefined, pairedOwner)).json()).toMatchObject({ policy: { enabled: true } });
     updateRelayStore(state => ({ ...state, relays: [{ ...relay, targets: relay.targets.map(target => ({ ...target, enabled: false })) }] }));
     const disabled = await reportPolicy.PUT(policyRequest(false, pairedOwner));
     expect(disabled.status).toBe(200);
@@ -127,6 +152,7 @@ test("a team owner also needs independent proof to enable the report policy", as
     updateRelayStore(state => ({ ...state, relays: [{ ...relay, paused: true }] }));
     expect((await reportPolicy.PUT(policyRequest(false, pairedOwner))).status).toBe(403);
   } finally {
+    setSystemTime();
     if (prior === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN;
     else process.env.DELEGATUS_OPERATOR_TOKEN = prior;
   }

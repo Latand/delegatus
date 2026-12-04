@@ -110,7 +110,7 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   if (!legatus || !seat?.conversationId) return entries;
   for (const entry of entries) {
     if (entry.kind !== "legatus-question" || entry.task_id !== null) continue;
-    // The wake needs the issue_report show reference. Read only the option
+    // Identify report forms for the by-id read. Read only the option
     // of this admitted project's round, never arbitrary form text into a wake.
     const option = db.query<{ label: string }, [string, string, string]>(`
       SELECT json_extract(value_json, '$.questions[0].options[0].label') AS label
