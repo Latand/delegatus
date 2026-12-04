@@ -219,13 +219,23 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (key === "path" && ["/api/artifact", "/api/image"].includes(route)) {
       const { realpath } = await import("node:fs/promises");
       const { dirname } = await import("node:path");
-      const { keptPictureProject, readablePlace, resolveLocal } = await import("@/lib/artifact/localFile");
+      const { keptPictureProject, lexicalAllowedRoots, readablePlace, resolveLocal } = await import("@/lib/artifact/localFile");
       const { projectForCwd } = await import("@/lib/scanner/describe");
       try {
-        /* A picture the report store kept answers for the project it lay in;
-           any other path for the project of the directory it lies in. */
         const requested = resolveLocal(value);
-        const place = readablePlace(requested);
+        const roots = lexicalAllowedRoots();
+        if (route === "/api/artifact") {
+          const { agentMarkdownHash, agentMarkdownProject } = await import("@/lib/artifact/agentMarkdown");
+          const hash = agentMarkdownHash(requested, roots);
+          if (hash) {
+            const project = await agentMarkdownProject(requested, await realpath(requested), hash);
+            projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);
+            return;
+          }
+        }
+        /* Pictures kept by the report store retain the project they lay in.
+           Ordinary project files derive it from their resolved directory. */
+        const place = readablePlace(requested, roots);
         const kept = keptPictureProject(requested, place);
         const project = kept === undefined ? projectForCwd(dirname(await realpath(place))) : kept;
         projects.push(requestWorkspaceScope(request)?.canReadFile(project) ? project : null);

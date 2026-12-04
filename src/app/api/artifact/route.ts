@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { NextRequest, NextResponse } from "next/server";
 
+import { agentEvidenceProject, agentMarkdownHash, agentMarkdownProject } from "@/lib/artifact/agentMarkdown";
 import { classifyArtifact, isHtmlReport } from "@/lib/artifact/classify";
 import { frameUrl, mintFrameScope } from "@/lib/artifact/frameScope";
 import { requestSession } from "@/lib/team/sessions";
@@ -28,7 +29,7 @@ export const dynamic = "force-dynamic";
  * (see `page.tsx`), and the allowed-root policy confines reads to the
  * recorded project folders, their checkouts, manual projects and stage scratch.
  * Managed or explicitly enabled evidence roots admit HTML metadata for the sandboxed frame. Direct
- * reads from evidence roots and the report picture store admit raster images.
+ * reads admit raster images and Markdown in managed agent directories with a proven producer.
  * The home directory itself is never an allowed root.
  *
  * Containment is enforced twice (lexical resolve, then realpath) so neither
@@ -81,9 +82,11 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   const requested = resolveLocal(raw);
   const metadata = req.nextUrl.searchParams.get("mode") === "meta";
   const roots = lexicalAllowedRoots();
-  const abs = readablePlace(requested, roots);
-  const admission = admittedAs(abs, roots) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
-  if (!admission) return fail("access-denied", "path is outside the allowed roots");
+  const markdownHash = agentMarkdownHash(requested, roots);
+  const abs = markdownHash ? requested : readablePlace(requested, roots);
+  const admission = markdownHash ? null
+    : admittedAs(abs, roots) ?? (metadata && abs === requested && isHtmlReport(abs) ? evidenceFrameAdmission(abs, roots) : null);
+  if (!admission && !markdownHash) return fail("access-denied", "path is outside the allowed roots");
   const evidenceHtml = admission === "evidence-html";
   const evidenceRoot = evidenceHtml
     ? roots.evidenceReports.filter(root => underRoot(abs, root)).sort((a, b) => b.length - a.length)[0]
@@ -128,15 +131,20 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
   } catch {
     return fail("not-found", "file not found");
   }
-  if (!realpathAdmitted(admission, real, await realAllowedRoots())) return fail("access-denied", "path is outside the allowed roots");
+  if (admission && !realpathAdmitted(admission, real, await realAllowedRoots())) return fail("access-denied", "path is outside the allowed roots");
   if (evidenceBoundary && (!underRoot(real, evidenceBoundary.root) || path.dirname(real) !== evidenceBoundary.reportDirectory))
     return fail("access-denied", "evidence report alias is outside its admitted directory");
 
+  /* A kept copy belongs to the project its picture lay in, including an
+     explicitly unknown project on older copies. */
+  const kept = markdownHash ? undefined : keptPictureProject(requested, abs);
+  const workspaceProject = markdownHash ? await agentMarkdownProject(requested, real, markdownHash)
+    : kept === undefined ? projectForCwd(path.dirname(real)) : kept;
+  if (markdownHash && !workspaceProject) return fail("access-denied", "agent evidence ownership is unavailable");
   const workspace = requestWorkspaceScope(req);
-  /* A kept copy belongs to the project its picture lay in. */
-  const kept = keptPictureProject(requested, abs);
-  const workspaceProject = kept === undefined ? projectForCwd(path.dirname(real)) : kept;
   if (workspace && !workspace.canReadFile(workspaceProject)) return workspaceDenied();
+  const markdownAccessIsCurrent = () => !markdownHash || (agentEvidenceProject(markdownHash) === workspaceProject
+    && requestWorkspaceScope(req)?.canReadFile(workspaceProject) !== false);
   /* realpath resolved every link above; a link appearing at the final
      component or at any directory above it between then and now is a race,
      refused. A FIFO does not wedge the open — its fstat below rejects it. */
@@ -179,6 +187,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
 
     if (metadata) {
       await handle.close();
+      if (!markdownAccessIsCurrent()) return workspaceDenied();
       /* An HTML report is shown as a browser would show it, in a sandboxed
          frame fed by the frame route; the scope minted here is the only way
          to reach that route, and it covers this report's directory alone. */
@@ -205,6 +214,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<FailBody> | 
     if (stat.size > limits.maxBytes) {
       await handle.close();
       return fail("too-large", "artifact exceeds the configured byte bound");
+    }
+    if (!markdownAccessIsCurrent()) {
+      await handle.close();
+      return workspaceDenied();
     }
 
     const headers = artifactResponseHeaders(mime, etag, name, download);
