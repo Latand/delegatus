@@ -54,7 +54,7 @@ const MESSAGE_AUTHOR_RETENTION_MS = 365 * 24 * 3_600_000;
 export type ChallengeKind = "invite" | "approval" | "telegram" | "handoff" | "passkey" | "recovery";
 
 export type ChallengeResult =
-  | { kind: "telegram"; telegramUserId: string; firstName: string | null; username: string | null; memberId: string | null }
+  | { kind: "telegram"; telegramUserId: string; firstName: string | null; username: string | null; memberId: string | null; linkGeneration?: string | null }
   | { kind: "approved"; memberId: string }
   | { kind: "denied" };
 

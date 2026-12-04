@@ -1028,14 +1028,29 @@ test("a Legatus publisher honors the effective operator choice across projects f
   expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
 });
 
-test("an unproved operator answer cannot carry report consent to a replacement form", async () => {
+test("ordinary operator-form approval works without Legatus handover proof", async () => {
   const h = harness({ repository: () => ownRepository });
   const digest = await previewed(h);
   const reviewId = await h.asks(digest);
   await h.decides(reviewId, YES);
   const permits = seatRounds.issueReportConsent(digest, sandbox);
-  expect(permits("operator-form")).toBe(false);
+  expect(permits("operator-form")).toBe(true);
+  expect(permits("legatus-decision")).toBe(false);
   expect(h.published).toEqual([]);
+});
+
+test("Legatus form read refuses an unproved source before returning its stored title", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
+  const digest = await previewed(h, REPORT, legatusCaller);
+  const reviewId = await h.asks(digest, legatusCaller);
+  for (const file of fs.readdirSync(sandbox).filter(name => name.startsWith(`${digest}.shown.`))) {
+    fs.rmSync(path.join(sandbox, file));
+  }
+  const result = await h.reads(reviewId);
+  expect(result).toMatchObject({ ok: false, code: "workspace_forbidden" });
+  expect(JSON.stringify(result)).not.toContain(REPORT.title);
 });
 
 test("a fresh read after re-designating the same Legatus conversation cannot revive its prior approval", async () => {

@@ -6,6 +6,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { issueReportWasShown } from "@/lib/issueReports/store";
+import { issueReportOptionDigest } from "@/lib/issueReports/approvalForm";
 import { PrototypeError } from "./input";
 import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
@@ -30,12 +31,15 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
     || (principal && !workspacePrincipalAllows(principal, project))
     || round.supersededBy || round.nativeAssociation || !round.questions?.length
     || (task && runsElsewhere(task))) throw new PrototypeError("Legatus cannot read this form", 403);
-  const report = reportPreviewForRound(seatRound, directory);
-  const reportDigest = report?.digest;
+  const reportDigest = issueReportOptionDigest(round.questions?.[0]?.options[0]?.label);
+  if (reportDigest && (!round.source.conversationId
+    || !issueReportWasShown(reportDigest, round.source.conversationId, directory))) {
+    throw new PrototypeError("the report has no proved preview in this project", 403);
+  }
+  const report = reportDigest ? reportPreviewForRound(seatRound, directory) : null;
   if ((!reportDigest && isLegatusProject(project)) || operatorOnlySeatQuestions(round, !!reportDigest))
     throw new PrototypeError("Legatus cannot read this form", 403);
-  if (report && (!report.project || canonicalProject(report.project) !== project
-    || !round.source.conversationId || !issueReportWasShown(report.digest, round.source.conversationId, directory))) {
+  if (report && (!report.project || canonicalProject(report.project) !== project)) {
     throw new PrototypeError("the report has no proved preview in this project", 403);
   }
   if (!round.decision || reportDigest) {

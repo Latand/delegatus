@@ -35,6 +35,12 @@ test("known names use the shared detectors and include matched text", () => {
   expect(scrubIssueReport({ title: "A failure", body: "Person Bee observed it." }, { accounts: [], people: ["Person Bee"], local: [], projects: [] })).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person", span: { start: 0, end: 10, text: "Person Bee" } })]));
 });
 
+test("report scrub uses the same compatibility normalization for team names", () => {
+  const findings = scrubIssueReport({ title: "A failure", body: "Ｐｅｒｓｏｎ Bee observed it." },
+    { accounts: [], people: [], teamNames: ["Person Bee"], local: [], projects: [] });
+  expect(findings).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person", where: "body" })]));
+});
+
 test("a clean result carries no privacy verdict", () => {
   // A reader must still judge this identifying attribution themselves.
   expect(scrubIssueReport({ title: "A failure", body: "An unfamiliar person observed the failure." })).toEqual([]);

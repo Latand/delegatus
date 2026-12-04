@@ -293,6 +293,7 @@ export function telegramState(store: TeamStore, challenge: Challenge, nowMs = Da
     const member = result.memberId ? store.member(result.memberId) : null;
     if (challenge.payload?.purpose === "link") return member ? { state: "linked", name: member.name } : { state: "expired" };
     if (member?.status === "active") return member.telegram?.userId === result.telegramUserId
+      && member.telegram?.linkedAt === result.linkGeneration
       ? { state: "confirmed", name: member.name } : { state: "expired" };
     return { state: "needs_approval", firstName: result.firstName ?? result.username, ownerName: store.owner()?.name ?? null };
   }
@@ -363,7 +364,8 @@ export function confirmTelegram(store: TeamStore, challenge: Challenge, codeInpu
     }
 
     const member = known && known.status === "active" ? known : null;
-    fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member?.id ?? null };
+    fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member?.id ?? null,
+      linkGeneration: member?.telegram?.linkedAt ?? null };
     if (!member) {
       /* An unknown person asked to join: the owner has an hour to answer. */
       fresh.expiresAt = new Date(nowMs + TELEGRAM_PENDING_TTL_MS).toISOString();
@@ -388,7 +390,8 @@ export function completeTelegram(store: TeamStore, challenge: Challenge, device:
       throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
     }
     const member = fresh.result.memberId ? store.member(fresh.result.memberId) : null;
-    if (!member || member.status !== "active" || member.telegram?.userId !== fresh.result.telegramUserId) {
+    if (!member || member.status !== "active" || member.telegram?.userId !== fresh.result.telegramUserId
+      || member.telegram?.linkedAt !== fresh.result.linkGeneration) {
       throw new TeamError("not_confirmed", "Telegram has not confirmed this sign-in", 409);
     }
     if (!store.consumeChallenge(fresh.id, new Date(nowMs).toISOString())) throw new TeamError("not_confirmed", "already signed in", 409);

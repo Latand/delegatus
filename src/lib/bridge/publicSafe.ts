@@ -176,7 +176,7 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   const normalizedStarts: number[] = [];
   const normalizedEnds: number[] = [];
   for (const part of text.matchAll(/(?:\P{M}\p{M}*|\p{M}+)/gu)) {
-    const value = part[0].normalize("NFC");
+    const value = part[0].normalize("NFKC");
     normalized.push(value);
     for (let i = 0; i < value.length; i++) {
       normalizedStarts.push(part.index!);
@@ -185,7 +185,7 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   }
   const canonicalText = normalized.join("");
   const scanCanonicalName = (name: string) => {
-    const matcher = wholeWord(name.normalize("NFC"));
+    const matcher = wholeWord(name.normalize("NFKC"));
     matcher.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = matcher.exec(canonicalText))) {
