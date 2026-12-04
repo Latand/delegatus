@@ -1446,7 +1446,7 @@ test.each([
       log: () => undefined, appendRecord: () => undefined,
       scheduleInterval: ((callback: () => void, ms: number) => { poll = callback; delay = ms; return { unref() {} } as never; }) as never,
       sweep: () => (pass = h.tick(clock)) });
-    await pass;
+    await pass; await new Promise(resolve => setTimeout(resolve, 0));
     expect(delay).toBe(policy.checkIntervalMs / 2);
     expect(h.readAlarm()).toBeUndefined();
     // The loss happens one millisecond after that poll completed.
