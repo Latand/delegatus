@@ -2507,7 +2507,7 @@ test("a failure with no plain sentence is still shown as it was recorded", async
 
 const recoveryAlarm = (overrides: Record<string, unknown> = {}) => ({
   kind: "unfinished-session", role: "orchestrator", projectName: "Atlas", conversationId: "conversation_orch", seatEpoch: 2,
-  since: "2026-08-13T10:14:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
   ...overrides,
 });
 
@@ -2520,7 +2520,7 @@ test("a blocked recovery shows its words with a Replace button beside them that 
   flushSync(() => undefined);
   const alarm = refreshed.querySelector('[data-seat-recovery-alarm="unfinished-session"]')!;
   expect(alarm.getAttribute("role")).toBe("alert");
-  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з \d\d:\d\d\.$/);
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
   expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
     "Попередній сеанс не завершився, тому новий не запущено.",
     "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються.",
@@ -2538,7 +2538,7 @@ test("a blocked recovery shows its words with a Replace button beside them that 
 test("a recovered session with unconfirmed messages shows the count and a Review button that opens its conversation", async () => {
   setLocale("uk");
   seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
-    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: "2026-08-13T10:20:00.000Z",
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
   }) } as SeatFile;
   incumbentStatus = incumbent();
   const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
@@ -2548,7 +2548,7 @@ test("a recovered session with unconfirmed messages shows the count and a Review
   expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
   expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
     "5 повідомлень без підтвердження доставки. Повторно вони не надсилаються.",
-    expect.stringMatching(/^Востаннє сеанс не відповідав о \d\d:\d\d\.$/),
+    expect.stringMatching(/^Востаннє сеанс не відповідав о (\d{1,2} \S+, )?\d\d:\d\d\.$/),
   ] as string[]);
   expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
   const review = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!;

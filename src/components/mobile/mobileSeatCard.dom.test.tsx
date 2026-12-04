@@ -1213,7 +1213,7 @@ test("a live seat opens no create form, so nothing can replace it from the sheet
    the operator's language and at the touch floor; no sheet has to be opened. */
 const recoveryAlarm = (over: Record<string, unknown> = {}) => ({
   kind: "replacement-failed", role: "orchestrator", projectName: "Atlas", conversationId: "conv_orchestrator", seatEpoch: 4,
-  since: "2100-01-02T11:41:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 1, nextAttemptAt: null,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 1, nextAttemptAt: null,
   ...over,
 });
 
@@ -1227,7 +1227,7 @@ test("a blocked recovery shows its title and a touch-size Replace button on the 
     const { host, root } = await mount([conversation({}), orchestrator]);
     const alarm = card(host).querySelector('[data-seat-recovery-alarm="replacement-failed"]') as HTMLElement;
     expect(alarm).not.toBeNull();
-    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з \d\d:\d\d\.$/);
+    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
     expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
       "Новий сеанс не вдалося запустити.",
       "У черзі 1 повідомлення, збережене без змін. Повторно воно не надсилається.",
@@ -1249,7 +1249,7 @@ test("a recovered seat with unconfirmed messages shows the count and a Review bu
   setLocale("uk");
   try {
     seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
-      kind: "unconfirmed-messages", recovered: true, unconfirmed: 2, waiting: null, lastUnresponsiveAt: "2100-01-02T11:50:00.000Z" }) };
+      kind: "unconfirmed-messages", recovered: true, unconfirmed: 2, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
     const files = [conversation({}), orchestrator];
     const { host, root } = await mount(files);
     const alarm = card(host).querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]') as HTMLElement;

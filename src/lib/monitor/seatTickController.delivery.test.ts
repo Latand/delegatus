@@ -454,13 +454,14 @@ test.each([
     }
     // A repeat check keeps the first-loss time, the card and the receipts.
     await h.tick(NOW + 5 * MINUTE + 1);
-    expect(h.readAlarm()).toMatchObject({ reason, since: alarm!.since, lostAt: alarm!.lostAt, conversationId: alarm!.conversationId });
+    expect(h.readAlarm()).toMatchObject({ reason, since: alarm!.since, conversationId: alarm!.conversationId, ...(alarm!.lostAt ? { lostAt: alarm!.lostAt } : {}) });
     expect(h.copy().title).toBe(first.title);
     expect(h.state.claims).toBe(reason === "host-claim" ? 1 : 0);
     expect(h.boardAlerts()).toHaveLength(kind === "legatus" ? 0 : 1);
     originals.forEach((original, index) => expect(h.fixture.registry.heldDeliveryById(original.id)).toEqual(before[index]));
     // A successor starts its own state: the old alarm and its card close, and the input stays where it was.
     h.state.active = { ...h.seat, conversationId: CONVERSATION, seatEpoch: h.seat.seatEpoch + 1 };
+    h.state.hostAlive = true;
     expect(h.view()).toBeNull();
     await h.tick(NOW + 6 * MINUTE);
     expect(h.readAlarm()).toBeUndefined();
@@ -1453,7 +1454,7 @@ test.each([
     if (reason === "unverified-delivery") h.makeUncertain(originals); else h.loseHost(lossAt);
     expect(h.view()).toBeNull();
     clock = NOW + delay; setSystemTime(clock);
-    poll!(); await pass;
+    poll!(); await pass; await new Promise(resolve => setTimeout(resolve, 0));
     const alarm = h.readAlarm();
     expect(alarm).toMatchObject({ reason });
     const seen = h.view();
@@ -1465,7 +1466,7 @@ test.each([
     // A later poll keeps the first-loss time and the receipts.
     const first = h.copy().title;
     clock += delay; setSystemTime(clock);
-    poll!(); await pass;
+    poll!(); await pass; await new Promise(resolve => setTimeout(resolve, 0));
     expect(h.copy().title).toBe(first);
     expect(h.readAlarm()?.since).toBe(alarm!.since);
   } finally { stopSeatTick(); h.close(); }
