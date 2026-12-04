@@ -8,6 +8,9 @@ import { workerReading } from "@/lib/operator/workerLimitView";
 import { defaultSeatTickSettings, readSeatTickSettingsFile } from "@/lib/monitor/seatTickSettings";
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer, type SeatTickSettingsAnswerPorts } from "@/lib/monitor/seatTickSettingsAnswer";
 import { seatTickPolicy } from "@/lib/monitor/seatTick";
+import { peekSeatTickState } from "@/lib/monitor/seatTickState";
+import { seatHostRecoveryAlarmText } from "@/lib/monitor/seatHostRecovery";
+import { operatorLocale } from "@/lib/operator/settings";
 
 import { localLegatusProject } from "./legatusSeat";
 import { activeOrchestratorSeats, orchestratorSeatFor } from "./seats";
@@ -56,6 +59,7 @@ export interface LegatusSeatView {
   engine: string | null;
   model: string | null;
   designatedAt: string | null;
+  recoveryAlarm?: string;
 }
 
 export interface LegatusScreenRead {
@@ -87,6 +91,7 @@ export interface LegatusScreenSources {
   machineWorkers: () => { running: number; limit: number } | null;
   /** Opened once per request; the function it returns answers one project's tick summary. */
   ticks: () => (project: string) => SeatTickSettingsAnswer | null;
+  recoveryAlarm?: (seat: OrchestratorSeat) => string | null;
 }
 
 const GATEWAY_ACTOR = { kind: "gateway", conversationId: null, project: null, seatEpoch: null } as const;
@@ -126,6 +131,11 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
     return { running: reading.runningMachine, limit: reading.machine };
   },
   ticks: seatTickSummaries,
+  recoveryAlarm: seat => {
+    const alarm = peekSeatTickState(seat.project).hostRecoveryAlarm;
+    return alarm && alarm.conversationId === seat.conversationId && alarm.seatEpoch === seat.seatEpoch
+      ? seatHostRecoveryAlarmText(alarm, operatorLocale() === "en" ? "en" : "uk") : null;
+  },
 };
 
 function seatView(seat: OrchestratorSeat): LegatusSeatView {
@@ -183,9 +193,11 @@ export function legatusScreenRead(
     ...(row.stale ? { stale: true } : {}),
     ...(owner ? { url: urls.get(row.install) ?? null } : {}),
   })));
+  const active = held?.active;
+  const recoveryAlarm = owner && active ? safely(() => sources.recoveryAlarm?.(active) ?? null) : null;
   return {
     project,
-    seat: held?.active ? seatView(held.active) : null,
+    seat: active ? { ...seatView(active), ...(recoveryAlarm ? { recoveryAlarm } : {}) } : null,
     owner,
     pending: Boolean(held?.pending),
     /* The machine's count is the owner's; a member reads only their projects' cards. */

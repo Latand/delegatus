@@ -11,6 +11,9 @@ import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accoun
 import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuota } from "./seatQuotaRecovery";
 import { writeSeatTickSettings } from "./seatTickSettings";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { legatusScreenRead, productionLegatusScreenSources } from "@/lib/orchestrator/legatusScreen";
+import { statePath } from "@/lib/configDir";
+import { loadTasks } from "@/lib/tasks/store";
 import { selfFile } from "@/lib/links/self";
 import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeResponse } from "./seatWakeResponse";
 import { AgentRegistry } from "@/lib/agent/registry";
@@ -318,7 +321,7 @@ test("an orphan reap admits a host-only retry without replaying uncertain delive
     inputs.push(fixture.registry.holdDelivery(conversationId as never, "pending fixture input", "orphan-input-pending").id);
     const before = inputs.map(id => fixture.registry.heldDeliveryById(id));
     expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
-    expect((await tick(NOW + 20 * MINUTE))?.detail).toContain("held by 2 unverified delivery outcomes");
+    expect((await tick(NOW + 20 * MINUTE))?.detail).toContain("orphan reap lacks verified retirement evidence");
     expect(fixture.row().hostRecovery?.incoming?.dispatchPhase).toBeUndefined();
     expect(revivalCalls).toBe(0);
 
@@ -341,6 +344,91 @@ test("an orphan reap admits a host-only retry without replaying uncertain delive
     expect(inputs.map(id => fixture.registry.heldDeliveryById(id))).toEqual(before);
     expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
   } finally { journal.close(); fixture.registry.close(); setSystemTime(); }
+});
+
+test.each([
+  ["legatus", "orphan-retirement"], ["legatus", "host-claim"], ["legatus", "unverified-delivery"],
+  ["project", "orphan-retirement"], ["project", "host-claim"], ["project", "unverified-delivery"],
+] as const)("%s alerts on %s at the next check and retains the original inputs", async (kind, reason) => {
+  setSystemTime(NOW);
+  const fixture = childFixture("host-recovery-alarm");
+  const { journal, sessionId } = hostedSeat(fixture);
+  const previousStateFile = process.env.LLV_SEAT_TICK_STATE_FILE;
+  process.env.LLV_SEAT_TICK_STATE_FILE = fixture.stateFile;
+  const project = kind === "legatus" ? "legatus:fixture-install" : fixture.project;
+  const seat = { ...fixture.seat, project, designatedAt: new Date(NOW - MINUTE).toISOString() };
+  const key = { engine: "claude" as const, sessionId };
+  let active = seat;
+  let claims = 0;
+  const native = { pid: 2_000_000_001, startIdentity: "fixture-retired-root", bootEpoch: "fixture-boot" };
+  const readAlarm = () => readSeatTickState(project, fixture.stateFile).hostRecoveryAlarm;
+  const boardAlerts = () => loadTasks(statePath("tasks.json")).filter(task =>
+    task.project === project && /monitor-ref: seat-(recovery-blocked|host-recovery-[a-f0-9]+)/.test(task.details ?? ""));
+  const screen = (owner: boolean) => legatusScreenRead(() => true, owner, {
+    ...productionLegatusScreenSources,
+    legatusProject: () => project, seatFor: () => ({ active: active as never, pending: null }),
+    seats: () => [], linked: () => ({ self: null, all: new Set(), links: [], labels: new Map() }),
+    capacityGauge: () => null, machineWorkers: () => null, peerUrls: () => new Map(),
+  }).seat?.recoveryAlarm;
+  const tick = async (now: number) => {
+    setSystemTime(now);
+    const hostAlive = active !== seat || reason === "unverified-delivery";
+    const rig = childRig(fixture, { now, seat: active, seatActivity: { conversationId: active.conversationId, verified: true,
+      host: { state: hostAlive ? "alive" : "gone", kind: "structured", pid: null },
+      turnState: "idle", reason: hostAlive ? "host_alive_turn_idle" : "host_gone_turn_settled",
+      ...(!hostAlive && reason === "orphan-retirement" ? { previousHostExit: { process: native,
+        stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL", at: new Date(NOW).toISOString() },
+        exit: { at: new Date(NOW).toISOString(), code: null, signal: "SIGKILL" } } } : {}),
+    } });
+    rig.deps.ensureCard = undefined;
+    rig.deps.sources!.reviveSeatHost = async request => {
+      request.admissionGuard?.();
+      expect(request.conversationId).toBe(seat.conversationId);
+      claims++;
+      throw new Error("structured resume host claim is unavailable");
+    };
+    rig.deps.seatRecovery = { rotate: async () => { throw new Error("no rotation without authority"); } };
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toEqual([]);
+  };
+  try {
+    if (reason !== "unverified-delivery")
+      fixture.registry.upsert({ ...fixture.registry.hostEntry(key)!, status: "dead", structuredHost: null, claimOwner: null });
+    const original = fixture.registry.holdDelivery(seat.conversationId as never, "Original fixture input", "original-fixture-input");
+    if (reason === "unverified-delivery")
+      fixture.registry.recordDeliveryOutcome(original.id, "failed", "fixture receipt unavailable", "unverified");
+    const before = fixture.registry.heldDeliveryById(original.id);
+    writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch,
+      lastWakeAt: new Date(NOW).toISOString(), lastProposalAt: new Date(NOW).toISOString() }, fixture.stateFile);
+    expect(readAlarm()).toBeUndefined();
+    await tick(NOW + 5 * MINUTE);
+    const alarm = readAlarm();
+    expect(alarm).toMatchObject({ reason, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch });
+    expect(Date.parse(alarm!.since) - NOW).toBeLessThanOrEqual(15 * MINUTE);
+    if (kind === "legatus") {
+      expect(screen(true)).toBeTruthy();
+      expect(screen(false)).toBeUndefined();
+      expect(boardAlerts()).toEqual([]);
+    } else {
+      expect(boardAlerts()).toHaveLength(1);
+      expect(boardAlerts()[0]!.status).toBe("inbox");
+    }
+    await tick(NOW + 5 * MINUTE + 1);
+    expect(readAlarm()).toEqual(alarm);
+    expect(claims).toBe(reason === "host-claim" ? 1 : 0);
+    expect(boardAlerts()).toHaveLength(kind === "legatus" ? 0 : 1);
+    expect(fixture.registry.heldDeliveryById(original.id)).toEqual(before);
+    active = { ...seat, conversationId: CONVERSATION, seatEpoch: seat.seatEpoch + 1 };
+    if (kind === "legatus") expect(screen(true)).toBeUndefined();
+    await tick(NOW + 6 * MINUTE);
+    expect(readAlarm()).toBeUndefined();
+    expect(boardAlerts().filter(task => task.status !== "done")).toEqual([]);
+    expect(fixture.registry.heldDeliveryById(original.id)).toEqual(before);
+  } finally {
+    if (previousStateFile === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previousStateFile;
+    journal.close(); fixture.registry.close(); setSystemTime();
+  }
 });
 
 test("a pending nudge rebinds to a verified idle successor after reconciling its original key", async () => {
@@ -634,6 +722,8 @@ test.each(["exhausted", "unknown", "available"])("%s quota recovery still accoun
 
 test.each([
   ["legatus", "claude", "rotate"],
+  ["legatus", "claude", "bound"],
+  ["legatus", "claude", "manual"],
   ["project", "claude", "rotate"],
   ["project", "codex", "rotate"],
   ["project", "claude", "manual"],
@@ -668,7 +758,8 @@ test.each([
       return account.id;
     };
     const [main, best, alternate, reserve, outside, aged] = ["fixture-a", "fixture-b", "fixture-c", "fixture-d", "fixture-e", "fixture-f"].map(make);
-    if (kind === "project") {
+    const bound = kind === "project" || scenario === "bound";
+    if (bound) {
       for (const id of scenario === "wait" ? [main!, aged!] : [main!, best!, alternate!, reserve!, aged!]) {
         expect(bindAccountToProject(engine, id, project, () => iso(), id === reserve).ok).toBe(true);
       }
@@ -681,7 +772,7 @@ test.each([
     });
     registry.recordQuotaObservations([
       sample(main!, 100, 25), sample(best!, 15, 85), sample(alternate!, 40, 10),
-      sample(reserve!, kind === "project" ? 0 : 100, 10), sample(outside!, kind === "project" ? 0 : 100, 10),
+      sample(reserve!, bound ? 0 : 100, 10), sample(outside!, bound ? 0 : 100, 10),
       sample(aged!, 0, 0, NOW - 10 * MINUTE),
     ]);
     const register = (artifact: string, accountId: string, state: "idle" | "terminal") => {
@@ -799,7 +890,7 @@ test.each([
     expect(active.seatEpoch).toBe(sourceEpoch + 1);
     expect(active.predecessorConversationId).toBe(incumbent);
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
-    if (scenario === "rotate") expect(launches[0]?.prompt).toContain(original.command.operationId);
+    if (scenario === "rotate" || scenario === "bound") expect(launches[0]?.prompt).toContain(original.command.operationId);
     expect(readSeatQuotaObligation(project)?.state).toBe("cancelled");
     const redirected: string[] = [];
     const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;

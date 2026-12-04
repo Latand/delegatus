@@ -48,6 +48,43 @@ export interface SeatHostRecovery {
   confirmedAt?: string;
 }
 
+const recoveryAlarmReasons = {
+  "orphan-retirement": {
+    en: "Seat recovery needs attention. The previous host's process tree has no verified exit.",
+    uk: "Відновлення сіта потребує уваги. Завершення дерева процесів попереднього хоста не підтверджено.",
+  },
+  "host-claim": {
+    en: "Seat recovery needs attention. The tick could not claim or start a replacement host.",
+    uk: "Відновлення сіта потребує уваги. Тіку не вдалося отримати право на запуск або запустити новий хост.",
+  },
+  "unverified-delivery": {
+    en: "Seat recovery needs attention. Unconfirmed deliveries remain fenced under their original keys.",
+    uk: "Відновлення сіта потребує уваги. Непідтверджені доставки залишаються заблокованими під початковими ключами.",
+  },
+} as const;
+
+export interface SeatHostRecoveryAlarm {
+  conversationId: string;
+  seatEpoch: number;
+  since: string;
+  reason: keyof typeof recoveryAlarmReasons;
+  card?: "owed" | "open";
+}
+
+export function normalizeSeatHostRecoveryAlarm(value: unknown): SeatHostRecoveryAlarm | undefined {
+  if (!value || typeof value !== "object") return;
+  const row = value as SeatHostRecoveryAlarm;
+  if (typeof row.conversationId !== "string" || !Number.isSafeInteger(row.seatEpoch)
+    || typeof row.since !== "string" || !Number.isFinite(Date.parse(row.since))
+    || typeof row.reason !== "string" || !Object.hasOwn(recoveryAlarmReasons, row.reason)) return;
+  return { conversationId: row.conversationId, seatEpoch: row.seatEpoch, since: row.since, reason: row.reason,
+    ...(row.card === "owed" || row.card === "open" ? { card: row.card } : {}) };
+}
+
+export function seatHostRecoveryAlarmText(alarm: SeatHostRecoveryAlarm, locale: "uk" | "en"): string {
+  return recoveryAlarmReasons[alarm.reason][locale];
+}
+
 export interface SeatHostRecoveryPorts {
   rotate?: typeof executeOrchestratorRotation;
   client?: import("@/lib/runtime/client").RuntimeHostClient | null;

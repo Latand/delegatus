@@ -48,7 +48,18 @@ with a verified settled turn and a matching retired signal domain can admit a
 host-only restart while earlier delivery outcomes remain unverified. A pending
 nudge that may already have reached its host keeps
 custody. The host-only retry uses the normal recovery backoff and must acquire
-the existing writer fence. It neither settles nor replays an earlier delivery.
+the existing writer fence. Earlier deliveries keep their original receipts
+and keys. If the matching retirement proof is missing, the check withholds
+incoming recovery and automatic wake delivery for that seat.
+
+The first check that observes missing retirement proof, a failed host revival
+or an unconfirmed delivery records an operator alarm for the designated epoch.
+This runs at the normal five-minute check cadence, including before the
+failure-streak threshold can admit an incoming recovery attempt. Project
+boards reuse one open card, or the existing failed revival card. Legatus has
+no board, so its owner sees the standing alarm above the seat on desktop and
+phone. The next check reconciles changes to the blocker. A replacement epoch
+has its own alarm state.
 
 Intent is persisted before delivery. Lost acknowledgements replay the same
 delivery key, using the existing registry and runtime-journal receipts. Unknown
