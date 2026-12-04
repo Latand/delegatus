@@ -8,6 +8,7 @@ import { DecisionQuestions, selectPrototypeAnswer } from "@/components/prototype
 import { fireTasksChanged, TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { LegatusDecisionRow } from "@/lib/prototypeReview/legatusDecisions";
+import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionsRead, PrototypeAnswer, PrototypeQuestion } from "@/lib/prototypeReview/types";
 
 import { AuthorBadge } from "./AuthorBadge";
@@ -33,8 +34,19 @@ export const ANSWERED_PAGE = 50;
 type Row = LegatusDecisionRow;
 type Page = { decisions: Row[]; nextBefore: string | null };
 type Load = { state: "loading" } | { state: "failed" } | { state: "owner-only" } | { state: "ready"; rows: Row[]; nextBefore: string | null };
-type RowNote = { kind: "owner-only" | "mine-failed" | "change-unavailable" | "change-in-chat" } | { kind: "change-failed"; error: string };
-type Amend = { reviewId: string; state: "opening" } | { reviewId: string; state: "open" | "saving"; project: string; questions: PrototypeQuestion[]; answers: PrototypeAnswer[] };
+type RowNote = { kind: "owner-only" | "mine-failed" | "change-unavailable" | "change-in-chat" | "change-read-failed" } | { kind: "change-failed"; error: string };
+type Amend = { reviewId: string; state: "opening" } | { reviewId: string; state: "open" | "saving"; project: string; questions: PrototypeQuestion[]; answers: PrototypeAnswer[]; comment: string };
+
+/** Whether the answers and the shared comment would pass the server's own check: «Other» needs the comment. */
+function savable(questions: readonly PrototypeQuestion[], answers: readonly PrototypeAnswer[], comment: string): boolean {
+  try { normalizePrototypeAnswers(questions, answers, comment); return true; } catch { return false; }
+}
+
+/** The row's current choice after the operator's own change, drawn as the read draws one. */
+function currentOf(questions: readonly PrototypeQuestion[], answers: readonly PrototypeAnswer[], at: string): NonNullable<Row["current"]> {
+  return { author: "operator", at, chosen: questions.map(question => ({ questionId: question.id,
+    labels: (answers.find(answer => answer.questionId === question.id)?.options ?? []).flatMap(index => question.options[index]?.label ?? []) })) };
+}
 
 const QUIET = "inline-flex h-6 shrink-0 items-center rounded-control px-1 text-label font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:px-2";
 const SECONDARY = "inline-flex h-9 shrink-0 items-center justify-center rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11";
@@ -72,12 +84,14 @@ async function readPage(before?: string): Promise<Page | "owner-only"> {
   return await response.json() as Page;
 }
 
-export function AnsweredForYou({ touch = false, chat = null, initial }: {
+export function AnsweredForYou({ touch = false, chat = null, initial, clock = Date.now }: {
   touch?: boolean;
   /** Legatus's conversation, where a change that cannot be made here goes as a draft. */
   chat?: string | null;
   /** A known first page, drawn without a read (the evidence drivers pass one). */
   initial?: Page;
+  /** The list's clock, for «today» and for the moment of a change (fixed in tests). */
+  clock?: () => number;
 }) {
   const { t, locale } = useLocale();
   const origin = useDecisionOrigin();
@@ -156,7 +170,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
   /* A form that cannot open here goes to Legatus's chat as a draft the operator finishes and sends. */
   const changeInChat = (row: Row) => {
     if (!chat) { note(row.reviewId, { kind: "change-unavailable" }); return; }
-    appendComposerDraft(chat, t("decisions.answered.chatDraft", { subject: row.subject, project: origin?.projectName(row.project) ?? row.project, time: answeredWhen(row.at, locale) }));
+    appendComposerDraft(chat, t("decisions.answered.chatDraft", { subject: row.subject, project: origin?.projectName(row.project) ?? row.project, time: answeredWhen(row.at, locale, clock()) }));
     note(row.reviewId, { kind: "change-in-chat" });
   };
 
@@ -164,38 +178,51 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
     if (amend?.reviewId === row.reviewId) { setAmend(null); return; }
     note(row.reviewId, null);
     setAmend({ reviewId: row.reviewId, state: "opening" });
+    let body: OperatorDecisionsRead | null;
     try {
       const response = await fetch(decisionsUrl(row.project, row.reviewId), { cache: "no-store" });
-      const body = response.ok ? await response.json() as OperatorDecisionsRead : null;
-      const round = body?.round;
-      if (!round?.decision || !round.questions?.length || round.supersededBy || round.variants.length) {
-        setAmend(null);
-        changeInChat(row);
-        return;
-      }
-      const questions = round.questions;
-      const answers = questions.map(question => round.decision?.answers?.find(answer => answer.questionId === question.id) ?? { questionId: question.id, options: [] });
-      setAmend({ reviewId: row.reviewId, state: "open", project: body!.project ?? row.project, questions, answers });
+      if (!response.ok && response.status !== 404) throw new Error(String(response.status));
+      body = response.ok ? await response.json() as OperatorDecisionsRead : null;
     } catch {
+      /* A failed read proves nothing about the form: say so and let «Change» try again. */
+      setAmend(null);
+      note(row.reviewId, { kind: "change-read-failed" });
+      return;
+    }
+    const round = body?.round;
+    /* Only proof sends the change to the chat: no such round here, a later round retired it, or it is not a questionnaire. */
+    if (!round?.decision || !round.questions?.length || round.supersededBy || round.variants.length) {
       setAmend(null);
       changeInChat(row);
+      return;
     }
+    const questions = round.questions;
+    /* A reply's own words (Telegram) are not editable here; the options it took are. */
+    const answers = questions.map(question => {
+      const held = round.decision?.answers?.find(answer => answer.questionId === question.id);
+      if (!held) return { questionId: question.id, options: [] };
+      return { questionId: held.questionId, options: held.options, ...(held.other ? { other: true as const } : {}), ...(held.skipped ? { skipped: true as const } : {}) };
+    });
+    setAmend({ reviewId: row.reviewId, state: "open", project: body!.project ?? row.project, questions, answers, comment: round.decision.comment ?? "" });
   };
 
   const saveChange = async () => {
-    if (amend?.state !== "open") return;
+    if (amend?.state !== "open" || !savable(amend.questions, amend.answers, amend.comment)) return;
     const held = amend;
     setAmend({ ...held, state: "saving" });
     try {
       const response = await fetch("/api/projects/decisions", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project: held.project, reviewId: held.reviewId, chosen: [], comment: "", answers: held.answers }),
+        body: JSON.stringify({ project: held.project, reviewId: held.reviewId, chosen: [], comment: held.comment, answers: held.answers }),
       });
       if (!response.ok) {
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
         throw new Error(refusal?.error ?? String(response.status));
       }
       setAmend(null);
+      /* The row shows the change at once, wherever it sits: a refresh re-reads the first page only. */
+      const current = currentOf(held.questions, held.answers, new Date(clock()).toISOString());
+      setLoad(shown => shown.state !== "ready" ? shown : { ...shown, rows: shown.rows.map(entry => entry.reviewId === held.reviewId ? { ...entry, current } : entry) });
       fireTasksChanged();
       await refresh();
     } catch (failure) {
@@ -234,7 +261,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
               <li key={row.reviewId} data-answered-row={row.reviewId} className="flex flex-col gap-1 border-b border-border px-1 py-2.5 last:border-b-0">
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                   <AuthorBadge author="legatus" />
-                  <time dateTime={row.at} className="shrink-0 text-label tabular-nums text-muted">{answeredWhen(row.at, locale)}</time>
+                  <time dateTime={row.at} className="shrink-0 text-label tabular-nums text-muted">{answeredWhen(row.at, locale, clock())}</time>
                   <span data-answered-where="" className="min-w-0 flex-1 truncate text-label text-secondary" title={where}>{where}</span>
                   <button type="button" data-answered-why-toggle="" aria-expanded={whyOpen} aria-controls={whyId} className={QUIET}
                     onClick={() => setOpen(whyOpen ? null : row.reviewId)}>
@@ -250,7 +277,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
                   </p>
                   <span className="flex shrink-0 items-center gap-1">
                     {row.current ? null : row.mine
-                      ? <span data-answered-mine-saved="" className="text-label text-muted">{t("decisions.answered.mineSaved", { time: answeredWhen(row.mine.at, locale) })}</span>
+                      ? <span data-answered-mine-saved="" className="text-label text-muted">{t("decisions.answered.mineSaved", { time: answeredWhen(row.mine.at, locale, clock()) })}</span>
                       : <button type="button" data-answered-mine="" className={QUIET} disabled={pending === row.reviewId} onClick={() => void mine(row)}>{t("decisions.answered.mine")}</button>}
                     <button type="button" data-answered-change="" aria-expanded={!!editing} className={QUIET} disabled={editing?.state === "opening" || editing?.state === "saving"}
                       onClick={() => void change(row)}>{t("decisions.answered.change")}</button>
@@ -258,7 +285,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
                 </div>
                 {row.current ? (
                   <p data-answered-current={row.current.author} className="m-0 text-ui text-primary [overflow-wrap:anywhere]">
-                    {t(row.current.author === "operator" ? "decisions.answered.changed" : "decisions.answered.changedByMember", { time: answeredWhen(row.current.at, locale), labels: labels(t, row.current.chosen) })}
+                    {t(row.current.author === "operator" ? "decisions.answered.changed" : "decisions.answered.changedByMember", { time: answeredWhen(row.current.at, locale, clock()), labels: labels(t, row.current.chosen) })}
                   </p>
                 ) : null}
                 {rowNote ? (
@@ -268,18 +295,27 @@ export function AnsweredForYou({ touch = false, chat = null, initial }: {
                   </p>
                 ) : null}
                 {editing?.state === "opening" ? <p role="status" className="m-0 flex items-center gap-2 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.answered.changeOpening")}</p> : null}
-                {editing && editing.state !== "opening" ? (
-                  <div data-answered-amend="" className="mt-1 flex flex-col gap-2 rounded-surface border border-border bg-sunken/55 p-2">
-                    <DecisionQuestions questions={editing.questions} answers={editing.answers} open boxed={false}
-                      onSelect={(questionId, option) => setAmend(held => held?.state === "open" ? { ...held, answers: selectPrototypeAnswer(held.questions, held.answers, questionId, option) } : held)} />
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      <button type="button" data-answered-amend-cancel="" className={SECONDARY} onClick={() => setAmend(null)}>{t("decisions.answered.changeCancel")}</button>
-                      <button type="button" data-answered-amend-save="" className={DECISION_PRIMARY_BUTTON} disabled={editing.state === "saving"} onClick={() => void saveChange()}>
-                        {editing.state === "saving" ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : null}{t("decisions.answered.changeSave")}
-                      </button>
+                {editing && editing.state !== "opening" ? (() => {
+                  const ready = savable(editing.questions, editing.answers, editing.comment);
+                  const other = editing.answers.some(answer => answer.other);
+                  return (
+                    <div data-answered-amend="" className="mt-1 flex flex-col gap-2 rounded-surface border border-border bg-sunken/55 p-2">
+                      <DecisionQuestions questions={editing.questions} answers={editing.answers} open={editing.state === "open"} boxed={false}
+                        onSelect={(questionId, option) => setAmend(held => held?.state === "open" ? { ...held, answers: selectPrototypeAnswer(held.questions, held.answers, questionId, option) } : held)} />
+                      <textarea rows={1} value={editing.comment} data-answered-amend-comment="" aria-label={t("proto.comment")} placeholder={t("proto.q.commentPlaceholder")}
+                        disabled={editing.state === "saving"}
+                        className="max-h-32 min-h-8 w-full resize-none rounded-control border border-border bg-canvas px-2.5 py-1 text-body text-primary outline-none placeholder:text-muted [field-sizing:content] focus:border-accent/60 [@media(pointer:coarse)]:min-h-10"
+                        onChange={event => { const comment = event.target.value; setAmend(held => held?.state === "open" ? { ...held, comment } : held); }} />
+                      {ready ? null : <p role="status" data-answered-amend-hint="" className="m-0 text-label text-muted">{t(other && !editing.comment.trim() ? "proto.q.otherNeedsComment" : "proto.q.answerAll")}</p>}
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button type="button" data-answered-amend-cancel="" className={SECONDARY} onClick={() => setAmend(null)}>{t("decisions.answered.changeCancel")}</button>
+                        <button type="button" data-answered-amend-save="" className={DECISION_PRIMARY_BUTTON} disabled={editing.state === "saving" || !ready} onClick={() => void saveChange()}>
+                          {editing.state === "saving" ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : null}{t("decisions.answered.changeSave")}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ) : null}
+                  );
+                })() : null}
               </li>
             );
           })}
@@ -306,4 +342,5 @@ const NOTE = {
   "mine-failed": "decisions.answered.mineFailed",
   "change-unavailable": "decisions.answered.changeUnavailable",
   "change-in-chat": "decisions.answered.changeInChat",
+  "change-read-failed": "decisions.answered.changeReadFailed",
 } as const;

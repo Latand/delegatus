@@ -70,6 +70,11 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
+/* The list's clock is fixed; the wall clock is moved onto a row's day in one case to show nothing reads it. */
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+const clock = () => NOW;
+const when = (at: string) => answeredWhen(at, "en", NOW);
+
 const origin = { projectName: (project: string) => project === "repo-alpha" ? "Alpha" : project };
 async function render(node: React.ReactNode): Promise<HTMLElement> {
   const host = document.createElement("div");
@@ -104,8 +109,14 @@ test("each row names Legatus, when, the project and card, the subject and the ch
     row(2, { taskId: null, taskTitle: undefined, rule: { id: "r_1", text: "Ship small changes on Fridays.", at: "2026-11-01T10:00:00.000Z", state: "archived" } }),
     row(1, { chosen: [{ questionId: "place", question: "Where?", labels: ["New window"], recommended: false }, { questionId: "scope", question: "Which?", labels: [], recommended: false }] }),
   ] };
-  const host = await render(<AnsweredForYou />);
-  await until(() => !!host.querySelector("[data-answered-list]"));
+  /* The wall clock on row 3's own day would draw its time alone; the list reads its own clock. */
+  const wall = Date.now;
+  Date.now = () => Date.parse(row(3).at) + 60_000;
+  let host!: HTMLElement;
+  try {
+    host = await render(<AnsweredForYou clock={clock} />);
+    await until(() => !!host.querySelector("[data-answered-list]"));
+  } finally { Date.now = wall; }
   expect([...host.querySelectorAll("[data-answered-row]")].map(entry => entry.getAttribute("data-answered-row"))).toEqual([id(3), id(2), id(1)]);
   for (const entry of host.querySelectorAll("[data-answered-row]")) {
     expect(entry.querySelector('[data-author-badge="legatus"]')).not.toBeNull();
@@ -114,7 +125,7 @@ test("each row names Legatus, when, the project and card, the subject and the ch
   }
   expect(text(rowOf(host, 3).querySelector("[data-answered-where]"))).toBe("Alpha › Card 3");
   expect(text(rowOf(host, 2).querySelector("[data-answered-where]"))).toBe("Alpha");
-  expect(text(rowOf(host, 3).querySelector("time"))).toBe(answeredWhen(row(3).at, "en"));
+  expect(text(rowOf(host, 3).querySelector("time"))).toBe(when(row(3).at));
   expect(text(rowOf(host, 3).querySelector("[data-answered-chosen]"))).toBe("Chosen after the deadline: Existing review");
   expect(text(rowOf(host, 1).querySelector("[data-answered-chosen]"))).toBe("Chosen: New window; Skipped");
 
@@ -141,7 +152,7 @@ test("the read's states: loading, a failure with Retry, the owner-only refusal a
   pages[""] = 503;
   const slow = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => { await held; return slow(input, init); }) as typeof fetch;
-  const host = await render(<AnsweredForYou />);
+  const host = await render(<AnsweredForYou clock={clock} />);
   expect(host.querySelector('[data-answered-state="loading"]')!.textContent).toBe("Reading Legatus's decisions…");
   release();
   await until(() => !!host.querySelector('[data-answered-state="failed"]'));
@@ -159,7 +170,7 @@ test("the read's states: loading, a failure with Retry, the owner-only refusal a
   root = null;
 
   pages[""] = 403;
-  const refused = await render(<AnsweredForYou />);
+  const refused = await render(<AnsweredForYou clock={clock} />);
   await until(() => !!refused.querySelector('[data-answered-state="owner-only"]'));
   expect(text(refused.querySelector('[data-answered-state="owner-only"]'))).toBe("Only the owner of this installation sees Legatus's decisions.");
   expect(refused.querySelector("[data-decision-answered-empty]")).toBeNull();
@@ -167,7 +178,7 @@ test("the read's states: loading, a failure with Retry, the owner-only refusal a
   root = null;
 
   pages[""] = { decisions: [], nextBefore: null };
-  const empty = await render(<AnsweredForYou />);
+  const empty = await render(<AnsweredForYou clock={clock} />);
   await until(() => !!empty.querySelector("[data-decision-answered-empty]"));
   expect(text(empty.querySelector("[data-decision-answered-empty]"))).toBe("Nobody has answered anything for you yet.");
 });
@@ -181,13 +192,13 @@ test("«It's mine» sends one POST with no body and shows whose it is; a refusal
     if (url === `/api/legatus/decisions/${id(1)}/mine`) return Response.json({ error: "no such Legatus decision" }, { status: 404 });
     return undefined;
   };
-  const host = await render(<AnsweredForYou />);
+  const host = await render(<AnsweredForYou clock={clock} />);
   await until(() => !!host.querySelector("[data-answered-list]"));
   await click(rowOf(host, 3).querySelector("[data-answered-mine]"));
   await until(() => !!rowOf(host, 3).querySelector("[data-answered-mine-saved]"));
   const posts = calls.filter(call => call.method === "POST");
   expect(posts).toEqual([{ url: `/api/legatus/decisions/${id(3)}/mine`, method: "POST", body: null }]);
-  expect(text(rowOf(host, 3).querySelector("[data-answered-mine-saved]"))).toBe(`Yours · ${answeredWhen("2026-11-30T08:15:00.000Z", "en")}`);
+  expect(text(rowOf(host, 3).querySelector("[data-answered-mine-saved]"))).toBe(`Yours · ${when("2026-11-30T08:15:00.000Z")}`);
   expect(rowOf(host, 3).querySelector("[data-answered-mine]")).toBeNull();
   /* The author stays Legatus. */
   expect(rowOf(host, 3).querySelector('[data-author-badge="legatus"]')).not.toBeNull();
@@ -207,10 +218,10 @@ test("«It's mine» sends one POST with no body and shows whose it is; a refusal
 
 test("a row the operator changed shows the current choice beside Legatus's and offers «Change» alone", async () => {
   pages[""] = { decisions: [row(1, { current: { author: "operator", at: "2026-11-12T10:00:00.000Z", chosen: [{ questionId: "place", labels: ["New window"] }] } })], nextBefore: null };
-  const host = await render(<AnsweredForYou />);
+  const host = await render(<AnsweredForYou clock={clock} />);
   await until(() => !!host.querySelector("[data-answered-list]"));
   expect(text(rowOf(host, 1).querySelector("[data-answered-chosen]"))).toBe("Chosen: Existing review");
-  expect(text(rowOf(host, 1).querySelector('[data-answered-current="operator"]'))).toBe(`You changed it · ${answeredWhen("2026-11-12T10:00:00.000Z", "en")}: New window`);
+  expect(text(rowOf(host, 1).querySelector('[data-answered-current="operator"]'))).toBe(`You changed it · ${when("2026-11-12T10:00:00.000Z")}: New window`);
   expect(rowOf(host, 1).querySelector("[data-answered-mine]")).toBeNull();
   expect(rowOf(host, 1).querySelector("[data-answered-change]")).not.toBeNull();
 });
@@ -234,7 +245,7 @@ test("«Change» opens the form under the row with the current answer and saves 
     }
     return undefined;
   };
-  const host = await render(<AnsweredForYou chat="legatus-chat" />);
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
   await until(() => !!host.querySelector("[data-answered-list]"));
   await click(rowOf(host, 1).querySelector("[data-answered-change]"));
   await until(() => !!rowOf(host, 1).querySelector("[data-answered-amend]"));
@@ -255,7 +266,7 @@ test("«Change» refused by the server keeps the form open with the reason", asy
     if (url === "/api/projects/decisions" && method === "POST") return Response.json({ error: "decision already delivered" }, { status: 409 });
     return undefined;
   };
-  const host = await render(<AnsweredForYou chat="legatus-chat" />);
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
   await until(() => !!host.querySelector("[data-answered-list]"));
   await click(rowOf(host, 1).querySelector("[data-answered-change]"));
   await until(() => !!rowOf(host, 1).querySelector("[data-answered-amend-save]"));
@@ -266,27 +277,143 @@ test("«Change» refused by the server keeps the form open with the reason", asy
 });
 
 test("a form that cannot open here becomes a draft in Legatus's chat, or says what still works when there is no chat", async () => {
-  pages[""] = { decisions: [row(2), row(1)], nextBefore: null };
+  pages[""] = { decisions: [row(3), row(2), row(1)], nextBefore: null };
   answer = (url) => {
+    if (url === `/api/projects/decisions?project=repo-alpha&review=${id(3)}`) return Response.json({ project: "repo-alpha", decisions: [], round: null });
     if (url === `/api/projects/decisions?project=repo-alpha&review=${id(2)}`) return Response.json({ project: "repo-alpha", decisions: [], round: round({ id: id(2), supersededBy: id(9) }) });
-    if (url === `/api/projects/decisions?project=repo-alpha&review=${id(1)}`) return Response.json({ error: "unavailable" }, { status: 500 });
+    if (url === `/api/projects/decisions?project=repo-alpha&review=${id(1)}`) return Response.json({ error: "no such project" }, { status: 404 });
     return undefined;
   };
-  const host = await render(<AnsweredForYou chat="legatus-chat" />);
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
   await until(() => !!host.querySelector("[data-answered-list]"));
+  const drafts = () => [...Array(sessionStorage.length).keys()].map(index => sessionStorage.getItem(sessionStorage.key(index)!) ?? "");
   await click(rowOf(host, 2).querySelector("[data-answered-change]"));
   await until(() => !!rowOf(host, 2).querySelector('[data-answered-note="change-in-chat"]'));
   expect(rowOf(host, 2).querySelector("[data-answered-amend]")).toBeNull();
-  const draft = [...Array(sessionStorage.length).keys()].map(index => sessionStorage.getItem(sessionStorage.key(index)!) ?? "");
-  expect(draft).toEqual([`Change Legatus's decision «Question 2» (Alpha, ${answeredWhen(row(2).at, "en")}): `]);
+  expect(drafts()).toEqual([`Change Legatus's decision «Question 2» (Alpha, ${when(row(2).at)}): `]);
+  for (const n of [3, 1]) {
+    sessionStorage.clear();
+    await click(rowOf(host, n).querySelector("[data-answered-change]"));
+    await until(() => !!rowOf(host, n).querySelector('[data-answered-note="change-in-chat"]'));
+    expect(drafts()).toEqual([`Change Legatus's decision «Question ${n}» (Alpha, ${when(row(n).at)}): `]);
+  }
   await act(async () => { root?.unmount(); });
   root = null;
 
   sessionStorage.clear();
-  const without = await render(<AnsweredForYou />);
+  answer = (url) => url.startsWith("/api/projects/decisions?") ? Response.json({ project: "repo-alpha", decisions: [], round: null }) : undefined;
+  const without = await render(<AnsweredForYou clock={clock} />);
   await until(() => !!without.querySelector("[data-answered-list]"));
   await click(rowOf(without, 1).querySelector("[data-answered-change]"));
   await until(() => !!rowOf(without, 1).querySelector('[data-answered-note="change-unavailable"]'));
   expect(text(rowOf(without, 1).querySelector("[data-answered-note]"))).toContain("«It's mine» still works.");
   expect(sessionStorage.length).toBe(0);
+});
+
+test("a failed read of the form is said on the row and «Change» tries again; nothing goes to the chat", async () => {
+  pages[""] = { decisions: [row(1)], nextBefore: null };
+  let failure: "server" | "network" | null = "server";
+  answer = (url) => {
+    if (!url.startsWith("/api/projects/decisions?")) return undefined;
+    if (failure === "server") return Response.json({ error: "unavailable" }, { status: 500 });
+    if (failure === "network") throw new TypeError("network down");
+    return Response.json({ project: "repo-alpha", decisions: [], round: round() });
+  };
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
+  await until(() => !!host.querySelector("[data-answered-list]"));
+  for (const kind of ["server", "network"] as const) {
+    failure = kind;
+    await click(rowOf(host, 1).querySelector("[data-answered-change]"));
+    await until(() => !!rowOf(host, 1).querySelector('[data-answered-note="change-read-failed"]'));
+    expect(text(rowOf(host, 1).querySelector("[data-answered-note]"))).toBe("Could not open the form. Press «Change» to try again.");
+    expect(rowOf(host, 1).querySelector("[data-answered-amend]")).toBeNull();
+    expect(rowOf(host, 1).querySelector<HTMLButtonElement>("[data-answered-change]")!.disabled).toBe(false);
+    expect(sessionStorage.length).toBe(0);
+  }
+  failure = null;
+  await click(rowOf(host, 1).querySelector("[data-answered-change]"));
+  await until(() => !!rowOf(host, 1).querySelector("[data-answered-amend]"));
+  expect(rowOf(host, 1).querySelector("[data-answered-note]")).toBeNull();
+});
+
+/** What the operator typed into the change's comment, through the field's own change handler (happy-dom's textarea does not feed React's value tracker). */
+async function typeComment(scope: Element, value: string) {
+  const field = scope.querySelector<HTMLTextAreaElement>("[data-answered-amend-comment]")!;
+  const props = (field as unknown as Record<string, { onChange: (event: { target: { value: string } }) => void }>)[Object.keys(field).find((key) => key.startsWith("__reactProps$"))!]!;
+  await act(async () => { props.onChange({ target: { value } }); });
+}
+
+test("«Other» in «Change» keeps Save off until the comment is written, and the POST carries that comment", async () => {
+  pages[""] = { decisions: [row(1)], nextBefore: null };
+  const questions = [{ id: "place", text: "Where should this live?", other: true, options: [{ label: "Existing review", recommended: true }, { label: "New window" }] }];
+  answer = (url, method) => {
+    if (url.startsWith("/api/projects/decisions?")) return Response.json({ project: "repo-alpha", decisions: [], round: round({ questions }) });
+    if (url === "/api/projects/decisions" && method === "POST") return Response.json({ project: "repo-alpha", decisions: [] });
+    return undefined;
+  };
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
+  await until(() => !!host.querySelector("[data-answered-list]"));
+  await click(rowOf(host, 1).querySelector("[data-answered-change]"));
+  await until(() => !!rowOf(host, 1).querySelector("[data-answered-amend]"));
+  const save = () => rowOf(host, 1).querySelector<HTMLButtonElement>("[data-answered-amend-save]")!;
+  expect(save().disabled).toBe(false);
+  await click(rowOf(host, 1).querySelector('[data-prototype-other="place"]'));
+  expect(save().disabled).toBe(true);
+  expect(text(rowOf(host, 1).querySelector("[data-answered-amend-hint]"))).toBe("Write your answer in the field below");
+  await click(save());
+  expect(calls.filter(call => call.method === "POST")).toEqual([]);
+  await typeComment(rowOf(host, 1), "In the release notes");
+  expect(save().disabled).toBe(false);
+  expect(rowOf(host, 1).querySelector("[data-answered-amend-hint]")).toBeNull();
+  await click(save());
+  await until(() => !rowOf(host, 1).querySelector("[data-answered-amend]"));
+  expect(calls.filter(call => call.method === "POST").map(call => call.body)).toEqual([
+    { project: "repo-alpha", reviewId: id(1), chosen: [], comment: "In the release notes", answers: [{ questionId: "place", options: [], other: true }] },
+  ]);
+});
+
+test("an earlier comment comes back in «Change» and survives an unrelated change", async () => {
+  pages[""] = { decisions: [row(1)], nextBefore: null };
+  const decision = { chosen: [], comment: "Keep the old one for now", at: "2026-11-12T10:00:00.000Z", answers: [{ questionId: "place", options: [0] }], delivery: { state: "sent", retryable: false }, decidedBy: { kind: "member" } };
+  answer = (url, method) => {
+    if (url.startsWith("/api/projects/decisions?")) return Response.json({ project: "repo-alpha", decisions: [], round: round({ decision }) });
+    if (url === "/api/projects/decisions" && method === "POST") return Response.json({ project: "repo-alpha", decisions: [] });
+    return undefined;
+  };
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
+  await until(() => !!host.querySelector("[data-answered-list]"));
+  await click(rowOf(host, 1).querySelector("[data-answered-change]"));
+  await until(() => !!rowOf(host, 1).querySelector("[data-answered-amend]"));
+  expect(rowOf(host, 1).querySelector<HTMLTextAreaElement>("[data-answered-amend-comment]")!.value).toBe("Keep the old one for now");
+  await click(rowOf(host, 1).querySelector('[data-prototype-option="place:1"]'));
+  await click(rowOf(host, 1).querySelector("[data-answered-amend-save]"));
+  await until(() => !rowOf(host, 1).querySelector("[data-answered-amend]"));
+  expect(calls.find(call => call.method === "POST")!.body).toEqual({ project: "repo-alpha", reviewId: id(1), chosen: [], comment: "Keep the old one for now", answers: [{ questionId: "place", options: [1] }] });
+});
+
+test("«Change» on a row past the first page shows the change at once and takes «It's mine» away", async () => {
+  const cursor = `${row(5).at}/${id(5)}`;
+  pages[""] = { decisions: [row(5)], nextBefore: cursor };
+  pages[cursor] = { decisions: [row(4)], nextBefore: null };
+  answer = (url, method) => {
+    if (url === `/api/projects/decisions?project=repo-alpha&review=${id(4)}`) return Response.json({ project: "repo-alpha", decisions: [], round: round({ id: id(4) }) });
+    if (url === "/api/projects/decisions" && method === "POST") return Response.json({ project: "repo-alpha", decisions: [] });
+    return undefined;
+  };
+  const host = await render(<AnsweredForYou chat="legatus-chat" clock={clock} />);
+  await until(() => !!host.querySelector("[data-answered-list]"));
+  await click(host.querySelector("[data-answered-older]"));
+  await until(() => !!rowOf(host, 4));
+  expect(rowOf(host, 4).querySelector("[data-answered-mine]")).not.toBeNull();
+  await click(rowOf(host, 4).querySelector("[data-answered-change]"));
+  await until(() => !!rowOf(host, 4).querySelector("[data-answered-amend]"));
+  await click(rowOf(host, 4).querySelector('[data-prototype-option="place:1"]'));
+  await click(rowOf(host, 4).querySelector("[data-answered-amend-save]"));
+  await until(() => !rowOf(host, 4).querySelector("[data-answered-amend]"));
+  /* The first page was read again and row 4 is still under it, now with the operator's choice. */
+  await until(() => calls.filter(call => call.url === "/api/legatus/decisions?limit=50").length >= 2);
+  expect([...host.querySelectorAll("[data-answered-row]")].map(entry => entry.getAttribute("data-answered-row"))).toEqual([id(5), id(4)]);
+  expect(text(rowOf(host, 4).querySelector('[data-answered-current="operator"]'))).toBe(`You changed it · ${when(new Date(NOW).toISOString())}: New window`);
+  expect(rowOf(host, 4).querySelector("[data-answered-mine]")).toBeNull();
+  expect(rowOf(host, 5).querySelector("[data-answered-mine]")).not.toBeNull();
 });

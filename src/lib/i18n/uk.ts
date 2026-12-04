@@ -2531,6 +2531,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "decisions.answered.changeCancel": "Скасувати",
   "decisions.answered.changeFailed": "Зміну не збережено: {error}",
   "decisions.answered.changeInChat": "Ця форма тут більше не відкривається. Чернетка чекає в чаті Легата: допишіть і надішліть.",
+  "decisions.answered.changeReadFailed": "Не вдалося відкрити форму. Натисніть «Змінити», щоб спробувати ще раз.",
   "decisions.answered.changeUnavailable": "Ця форма тут більше не відкривається, а Легат не запущений, щоб прийняти повідомлення. «Це моє» досі працює.",
   "decisions.answered.chatDraft": "Зміни рішення Легата «{subject}» ({project}, {time}): ",
   "decisions.answered.older": "Показати старіші",

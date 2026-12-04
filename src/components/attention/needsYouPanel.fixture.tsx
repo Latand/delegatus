@@ -859,10 +859,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const subject = say("Коли вмикати новий шлюз?", "When should the new gateway go live?");
     return json({ project, decisions: [], round: url.searchParams.get("review") !== answeredId(6) ? null : {
       id: answeredId(6), taskId: "task-answered-6", project, title: subject, variants: [], createdAt: iso(70 * MIN), source: { conversationId: "conversation_legatus" },
-      questions: [{ id: "q", text: subject, options: [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }] }],
+      questions: [{ id: "q", text: subject, other: true, options: [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }] }],
       decision: { chosen: [], comment: "", at: iso(12 * MIN), answers: [{ questionId: "q", options: [0] }], delivery: { state: "sent", retryable: false } },
     } });
   }
+  /* «Save change» there is accepted as the server accepts the operator's revision. */
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") return json({ project: LEGATUS_KEY, decisions: [] });
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
     return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")) });

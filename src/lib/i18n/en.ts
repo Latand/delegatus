@@ -2571,6 +2571,7 @@ export const en = {
   "decisions.answered.changeCancel": "Cancel",
   "decisions.answered.changeFailed": "The change was not saved: {error}",
   "decisions.answered.changeInChat": "This form cannot open here any more. A draft is waiting in Legatus's chat: finish it and send.",
+  "decisions.answered.changeReadFailed": "Could not open the form. Press «Change» to try again.",
   "decisions.answered.changeUnavailable": "This form cannot open here any more, and Legatus is not running to take a message. «It's mine» still works.",
   "decisions.answered.chatDraft": "Change Legatus's decision «{subject}» ({project}, {time}): ",
   "decisions.answered.older": "Show older",
