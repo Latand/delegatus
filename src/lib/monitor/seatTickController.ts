@@ -26,6 +26,7 @@ import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/li
 import type { SeatCommandResult } from "@/lib/orchestrator/seatCommand";
 import { recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRevivalBackoffMs, hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS, type SeatHostRecovery, type SeatHostRecoveryPorts } from "./seatHostRecovery";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
 import { openSeatAuthIncident } from "./seatAuthIncident";
 import { curationForSweep, productionCurationController, type CurationController } from "@/lib/memory/curation/run";
@@ -1913,8 +1914,21 @@ async function check(
       live = row?.host?.state === "alive";
       if (row) detail = `${row.host?.state ?? "unknown"}/${row.reason}`;
       if (deadHost) {
-        stop = (row?.hostExit ?? row?.previousHostExit)?.stop?.path ?? null;
-        if (stop === ORPHANED_HOST_REAP) deadHost = row?.verified === true && row.reason === "host_gone_turn_settled";
+        const exit = row?.hostExit ?? row?.previousHostExit;
+        stop = exit?.stop?.path ?? null;
+        if (stop === ORPHANED_HOST_REAP) {
+          // A stop receipt by itself only proves the native root exited. The
+          // reaper records domain retirement after checking the namespace init.
+          deadHost = false;
+          const registry = sources.registry();
+          const conversation = registry.conversation(seat.conversationId as never);
+          const generation = conversation?.generations.at(-1);
+          const domain = generation && conversation ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id })
+            ?.structuredHost?.signalDomain : undefined;
+          deadHost = row?.verified === true && row.reason === "host_gone_turn_settled" && domain?.retired === true
+            && !!exit?.process.bootEpoch && sameRecordedProcessIdentity(domain.native, exit.process);
+          if (!deadHost) detail = "orphan reap lacks verified retirement evidence for this host";
+        }
       }
     } catch { detail = "host evidence unreadable"; }
     const current = () => {

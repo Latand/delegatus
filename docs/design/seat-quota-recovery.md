@@ -43,9 +43,10 @@ and competing replacements. The successor's mandate points to the delivered
 request, and undelivered input follows the seat channel. When there is no
 eligible replacement, the original provider wait stays in effect.
 
-Incoming delivery recovery has its own receipts and host proofs. A verified
-orphan reap can admit a host-only restart even while earlier delivery outcomes
-remain unverified. A pending nudge that may already have reached its host keeps
+Incoming delivery recovery has its own receipts and host proofs. An orphan reap
+with a verified settled turn and a matching retired signal domain can admit a
+host-only restart while earlier delivery outcomes remain unverified. A pending
+nudge that may already have reached its host keeps
 custody. The host-only retry uses the normal recovery backoff and must acquire
 the existing writer fence. It neither settles nor replays an earlier delivery.
 

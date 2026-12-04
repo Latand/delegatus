@@ -277,17 +277,16 @@ test("an orphan reap admits a host-only retry without replaying uncertain delive
   const key = { engine: "claude" as const, sessionId };
   const { conversationId, path: seatPath } = fixture.seat;
   const entry = fixture.registry.hostEntry(key)!;
-  let verifiedExit = false;
+  const native = { pid: 2_000_000_001, startIdentity: "reaped-seat-host", bootEpoch: "fixture-boot" };
   let cleanupConfirmed = false;
   let hostStarted = false;
   let revivalCalls = 0;
   const tick = async (now: number) => {
     setSystemTime(new Date(now));
-    const process = { pid: 2_000_000_001, startIdentity: "reaped-seat-host", bootEpoch: "fixture-boot" };
-    const rig = childRig(fixture, { now, seatActivity: { conversationId, verified: verifiedExit,
+    const rig = childRig(fixture, { now, seatActivity: { conversationId, verified: true,
       host: { state: hostStarted ? "alive" : "gone", kind: "structured", pid: hostStarted ? 4100 : null },
       turnState: "idle", reason: hostStarted ? "host_alive_turn_idle" : "host_gone_turn_settled",
-      previousHostExit: { process, stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL",
+      previousHostExit: { process: native, stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL",
         at: new Date(NOW).toISOString() }, exit: { at: new Date(NOW).toISOString(), code: null, signal: "SIGKILL" } } } });
     rig.deps.sources!.reviveSeatHost = async request => {
       expect(request).toMatchObject({ conversationId, path: seatPath! });
@@ -323,7 +322,10 @@ test("an orphan reap admits a host-only retry without replaying uncertain delive
     expect(fixture.row().hostRecovery?.incoming?.dispatchPhase).toBeUndefined();
     expect(revivalCalls).toBe(0);
 
-    verifiedExit = true;
+    fixture.registry.upsert({ ...entry, status: "dead", claimOwner: null, structuredHost: { ...entry.structuredHost!,
+      process: null, signalDomain: { policyVersion: 1, native, retired: true,
+        init: { ...native, pid: native.pid + 1 }, bubblewrap: { ...native, pid: native.pid + 2 }, monitor: { ...native, pid: native.pid + 3 },
+        pidNamespace: "pid:[10]", userNamespace: "user:[10]", scope: "/fixture.scope", directory: fixture.dir } } });
     expect((await tick(NOW + 21 * MINUTE))?.detail).toContain("structured resume host claim is unavailable");
     const held = fixture.row().hostRecovery!;
     expect(held).toMatchObject({ state: "unrevived", attempts: 1 });
