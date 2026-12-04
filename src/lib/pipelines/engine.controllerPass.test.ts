@@ -365,6 +365,125 @@ test.each(["selection refusal", "closed backlog"] as const)("one unchanged relea
   }
 });
 
+test.each(["unreadable head", "early selection refusal"] as const)("a slot-release wake survives %s", async mode => {
+  await withControllerAuditState(async () => {
+    const { h, lane } = await committing();
+    const oldest = { ...lane, stateDetail: "passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:00.000Z" };
+    const peer = { ...structuredClone(lane), id: "readable-peer",
+      ...pipelineIdentity("readable-peer", lane.task, lane.repoDir),
+      stateDetail: "passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:01.000Z" };
+    savePipelines(mode === "unreadable head" ? [oldest, peer] : [oldest]);
+    const releases = Array.from({ length: 4 }, () => latch());
+    const selected = latch();
+    const preferred: string[] = [];
+    let headReads = 0;
+    let slotReads = 0;
+    const candidate = SqliteStateCollection.prototype.pipelineControllerCandidate;
+    const excluded = SqliteStateCollection.prototype.dueExcludedProvisioning;
+    const selectWork = SqliteStateCollection.prototype.pipelineTickWork;
+    const candidateSpy = spyOn(SqliteStateCollection.prototype, "pipelineControllerCandidate").mockImplementation(function (this: SqliteStateCollection<unknown>, key) {
+      if (mode === "unreadable head" && key === oldest.id) {
+        if (++headReads === 4) selected.resolve();
+        throw new PipelineStoreError("waiter temporarily unreadable");
+      }
+      return candidate.call(this, key);
+    });
+    const slotSpy = spyOn(SqliteStateCollection.prototype, "dueExcludedProvisioning").mockImplementation(function (this: SqliteStateCollection<unknown>, now, ids) {
+      if (mode === "early selection refusal" && ++slotReads === 1) throw new PipelineStoreError("selection temporarily unavailable");
+      return excluded.call(this, now, ids);
+    });
+    const workSpy = spyOn(SqliteStateCollection.prototype, "pipelineTickWork").mockImplementation(function (this: SqliteStateCollection<unknown>, now, ids, limit, grants) {
+      const work = selectWork.call(this, now, ids, limit, grants);
+      if (grants?.length) preferred.push(...grants);
+      return work;
+    });
+    const controller = new FlowPipelineController({
+      tickPipelines: async files => {
+        const result = await tickPipelinesController(files, h.ports);
+        const id = preferred[0];
+        if (id) {
+          const current = loadPipelines().find(row => row.id === id);
+          if (pipelineControllerJobLanes().includes(id) || (current && current.cursor?.state !== "committing")) selected.resolve();
+        }
+        return result;
+      },
+      now: () => 0, scan: async () => ({ files: [], complete: false }), log: () => {},
+    }, { maxPasses: 1 });
+    let lastTick = Promise.resolve();
+    const unregister = registerPipelineTick(() => lastTick = controller.tick());
+    try {
+      for (const [i, release] of releases.entries()) {
+        expect(startPipelineControllerJob(`held-${i}`, () => release.promise, async () => "unchanged")).toBe(true);
+      }
+      waitForControllerCapacity(oldest.id, "settlement", "2026-10-29T08:00:00.000Z");
+      if (mode === "unreadable head") waitForControllerCapacity(peer.id, "settlement", "2026-10-29T08:00:01.000Z");
+      releases[0]!.resolve();
+      await until(selected.promise);
+      expect(preferred[0]).toBe(mode === "unreadable head" ? peer.id : oldest.id);
+      if (mode === "unreadable head") {
+        expect(headReads).toBe(1);
+        expect(loadPipelines().find(row => row.id === oldest.id)).toEqual(oldest);
+      } else {
+        expect(slotReads).toBeGreaterThan(1);
+      }
+    } finally {
+      unregister();
+      try { await lastTick; }
+      finally {
+        candidateSpy.mockRestore(); slotSpy.mockRestore(); workSpy.mockRestore();
+        forgetControllerCapacityWait(oldest.id, "settlement");
+        forgetControllerCapacityWait(peer.id, "settlement");
+        for (const release of releases) release.resolve();
+        await settlePipelineControllerJobs();
+      }
+    }
+  });
+});
+
+test("a fresh controller reserves the only free slot for the oldest persisted waiter", async () => {
+  await withControllerAuditState(async () => {
+    const { lane } = await committing();
+    const [younger, older] = ["younger", "older"].map((id, i) => ({
+      ...structuredClone(lane), id, ...pipelineIdentity(id, lane.task, lane.repoDir),
+      stateDetail: `passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:0${1 - i}.000Z`,
+    }));
+    savePipelines([younger!, older!]);
+    const source = `
+      import { controllerCapacityAvailable, settlePipelineControllerJobs, startPipelineControllerJob } from "./src/lib/pipelines/controllerJobs.ts";
+      import { registerPipelineTick } from "./src/lib/pipelines/controllerSignal.ts";
+      import { tickPipelinesController } from "./src/lib/pipelines/controllerPass.ts";
+      import { SqliteStateCollection, StateSnapshotChangedError } from "./src/lib/state/sqliteStateStore.ts";
+      registerPipelineTick(async () => {});
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      for (let i = 0; i < 3; i++) {
+        if (!startPipelineControllerJob("held-" + i, () => held, async () => "unchanged")) throw new Error("could not fill slots");
+      }
+      let result;
+      const original = SqliteStateCollection.prototype.pipelineTickWork;
+      SqliteStateCollection.prototype.pipelineTickWork = function(now, excluded, limit, preferred) {
+        const work = original.call(this, now, excluded, limit, preferred);
+        result = { first: work[0]?.row_key, preferred,
+          olderSlot: controllerCapacityAvailable("older", "settlement"),
+          youngerSlot: controllerCapacityAvailable("younger", "settlement") };
+        // Inspect admission before any Git work runs in this child.
+        throw new StateSnapshotChangedError();
+      };
+      try { await tickPipelinesController([]); }
+      finally { release(); await settlePipelineControllerJobs(); }
+      console.log(JSON.stringify(result));
+    `;
+    const child = Bun.spawnSync([process.execPath, "-e", source], {
+      env: { ...process.env, LLV_QUIET_DIAGNOSTICS: "1", LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000,
+    });
+    expect({ exit: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
+    expect(JSON.parse(child.stdout.toString())).toEqual({
+      first: "older", preferred: ["older"], olderSlot: true, youngerSlot: false,
+    });
+  });
+});
+
 test("observing an unchanged external job does not request another immediate tick", async () => {
   await settlePipelineControllerJobs();
   await new Promise(resolve => setImmediate(resolve));

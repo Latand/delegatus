@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { installPipelineControllerSchedule, selectPipelineTickWork } from "./pipelineControllerSchedule";
+import { installPipelineControllerSchedule, selectPipelineHandoffWaits, selectPipelineTickWork } from "./pipelineControllerSchedule";
 
 test.each([100, 50_000])("due selection seeks past the cursor without statistics with %i rows", size => {
   const db = new Database(":memory:");
@@ -43,6 +43,33 @@ test.each([100, 50_000])("due selection seeks past the cursor without statistics
       .toEqual(["due-4", "due-3", `due-${size - 2}`]);
     expect(duePlans).toEqual(expect.arrayContaining([expect.stringMatching(/SEARCH .*pipeline_tick_clean_due .*\(due_at,row_order,row_key\)>/)]));
     expect(duePlans.some(detail => /TEMP B-TREE|pipeline_tick_dirty|SCAN pipeline_tick_work/.test(detail))).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
+test("the handoff index restores capped, ordered waits from existing rows and follows their changes", () => {
+  const db = new Database(":memory:");
+  const prefix = "passed-stage handoff waiting for the publication pool since ";
+  const oldest = "2026-10-29T08:00:00.000Z";
+  const younger = "2026-10-29T08:00:01.000Z";
+  try {
+    db.exec(`CREATE TABLE state_rows (
+      collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT
+    );
+    CREATE TABLE pipeline_controller_work (row_key TEXT);`);
+    const insert = db.query("INSERT INTO state_rows VALUES ('pipelines', ?, 1, 1, ?)");
+    const row = (since: string) => ({ state: "running", cursor: { state: "committing" }, stateDetail: prefix + since });
+    insert.run("younger", JSON.stringify(row(younger)));
+    insert.run("tie-second", JSON.stringify(row(oldest)));
+    insert.run("tie-first", JSON.stringify(row(oldest)));
+    insert.run("hidden", JSON.stringify({ ...row(oldest), hiddenAt: oldest }));
+    insert.run("closed", JSON.stringify({ ...row(oldest), closedAt: oldest }));
+    installPipelineControllerSchedule(db, process.env.TMPDIR!);
+    expect(selectPipelineHandoffWaits(db, prefix, [], 2)).toEqual([["tie-first", oldest], ["tie-second", oldest]]);
+    expect(selectPipelineHandoffWaits(db, prefix, ["tie-first"], 2)).toEqual([["tie-second", oldest], ["younger", younger]]);
+    db.query("UPDATE state_rows SET value_json=json_set(value_json, '$.state', 'paused') WHERE row_key='tie-first'").run();
+    expect(selectPipelineHandoffWaits(db, prefix, [], 2)).toEqual([["tie-second", oldest], ["younger", younger]]);
   } finally {
     db.close();
   }

@@ -201,8 +201,8 @@ export async function wakePipelineCpuStage(id: string, stage: string, attempt: n
     { waitMs: Math.max(0, expiresAt - Date.now()), subject: "pending-stage" });
 }
 
-export async function findControllerPipeline(id: string): Promise<Pipeline | null> {
-  return waitForStateLock("pipelines.controller-candidate", () => stateLockAttempt("pipelines.controller-candidate", () => pipelineStore().pipelineControllerCandidate(id)));
+export async function findControllerPipeline(id: string, waitMs?: number): Promise<Pipeline | null> {
+  return waitForStateLock("pipelines.controller-candidate", () => stateLockAttempt("pipelines.controller-candidate", () => pipelineStore().pipelineControllerCandidate(id)), { waitMs });
 }
 export async function controllerAttemptWindow(id: string, after: number, stage: string) {
   return withViewerOperation("pipelines.controller-read", () => waitForStateLock("pipelines.controller-attempts", () =>
@@ -232,6 +232,10 @@ export async function pipelineRecoveryWindow(after: { row_order: number; row_key
 
 export async function selectPipelineControllerWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickWork(now, excluded, limit, preferred)));
+}
+export async function selectPipelineControllerHandoffWaits(prefix: string, excluded: readonly string[], limit: number) {
+  return waitForStateLock("pipelines.controller-handoff", () => stateLockAttempt("pipelines.controller-handoff", () =>
+    pipelineStore().pipelineHandoffWaits(prefix, excluded, limit)), { waitMs: 0 });
 }
 export async function selectExcludedProvisioning(now: number, excluded: readonly string[]) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () =>

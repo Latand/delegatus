@@ -2,13 +2,14 @@ import { InterruptionJournalBusyError } from "@/lib/runtime/interruptionObligati
 import { CPU_STAGE_POLL_MS } from "@/lib/runtime/cpuAdmission";
 import { isCpuPressureDetail } from "@/lib/runtime/cpuPressure";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { assertOperationLease, awaitLeasedOperation, currentOperationLease } from "@/lib/operationLease";
+import { assertOperationLease, awaitLeasedOperation, currentOperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
 import type { FileEntry } from "@/lib/types";
 import { admitQueuedPipelineCreations } from "./creationQueue";
 import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engine";
-import { pipelineControllerJobLanes, reportProvisioningPhase, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
+import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProvisioningPhase, retryControllerCapacityRead, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
 import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, reconcileExcludedProvisioning } from "./provisioningJob";
@@ -25,6 +26,8 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
 export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
   let grants: Awaited<ReturnType<typeof takeControllerCapacityGrants>> = [];
+  let selectedWork = false;
+  let delayedRetry = false;
   const pass = awaitLeasedOperation("pipelines.controller-schedule", () => withViewerOperation("pipelines.controller-schedule", async () => {
     // Let the caller's reader work finish its turn before scheduler admission.
     // Capture changes, deadlines and ownership only after this checkpoint.
@@ -35,7 +38,9 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const excluded = pendingLanes();
     const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
     grants = await takeControllerCapacityGrants(excluded);
-    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now, excluded, slot ? 3 : 4, grants.map(grant => grant.id)));
+    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now,
+      [...excluded, ...deferredControllerCapacityLanes()], slot ? 3 : 4, grants.map(grant => grant.id)));
+    selectedWork = true;
     if (!slot && !work.length) return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
     let changed = jobChanged || admitted.length > 0;
     const ports = suppliedPorts ?? defaultPipelinePorts();
@@ -120,16 +125,21 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const pending = pendingLanes();
     return { changed, pendingWork: pending.length,
       readyWork: await awaitLeasedOperation("pipelineControllerReady", async () =>
-        await pipelineControllerReady(now, pending) || Boolean(await selectExcludedProvisioning(now, pending))) };
-  })).finally(() => {
+        await pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]) || Boolean(await selectExcludedProvisioning(now, pending))) };
+  })).catch(error => {
+    const snapshotChanged = error instanceof StateSnapshotChangedError;
+    if (!selectedWork && (snapshotChanged || error instanceof PipelineStoreError
+      || error instanceof FileTransactionBusyError || error instanceof OperationLeaseExpiredError)) {
+      delayedRetry = true;
+      retryControllerCapacityRead();
+    }
+    if (!(snapshotChanged || error instanceof PipelineStoreError || (!selectedWork && error instanceof FileTransactionBusyError))) throw error;
+    if (!snapshotChanged) console.error("[pipelines] skipping tick; registry unreadable", error);
+    return { changed: false, pendingWork: pendingLanes().length, readyWork: snapshotChanged && selectedWork };
+  }).finally(() => {
     // A selected settlement may still be preparing its publication handoff.
     // Return unused grants even if selection failed or the row disappeared.
-    for (const grant of grants) void waitForPipelineControllerJob(grant.id, "settlement").finally(grant.release);
-  }).catch(error => {
-    if (error instanceof StateSnapshotChangedError) return { changed: false, pendingWork: pendingLanes().length, readyWork: true };
-    if (!(error instanceof PipelineStoreError)) throw error;
-    console.error("[pipelines] skipping tick; registry unreadable", error);
-    return { changed: false, pendingWork: pendingLanes().length, readyWork: false };
+    for (const grant of grants) void waitForPipelineControllerJob(grant.id, "settlement").finally(() => grant.release(!delayedRetry));
   });
   owner.__llvPipelineControllerPass = pass;
   const signal = currentOperationLease()?.abort.signal;

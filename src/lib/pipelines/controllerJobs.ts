@@ -3,9 +3,11 @@ import { startupDiagnostic } from "@/lib/startupDiagnostics";
 import { statePath } from "@/lib/configDir";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { assertOperationLease, withoutOperationLease } from "@/lib/operationLease";
+import { assertOperationLease, awaitLeasedOperation, withoutOperationLease } from "@/lib/operationLease";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { requestPipelineTick } from "./controllerSignal";
-import { findControllerPipeline } from "./store";
+import { findControllerPipeline, PipelineStoreError, selectPipelineControllerHandoffWaits } from "./store";
 import type { ProvisioningStepView } from "./provisioningRecord";
 
 type ProvisioningGitStep = "common-directory" | "fetch" | "worktree-add";
@@ -27,6 +29,7 @@ const host = globalThis as typeof globalThis & {
   __llvPipelineControllerActiveJobs?: Set<string>;
   __llvPipelineCapacityWaitOrigins?: Map<string, Map<HandoffPool, Map<string, string>>>;
   __llvPipelineCapacityGrants?: Map<string, symbol>;
+  __llvPipelineCapacityReadRetries?: Map<string, Set<string>>;
   __llvPipelineControllerJobResumes?: Map<string, () => void>;
 };
 const jobs = host.__llvPipelineControllerJobs ??= new Map<string, Promise<void>>();
@@ -43,17 +46,43 @@ const hasCapacity = (kind: JobKind) => freeSlots(kind) > 0;
 type HandoffPool = "settlement" | "publication";
 const waiters = host.__llvPipelineCapacityWaitOrigins ??= new Map<string, Map<HandoffPool, Map<string, string>>>();
 const grants = host.__llvPipelineCapacityGrants ??= new Map<string, symbol>();
+const readRetries = host.__llvPipelineCapacityReadRetries ??= new Map<string, Set<string>>();
 const handoffCapacity = (kind: HandoffPool) => hasCapacity("settlement") && (kind === "settlement" || hasCapacity("publication"));
 const localPools = () => waiters.get(statePath("pipelines"));
 
 export const handoffWaitDetail = (pool: HandoffPool) => `passed-stage handoff waiting for the ${pool} pool since `;
 export const controllerJobRunning = (id: string, kind: JobKind) => jobs.has(key(id, kind));
 
-type WaitEntry = [id: string, since: string];
+type WaitEntry = readonly [id: string, since: string];
+const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
 const waitOrder = ([id, since]: WaitEntry, [otherId, otherSince]: WaitEntry) =>
-  since.localeCompare(otherSince) || id.localeCompare(otherId);
+  compare(since, otherSince) || compare(id, otherId);
+
+export function deferredControllerCapacityLanes(): readonly string[] {
+  return [...(readRetries.get(statePath("pipelines")) ?? [])];
+}
+
+export function retryControllerCapacityRead(id?: string): void {
+  const root = statePath("pipelines");
+  let deferred = readRetries.get(root);
+  if (!deferred) {
+    deferred = new Set();
+    readRetries.set(root, deferred);
+    // Keep the wake after the failed pass returns. Share it across refusals
+    // in the same interval and let unrelated work take free slots meanwhile.
+    withoutOperationLease(() => {
+      const timer = setTimeout(() => {
+        readRetries.delete(root);
+        if (statePath("pipelines") === root) requestPipelineTick();
+      }, 1_000);
+      timer.unref?.();
+    });
+  }
+  if (id !== undefined) deferred.add(id);
+}
 
 function canTakeHandoff(id: string, pool: HandoffPool): boolean {
+  if (readRetries.get(statePath("pipelines"))?.has(id)) return false;
   const available = (kind: HandoffPool) => !controllerJobRunning(id, kind) && !active.has(key(id, kind));
   return available("settlement") && (pool === "settlement" || available("publication"));
 }
@@ -81,13 +110,17 @@ export function controllerCapacityAvailable(id: string, kind: JobKind): boolean 
 export function waitForControllerCapacity(id: string, kind: HandoffPool, since: string): void {
   if (controllerJobRunning(id, kind)) return;
   forgetControllerCapacityWait(id, kind === "settlement" ? "publication" : "settlement");
+  rememberCapacityWait(id, kind, since);
+  if (handoffCapacity(kind) && canTakeHandoff(id, kind)) withoutOperationLease(requestPipelineTick);
+}
+
+function rememberCapacityWait(id: string, kind: HandoffPool, since: string): void {
   const root = statePath("pipelines");
   const pools = waiters.get(root) ?? new Map<HandoffPool, Map<string, string>>();
   const queued = pools.get(kind) ?? new Map<string, string>();
   queued.set(id, since);
   pools.set(kind, queued);
   waiters.set(root, pools);
-  if (handoffCapacity(kind)) withoutOperationLease(requestPipelineTick);
 }
 
 export function forgetControllerCapacityWait(id: string, kind: HandoffPool): void {
@@ -100,38 +133,73 @@ export function forgetControllerCapacityWait(id: string, kind: HandoffPool): voi
 /** Each pool gets one priority selection. The remaining scheduler budget
  * still serves the durable dirty, due and fair walks. */
 export async function takeControllerCapacityGrants(excluded: readonly string[]) {
-  const selected: Array<{ id: string; release: () => void }> = [];
+  const selected: Array<{ id: string; release: (wake?: boolean) => void }> = [];
+  const restore = async (kind: HandoffPool, skip: readonly string[]) => {
+    const waits = await awaitLeasedOperation("selectPipelineControllerHandoffWaits", () =>
+      selectPipelineControllerHandoffWaits(handoffWaitDetail(kind), [...skip, ...deferredControllerCapacityLanes()], PIPELINE_CONTROLLER_MAX_JOBS));
+    for (const [id, since] of waits) rememberCapacityWait(id, kind, since);
+    return waits;
+  };
+  // Restore durable priority before ordinary selection. Even a full pool
+  // needs a header so an unchanged release knows that it has waiters.
+  const restored = new Map<HandoffPool, readonly WaitEntry[]>();
+  for (const kind of ["settlement", "publication"] as const) {
+    restored.set(kind, await restore(kind, excluded));
+  }
   const pools = localPools();
   if (!pools) return selected;
   const candidates: Array<{ kind: HandoffPool; id: string; since: string }> = [];
-  for (const [kind, queued] of [...pools]) {
+  for (const kind of [...pools.keys()]) {
     if (!handoffCapacity(kind)) continue;
-    for (const [id, since] of [...queued].sort(waitOrder)) {
-      if (excluded.includes(id) || !canTakeHandoff(id, kind)) continue;
-      const lane = await findControllerPipeline(id).catch(error => {
-        assertOperationLease();
-        withoutOperationLease(requestPipelineTick);
-        throw error;
-      });
-      assertOperationLease();
-      if (localPools()?.get(kind)?.get(id) !== since) continue;
-      if (lane?.state !== "running" || lane.closedAt || lane.hiddenAt || lane.cursor?.state !== "committing"
-        || lane.stateDetail !== handoffWaitDetail(kind) + since || lane.delivery?.operation?.state === "running"
-        || (kind === "publication" && (!lane.delivery?.active || lane.delivery.operation?.state !== "pending"))) {
-        forgetControllerCapacityWait(id, kind);
+    const skip = new Set(excluded);
+    let restoredPage = restored.get(kind)!;
+    for (;;) {
+      let candidate: WaitEntry | undefined;
+      const last = restoredPage.length === PIPELINE_CONTROLLER_MAX_JOBS ? restoredPage.at(-1) : undefined;
+      for (const entry of [...(localPools()?.get(kind) ?? [])].sort(waitOrder)) {
+        if (last && waitOrder(entry, last) > 0) break;
+        const [id, since] = entry;
+        if (skip.has(id)) continue;
+        skip.add(id);
+        if (!canTakeHandoff(id, kind)) continue;
+        const lane = await awaitLeasedOperation("findControllerCapacityWaiter", () => findControllerPipeline(id, 0)).catch(error => {
+          assertOperationLease();
+          if (!(error instanceof PipelineStoreError || error instanceof FileTransactionBusyError || error instanceof StateSnapshotChangedError)) throw error;
+          if (localPools()?.get(kind)?.get(id) === since) {
+            console.warn("[pipelines] deferring capacity waiter; candidate unreadable", error);
+            retryControllerCapacityRead(id);
+          }
+          return undefined;
+        });
+        if (lane !== undefined && localPools()?.get(kind)?.get(id) === since) {
+          if (lane?.state === "running" && !lane.closedAt && !lane.hiddenAt && lane.cursor?.state === "committing"
+            && lane.stateDetail === handoffWaitDetail(kind) + since && lane.delivery?.operation?.state !== "running"
+            && (kind === "settlement" || (lane.delivery?.active && lane.delivery.operation?.state === "pending"))) {
+            candidate = [id, since];
+            break;
+          }
+          forgetControllerCapacityWait(id, kind);
+        }
         await yieldToRuntime();
         assertOperationLease();
-        continue;
       }
-      candidates.push({ kind, id, since });
-      break;
+      if (candidate) {
+        const [id, since] = candidate;
+        candidates.push({ kind, id, since });
+        break;
+      }
+      if (!last) break;
+      for (const [id] of restoredPage) skip.add(id);
+      restoredPage = await restore(kind, [...skip]);
     }
   }
   // Acquire together after all fallible reads. Keep the queue entry until
   // the named job actually starts, including across a failed work selection.
   for (const { kind, id, since } of candidates) {
-    const queued = pools.get(kind);
-    if (!queued || localPools() !== pools || queued.get(id) !== since || !handoffCapacity(kind) || !canTakeHandoff(id, kind)) continue;
+    const currentPools = localPools();
+    if (!currentPools) continue;
+    const queued = currentPools.get(kind);
+    if (!queued || queued.get(id) !== since || !handoffCapacity(kind) || !canTakeHandoff(id, kind)) continue;
     const identities = [key(id, "settlement")];
     if (kind === "publication") identities.push(key(id, kind));
     const token = Symbol();
@@ -139,30 +207,35 @@ export async function takeControllerCapacityGrants(excluded: readonly string[]) 
       active.add(identity);
       grants.set(identity, token);
     }
-    pools.delete(kind);
-    pools.set(kind, queued);
-    selected.push({ id, release() {
+    currentPools.delete(kind);
+    currentPools.set(kind, queued);
+    selected.push({ id, release(wake = true) {
       const unused = identities.filter(identity => grants.get(identity) === token);
       if (!unused.length) return;
       for (const identity of unused) {
         grants.delete(identity);
         active.delete(identity);
       }
-      resumeWaitingJobs();
+      resumeWaitingJobs(wake);
     } });
   }
   return selected;
 }
 
-function resumeWaitingJobs(): void {
+function resumeWaitingJobs(wake = true): void {
   for (const [identity, resume] of resumes) {
     if (!hasCapacity(jobKind(identity))) continue;
     resumes.delete(identity);
     active.add(identity);
     resume();
   }
+  if (!wake) return;
   for (const kind of ["settlement", "publication"] as const) {
-    if (localPools()?.has(kind) && handoffCapacity(kind)) { withoutOperationLease(requestPipelineTick); break; }
+    const queued = localPools()?.get(kind);
+    if (queued && handoffCapacity(kind) && [...queued.keys()].some(id => canTakeHandoff(id, kind))) {
+      withoutOperationLease(requestPipelineTick);
+      break;
+    }
   }
 }
 export function pipelineControllerJobLanes(): string[] {

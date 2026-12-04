@@ -11,6 +11,28 @@ export const pipelineControllerScheduleIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS pipeline_controller_work_key ON pipeline_controller_work(row_key)",
 ]);
 
+const handoffDetail = "json_extract(value_json,'$.stateDetail')";
+const handoffPredicate = `collection='pipelines' AND json_valid(value_json)
+  AND json_extract(value_json,'$.state')='running'
+  AND json_extract(value_json,'$.cursor.state')='committing'
+  AND json_extract(value_json,'$.closedAt') IS NULL AND json_extract(value_json,'$.hiddenAt') IS NULL`;
+export const pipelineHandoffWaitIndex = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS pipeline_handoff_wait ON state_rows(${handoffDetail}, row_key) WHERE ${handoffPredicate}`,
+]);
+
+/** The persisted wait origin is ordered within each pool. Only headers for
+ * the free slots are needed before the ordinary lane walk can admit jobs. */
+export function selectPipelineHandoffWaits(db: Database, prefix: string, excluded: readonly string[], limit: number) {
+  // The prefix ends in a space. The next ASCII character bounds its range.
+  return db.query<{ id: string; detail: string }, [string, string, string, number]>(`
+    SELECT row_key AS id, ${handoffDetail} AS detail FROM state_rows INDEXED BY pipeline_handoff_wait
+    WHERE ${handoffPredicate} AND ${handoffDetail} > ? AND ${handoffDetail} < ?
+    AND row_key NOT IN (SELECT value FROM json_each(?))
+    ORDER BY ${handoffDetail}, row_key LIMIT ?
+  `).all(prefix, prefix.slice(0, -1) + "!", JSON.stringify(excluded), limit)
+    .map(({ id, detail }) => [id, detail.slice(prefix.length)] as const);
+}
+
 function installPriorityCursors(db: Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_tick_priority_cursor (
     kind TEXT PRIMARY KEY CHECK(kind IN ('dirty','due')), due_at INTEGER NOT NULL,
@@ -23,6 +45,7 @@ function installPriorityCursors(db: Database): void {
  * acknowledgment is conditional on the revision that was actually observed. */
 export function installPipelineControllerSchedule(db: Database, directory: string, refresh = false): void {
   const objects = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master").all().map(row => row.name));
+  if (!pipelineHandoffWaitIndex.ready(objects) && mayRunStateStartupMutation(directory)) pipelineHandoffWaitIndex.install(db, directory);
   if (!refresh && objects.has("pipeline_tick_delete")) {
     if (!pipelineControllerScheduleIndexes.ready(objects) && mayRunStateStartupMutation(directory)) {
       pipelineControllerScheduleIndexes.install(db, directory);
