@@ -27,25 +27,26 @@ const inFlight = new Set<string>();
 export function PermissionActions({ file, size = "compact" }: { file: FileEntry; size?: "compact" | "touch" }) {
   const { t } = useLocale();
   const permission = file.pendingPermission;
+  const key = permission?.requestBinding ?? permission?.id;
   const [busy, setBusy] = useState<Decision | null>(null);
-  const [error, setError] = useState<string | null>(() => (permission ? failures.get(permission.id) ?? null : null));
+  const [error, setError] = useState<string | null>(() => (key ? failures.get(key) ?? null : null));
   const reason = useRef<HTMLSpanElement>(null);
   /* The row returns on a refusal at the foot of a scrolling list: the reason is
      brought into the list's view whole, never left behind its edge. */
   useEffect(() => { if (error) reason.current?.scrollIntoView({ block: "nearest" }); }, [error]);
-  if (!permission) return null;
+  if (!permission || !key) return null;
 
   const answer = async (decision: Decision) => {
-    if (busy || inFlight.has(permission.id)) return;
-    inFlight.add(permission.id);
-    failures.delete(permission.id);
+    if (busy || inFlight.has(key)) return;
+    inFlight.add(key);
+    failures.delete(key);
     setBusy(decision);
     setError(null);
-    layerPermissionAnswer(permission.id);
+    layerPermissionAnswer(key);
     const refuse = (reason: string) => {
-      failures.set(permission.id, reason);
+      failures.set(key, reason);
       setError(reason);
-      unlayerPermissionAnswer(permission.id);
+      unlayerPermissionAnswer(key);
     };
     try {
       const response = await fetch("/api/conversation-host", {
@@ -57,7 +58,8 @@ export function PermissionActions({ file, size = "compact" }: { file: FileEntry;
           action: "permission",
           decision,
           requestId: permission.id,
-          operationId: `permission:${permission.id}:${decision}`,
+          requestBinding: permission.requestBinding ?? null,
+          operationId: `permission_${key}_${decision}`,
         }),
       });
       const body = await response.json().catch(() => ({})) as { ok?: boolean; error?: string };
@@ -66,7 +68,7 @@ export function PermissionActions({ file, size = "compact" }: { file: FileEntry;
     } catch (caught) {
       refuse(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      inFlight.delete(permission.id);
+      inFlight.delete(key);
       setBusy(null);
     }
   };

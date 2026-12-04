@@ -629,6 +629,18 @@ describe("CopilotAcpHost", () => {
     const state = await host.health();
     expect(state.pendingAttention).toEqual(["copilot-permission:77"]);
     await expect(host.answer("copilot-permission:77", { optionId: "not-offered" })).rejects.toThrow("did not offer");
+    const first = host.agentAttentionBinding("copilot-permission:77");
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    child.send({ jsonrpc: "2.0", id: 77, method: "session/request_permission", params: {
+      sessionId: child.sessionId, toolCall: { toolCallId: "second" }, options: [{ optionId: "allow_once", kind: "allow_once" }],
+    } });
+    await until(() => host.agentAttentionBinding("copilot-permission:77") !== first, "replacement");
+    await expect(host.answer("copilot-permission:77", { decision: "accept" }, {
+      operationId: "previous", eventSeq: 1, beforeWrite: () => {
+        if (host.agentAttentionBinding("copilot-permission:77") !== first) throw new Error("request changed");
+      },
+    })).rejects.toThrow("request changed");
+    expect(child.inputs.some(frame => frame.id === 77 && "result" in frame)).toBe(false);
     await host.answer("copilot-permission:77", { decision: "accept" });
     expect(child.inputs.at(-1)).toEqual({ jsonrpc: "2.0", id: 77, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
     expect(await host.health()).toMatchObject({ status: "active", pendingAttention: [] });

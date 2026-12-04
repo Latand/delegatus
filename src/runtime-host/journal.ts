@@ -1,3 +1,4 @@
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNPROVEN, codexAnswerBinding } from "@/lib/runtime/answerBinding";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -918,7 +919,7 @@ export class RuntimeJournal {
       const controlBinding = controlSession?.writerClaim
         ? { ...controlSession.sessionKey, writerClaim: controlSession.writerClaim } : null;
       const effectPayload = command.kind === "answer"
-        ? { ...command, operationId, controlBinding, resolution: this.encryptSecret(command.resolution) }
+        ? { ...command, operationId, controlBinding, requestBinding: receipt.requestBinding, resolution: this.encryptSecret(command.resolution) }
         : {
             ...command,
             operationId,
@@ -2945,6 +2946,7 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", command.conversationId);
     const control = session && runtimeControlFacts(session);
     let status: RuntimeReceiptStatus;
+    let requestBinding: string | undefined;
     let reason: string | null = null;
     let turnId = "turnId" in command && typeof command.turnId === "string" ? command.turnId : control?.turnId ?? null;
     let queuePosition: number | null = null;
@@ -3099,17 +3101,26 @@ export class RuntimeJournal {
       }
     } else if (command.kind === "answer") {
       const attention = this.entity<RuntimeAttention>("attention", command.attentionId);
+      requestBinding = attention?.conversationId === command.conversationId
+        ? attention.requestBinding ?? codexAnswerBinding(attention.codexReceipt) : undefined;
       if (!attention || attention.conversationId !== command.conversationId) {
         status = "rejected";
-        reason = "attention-missing";
+        reason = ANSWER_REQUEST_CHANGED;
+      } else if (command.requestBinding !== undefined && command.requestBinding !== requestBinding) {
+        status = "rejected";
+        reason = command.requestBinding && requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN;
       } else if (attention.state !== "open") {
         const confirmed = attention.codexReceipt
           ? attention.codexReceipt.serverResolution?.outcome === "answered"
             && codexAnswerMatchesDispatch(attention.codexReceipt, command.resolution)
-          : attention.state === "resolved";
+          : attention.answerConfirmed === true;
         status = confirmed ? "answered" : "rejected";
-        reason = confirmed ? null : attention.state === "resolving" ? "attention-resolving" : "attention-no-longer-answerable";
+        reason = confirmed ? null : attention.state === "resolving" ? "attention-resolving"
+          : attention.codexReceipt ? "attention-no-longer-answerable" : ANSWER_REQUEST_CHANGED;
         turnId = attention.turnId ?? turnId;
+      } else if (!requestBinding) {
+        status = "rejected";
+        reason = ANSWER_REQUEST_UNPROVEN;
       } else if (attention.unowned || attention.codexReceipt?.recovery || attention.codexReceipt?.protocolError) {
         status = "rejected";
         reason = attention.codexReceipt?.recovery?.outcome ?? "attention-ownership-unavailable";
@@ -3132,6 +3143,7 @@ export class RuntimeJournal {
     const admittedAt = new Date(this.now()).toISOString();
     return {
       operationId,
+      ...(requestBinding ? { requestBinding } : {}),
       ...(retryOfOperationId ? { retryOfOperationId } : {}),
       ...(retryParent ? {
         presentationOperationId: retryParent.presentationOperationId ?? retryParent.operationId,
@@ -3462,13 +3474,15 @@ export class RuntimeJournal {
     if (command.kind === "answer" && receipt.status === "answered") {
       // Codex's server-resolution receipt is the sole terminal transition.
       // Its event pump can arrive before or after the operation completion.
-      if (this.entity<RuntimeAttention>("attention", command.attentionId)?.codexReceipt) return;
+      const current = this.entity<RuntimeAttention>("attention", command.attentionId);
+      if (!current || current.codexReceipt || current.conversationId !== command.conversationId
+        || !receipt.requestBinding || current.requestBinding !== receipt.requestBinding) return;
       this.appendInTransaction(normalizeRuntimeEventInput({
         scope: { type: "session", id: command.conversationId },
         kind: "attention-resolved",
         operationId,
         producer: { ...producer, eventKey: `operation:${operationId}:attention-resolved` },
-        payload: { attentionId: command.attentionId, conversationId: command.conversationId, state: "resolved" },
+        payload: { attentionId: command.attentionId, conversationId: command.conversationId, state: "resolved", resolution: "answered" },
       }));
       return;
     }
@@ -3659,6 +3673,7 @@ export class RuntimeJournal {
       const conversationId = typeof payload.conversationId === "string" ? payload.conversationId : scope.id;
       const kind = payload.kind === "approval" || payload.kind === "permission" || payload.kind === "waiting_heuristic" ? payload.kind : "question";
       const attention: RuntimeAttention = {
+        ...(typeof payload.requestBinding === "string" && /^[a-f0-9]{64}$/.test(payload.requestBinding) ? { requestBinding: payload.requestBinding } : {}),
         ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt as RuntimeAttention["codexReceipt"] } : {}),
         id,
         conversationId,
@@ -3687,7 +3702,7 @@ export class RuntimeJournal {
       const attention = this.entity<RuntimeAttention>("attention", id);
       if (attention) {
         const state = payload.state === "expired-confirmed" || payload.state === "cancelled" || payload.state === "resolution-unknown" ? payload.state : "resolved";
-        this.upsertEntity("attention", id, event.revision, { ...attention, state, unowned: false, ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt } : {}) }, event.seq);
+        this.upsertEntity("attention", id, event.revision, { ...attention, state, ...(payload.resolution === "answered" ? { answerConfirmed: true } : {}), unowned: false, ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt } : {}) }, event.seq);
         const session = this.entity<RuntimeSession>("session", attention.conversationId);
         if (session) this.upsertEntity("session", attention.conversationId, event.revision, { ...session, revision: event.revision, attentionIds: session.attentionIds.filter((item) => item !== id) }, event.seq);
       }

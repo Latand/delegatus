@@ -1,0 +1,20 @@
+import { codexRequestDigest, type CodexRequestReceipt } from "./codexRequestReceipt";
+
+/** The control envelope routes the response. The tool use identifies what the user approved. */
+export function claudeAnswerBinding(sessionId: string, attentionId: string, toolUseId: unknown): string | undefined {
+  return typeof toolUseId === "string" && toolUseId.trim()
+    ? codexRequestDigest(["claude", sessionId, attentionId, toolUseId]) : undefined;
+}
+
+export function codexAnswerBinding(receipt: CodexRequestReceipt | undefined): string | undefined {
+  return receipt && codexRequestDigest(["codex", receipt.identity, receipt.requestDigest, receipt.requestSeq ?? receipt.receivedAt]);
+}
+
+/** ACP callback IDs are scoped to a transport. Its ordered event distinguishes repeated tool calls. */
+export function acpAnswerBinding(engine: "antigravity" | "copilot", sessionId: string, rpcId: string | number,
+  turnId: string, toolCallId: string | null, seq: number): string {
+  return codexRequestDigest([engine, sessionId, turnId, rpcId, toolCallId, seq]);
+}
+
+export const ANSWER_REQUEST_UNPROVEN = "Answer was not delivered because the original request identity could not be verified.";
+export const ANSWER_REQUEST_CHANGED = "Answer was not delivered because the original request was withdrawn or replaced.";

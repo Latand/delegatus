@@ -232,7 +232,8 @@ export class RuntimeHost {
       } else if (request.method === "command" || request.method === "guarded-command" || request.method === "staged-launch-command") {
         const command = request.params?.command as RuntimeOperationCommand;
         const guarded = (command?.kind === "send" && command.onlyIfIdle)
-          || (command?.kind === "kill" && command.onlyIfIdle && command.providerRecovery);
+          || (command?.kind === "kill" && command.onlyIfIdle && command.providerRecovery)
+          || (command?.kind === "answer" && command.requestBinding !== undefined);
         if (request.method === "guarded-command" && !guarded) {
           throw new Error("guarded runtime command requires a recovery fence");
         }

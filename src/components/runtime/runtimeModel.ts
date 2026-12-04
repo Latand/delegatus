@@ -199,6 +199,7 @@ export interface AttentionRequest {
 }
 
 export interface RuntimeAttention {
+  requestBinding?: string;
   codexReceipt?: import("@/lib/runtime/codexRequestReceipt").CodexRequestReceipt;
   id: string;
   conversationId: string;

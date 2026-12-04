@@ -246,6 +246,8 @@ export interface RuntimeAttentionRequest {
 }
 
 export interface RuntimeAttention {
+  answerConfirmed?: boolean;
+  requestBinding?: string;
   codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt;
   id: string;
   conversationId: string;
@@ -274,6 +276,8 @@ export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDelivery
 }
 
 export interface RuntimeOperationReceipt {
+  /** Provider callback selected in the admission transaction. */
+  requestBinding?: string;
   redirectedTo?: { operationId: string; conversationId: string };
   /** Exclusive automatic teardown authority, held until actuation ends. */
   retirementClaim?: RuntimeRetirementClaim | null;
@@ -602,6 +606,8 @@ export function runtimeCompactCapability(engine: RuntimeEngine): RuntimeControlC
 
 export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
+  /** When supplied by a card or checkpoint, the journal must see the same request. */
+  requestBinding?: string | null;
   attentionId: string;
   resolution: unknown;
 }

@@ -75,7 +75,7 @@ export interface PermissionGuardDependencies {
   log?(message: string, error?: unknown): void;
 }
 
-type AnsweringHost = Pick<EngineHost, "answer" | "agentAttentionRequest">;
+type AnsweringHost = Pick<EngineHost, "answer" | "agentAttentionRequest" | "agentAttentionBinding">;
 
 interface RequestFacts {
   tool: string | null;
@@ -134,6 +134,8 @@ export class PermissionRequestGuard {
       return;
     }
     if (event.kind !== "attention" || !isClaudeToolRequest(event.method)) return;
+    if (host.agentAttentionBinding && (event.requestBinding
+      ? event.requestBinding !== host.agentAttentionBinding(event.id) : event.attention !== host.agentAttentionRequest?.(event.id))) return;
     this.consider(hostKey, host, conversationId, event.id, factsOf(event.attention), isPermissionRequest(event.attention), this.now());
   }
 
@@ -142,6 +144,7 @@ export class PermissionRequestGuard {
       counting the attended wait from when each one was raised. */
   adopt(hostKey: string, host: AnsweringHost, conversationId: string, state: Pick<HostState, "pendingPermissions">): void {
     for (const request of state.pendingPermissions ?? []) {
+      if (host.agentAttentionBinding && (!request.requestBinding || request.requestBinding !== host.agentAttentionBinding(request.id))) continue;
       const since = Date.parse(request.since);
       this.consider(hostKey, host, conversationId, request.id, {
         tool: request.tool,

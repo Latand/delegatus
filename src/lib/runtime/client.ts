@@ -313,7 +313,8 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     // Older hosts silently discard new command fields. A separate wire method
     // makes them refuse staged publication if they cannot enforce its cutoff.
     const guarded = command.kind === "send" && command.onlyIfIdle
-      || command.kind === "kill" && command.providerRecovery;
+      || command.kind === "kill" && command.providerRecovery
+      || command.kind === "answer" && command.requestBinding !== undefined;
     if (admissionDeadline !== undefined) {
       if (command.kind !== "send" || !command.operationId?.startsWith("spawn_message_")
         || !Number.isSafeInteger(admissionDeadline) || admissionDeadline < 0) {

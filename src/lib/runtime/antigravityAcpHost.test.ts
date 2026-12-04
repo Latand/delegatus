@@ -510,6 +510,11 @@ describe("AntigravityAcpHost", () => {
     expect(host.agentControlState()).toMatchObject({ status: "attention", attentionPending: true, turnId: state.activeTurnRef });
     expect(host.agentAttentionRequest("antigravity-permission:77")).toBeDefined();
 
+    expect(host.agentAttentionBinding("antigravity-permission:77")).toMatch(/^[a-f0-9]{64}$/);
+    await expect(host.answer("antigravity-permission:77", { decision: "approve" }, {
+      operationId: "previous", eventSeq: 1, beforeWrite: () => { throw new Error("request changed"); },
+    })).rejects.toThrow("request changed");
+    expect(fake.received.some(frame => frame.id === 77 && "result" in frame)).toBe(false);
     await host.answer("antigravity-permission:77", { decision: "approve" });
     expect(host.agentAttentionRequest("antigravity-permission:77")).toBeUndefined();
     expect(fake.received.find((m) => m.id === 77 && (m.result as { outcome?: { optionId?: string } })?.outcome?.optionId === "allow_1")).toBeDefined();

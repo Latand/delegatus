@@ -156,7 +156,7 @@ export function overlayDismissals(
     ? files.map((file) => {
       const entry = conversations.size ? conversations.get(file.conversationId ?? "") ?? conversations.get(file.path) : undefined;
       const asks = reports.size ? unresolvedAsks(file) : null;
-      const answered = file.pendingPermission ? permissions.has(file.pendingPermission.id) : false;
+      const answered = file.pendingPermission ? permissions.has(file.pendingPermission.requestBinding ?? file.pendingPermission.id) : false;
       if ((!entry || sameMark(file.attentionDismissal, entry.mark)) && !asks && !answered) return file;
       const next = { ...file };
       if (answered) next.pendingPermission = null;

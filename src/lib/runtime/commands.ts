@@ -326,12 +326,19 @@ export function parseRuntimeCommand(kind: RuntimeOperationKind, value: unknown, 
 
   if (kind === "answer") {
     if (!("resolution" in body)) throw new Error("resolution is required");
+    // Native callback references include the method and typed RPC identity.
+    const attentionId = body.attentionId;
+    if (typeof attentionId !== "string" || !attentionId.trim()) throw new Error("attentionId is invalid");
+    const requestBinding = body.requestBinding;
+    if (requestBinding !== undefined && requestBinding !== null
+      && (typeof requestBinding !== "string" || !/^[a-f0-9]{64}$/.test(requestBinding))) throw new Error("requestBinding is invalid");
     return {
       kind,
       conversationId,
       ...(operationId ? { operationId } : {}),
       idempotencyKey,
-      attentionId: requiredId(body.attentionId, "attentionId"),
+      attentionId,
+      ...(requestBinding !== undefined ? { requestBinding } : {}),
       resolution: body.resolution,
     };
   }

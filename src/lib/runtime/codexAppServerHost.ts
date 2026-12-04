@@ -1,3 +1,5 @@
+import type { AnswerDispatch } from "./engineHost";
+import { codexAnswerBinding } from "./answerBinding";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -3524,7 +3526,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
   }
 
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       throw new Error("Codex app-server host is unavailable");
     }
@@ -3572,6 +3574,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(result !== value ? { selectionDigest: codexRequestDigest(value) } : {}) } };
       this.persistAttention(attentionRef, attention);
       if (this.ledgerFailed || this.dead || !this.writerFenceAllowsActuation()) throw new Error("Codex answer dispatch could not be recorded under the current owner");
+      dispatch?.beforeWrite();
       this.write({ jsonrpc: "2.0", id: attention.rpcId, result });
     } catch (error) {
       clearTimeout(timer);
@@ -3718,6 +3721,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` } : null };
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    const request = this.attentions.get(id);
+    return request?.origin === "current" ? codexAnswerBinding(request.receipt) : undefined;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -5036,7 +5044,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         while (this.attentions.has(attentionId) || this.callbackReceipts.has(attentionId)) attentionId = `${generation}:${++collision}`;
       }
       const attention: PendingAttention = { rpcId: id, method, origin: "current", params, isBlocking: !isNonblockingCodexQuestion(method, params), receipt: {
-        identity, requestDigest, receivedAt: receivedAt ?? new Date().toISOString(), ...(protocolError ? { protocolError } : {}),
+        identity, requestDigest, requestSeq: this.cursor + 1, receivedAt: receivedAt ?? new Date().toISOString(), ...(protocolError ? { protocolError } : {}),
       } };
       this.setAttention(attentionId, attention);
       this.persistAttention(attentionId, attention);

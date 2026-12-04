@@ -305,6 +305,8 @@ function sameMaterialHostState(left: HostState, right: HostState): boolean {
     && left.protocolVersion === right.protocolVersion
     && left.activeTurnRef === right.activeTurnRef
     && sameStrings(left.pendingAttention, right.pendingAttention)
+    && isDeepStrictEqual(left.pendingPermissions, right.pendingPermissions)
+    && isDeepStrictEqual(left.pendingToolUses, right.pendingToolUses)
     && (left.providerRetry?.at ?? null) === (right.providerRetry?.at ?? null)
     && (left.memory?.kills ?? 0) === (right.memory?.kills ?? 0)
     && (left.memory?.lastKill?.fatal ?? false) === (right.memory?.lastKill?.fatal ?? false)

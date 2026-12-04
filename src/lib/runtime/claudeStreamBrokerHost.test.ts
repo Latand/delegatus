@@ -1835,7 +1835,7 @@ describe("ClaudeStreamBrokerHost", () => {
         const queued = ids.map(id => admit(id));
         const written = users().length;
         if (pathway.startsWith("permission")) child.emitJson({ type: "control_request", request_id: `permission-${batch}`,
-          request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
+          request: { subtype: "can_use_tool", tool_use_id: `tool-${batch}`, tool_name: "Bash", input: { command: "true" } } });
         await queue.drain(); await queue.drain();
         // No native queue writes means early/coalesced echoes cannot be created.
         expect(users()).toHaveLength(written);
@@ -2747,6 +2747,42 @@ describe("ClaudeStreamBrokerHost", () => {
     });
     expect((await host.health()).pendingAttention).toEqual([]);
     await host.release();
+  });
+
+  test.each(["before write", "before confirmation"])("replacement %s retains its own Claude request", async phase => {
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const store = new MemoryEventStore();
+    const raise = (toolUseId: string) => child.emitJson({ type: "control_request", request_id: "route",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: toolUseId } });
+    const host = await ClaudeStreamBrokerHost.start({
+      cwd: "/repo", sessionId: FIXTURE_SESSION, readTranscript: () => [], deliveryLedger: ledger,
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(child, {}),
+      eventStore: { load: id => store.load(id), append: (id, event) => {
+        store.append(id, event);
+        if (phase === "before write" && event.kind === "attention" && event.answerDispatch) raise("second");
+      } },
+    });
+    try {
+      raise("first");
+      const admitted = host.agentAttentionBinding("route");
+      expect(admitted).toBeDefined();
+      const answered = host.answer("route", { behavior: "allow" }, {
+        operationId: "answer", eventSeq: 1, beforeWrite: () => {
+          if (host.agentAttentionBinding("route") !== admitted) throw new Error("request changed");
+        },
+      });
+      if (phase === "before write") await expect(answered).rejects.toThrow("request changed");
+      else {
+        raise("second");
+        child.emitJson({ type: "control_response", response: { subtype: "success", request_id: "route" } });
+        await answered;
+      }
+      expect(host.agentAttentionBinding("route")).toBeDefined();
+      expect(host.agentAttentionBinding("route")).not.toBe(admitted);
+      expect(child.inputs.filter(frame => frame.type === "control_response")).toHaveLength(phase === "before write" ? 0 : 1);
+    } finally { await host.release(); }
   });
 
   test("a turn ending retires the question it left unanswered (#765)", async () => {

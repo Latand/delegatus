@@ -134,6 +134,7 @@ test("structured ownership fences the dialog-key control before legacy routing",
 
 const SAFETY_REQUEST: PendingPermissionRequest = {
   id: "request-safety",
+  requestBinding: "a".repeat(64),
   tool: "Bash",
   command: "rm -rf $R/*.json",
   reason: "Dangerous rm operation on possibly-empty variable path: $R/*.json",
@@ -142,7 +143,7 @@ const SAFETY_REQUEST: PendingPermissionRequest = {
 };
 
 test("conversation_action permission answers a structured host's pending permission request through the durable answer channel (#2215)", async () => {
-  const fixture = structuredConversation({ engine: "claude", pendingPermissions: [SAFETY_REQUEST, { ...SAFETY_REQUEST, id: "request-later" }] });
+  const fixture = structuredConversation({ engine: "claude", pendingPermissions: [SAFETY_REQUEST, { ...SAFETY_REQUEST, id: "request-later", requestBinding: "b".repeat(64) }] });
   const commands: RuntimeOperationCommand[] = [];
   const client = {
     command: async (command: RuntimeOperationCommand) => {
@@ -150,7 +151,7 @@ test("conversation_action permission answers a structured host's pending permiss
       return { operationId: command.operationId!, receipt: { operationId: command.operationId!, status: "queued", conversationId: fixture.conversationId }, replayed: false };
     },
   } as unknown as RuntimeHostClient;
-  const dispatch = (extra: { decision?: string; requestId?: string }, operationId: string) => dispatchStructuredControl(
+  const dispatch = (extra: { decision?: string; requestId?: string; requestBinding?: string }, operationId: string) => dispatchStructuredControl(
     { path: fixture.path, conversationId: "", action: "permission", operationId, ...extra },
     { registry: fixture.registry, client, enabled: () => true, kick: () => {} },
   );
@@ -166,6 +167,7 @@ test("conversation_action permission answers a structured host's pending permiss
     idempotencyKey: "op-allow",
     conversationId: fixture.conversationId,
     attentionId: "request-safety",
+    requestBinding: SAFETY_REQUEST.requestBinding,
     resolution: { behavior: "allow" },
   });
 
@@ -180,6 +182,7 @@ test("conversation_action permission answers a structured host's pending permiss
   /* A decision is required, and a request that is not pending is refused. */
   expect(await dispatch({}, "op-none")).toEqual({ status: 400, body: { error: "permission needs decision allow or deny" } });
   expect(await dispatch({ decision: "allow", requestId: "request-gone" }, "op-gone")).toMatchObject({ status: 409 });
+  expect(await dispatch({ decision: "allow", requestId: "request-safety", requestBinding: "b".repeat(64) }, "op-stale")).toMatchObject({ status: 409 });
   expect(commands).toHaveLength(2);
 });
 
@@ -212,7 +215,7 @@ test("conversation_action answer resolves only the host request bound to the too
     { registry: fixture.registry, client, enabled: () => true, kick: () => {} },
   );
   expect(answered).toMatchObject({ status: 200, body: { ok: true, structured: true, target: fixture.conversationId, operationId: "op-answer" } });
-  expect(commands).toEqual([{ kind: "answer", operationId: "op-answer", idempotencyKey: "op-answer", conversationId: fixture.conversationId, attentionId: "question-b", resolution }]);
+  expect(commands).toEqual([{ kind: "answer", operationId: "op-answer", idempotencyKey: "op-answer", conversationId: fixture.conversationId, attentionId: "question-b", requestBinding: expect.stringMatching(/^[a-f0-9]{64}$/), resolution }]);
 
   const dispatch = (target: ReturnType<typeof structuredConversation>, requestId?: string) => dispatchStructuredControl(
     { path: target.path, conversationId: "", action: "answer", resolution, ...(requestId ? { requestId } : {}) },
@@ -260,7 +263,7 @@ test("conversation_action answer through the real control boundary never approve
 
   const matching = structuredConversation({ engine: "claude", pendingQuestions: [{ id: "host-old-plan", toolUseId: "toolu_old_plan" }] });
   expect(await answer(matching)).toMatchObject({ status: 200, body: { ok: true, structured: true, operationId: "op-plan" } });
-  expect(commands).toEqual([{ kind: "answer", operationId: "op-plan", idempotencyKey: "op-plan", conversationId: matching.conversationId, attentionId: "host-old-plan", resolution: { behavior: "allow" } }]);
+  expect(commands).toEqual([{ kind: "answer", operationId: "op-plan", idempotencyKey: "op-plan", conversationId: matching.conversationId, attentionId: "host-old-plan", requestBinding: expect.stringMatching(/^[a-f0-9]{64}$/), resolution: { behavior: "allow" } }]);
 });
 
 test("structured compact enters the durable command channel for the owned codex thread", async () => {

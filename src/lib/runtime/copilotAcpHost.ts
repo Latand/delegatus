@@ -1,3 +1,5 @@
+import type { AnswerDispatch } from "./engineHost";
+import { acpAnswerBinding } from "./answerBinding";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { readNativePromptAnchor } from "@/lib/agentState/transcript";
@@ -364,7 +366,7 @@ export class CopilotAcpHost implements EngineHost {
   private readonly pending = new Map<number, PendingRequest>();
   /** Open `session/request_permission` requests by attention id, with the
       JSON-RPC id the answer has to carry. */
-  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject }>();
+  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject; requestBinding: string }>();
   /** Turns this host cancelled. A cancelled prompt answers `end_turn` in CLI
       1.0.87, so the host remembers the cancel instead of trusting the reply. */
   private readonly cancelledTurns = new Set<string>();
@@ -694,7 +696,7 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   /** Answers an open `session/request_permission` with the chosen option. */
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     const open = this.attentions.get(attentionRef);
     if (!open) throw new Error("Copilot attention is not open");
     const optionId = typeof value === "string"
@@ -712,6 +714,7 @@ export class CopilotAcpHost implements EngineHost {
     if (options.length > 0 && !options.some((option) => stringField(option, "optionId") === chosen)) {
       throw new Error("Copilot permission answer names an option the request did not offer");
     }
+    dispatch?.beforeWrite();
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
@@ -813,6 +816,10 @@ export class CopilotAcpHost implements EngineHost {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: `stdio:${pid}` } : null };
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    return this.attentions.get(id)?.requestBinding;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -982,12 +989,14 @@ export class CopilotAcpHost implements EngineHost {
         return;
       }
       const attentionId = `copilot-permission:${String(id)}`;
-      this.attentions.set(attentionId, { rpcId: id, request: params });
       const toolCall = record(params.toolCall);
+      const requestBinding = acpAnswerBinding("copilot", this.identity.sessionId, id, this.running.turnId, stringField(toolCall, "toolCallId"), this.cursor + 1);
+      this.attentions.set(attentionId, { rpcId: id, request: params, requestBinding });
       this.emit({
         kind: "attention",
         id: attentionId,
         method: "session/request_permission",
+        requestBinding,
         attention: {
           /* `title` and `tool` are what the attention projection reads for
              every engine; the raw ACP request stays beside them. */

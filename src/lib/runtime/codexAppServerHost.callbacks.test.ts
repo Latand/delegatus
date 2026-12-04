@@ -10,6 +10,7 @@ import { CodexAppServerHost } from "./codexAppServerHost";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
 import { codexHostColumns } from "./registry";
+import { parseRuntimeCommand } from "./commands";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
@@ -79,9 +80,12 @@ describe("durable Codex callbacks", () => {
       const resolution = scenario === "long-label" ? questionsResolution(restored as RuntimeAttention, [[0]])
         : restored.request.protocol!.actions![scenario === "permission-scope" ? 1 : 0]!.response;
       expect(Buffer.byteLength(JSON.stringify(resolution))).toBeLessThan(256);
-      const command = { kind: "answer" as const, conversationId: conversation.id, attentionId: id, resolution,
-        operationId: "large-answer", idempotencyKey: "large-answer" };
-      expect(journal.executeOperation(command).receipt.status).toBe("pending");
+      expect(restored.requestBinding).toBe(host.agentAttentionBinding(id));
+      expect(restored.requestBinding).toMatch(/^[a-f0-9]{64}$/);
+      const command = parseRuntimeCommand("answer", { conversationId: conversation.id, attentionId: id, resolution,
+        requestBinding: restored.requestBinding, operationId: "large-answer", idempotencyKey: "large-answer" });
+      expect(journal.executeOperation(command).receipt).toMatchObject({ status: "pending", requestBinding: restored.requestBinding });
+      expect(journal.effectBatch(100, ["runtime.answer"])[0]?.payload.requestBinding).toBe(restored.requestBinding);
       await kickStructuredDeliveryQueue();
       await waitForCondition(() => {
         const receipt = journal.operationResult("large-answer")?.receipt;
@@ -91,6 +95,7 @@ describe("durable Codex callbacks", () => {
       const writes = () => server.requests.filter(message => message.id === "large-request" && "result" in message);
       expect(writes()).toHaveLength(1);
       expect(writes()[0]!.result).toEqual(expected);
+      expect(journal.executeOperation(command)).toMatchObject({ replayed: true, receipt: { status: "answered" } });
       await host.answer(id, resolution);
       await host.answer(id, expected);
       expect(writes()).toHaveLength(1);
@@ -218,6 +223,8 @@ describe("durable Codex callbacks", () => {
     const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new FileRuntimeEventStore(metadataState), spawnProcess: fakeSpawn(server) });
     server.request("same-rpc", method, {});
     const id = (await host.health()).pendingAttention[0]!;
+    const binding = host.agentAttentionBinding(id);
+    expect(binding).toMatch(/^[a-f0-9]{64}$/);
     const pending = dispatched ? host.answer(id, response).catch(error => error as Error) : Promise.resolve(null);
     await host.release();
     if (dispatched) expect(await pending).toBeInstanceOf(Error);
@@ -230,6 +237,10 @@ describe("durable Codex callbacks", () => {
       successor.request("same-rpc", method, {});
       const newId = (await replacement.health()).pendingAttention.find(value => value !== id)!;
       expect(newId).toBeTruthy();
+      expect(replacement.agentAttentionBinding(id)).toBeUndefined();
+      expect(replacement.agentAttentionBinding(newId)).toMatch(/^[a-f0-9]{64}$/);
+      expect(replacement.agentAttentionBinding(newId)).not.toBe(binding);
+      expect(successor.requests.filter(message => message.id === "same-rpc" && "result" in message)).toEqual([]);
       await replacement.answer(newId, response);
       expect(successor.requests.filter(message => message.id === "same-rpc")).toHaveLength(1);
       expect(rows(new FileRuntimeEventStore(metadataState), thread).filter(event => event.kind === "attention-resolved" && event.id === id)).toHaveLength(0);
