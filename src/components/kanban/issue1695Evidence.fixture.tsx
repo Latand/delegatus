@@ -433,6 +433,7 @@ const STAGE_CHAIN = SCENARIO === "stage-chain";
    `spawn:` projection, the scanned transcript), for the layout shifts of creating an orchestrator. */
 const SEAT_CLS = SCENARIO === "seat-create-cls";
 const ORCH_FIRST = SCENARIO === "orchestrator-first" || SEAT_CLS;
+const TOUR_ENTRY = ORCH_FIRST ? new URLSearchParams(location.search).get("tour") : null;
 const ORCH_FIRST_OVERVIEW = SCENARIO === "orchestrator-first-overview";
 /* The setup guide on a fresh install that still runs on linked earlier state
    (`guide=installer`): the guide opens by itself with the old-state notice, no
@@ -652,7 +653,7 @@ const flowOf = (id: string) => (PIPELINES ? { flowId: id } : {});
 const now = Math.floor(Date.now() / 1000);
 const iso = (secondsAgo: number) => new Date((now - secondsAgo) * 1_000).toISOString();
 const MIN = 60;
-const INSTALLER_PROJECTS = INSTALLER_GUIDE ? [
+const INSTALLER_PROJECTS = INSTALLER_GUIDE || TOUR_ENTRY === "picker" || TOUR_ENTRY === "single" ? [
   { project: `repo-${"1".repeat(32)}`, displayName: "atlas-api", projectRoot: "/repo/atlas-api", conversations: 4, smt: now - 30 * MIN },
   { project: `repo-${"2".repeat(32)}`, displayName: "harbor-docs", projectRoot: "/repo/harbor-docs", conversations: 2, smt: now - 2 * 60 * MIN },
   { project: `repo-${"3".repeat(32)}`, displayName: "ledger-export", projectRoot: "/repo/ledger-export", conversations: 1, smt: now - 26 * 60 * MIN },
@@ -5297,7 +5298,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       : NEEDS_FILTER
       ? { files: needsFiles, projectCatalog: [{ project: PROJECT, conversations: needsFiles.length, smt: now }], flows: [], pipelines: needsPipelines, tasks: needsTasks }
       : ORCH_FIRST || (FM_SEAT && !fm.confirmed)
-      ? { files: SEAT_CLS ? files : [], projectCatalog: [{ project: PROJECT, conversations: SEAT_CLS ? files.length : 0, smt: now }, ...INSTALLER_PROJECTS], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
+      ? { files: SEAT_CLS ? files : [], projectCatalog: [{ project: PROJECT, conversations: SEAT_CLS ? files.length : 0, smt: now }, ...INSTALLER_PROJECTS.slice(0, TOUR_ENTRY === "single" ? 1 : undefined)], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
       : {
         files: RAIL && railNames.size ? shown.map((file) => (railNames.has(file.project) ? { ...file, projectName: railNamed(file.project, file.projectName) } : file)) : shown,
         projectCatalog: [...new Set(shown.map((file) => file.project))].filter((project) => !railCatalog.some((entry) => entry.project === project)).map((project) => {
@@ -5441,7 +5442,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === "/api/tasks" && method === "GET") launchAdvance();
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks: OVERVIEW_EMPTY || ORCH_FIRST || (FM_SEAT && !fm.confirmed) || ORCH_WALK ? [] : tasks });
-  if (ORCH_WALK && url.pathname === "/api/onboarding") {
+  if ((ORCH_WALK || TOUR_ENTRY) && url.pathname === "/api/onboarding") {
     const existing = params.get("install") === "existing";
     const stored = sessionStorage.getItem("evidence-walk");
     const marker = {
@@ -5939,6 +5940,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.seatReadsByScope[url.searchParams.get("scope") === "all" ? "all" : "project"] += 1;
     const all = { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } };
     if (url.searchParams.get("scope") === "all") return json({ all });
+    if (TOUR_ENTRY === "unreadable") return json({}, 503);
     return json({ seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: false, previous: [], currentTask: null, all });
   }
   if (url.pathname === "/api/orchestrator/seat") {

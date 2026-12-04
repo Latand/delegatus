@@ -513,7 +513,8 @@ Starts by itself once, the first time a seat on this install turns live,
 when the onboarding marker is not an `existing-install` one and its new
 `walk` field is null. Every stop has Skip; Skip or the last button writes
 `walk: "skipped" | "done"`. The menu row "Interface walk" starts it again on
-the current project.
+the current project when its seat is live. Where it cannot start it never
+opens the setup guide in its place (§3.9).
 
 | # | Anchor (desktop / phone) | Title | Body |
 |---|---|---|---|
@@ -544,11 +545,21 @@ Mockups: `walk-1-1440.png`, `walk-1-1280.png`, `walk-1-1280-uk.png`,
 
 ### 3.9 Re-entry from the menu
 
-The rail menu (`ProjectRail.tsx:432-457`) and the phone's
-`onboardingMobileMenuEntries` (`src/components/onboarding/menuEntries.tsx:12-18`)
-gain one row, "Interface walk", between "Setup guide" and "Agent mapping". On
-a project with a live seat it starts the walk there; anywhere else it opens
-the guide at its first unfinished step.
+The desktop menu (`HeaderMenu.tsx`) and the phone's
+`onboardingMobileMenuEntries` (`src/components/onboarding/menuEntries.tsx`)
+list "Interface walk" under Help and learning. On
+a project with a live seat it starts the walk there. Otherwise both layouts
+show a small dialog (`TourEntry`) that explains what the tour needs. The setup
+guide opens only on an explicit request.
+
+| State | It says | It offers |
+|---|---|---|
+| Overview, no project open | The tour needs an open project. | The guide’s repository picker. A single repository gets an Open button that continues the tour. With no eligible repository, it explains that no projects are available and offers the setup guide. |
+| Project without a live seat | The tour shows the orchestrator at work, and this project has none yet. | "Create the orchestrator" opens the project’s create draft. The tour starts when the seat goes live. Leaving the project cancels the wait. |
+| The seat read failed | The state of the orchestrator could not be read. | "Try again" reads once more. A live seat starts the tour. A vacancy brings up the create action. |
+
+Escape and the close button leave without starting anything, and focus returns
+to the menu's ⋯ button.
 
 Mockups: `menu-walk-1440.png`, `menu-walk-1280.png`, `menu-walk-390.png`.
 

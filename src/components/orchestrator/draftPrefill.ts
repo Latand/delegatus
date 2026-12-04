@@ -30,8 +30,10 @@ export type OrchestratorDraftLaunch = {
 
 export type OrchestratorDraftRequest = {
   project: string;
-  /** Null opens the seat as it is: the project already has one. */
+  /** Null preserves the existing launch choices. */
   launch: OrchestratorDraftLaunch | null;
+  /** Open the create draft with the current choices, without submitting it. */
+  create?: boolean;
   /** Designate once the draft is ready (the guide's Create). */
   confirm?: boolean;
 };
@@ -70,8 +72,9 @@ export function requestOrchestratorDraft(request: OrchestratorDraftRequest): voi
     writeSeatDraftField(request.project, "effort", request.launch.effort);
     writeSeatDraftField(request.project, "accountId", request.launch.account ?? "");
   }
-  pendingOpen = { project: request.project, opens: request.launch ? "draft" : "seat" };
-  pendingReveal = request.launch ? request.project : null;
+  const draft = request.launch || request.create;
+  pendingOpen = { project: request.project, opens: draft ? "draft" : "seat" };
+  pendingReveal = draft ? request.project : null;
   /* A request without confirm clears any older one. */
   pendingConfirm = request.confirm && request.launch ? { project: request.project, at: Date.now(), launch: request.launch } : null;
   pendingBoard = request.project;
@@ -280,7 +283,7 @@ export function useOrchestratorDraftReveal(project: string, target: RefObject<HT
       reveal();
     }
     const off = onOrchestratorDraftRequest((request) => {
-      if (request.project !== project || !request.launch) return;
+      if (request.project !== project || !(request.launch || request.create)) return;
       pendingReveal = null;
       reveal();
     });
