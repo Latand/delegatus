@@ -17,6 +17,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
+import { recoverClaudeTurnEnd, type TurnJournalClient } from "./recoveredTurnEnd";
 import { AgentTranscriptCache, fileSignature, transcriptVersionMatches } from "./transcript";
 import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
   readAgentProjection, readAgentStateMetrics, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
@@ -34,6 +35,7 @@ export interface AgentStatePorts {
   release: string;
   backgroundWork?: typeof verifiedBackgroundWork;
   settleMemory?: (entry: AgentRegistryEntry, conversationId: string | null, turn: NativeTurn) => boolean;
+  runtimeClient?: () => TurnJournalClient | null;
 }
 function nativeBoundaryId(turn: NativeTurn | null): string | null {
   return turn?.nativeId ?? (turn?.promptOrdinal != null ? `ordinal:${turn.promptOrdinal}` : null);
@@ -422,18 +424,20 @@ export class AgentStateService {
       else if (names.length) projection.retainedBackground = names;
     }
     const eventId = `${String(observedAt).padStart(14, "0")}:${digest([facts.subject, revision, native.transcript.determined ? native.transcript.value.signature : "unknown", projection.verdict.state, divergence]).slice(0, 40)}`;
-    const guard = () => {
+    const guard = (checkSourceLedger = true) => {
       if (!allowed() || this.ports.process(process) !== processStatus) return false;
       if (claimIdentity && this.ports.process(claimIdentity) !== claimStatus) return false;
       const latest = registry.hostEntry(entry.key);
       if (!latest || entryRevision(latest) !== revision) return false;
-      if (registry.agentStateRead(file => snapshotFacts(file, latest).obligationsRevision) !== source.obligationsRevision) return false;
+      const latestSource = registry.agentStateRead(file => snapshotFacts(file, latest));
+      if (latestSource.obligationsRevision !== source.obligationsRevision
+        || latestSource.conversationRevision !== source.conversationRevision) return false;
       if (digest(source.conversationCurrent ? this.ports.memory(latest, source.conversationId) : null) !== digest(candidateMemory)) return false;
       if (entry.claimOwner) {
         const identity = structuredClaimIdentity(entry.claimOwner);
         if (owner.determined && owner.value === "absent" && (!identity || this.ports.process(identity) !== "dead")) return false;
       }
-      if (ledgerPath && ledger?.transcript.determined) {
+      if (checkSourceLedger && ledgerPath && ledger?.transcript.determined) {
         try { if (fileSignature(fs.statSync(ledgerPath, { bigint: true })) !== ledger.transcript.value.signature) return false; }
         catch { return false; }
       }
@@ -444,6 +448,17 @@ export class AgentStateService {
       }
       return true;
     };
+    let commitCurrent = guard;
+    if (entry.key.engine === "claude" && repair && owner.determined && owner.value === "absent"
+      && source.conversationCurrent && source.conversationId && localRef && native.turn.determined
+      && native.turn.value.outcome === "completed" && native.turn.value.at !== null
+      && (native.turn.value.closing === "assistant" || native.turn.value.closing === "result")
+      && this.ports.runtimeClient) {
+      const recovered = await recoverClaudeTurnEnd(registry, entry, source.conversationId, localRef, native.turn.value.at,
+        this.writer, this.ports.runtimeClient(), guard);
+      if (!recovered) return null;
+      commitCurrent = recovered;
+    }
     const committed = await registry.deliveryWriteOrBusy({ label: "agent-state.reconcile" }, () => {
       const committed = commitAgentObservation(registry,
       { entry, conversationRevision: source.conversationRevision, previousRevision: previous?.revision, projection, repair, repairConversation,
@@ -451,7 +466,7 @@ export class AgentStateService {
           reason: divergence ?? projection.verdict.reason, divergence, writer: this.writer, release: this.ports.release,
           evidence: [facts.process.evidence, facts.owner.evidence, facts.turn.evidence,
             ...(idleMemoryNativeOpen ? [ev("host-memory", `seq:${memory!.eventCursor}`)] : []),
-            ...(ledger?.turn.determined ? [ledger.turn.evidence] : [])] } }, guard);
+            ...(ledger?.turn.determined ? [ledger.turn.evidence] : [])] } }, commitCurrent);
       // No await separates the committed repair from its host-memory adapter.
       // A journal insertion refusal therefore has no native-memory effects.
       if (committed && repair && owner.determined && owner.value === "held" && native.turn.determined) {
@@ -527,6 +542,7 @@ export async function startAgentStateService(): Promise<void> {
   const owns = () => viewerReleaseOwnsTraffic() && controller.structuredDeliveryPublicationState() === "ready";
   const service = new AgentStateService({ registry, now: Date.now, owns, process: observeAgentProcess,
     release: hotStateWriterRevision(dirname(registry.filename)) ?? "unknown",
+    runtimeClient: runtimeHostClient,
     memory: (entry, conversationId) => {
       if (!conversationId) return null;
       const held = controller.structuredDeliveryHostForConversation(conversationId, registry);
