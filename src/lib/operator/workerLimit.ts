@@ -2,9 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
-import { canonicalProject, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
-import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
-import { withFileTransactionAsync, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 
 export const WORKER_LIMIT_DEFAULT = 3;
 export const WORKER_LIMIT_MIN = 1;
@@ -129,76 +128,6 @@ function writeLimits(file: string, stored: WorkerLimits) {
   }
 }
 
-type GovernorAction = { kind: "raise"; project: string } | { kind: "lower" } | { kind: "critical"; byProject: ReadonlyMap<string, number> };
-type GovernorActor = WorkerLimitActor & { kind: "legatus" };
-
-function adjustLimits(stored: WorkerLimits, action: GovernorAction, actor: GovernorActor, reason: string, at: string) {
-  const machine = stored.machine?.value ?? WORKER_LIMIT_DEFAULT;
-  let changed = false;
-  const adjust = (key: string | null, from: number, target: number) => {
-    const value = Math.max(WORKER_LIMIT_MIN, Math.min(WORKER_LIMIT_MAX, target));
-    if (!isWorkerLimit(value) || value === from) return;
-    recordLimit(stored, key, value, actor, reason, null, from, at);
-    changed = true;
-  };
-  if (action.kind === "raise") {
-    const key = canonicalProject(action.project);
-    const entry = projectWorkerLimit(key, stored);
-    if (pinned(entry ?? stored.machine)) return "Worker limit pinned";
-    removePredecessors(stored, key);
-    const from = entry?.value ?? machine;
-    adjust(key, from, from + 1);
-  } else {
-    const overrides = new Set<string>();
-    for (const [key, own] of Object.entries(stored.projects)) {
-      const project = canonicalProject(key);
-      overrides.add(project);
-      if (pinned(own)) continue;
-      const running = action.kind === "critical" ? action.byProject.get(project) ?? 0 : null;
-      adjust(key, own.value, running === null ? own.value - 1 : Math.min(own.value, running));
-    }
-    if (!pinned(stored.machine)) {
-      // The default applies separately to every project, including idle ones.
-      // Preserve the occupied slots of projects that inherited the old default.
-      if (action.kind === "critical") {
-        for (const [key, running] of action.byProject) {
-          if (running <= WORKER_LIMIT_MIN || overrides.has(key)) continue;
-          const value = Math.min(running, machine);
-          if (value > WORKER_LIMIT_MIN) {
-            recordLimit(stored, key, value, actor, reason, null, machine, at);
-            changed = true;
-          }
-        }
-      }
-      adjust(null, machine, action.kind === "critical" ? WORKER_LIMIT_MIN : machine - 1);
-    }
-  }
-  return changed ? undefined : "Worker limit pinned or at its bound";
-}
-
-/** Reserve the observation durably before publishing its adjustment. Both
- * the settings and worker-limit writers share their locks with this check. */
-export function governWorkerLimits(
-  action: GovernorAction, actor: GovernorActor, reason: string, at: string,
-  checkpoint: (holdReason?: string) => Promise<boolean>, current: () => boolean, signal?: AbortSignal,
-) {
-  const file = statePath("worker-limit.json");
-  return withFileTransactionAsync(file, "worker limit store is busy", async () => {
-    if (!current()) return;
-    cache = null;
-    const stored = readWorkerLimits();
-    if (stored.unreadable) {
-      await checkpoint("Worker limit store is unreadable");
-      throw new Error("worker limit store is unreadable");
-    }
-    const hold = withProjectAliasSnapshot(projectAliasSnapshot({ strict: true }), () => adjustLimits(stored, action, actor, reason, at));
-    if (await checkpoint(hold) && hold === undefined && current()) {
-      stored.history = stored.history.slice(-500);
-      await writeJsonDurablyIfCurrent(file, stored, current);
-      cache = null;
-    }
-  }, { label: "capacity-governor", signal });
-}
 export function setMachineWorkerLimit(value: number | null, actor: WorkerLimitActor, reason: string | null, requestId: string | null = null) {
   return setLimit(null, value, actor, reason, requestId);
 }
