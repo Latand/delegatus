@@ -352,7 +352,11 @@ test.each(["selection refusal", "closed backlog"] as const)("one unchanged relea
       cleanup.push(...grants.map(grant => grant.release));
       expect(grants.map(grant => grant.id)).toEqual([expected]);
       expect(startPipelineControllerJob("new-arrival", async () => {}, async () => "held")).toBe(false);
-      expect(startPipelineControllerJob(expected, async () => {}, async () => "unchanged")).toBe(true);
+      expect(startPipelineControllerJob(expected, async () => {
+        const remaining = loadPipelines();
+        remaining.find(row => row.id === expected)!.stateDetail = null;
+        savePipelines(remaining);
+      }, async () => "unchanged")).toBe(true);
       await waitForPipelineControllerJob(expected, "settlement");
       grants[0]!.release();
     }
@@ -371,6 +375,7 @@ test.each(["unreadable head", "early selection refusal"] as const)("a slot-relea
     const oldest = { ...lane, stateDetail: "passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:00.000Z" };
     const peer = { ...structuredClone(lane), id: "readable-peer",
       ...pipelineIdentity("readable-peer", lane.task, lane.repoDir),
+      delivery: undefined,
       stateDetail: "passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:01.000Z" };
     savePipelines(mode === "unreadable head" ? [oldest, peer] : [oldest]);
     const releases = Array.from({ length: 4 }, () => latch());
@@ -445,6 +450,7 @@ test("a fresh controller reserves the only free slot for the oldest persisted wa
     const { lane } = await committing();
     const [younger, older] = ["younger", "older"].map((id, i) => ({
       ...structuredClone(lane), id, ...pipelineIdentity(id, lane.task, lane.repoDir),
+      delivery: undefined,
       stateDetail: `passed-stage handoff waiting for the settlement pool since 2026-10-29T08:00:0${1 - i}.000Z`,
     }));
     savePipelines([younger!, older!]);
