@@ -7289,6 +7289,11 @@ export class AgentRegistry {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
   }
 
+  startupConversationIds(conversationId: ViewerConversationId): ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId))
+      .filter(id => file.conversations[id]), { skipColdKeyInitialization: true });
+  }
+
   /** Liveness needs every generation and artifact-path owner for one
       conversation, plus its aliases and launch receipts. Keep that read keyed
       so a targeted poll does not hydrate unrelated host rows from retained
@@ -7395,9 +7400,8 @@ export class AgentRegistry {
 
   /** Cheap revision fence for work resumed across controller ticks. */
   livenessRevision(): string {
-    if (this.sqliteStore) return this.sqliteStore.terminationRevision();
-    const stat = fs.statSync(this.filename, { bigint: true });
-    return `file:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) return this.sqliteStore.terminationRevision();
+    return `file:${registryFileSignature(this.filename)}`;
   }
 
   /** Store identity, separate from the revision that changes on every commit.
@@ -7532,6 +7536,8 @@ export class AgentRegistry {
           if (originalOwner) result.deliveryOperationOwners[owner.retryOfOperationId] = clone(originalOwner);
         }
       }
+      const physical = file.heldDeliveries[operationId];
+      if (physical?.command.operationId === operationId) result.heldDeliveries[physical.id] = clone(physical);
       for (const delivery of registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
       /* Receipt-only readers need a held conversation's switch phase.
          Settlement also needs the recipient generations and host turn state,
@@ -7560,7 +7566,7 @@ export class AgentRegistry {
         }
       }
       return result;
-    });
+    }, { skipColdKeyInitialization: true });
   }
 
   /** One original message key, including its retained owner and aliases.
@@ -7953,13 +7959,20 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  hotStructuredEntryKeys(kinds: readonly string[]): string[] {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return this.sqliteStore.hotStructuredEntryKeys(kinds);
+    }
+    return registryKeysMatching(this.readOnlySnapshot(), "entries", "structuredHost.kind", kinds);
+  }
+
   /** One startup host and its membership identities, under a keyed read
       transaction. Linked-task admission optionally includes path identities.
       No lazy row or lookup escapes into the ownership callback. */
-  startupHostSnapshot(key: SessionKey, includeArtifactPath = false): RegistryFile {
+  startupHostSnapshot(key: SessionKey | string, includeArtifactPath = false): RegistryFile {
     return this.readKeyed(file => {
       const result = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
-      const entryKey = sessionKeyId(key);
+      const entryKey = typeof key === "string" ? key : sessionKeyId(key);
       const entry = file.entries[entryKey];
       if (entry) result.entries[entryKey] = clone(entry);
       // Linked-task admission also recognizes a generation by its artifact.
@@ -7972,7 +7985,7 @@ export class AgentRegistry {
       })) : undefined;
       const conversations = selectedRows ? [...selectedRows.values()] : includeArtifactPath && entry
         ? Object.values(file.conversations).filter(conversation => conversation.generations.some(generation =>
-            (conversation.engine === key.engine && generation.id === key.sessionId) || generation.path === entry.artifactPath))
+            (sessionKeyId({ engine: conversation.engine, sessionId: generation.id }) === entryKey) || generation.path === entry.artifactPath))
         : registryConversationsForEntryKey(file, entryKey);
       // Admission's path fallback chooses in collection order. Insert those
       // matches before expanding aliases, which may have another identity.
@@ -13481,6 +13494,41 @@ export class AgentRegistry {
       const conversation = file.conversations[resolveConversationAlias(file, delivery.conversationId)];
       return Boolean(conversation && (conversation.migration || deliveryHasDurableClaimOwner(file, conversation, delivery)));
     }, { skipColdKeyInitialization: true });
+  }
+
+  *pendingSettlementOperationIds(): Generator<string[]> {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      yield* this.sqliteStore.pendingSettlementOperationIds();
+      return;
+    }
+    const file = this.readOnlySnapshot();
+    const ids = registryRowsMatching(file, "heldDeliveries", "state", ["held", "assigned", "delivery-uncertain"])
+      .map(row => row.command.operationId);
+    for (const [id, owner] of Object.entries(file.deliveryOperationOwners)) {
+      if (ownsItsSettlement(owner) && owner.terminalState === null) ids.push(id);
+    }
+    yield [...new Set(ids)];
+  }
+
+  *recentEndingPages(since: number): Generator<string[]> {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      yield* this.sqliteStore.recentEndingPages(since);
+      return;
+    }
+    let page: string[] = [];
+    for (const [id, owner] of Object.entries(this.readOnlySnapshot().deliveryOperationOwners)) {
+      if (Date.parse(owner.settledAt ?? "") >= since) page.push(id);
+      if (page.length === 32) { yield page; page = []; }
+    }
+    if (page.length) yield page;
+  }
+
+  *legacyEndingPages(since: number, previous?: { identity: string | null; seq: number }) {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return yield* this.sqliteStore.legacyEndingPages(since, previous);
+    }
+    // JSON normalization already included every inferred owner.
+    return undefined;
   }
 
   /** Startup selects only unsettled outcomes; each operation is re-read

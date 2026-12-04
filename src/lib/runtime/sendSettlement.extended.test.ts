@@ -1551,17 +1551,18 @@ test("seat inbox registry binding is atomic and a subsequent single dispatch cle
   } finally { active.close(); }
 });
 
-for (const refuses of [false, true]) test(`settlement sweep prepares selection and uses keyed receipts (refusal=${refuses})`, async () => {
+for (const refuses of [false, true]) test(`settlement sweep selects pending operations and uses keyed receipts (refusal=${refuses})`, async () => {
   const active = fixture(`prepared-sweep-${refuses}`, { sqlite: true, now: () => Date.parse("2026-10-22T00:00:00Z") });
   const read = active.registry.readOnlySnapshot.bind(active.registry);
   const prepare = active.registry.prepareReadOnlySnapshot.bind(active.registry);
+  const select = active.registry.pendingSettlementOperationIds.bind(active.registry);
   try {
     const { operationId } = acceptSend(active, { clientMessageId: "prepared-sweep", operationId: "operation-prepared-sweep" });
     active.journal.transitionOperation(operationId, "delivering");
     active.journal.transitionOperation(operationId, "delivered");
-    const file = await prepare();
-    let preparations = 0;
-    active.registry.prepareReadOnlySnapshot = async () => { preparations++; if (refuses) throw new Error("selection unavailable"); return file; };
+    let selections = 0;
+    active.registry.prepareReadOnlySnapshot = async () => { throw new Error("settlement sweep prepared the whole registry"); };
+    active.registry.pendingSettlementOperationIds = () => { selections++; if (refuses) throw new Error("selection unavailable"); return select(); };
     active.registry.readOnlySnapshot = () => { throw new Error("settlement sweep refreshed the whole registry synchronously"); };
     // Acceptance reads the real clock, so the sweep's frozen clock follows it.
     const sweepAt = AFTER_THE_WINDOW();
@@ -1573,11 +1574,116 @@ for (const refuses of [false, true]) test(`settlement sweep prepares selection a
       expect((await sweep).settled).toEqual([{ operationId, state: "delivered", duplicateRisk: false }]);
       mirrorSettledReceipts(active.registry, { open: () => [{ operationId } as import("./deliveryProgress").DeliveryProgressRecord], uncertain: () => [], settle: () => {} });
     }
-    expect(preparations).toBe(1);
+    expect(selections).toBe(1);
   } finally {
+    active.registry.pendingSettlementOperationIds = select;
     active.registry.readOnlySnapshot = read; active.registry.prepareReadOnlySnapshot = prepare;
     active.registry.close(); active.close();
   }
+});
+
+test("the controller timer restores peer admissions and recent endings without refreshing the whole registry", async () => {
+  const active = fixture("keyed-restoration-timer", { sqlite: true });
+  const peer = new AgentRegistry(active.registryPath, undefined, undefined, { sqliteMode: "sqlite",
+    sqliteFilename: path.join(path.dirname(active.registryPath), "agent-registry.sqlite") });
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const now = Date.now();
+  const progress = new DeliveryProgressStore(path.join(path.dirname(active.registryPath), "progress.sqlite"), () => now);
+  const mark = progress.completenessMark();
+  try {
+    await active.registry.prepareReadOnlySnapshot();
+    await bindStructuredDeliveryQueue([], { registry: active.registry, client: active.client, progress, deferStartupWork: true,
+      settlementSweepMs: 30, watchdogIntervalMs: 0, hostlessSettleIntervalMs: 0 });
+    const read = spyOn(active.registry, "readOnlySnapshot").mockImplementation(() => { throw new Error("whole registry read"); });
+    const prepare = spyOn(active.registry, "prepareReadOnlySnapshot").mockImplementation(async () => { throw new Error("whole registry preparation"); });
+    try {
+      const open = peer.holdDelivery(active.conversationId, "open send", "timer-open");
+      const ended = peer.holdDelivery(active.conversationId, "ended send", "timer-ended");
+      peer.recordDeliveryOutcome(ended.id, "delivered", null, "delivered");
+      for (let tick = 0; tick < 100; tick++) {
+        if (progress.get(open.command.operationId) && progress.get(ended.command.operationId) && progress.completenessMark() > mark) break;
+        await Bun.sleep(20);
+      }
+      expect(progress.get(open.command.operationId)?.originalKey).toBe("timer-open");
+      expect(progress.get(ended.command.operationId)?.terminal?.state).toBe("delivered");
+      expect(progress.completenessMark()).toBeGreaterThan(mark);
+      const legacy = peer.holdDelivery(active.conversationId, "predecessor ending", "timer-legacy");
+      peer.recordDeliveryOutcome(legacy.id, "delivered", null, "delivered");
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(path.join(path.dirname(active.registryPath), "agent-registry.sqlite"));
+      try {
+        db.transaction(() => {
+          db.run("DELETE FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?", [legacy.command.operationId]);
+          db.run("UPDATE registry_rows SET value_json=json_remove(value_json,'$.command') WHERE collection='heldDeliveries' AND row_key=?", [legacy.id]);
+        })();
+      } finally { db.close(); }
+      for (let tick = 0; tick < 100 && !progress.get(legacy.id); tick++) await Bun.sleep(20);
+      expect(progress.get(legacy.id)?.terminal?.state).toBe("delivered");
+      expect(read).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); prepare.mockRestore(); }
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry: active.registry, client: null });
+    progress.close(); peer.close(); active.registry.close(); active.close();
+  }
+});
+
+for (const boundary of ["deadline", "limit"] as const) test(`a sweep dispatches its due prefix at the ${boundary} and resumes on the next key`, async () => {
+  const active = fixture("fair-sweep", { sqlite: true });
+  const running = new Set<string>();
+  const ids = ["first-due", "second-due"];
+  const second = secondConversation(active, "fair-second");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let time = 0;
+  let firstTick: ReturnType<typeof settleDueSends> | undefined;
+  const clock = spyOn(performance, "now").mockImplementation(() => time);
+  try {
+    for (const [index, operationId] of ids.entries()) {
+      acceptSend(index ? second : active, { operationId, clientMessageId: operationId });
+      active.journal.transitionOperation(operationId, "delivering");
+      active.journal.transitionOperation(operationId, "delivered");
+    }
+    const seen: string[] = [];
+    const client = { ...active.client, operationStatus: async (...args: Parameters<RuntimeHostClient["operationStatus"]>) => {
+      if (args[0] === ids[0]) { entered.resolve(); await release.promise; }
+      return active.client.operationStatus(...args);
+    } };
+    const ports = { registry: active.registry, client, running, now: AFTER_THE_WINDOW, progress: null,
+      limit: boundary === "limit" ? 1 : 64,
+      onDeadline: (id: string) => { seen.push(id); if (boundary === "deadline") time += 30_001; } };
+    firstTick = settleDueSends(ports);
+    await Promise.race([entered.promise, firstTick.then(() => { throw new Error("first recipient was skipped"); })]);
+    expect((await settleDueSends(ports)).settled.map(row => row.operationId)).toEqual([ids[1]!]);
+    expect(running.has(active.conversationId)).toBe(true);
+    release.resolve();
+    expect((await firstTick).settled.map(row => row.operationId)).toEqual([ids[0]!]);
+    expect(seen).toEqual(ids);
+  } finally { release.resolve(); await firstTick; clock.mockRestore(); active.registry.close(); active.close(); }
+});
+
+test("a sweep settles an assigned predecessor reservation by its physical key", async () => {
+  const active = fixture("predecessor-sweep", { sqlite: true });
+  const { Database } = await import("bun:sqlite");
+  const peer = new Database(path.join(path.dirname(active.registryPath), "agent-registry.sqlite"));
+  try {
+    const reservation = active.registry.holdDelivery(active.conversationId, "legacy", "legacy-key", "text", [], null,
+      { operationId: "before-migration", kind: "send", policy: "interrupt-active" });
+    const deliveryId = reservation.id, operationId = reservation.command.operationId;
+    expect(active.registry.beginDeliveryAttempt(deliveryId, active.generationId)).toBeTruthy();
+    peer.run("DELETE FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?", [operationId]);
+    // The physical key also exists while a different operation owns it.
+    expect(active.registry.deliverySnapshotForOperation(deliveryId).heldDeliveries).toEqual({});
+    peer.run("UPDATE registry_rows SET value_json=json_remove(value_json,'$.command') WHERE collection='heldDeliveries' AND row_key=?", [deliveryId]);
+    expect(active.registry.deliverySnapshotForOperation(operationId).heldDeliveries).toEqual({});
+    active.journal.executeOperation({ kind: "send", operationId: deliveryId, conversationId: active.conversationId,
+      idempotencyKey: "legacy-key", text: "legacy", policy: "interrupt-active" });
+    active.journal.transitionOperation(deliveryId, "delivering");
+    active.journal.transitionOperation(deliveryId, "delivered");
+    expect((await settleDueSends({ registry: active.registry, client: active.client, now: AFTER_THE_WINDOW, progress: null })).settled)
+      .toEqual([{ operationId: deliveryId, state: "delivered", duplicateRisk: false }]);
+  } finally { peer.close(); active.registry.close(); active.close(); }
 });
 
 for (const expired of [false, true]) test(`progress mirror rechecks its owner and deadline between slices (expired=${expired})`, async () => {
@@ -1602,16 +1708,13 @@ for (const expired of [false, true]) test(`progress mirror rechecks its owner an
   }
 });
 
-test("concurrent asynchronous sweep selections claim a conversation only at dispatch", async () => {
+test("overlapping controller ticks share one selection and release it before settlement", async () => {
   const active = fixture("parallel-sweep-selection", { sqlite: true, now: () => Date.parse("2026-10-22T00:00:00Z") });
-  const prepare = active.registry.prepareReadOnlySnapshot.bind(active.registry);
+  const select = active.registry.pendingSettlementOperationIds.bind(active.registry);
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   let entered!: () => void;
   const reading = new Promise<void>(resolve => { entered = resolve; });
-  let ready!: () => void;
-  const selecting = new Promise<void>(resolve => { ready = resolve; });
-  const releases: Array<() => void> = [];
   const sweeps: Array<ReturnType<typeof settleDueSends>> = [];
   try {
     const { operationId } = acceptSend(active, { clientMessageId: "parallel-sweep", operationId: "operation-parallel-sweep" });
@@ -1619,10 +1722,8 @@ test("concurrent asynchronous sweep selections claim a conversation only at disp
     for (const id of [operationId, second.operationId]) {
       active.journal.transitionOperation(id, "delivering"); active.journal.transitionOperation(id, "delivered");
     }
-    const file = await prepare();
-    active.registry.prepareReadOnlySnapshot = async () => new Promise(resolve => {
-      releases.push(() => resolve(file)); if (releases.length === 2) ready();
-    });
+    let selections = 0;
+    active.registry.pendingSettlementOperationIds = () => { selections++; return select(); };
     let statusReads = 0;
     const client = { ...active.client, operationStatus: async (...args: Parameters<RuntimeHostClient["operationStatus"]>) => {
       statusReads++; entered(); await held; return active.client.operationStatus(...args);
@@ -1631,8 +1732,10 @@ test("concurrent asynchronous sweep selections claim a conversation only at disp
     const sweepAt = AFTER_THE_WINDOW();
     sweeps.push(settleDueSends({ registry: active.registry, client, running, progress: null, now: () => sweepAt }));
     sweeps.push(settleDueSends({ registry: active.registry, client, running, progress: null, now: () => sweepAt }));
-    await selecting; for (const resume of releases) resume();
     await reading; await new Promise<void>(resolve => setImmediate(resolve));
+    expect(selections).toBe(1);
+    expect((await settleDueSends({ registry: active.registry, client, running, progress: null, now: () => sweepAt })).settled).toEqual([]);
+    expect(selections).toBe(2);
     expect(statusReads).toBe(1);
     release();
     expect((await Promise.all(sweeps)).flatMap(result => result.settled)).toEqual([
@@ -1641,20 +1744,19 @@ test("concurrent asynchronous sweep selections claim a conversation only at disp
     ]);
     expect(running.size).toBe(0);
   } finally {
-    release(); for (const resume of releases) resume(); await Promise.allSettled(sweeps);
-    active.registry.prepareReadOnlySnapshot = prepare; active.registry.close(); active.close();
+    release(); await Promise.allSettled(sweeps);
+    active.registry.pendingSettlementOperationIds = select; active.registry.close(); active.close();
   }
 });
 
 for (const when of ["preparation", "selection"] as const) test(`a settlement selection whose controller retires during ${when} writes no later deadlines or receipts`, async () => {
   const active = fixture("retired-sweep-selection", { sqlite: true, now: () => Date.parse("2026-10-22T00:00:00Z") });
-  const prepare = active.registry.prepareReadOnlySnapshot.bind(active.registry);
+  const select = active.registry.pendingSettlementOperationIds.bind(active.registry);
   let owned = true, deadlines = 0, reads = 0;
   try {
     const { operationId } = acceptSend(active, { clientMessageId: "retired-sweep", operationId: "operation-retired-sweep" });
     acceptSend(active, { clientMessageId: "retired-sweep-second", operationId: "operation-retired-sweep-second" });
-    const file = await prepare();
-    active.registry.prepareReadOnlySnapshot = async () => { if (when === "preparation") owned = false; return file; };
+    active.registry.pendingSettlementOperationIds = () => { if (when === "preparation") owned = false; return select(); };
     const client = { ...active.client, operationStatus: async () => { reads++; return null; } };
     const sweepAt = AFTER_THE_WINDOW();
     await expect(settleDueSends({ registry: active.registry, client, progress: null,
@@ -1663,7 +1765,7 @@ for (const when of ["preparation", "selection"] as const) test(`a settlement sel
     })).rejects.toThrow("settlement owner retired");
     expect(deadlines).toBe(when === "preparation" ? 0 : 1); expect(reads).toBe(0);
     expect(sendReceiptFor(active.registry.deliverySnapshotForOperation(operationId), operationId)?.state).toBe("in-flight");
-  } finally { active.registry.prepareReadOnlySnapshot = prepare; active.registry.close(); active.close(); }
+  } finally { active.registry.pendingSettlementOperationIds = select; active.registry.close(); active.close(); }
 });
 
 

@@ -9,7 +9,7 @@ import { withHostStopOrigin } from "./hostExit";
 import { checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
 import { prepareSeatQuotaDispatch } from "@/lib/monitor/seatQuotaRecovery";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
+import { startupPreparation, startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
@@ -40,7 +40,7 @@ import { handoffQueue } from "./handoffQueueStore";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
-import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsAsync } from "./recordWait";
+import { conversationActorRunning, recordObservedWait, recordWait, restoreRecentEndings, restorePendingRecord } from "./recordWait";
 
 /** How many times a failed switch's hold is asked for before it is given up
     and logged; each attempt waits up to the registry's lock deadline. */
@@ -2667,7 +2667,7 @@ export async function bindStructuredDeliveryQueue(
       // This is a selection only. Marker repair, publication and terminal
       // settlement still read current ownership under their existing guards.
       const markerSnapshot = prepared?.registry === registry && registryStartupSelectionUnchanged(prepared.snapshot) === true
-        ? prepared.snapshot : await registry.prepareReadOnlySnapshot();
+        ? prepared.snapshot : await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry, prepared?.work));
       assertActive();
       const markerKeys = [...startupStructuredHostKeys(markerSnapshot, prepared?.work)];
       await forEachStartupBatch(markerKeys, async key => {
@@ -2704,7 +2704,7 @@ export async function bindStructuredDeliveryQueue(
         fallbackJournal = journal;
       }
       const sweep = registry.startupFallbackSweep?.(journal);
-      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot() : markerSnapshot;
+      const startupSnapshot = sweep?.keys.length ? await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry, [...markerKeys, ...sweep.keys])) : markerSnapshot;
       const fallbackKeys = new Set([...markerKeys, ...(sweep?.keys ?? [])]);
       /* Read only to skip republishing a projection that already says what
          this pass would say. It decides nothing else: the state published
@@ -2867,6 +2867,7 @@ export async function bindStructuredDeliveryQueue(
       }).finally(() => { if (notices === run) notices = null; });
     });
     let restoration: Promise<void> | null = null;
+    let loadingProgress: Promise<void> | null = null;
     settlementSweepTimer = setInterval(() => {
       if (stopped || state.activeQueue !== queue) return;
       /* A3: an open record or an ending a crash or the inventory sidecar left
@@ -2878,38 +2879,42 @@ export async function bindStructuredDeliveryQueue(
       // A slow settlement belongs only to its conversation. It cannot hold a
       // terminal failure's notification behind the whole sweep.
       requestFailureNotices();
+      const active = () => {
+        if (stopped || state.activeQueue !== queue) throw new Error("delivery settlement owner retired");
+      };
+      const loaded = loadingProgress ??= progressStore.loadCooperatively(active).finally(() => { loadingProgress = null; });
       if (!restoration) restoration = (async () => {
-        const active = () => {
-          if (stopped || state.activeQueue !== queue) throw new Error("delivery restoration owner retired");
-        };
         try {
           const deadline = performance.now() + 30_000;
-          const complete = await restoreMissingRecordsAsync(registry, progressStore, sweptAt, active, deadline);
+          await loaded;
+          active();
+          const restoredRevision = registry.livenessRevision();
+          const complete = await withViewerOperation("delivery-progress.restore", () =>
+            restoreRecentEndings(registry, progressStore, sweptAt, active, deadline));
           active();
           await mirrorSettledReceiptsAsync(registry, progressStore, sweptAt, active, deadline);
           active();
-          if (complete) progressStore.checkpoint(sweptAt - sweepMs);
+          if (complete && registry.livenessRevision() === restoredRevision) progressStore.checkpoint(sweptAt - sweepMs);
         } catch (error) {
           if (!stopped && state.activeQueue === queue) controllerDiagnosticError("[structured delivery] progress restoration failed", { error: error instanceof Error ? error.message : String(error) });
         }
       })().finally(() => { restoration = null; });
-      void settleDueSends({
+      void loaded.then(() => settleDueSends({
         registry,
         client,
-        assertActive: () => {
-          if (stopped || state.activeQueue !== queue) throw new Error("delivery settlement owner retired");
-        },
+        assertActive: active,
         progress: {
           get: operationId => progressStore.get(operationId),
           deadline: (...args) => { if (!stopped && state.activeQueue === queue) progressStore.deadline(...args); },
           settle: (...args) => { if (!stopped && state.activeQueue === queue) progressStore.settle(...args); },
         },
         running: settling,
+        onPending: (id, file) => restorePendingRecord(registry, progressStore, id, file),
         onDeadline: (operationId, _conversationId, deadline) => {
           progressStore.deadline(operationId, deadline?.deadlineAt ?? null, deadline?.policy ?? null);
         },
         onSettled: () => { requestDrain(); requestFailureNotices(); },
-      }).catch((error) => {
+      })).catch((error) => {
         if (!stopped && state.activeQueue === queue) controllerDiagnosticError("[structured delivery] background settlement failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }, sweepMs);

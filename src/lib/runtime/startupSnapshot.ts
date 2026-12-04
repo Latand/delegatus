@@ -55,7 +55,7 @@ export function startupHostSnapshot(registry: AgentRegistry, key: SessionKey, in
   return typeof registry.startupHostSnapshot === "function" ? registry.startupHostSnapshot(key, includeArtifactPath) : startupSnapshot(registry);
 }
 
-const structuredKinds = ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"];
+export const structuredKinds = ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"];
 export type StartupWorkKeys = Set<string>;
 
 const startupWork = new AsyncLocalStorage<StartupWorkKeys>();
@@ -66,6 +66,12 @@ export function startupWorkKeys(): ReadonlySet<string> | undefined { return star
 
 export function withStartupWork<T>(keys: StartupWorkKeys, run: () => T): T {
   return startupWork.run(keys, run);
+}
+
+export function startupPreparation(registry: AgentRegistry, extraWork: Iterable<string> = startupWorkKeys() ?? []) {
+  const selected = scope.getStore();
+  const keys = selected?.registry === registry ? [...selected.keys] : undefined;
+  return { cooperativeOnly: true, startup: { kinds: structuredKinds, scope: keys, work: keys ?? [...extraWork] } };
 }
 
 export function* startupStructuredHostKeys(snapshot: RegistryFile, work: ReadonlySet<string> | undefined = startupWork.getStore()): IterableIterator<string> {

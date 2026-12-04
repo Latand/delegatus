@@ -2,7 +2,7 @@ import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { recordHostStop, withHostStopOrigin } from "./hostExit";
-import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
+import { startupPreparation, startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -1320,7 +1320,7 @@ export async function demoteSkippedStructuredRegistryHosts(
   preparedSnapshot?: RegistryFile,
 ): Promise<void> {
   const reuse = preparedSnapshot && registryStartupSelectionUnchanged(preparedSnapshot) === true;
-  const prepared = reuse ? preparedSnapshot : typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot() : undefined;
+  const prepared = reuse ? preparedSnapshot : typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry)) : undefined;
   const rows: AgentRegistryEntry[] = [];
   const selected = prepared ? await startupStructuredHostEntries(prepared, assertActive) : registry.structuredHostEntries();
   await withViewerOperation("runtime.startup", () => forEachCooperatively(selected, entry => {
@@ -1481,7 +1481,7 @@ export async function adoptCodexRegistryHosts(
 ): Promise<AdoptedCodexHost[]> {
   if (!structuredHostsEnabled(env)) return [];
   const candidate: StructuredHostAdoptionFilter = entry => !codexBootAdoptionRetired(entry) && shouldAdopt(entry);
-  const prepared = dependencies.preparedSnapshot ?? (typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot() : undefined);
+  const prepared = dependencies.preparedSnapshot ?? (typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry)) : undefined);
   const rows = (prepared ? await startupStructuredHostEntries(prepared, dependencies.assertActive) : registry.structuredHostEntries()).filter((entry) =>
     entry.key.engine === "codex"
     && entry.structuredHost?.kind === "codex-app-server"
@@ -1665,7 +1665,7 @@ export async function adoptClaudeRegistryHosts(
   } = {},
 ): Promise<AdoptedClaudeHost[]> {
   if (!structuredHostsEnabled(env)) return [];
-  const prepared = dependencies.preparedSnapshot ?? (typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot() : undefined);
+  const prepared = dependencies.preparedSnapshot ?? (typeof registry.prepareReadOnlySnapshot === "function" ? await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry)) : undefined);
   const rows = (prepared ? await startupStructuredHostEntries(prepared, dependencies.assertActive) : registry.structuredHostEntries()).filter((entry) =>
     entry.key.engine === "claude"
     && entry.structuredHost?.kind === "claude-broker"
@@ -1836,7 +1836,7 @@ export async function reconcileDeadStructuredRegistryHostsOffLoop(
   preparedSnapshot?: RegistryFile,
 ): Promise<void> {
   const reuse = preparedSnapshot && registryStartupSelectionUnchanged(preparedSnapshot) === true;
-  const prepared = reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot();
+  const prepared = reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot(undefined, startupPreparation(registry));
   const rows = await startupStructuredHostEntries(prepared, assertActive);
   for (const [index, selected] of rows.entries()) {
     if (!selected.structuredHost?.process) continue;

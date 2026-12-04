@@ -25,7 +25,6 @@ import {
 } from "@/lib/agent/registry";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirmedSend";
@@ -896,6 +895,21 @@ export interface SettlementSweepResult {
   settled: SettledSend[];
 }
 
+// Each controller owns its running set. Release selection before awaiting
+// settlement I/O so a slow conversation cannot delay another sweep.
+const selectingSends = new WeakSet<Set<string>>();
+
+const sweepCursors = new WeakMap<Set<string>, AsyncGenerator<string | null>>();
+const defaultSweepOwners = new WeakMap<AgentRegistry, Set<string>>();
+
+async function* pendingOperations(registry: AgentRegistry) {
+  for (const page of registry.pendingSettlementOperationIds()) {
+    await yieldToRuntime();
+    if (!page.length) yield null;
+    yield* page;
+  }
+}
+
 /**
  * Ends every accepted send past its deadline, with no caller asking (incident
  * 2026-10-06). Runs the same {@link resolveSendReceipt} a receipt read runs,
@@ -919,6 +933,7 @@ export async function settleDueSends(
   ports: SendSettlementPorts & {
     onDeadline?: (operationId: string, conversationId: string, deadline: SettlementDeadline | null) => void;
     onSettled?: (settled: SettledSend) => void;
+    onPending?: (operationId: string, file: RegistryFile) => void;
     running?: Set<string>;
     limit?: number;
     assertActive?: () => void;
@@ -927,55 +942,60 @@ export async function settleDueSends(
   return withViewerOperation("delivery-progress.restore", async () => {
     const registry = ports.registry ?? agentRegistry();
     const selectionDeadline = performance.now() + 30_000;
-    const checkSelection = () => {
-      ports.assertActive?.();
-      if (performance.now() >= selectionDeadline) throw new Error("send settlement selection deadline exceeded");
-    };
-    checkSelection();
-    const file = await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000), { recoveryIndexes: false });
-    checkSelection();
-    let sliceStarted = performance.now(), sliceCount = 0;
-    const selectionTurn = async () => {
-      checkSelection();
-      if (++sliceCount < 16 && performance.now() - sliceStarted < 8) return;
-      await yieldToRuntime(); checkSelection();
-      sliceStarted = performance.now(); sliceCount = 0;
-    };
-    const operations = new Set<string>();
-    /* Open sends are never archived: only hot rows can be due (#2761). */
-    for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
-      await selectionTurn(); checkSelection();
-      if (!SETTLEABLE_DELIVERY_STATES.has(delivery.state) || !delivery.command.operationId) continue;
-      operations.add(delivery.command.operationId);
-    }
-    for (const [operationId, owner] of hotRegistryRows(file, "deliveryOperationOwners")) {
-      await selectionTurn(); checkSelection();
-      if (ownsItsSettlement(owner) && owner.terminalState === null) operations.add(operationId);
-    }
+    ports.assertActive?.();
     const result: SettlementSweepResult = { examined: 0, settled: [] };
-    const running = ports.running ?? new Set<string>();
+    const running = ports.running ?? defaultSweepOwners.get(registry) ?? new Set<string>();
+    if (!ports.running) defaultSweepOwners.set(registry, running);
     const limit = ports.limit ?? 64;
     const due = new Map<string, string[]>();
-    let started = 0;
-    for (const operationId of operations) {
-      await selectionTurn(); checkSelection();
-      const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-      const subject = settlementSubject(current, operationId, ports);
-      if (!subject) continue;
-      result.examined += 1;
-      // A dead recipient's deadline and this comparison use the same clock
-      // sample, even when the sweep has yielded since the row was selected.
-      const now = (ports.now ?? Date.now)();
-      const deadline = settlementDeadline(registry, current, subject, ports, now);
-      ports.onDeadline?.(operationId, subject.conversationId, deadline);
-      if (deadline && Date.parse(deadline.deadlineAt) > now) continue;
-      if (!pastSettlementDeadline(registry, current, subject, ports)) continue;
-      if (running.has(subject.conversationId) || started >= limit) continue;
-      started += 1;
-      due.set(subject.conversationId, [...due.get(subject.conversationId) ?? [], operationId]);
+    if (selectingSends.has(running)) return result;
+    selectingSends.add(running);
+    try {
+      let started = 0;
+      const cursor = sweepCursors.get(running) ?? pendingOperations(registry);
+      sweepCursors.set(running, cursor);
+      let slice = performance.now();
+      for (let scanned = 0; scanned < 256 && started < limit && performance.now() < selectionDeadline; scanned++) {
+        if (scanned && (scanned % 16 === 0 || performance.now() - slice >= 8)) {
+          await yieldToRuntime();
+          slice = performance.now();
+        }
+        ports.assertActive?.();
+        const next = await cursor.next();
+        ports.assertActive?.();
+        if (next.done) {
+          sweepCursors.delete(running);
+          break;
+        }
+        const operationId = next.value;
+        if (operationId === null) continue;
+        const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
+        ports.onPending?.(operationId, current);
+        const subject = settlementSubject(current, operationId, ports);
+        if (!subject?.settleable) continue;
+        result.examined += 1;
+        // A dead recipient's deadline and this comparison use the same clock
+        // sample, even when the sweep has yielded since the row was selected.
+        const now = (ports.now ?? Date.now)();
+        const deadline = settlementDeadline(registry, current, subject, ports, now);
+        ports.onDeadline?.(operationId, subject.conversationId, deadline);
+        if (deadline && Date.parse(deadline.deadlineAt) > now) continue;
+        if (!pastSettlementDeadline(registry, current, subject, ports)) continue;
+        if (running.has(subject.conversationId)) continue;
+        started += 1;
+        const operations = due.get(subject.conversationId);
+        if (operations) operations.push(operationId);
+        else due.set(subject.conversationId, [operationId]);
+      }
+      ports.assertActive?.();
+    } catch (error) {
+      sweepCursors.delete(running);
+      throw error;
+    } finally {
+      selectingSends.delete(running);
     }
     await Promise.all([...due].map(async ([conversationId, operationIds]) => {
-      checkSelection();
+      ports.assertActive?.();
       // Selection yields. Another sweep may have claimed this conversation
       // since its first due operation was selected.
       if (running.has(conversationId)) return;
@@ -984,6 +1004,7 @@ export async function settleDueSends(
         for (const operationId of operationIds) {
           try {
             ports.assertActive?.();
+            if (!sendSettlementDue(operationId, ports, conversationId)) continue;
             const receipt = await resolveSendReceipt(operationId, ports);
             ports.assertActive?.();
             if (!receipt || receipt.state === "in-flight") continue;
@@ -1011,11 +1032,12 @@ export async function settleDueSends(
  * it (#1866). Read-only: the original-key lookup asks this before it lets the
  * settling read {@link resolveSendReceipt} answer in place of its projection.
  */
-export function sendSettlementDue(operationId: string, ports: SendSettlementPorts = {}): boolean {
+export function sendSettlementDue(operationId: string, ports: SendSettlementPorts = {}, expectedConversationId?: string): boolean {
   const registry = ports.registry ?? agentRegistry();
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
   const subject = settlementSubject(file, operationId, ports);
-  return subject !== null && pastSettlementDeadline(registry, file, subject, ports);
+  return subject !== null && (expectedConversationId === undefined || subject.conversationId === expectedConversationId)
+    && pastSettlementDeadline(registry, file, subject, ports);
 }
 
 /**
