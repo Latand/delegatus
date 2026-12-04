@@ -7790,7 +7790,7 @@ describe("message document links", () => {
     fs.mkdirSync(out, { recursive: true });
     const reads: { file: string | null; meta: boolean; status: number }[] = [];
     const served = await serveEvidenceFixture(path.join(scratch, "bundle"), FIXTURE, {
-      "/api/artifact": async request => {
+      "/api/artifact": async (request: Request) => {
         const req = new NextRequest(request);
         const admission = proxy(req);
         const response = admission.headers.get("x-middleware-next") === "1" ? await GET(req) : admission;
