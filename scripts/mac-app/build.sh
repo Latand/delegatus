@@ -41,5 +41,9 @@ codesign --force --sign "${SIGNING_IDENTITY:--}" "$app"
 codesign --verify --strict --verbose=2 "$app"
 ln -s /Applications "$stage/image/Applications"
 name="Delegatus-$version-mac.dmg"
-hdiutil create -volname Delegatus -srcfolder "$stage/image" -ov -format UDZO "$output/$name"
+# Budget 64 MiB for filesystem metadata plus 10% of the staged payload (rounded up).
+payload_kib=$(du -Ask "$stage/image" | cut -f 1)
+image_kib=$((payload_kib + 64 * 1024 + (payload_kib + 9) / 10))
+echo "Creating UDZO disk image (${image_kib} KiB for ${payload_kib} KiB staged)"
+hdiutil create -volname Delegatus -srcfolder "$stage/image" -size "${image_kib}k" -ov -format UDZO "$output/$name"
 (cd "$output" && shasum -a 256 "$name" > "$name.sha256")
