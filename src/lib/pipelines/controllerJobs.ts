@@ -254,7 +254,6 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   // provisioning each retain their own bounded capacity while they wait.
   if (jobs.has(identity) || !controllerCapacityAvailable(id, kind)) return false;
   grants.delete(identity);
-  if (kind !== "provisioning") forgetControllerCapacityWait(id, kind);
   active.add(identity);
   const waitOutsideCapacity = async (wait: Promise<void>) => {
     // Keep scheduling custody while a repository predecessor owns the work.
@@ -273,7 +272,16 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   const root = statePath("pipelines");
   const job = withoutOperationLease(() => yieldToRuntime().then(() => withViewerOperation(kind === "provisioning" ? "pipelines.provisioning" : "pipelines.controller-job", () =>
     performanceSpans.wait("controller.job-wait", async () => {
-      const before = await version();
+      let before: string;
+      try { before = await version(); }
+      catch (error) {
+        const pools = localPools();
+        // A publication waiter can also be entering its settlement job.
+        if ((kind === "settlement" && pools?.get("settlement")?.has(id))
+          || (kind !== "provisioning" && pools?.get("publication")?.has(id))) retryControllerCapacityRead(id);
+        throw error;
+      }
+      if (kind !== "provisioning") forgetControllerCapacityWait(id, kind);
       try { await run(waitOutsideCapacity); }
       finally {
         try { changed = await version() !== before; }

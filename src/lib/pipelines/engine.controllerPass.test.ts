@@ -5,7 +5,7 @@ import { requestPipelineTick } from "./controllerSignal";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { forgetControllerCapacityWait, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
+import { forgetControllerCapacityWait, handoffWaitDetail, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
 import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, controllerFlowAttached, acknowledgePipelineControllerWork, archiveSettledPipelines, controllerPipelineVersion, findControllerPipeline, pipelineControllerReady, selectControllerPipelines, selectPipelineControllerWork, withPipelineMutation, withDeliveryMutationAsync, withPipelineControllerMutation, controllerUnclaimedPublications, PipelineStoreError } from "./store";
 import { SqliteStateCollection, StateSnapshotChangedError, resetStateReadonlyConnectionCountForTests, stateReadonlyConnectionCountForTests } from "@/lib/state/sqliteStateStore";
 import { setSystemTime, spyOn } from "bun:test";
@@ -444,6 +444,141 @@ test.each(["unreadable head", "early selection refusal"] as const)("a slot-relea
     }
   });
 });
+
+function holdCapacityReadRetry() {
+  const setTimer = globalThis.setTimeout;
+  const pending: Array<() => void> = [];
+  const timers = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+    if (ms !== 1_000) return setTimer(callback, ms);
+    const timer = setTimer(() => {}, 60_000);
+    pending.push(() => { clearTimeout(timer); callback(); });
+    return timer;
+  }) as typeof setTimeout);
+  return {
+    fire() {
+      expect(pending).toHaveLength(1);
+      pending.shift()!();
+    },
+    dispose() {
+      timers.mockRestore();
+      for (const fire of pending) fire();
+    },
+  };
+}
+
+function settlementWaiter(lane: Awaited<ReturnType<typeof committing>>["lane"], id: string, since: string) {
+  return { ...structuredClone(lane), id, ...pipelineIdentity(id, lane.task, lane.repoDir),
+    delivery: undefined, stateDetail: handoffWaitDetail("settlement") + since };
+}
+
+test("an attempt-window read failure yields the only free settlement slot to a readable peer", () =>
+  withControllerAuditState(async () => {
+    const { h, lane } = await committing();
+    const oldest = settlementWaiter(lane, "attempt-window-oldest", "2026-10-29T08:00:00.000Z");
+    const peer = settlementWaiter(lane, "attempt-window-peer", "2026-10-29T08:00:01.000Z");
+    h.ports.now = () => "2026-10-29T08:01:00.000Z";
+    savePipelines([oldest, peer]);
+    const current = (id: string) => loadPipelines().find(row => row.id === id)!;
+    const exec = h.ports.exec;
+    h.ports.exec = (command, args, cwd, env, options) => {
+      const branch = cwd === peer.worktreeDir ? peer.branch : oldest.branch;
+      if (args[0] === "branch" && args[1] === "--show-current") return { code: 0, stdout: branch + "\n", stderr: "" };
+      if (args[0] === "symbolic-ref") return { code: 0, stdout: `refs/heads/${branch}\n`, stderr: "" };
+      return exec(command, args, cwd, env, options);
+    };
+    const hold = latch();
+    let oldestReads = 0, unreadable = true, wakes = 0;
+    const originalWindow = SqliteStateCollection.prototype.pipelineAttemptWindow;
+    const window = spyOn(SqliteStateCollection.prototype, "pipelineAttemptWindow").mockImplementation(function (this: SqliteStateCollection<unknown>, id, after, limit) {
+      if (id === oldest.id) {
+        oldestReads++;
+        if (unreadable) throw new PipelineStoreError("attempt window temporarily unreadable");
+      }
+      return originalWindow.call(this, id, after, limit);
+    });
+    const retry = holdCapacityReadRetry();
+    const unregister = registerPipelineTick(async () => { wakes++; });
+    const pass = async () => {
+      await tickPipelinesController([], h.ports);
+      await Promise.all([oldest.id, peer.id].map(id => waitForPipelineControllerJob(id, "settlement")));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    try {
+      for (let i = 0; i < 3; i++)
+        expect(startPipelineControllerJob(`attempt-window-slot-${i}`, () => hold.promise, async () => "held")).toBe(true);
+      await pass();
+      expect(oldestReads).toBe(1);
+      expect(wakes).toBeGreaterThan(0);
+      await pass();
+      expect(oldestReads).toBe(1);
+      expect(current(peer.id).runs[0]!.attempts[0]!.state).toBe("passed");
+      expect(current(oldest.id)).toMatchObject({ stateDetail: oldest.stateDetail, cursor: oldest.cursor! });
+
+      unreadable = false;
+      const beforeRetry = wakes;
+      retry.fire();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(beforeRetry + 1);
+      await pass();
+      expect(oldestReads).toBe(2);
+      expect(current(oldest.id).runs[0]!.attempts[0]!.state).toBe("passed");
+    } finally {
+      unregister();
+      retry.dispose();
+      window.mockRestore();
+      for (const id of [oldest.id, peer.id]) forgetControllerCapacityWait(id, "settlement");
+      hold.resolve();
+      await settlePipelineControllerJobs();
+    }
+  }), 20_000);
+
+test("a sole settlement waiter commits once after its initial job version read fails", () =>
+  withControllerAuditState(async () => {
+    const { h, lane } = await committing();
+    const waiter = settlementWaiter(lane, "initial-version-waiter", "2026-10-29T08:00:00.000Z");
+    h.ports.now = () => "2026-10-29T08:01:00.000Z";
+    savePipelines([waiter]);
+    const git = publishHarness(h);
+    const current = () => loadPipelines().find(row => row.id === waiter.id)!;
+    let failedReads = 0, wakes = 0;
+    const originalVersion = SqliteStateCollection.prototype.pipelineControllerVersion;
+    const version = spyOn(SqliteStateCollection.prototype, "pipelineControllerVersion").mockImplementation(function (this: SqliteStateCollection<unknown>, id) {
+      if (id === waiter.id && failedReads === 0 && pipelineControllerJobLanes().includes(id)) {
+        failedReads++;
+        throw new PipelineStoreError("initial job version temporarily unreadable");
+      }
+      return originalVersion.call(this, id);
+    });
+    const retry = holdCapacityReadRetry();
+    const unregister = registerPipelineTick(async () => { wakes++; });
+    const pass = async () => {
+      await tickPipelinesController([], h.ports);
+      await waitForPipelineControllerJob(waiter.id, "settlement");
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    try {
+      await pass();
+      expect(failedReads).toBe(1);
+      expect(git.order).toEqual([]);
+      expect(current()).toMatchObject({ stateDetail: waiter.stateDetail, cursor: waiter.cursor! });
+      expect(wakes).toBe(0);
+
+      retry.fire();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(1);
+      await pass();
+      await pass();
+      expect(current().lastPassedCommit).toBe(git.passedSha);
+      expect(current().runs[0]!.attempts[0]!.state).toBe("passed");
+      expect(git.order).toEqual(["commit"]);
+    } finally {
+      unregister();
+      retry.dispose();
+      version.mockRestore();
+      forgetControllerCapacityWait(waiter.id, "settlement");
+      await settlePipelineControllerJobs();
+    }
+  }), 20_000);
 
 test("a fresh controller reserves the only free slot for the oldest persisted waiter", async () => {
   await withControllerAuditState(async () => {
