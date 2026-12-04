@@ -955,6 +955,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  shadowObservation?: number;
   urgentLegatus?: { project: string; conversationId: string };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
@@ -1214,6 +1215,7 @@ export interface SeatTickReportsInput {
 
 /** Project tick state; SQLite accounting owns persistence and legacy migration. */
 export interface SeatTickProjectState {
+  shadowLanded?: number;
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
   /** Last delivered deployment wake's cutoff for draining its pause instructions. */
@@ -1463,6 +1465,7 @@ export interface SeatTickWorkerAskInput {
 }
 
 export interface SeatTickCheckInput {
+  feed?: import("./seatFeedShadow").ShadowObservation;
   seatAgenda?: readonly import("./seatAgenda").SeatAgendaEntry[];
   /** Process-local fence attached by the owning seat sweep. */
   sweepIsCurrent?: () => boolean;
@@ -1683,6 +1686,7 @@ export type SeatTickVerdictKind =
  * ids only, so the journal can be read, pasted and published as it stands.
  */
 export interface SeatTickRunRecord {
+  feed?: import("./seatFeedShadow").FeedCounts;
   schemaVersion: 1;
   timing?: import("./seatTickTiming").SeatTickTiming;
   at: string;

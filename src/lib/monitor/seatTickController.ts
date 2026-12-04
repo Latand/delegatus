@@ -2540,6 +2540,7 @@ async function check(
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
       const { text, commit } = alarmPayload(input, verdict, issues);
+      if (commit && !commit.urgentLegatus && input.feed) commit.shadowObservation = await input.feed.freeze(wake.commit.shadowObservation);
       return { text, commit };
     },
     mayDispatch: async wake => {
@@ -2628,6 +2629,7 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
+      ...(input.feed ? { feed: input.feed.counts } : {}),
       detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
     appendRecord(record); return record;
   }
@@ -2808,6 +2810,7 @@ async function check(
       delivery = { clientMessageId, outcome: "refusal-circuit" };
       fenceDetail = seatTickRefusalCircuitSentence(refusals!);
     } else if (commit) {
+      if (!commit.urgentLegatus && input.feed) commit.shadowObservation = await input.feed.freeze();
       const responseStart = await sources.wakeResponseStart?.(input.seat.conversationId);
       const wake = {
         clientMessageId, conversationId: input.seat.conversationId, seatEpoch: input.seat.seatEpoch,
@@ -2939,6 +2942,8 @@ async function check(
   catch (error) { maintenanceDetails.push(`release launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   try { const detail = !activeDrain() && await dependencies.maintenance?.launchIfDue(input); if (detail) maintenanceDetails.push(detail); }
   catch (error) { maintenanceDetails.push(`maintenance launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+  const wouldWake = input.feed && verdict.kind === "quiet" && input.settings.enabled && input.seat?.turn === "idle"
+    && !state.outstandingWake ? await input.feed.forecast(Date.parse(state.lastWakeAt ?? "") || 0, input.settings.wakeIntervalMs) : undefined;
   const record: SeatTickRunRecord = {
     schemaVersion: 1,
     at,
@@ -2949,6 +2954,7 @@ async function check(
     items: verdict.kind === "wake" ? verdict.items.length : 0,
     deferred: verdict.kind === "wake" ? verdict.deferred : 0,
     eventsThrough: state.eventsThrough ?? 0,
+    ...(input.feed ? { feed: { ...input.feed.counts, ...(wouldWake ? { wouldWake } : {}) } } : {}),
     delivery,
     detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources()].filter((part): part is string => !!part).join("; ") || null,
   };

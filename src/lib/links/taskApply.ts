@@ -10,6 +10,7 @@ import { sharedLinkState } from "./runtimeState";
  */
 import { BOARD_TASKS_PER_PROJECT_LIMIT, deleteTask } from "@/lib/tasks/commands";
 import { mutateLinkedTasks, TASKS_FILE } from "@/lib/tasks/store";
+import { recordTaskEdits } from "@/lib/tasks/fieldEdits";
 import { taskFingerprint } from "@/lib/tasks/revision";
 import { TASK_SYNC_GROUPS, UNTITLED_TASK_TEXT, type BoardTask, type TaskSyncGroup } from "@/lib/tasks/types";
 
@@ -166,6 +167,7 @@ export function applyTaskRows(rows: readonly WireRow[], link: ApplyLink, options
       if (write.read(stubKey(row.id))) write.remove(stubKey(row.id));
       const merged = mergeRow(local, row, link, write, tasks);
       if (!merged) continue;
+      recordTaskEdits(local, merged, new Date(now).toISOString(), { actor: "linked" });
       if (position === undefined) {
         // Admission changes only the receiving board preference; every row is kept.
         merged.board = row.board ?? (row.status === "done" ? "hidden" : undefined);
