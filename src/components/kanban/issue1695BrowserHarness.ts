@@ -5889,14 +5889,15 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           draft: Boolean(document.querySelector("[data-orchestrator-rotate-cancel], [data-orchestrator-confirm]")),
           hash: location.hash, writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
           conversation: Boolean(document.querySelector('[data-testid="mobile-focused-pane"], [data-orchestrator-conversation]')),
+          agentWindow: Boolean(document.querySelector("[data-agent-window]")),
           sheet: Boolean(document.querySelector('[data-testid="mobile-orchestrator-sheet"]')),
         }));
         await page.screenshot({ path: path.join(out, `${name}-after.png`) });
         if (wantsKind === "replace" && !after.draft) fail("Replace did not open the rotate draft");
-        if (wantsKind === "review" && !(phone ? after.conversation : after.hash.startsWith("#c="))) fail(`Review opened nothing ${JSON.stringify(after)}`);
+        if (wantsKind === "review" && !(phone ? after.conversation : after.agentWindow || after.hash.startsWith("#c="))) fail(`Review opened nothing ${JSON.stringify(after)}`);
         const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
         if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
-        readings[name] = { ...reading, click: { opened: wantsKind === "replace" ? "rotate draft" : phone ? "conversation screen" : `conversation link ${after.hash}`, writes: after.writes } };
+        readings[name] = { ...reading, click: { opened: wantsKind === "replace" ? "rotate draft" : phone ? "conversation screen" : after.agentWindow ? "conversation in the agent window" : `conversation link ${after.hash}`, writes: after.writes } };
         if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
       } catch (error) { fail(error instanceof Error ? error.message.split("\n")[0]! : String(error)); }
       finally { await opened.context.close(); }
