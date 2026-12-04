@@ -260,7 +260,8 @@ export const PARTS: readonly Part[] = [
     skeleton: () => ({ schemaVersion: 1 }), merge: "default",
     accept: (key, value) => key === "enabled" ? typeof value === "boolean" : key === "capUsd" ? typeof value === "number" && value >= 0 && value <= 50
       : key === "changedAt" && isString(value),
-    collect: source => mapRecords(source.stateText("asks-you-settings.json"), [], key => ["enabled", "capUsd", "changedAt"].includes(key)) },
+    /* Memory's spend cap alone (`memory/spendCap.ts`); a bundle from before carries the retired switch too. */
+    collect: source => mapRecords(source.stateText("asks-you-settings.json"), [], key => key === "capUsd") },
   /* A consent is confirmed on the install it governs. */
   { kind: "pending", id: "pending:subscription-consent", section: "settings.operator", reason: "confirm-on-target", redo: "subscription_consent",
     collect: source => {

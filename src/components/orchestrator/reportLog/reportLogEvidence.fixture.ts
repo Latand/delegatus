@@ -1,4 +1,4 @@
-import type { AsksYouSettingView, ReportLogAsk } from "@/lib/asks/types";
+import type { ReportLogAsk } from "@/lib/asks/types";
 import { reportCardRefs, type ReportLogCard } from "@/lib/bridge/reportCardRefs";
 import type { ReportLogEntry, ReportLogPage } from "@/lib/bridge/reportLog";
 import type { BridgeReportClass } from "@/lib/bridge/types";
@@ -96,18 +96,4 @@ export function asksYouFixtureLines(now: number, asks: Array<{ conversationId: s
     title: ask.title,
     gist: ask.gist,
   }));
-}
-
-/** The switch as `/api/asks-you` answers it: on with a month's spend, or off. */
-export function asksYouFixtureSetting(enabled: boolean): AsksYouSettingView {
-  return {
-    enabled,
-    keySource: "file",
-    keyPath: "$HOME/.config/agent-log-viewer/openrouter-api-key",
-    month: new Date().toISOString().slice(0, 7),
-    spentUsd: enabled ? 0.19 : 0,
-    capUsd: 1,
-    calls: enabled ? 4_120 : 0,
-    capped: 0,
-  };
 }

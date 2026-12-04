@@ -28,19 +28,3 @@ export interface ReportLogAsk {
   title: string | null;
   gist: string;
 }
-
-/** What the setting row draws: the switch, the key, and this month's spend. */
-export interface AsksYouSettingView {
-  provider?: "openrouter" | "openai";
-  enabled: boolean;
-  /** Where the OpenRouter key comes from, never the key itself. */
-  keySource: "env" | "file" | null;
-  /** The file a key may be put in. */
-  keyPath: string;
-  month: string;
-  spentUsd: number;
-  capUsd: number;
-  calls: number;
-  /** Messages left unclassified this month because the cap was reached. */
-  capped: number;
-}

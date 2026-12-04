@@ -35,7 +35,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "external-relay.owner-history" | "external-relay.owner-media" | "external-relay.clone-send" | "external-relay.clone-directory" | "external-relay.clone-poll" | "external-relay.clone-setup" | "external-relay.clone-avatar" | "mcp.project-prefix" | "issue-report.resolve" | "self-update.revision-prefix"
   | "relay.owner-continuation.send" | "relay.owner-turn.observe" | "external-relay.chains" | "relay.service-tools" | "relay.tool-index"
   | "prototype.publish" | "prototype.copy" | "prototype.state" | "prototype.delivery" | "prototype.telegram"
-  | "attention.finished-cleanup" | "attention.finished-cleanup.archive" | "attention.reconcile" | "temp.sweep" | "forge.auto-merge" | "forge.sweep" | "forge.app-connect" | "asks.sweep"
+  | "attention.finished-cleanup" | "attention.finished-cleanup.archive" | "attention.reconcile" | "temp.sweep" | "forge.auto-merge" | "forge.sweep" | "forge.app-connect"
   | "agents.reconcile"
   | "hosts.retirement" | "self-update.retention" | "spawn-notice.prune" | "delivery-progress.restore" | "delivery-progress.prune"
   | "resources.read" | "seat.panel" | "seat.transcript" | "attention.read" | "pipelines.revalidate" | "runtime-journal.receipt-sweep"

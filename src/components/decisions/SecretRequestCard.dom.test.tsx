@@ -43,6 +43,9 @@ async function render() {
   document.body.appendChild(host);
   root = createRoot(host);
   await act(async () => root?.render(<DecisionList project={project} />));
+  /* A request stands as its short card until the operator opens it. */
+  expect(host.querySelector("[data-secret-request]")).toBeNull();
+  await click(host.querySelector(`[data-decision-row="${request.id}"]`));
   return host;
 }
 

@@ -399,6 +399,14 @@ Other levers:
 
 ## 7. Product sketch and decision
 
+> **Retired 2026-12-04.** The operator asked that «Needs you» hold only forms
+> that wait for an answer, and that the paid «Asks you» classifier go. Its
+> sweep, its switch, its routes and its own key reading are removed. The
+> OpenRouter key stays for memory (`src/lib/keys/openRouter.ts`), and so does
+> the spend cap memory shared (`src/lib/memory/spendCap.ts`). A saved
+> `asks` provider choice is dropped when `openai-services.json` is read.
+> What follows records the design as it was built.
+
 Validated against the quoted requirement. The existing needs-you model
 (`docs/design/needs-attention.md` §2) raises a card for structured asks:
 `AskUserQuestion`, `ExitPlanMode`, permission prompts, a bridge `question` or

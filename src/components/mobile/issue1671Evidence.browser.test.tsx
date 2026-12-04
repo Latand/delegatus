@@ -309,7 +309,6 @@ describe("shared memory settings", () => {
         return Response.json({ enabled, reasons: enabled ? [] : ["projectOff"], keySource: "file", capUsd: 1, spentUsd: .002, month: "2026-10",
           counts: { decisions: 2, delivered: 1, prepared: 1, noCandidates: 0, noMatches: 1, skipped: 3, failed: 0 } });
       },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
     });
     const launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -425,7 +424,6 @@ describe("shared memory settings", () => {
       server = await serveEvidenceFixture(out, "src/components/memory/memoryEvidence.fixture.tsx", {
         "/api/fixture/memory-turn": { lines, memoryOffers, messages: { "fixture-opening": { origin: "operator" }, "fixture-relay": { origin: "agent" }, "fixture-current": { origin: "operator" } } },
         "/api/memory/settings": () => GET(new NextRequest(`http://localhost/api/memory/settings?project=${project}`)),
-        "/api/asks-you/key": { present: true, source: "env" },
         "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       });
       launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -478,10 +476,9 @@ describe("shared memory settings", () => {
     const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
     const { setSharedMemoryEnabled } = await import("@/lib/memory/settings");
     const { memoryIndex } = await import("@/lib/memory/service");
-    const { writeAsksYouSettings } = await import("@/lib/asks/settings");
+    const { setMemorySpendCapForTests } = await import("@/lib/memory/spendCap.fixture");
     const { mutateOperatorAsks } = await import("@/lib/asks/store");
     const { spoilOperatorAsksForTests } = await import("@/lib/asks/storeFixture");
-    const { asksYouSettingView } = await import("@/lib/asks/view");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-memory-browser-"));
     const previous = { ...process.env };
     process.env.LLV_STATE_DIR = path.join(root, "state");
@@ -500,7 +497,6 @@ describe("shared memory settings", () => {
       "/api/keys/openrouter": (request: Request) => failKeyWrite
         ? Response.json({ error: "the key could not be saved", code: "write_failed" }, { status: 500 })
         : keyWrite.PUT(new NextRequest(request), { params: Promise.resolve({ id: "openrouter" }) }),
-      "/api/asks-you": () => Response.json(asksYouSettingView()),
     });
     // Record the owned browser PID and close precisely this launch through its server.
     let launched: Awaited<ReturnType<typeof chromium.launchServer>> | undefined;
@@ -514,7 +510,7 @@ describe("shared memory settings", () => {
       browser = await chromium.connect(launched.wsEndpoint());
       for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
         setSharedMemoryEnabled("atlas", true);
-        writeAsksYouSettings({ capUsd: 1 });
+        setMemorySpendCapForTests(1);
         delete process.env.OPENROUTER_API_KEY;
         process.env.PORT = "9876";
         fs.mkdirSync(process.env.LLV_STATE_DIR!, { recursive: true });
@@ -639,7 +635,7 @@ describe("shared memory settings", () => {
             expect(await page.locator("[data-keys-page] form, [data-keys-page] input, [data-keys-add], [data-keys-open-import]").count()).toBe(0);
             await measure(`staging-${source}`);
           }
-          const { openRouterKeyPath } = await import("@/lib/asks/settings");
+          const { openRouterKeyPath } = await import("@/lib/keys/openRouter");
           fs.rmSync(openRouterKeyPath(), { force: true });
           await page.reload();
           await openPage("memory");
@@ -696,7 +692,7 @@ describe("shared memory settings", () => {
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
         // The next language/viewport starts with no file key.
-        const { openRouterKeyPath } = await import("@/lib/asks/settings");
+        const { openRouterKeyPath } = await import("@/lib/keys/openRouter");
         fs.rmSync(openRouterKeyPath(), { force: true });
         mutateOperatorAsks(file => { file.spend.usd = 0; });
       }
@@ -731,7 +727,6 @@ describe("shared memory settings", () => {
       },
       "/api/memory/settings": { enabled: true, reasons: [], keySource: "file", capUsd: 1, spentUsd: 0, month: "2026-10",
         counts: { decisions: 0, delivered: 0, prepared: 0, noCandidates: 0, noMatches: 0, skipped: 0, failed: 0 } },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
     });
     const launched = await chromium.launchServer({ executablePath: process.env.CHROME_BIN, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -6770,140 +6765,6 @@ browserTest("permission row refusal: the row leaves on the press, comes back wit
 }, 600_000);
 
 /*
- * "Asks you" (docs/research/attention-classifier.md §7) on the phone at
- * 390 × 844, en and uk, on the fixture's `?asks=1` scene: a task whose agent
- * ended its turn asking the operator carries the «asks you» badge and the
- * sentence that asks; the seat's report log carries the ask by time among the
- * reports, «‹agent› asks you: ‹the sentence›», and the agent's name opens its
- * conversation; the ⋯ sheet carries the "Asks you" switch with this month's
- * spend.
- *
- *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=google-chrome-stable ASKS_YOU_PNG_DIR=… \
- *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Asks you"
- *
- * PNGs go to `ASKS_YOU_PNG_DIR` (default `.artifacts/asks-you`, not
- * committed); readings to `evidence/asks-you/phone.json`.
- */
-browserTest("Asks you: the card, the report-log line and the ⋯ switch on the phone at 390, en and uk", async () => {
-  const out = path.resolve(process.env.ASKS_YOU_PNG_DIR ?? ".artifacts/asks-you");
-  const evidence = path.resolve("evidence/asks-you");
-  fs.mkdirSync(out, { recursive: true });
-  fs.mkdirSync(evidence, { recursive: true });
-  const { base: fixtureBase, stop } = await serveFixture();
-  const browser = await launchChromium();
-  const results: unknown[] = [];
-  const failures: string[] = [];
-  const viewport = { width: 390, height: 844 };
-  try {
-    for (const lang of ["en", "uk"] as const) {
-      const t = (name: string, params?: Record<string, string | number>) => translate(lang, name as never, params);
-      const key = `390-${lang}-light`;
-      const fail = (text: string) => failures.push(`${key}: ${text}`);
-      const context = await browser.newContext({ viewport, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: "light" });
-      await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
-      try {
-        const page = await context.newPage();
-        const pageErrors: string[] = [];
-        page.on("pageerror", (error) => pageErrors.push(error.message));
-        await page.goto(`${fixtureBase}/?kanban=1&asks=1#p=atlas`);
-        await page.waitForSelector("[data-phone-kanban] [data-phone-card]", { timeout: 20_000 });
-        await pause(page, 800);
-
-        /* The card: the badge names the reason, the line under it the ask. */
-        await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        await page.waitForFunction(() => document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") === "assigned");
-        await pagerAtRest(page);
-        const askCard = page.locator('[data-phone-card="task:t-cache"]');
-        await askCard.scrollIntoViewIfNeeded();
-        await pause(page, 400);
-        await page.screenshot({ path: path.join(out, `phone-board-${key}.png`) });
-        await askCard.screenshot({ path: path.join(out, `phone-card-${key}.png`) });
-        const cardReading = await page.evaluate(() => {
-          const element = document.querySelector('[data-phone-card="task:t-cache"]')!;
-          const ask = element.querySelector("[data-phone-card-ask]");
-          return {
-            badge: element.querySelector("[data-phone-card-badge]")?.textContent?.trim() ?? null,
-            ask: ask?.textContent?.trim() ?? null,
-            sideways: document.documentElement.scrollWidth - innerWidth,
-          };
-        });
-        if (cardReading.badge !== t("needs.ask")) fail(`the card's badge reads ${cardReading.badge}`);
-        if (!cardReading.ask?.includes("Evict by size or by age?")) fail(`the card's ask line reads ${cardReading.ask}`);
-        if (cardReading.sideways > 0) fail(`the page scrolls sideways by ${cardReading.sideways}px`);
-
-        /* The seat's report log: the ask lines, by time, their agents links. */
-        await page.locator("[data-mobile2-seat-open]").click();
-        await page.waitForSelector('[data-mobile2-open="reports"]', { timeout: 10_000 });
-        await page.locator('[data-mobile2-open="reports"]').click();
-        await page.waitForSelector("[data-report-log] [data-report-ask]", { timeout: 10_000 });
-        await page.locator("[data-report-log] [data-report-ask]").first().scrollIntoViewIfNeeded();
-        await page.mouse.move(0, 0);
-        await pause(page, 500);
-        await page.screenshot({ path: path.join(out, `phone-log-${key}.png`) });
-        const log = await page.evaluate(() => {
-          const rows = [...document.querySelectorAll("[data-report-log-entries] > li")];
-          const times = rows.map((row) => Date.parse(row.querySelector("time")?.getAttribute("datetime") ?? ""));
-          return {
-            asks: rows.filter((row) => row.hasAttribute("data-report-ask")).map((row) => ({
-              text: row.querySelector("p")?.textContent ?? "",
-              link: row.querySelector("a[data-report-link=conversation]")?.getAttribute("href") ?? null,
-              linkHeight: Math.round(row.querySelector("a[data-report-link=conversation]")?.getBoundingClientRect().height ?? 0),
-            })),
-            ordered: times.every((time, index) => index === 0 || time <= times[index - 1]!),
-            sideways: document.documentElement.scrollWidth - innerWidth,
-          };
-        });
-        if (log.asks.length !== 2) fail(`${log.asks.length} ask lines`);
-        if (!log.asks[0]?.text.endsWith(t("reportLog.askLine", { gist: "Evict by size or by age? Say which and I finish the migration." }))) fail(`the first ask line reads ${log.asks[0]?.text}`);
-        if (!log.asks[0]?.link?.startsWith("#c=conversation_kanban-")) fail(`the first ask links to ${log.asks[0]?.link}`);
-        if (!log.ordered || log.sideways > 0) fail(`order ${log.ordered}, sideways ${log.sideways}`);
-
-        /* The ⋯ sheet: the Asks you switch, on, with the month's spend. */
-        await page.locator('[data-mobile2-open="menu"]').first().click();
-        await page.locator('[data-mobile2-menu-row="rules"]').click();
-        await page.waitForSelector('[data-mobile2-sheet="menu"] [data-asks-you]', { timeout: 10_000 });
-        await page.locator('[data-mobile2-sheet="menu"] [data-asks-you]').scrollIntoViewIfNeeded();
-        await pause(page, 500);
-        await page.screenshot({ path: path.join(out, `phone-menu-${key}.png`) });
-        const row = await page.evaluate(() => {
-          const element = document.querySelector('[data-mobile2-sheet="menu"] [data-asks-you]')!;
-          const toggle = element.querySelector<HTMLElement>("[data-asks-you-switch]")!;
-          const box = toggle.getBoundingClientRect();
-          return {
-            state: element.getAttribute("data-asks-you"),
-            hint: element.querySelector('[role="status"]')?.textContent?.trim() ?? "",
-            switchSize: [Math.round(box.width), Math.round(box.height)],
-            inside: box.right <= innerWidth,
-          };
-        });
-        if (row.state !== "on" || !row.hint.includes("Jev") || row.switchSize[0]! < 44 || row.switchSize[1]! < 44 || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
-        await page.locator('[data-mobile2-sheet="menu"] [data-mobile2-close]').click();
-        await page.waitForFunction(() => !document.querySelector('[data-mobile2-sheet="menu"]'), undefined, { timeout: 10_000 });
-
-        /* The agent's name opens its conversation. */
-        const target = log.asks[0]?.link ?? "";
-        await page.locator("[data-report-log] [data-report-ask] a[data-report-link=conversation]").first().click();
-        await page.waitForFunction((hash) => location.hash === hash, target, { timeout: 10_000 }).catch(() => fail(`the link left the hash at ${page.url()}`));
-        await pause(page, 1_000);
-        await page.screenshot({ path: path.join(out, `phone-opened-${key}.png`) });
-        const opened = await page.evaluate(() => ({ screen: document.querySelector("[data-mobile2-screen]")?.getAttribute("data-mobile2-screen") ?? null, hash: location.hash }));
-        if (opened.screen !== "chat") fail(`the link opened ${JSON.stringify(opened)}`);
-        results.push({ key, card: cardReading, log, row, opened });
-        if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
-        await page.close();
-      } finally {
-        await context.close();
-      }
-    }
-  } finally {
-    await browser.close();
-    stop();
-  }
-  fs.writeFileSync(path.join(evidence, "phone.json"), `${JSON.stringify({ results, failures }, null, 2)}\n`);
-  if (failures.length) throw new Error(failures.join("\n"));
-}, 600_000);
-
-/*
  * Each orchestrator sets its own project's reports (orchestrator-reports
  * §5.6.1) over a post-only bot (`?bot=postonly`: another program owns its
  * updates through a webhook). On the desktop the seat row's Reports chip opens
@@ -11031,7 +10892,6 @@ describe("role memory curation: reversible window", () => {
     const server = await serveEvidenceFixture(path.join(root, "bundle"), undefined, {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/team": { mode: "solo", me: null, members: [], methods: {} },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/role-memory": (request: Request) => request.method === "POST" ? route.POST(new NextRequest(asOperator(request))) : route.GET(new NextRequest(request)),
       "/api/role-memory/lessons": { lessons: [] },
     });
@@ -11227,7 +11087,6 @@ describe("role memory: rules window and the rule line", () => {
     const server = await serveEvidenceFixture(path.join(root, "bundle-root"), undefined, {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/team": { mode: "solo", me: null, members: [], methods: {} },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/memory/settings": (request: Request) => request.method === "PUT" ? memory.PUT(new NextRequest(request)) : memory.GET(new NextRequest(request)),
       "/api/role-memory": (request: Request) => request.method === "POST" ? rolesRoute.POST(new NextRequest(asOperator(request))) : rolesRoute.GET(new NextRequest(request)),
       "/api/role-memory/lessons": (request: Request) => lessonsRoute.GET(new NextRequest(request)),
@@ -14106,7 +13965,6 @@ describe("keys settings", () => {
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
       "/api/memory/settings": { enabled: true, reasons: [], keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -14402,7 +14260,7 @@ describe("keys settings", () => {
  * throw-away config and state directory, at 1440 and 390 px (the Keys list also
  * at 820), light and dark, en and uk. Seeded states frame the list and the
  * eighteen feature pages; in every context the real sequence then runs once:
- * open Dictation, pick OpenAI, go back, «⋯ → Remove → Remove», let «Asks you»
+ * open Dictation, pick OpenAI, go back, «⋯ → Remove → Remove», let memory
  * go by pressing OpenRouter on its held page, save a key in the field, each
  * step asserted on visible text. Every frame is read from text ranges before
  * its screenshot.
@@ -14419,7 +14277,6 @@ describe("openai key services", () => {
     const stt = await import("@/app/api/transcribe/backend/route");
     const tts = await import("@/app/api/tts/backend/route");
     const voice = await import("@/app/api/voice-companion/settings/route");
-    const asksYou = await import("@/app/api/asks-you/route");
     const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
     const { configFilePath } = await import("@/lib/configDir");
     const { chooseService, resolveService } = await import("@/lib/openaiServices/policy");
@@ -14449,8 +14306,8 @@ describe("openai key services", () => {
       telegram: `${"7".repeat(9)}:${"6".repeat(31)}Qm4x`,
     };
     const put = (name: string, text: string) => { const file = configFilePath(name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o600 }); };
-    type Feature = "asks" | "memory" | "rules" | "dictation" | "read" | "voice";
-    const FEATURES: Feature[] = ["asks", "memory", "rules", "dictation", "read", "voice"];
+    type Feature = "memory" | "rules" | "dictation" | "read" | "voice";
+    const FEATURES: Feature[] = ["memory", "rules", "dictation", "read", "voice"];
     const OPENAI_ID = (feature: Feature) => feature === "voice" ? "api" : "openai";
     /* The invented installation: OpenRouter, ElevenLabs, Soniox and Telegram saved, Fish Audio absent; dictation on Soniox, read aloud on ElevenLabs, voice on Codex V3. */
     const seed = async (scene: { key: boolean; chosen?: Feature[]; legacyRead?: boolean; locked?: boolean }) => {
@@ -14477,7 +14334,6 @@ describe("openai key services", () => {
       "/api/transcribe/backend": (request) => request.method === "POST" ? stt.POST(new NextRequest(request)) : stt.GET(),
       "/api/tts/backend": (request) => request.method === "POST" ? tts.POST(new NextRequest(request)) : tts.GET(),
       "/api/voice-companion/settings": (request) => request.method === "PUT" ? voice.PUT(new NextRequest(request)) : voice.GET(new NextRequest(request)),
-      "/api/asks-you": (request) => request.method === "PUT" ? asksYou.PUT(new NextRequest(request)) : asksYou.GET(),
     };
     for (const id of KEY_IDS) routes[`/api/keys/${id}`] = (request) => request.method === "DELETE" ? write.DELETE(new NextRequest(request), params(id)) : write.PUT(new NextRequest(request), params(id));
     const server = await serveEvidenceFixture(path.join(FRAMES, "bundle-root"), undefined, {
@@ -14486,7 +14342,6 @@ describe("openai key services", () => {
       /* Memory's month is invented; the provider it names is the one the policy resolves now. */
       "/api/memory/settings": () => Response.json({ enabled: true, reasons: [], provider: resolveService("memory").effective, keySource: "file", capUsd: 5, spentUsd: 1.214, month: "2026-10",
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } }),
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -14496,7 +14351,7 @@ describe("openai key services", () => {
     type Defining = { selector: string; words: string }[];
     type Seeded = { name: string; scene: Parameters<typeof seed>[0]; page: Feature | null; defining: (lang: "en" | "uk") => Defining; check?: (page: Page) => Promise<string | null> };
     const say = (lang: "en" | "uk", key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(lang, key, params).replace(/\s+/g, " ");
-    const PREVIOUS: Record<Feature, string> = { asks: "OpenRouter", memory: "OpenRouter", rules: "OpenAI", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
+    const PREVIOUS: Record<Feature, string> = { memory: "OpenRouter", rules: "OpenAI", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" };
     /* The selected choice says what serves a feature: Voice calls its API choice by what it does. */
     const servedBy = (lang: "en" | "uk", feature: Feature, name: string) => feature === "voice" && name === "OpenAI" ? say(lang, "voiceCompanion.settings.backend.api") : name;
     const nowRow = (feature: Feature, words: string) => ({ selector: `[data-openai-service="${feature}"] [data-openai-service-now]`, words });
@@ -14504,7 +14359,7 @@ describe("openai key services", () => {
     const SEEDED: Seeded[] = [
       { name: "keys-none", scene: { key: false }, page: null, defining: (lang) => [{ selector: "[data-openai-services] > p", words: say(lang, "openaiServices.group") }, { selector: '[data-keys-row="openai"]', words: say(lang, "keys.state.missing") }] },
       { name: "keys-saved", scene: { key: true }, page: null, defining: (lang) => [{ selector: "[data-openai-services-codex]", words: say(lang, "openaiServices.codex") }] },
-      { name: "keys-switched", scene: { key: true, chosen: ["asks", "dictation", "voice"] }, page: null, defining: () => (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI")) },
+      { name: "keys-switched", scene: { key: true, chosen: ["memory", "dictation", "voice"] }, page: null, defining: () => (["memory", "dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI")) },
       { name: "keys-all", scene: { key: true, chosen: FEATURES }, page: null, defining: () => FEATURES.map((feature) => nowRow(feature, "OpenAI")) },
       ...FEATURES.flatMap((feature): Seeded[] => [
         { name: `${feature}-none`, scene: { key: false }, page: feature, defining: (lang) => [{ selector: `[data-openai-option="${OPENAI_ID(feature)}"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }, { selector: `[data-openai-option="${OPENAI_ID(feature)}"] [data-openai-add-key]`, words: say(lang, "openaiServices.addKey") }] },
@@ -14737,10 +14592,10 @@ describe("openai key services", () => {
               await page.screenshot({ path: path.join(FRAMES, `failed-openai-${state.name}-${lang}-${theme}-${width}.png`) }).catch(() => {});
             }
           }
-          /* «Asks you» and memory on OpenAI: each one's own explanation, on the memory page and beside the «Asks you» switch, names OpenAI. */
+          /* Memory on OpenAI: its own explanation, on the memory page, names OpenAI. */
           if (width !== 820 && wanted(`explains-${lang}-${theme}-${width}`)) try {
             last = null;
-            await seed({ key: true, chosen: ["asks", "memory"] });
+            await seed({ key: true, chosen: ["memory"] });
             await page.goto(base);
             await tap(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]");
             await tap(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]");
@@ -14749,56 +14604,14 @@ describe("openai key services", () => {
             await page.locator(`${surface} [data-memory-setting]`).filter({ hasText: memoryHint }).first().waitFor();
             await frame("memory-openai", [{ selector: "[data-memory-setting]", words: memoryHint }],
               (await page.locator(`${surface} [data-memory-page]`).innerText()).match(/OpenRouter|Jev/) ? "the memory page names OpenRouter" : null);
-            /* «Asks you» sits on the board menu's «Orchestrator» page on the desktop and under «Rules» in the phone's ⋯ sheet. */
-            await page.goto(base);
-            const asksMenu = phone ? "[data-mobile2-sheet='menu']" : "[data-bar-more-menu]";
-            const toastDismiss = page.locator("[data-attention-toast] [data-attention-toast-dismiss]:visible");
-            const asksHint = say(lang, "asksYou.openai.off");
-            if (phone) {
-              await tap('[data-mobile2-open="menu"]');
-              await tap('[data-mobile2-menu-row="rules"]');
-              await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).first().waitFor();
-              /* The phone sheet scrolls; the desktop menu is drawn whole and redraws its row when the setting is read. */
-              await page.locator(`${asksMenu} [data-asks-you]`).first().scrollIntoViewIfNeeded();
-            } else {
-              /* The fixture's «needs you» toast can arrive while the board loads, over the menu's rows: it is put away
-                 first, as the operator would, which also closes an open menu, and the menu opened again. The ⋯ is pressed
-                 again while the first paint redraws the bar and drops the menu, and the «Orchestrator» row only where it
-                 is the element under its own centre. */
-              const head = page.locator('[data-bar-menu-head="seat"]');
-              const seat = page.locator('[data-bar-more-menu][data-bar-menu-view="seat"]');
-              const settled = async () => await seat.isVisible() && !(await toastDismiss.count())
-                && await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).count() > 0;
-              for (let tries = 0; tries < 8 && !(await settled()); tries++) {
-                for (let round = 0; round < 5 && await toastDismiss.count(); round++) await toastDismiss.first().click();
-                if (await seat.isVisible()) {
-                  await page.locator(`${asksMenu} [data-asks-you]`).filter({ hasText: asksHint }).first().waitFor();
-                  continue;
-                }
-                if (!(await head.isVisible())) await page.locator('[data-bar-group="more"] button').first().click();
-                const centre = await head.count() ? await head.first().evaluate((node) => {
-                  const box = node.getBoundingClientRect();
-                  const x = box.left + box.width / 2, y = box.top + box.height / 2;
-                  const hit = document.elementFromPoint(x, y);
-                  return { x, y, hit: Boolean(hit && node.contains(hit)) };
-                }) : null;
-                if (!centre?.hit) continue;
-                await page.mouse.click(centre.x, centre.y);
-                /* Either the page opened, or a redraw took the menu away. */
-                await page.waitForFunction(() => document.querySelector('[data-bar-more-menu][data-bar-menu-view="seat"]') || !document.querySelector("[data-bar-more-menu]"));
-              }
-              if (!(await settled())) throw new Error("the «Orchestrator» page of ⋯ never showed «Asks you» clear of a toast");
-            }
-            await frame("asks-openai", [{ selector: '[data-asks-you] [role="status"]', words: asksHint }],
-              (await page.locator(`${asksMenu} [data-asks-you]`).innerText()).match(/OpenRouter|Jev/) ? "the «Asks you» row names OpenRouter" : null, asksMenu);
           } catch (error) {
             failures.push(`openai-explains-${lang}-${theme}-${width}: ${String(error).split("\n")[0]}`);
             await page.screenshot({ path: path.join(FRAMES, `failed-openai-explains-${lang}-${theme}-${width}.png`) }).catch(() => {});
           }
-          /* The real sequence: «Asks you» and voice already moved, Dictation picked here, the key removed, «Asks you» let go, and the key saved again. */
+          /* The real sequence: memory and voice already moved, Dictation picked here, the key removed, memory let go, and the key saved again. */
           if (wanted(`interaction-${lang}-${theme}-${width}`)) try {
             last = null;
-            await seed({ key: true, chosen: ["asks", "voice"] });
+            await seed({ key: true, chosen: ["memory", "voice"] });
             await openKeys();
             await openFeature("dictation");
             await tap(`${surface} [data-openai-option="openai"] label`);
@@ -14818,25 +14631,25 @@ describe("openai key services", () => {
             await page.locator(`${surface} [data-openai-service="dictation"][data-held]`).waitFor();
             expect(fs.existsSync(configFilePath("openai-api-key"))).toBe(false);
             expect(resolveService("dictation")).toMatchObject({ requested: "openai", effective: "soniox", held: true });
-            await frame("keys-removed", (["asks", "dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] }))));
+            await frame("keys-removed", (["memory", "dictation", "voice"] as const).map((feature) => nowRow(feature, say(lang, "openaiServices.noKey", { name: PREVIOUS[feature] }))));
             /* The held page's checked provider, pressed: the decision to stay on it, which a saved key no longer undoes. */
-            await openFeature("asks");
+            await openFeature("memory");
             await tap(`${surface} [data-openai-option="openrouter"] label`);
             await page.locator(`${surface} [data-openai-option-reason="held"]`).waitFor({ state: "detached" });
             await page.waitForFunction(() => !document.querySelector("[data-openai-feature-error]"));
-            await until(() => resolveService("asks").requested, "openrouter", "the policy after letting «Asks you» go");
-            await frame("asks-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
+            await until(() => resolveService("memory").requested, "openrouter", "the policy after letting memory go");
+            await frame("memory-kept", [{ selector: "[data-openai-feature-now]", words: "OpenRouter" }, { selector: `[data-openai-option="openai"] ${optionReason}`, words: say(lang, "openaiServices.noKeyYet", { name: "OpenAI" }) }],
               await page.locator(`${surface} [data-openai-option="openrouter"] input`).first().isChecked() ? null : "OpenRouter is not checked");
             await tap(`${surface} [data-settings-back]`);
-            await page.locator(`${surface} [data-openai-service="asks"]:not([data-held])`).waitFor();
+            await page.locator(`${surface} [data-openai-service="memory"]:not([data-held])`).waitFor();
             await tap(`${surface} [data-keys-add="openai"]`);
             await page.locator(`${surface} [data-keys-field="openai"] input`).fill(value.openai);
             await tap(`${surface} [data-keys-field="openai"] [data-keys-save]`);
             await page.locator(`${surface} [data-keys-row="openai"][data-keys-source="file"]`).waitFor();
             await until(async () => (await page.locator(`${surface} [data-openai-service="dictation"] [data-openai-service-now]`).innerText()).trim(), "OpenAI", "the Dictation row after the key is saved again");
             expect(resolveService("dictation").effective).toBe("openai");
-            expect(resolveService("asks")).toMatchObject({ requested: "openrouter", effective: "openrouter", held: false });
-            await frame("keys-restored", [nowRow("asks", "OpenRouter"), ...(["dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI"))]);
+            expect(resolveService("memory")).toMatchObject({ requested: "openrouter", effective: "openrouter", held: false });
+            await frame("keys-restored", [nowRow("memory", "OpenRouter"), ...(["dictation", "voice"] as const).map((feature) => nowRow(feature, "OpenAI"))]);
           } catch (error) {
             failures.push(`openai-interaction-${lang}-${theme}-${width}: ${String(error).split("\n")[0]}`);
             await page.screenshot({ path: path.join(FRAMES, `failed-openai-interaction-${lang}-${theme}-${width}.png`) }).catch(() => {});
@@ -14900,7 +14713,6 @@ describe("memory source settings", () => {
         counts: { decisions: 214, delivered: 61, prepared: 69, noCandidates: 48, noMatches: 97, skipped: 12, failed: 5 } },
       "/api/keys": { staging: false, owner: true, keys: [] },
       "/api/telemetry": { enabled: false, locked: false, noticeDismissed: true },
-      "/api/asks-you/key": { present: true, source: "file" },
       "/api/team": { mode: "solo" },
     });
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });

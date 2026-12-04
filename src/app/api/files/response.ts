@@ -13,7 +13,6 @@ import { NextResponse } from "next/server";
 
 import { listFilesWithProjectCatalog, pinnedPathsFor } from "@/lib/scanner";
 import { ctxFor } from "@/lib/scanner/context";
-import { overlayOperatorAsks } from "@/lib/asks/overlay";
 import { overlayAttentionDismissals } from "@/lib/attention/dismissals";
 import { overlayAttentionRoutes, productionRoutingSources } from "@/lib/attention/routeOverlay";
 import { waitingRoundIds } from "@/lib/attention/routing";
@@ -951,10 +950,6 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      with the reason it would otherwise flag. */
   overlayAttentionDismissals(projected.files);
   markTiming("files-attention-dismissals");
-  /* "Asks you" (docs/research/attention-classifier.md §7): the newest ask the
-     classifier recorded for each conversation. */
-  overlayOperatorAsks(projected.files);
-  markTiming("files-operator-asks");
   const finished = finishedWorkIndex(boardTasks, terminalPipelines, seatIdentityResolver(conversationLookup.canonicalConversationId), [], terminalOwnershipComplete);
   /* The task column receives the same terminal ownership projection as the
      conversation card. Visible pipelines may omit a closed or archived owner,

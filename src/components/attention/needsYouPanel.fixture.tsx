@@ -39,8 +39,10 @@
  *   &scenario=stops       with `legatus=empty`: six stopped lanes (a limit that resets
  *                         in three hours, a spent review budget, a stage's question,
  *                         a failed launch, a refused preparation, an unnamed stop),
- *                         two secret requests and one form; a dismissal is kept
- *                         across a reload, as the server keeps it
+ *                         two secret requests and one form; a lane hidden from
+ *                         its card stays hidden across a reload, as the server keeps it
+ *   &asks=none            with `scenario=stops`: no form and no request, five
+ *                         stopped lanes alone, which no counter reads
  */
 import { createRoot } from "react-dom/client";
 
@@ -636,8 +638,9 @@ if (params.get("scenario") === "hidden-lane") {
     [{ id: "build" }], { runs: [], dismissedAt: iso(60), dismissedBy: { kind: "operator" }, stateDetail: "fixture provisioning refused" });
 }
 
-/* ── ?scenario=stops: the short cards of «Needs you» (docs/design/needs-attention.md §5.1) ── */
+/* ── ?scenario=stops: «Needs you» holds forms only, beside stopped lanes (docs/design/needs-attention.md) ── */
 const STOPS = params.get("scenario") === "stops";
+const STOPS_ASKS = params.get("asks") !== "none";
 const DISSERTATION = "dissertation";
 const secretRequests: SecretRequestView[] = [];
 const STOPS_KEY = "llv:fixture-stops-dismissed";
@@ -672,21 +675,20 @@ if (STOPS) {
     "structured host exited before its session was discovered (exit 1): spawn ENOENT", { agentPath: null, conversationId: null });
   stopped(D, "e6f14c83", say("Переклад сторінки налаштувань", "Translate the settings page"), 6 * 3_600,
     "private-install-writer-live (possible-writer); inspect the last provisioning step and retry-stage", null);
-  stopped(S, "f3b9d027", say("Картка товару на телефоні", "Product card on the phone"), 50 * MIN,
+  if (STOPS_ASKS) stopped(S, "f3b9d027", say("Картка товару на телефоні", "Product card on the phone"), 50 * MIN,
     "recorded check verification needs reconciliation; durable receipts retain the original result", {});
   const secret = (n: string, project: string, key: string, path: string, ago: number, purpose: string): SecretRequestView => ({
     id: `sr_${n.repeat(32)}`, project, createdAt: (now - ago) * 1_000, expiresAt: (now + 20 * 3_600) * 1_000, state: "pending", purpose, format: "token",
     requester: { title: say("Оплата частинами", "Pay in instalments"), role: "agent", engine: "claude" },
     destination: { kind: "env", key, path, effect: "env-add", git: "ignored" }, destinationRevision: n.repeat(64),
   });
-  secretRequests.push(
+  if (STOPS_ASKS) secretRequests.push(
     secret("1", S, "PAYMENTS_WEBHOOK_SECRET", "/repo/shop-web/.env.local", 15 * MIN, say("Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині", "The payment service key, to check refunds on the test shop")),
     secret("2", B, "BOT_TOKEN", "/repo/tg-bot/.env", 55 * MIN, say("Токен тестового бота", "The test bot token")),
   );
-  seatDecisions.push({ id: "prototype:pr_stops_form", project: S, taskId: null, reviewId: "pr_stops_form", createdAt: iso(12 * MIN), asks: "questions",
+  if (STOPS_ASKS) seatDecisions.push({ id: "prototype:pr_stops_form", project: S, taskId: null, reviewId: "pr_stops_form", createdAt: iso(12 * MIN), asks: "questions",
     title: say("Яким провайдером розстрочки користуватися?", "Which instalment provider should we use?"), source: { conversationId: null }, target: { kind: "seat-decision", project: S, reviewId: "pr_stops_form" } });
 }
-const shownSecrets = () => secretRequests.map((row) => (stopsDismissed.has(row.id) ? { ...row, dismissed: true as const } : row));
 
 /* The dismissal route, recorded the way the server records it: a
    conversation's reason on its entry, a lane's instant on the lane, a
@@ -717,9 +719,6 @@ function dismiss(subjects: DismissalSubjectRequest[], undo: boolean): unknown[] 
       Object.assign(target, undo ? { dismissedAt: null, dismissedBy: null } : { dismissedAt: at, dismissedBy: by });
       keepStops(target.id, undo);
       done.push({ kind: "pipeline", pipelineId: subject.pipelineId });
-    } else if (subject.kind === "secret-request") {
-      keepStops(subject.requestId, undo);
-      done.push(subject);
     } else {
       const target = files.find((entry) => entry.path === subject.path);
       if (!target) continue;
@@ -810,7 +809,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       files, projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
       projectDisplayNames: NAMES, flows: [], pipelines, workflows: [], tasks, workLinks: { pipelines: {}, tasks: {} }, systemHealth: {},
       ...(seatDecisions.length ? { seatDecisions } : {}),
-      ...(STOPS ? { secretRequestNotices: shownSecrets().map(({ id, project, createdAt, expiresAt, dismissed, destination }) => ({ id, project, createdAt, expiresAt, ...(dismissed ? { dismissed } : {}), target: secretTarget(destination.path, destination.key) })) } : {}),
+      ...(STOPS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}),
     });
   }
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks });
@@ -862,7 +861,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
-    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")), ...(STOPS ? { secretRequests: shownSecrets() } : {}) });
+    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")), ...(STOPS ? { secretRequests } : {}) });
   }
   if (LEGATUS_STATE && url.pathname === "/api/resources") return json({ system: legatusSystem, sessions: [] });
   if (url.pathname === "/api/conversations") return json({ items: [], total: 0, nextCursor: null });

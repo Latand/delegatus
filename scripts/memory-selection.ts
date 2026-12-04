@@ -8,7 +8,7 @@ import {
   JEV_ENDPOINT, JEV_MODEL, JEV_INPUT_PRICE_USD, classifierText, redactForClassifier, classifyWithJev,
 } from "../src/lib/asks/jev";
 import { decodeCodexStructuredUserText } from "../src/lib/runtime/codexStructuredUserText";
-import { readOpenRouterApiKey } from "../src/lib/asks/settings";
+import { readOpenRouterApiKey } from "../src/lib/keys/openRouter";
 import { en } from "../src/lib/i18n/en";
 import { uk } from "../src/lib/i18n/uk";
 
