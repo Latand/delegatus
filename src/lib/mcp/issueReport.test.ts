@@ -1028,6 +1028,41 @@ test("a Legatus publisher honors the effective operator choice across projects f
   expect(h.published).toEqual([{ ...REPORT, repository: ownRepository }]);
 });
 
+test("an unproved operator answer cannot carry report consent to a replacement form", async () => {
+  const h = harness({ repository: () => ownRepository });
+  const digest = await previewed(h);
+  const reviewId = await h.asks(digest);
+  await h.decides(reviewId, YES);
+  const permits = seatRounds.issueReportConsent(digest, sandbox);
+  expect(permits("operator-form")).toBe(false);
+  expect(h.published).toEqual([]);
+});
+
+test("a fresh read after re-designating the same Legatus conversation cannot revive its prior approval", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } });
+  setIssueReportPolicy(true, operator);
+  const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
+  const digest = await previewed(h, REPORT, legatusCaller);
+  const reviewId = await h.asks(digest, legatusCaller);
+  expect(await h.reads(reviewId)).toMatchObject({ ok: true });
+  expect(await h.as(legatusCaller).callTool("legatus_decide", { clientRequestId: "first-designation", reviewId, ...YES }))
+    .toMatchObject({ ok: true });
+
+  const replacementKey = "same-conversation-new-designation";
+  const now = new Date().toISOString();
+  expect(beginOrchestratorSeatIntent({ project, conversationId: legatusCaller.conversationId!, clientRequestId: replacementKey,
+    mode: "existing", mandate: "Run the project", now }).kind).toBe("begun");
+  expect(completeOrchestratorSeatIntent({ project, conversationId: legatusCaller.conversationId!, clientRequestId: replacementKey,
+    path: null, preparedAuthCredentialBaseline: null, now }).kind).toBe("activated");
+
+  expect(await h.reads(reviewId)).toMatchObject({ ok: true });
+  expect(await h.call(legatusCaller, { action: "publish", digest }))
+    .toMatchObject({ ok: false, code: "issue_report_approval_required" });
+  expect(h.published).toEqual([]);
+});
+
 test.each(["Nia", "Max", "Q", "Orchid Meridian"])("the team directory name %s keeps the exact report waiting for the operator", async name => {
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
@@ -1140,6 +1175,27 @@ test.each(["form replay", "issue retry", "upgrade"])("retained pending copies co
   expect(h.published).toEqual([]);
 });
 
+test("replaying a settled MCP form receipt still retires retained duplicate forms", async () => {
+  const project = ensureLegatusProject();
+  designate(project, legatusCaller.conversationId!);
+  designate(PROJECT, SEAT);
+  const h = harness({ repository: () => ownRepository, workspaceFence: true });
+  const digest = await previewed(h);
+  const receipts = new MemoryMcpReceiptStore();
+  const seat = h.as(SEAT_CALLER, receipts);
+  const original = await seat.callTool("publish_prototype_review", { clientRequestId: "settled-form-replay", issueReport: digest });
+  expect(original).toMatchObject({ ok: true });
+  const originalId = resolvePrototypeReviewId(loadSeatRounds(PROJECT), original.reviewId as string)!;
+  const replacementId = await h.asks(digest);
+  seatRounds.mutateSeatRound(originalId, round => { delete round.supersededBy; });
+  expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id).sort())
+    .toEqual([originalId, replacementId].sort());
+
+  expect(await seat.callTool("publish_prototype_review", { clientRequestId: "settled-form-replay", issueReport: digest }))
+    .toMatchObject({ ok: true, replayed: true });
+  expect(operatorDecisions(PROJECT).decisions.filter(round => !round.decision).map(round => round.id)).toEqual([replacementId]);
+});
+
 test("the fenced HTTP MCP reads exact report text only within the assigned Legatus workspace", async () => {
   const project = ensureLegatusProject();
   const foreign = "repo-report-other";
@@ -1164,22 +1220,18 @@ test("the fenced HTTP MCP reads exact report text only within the assigned Legat
     projects: { [OTHER_SEAT]: foreign, [copySeat.conversationId]: copyProject, [legatusCaller.conversationId!]: project } });
   const digest = await previewed(h);
   const reviewId = await h.asks(digest);
-  const foreignReport = { ...REPORT, body: "A distinct draft from the second workspace." };
+  const foreignReport = { ...REPORT, title: "Synthetic private workspace report title", body: "A distinct draft from the second workspace." };
   const foreignDigest = await previewed(h, foreignReport, OTHER_SEAT_CALLER);
   const foreignReview = await h.asks(foreignDigest, OTHER_SEAT_CALLER);
-  expect(await h.call(SEAT_CALLER, { action: "show", digest: foreignDigest })).toMatchObject({ ok: true });
-  await previewed(h, foreignReport, SEAT_CALLER);
+  const foreignShow = await h.call(SEAT_CALLER, { action: "show", digest: foreignDigest });
+  expect(foreignShow).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(JSON.stringify(foreignShow)).not.toContain(foreignReport.title);
+  const foreignForm = await h.as(SEAT_CALLER).callTool("publish_prototype_review", {
+    clientRequestId: "foreign-workspace-form", issueReport: foreignDigest,
+  });
+  expect(foreignForm).toMatchObject({ ok: false });
+  expect(loadSeatRounds(PROJECT).some(round => round.questions?.[0]?.options[0]?.label.includes(foreignDigest))).toBe(false);
   expect(readIssueReportPreview(foreignDigest, sandbox)?.project).toBe(foreign);
-  const copied = await h.as(SEAT_CALLER).callTool("publish_prototype_review", {
-    clientRequestId: "copied-digest", issueReport: foreignDigest,
-  });
-  if (!copied.ok) throw new Error(copied.error);
-  const copiedReview = resolvePrototypeReviewId(loadSeatRounds(PROJECT), copied.reviewId as string)!;
-  const secondCopy = await h.as(copySeat).callTool("publish_prototype_review", {
-    clientRequestId: "copied-form", issueReport: digest,
-  });
-  if (!secondCopy.ok) throw new Error(secondCopy.error);
-  const sameBytesElsewhere = resolvePrototypeReviewId(loadSeatRounds(copyProject), secondCopy.reviewId as string)!;
   const service = h.as(legatusCaller);
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -1197,19 +1249,13 @@ test("the fenced HTTP MCP reads exact report text only within the assigned Legat
     expect(await call("legatus_decide", { ...choice, clientRequestId: "before-preview" })).toMatchObject({ ok: false });
     expect(await call("issue_report", { action: "show", digest, clientRequestId: "unscoped-show" }))
       .toMatchObject({ ok: false, code: "workspace_forbidden" });
-    for (const reviewId of [foreignReview, copiedReview]) {
-      const outside = await call("read_prototype_review", { reviewId });
-      expect(outside).toMatchObject({ ok: false, code: "workspace_forbidden" });
-      expect(JSON.stringify(outside)).not.toContain(foreignReport.body);
-    }
+    const outside = await call("read_prototype_review", { reviewId: foreignReview });
+    expect(outside).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    expect(JSON.stringify(outside)).not.toContain(foreignReport.body);
     expect(reportStore.issueReportWasShown(foreignDigest, legatusCaller.conversationId!, sandbox)).toBe(false);
     const read = { reviewId, clientRequestId: "scoped-preview" };
     expect(await call("read_prototype_review", read))
       .toMatchObject({ ok: true, issueReportPreview: { digest, ...REPORT } });
-    expect(await call("read_prototype_review", { reviewId: sameBytesElsewhere })).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    expect(await call("legatus_decide", { reviewId: sameBytesElsewhere, ...YES, clientRequestId: "copied-form-choice" }))
-      .toMatchObject({ ok: false, code: "legatus_decision_refused" });
-    expect(loadSeatRounds(copyProject).find(round => round.id === sameBytesElsewhere)?.decision).toBeUndefined();
     expect(h.published).toEqual([]);
     expect(await call("legatus_decide", { ...choice, clientRequestId: "after-preview" })).toMatchObject({ ok: true });
     await settlePrototypeDeliveriesForTests();

@@ -172,6 +172,29 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
       if (!match[0].length) matcher.lastIndex += 1;
     }
   };
+  const normalized: string[] = [];
+  const normalizedStarts: number[] = [];
+  const normalizedEnds: number[] = [];
+  for (const part of text.matchAll(/(?:\P{M}\p{M}*|\p{M}+)/gu)) {
+    const value = part[0].normalize("NFC");
+    normalized.push(value);
+    for (let i = 0; i < value.length; i++) {
+      normalizedStarts.push(part.index!);
+      normalizedEnds.push(part.index! + part[0].length);
+    }
+  }
+  const canonicalText = normalized.join("");
+  const scanCanonicalName = (name: string) => {
+    const matcher = wholeWord(name.normalize("NFC"));
+    matcher.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = matcher.exec(canonicalText))) {
+      const start = normalizedStarts[match.index];
+      const end = normalizedEnds[match.index + match[0].length - 1];
+      if (start !== undefined && end !== undefined) found.push({ class: "person", start, end });
+      if (!match[0].length) matcher.lastIndex += 1;
+    }
+  };
   const redacted = hardenedRedact(text);
   if (redacted !== text) {
     let start = 0;
@@ -190,7 +213,7 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   names("person", deny.people);
   for (const value of new Set(deny.teamNames)) {
     const name = value.trim();
-    if (name) scan("person", wholeWord(name));
+    if (name) scanCanonicalName(name);
   }
   names("host", deny.local);
   for (const project of deny.projects) {

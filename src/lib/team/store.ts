@@ -727,6 +727,10 @@ export class TeamStore {
     this.db.query(`UPDATE challenges SET consumed_at = ? WHERE kind = 'telegram' AND consumed_at IS NULL AND expires_at > ?
       AND json_extract(result_json, '$.kind') = 'telegram' AND json_extract(result_json, '$.memberId') = ?
       AND json_extract(payload_json, '$.purpose') IS NOT 'link'`).run(at, at, memberId);
+    this.db.query(`UPDATE challenges SET consumed_at = ? WHERE kind = 'telegram' AND consumed_at IS NULL AND expires_at > ?
+      AND json_extract(payload_json, '$.purpose') IS NOT 'link'
+      AND json_extract(payload_json, '$.telegramUserId') = (SELECT telegram_user_id FROM members WHERE id = ? AND telegram_user_id IS NOT NULL)`)
+      .run(at, at, memberId);
     this.db.query(`UPDATE sessions SET telegram_user_id = NULL WHERE member_id = ? AND telegram_user_id IS NOT NULL`).run(memberId);
   }
 

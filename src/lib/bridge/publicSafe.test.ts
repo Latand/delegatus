@@ -93,3 +93,12 @@ for (const text of CLEAN) {
     expect(privateClasses(text, DENY)).toEqual([]);
   });
 }
+
+test("team directory names match reports with canonically equivalent Unicode spelling", () => {
+  const storedName = "Jose\u0301 Example";
+  const reportName = "Jos\u00e9 Example";
+  const report = `Reviewed by ${reportName} before publication.`;
+  const match = privateMatches(report, { ...DENY, teamNames: [storedName] }).find(row => row.class === "person");
+  expect(match).toBeDefined();
+  expect(report.slice(match!.start, match!.end)).toBe(reportName);
+});

@@ -339,7 +339,9 @@ export function issueReportConsent(digest: string, directory?: string) {
     const consent = store.get(digest);
     if (!consent) return mode === "operator-form"
       || (mode === "legatus-decision" && readIssueReportText(digest, directory)?.consentTracked === true);
-    return consent.digest === digest && consent.approved && (mode === "operator-form" || consent.operatorProof === true);
+    // Consent follows the digest across forms and projects, so its independent
+    // proof must travel with it even when the receiving form is a human form.
+    return consent.digest === digest && consent.approved && consent.operatorProof === true;
   };
 }
 

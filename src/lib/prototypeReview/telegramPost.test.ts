@@ -224,6 +224,14 @@ describe("pipeline and seat Telegram destinations", () => {
     expect(transport.callsOf("sendRichMessage")).toHaveLength(2);
     expect(telegramPostSignals("project-a", [], loadSeatRounds("project-a"))).toEqual([]);
   });
+  test("a failed Telegram post on a replaced form is closed and cannot ask the seat to resend", async () => {
+    const round = { ...telegramRound("replaced-telegram"), taskId: null, supersededBy: telegramRound("replacement-telegram").id,
+      telegramPost: { key: "old-send", state: "failed" as const, at: "2026-10-20T11:00:00.000Z", reason: "rate_limited" } };
+    insertSeatRound(round);
+    expect(telegramPostSignals("project-a", [], loadSeatRounds("project-a"))).toEqual([]);
+    const response = await resendTelegramPOST(request({ reviewId: round.id, clientRequestId: "retired-resend" }), seat);
+    expect(response.status).toBe(409);
+  });
   test("a changed destination refusal updates the stored diagnostic without a wake", async () => {
     const { transport } = await sender();
     updateRelayStore(s => ({ ...s, relays: [destinationRelay([])] }));

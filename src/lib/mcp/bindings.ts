@@ -2368,6 +2368,10 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       "issue_report_digest_mismatch", { status: 409 },
     );
   }
+  const callerProject = dependencies.callerProject?.() ?? dependencies.workspaceProject?.(caller.via?.deputy ?? caller.conversationId);
+  if (stored.project && callerProject && canonicalProject(stored.project) !== canonicalProject(callerProject)) {
+    throw refuse("this report preview belongs to another project", "issue_report_project_forbidden", { status: 403 });
+  }
   if (action === "show") {
     if (!stored.hints) {
       const review = await collectIssueReportHints(stored, control, dependencies);
@@ -2524,13 +2528,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       if (!preview) throw operatorRequired();
       if (preview.hints?.length || preview.hintWarnings?.length) return "operator-review";
       const legatus = authorizedReportLegatus(dependencies, author.conversationId);
-      if (!legatus || !sameReportApproval(delegated, legatusReportApproval(current, issueReportTarget(dependencies), directory))) throw operatorRequired();
-      try {
-        if (!reportFormWasRead(author.conversationId, current.id, digest, directory)) throw operatorRequired();
-      } catch (error) {
-        if (error instanceof PrototypeError) throw operatorRequired();
-        throw error;
-      }
+      if (!legatus || !sameReportApproval(delegated, reportApprovalForRead(author.conversationId, current, issueReportTarget(dependencies), directory))) throw operatorRequired();
       return "publish";
     };
     // Amendments and stored lessons share the seat round's SQLite writer.
@@ -9329,6 +9327,13 @@ function reportFormWasRead(conversationId: string, reviewId: string, digest: str
   return target.reportDigest === digest && issueReportFormWasRead(digest, legatusFormReceiptScope(conversationId, target), directory);
 }
 
+function reportApprovalForRead(conversationId: string, round: PrototypeReviewRound, repository: string | null, directory?: string) {
+  const approval = legatusReportApproval(round, repository, directory);
+  if (!approval || !reportFormWasRead(conversationId, round.id, approval.digest, directory)) return null;
+  const target = legatusFormTarget(conversationId, round.id, null, directory);
+  return { ...approval, formReadScope: legatusFormReceiptScope(conversationId, target) };
+}
+
 function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies): McpToolBinding {
   return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
     const reviewId = text(args.reviewId);
@@ -9338,10 +9343,7 @@ function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies, control
     try {
       const round = findSeatRound(reviewId);
       const directory = dependencies.issueReportsDir?.();
-      const checkReport = (form: PrototypeReviewRound) => {
-        const approval = legatusReportApproval(form, issueReportTarget(dependencies), directory);
-        return approval && reportFormWasRead(conversationId, form.id, approval.digest, directory) ? approval : null;
-      };
+      const checkReport = (form: PrototypeReviewRound) => reportApprovalForRead(conversationId, form, issueReportTarget(dependencies), directory);
       const reportForm = round?.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID) ? round : undefined;
       if (reportForm) {
         assert(reportForm.project);
@@ -9790,6 +9792,12 @@ function prototypeSeatReceiptScope(mode: "publish" | "read", args: McpToolArgs, 
   if (projects.size !== 1) return null;
   const project = [...projects][0];
   if (!project) return null;
+  if (mode === "publish" && typeof args.issueReport === "string" && /^[a-f0-9]{64}$/i.test(args.issueReport)) {
+    const preview = readIssueReportPreview(args.issueReport, dependencies.issueReportsDir?.());
+    if (preview?.project && canonicalProject(preview.project) === project) {
+      reconcilePendingIssueReportForms(project, preview);
+    }
+  }
   if (args.taskId !== undefined && (typeof args.taskId !== "string" || !args.taskId)) return null;
   const stage = prototypeStageForConversation(caller.conversationId,
     dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines);

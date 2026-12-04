@@ -167,6 +167,23 @@ describe("signing in through the bot", () => {
     expect(completeTelegram(store, store.challenge(signIn.challenge.id)!, PHONE).member.id).toBe(mira.id);
   });
 
+  test("relinking expires an issued sign-in code for the account's previous Telegram identity", async () => {
+    const store = teamStore();
+    const mira = claimInstall(store, "Mira", DESKTOP).member;
+    const initialLink = startTelegram(store, "link", mira.id, DESKTOP);
+    confirmTelegram(store, initialLink.challenge, sentCode((await deliver(started(MIRA, `/start ${initialLink.link}`)))[0]));
+
+    const pending = startTelegram(store, "sign-in", null, PHONE);
+    const [signInCode] = await deliver(started(MIRA, `/start ${pending.link}`));
+    expect(telegramState(store, store.challenge(pending.challenge.id)!)).toMatchObject({ state: "code_sent" });
+
+    const replacement = startTelegram(store, "link", mira.id, DESKTOP);
+    confirmTelegram(store, replacement.challenge, sentCode((await deliver(started(OLEH, `/start ${replacement.link}`)))[0]));
+    expect(telegramState(store, store.challenge(pending.challenge.id)!)).toEqual({ state: "expired" });
+    expect(confirmTelegram(store, pending.challenge, sentCode(signInCode))).toEqual({ state: "expired" });
+    expect(refused(() => completeTelegram(store, store.challenge(pending.challenge.id)!, PHONE))).toBe("not_confirmed");
+  });
+
   test("a forwarded sign-in link: the owner pressing Start signs nobody in without the code", async () => {
     const store = teamStore();
     const mira = claimInstall(store, "Mira", DESKTOP).member;
