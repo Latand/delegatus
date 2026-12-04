@@ -2271,7 +2271,9 @@ async function check(
       if (!legatus && alarm && (alarm.reason !== "host-claim" || !recovery?.told))
         alarm.card = sameAlarm && prior?.card === "open" ? "open" : "owed";
       if (prior?.card && !alarm?.card && !publishCard(prior, "resolved")) return;
-      if ((alarm || prior) && JSON.stringify(alarm) !== JSON.stringify(prior))
+      const identity = (row?: SeatHostRecoveryAlarm) => JSON.stringify(row ? [row.conversationId, row.seatEpoch, row.reason, row.since,
+        row.card ?? null, row.lostAt ?? null, row.lastLostAt ?? null, row.recoveredAt ?? null] : null);
+      if ((alarm || prior) && identity(alarm) !== identity(prior))
         writeState(canonical, { ...fresh, hostRecoveryAlarm: alarm });
       if (alarm?.card === "owed" && publishCard(alarm, "open")) {
         const latest = readState(canonical);
