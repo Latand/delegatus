@@ -532,6 +532,8 @@ export function parseReport(xml: string, output: string, file: string, root: str
     const parent = ancestors.at(-1);
     if (name === "testsuites" && parent === undefined) totals = attributes;
     else if (name === "testsuite" && (parent === "testsuites" || parent === "testsuite")) { /* Bun nests describe suites. */ }
+    else if (name === "properties" && parent === "testsuite") { /* Bun adds environment metadata in hosted JUnit reports. */ }
+    else if (name === "property" && parent === "properties") { /* Property values do not affect assertion identity or totals. */ }
     else if (name === "testcase" && (parent === "testsuite" || parent === "testsuites")) testcase = { attributes, body: "" };
     else if (testcase && parent === "testcase" && ["failure", "error", "skipped"].includes(name) && !testcase.outcome) {
       testcase.outcome = name;
@@ -1197,6 +1199,10 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       // A detached clone retains Git metadata without changing the pushing
       // repository's worktrees/refs. Both initial and retry samples use it.
       execute(["git", "clone", "--quiet", "--shared", "--no-checkout", "--", root, target]);
+      // A shallow source checkout may have the merge-base object without a
+      // ref that the shared clone keeps reachable. Pin it in the sample before
+      // checkout so baseline tests always run at the event merge base.
+      execute(["git", "update-ref", "refs/heads/pipeline-test-base", base], target);
       execute(["git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base], target);
       execute(["git", "config", "remote.origin.url", remote], target);
       const baseGraph = dependencyGraph(target);

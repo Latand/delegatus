@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
-import { selectPullRequestTests } from "./ci-pr-tests";
+import { omitRequiredOwnerTests, selectPullRequestTests } from "./ci-pr-tests";
 import { batchTests } from "./gate-plan";
 import { isolatedEnvironment } from "./local-gate";
 
@@ -238,6 +238,19 @@ test("one stable runtime context receives the PR selection and both runtime jobs
   expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
   expect(scripts.join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
   expect(steps.findIndex(step => step.name === "Build the Viewer")).toBeLessThan(steps.findIndex(step => step.name?.startsWith("Enforce MCP")));
+});
+
+test("scoped PR tests leave exact-head coverage to existing required owners", () => {
+  const selected = [
+    "scripts/bun-runtime-workflow.test.ts",
+    "scripts/privacy-publication-gate.test.ts",
+    "src/lib/pipelines/engine.test.ts",
+  ];
+  expect(omitRequiredOwnerTests(selected, true)).toEqual(["src/lib/pipelines/engine.test.ts"]);
+  expect(omitRequiredOwnerTests(selected, false)).toEqual([
+    "scripts/privacy-publication-gate.test.ts",
+    "src/lib/pipelines/engine.test.ts",
+  ]);
 });
 
 const runtimeVerdicts = ["success", "failure", "cancelled", "skipped", ""];

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ALWAYS_IN_SCOPE, executedPaths } from "./ci-platform-scope";
@@ -16,6 +16,11 @@ const sharedBrowserInputs = new Set([...ALWAYS_IN_SCOPE, "test-preload.ts", "scr
 
 function git(root: string, ...args: string[]) {
   return execFileSync("git", ["--no-replace-objects", ...args], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+}
+
+export function omitRequiredOwnerTests(files: readonly string[], privacyRuns: boolean) {
+  return files.filter(file => file !== "scripts/bun-runtime-workflow.test.ts"
+    && !(privacyRuns && /^scripts\/privacy-.*\.test\.ts$/.test(file)));
 }
 
 export function selectPullRequestTests(root: string, head: string, base: string) {
@@ -40,13 +45,26 @@ export function selectPullRequestTests(root: string, head: string, base: string)
     }
     return files.map(file => file.slice(2)).sort();
   };
+  const privacyTests = (existsSync(path.join(root, "scripts")) ? readdirSync(path.join(root, "scripts")) : [])
+    .filter(file => /^privacy-.*\.test\.ts$/.test(file)).map(file => `scripts/${file}`);
+  const privacyClosure = executedPaths(root, [...privacyTests, "test-preload.ts"]);
+  const privacyWorkflowFiles = new Set([
+    ".github/workflows/privacy-publication.yml",
+    ".github/workflows/privacy-tracker-audit.yml",
+  ]);
+  const privacyRuns = changed.some(file => privacyClosure.has(file) || ALWAYS_IN_SCOPE.includes(file)
+    || file.startsWith("scripts/privacy-") || file.startsWith("scripts/generate-privacy-")
+    || file.startsWith("src/lib/privacy/") || privacyWorkflowFiles.has(file));
+  // These suites already have exact-head required owners on every PR where
+  // they apply. Avoid charging the scoped selection for the same coverage.
+  const touched = omitRequiredOwnerTests(filesFor("touched tests"), privacyRuns);
   const browsers = browserDrivers.filter(({ file }) => {
     const owner = path.posix.dirname(file) + "/";
     const inputs = executedPaths(root, [file, "src/app/globals.css"]);
     return changed.some(changedFile => sharedBrowserInputs.has(changedFile) || inputs.has(changedFile)
       || changedFile.startsWith(owner) || changedFile.startsWith("public/"));
   });
-  return { touched: filesFor("touched tests"), linux: filesFor("Linux tests"), browsers };
+  return { touched, linux: filesFor("Linux tests"), browsers };
 }
 
 async function owned(root: string, env: NodeJS.ProcessEnv, budget: number, ...args: string[]) {
