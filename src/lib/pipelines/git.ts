@@ -1779,9 +1779,14 @@ export type PipelineRemoteHeadResult =
     read is time-bounded like the publication read: an unbounded `ls-remote`
     waited out a two-minute SSH connect timeout while holding the pipeline
     mutation (#1692). */
-export async function currentPipelineRemoteBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineRemoteHeadResult> {
+export async function currentPipelineRemoteBranchHead(
+  pipeline: Pipeline, exec: ExecPort, options: { exactRef?: boolean } = {},
+): Promise<PipelineRemoteHeadResult> {
   if (!validPipelineBranch(pipeline.branch)) return { ok: false, error: "the pipeline branch is invalid", transient: false };
-  const remote = (await readRemotePipelineBranch(pipeline, exec, "checking the remote pipeline branch"));
+  // ls-remote also matches ref suffixes. Use the exact-ref parser when the
+  // existence of this branch is part of the proof.
+  const exactRef = options.exactRef ? pipeline.delivery?.target.branch ?? `refs/heads/${pipeline.branch}` : undefined;
+  const remote = await readRemotePipelineBranch(pipeline, exec, "checking the remote pipeline branch", exactRef);
   if (!remote.ok) return { ok: false, error: remote.error, transient: networkFailureIsTransient(remote.error) };
   if (!/^[0-9a-f]{40}$/i.test(remote.sha)) return { ok: false, error: "the remote pipeline branch has no exact commit SHA", transient: false };
   return { ok: true, sha: remote.sha };

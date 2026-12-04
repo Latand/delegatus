@@ -1,9 +1,160 @@
-import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry } from "./engine.fixture";
+import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, savePipelines, pipelineRevision, rawPatchPipeline, entry, engineModule, finishReported } from "./engine.fixture";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { current, fixture, stages, isolatePublicationGit } from "./publicationRecovery.fixture";
 
 isolatePublicationGit();
+
+test.each(["publish", "diverged", "rewound-published", "foreign", "missing-ref", "suffix-ref",
+  "ended", "idle", "idle-recent", "expired", "expired-recent", "running", "queued", "background"] as const)(
+  "a replacement amends unpublished history then recovers from the custody park (%s)", async recovery => {
+    const f = await fixture();
+    try {
+      const initial = current();
+      const remoteRef = initial.delivery!.target.branch;
+      const remoteHead = await f.commit("published prefix");
+      await f.git(f.repo, "push", "origin", `${remoteHead}:${remoteRef}`);
+      const unpublished = await f.commit("unpublished accepted work");
+      const producer = initial.runs[0]!.attempts[0]!;
+      f.h.durableTurns.set(producer.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(producer.startedAt!) + 1 });
+      f.h.advanceWallClock(600_000);
+      f.h.ports.conversationTurnInterrupted = async () => "dead";
+      await tickPipelines([entry(producer.agentPath!)], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      const replacement = current();
+      expect(replacement.runs[0]!.attempts[1]!.restartContext).toMatchObject({ previousAttempt: 1, cause: "host-lost" });
+      replacement.lastPassedCommit = unpublished;
+      replacement.publishedCommit = remoteHead;
+      savePipelines([replacement]);
+
+      if (recovery === "rewound-published") {
+        const oldPublishedParent = await f.git(f.remote, "rev-parse", `${remoteHead}^`);
+        await f.agentGit(f.lane(), "reset", "--hard", oldPublishedParent);
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "replacement work omitting published history\n");
+        await f.agentGit(f.lane(), "add", "file.txt");
+        await f.agentGit(f.lane(), "commit", "-m", "replacement without published history");
+      } else {
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "revised unpublished work\n");
+        await f.agentGit(f.lane(), "add", "file.txt");
+        await f.agentGit(f.lane(), "commit", "--amend", "--no-edit");
+      }
+      const head = await f.git(f.lane(), "rev-parse", "HEAD");
+      expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(recovery === "rewound-published"
+        ? await f.git(f.remote, "rev-parse", `${remoteHead}^`) : remoteHead);
+      expect(head).not.toBe(unpublished);
+      expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
+      // The delivery repository is local, so there is no forge to list PRs.
+      f.h.ports.exec = (command, args, cwd, env, options) => command === "gh" && args[0] === "pr" && args[1] === "list"
+        ? Promise.resolve({ code: 0, stdout: "[]", stderr: "" })
+        : f.execute(command, args, cwd, env, options);
+      const worker = replacement.runs[0]!.attempts[1]!;
+      const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Amended the unpublished commit." },
+        { kind: "agent", role: "builder", conversationId: worker.conversationId! }, f.h.ports);
+      expect(report.error).toBeUndefined();
+      await tickPipelines([finishReported(f.h, worker.agentPath!, "pass", "Amended the unpublished commit.")], f.h.ports);
+
+      const parked = current();
+      const attempt = parked.runs[0]!.attempts[1]!;
+      expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: unpublished, publishedCommit: remoteHead });
+      expect(parked.stateDetail).toContain(`settling the stage push: commit ${head} dropped the attempt's starting history`);
+      expect(attempt.verdict?.status).toBe("pass");
+      expect(attempt.report?.provenance).toMatchObject({ state: "complete", head });
+      expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(remoteHead);
+
+      if (["publish", "diverged", "rewound-published", "foreign", "missing-ref", "suffix-ref"].includes(recovery)) {
+        let remoteTip = remoteHead;
+        if (recovery === "diverged") {
+          const divergentWorktree = path.join(f.root, "divergent-delivery-work");
+          await f.git(f.lane(), "worktree", "add", "--detach", divergentWorktree, remoteHead);
+          await f.git(divergentWorktree, "commit", "--allow-empty", "-m", "independent delivery work");
+          remoteTip = await f.git(divergentWorktree, "rev-parse", "HEAD");
+          await f.git(divergentWorktree, "push", "origin", `${remoteTip}:${remoteRef}`);
+        }
+        if (recovery === "rewound-published") {
+          remoteTip = await f.git(f.remote, "rev-parse", `${remoteHead}^`);
+          await f.git(f.remote, "update-ref", remoteRef, remoteTip);
+        }
+        let acceptedSha = head;
+        if (recovery === "foreign") {
+          const foreignWorktree = path.join(f.root, "foreign-passed-head");
+          await f.git(f.lane(), "worktree", "add", "--detach", foreignWorktree, remoteHead);
+          fs.writeFileSync(path.join(foreignWorktree, "file.txt"), "revised unpublished work\n");
+          await f.git(foreignWorktree, "add", "file.txt");
+          await f.git(foreignWorktree, "commit", "--allow-empty", "-m", "foreign work outside the passed attempt");
+          acceptedSha = await f.git(foreignWorktree, "rev-parse", "HEAD");
+          await f.git(f.lane(), "update-ref", `refs/heads/${parked.branch}`, acceptedSha);
+        }
+        if (recovery === "missing-ref" || recovery === "suffix-ref") await f.git(f.remote, "update-ref", "-d", remoteRef);
+        if (recovery === "suffix-ref") await f.git(f.remote, "update-ref", `refs/heads/nested/${remoteRef}`, remoteHead);
+        const result = await rawPatchPipeline(parked.id, { action: "publish", acceptedSha }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+        if (recovery !== "publish") {
+          if (recovery === "rewound-published") expect(result).toMatchObject({ status: 409, error: expect.stringContaining("last recorded published commit") });
+          else if (recovery === "foreign") expect(result).toMatchObject({ status: 409, error: expect.stringContaining("server-captured clean lane head") });
+          else if (recovery === "suffix-ref") {
+            expect(result).toMatchObject({ status: 409, error: expect.stringContaining("exact branch tips") });
+            expect(current()).toEqual(parked);
+            expect(await f.git(f.remote, "for-each-ref", "--format=%(refname)", remoteRef)).toBe("");
+            return;
+          }
+          else if (recovery === "missing-ref") {
+            expect(result).toMatchObject({ status: 409, error: expect.stringContaining("no exact commit SHA") });
+            expect(parked.stateDetail).toContain("call resolve-decision after the current producer turn ends");
+            f.h.setConversationActive(true);
+            const held = await rawPatchPipeline(parked.id, { action: "resolve-decision", clientRequestId: "missing-ref-live-producer",
+              answer: "Continue after checking the missing delivery ref.", expectedStageId: "build", expectedAttempt: 2,
+              expectedRevision: pipelineRevision(parked) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+            expect(held).toMatchObject({ status: 409, error: expect.stringContaining("producer repair turn") });
+            expect(current()).toEqual(parked);
+            f.h.setConversationActive(false);
+            f.h.ports.conversationTurnInterrupted = async () => "idle";
+            const resumed = await rawPatchPipeline(parked.id, { action: "resolve-decision", clientRequestId: "missing-ref-ended-producer",
+              answer: "Continue from the retained stage work.", expectedStageId: "build", expectedAttempt: 2,
+              expectedRevision: pipelineRevision(parked) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+            expect(resumed.error).toBeUndefined();
+            expect(current().runs[0]!.attempts).toHaveLength(3);
+            expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
+            return;
+          } else expect(result).toMatchObject({ status: 409, error: expect.stringContaining("delivery branch") });
+          expect(current()).toEqual(parked);
+          expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(remoteTip);
+          return;
+        }
+        expect(result.error).toBeUndefined();
+        await tickPipelines([], f.h.ports);
+        expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+        expect(current().runs[0]!.attempts).toHaveLength(2);
+        expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(head);
+      } else {
+        f.h.setConversationActive(recovery === "running" ? true : null);
+        f.h.ports.conversationTurnInterrupted = async () => recovery === "idle" || recovery === "idle-recent" ? "idle" : null;
+        if (recovery !== "ended") f.h.ports.durableTurnEvidence = async () => null;
+        const held = recovery === "running" || recovery === "queued" || recovery === "background";
+        if (held || recovery === "expired" || recovery === "expired-recent") f.h.advanceWallClock(20 * 60_000);
+        if (recovery === "queued") f.h.ports.conversationDeliveryOutstanding = () => true;
+        if (recovery === "background") f.h.ports.durableTurnEvidence = async () => ({ turn: "terminal", message: null,
+          backgroundTasks: [{ id: "custody-background", kind: "command", startedAt: Date.parse(f.h.ports.now()), expiresAt: null }] });
+        if (recovery === "idle-recent" || recovery === "expired-recent") {
+          const lastRecordAt = Date.parse(f.h.ports.now()) - 1_000;
+          f.h.ports.durableTurnEvidence = async () => ({ turn: "busy", message: { text: "recent transcript record", ts: lastRecordAt }, lastRecordAt });
+        }
+        const result = await rawPatchPipeline(parked.id, { action: "resolve-decision", clientRequestId: `amended-custody-${recovery}`,
+          answer: "Continue from the reviewed branch.", expectedStageId: "build", expectedAttempt: 2,
+          expectedRevision: pipelineRevision(parked) }, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+        if (held) {
+          expect(result).toMatchObject({ status: 409, error: expect.stringContaining("producer repair turn") });
+          expect(current()).toEqual(parked);
+          return;
+        }
+        expect(result.error).toBeUndefined();
+        expect(current().runs[0]!.attempts).toHaveLength(3);
+        expect(current().lastPassedCommit).toBe(unpublished);
+        expect(await f.git(f.remote, "rev-parse", remoteRef)).toBe(remoteHead);
+      }
+      expect(current().runs[0]!.attempts[1]!.report).toEqual(attempt.report);
+      expect(current().runs[0]!.attempts[1]!.verdict).toEqual(attempt.verdict);
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(head);
+    } finally { f.close(); }
+  }, 15_000);
 
 test("a passed replacement's custody refusal can be answered without resetting its checkout", async () => {
   const f = await fixture();

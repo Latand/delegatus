@@ -5481,7 +5481,7 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   const error = deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }) ?? pipeline);
   if (error) return { ok: false, error };
   let operation = delivery.operation;
-  if (operation?.state === "settled" && operation.result?.outcome === "superseded") {
+  if (operation?.state === "settled" && settledPublicationRefusal(pipeline)?.outcome === "superseded") {
     // The old admission executed nothing. Record its disposition before a
     // replacement is reserved under this tick's current ownership and fence.
     recordSettledPublicationFailure(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null,
@@ -5515,7 +5515,8 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
         || detail?.startsWith("the accepted head cannot be verified before completion:") === true)));
 }
 
-const CUSTODY_ACCEPTANCE_RECOVERY = "To accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
+const DROPPED_STAGE_START = /^settling the stage push: commit [0-9a-f]{40} dropped the attempt's starting history;/;
+const CUSTODY_ACCEPTANCE_RECOVERY = "The lane creator, project seat or operator can review the clean lane HEAD. If the configured delivery branch has an exact ref that is an ancestor of HEAD, call pipeline_action publish with acceptedSha set to HEAD. If the branch has no ref, call resolve-decision after the current producer turn ends to start a fresh attempt; the live producer fence still applies.";
 
 /** Custody can refuse a pass before its head is accepted or completedAt is
  * recorded. A guarded answer may retire that attempt for a fresh repair, or
@@ -5525,6 +5526,18 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
   return pipeline.cursor?.state === "committing" && attempt?.state === "needs_decision"
     && attempt.verdict?.status === "pass" && (detail?.startsWith("settling the stage push:") === true
       || detail?.startsWith("stage push refused:") === true);
+}
+
+/** A rewritten unpublished commit is eligible only when the current passing
+ * attempt itself reported this exact clean lane head. The report provenance
+ * is captured by the server and cannot be supplied by the publish caller. */
+function hasDroppedStartCustodyEvidence(pipeline: Pipeline, attempt: PipelineStageAttempt | null, accepted: string): boolean {
+  const report = attempt?.report;
+  const provenance = report?.provenance;
+  if (!attempt || attempt.verdict?.status !== "pass" || !report || report.verdict.status !== "pass" || !provenance) return false;
+  return report.actor.kind === "agent" && report.actor.conversationId === attempt.conversationId
+    && provenance.state === "complete" && provenance.head === accepted && provenance.branch === pipeline.branch
+    && Array.isArray(provenance.uncommitted) && provenance.uncommitted.length === 0;
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -5583,6 +5596,8 @@ function stageHeadAccepted(attempt: PipelineStageAttempt | null): boolean {
   return attempt?.verdict?.status === "pass" || attempt?.acceptedForReview === true;
 }
 
+const STAGE_SETTLEMENT_ADMISSION_SUPERSEDED = "publication admission superseded by the passed-stage settlement decision";
+
 type RefusedPublication = { ok?: false; error: string; failure?: import("./types").PipelinePublicationFailure; outcome?: "not-landed" | "superseded"; remote?: "unreachable" };
 
 /** A settled remote-read failure happened before any push. Pending reservations
@@ -5591,7 +5606,14 @@ function settledPublicationRefusal(pipeline: Pipeline): RefusedPublication | nul
   const operation = pipeline.delivery?.operation;
   const result = operation?.result;
   if (operation?.state !== "settled" || !result) return null;
-  if (!result.ok) return result;
+  if (!result.ok) {
+    // Older capacity parks saved only this exact reason for a reservation
+    // retired before any publisher or hook could run.
+    if (!result.outcome && !result.failure && result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED) {
+      return { ...result, outcome: "superseded" };
+    }
+    return result;
+  }
   return result.remote === "unreachable" && !result.uncertain
     ? { ok: false, error: result.detail, remote: "unreachable" } : null;
 }
@@ -5743,7 +5765,8 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
   const notLanded = publicationNotLanded(result);
   const deadlineCause = publicationDeadlineCause(result);
   recordPublicationFailure(pipeline, attempt ?? undefined, { operationId: operation.id, epoch: operation.epoch, at: ports.now(),
-    cause: failure?.retryableApp403 ? "app-git-403" : deadlineCause ? "infrastructure-deadline" : notLanded ? "interrupted" : publicationRemoteRefusal(failure) ? "remote-refusal" : "check-failure",
+    cause: result.outcome === "superseded" ? "superseded" : failure?.retryableApp403 ? "app-git-403"
+      : deadlineCause ? "infrastructure-deadline" : notLanded ? "interrupted" : publicationRemoteRefusal(failure) ? "remote-refusal" : "check-failure",
     detail: (deadlineCause
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : result.error)).slice(0, 400),
     recoverable: result.remote === "unreachable" || recoverablePublication(result) },
@@ -6358,9 +6381,9 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   const now = ports.now();
   // A replacement may have passed without ever receiving a repair request.
   // Its completed pass, rather than an earlier attempt's repair, bounds it.
-  const startedAt = repair?.refusedAt ?? attempt.completedAt ?? attempt.startedAt;
-  const age = Math.max(0, unixMs(now) - unixMs(startedAt));
-  const expired = age >= COMMIT_REPAIR_WAIT_MS;
+  const startedAt = unixMs(repair?.refusedAt ?? attempt.completedAt ?? attempt.startedAt);
+  const age = Math.max(0, unixMs(now) - startedAt);
+  const expired = startedAt > 0 && age >= COMMIT_REPAIR_WAIT_MS;
   const turn = `${repair?.stageId ?? pipeline.cursor?.stageId}/${worker.n}`;
   const delivery = evidence?.delivery ?? repair?.delivery;
   const suffix = repair ? publicationRepairDeliveryDetail(repair, delivery) : "";
@@ -6381,7 +6404,7 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
     || evidence.repairIdentity !== publicationRepairIdentity(pipeline, attempt)) return refusal;
   if (!worker.conversationId) return abandon("the producer has no conversation.");
   const { active, durable } = evidence;
-  const bounded = !passedStageCustodyPark(pipeline, attempt);
+  const custodyPark = passedStageCustodyPark(pipeline, attempt);
   const outstanding = ports.conversationDeliveryOutstanding?.(worker.conversationId) === true;
   const repairDeliverySettled = delivery?.state === "failed" && delivery.safeToReplace
     || delivery?.state === "unreserved" && delivery.safeToReplace && !repair?.requestedAt;
@@ -6398,23 +6421,25 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   // and this repair's original window has elapsed, that older reservation
   // cannot keep the accepted head parked forever. Keep it in the registry so
   // its own lifecycle can settle it later.
-  if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
   if (active === true) return refusal;
-  if (active === false && evidence.hostGone !== false && (repair || bounded)) return abandon("the producer is gone or idle.");
-  const background = liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now));
+  if (liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now)).length > 0) return refusal;
+  if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
+  if (active === false && evidence.hostGone !== false && (repair || !custodyPark)) return abandon("the producer is gone or idle.");
+  // Custody parks can retain a busy transcript after the reporting turn has
+  // ended. Native idle evidence or the original deadline can release it.
   const progressAt = durable?.lastRecordAt ?? durable?.message?.ts;
-  if ((durable?.turn === "busy" && typeof progressAt === "number"
-    && unixMs(now) - progressAt < IDLE_TURN_QUIET_MS)
-    || background.some(task => unixMs(now) - task.startedAt < IDLE_TURN_QUIET_MS)) return refusal;
-  if (evidence.idle && bounded) return abandon("the producer host is idle with no recent repair work.");
-  if (expired && bounded) return abandon("the 20-minute repair window expired without a confirmed running producer.");
-  const repairStartedAt = repair?.requestedAt ?? repair?.sendingAt ?? (!repair ? attempt.completedAt : undefined);
+  const recentProgress = durable?.turn === "busy" && typeof progressAt === "number"
+    && unixMs(now) - progressAt < IDLE_TURN_QUIET_MS;
+  if (recentProgress && !custodyPark) return refusal;
+  if (evidence.idle) return abandon("the producer host is idle.");
+  if (expired) return abandon("the 20-minute repair window expired without a confirmed running producer.");
+  const custodyFloor = custodyPark && !repair ? attemptEvidenceFloor(attempt) : null;
+  const repairStartedAt = repair?.requestedAt ?? repair?.sendingAt ?? (!repair ? attempt.completedAt ?? custodyFloor : undefined);
   const finished = !!repairStartedAt && durable?.turn === "terminal"
-    && (durable.message?.ts ?? 0) > (repair?.messageTs ?? 0)
+    && (durable.message?.ts ?? 0) > (repair?.messageTs ?? unixMs(custodyFloor))
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repairStartedAt);
   const failed = delivery?.state === "failed";
-  if (durable?.turn === "busy" || outstanding && !canProceedWithUnrelatedHeldDelivery
-    || background.length > 0 || active !== false && !finished && !failed) return refusal;
+  if (durable?.turn === "busy" || active !== false && !finished && !failed) return refusal;
   if (repair) {
     if (delivery) repair.delivery = delivery;
     if (!repair.settledAt && (failed || finished)) {
@@ -6430,8 +6455,8 @@ const PUBLICATION_PRODUCER_REPAIR_LIMIT = 2;
 
 /** Only code-check refusals authorize another producer. Transport, privacy and
  * capacity failures retain their existing recovery paths. */
-function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {
-  const refused = settledPublicationRefusal(pipeline);
+function publicationCodeRepairDetail(refused: RefusedPublication | null, attempt: PipelineStageAttempt): string | null {
+  if (refused?.outcome === "superseded") return null;
   const repair = attempt.publicationRepair;
   const failure: import("./types").PipelinePublicationFailure | undefined = refused?.failure ?? (repair ? { step: "publishing the pipeline branch", code: 1, signal: null,
     durationMs: 0, outputTail: repair.detail } : undefined);
@@ -6453,8 +6478,9 @@ function publicationProducerRepairReady(pipeline: Pipeline, attempt: PipelineSta
   // The existing recovery guard above owns expiry and delivery admission.
   // A fresh writer also waits for any work the old harness still owns, even
   // when its foreground host is idle or gone.
-  return liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0
-    && !(durable?.turn === "busy" && unixMs(ports.now()) - (durable.lastRecordAt ?? durable.message?.ts ?? 0) < IDLE_TURN_QUIET_MS);
+  const now = unixMs(ports.now());
+  return liveBackgroundTasks(durable?.backgroundTasks ?? [], now).length === 0
+    && !(durable?.turn === "busy" && now - (durable.lastRecordAt ?? durable.message?.ts ?? 0) < IDLE_TURN_QUIET_MS);
 }
 
 /** Shared by automatic recovery and retry-stage. No Git reset or publication:
@@ -6499,8 +6525,10 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   if (pipeline.state !== "needs_decision" || !stage || !attempt
     || !passedStagePublicationPark(pipeline, attempt)) return false;
   if (restoreParkedPublishedPass(pipeline)) return true;
+  const refused = settledPublicationRefusal(pipeline);
+  if (refused?.outcome === "superseded") return false;
   const before = JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
-  const detail = publicationCodeRepairDetail(pipeline, attempt);
+  const detail = publicationCodeRepairDetail(refused, attempt);
   const evidence = await readRepairProducerEvidence(pipeline, stage, attempt, ports, !!detail);
   const refusal = publicationRepairProducerRefusal(pipeline, attempt, evidence, ports);
   const outcome = attempt.publicationRepair?.outcome;
@@ -7047,8 +7075,15 @@ async function commitPassedStage(
   if (!(await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist))) return;
   /* Every park after a requested repair keeps the refusal it was about. A
      custody refusal also names its in-place recovery. */
-  const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
-    /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
+  const parkStage = (reason: string) => {
+    if (/^(?:settling the stage push:|stage push refused:)/.test(reason)) {
+      const requirement = DROPPED_STAGE_START.test(reason)
+        ? "To replace unpublished history, HEAD must contain the current delivery branch tip."
+        : "HEAD must contain the previously passed commit.";
+      reason += `\n${CUSTODY_ACCEPTANCE_RECOVERY} ${requirement}`;
+    }
+    return park(pipeline, afterCommitRepair(attempt, reason), attempt);
+  };
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
@@ -14411,7 +14446,6 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
 // producer's report may precede its terminal turn, so its clock starts only
 // when this stage first asks for a job and capacity refuses it.
 const STAGE_SETTLEMENT_ADMISSION_WAIT_MS = 15 * 60_000;
-const STAGE_SETTLEMENT_ADMISSION_SUPERSEDED = "publication admission superseded by the passed-stage settlement decision";
 const STAGE_SETTLEMENT_PREPARATION_DETAIL = "passed-stage settlement is waiting for fresh branch ownership evidence";
 const STAGE_SETTLEMENT_OWNERSHIP_PARK = "committing the passed stage: branch ownership preparation did not stabilize within 15 minutes: ";
 const LEGACY_SETTLEMENT_OWNERSHIP_CHANGE = "pipeline branch ownership changed during settlement";
@@ -14541,7 +14575,7 @@ async function parkUnadmittedStageSettlement(preview: Pipeline, ports: PipelineP
     const operation = current.delivery?.operation;
     if (operation?.state === "pending") {
       operation.state = "settled";
-      operation.result = { ok: false, error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED };
+      operation.result = { ok: false, error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, outcome: "superseded" };
     }
     if (recorded.state === "passed") await park(current, `publishing the passed stage: ${detail}`);
     else await park(current, `settling the stage push: ${detail}\n${CUSTODY_ACCEPTANCE_RECOVERY}`, recorded);
@@ -17722,6 +17756,7 @@ async function applyPipelinePatch(
     // naming that head accepts it the same way.
     const custodyAcceptance = req.acceptedSha !== undefined && pipeline.state === "needs_decision"
       && passedStageCustodyPark(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null);
+    let rewroteUnpublishedStart = false;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
         return { error: "accepting a moved head requires a parked passed stage in committing", status: 409 };
@@ -17730,13 +17765,34 @@ async function applyPipelinePatch(
         return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept a head whose commit custody was refused", status: 403 };
       }
       if (!/^[0-9a-f]{40}$/i.test(accepted)) return { error: "publication requires an exact accepted SHA", status: 400 };
+      const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      // An explicit review can replace unpublished history. Prove the live
+      // delivery tip now, and let the publisher enforce fast-forward again.
+      rewroteUnpublishedStart = ancestor.code === 1 && custodyAcceptance
+        && DROPPED_STAGE_START.test(pipeline.stateDetail ?? "");
+      if (rewroteUnpublishedStart) {
+        const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
+        if (!hasDroppedStartCustodyEvidence(pipeline, attempt, accepted)) {
+          return { error: "acceptedSha must match the current passing attempt's server-captured clean lane head", status: 409 };
+        }
+        if (pipeline.publishedCommit) {
+          const retainsPublished = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, accepted],
+            pipeline.worktreeDir, pipelineLiteralGitEnv());
+          if (retainsPublished.code !== 0) return { error: retainsPublished.code === 1
+            ? "acceptedSha drops the last recorded published commit; both tips are preserved"
+            : "could not verify acceptedSha retains the last recorded published commit; both tips are preserved", status: 409 };
+        }
+        const remote = await currentPipelineRemoteBranchHead(pipeline, ports.exec, { exactRef: true });
+        if (!remote.ok) return { error: remote.error, status: 409 };
+        const fastForward = await ports.exec("git", ["merge-base", "--is-ancestor", remote.sha, accepted],
+          pipeline.worktreeDir, pipelineLiteralGitEnv());
+        if (fastForward.code !== 0) return { error: "could not verify acceptedSha can fast-forward the delivery branch; both tips are preserved", status: 409 };
+      } else if (ancestor.code !== 0) return { error: ancestor.code === 1
+        ? "the previously passed commit is not an ancestor of acceptedSha"
+        : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
       if (!head.ok) return { error: head.error, status: 409 };
       if (head.sha !== accepted) return { error: `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}`, status: 409 };
-      const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
-      if (ancestor.code !== 0) return { error: ancestor.code === 1
-        ? "the previously passed commit is not an ancestor of acceptedSha"
-        : "could not verify the previously passed commit is an ancestor of acceptedSha", status: 409 };
       if (custodyAcceptance) {
         // The stage committer never ran; nothing uncommitted may be left behind.
         const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());
@@ -17808,15 +17864,20 @@ async function applyPipelinePatch(
         // verdict. Replaying it would undo the renewed window after custody
         // succeeds. Real publication refusals retain their existing receipt.
         const expiredAdmission = operation?.state === "settled" && operation.epoch === current.delivery?.epoch
-          && operation.sha === current.lastPassedCommit && operation.result?.ok === false
-          && operation.result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED && !operation.result.failure;
+          && operation.sha === current.lastPassedCommit && settledPublicationRefusal(current)?.outcome === "superseded";
+        if (expiredAdmission) recordSettledPublicationFailure(current, attempt, ports);
         if (current.delivery && (operation?.state === "pending" || expiredAdmission)) delete current.delivery.operation;
         delete current.publicationAdmission;
         await persist(); requestPipelineTick();
         return { pipeline: current };
       }
-      if (custodyAcceptance && !(current.state === "needs_decision" && passedStageCustodyPark(current, attempt))) {
+      if (custodyAcceptance && (current.stateDetail !== pipeline.stateDetail
+        || rewroteUnpublishedStart && current.publishedCommit !== pipeline.publishedCommit
+        || !(current.state === "needs_decision" && passedStageCustodyPark(current, attempt)))) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
+      }
+      if (custodyAcceptance && !mayAnswerPipelineDecision(current, actor, "decision")) {
+        return { error: "the authority to accept a head whose commit custody was refused changed", status: 403 };
       }
       if (moved || custodyAcceptance) {
         current.lastPassedCommit = accepted;
@@ -18720,7 +18781,8 @@ async function applyPipelinePatch(
           const repairRefusal = publicationRepairProducerRefusal(pipeline, attempt, decisionProducerEvidence, ports);
           if (repairRefusal) return { error: repairRefusal, status: 409 };
         }
-        const codeRepair = publicationCodeRepairDetail(pipeline, attempt);
+        const refused = settledPublicationRefusal(pipeline);
+        const codeRepair = publicationCodeRepairDetail(refused, attempt);
         if (codeRepair) {
           if (!publicationProducerRepairReady(pipeline, attempt, decisionProducerEvidence, ports)) {
             return { error: "the producer repair turn may still be running or queued; recent transcript or background work is still held", status: 409 };
@@ -18735,7 +18797,7 @@ async function applyPipelinePatch(
         // A finished producer can retry the push in place. An undeliverable
         // repair needs a new identity, with the accepted commits and current
         // stage definition retained. Never reset the checkout to the base.
-        const unreachable = repair && repair.outcome?.status === "rejected"
+        const unreachable = refused?.outcome !== "superseded" && repair && repair.outcome?.status === "rejected"
           && (decisionProducerEvidence?.dead === true || decisionProducerEvidence?.hostGone === true
             || delivery?.state === "failed" && delivery.safeToReplace
             || delivery?.state === "unreserved" && delivery.safeToReplace && !repair.requestedAt
@@ -18761,7 +18823,7 @@ async function applyPipelinePatch(
           requestPipelineTick();
           return { pipeline };
         }
-        if (pipeline.delivery && settledPublicationRefusal(pipeline)) {
+        if (pipeline.delivery && refused) {
           recordSettledPublicationFailure(pipeline, attempt, ports);
           delete pipeline.delivery.operation;
           pipeline.publishedCommit = null;
