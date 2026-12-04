@@ -26,6 +26,7 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
 export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
   let grants: Awaited<ReturnType<typeof takeControllerCapacityGrants>> = [];
+  let preflightGrant: typeof grants[number] | undefined;
   let selectedWork = false;
   let delayedRetry = false;
   const pass = awaitLeasedOperation("pipelines.controller-schedule", () => withViewerOperation("pipelines.controller-schedule", async () => {
@@ -57,7 +58,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
       if (pendingLanes().includes(item.row_key)) continue;
       const laneChanged = await runControllerStopReadLane(item.row_key, ports, async lanePorts => {
         let changed = false;
-        let unreadGrant = grants.find(grant => grant.id === item.row_key);
+        preflightGrant = grants.find(grant => grant.id === item.row_key);
         try {
           // A pass that loses its deadline during lane I/O still moves the
           // scheduler cursor. Only acknowledgment clears its dirty generation.
@@ -71,7 +72,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           if (lane?.state === "provisioning") reportProvisioningPhase(item.row_key, { phase: "scheduler-selected" }, new Date(selectedAt).toISOString());
           const { window, current } = await awaitLeasedOperation("controllerAttemptWindow", () => controllerAttemptWindow(item.row_key, item.attempt_cursor, lane?.cursor?.stageId ?? ""));
           if (await awaitLeasedOperation("controllerPipelineVersion", () => controllerPipelineVersion(item.row_key)) !== version) throw new StateSnapshotChangedError();
-          unreadGrant = undefined;
+          preflightGrant = undefined;
           const refs = [...window];
           for (const ref of current) if (!refs.some(item => item.position === ref.position)) refs.push(ref);
           refs.sort((left,right) => left.position-right.position);
@@ -111,9 +112,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(item, window.at(-1)?.position ?? -1, due));
         } catch (error) {
           const failedGrant = error instanceof PipelineStoreError || error instanceof StateSnapshotChangedError
-            || error instanceof FileTransactionBusyError ? unreadGrant : undefined;
+            || error instanceof FileTransactionBusyError ? preflightGrant : undefined;
           if (failedGrant) {
             // Keep the queued origin and let the next eligible lane use the grant's slots.
+            preflightGrant = undefined;
             retryControllerCapacityRead(item.row_key);
             failedGrant.release();
           }
@@ -137,6 +139,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
         await pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]) || Boolean(await selectExcludedProvisioning(now, pending))) };
   })).catch(error => {
     const snapshotChanged = error instanceof StateSnapshotChangedError;
+    // The pass lease can expire before the lane reports its read error.
+    if (preflightGrant && error instanceof OperationLeaseExpiredError) retryControllerCapacityRead(preflightGrant.id);
     if (!selectedWork && (snapshotChanged || error instanceof PipelineStoreError
       || error instanceof FileTransactionBusyError || error instanceof OperationLeaseExpiredError)) {
       delayedRetry = true;

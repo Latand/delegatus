@@ -15,7 +15,7 @@ import { stateDir } from "@/lib/configDir";
 import { withControllerPipelineScope } from "./controllerScope";
 import { CpuAdmissionQueue } from "@/lib/runtime/cpuAdmission";
 import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
-import { OperationLeaseExpiredError } from "@/lib/operationLease";
+import { OperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
@@ -488,11 +488,13 @@ test("an attempt-window read failure yields the only free settlement slot to a r
     };
     const hold = latch();
     let oldestReads = 0, unreadable = true, wakes = 0;
+    let expireRead: (() => void) | undefined;
     const originalWindow = SqliteStateCollection.prototype.pipelineAttemptWindow;
     const window = spyOn(SqliteStateCollection.prototype, "pipelineAttemptWindow").mockImplementation(function (this: SqliteStateCollection<unknown>, id, after, limit) {
       if (id === oldest.id) {
         oldestReads++;
         if (unreadable) throw new PipelineStoreError("attempt window temporarily unreadable");
+        expireRead?.();
       }
       return originalWindow.call(this, id, after, limit);
     });
@@ -519,8 +521,20 @@ test("an attempt-window read failure yields the only free settlement slot to a r
       retry.fire();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(wakes).toBe(beforeRetry + 1);
+      const lease = new OperationLease();
+      expireRead = () => lease.expire();
+      const expired = await lease.run(() => tickPipelinesController([], h.ports)).catch(error => error);
+      expect(expired).toBeInstanceOf(OperationLeaseExpiredError);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(beforeRetry + 1);
+      expect(current(oldest.id)).toMatchObject({ stateDetail: oldest.stateDetail, cursor: oldest.cursor! });
+
+      expireRead = undefined;
+      retry.fire();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(beforeRetry + 2);
       await pass();
-      expect(oldestReads).toBe(2);
+      expect(oldestReads).toBe(3);
       expect(current(oldest.id).runs[0]!.attempts[0]!.state).toBe("passed");
     } finally {
       unregister();
@@ -535,11 +549,13 @@ test("an attempt-window read failure yields the only free settlement slot to a r
 test("a sole settlement waiter commits once after its initial job version read fails", () =>
   withControllerAuditState(async () => {
     const { h, lane } = await committing();
-    const waiter = settlementWaiter(lane, "initial-version-waiter", "2026-10-29T08:00:00.000Z");
+    const since = "2026-10-29T08:00:00.000Z";
+    const waiter = settlementWaiter(lane, "initial-version-waiter", since);
     h.ports.now = () => "2026-10-29T08:01:00.000Z";
     savePipelines([waiter]);
     const git = publishHarness(h);
     const current = () => loadPipelines().find(row => row.id === waiter.id)!;
+    const release = latch(), held = latch();
     let failedReads = 0, wakes = 0;
     const originalVersion = SqliteStateCollection.prototype.pipelineControllerVersion;
     const version = spyOn(SqliteStateCollection.prototype, "pipelineControllerVersion").mockImplementation(function (this: SqliteStateCollection<unknown>, id) {
@@ -557,15 +573,22 @@ test("a sole settlement waiter commits once after its initial job version read f
       await new Promise<void>(resolve => setImmediate(resolve));
     };
     try {
+      for (let i = 0; i < 4; i++)
+        expect(startPipelineControllerJob(`initial-version-slot-${i}`, () => (i === 0 ? release : held).promise, async () => "held")).toBe(true);
+      waitForControllerCapacity(waiter.id, "settlement", since);
+      release.resolve();
+      await waitForPipelineControllerJob("initial-version-slot-0", "settlement");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(1);
       await pass();
       expect(failedReads).toBe(1);
       expect(git.order).toEqual([]);
       expect(current()).toMatchObject({ stateDetail: waiter.stateDetail, cursor: waiter.cursor! });
-      expect(wakes).toBe(0);
+      expect(wakes).toBe(1);
 
       retry.fire();
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(wakes).toBe(1);
+      expect(wakes).toBe(2);
       await pass();
       await pass();
       expect(current().lastPassedCommit).toBe(git.passedSha);
@@ -576,6 +599,8 @@ test("a sole settlement waiter commits once after its initial job version read f
       retry.dispose();
       version.mockRestore();
       forgetControllerCapacityWait(waiter.id, "settlement");
+      release.resolve();
+      held.resolve();
       await settlePipelineControllerJobs();
     }
   }), 20_000);
