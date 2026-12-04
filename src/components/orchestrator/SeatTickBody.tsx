@@ -1,5 +1,6 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { ArrowUpRight, LoaderCircle, RotateCcw } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 
@@ -418,7 +419,7 @@ export function SeatTickActions({ read, state, surface }: {
   state: SeatTickDraftState;
   surface: "desktop" | "mobile";
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(read.project);
   const phone = surface === "mobile";
   /* Turbo shows its own refusal under its control. */
   const saveError = read.errorScope === "turbo" ? null : read.error;
@@ -565,7 +566,7 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
       closes itself so it does not sit over what it opened. */
   onOpenedCard?: () => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(project);
   // eslint-disable-next-line react-hooks/purity -- this snapshot only formats the current status reading.
   const now = Date.now();
   const reading = seatTickReading(read, now, t);
@@ -685,7 +686,7 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
 
       {/* FULL AUTONOMY, then Turbo on its own row (docs/design/turbo-mode.md §6): right
           under the status, so both stay inside the popover's 70vh on a laptop. */}
-      {record ? <SeatTickAutonomy state={state} turbo={turbo} row={row} phone={phone} now={now} locale={locale} wakesOn={record?.settings.enabled === true} /> : null}
+      {record ? <SeatTickAutonomy project={project} state={state} turbo={turbo} row={row} phone={phone} now={now} locale={locale} wakesOn={record?.settings.enabled === true} /> : null}
       <TurboDialog control={turbo} phone={phone} locale={locale} />
 
       {/* ORCHESTRATOR WAKES — the tick's own switch and the fields its draft needs. */}
@@ -794,7 +795,8 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
             <p className="text-ui text-primary">{t("seatTick.instruction.notesHead")}</p>
             <ul data-seat-tick-instruction-lines className="flex min-w-0 flex-col gap-2 text-ui">
               {notes.map(({ line, index, removed }) => {
-                const author = t(line.author?.kind === "manager" ? "seatTick.instruction.seat" : "seatTick.instruction.agent");
+                /* Legatus signs its own note by its name, on whichever seat it wrote it. */
+                const author = t(line.author?.kind === "legatus" ? "legatus.title" : line.author?.kind === "manager" ? "seatTick.instruction.seat" : "seatTick.instruction.agent");
                 return (
                   <li key={index} data-seat-tick-instruction-line data-seat-tick-note-removed={removed ? "" : undefined} className="flex min-w-0 items-start gap-2">
                     {/* The author line sits level with the button's label. */}
@@ -864,7 +866,7 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
 
       {record?.curation ? <SeatTickCuration value={record.curation} state={state} control={control} row={row} phone={phone} now={now} locale={locale} onOpened={onOpenedCard} /> : null}
 
-      {record?.autoRotate ? <SeatTickAutoRotate value={record.autoRotate} state={state} control={control} row={row} phone={phone} now={now} locale={locale} /> : null}
+      {record?.autoRotate ? <SeatTickAutoRotate project={project} value={record.autoRotate} state={state} control={control} row={row} phone={phone} now={now} locale={locale} /> : null}
 
       {record?.release?.available ? <SeatTickRelease value={record.release} state={state} control={control} row={row} phone={phone} now={now} locale={locale} tickEnabled={record.effective.enabled} /> : null}
 
@@ -876,7 +878,7 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
       ) : null}
 
       {/* DETAILS — the only place an id, a path or journal text may appear. */}
-      {record ? <SeatTickDetails record={record} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} /> : null}
+      {record ? <SeatTickDetails project={project} record={record} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} /> : null}
     </div>
   );
 }
@@ -905,8 +907,8 @@ function AutonomyStatus({ stored, now, locale }: { stored: AutonomyView; now: nu
     from the panel's own Toggle, Select and caption. Turning it on turns the
     wakes on in the same draft, because the mode works through them; the hint
     that says so shows only while the stored wakes are off. */
-function SeatTickAutonomy({ state, turbo, row, phone, now, locale, wakesOn }: { state: SeatTickDraftState; turbo: TurboControl; row: string; phone: boolean; now: number; locale: string; wakesOn: boolean }) {
-  const { t } = useLocale();
+function SeatTickAutonomy({ project, state, turbo, row, phone, now, locale, wakesOn }: { project: string; state: SeatTickDraftState; turbo: TurboControl; row: string; phone: boolean; now: number; locale: string; wakesOn: boolean }) {
+  const { t } = useSeatLocale(project);
   const turboCaptionId = `turbo-about-${phone ? "mobile" : "desktop"}`;
   const { autonomy: draft, setAutonomy: setDraft, storedAutonomy: stored } = state;
   const unlimited = stored.state === "unlimited";
@@ -980,11 +982,11 @@ function SeatTickRelease({ value, state, control, row, phone, now, locale, tickE
   </div>;
 }
 
-function SeatTickAutoRotate({ value, state, control, row, phone, now, locale }: {
-  value: NonNullable<SeatTickSettingsAnswer["autoRotate"]>; state: SeatTickDraftState;
+function SeatTickAutoRotate({ project, value, state, control, row, phone, now, locale }: {
+  project: string; value: NonNullable<SeatTickSettingsAnswer["autoRotate"]>; state: SeatTickDraftState;
   control: string; row: string; phone: boolean; now: number; locale: string;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const { autoRotate: draft, setAutoRotate: setDraft } = state;
   return <div data-seat-tick-auto-rotate className="flex min-w-0 flex-col gap-2 border-t border-border pt-2.5">
     <div className={`flex min-w-0 items-center gap-2 ${row}`}>
@@ -1293,7 +1295,8 @@ const ACTORS = {
   unidentified: "seatTick.actor.unidentified",
 } as const;
 
-function SeatTickDetails({ record, autonomy, lastDelivery, now, locale, phone }: {
+function SeatTickDetails({ project, record, autonomy, lastDelivery, now, locale, phone }: {
+  project: string;
   record: SeatTickSettingsAnswer;
   autonomy: AutonomyView;
   lastDelivery: string;
@@ -1301,7 +1304,7 @@ function SeatTickDetails({ record, autonomy, lastDelivery, now, locale, phone }:
   locale: string;
   phone: boolean;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const setBy = record.settings.setBy;
   const stamp = seatTickLocalTime(record.settings.updatedAt, now, locale);
   const prompt = record.settings.monitorPrompt;

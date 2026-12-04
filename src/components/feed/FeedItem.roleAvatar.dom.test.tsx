@@ -113,6 +113,16 @@ describe("the sender's costume on an internal card", () => {
     expect(text(host.querySelector("[data-card-clock]"))).toBe(new Date(TS).toLocaleTimeString("uk-UA", { hour12: false, hour: "2-digit", minute: "2-digit" }));
   });
 
+  test("a message Legatus sent wears its helmet and reads «Легат»; a project seat's keeps the headset and «Оркестратор»", () => {
+    setLocale("uk");
+    const host = mount(<><FeedItem item={card("legatus")} /><FeedItem item={card("orchestrator")} /></>);
+    const [legatus, orchestrator] = [...host.querySelectorAll("[data-agent-author]")];
+    expect(text(legatus!)).toBe("Легат");
+    expect(text(orchestrator!)).toBe("Оркестратор");
+    expect(host.querySelectorAll('[data-role-avatar="legatus"]').length).toBe(1);
+    expect(host.querySelectorAll('[data-role-avatar="orchestrator"]').length).toBe(1);
+  });
+
   test("a card from an agent with no role wears the tuxedo and reads «Agent»; a relay by Delegatus itself keeps the mark", () => {
     const host = mount(<><FeedItem item={card("agent")} /><FeedItem item={card("controller")} /></>);
     const [agent, controller] = [...host.querySelectorAll("[data-agent-author]")];

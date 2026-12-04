@@ -1,8 +1,9 @@
+import { inlineLinks, mentionId } from "../telegram/inlineLinks";
 import { ExternalRelayError } from "./client";
 import { checkedMentions, photoReferenceSource } from "./composition";
 import net from "node:net";
 import { relayPlainText } from "./answerText";
-import { checkedAnswer, checkedRound, type ExternalRelayRequest, type ExternalRelayDecision, type RelayUrlButton, type RelayMediaKind } from "./protocol";
+import { checkedAnswer, checkedRound, type ExternalRelayRequest, type ExternalRelayDecision, type RelayUrlButton, type RelayMediaKind, type RelayMention } from "./protocol";
 
 export type AnswerDrop = { part: string; index?: number; reason: string };
 export type LocalAttachment = { path: string; kind: RelayMediaKind; caption?: string; filename?: string };
@@ -169,6 +170,29 @@ export function richTextRefusal(text: string, caps: AnswerCapabilities): string 
   }
   return blocks > caps.blocks ? "blocks" : null;
 }
+/** Relay mentions refer to authors in this request. A Telegram ID link can
+ * contribute its label only. Typed annotations elsewhere use scalar offsets. */
+function relayMentionLabels(source: string, mentions: RelayMention[]) {
+  let text = "", cursor = 0, scalars = 0;
+  const offsets = mentions.map(mention => mention.offset);
+  for (const { start, labelEnd, end, target } of inlineLinks(source)) {
+    if (!mentionId(target)) continue;
+    const prefix = source.slice(cursor, start);
+    const label = source.slice(start + 1, labelEnd);
+    text += prefix + label;
+    if (mentions.length) {
+      scalars += [...prefix].length + [...source.slice(start, end)].length;
+      // The discarded delimiters and the validated Telegram URI are ASCII.
+      const removed = end - labelEnd + 1;
+      mentions.forEach((mention, index) => {
+        if (mention.offset >= scalars) offsets[index] -= removed;
+      });
+    }
+    cursor = end;
+  }
+  return { text: text + source.slice(cursor), mentions: mentions.map((mention, i) => ({ ...mention, offset: offsets[i]! })) };
+}
+
 export type AnswerCheckOptions = { handoff: boolean; ignore: boolean; stagedAttachments?: number;
   renderLegacyPlain?: boolean; scrubPlain?: (text: string) => string };
 export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, caps: AnswerCapabilities,
@@ -181,7 +205,7 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
     return checkedAnswer(answer, { ...request, answer: { ...request.answer, max_chars: caps.plainMax } }, options);
   }
   if (!caps.mentions && Array.isArray(raw.mentions) && raw.mentions.length) throw new ExternalRelayError("malformed", 400);
-  const mentions = checkedMentions(raw.mentions, typeof raw.text === "string" ? raw.text : "", String(raw.format ?? "plain"), request);
+  let mentions = checkedMentions(raw.mentions, typeof raw.text === "string" ? raw.text : "", String(raw.format ?? "plain"), request);
   if (raw.action !== "reply" && mentions.length) throw new ExternalRelayError("malformed", 400);
   if (raw.action === "handoff") return checkedAnswer(value, request, options);
   if (raw.action === "ignore") return options.ignore ? { action: "ignore", text: "", reply_to: null, format: "plain", buttons: [] } : null;
@@ -194,6 +218,13 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
   let format: "plain" | "rich_markdown" = raw.format === "rich_markdown" ? "rich_markdown" : "plain";
   let text = raw.text;
   if (format === "rich_markdown") {
+    const normalized = relayMentionLabels(text, mentions);
+    if (normalized.text !== text && [...text].length <= caps.richMax) {
+      const scrubbed = options.scrubPlain?.(normalized.text) ?? normalized.text;
+      if (mentions.length && scrubbed !== normalized.text) throw new ExternalRelayError("malformed", 400);
+      text = scrubbed;
+      mentions = checkedMentions(normalized.mentions, text, format, request);
+    }
     const reason = richTextRefusal(text, caps);
     if (reason && mentions.length) throw new ExternalRelayError("malformed", 400);
     if (reason) {

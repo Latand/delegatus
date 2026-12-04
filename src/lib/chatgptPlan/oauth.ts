@@ -5,13 +5,30 @@ import { PlanError } from "./errors";
 import { hostId } from "./hostId";
 import { validateIdentity } from "./idToken";
 import { PlanOidc, readTokenSet } from "./oidc";
-import type { PlanReason } from "./public";
+import { PASTE_LIMIT, type PlanReason } from "./public";
 import { listPlanModels } from "./responses";
 import { PlanStore, type Credentials } from "./store";
 
+/** One authorization request's secrets and its exact redirect URI, kept in memory until a callback is accepted. */
+type Listener = {
+  state: string;
+  nonce: string;
+  verifier: string;
+  /** `127.0.0.1:<port>`, the exact Host the callback must carry. */
+  address: string;
+  redirect: string;
+  saved: Credentials | undefined;
+  host: string;
+  consent: boolean;
+  mayRetry: boolean;
+  /** Set by the first accepted callback, from the loopback listener or a pasted address. */
+  accepted: boolean;
+};
 type Attempt = {
   abort: AbortController;
   timer: ReturnType<typeof setTimeout>;
+  expiresAt: number;
+  listener?: Listener;
   server?: Server;
   retryUrl?: string;
   refreshToken?: string;
@@ -38,6 +55,8 @@ export class PlanOAuth {
   reason?: PlanReason;
   get pending() { return !!this.attempt || !!this.settling; }
   get retryUrl() { return this.attempt?.retryUrl; }
+  /** True while a pending attempt can still take a callback, from its listener or pasted by the person. */
+  get awaitingCallback() { return !!this.attempt?.listener && !this.attempt.listener.accepted; }
 
   constructor(private readonly store: PlanStore, private readonly oidc: PlanOidc,
     private readonly now = Date.now, private readonly timeoutMs = 10 * 60_000, private readonly platform = process.platform) {}
@@ -119,7 +138,7 @@ export class PlanOAuth {
     if (!configured || (configured !== DYNAMIC_CLIENT && !clientIdValid(configured))) throw new PlanError("plan_disabled");
     this.reason = undefined;
     const attempt: Attempt = {
-      abort: new AbortController(), guard, configuredClientId: configured,
+      abort: new AbortController(), guard, configuredClientId: configured, expiresAt: this.now() + this.timeoutMs,
       timer: setTimeout(() => this.settle(attempt, "expired"), this.timeoutMs),
     };
     attempt.timer.unref();
@@ -144,8 +163,9 @@ export class PlanOAuth {
   private async listen(attempt: Attempt, saved: Credentials | undefined, host: string, consent: boolean, mayRetry: boolean): Promise<string> {
     const config = await this.oidc.configuration(attempt.abort.signal);
     this.check(attempt);
-    const state = random(), nonce = random(), verifier = random();
-    let accepted = false;
+    const listener: Listener = { state: random(), nonce: random(), verifier: random(), address: "", redirect: "",
+      saved, host, consent, mayRetry, accepted: false };
+    const { verifier } = listener;
     const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Referrer-Policy", "no-referrer");
@@ -153,18 +173,13 @@ export class PlanOAuth {
       res.setHeader("Connection", "close");
       const reply = (status: number, message = "") => res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" }).end(message);
       const target = req.url;
-      if (req.method !== "GET" || req.headers.host !== address || !target || target.split("?")[0] !== CALLBACK) { reply(404); return; }
+      if (req.method !== "GET" || req.headers.host !== listener.address || !target || target.split("?")[0] !== CALLBACK) { reply(404); return; }
       const params = new URLSearchParams(target.slice(CALLBACK.length + 1));
       const received = one(params, "state");
-      if (accepted || !received || !same(received, state)) { reply(400); return; }
-      accepted = true;
-      attempt.retryUrl = undefined;
+      if (attempt.listener !== listener || listener.accepted || !received || !same(received, listener.state)) { reply(400); return; }
       reply(200, "Return to Delegatus. You can close this tab.");
-      this.closeListener(attempt);
-      attempt.completion = this.complete(attempt, params, saved, host, consent, mayRetry, nonce, verifier, redirect);
-      void attempt.completion.finally(() => { if (this.settling === attempt) this.settling = undefined; });
+      this.accept(attempt, listener, params);
     });
-    let address = "", redirect = "";
     attempt.server = server;
     server.maxConnections = 16;
     server.setTimeout(5_000, socket => socket.destroy());
@@ -181,20 +196,82 @@ export class PlanOAuth {
     this.check(attempt);
     const bound = server.address();
     if (!bound || typeof bound === "string") throw new PlanError("retry_later");
-    address = `127.0.0.1:${bound.port}`;
-    redirect = `http://${address}${CALLBACK}`;
+    listener.address = `127.0.0.1:${bound.port}`;
+    listener.redirect = `http://${listener.address}${CALLBACK}`;
+    attempt.listener = listener;
     const url = new URL(config.authorization_endpoint);
     const dynamicRegistration = attempt.configuredClientId === DYNAMIC_CLIENT && !saved?.pendingClientId
       && (!saved || saved.registrationMode === "dynamic");
     url.search = new URLSearchParams({
       client_id: dynamicRegistration ? DYNAMIC_CLIENT : saved?.pendingClientId ?? saved?.clientId ?? attempt.configuredClientId,
       ...(dynamicRegistration ? { agent_name_hint: "Delegatus" } : {}),
-      ext_agent_host_id: host, response_type: "code", redirect_uri: redirect, resource: RESOURCE,
-      scope: SCOPES, state, nonce, code_challenge_method: "S256",
+      ext_agent_host_id: host, response_type: "code", redirect_uri: listener.redirect, resource: RESOURCE,
+      scope: SCOPES, state: listener.state, nonce: listener.nonce, code_challenge_method: "S256",
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       ...(consent ? { prompt: "consent" } : {}),
     }).toString();
     return url.href;
+  }
+
+  /** Takes the one callback an authorization request may have, whichever way it arrived. Synchronous, so two arrivals cannot both pass. */
+  private accept(attempt: Attempt, listener: Listener, params: URLSearchParams): Promise<void> {
+    listener.accepted = true;
+    attempt.retryUrl = undefined;
+    this.closeListener(attempt);
+    const { saved, host, consent, mayRetry, nonce, verifier, redirect } = listener;
+    const completion = this.complete(attempt, params, saved, host, consent, mayRetry, nonce, verifier, redirect);
+    attempt.completion = completion;
+    void completion.finally(() => { if (this.settling === attempt) this.settling = undefined; });
+    return completion;
+  }
+
+  /**
+   * Finishes the pending attempt from the address of the page the browser
+   * reached after sign-in. When the browser runs on another computer, the
+   * redirect to 127.0.0.1 lands on that computer and shows an error page; its
+   * address carries the same `code`, `state` and `client_id` the listener
+   * would have received. The address must name this attempt's exact redirect
+   * URI and state, and is checked like a callback before anything is sent.
+   * A refusal leaves the attempt pending. The address is never logged,
+   * stored or returned.
+   */
+  async paste(address: unknown, guard: () => boolean): Promise<void> {
+    const attempt = this.attempt;
+    const listener = attempt?.listener;
+    if (!attempt || !listener || listener.accepted) throw new PlanError("paste_no_attempt");
+    if (this.now() >= attempt.expiresAt) {
+      this.settle(attempt, "expired");
+      throw new PlanError("paste_no_attempt");
+    }
+    if (typeof address !== "string" || address.length > PASTE_LIMIT) throw new PlanError("paste_invalid");
+    const trimmed = address.trim();
+    // Some address bars copy the address without its scheme.
+    const text = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    let url: URL;
+    try { url = new URL(text); } catch { throw new PlanError("paste_invalid"); }
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.pathname !== CALLBACK || url.username || url.password) {
+      throw new PlanError("paste_invalid");
+    }
+    if (url.host !== listener.address) throw new PlanError("paste_other_attempt");
+    // The exact redirect URI, as sent, with nothing rewritten by URL parsing.
+    if (!text.startsWith(`${listener.redirect}?`)) throw new PlanError("paste_invalid");
+    const params = new URLSearchParams(text.slice(listener.redirect.length + 1).split("#")[0]);
+    const received = params.getAll("state");
+    if (received.length === 0) throw new PlanError("paste_incomplete");
+    if (received.length !== 1 || !same(received[0], listener.state)) throw new PlanError("paste_other_attempt");
+    if (!params.has("error")) {
+      if (!one(params, "code")) throw new PlanError("paste_incomplete");
+      const issued = one(params, "client_id");
+      if (this.dynamicRegistration(attempt, listener.saved) && (!issued || !clientIdValid(issued))) throw new PlanError("paste_incomplete");
+    }
+    if (!guard()) throw new PlanError("declined");
+    if (this.attempt !== attempt || attempt.listener !== listener || listener.accepted) throw new PlanError("paste_no_attempt");
+    console.info("[chatgpt-plan] address-pasted");
+    await this.accept(attempt, listener, params);
+  }
+
+  private dynamicRegistration(attempt: Attempt, saved: Credentials | undefined): boolean {
+    return attempt.configuredClientId === DYNAMIC_CLIENT && (!saved || saved.registrationMode === "dynamic");
   }
 
   private async complete(attempt: Attempt, params: URLSearchParams, saved: Credentials | undefined, host: string,
@@ -205,7 +282,7 @@ export class PlanOAuth {
       const code = one(params, "code");
       const issued = one(params, "client_id");
       if (!code) throw new PlanError("registration_incomplete");
-      const dynamicRegistration = attempt.configuredClientId === DYNAMIC_CLIENT && (!saved || saved.registrationMode === "dynamic");
+      const dynamicRegistration = this.dynamicRegistration(attempt, saved);
       if (saved && !dynamicRegistration && params.has("client_id") && issued !== saved.clientId) throw new PlanError("account_mismatch");
       if (!dynamicRegistration && !saved && attempt.configuredClientId !== DYNAMIC_CLIENT && params.has("client_id")
         && issued !== attempt.configuredClientId) throw new PlanError("account_mismatch");

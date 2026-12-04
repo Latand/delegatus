@@ -246,6 +246,19 @@ test("a install without a connected bot says so instead of failing silently", as
   expect(opened).toEqual([]);
 });
 
+for (const locale of ["en", "uk"] as const) {
+  test.each([true, false])(`the ${locale} owner sees the scope before approving, reusable=%s`, async reusable => {
+    server.reads = [() => jsonResponse({ ...VIEW, reasons: reusable
+      ? [...VIEW.reasons, { code: "document_secret", reason: "Computed text", secretClass: "computed_text" }] : VIEW.reasons })];
+    const host = await mount(locale);
+    const words = fileConfirmationText[locale];
+    const disclosure = typesetFileConfirmation(words.repeatScope, locale);
+    expect(host.querySelector("[data-file-confirmation-send]")?.textContent).toBe(reusable ? words.approveRepeat : words.approve);
+    expect(host.textContent?.includes(disclosure)).toBe(reusable);
+    expect(posts("/api/telegram/bot/confirmation")).toHaveLength(0);
+  });
+}
+
 test("a decision refused for a missing step shows that step instead of sending the browser away", async () => {
   server.reads = [pending];
   server.decide = () => jsonResponse({ code: "OPERATOR_REQUIRED", missing: "telegram_session" }, 401);

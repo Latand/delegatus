@@ -1,3 +1,4 @@
+import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
@@ -575,6 +576,7 @@ export interface SeatTickSources {
   seatEverHeld?: (project: string) => boolean;
   /** Projects that currently hold an active seat. */
   activeSeats: () => string[];
+  capacityGovernor?: typeof checkCapacity;
   workerCounts?: typeof projectWorkerCounts;
   pipelines: () => readonly Pipeline[];
   /** Settled lanes the hot store has already let go of (#1289). Cold storage,
@@ -874,6 +876,7 @@ export function defaultSeatTickSources(): SeatTickSources {
        folder's old identity is the seat of the key its lanes are written to. */
     seatEverHeld: (project) => orchestratorSeatEverHeld(project),
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
+    capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
     pipelines: () => deepFreeze(loadPipelinesForList()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
@@ -1288,13 +1291,18 @@ function recordedSeatDeploys(
     if (!Number.isFinite(requestedAt) || context.now - requestedAt >= context.backlogAfterMs) continue;
     const read = sources.deployment(record.deploymentId);
     const status = read.state === "ok" ? read.value : undefined;
-    if (!status || !status.terminal) continue;
+    if (!status || !status.terminal || status.protectedWork?.state === "observing") continue;
+    const work = status.protectedWork;
     settled.push({
       deploymentId: record.deploymentId,
       phase: status.phase,
       sha: status.revision,
       error: status.error ? redactBounded(status.error, OWN_LANE_DETAIL_LIMIT) : null,
-      settledAt: status.updatedAt ?? null,
+      ...(work?.state === "needs_decision" ? { workNotice: [
+        `${work.owed} still owed, ${work.givenUp} given up`, work.inventoryError,
+        `Read deployment_status for ${record.deploymentId}`,
+      ].filter(Boolean).join(". ") } : {}),
+      settledAt: work?.settledAt && work.settledAt > status.updatedAt ? work.settledAt : status.updatedAt ?? null,
     });
   }
   return context.catchUp ? settled : settled.slice(-SEAT_DEPLOY_LIMIT);

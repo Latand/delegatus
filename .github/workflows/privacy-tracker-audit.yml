@@ -55,7 +55,26 @@ jobs:
           bun-version: 1.3.3
 
       - name: Install trusted dependencies
-        run: bun install --frozen-lockfile
+        timeout-minutes: 12
+        env:
+          NO_COLOR: "1"
+        shell: bash
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          log="$scratch/install.log"
+          status=0
+          bun install --frozen-lockfile 2>"$log" || status=$?
+          cat "$log" >&2
+          if (( status == 0 )); then
+            exit 0
+          fi
+          if grep -Eq '^error: (lockfile|frozen lockfile)' "$log" ||
+            ! grep -q '^error: Integrity check failed for tarball:' "$log"; then
+            exit "$status"
+          fi
+          echo '::warning::Retrying the frozen install with a fresh cache after a tarball integrity failure.'
+          BUN_INSTALL_CACHE_DIR="$scratch/cache" bun install --frozen-lockfile
 
       - name: Refuse mixed privacy repairs
         if: github.event.pull_request != null

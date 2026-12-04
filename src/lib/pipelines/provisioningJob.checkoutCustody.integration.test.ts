@@ -28,7 +28,7 @@ linuxInstall.each([
     const { h, git, repo, root } = await realWorktreeLane("relative-install-custody", BUILD_ONLY as never);
     const commonGitDir = (await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim();
     const commonExclude = path.join(commonGitDir, "info", "exclude");
-    const commonExcludeBefore = fs.existsSync(commonExclude) ? fs.readFileSync(commonExclude) : null;
+    const commonExcludeBefore = fs.existsSync(commonExclude) ? fs.readFileSync(commonExclude, "utf8") : "";
     const firstPermit = latch(), release = latch();
     const requestedPackage = latch(), sendPackage = latch();
     const during = mode === "replace-during-write" || mode === "replace-during-rerun";
@@ -259,7 +259,8 @@ linuxInstall.each([
         expect(JSON.parse(fs.readFileSync(path.join(rootModules, "fixture-local", "package.json"), "utf8")).name).toBe("fixture-local");
         expect((await git(lane.worktreeDir, "ls-files", "--others", "--exclude-standard", "-z")).trim()).toBe("");
         if (inputKind === "workspace" && mode === "unchanged") {
-          expect(fs.existsSync(commonExclude) ? fs.readFileSync(commonExclude) : null).toEqual(commonExcludeBefore);
+          const separator = commonExcludeBefore && !commonExcludeBefore.endsWith("\n") ? "\n" : "";
+          expect(fs.readFileSync(commonExclude, "utf8")).toBe(commonExcludeBefore + separator + "/.delegatus-dependencies-*/\n");
           expect(fs.readFileSync(path.join(lane.worktreeDir, "packages", "fixture", "node_modules", ".gitignore"), "utf8")).toBe("*\n");
           const settledHead = await git(lane.worktreeDir, "rev-parse", "HEAD");
           const readonly = await commitPipelineStage(lane, "read-only-fixture", false, h.ports.exec, [], settledHead.trim());

@@ -1,9 +1,11 @@
 "use client";
 
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import type { DismissWait } from "@/components/decisions/WaitCard";
@@ -143,7 +145,7 @@ function LegatusWorkers({ workers, desktop = false }: { workers: { running: numb
 
 /** The phone card's one facts row: the tick's schedule, the engine, the machine's workers. */
 function LegatusFacts({ project, now, engine, workers }: { project: string; now: number; engine: string | null; workers: { running: number; limit: number } | null }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const tick = useSeatTickSettings(project, true, "summary");
   const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
   return (
@@ -179,8 +181,8 @@ function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }
 
 function LegatusMark() {
   return (
-    <span data-legatus-mark="" className="inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
-      <Landmark className="h-4 w-4" aria-hidden />
+    <span data-legatus-mark="" className="inline-flex shrink-0">
+      <RoleAvatar role="legatus" size={26} />
     </span>
   );
 }
@@ -360,7 +362,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           lead={() => (
             <h1 data-bar-whole="" className="m-0 flex min-w-0 items-center gap-1.5 text-body font-bold text-primary">
               <span className="truncate">{t("legatus.title")}</span>
-              <Landmark className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+              <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>
             </h1>
           )}
           status={null}

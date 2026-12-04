@@ -273,6 +273,20 @@ jobs:
           trap - EXIT
           cat "$RUNNER_TEMP/red-controls.log"
 
+      - name: Verify native Claude queued delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/native-claude" --no-save --ignore-scripts @anthropic-ai/claude-code-linux-x64@2.1.334
+          export LLV_CLAUDE_BINARY="$RUNNER_TEMP/native-claude/node_modules/@anthropic-ai/claude-code-linux-x64/claude"
+          scratch="$(mktemp -d "$RUNNER_TEMP/claude-queue.XXXXXXXX")"
+          export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state"
+          mkdir -p "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR"
+          export LLV_TEST_STARTUP_HOME="$HOME" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1
+          [[ "$("$LLV_CLAUDE_BINARY" --version)" == '2.1.334 (Claude Code)' ]]
+          bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- \
+            -t 'combined B/C boundary|loopback API: native-enabled|native Viewer delivery-controller process restart'
+
       - name: Verify deployment handoff adoption
         shell: bash
         run: |
@@ -288,7 +302,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/cleaner-codex" --no-save --ignore-scripts @openai/codex@0.167.0
+          version=$(bun -e 'import { SUPPORTED_CODEX_VERSIONS } from "./src/lib/accounts/codexVersions.ts"; console.log(SUPPORTED_CODEX_VERSIONS[0])')
+          npm install --prefix "$RUNNER_TEMP/cleaner-codex" --no-save --ignore-scripts "@openai/codex@$version"
           # Ubuntu's AppArmor policy otherwise prevents the sandbox from starting.
           if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

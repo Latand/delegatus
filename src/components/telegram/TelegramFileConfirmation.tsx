@@ -6,7 +6,7 @@ import { translate, useLocale, type Locale } from "@/lib/i18n";
 import { MobileSheetFold } from "@/components/mobile/MobileSheet";
 import { TelegramStep } from "@/components/team/TelegramStep";
 import { isOwnerTelegramGap, type OwnerTelegramGap } from "@/lib/team/contract";
-import { fileConfirmationSummary, fileConfirmationText, typesetFileConfirmation, type FileConfirmationView } from "@/lib/telegram/bot/fileConfirmationContract";
+import { permitsRepeatSend, fileConfirmationSummary, fileConfirmationText, typesetFileConfirmation, type FileConfirmationView } from "@/lib/telegram/bot/fileConfirmationContract";
 
 /* The product's button recipe (SelfUpdateView): refusing is the primary, the send carries the warning tone. */
 const BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] border px-3.5 text-ui font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-55 pointer-coarse:h-11 max-sm:h-11 max-sm:w-full";
@@ -154,6 +154,7 @@ export function TelegramFileConfirmationView({ view, busy, decidedAt: pressedAt,
   }, [view.expiresAt]);
   const state = view.state === "pending" && expired ? "expired" : view.state;
   useEffect(() => { main.current?.scrollTo({ top: 0 }); }, [state, busy]);
+  const repeat = permitsRepeatSend(view.kind, view.reasons);
   const summary = fileConfirmationSummary(view, locale);
   const decidedAt = view.decidedAt ?? pressedAt ?? null;
   const time = decidedAt ? clock(decidedAt, locale) : null;
@@ -174,12 +175,13 @@ export function TelegramFileConfirmationView({ view, busy, decidedAt: pressedAt,
           <span>{text(reason)}</span>
         </li>)}
       </ul> : null}
+      {repeat && <p className="text-body text-secondary">{text(words.repeatScope)}</p>}
       <div className="flex flex-wrap gap-2">
         <button type="button" data-file-confirmation-refuse disabled={busy !== null} aria-busy={busy === "decline" || undefined} className={`${BUTTON} ${TONE.primary}`} onClick={() => onDecide(false)}>
           {busy === "decline" ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden />{words.declining}</> : words.refuse}
         </button>
         <button type="button" data-file-confirmation-send disabled={busy !== null} aria-busy={busy === "send" || undefined} className={`${BUTTON} ${TONE.warning}`} onClick={() => onDecide(true)}>
-          {busy === "send" ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden />{words.sending}</> : words.approve}
+          {busy === "send" ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden />{words.sending}</> : repeat ? words.approveRepeat : words.approve}
         </button>
       </div>
     </>;

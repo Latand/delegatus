@@ -497,7 +497,7 @@ test("phone: the Legatus card reads head, facts, «Needs you», then its section
   await until(() => Boolean(host.querySelector("[data-mobile2-legatus-body]")));
   const card = host.querySelector("[data-mobile2-seat-card]")!;
   /* The head: the mark, «Legatus», the state as a dot and its word, the settings. No pill, no context bar. */
-  expect(card.querySelector("[data-legatus-mark]")).not.toBeNull();
+  expect(card.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
   expect(card.textContent).toContain("Legatus");
   const state = card.querySelector("[data-mobile2-seat-state-word]") as HTMLElement;
   expect(state).not.toBeNull();

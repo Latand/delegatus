@@ -16,6 +16,21 @@ export function legatusReviewTask(reviewId: string): string | null {
   return rows?.length === 1 ? rows[0]!.taskId : null;
 }
 
+/** Older decided rounds predate the latest-round index. Prefer the keyed
+ * waiting episode when retained, then consult the stored local history. */
+export function historicalReviewTask(reviewId: string): string | null {
+  const db = database();
+  if (!db) return null;
+  const episode = db.query<{ task_id: string | null }, [string]>("SELECT task_id FROM seat_agenda WHERE id = ?")
+    .get(`legatus-question:${reviewId}`);
+  if (episode?.task_id) return episode.task_id;
+  const rows = db.query<{ taskId: string }, [string]>(`SELECT substr(row_key, 3) AS taskId
+    FROM state_rows WHERE collection = 'tasks' AND substr(row_key, 1, 2) = 't:'
+    AND EXISTS (SELECT 1 FROM json_each(value_json, '$.prototypeReviews') AS r WHERE json_extract(r.value, '$.id') = ?)
+    LIMIT 2`).all(reviewId);
+  return rows.length === 1 ? rows[0]!.taskId : null;
+}
+
 interface LogRow {
   at: string;
   review_id: string;

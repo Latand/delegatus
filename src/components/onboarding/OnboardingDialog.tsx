@@ -16,14 +16,14 @@ import type { OnboardingMarker } from "@/lib/onboarding/marker";
 import { onboardingStepLists, ONBOARDING_OPTIONAL_STEP_IDS, ONBOARDING_STEP_IDS, type OnboardingGuideStepId, type OnboardingStepId, type OnboardingStepState } from "@/lib/onboarding/steps";
 import type { RoleEngine } from "@/lib/roles/types";
 
-import { AgentMappingTable, type EngineStatus } from "./AgentMappingTable";
+import { AgentMappingTable, engineAbsent, type EngineStatus } from "./AgentMappingTable";
 import { useAntigravityAccount } from "./AntigravityAccount";
 import { CheckStep } from "./CheckStep";
-import { engineAccount, engineReady, EnginesStep, type CliPresence } from "./EnginesStep";
+import { antigravityEngineStatus, EnginesStep, engineStatus } from "./EnginesStep";
 import { MemoryStep } from "./MemoryStep";
 import { OrchestratorStep } from "./OrchestratorStep";
 import { PhoneStep, type PhoneStepOutcome } from "./PhoneStep";
-import { programInstalls, type ProgramInstalls } from "./ProgramRowParts";
+import { useCliPresence, useNow } from "./programPresence";
 import type { CreateDraft } from "@/components/ProjectRail";
 import { ProjectStep, type GuideProject } from "./ProjectStep";
 import { RelayStep } from "./RelayStep";
@@ -99,44 +99,6 @@ const LEAD_KEY: Record<OnboardingStepId, Parameters<TFunction>[0] | null> = {
 
 /* The seat tick's shipped check interval, until the server says otherwise. */
 const DEFAULT_CHECK_MINUTES = 5;
-
-/** `/api/accounts` also says whether each engine's command resolves; the
-    engine stores parse the accounts, so the step reads that one fact itself. */
-function useCliPresence(): { cli: Record<RoleEngine, CliPresence>; installs: ProgramInstalls; answered: boolean; recheck: () => Promise<void> } {
-  const [cli, setCli] = useState<Record<RoleEngine, CliPresence>>({ claude: null, codex: null, antigravity: null });
-  /* What the same check learned of each program: where its command was found and its version. */
-  const [installs, setInstalls] = useState<ProgramInstalls>({});
-  /* The first read has ended, with an answer or without one: the welcome waits for it before it says what is installed. */
-  const [answered, setAnswered] = useState(false);
-  const read = useCallback((fresh: boolean) => {
-    const presence = (value: unknown): CliPresence => value === "found" || value === "missing" ? value : null;
-    return fetch(fresh ? "/api/accounts/cli" : "/api/accounts")
-      .then(async (response) => response.ok ? (await response.json()) as Record<RoleEngine, unknown> : null)
-      .catch(() => null)
-      .then((body) => {
-        if (!body) return;
-        /* The accounts read nests the fact per engine; the re-probe answers it flat. */
-        const read = (engine: RoleEngine) => {
-          const value = body[engine];
-          return presence(value && typeof value === "object" ? (value as { cli?: unknown }).cli : value);
-        };
-        setCli({ claude: read("claude"), codex: read("codex"), antigravity: read("antigravity") });
-        setInstalls(programInstalls((body as { cliInstalls?: unknown }).cliInstalls));
-      })
-      .finally(() => setAnswered(true));
-  }, []);
-  useEffect(() => { void read(false); }, [read]);
-  return { cli, installs, answered, recheck: () => read(true) };
-}
-
-function useNow(): number {
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  useEffect(() => {
-    const id = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 30_000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
-}
 
 const OPTIONAL: readonly OnboardingStepId[] = ONBOARDING_OPTIONAL_STEP_IDS;
 
@@ -227,6 +189,9 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   /* The orchestrator step's create action, which the footer carries; null while the step has its own action in the body. */
   const [createAction, setCreateAction] = useState<{ disabled: boolean; run: () => void } | null>(null);
   const [projectDraft, setProjectDraft] = useState<CreateDraft>("none");
+  /* The orchestrator's show plays by itself once per opening of the guide, however often the step is left and opened. */
+  const [showPlayed, setShowPlayed] = useState(false);
+  const markShowPlayed = useCallback(() => setShowPlayed(true), []);
   /* The notice rides on the first guide step and on the step the guide opened
      on, so a later step opens on its own heading. A guide that opens on its
      welcome shows it there: that is the first thing a person with inherited
@@ -308,19 +273,22 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   }, []);
   useEffect(() => { bodyRef.current?.scrollTo?.({ top: 0 }); }, [current, view]);
 
+  /* Each engine connected, not connected or not known yet, decided in one place (`engineStatus`): a read that is out or
+     failed leaves an engine unknown, and nothing warns about it. The command's presence comes from the guide's own
+     check when it has answered, else from the accounts read. Signed in, for Antigravity, is what a check or a launch
+     observed; `agy` being installed proves nothing about its Google sign-in. */
   const statuses: Record<RoleEngine, EngineStatus> = {
-    claude: { connected: engineReady(claude, cli.claude), missing: cli.claude === "missing", account: engineAccount(claude) },
-    codex: { connected: engineReady(codex, cli.codex), missing: cli.codex === "missing", account: engineAccount(codex) },
-    /* Signed in is what a check or a launch observed; `agy` being installed proves nothing about its Google sign-in. */
-    antigravity: { connected: agyCli === "found" && antigravity.auth === "signed_in", missing: agyCli === "missing", account: null },
+    claude: engineStatus(claude, cli.claude ?? claude.cli ?? null),
+    codex: engineStatus(codex, cli.codex ?? codex.cli ?? null),
+    antigravity: antigravityEngineStatus(antigravity, agyCli),
   };
   /* A visited Engines step earns its check only when an engine can run; with
-     none it carries the warning its own screen shows. */
+     none confirmed it carries the warning its own screen shows. */
   const enginesSettled = claude.status !== "loading" && codex.status !== "loading";
-  const noEngine = enginesSettled && !statuses.claude.connected && !statuses.codex.connected;
+  const noEngine = engineAbsent(statuses.claude) && engineAbsent(statuses.codex);
   /* An agent account is signed in: Claude Code, Codex or Antigravity. The Accounts step's footer and its mark in the list read it. */
   const anyAgent = statuses.claude.connected || statuses.codex.connected || statuses.antigravity.connected;
-  const noAgent = enginesSettled && !anyAgent;
+  const noAgent = engineAbsent(statuses.claude) && engineAbsent(statuses.codex) && engineAbsent(statuses.antigravity);
   /* Every account read has answered, Antigravity's among them: the Roles step fits the mapping to all three or to none. */
   const accountsSettled = enginesSettled && antigravity.loaded;
   const guideStep = isGuideStep(current);
@@ -488,7 +456,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   ) : view === "mapping" ? (
     <>
       <p className="mb-4 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
-      <AgentMappingTable statuses={statuses} layout={isMobile ? "card" : "table"} onConnect={onConnect} />
+      <AgentMappingTable statuses={statuses} layout={isMobile ? "card" : "table"} onConnect={onConnect} onRetry={() => Promise.all([claude.refresh(), codex.refresh(), antigravity.reload()])} />
     </>
   ) : current === "agents" ? (
     <RolesStep statuses={statuses} settled={accountsSettled} phone={isMobile} session={rolesSession} onSession={setRolesSession} actionRef={rolesAction} onReady={setRolesReady} onSaving={setRolesSaving} />
@@ -527,6 +495,8 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       onOpenSeat={openSeat}
       onCreateAction={setCreateAction}
       newcomer={unfinishedFirstRun(marker, markerStatus)}
+      showPlayed={showPlayed}
+      onShowPlayed={markShowPlayed}
     />
   ) : (
     <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} onRecheck={recheckAll} />

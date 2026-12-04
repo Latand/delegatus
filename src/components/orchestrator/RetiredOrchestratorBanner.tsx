@@ -2,7 +2,7 @@
 
 import { ArrowRight, History } from "lucide-react";
 
-import { useLocale } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
 import type { FileEntry } from "@/lib/types";
 
 import type { OrchestratorSeatStatus } from "./seatState";
@@ -47,8 +47,8 @@ export function useRetiredOrchestrator(file: FileEntry, enabled = true): Retired
   return retiredOrchestratorFor(file, read.status, read.failed);
 }
 
-export function RetiredOrchestratorBanner({ retirement }: { retirement: RetiredOrchestrator }) {
-  const { t } = useLocale();
+export function RetiredOrchestratorBanner({ project, retirement }: { project: string | null; retirement: RetiredOrchestrator }) {
+  const { t } = useSeatLocale(project);
   return (
     <div role="status" aria-live="polite" data-retired-orchestrator
       className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-sunken px-2.5 py-2">

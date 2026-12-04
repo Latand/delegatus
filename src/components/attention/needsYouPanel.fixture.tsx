@@ -20,9 +20,17 @@
  *                         and a stage's own decision in a project with no seat
  *   &state=before         that scenario as it stood before Delegatus cleared
  *                         and routed it (after, by default)
+ *   &chat=long            Legatus's chat holds twenty earlier exchanges before
+ *                         its last ones, more than its seat shows at once
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
  *   &stopped=long         the parked lanes have stood for days, so a row's
  *                         stopped age reads in days
+ *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
+ *                         has finished its run, asked a question in its report log
+ *                         and reported under its own signature (slice 14a)
+ *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
+ *                         `dock` the orchestrator dock, `feed` two messages another
+ *                         conversation received, from Legatus and from an orchestrator
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -40,6 +48,8 @@ import { ruleReports } from "@/lib/monitor/ruleReports";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 import { Viewer } from "@/components/Viewer";
+import { FeedItem } from "@/components/feed/FeedItem";
+import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
 import type { DoneItemV1 } from "@/lib/done/types";
@@ -493,6 +503,26 @@ const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_
     ctx: { usedTokens: 310_000, windowTokens: 1_000_000, pct: 31, confidence: "exact" } })
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
+const LEGATUS_ROTATED = params.has("legatusRotated") && Boolean(legatusSeat);
+const LEGATUS_BEFORE = "conversation_legatus-before";
+if (LEGATUS_ROTATED) {
+  const entry = files.find((file) => file.path === legatusSeat)!;
+  const ask = { id: "report-legatus-hold", at: iso(5 * MIN), seq: 1_301, body: say("Тримати нічний деплой, доки пам’ять вище цілі?", "Hold the night deploy while memory is above the target?") };
+  Object.assign(entry, { activity: "idle", proc: "done", pid: null, mtime: now - 600, lastTurn: { startedAt: (now - 900) * 1_000, endedAt: (now - 600) * 1_000 }, bridgeAsks: [ask], bridgeAsk: ask });
+}
+/* Legatus's own report log, signed by its seat. */
+function legatusReportPage(): ReportLogPage {
+  const asks = files.find((file) => file.path === legatusSeat)?.bridgeAsks ?? [];
+  const author = { kind: "manager" as const, conversationId: idOf(legatusSeat!), role: "orchestrator" };
+  return {
+    ok: true, project: LEGATUS_KEY, bridgeReports: true, github: "example/delegatus", revision: "legatus:1",
+    entries: [
+      { seq: 1_301, at: iso(5 * MIN), class: "question", body: asks[0]?.body ?? "", author, cards: [] },
+      { seq: 1_300, at: iso(40 * MIN), class: "status", body: say("Чергу розподілено між трьома машинами.", "The queue is spread across three machines."), author, cards: [] },
+    ],
+    nextBefore: null, asks: [], nextAsksBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
+  };
+}
 if (legatusSeat && LEGATUS_STATE !== "empty") {
   const own = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [{ ago: 3 * MIN, uk: "Відкотити реліз на 1.41.3?", en: "Roll the release back to 1.41.3?" }, { ago: 48 * MIN, uk: "Перевести shop-web на запасний акаунт до ночі?", en: "Move shop-web to the backup account until tonight?" }]
@@ -578,7 +608,14 @@ function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
   const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
   const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  const earlier = params.get("chat") === "long" ? Array.from({ length: 20 }, (_, index) => [
+    asked((240 - index * 10) * MIN, say(`Як іде черга о ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`, `How is the queue at ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`)),
+    said((239 - index * 10) * MIN, say(
+      `Черга рухається: ${index + 3} лейни в роботі, ${index % 4} чекають на перевірку, жодна машина не вище цілі. Наступний пакет на злиття зберу, коли пройде перевірка.`,
+      `The queue moves: ${index + 3} lanes running, ${index % 4} waiting for review, no machine above the target. I will build the next merge batch once review passes.`)),
+  ]).flat() : [];
   return `${[
+    ...earlier,
     asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
     said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
       "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
@@ -786,6 +823,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return json({ ok: true, board });
   }
+  if (LEGATUS_ROTATED && url.pathname === "/api/orchestrator/reports" && url.searchParams.get("project") === LEGATUS_KEY) return json(legatusReportPage());
   if (url.pathname === "/api/orchestrator/reports") return json(url.searchParams.get("project") === D ? reportPage() : { ...reportPage(), project: url.searchParams.get("project"), entries: [], questions: { open: [], resolved: [] } });
   if (url.pathname === "/api/attention/dismissals" && method === "POST") {
     const body = JSON.parse(String(init?.body)) as { target: { kind: "subjects"; subjects: DismissalSubjectRequest[] } | DismissalSubjectRequest; undo?: boolean };
@@ -814,9 +852,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const project = url.searchParams.get("project") ?? D;
     const path = seats[project];
     if (!path) return json({ seat: null, pending: null, exists: true });
+    const rotated = LEGATUS_ROTATED && project === LEGATUS_KEY;
     return json({
-      seat: { project, seatEpoch: 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
+      seat: { project, seatEpoch: rotated ? 2 : 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), activatedAt: iso(86_000), predecessorConversationId: rotated ? LEGATUS_BEFORE : null, intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
       pending: null, exists: true,
+      ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
@@ -854,10 +894,29 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 try {
   localStorage.setItem("llv_lang", LANG);
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
-  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
-  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
+  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame.
+     A height dragged on this page is kept through a reload, as the Viewer keeps it. */
+  const dragged = (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "null") as { height?: unknown } | null)?.height;
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: typeof dragged === "number" ? dragged : null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
 } catch { /* private mode */ }
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
-createRoot(document.getElementById("root")!).render(<Viewer />);
+/* A message another conversation received, as its feed draws it. */
+const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), dir: "in" as const, peer, summary: "", text, internal: true });
+function LegatusSurface({ surface }: { surface: string }) {
+  if (surface === "feed") return (
+    <main className="mx-auto flex max-w-3xl flex-col p-3" data-legatus-surface="feed">
+      <div data-from="legatus"><FeedItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
+      <div data-from="orchestrator"><FeedItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
+    </main>
+  );
+  const project = surface === "dock-project" ? D : LEGATUS_KEY;
+  return (
+    <div className="flex h-dvh min-h-0 justify-start" data-legatus-surface={surface}>
+      <OrchestratorDock project={project} projectName={project === D ? "delegatus" : say("Легат", "Legatus")} files={files} onClose={() => undefined} />
+    </div>
+  );
+}
+const SURFACE = params.get("legatusSurface");
+createRoot(document.getElementById("root")!).render(SURFACE ? <LegatusSurface surface={SURFACE} /> : <Viewer />);
 document.body.setAttribute("data-needs-you-fixture-ready", "");

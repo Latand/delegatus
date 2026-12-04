@@ -44,9 +44,9 @@ export function secretFilename(filename: string): string {
   return filename.slice(filename.lastIndexOf("/") + 1);
 }
 
-const SECRET_TARGET_ARROW = "\u00a0→\u00a0";
+const SECRET_TARGET_ARROW = " →\u00a0";
 
-/** «file» or «KEY → file», which a line break never splits. */
+/** «file» or «KEY → file». A line may break before the arrow; the arrow stays with the file name. */
 export function secretTarget(path: string, key?: string): string {
   const filename = secretFilename(path);
   return key ? `${key}${SECRET_TARGET_ARROW}${filename}` : filename;

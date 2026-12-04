@@ -41,8 +41,8 @@ for (const engine of ["codex", "claude"] as const) test.each([
   if (native) expect(f.attempt().launchId).toBe(f.launches[0]!);
 });
 
-for (const engine of ["codex", "claude"] as const) test.each([false, true] as const)(
-  `${engine} reconciles the parked second launch automatically without replacing native work (native=%s)`, async native => {
+for (const engine of ["codex", "claude"] as const) for (const native of [false, true]) test(
+  `${engine} reconciles the parked second launch automatically without replacing native work (native=${native})`, async () => {
   const f = await fixture(`${engine}-manual-second-${native}`, undefined, engine);
   f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
@@ -94,8 +94,8 @@ for (const engine of ["codex", "claude"] as const) test.each([false, true] as co
   if (native) expect(f.attempt().launchId).toBe(original);
 });
 
-for (const engine of ["codex", "claude"] as const) test.skipIf(process.platform === "win32").each([false, true] as const)(
-  `${engine} preserves a pending skip during parked retirement (remote failure=%s)`, async remoteFailure => {
+for (const engine of ["codex", "claude"] as const) for (const remoteFailure of [false, true]) test.skipIf(process.platform === "win32")(
+  `${engine} preserves a pending skip during parked retirement (remote failure=${remoteFailure})`, async () => {
   const f = await fixture(`${engine}-parked-skip-${remoteFailure}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
@@ -150,8 +150,8 @@ for (const engine of ["codex", "claude"] as const) test.skipIf(process.platform 
   }
 });
 
-for (const engine of ["codex", "claude"] as const) for (const operations of ["matched", "unknown"] as const) test.each([false, true] as const)(
-  `${engine} retains a non-role-memory failed receipt with native evidence (${operations}, skip=%s)`, async skip => {
+for (const engine of ["codex", "claude"] as const) for (const operations of ["matched", "unknown"] as const) for (const skip of [false, true]) test(
+  `${engine} retains a non-role-memory failed receipt with native evidence (${operations}, skip=${skip})`, async () => {
   const f = await fixture(`${engine}-other-failure-${operations}-${skip}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, "structured spawn runtime snapshot has no session after 300000ms");
@@ -171,8 +171,8 @@ for (const engine of ["codex", "claude"] as const) for (const operations of ["ma
   else expect(loadPipelines()[0]).toEqual(before);
 });
 
-for (const engine of ["codex", "claude"] as const) test.each([false, true] as const)(
-  `${engine} takes its original report during a role wait (fresh controller=%s)`, async restart => {
+for (const engine of ["codex", "claude"] as const) for (const restart of [false, true]) test(
+  `${engine} takes its original report during a role wait (fresh controller=${restart})`, async () => {
   const f = await fixture(`${engine}-report-wait-${restart}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
