@@ -35,7 +35,7 @@ import { openOperatorDecisions } from "./decisions/decisionSurface";
 import { PrototypeReviewHost } from "./prototypeReview/PrototypeReviewHost";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
-import { useDismissalOverlay, usePrototypeDismissalOverlay, useSecretNoticeOverlay } from "./attention/dismissalOverlay";
+import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/dismissalOverlay";
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
 import { BootShell } from "./BootShell";
@@ -275,14 +275,13 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices: polledSecretNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
-  const secretRequestNotices = useSecretNoticeOverlay(polledSecretNotices);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -1091,11 +1090,6 @@ function ViewerApp() {
      close is answered (#1671), so the badge stops counting it on the same tap
      that took the row away. */
   const closingPipelines = useClosingPipelines();
-  /* The lanes parked on the operator ride in the same list as the
-     conversations (#2129): the header's «Waiting N», the needs-you panel's
-     rows and the phone's ⚠ badge all read `needsYou`, so the header counts the
-     lanes the cards and the columns already mark, and a lane dismissed on its
-     card leaves every count at once. */
   const updateFeed = useSelfUpdateFeed(true, false);
   /* A «Keep waiting» on its way has already left every list and count. */
   const drainLeaving = useDrainDecisionsLeaving();
@@ -1134,10 +1128,10 @@ function ViewerApp() {
     () => buildNeedsYouQueue(files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices),
     [files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices],
   );
-  /* «Needs you» (docs/design/legatus/build-plan.md, slice 1): the forms that
-     wait for the operator, and the waits no seat answers yet. The header, the
-     panel, the tab title, the rail's ⏸, the phone's badge and its sheet all
-     read this one list. */
+  /* «Needs you» (operator, 2026-12-04): only the forms that wait for the
+     operator's answer (`needsYouHolds`). A stopped lane or agent wakes its
+     project's seat instead. The header, the column, the tab title, the rail's
+     ⏸, the phone's badge and its sheet all read this one list. */
   const needsYou = useMemo(() => boardWaits.filter(needsYouHolds), [boardWaits]);
   /* «Готово» (docs/design/done-section.md) no longer counts anywhere: the feed
      still projects for the cards, the report log and the deploy and limit
@@ -1567,21 +1561,6 @@ function ViewerApp() {
     [jumpToItem, openAttentionEntry],
   );
 
-  /* A wait in the Legatus column that is not a form opens its card: on the
-     desktop as a panel row did, on the phone as a screen over the one the
-     operator is on, as the ⚠ sheet's rows did. */
-  const legatusWaits = useMemo(() => ({
-    entries: needsYou,
-    onOpen: (entry: MobileAttentionEntry) => {
-      if (!isMobile) { jumpToEntry(entry); return; }
-      if (entry.kind === "update") openSelfUpdate();
-      else if (entry.kind === "pipeline") mobileNav.push({ kind: "pipeline", id: entry.row.id });
-      else if (entry.kind === "conversation") {
-        if (project === OVERVIEW) { cycleRef.current = entry.id; openOverOverview(entry.item.file); }
-        else jumpToItem(entry.item);
-      }
-    },
-  }), [needsYou, isMobile, jumpToEntry, mobileNav, project, openOverOverview, jumpToItem]);
 
 
   useEffect(() => {
@@ -1708,12 +1687,11 @@ function ViewerApp() {
           onNoticesSeen={markNoticesSeen}
           filterActive={needsOnly}
           onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
-          waits={{ entries: legatusWaits.entries, onOpen: (entry) => { close(); legatusWaits.onOpen(entry); } }}
         />
       );
     }
     return null;
-  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount, legatusWaits]);
+  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
 
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
@@ -1845,7 +1823,6 @@ function ViewerApp() {
             mobileShell={mobileShell}
             onOpenProject={(target) => { selectProject(target); expandKanbanSeat(target); }}
             onOpenConversation={openOverOverview}
-            waits={legatusWaits}
           />
         ) : project === OVERVIEW && !liftedProject ? (
           <OverviewBoard

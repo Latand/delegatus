@@ -12,7 +12,7 @@ import { fmtAgeSeconds } from "@/components/utils";
 import type { AttentionNotice } from "@/lib/attention/types";
 import { useLocale } from "@/lib/i18n";
 
-import { LegatusColumn, useLegatusOrigin, type LegatusWaits } from "./LegatusScreen";
+import { LegatusColumn, useLegatusOrigin } from "./LegatusScreen";
 
 /*
  * The phone's ⚠ (docs/design/legatus/build-plan.md, slice 4, variant 2): the
@@ -92,11 +92,9 @@ export interface LegatusNeedsSheetProps {
   onNoticesSeen?: (ids: readonly string[]) => void;
   filterActive?: boolean;
   onToggleFilter?: () => void;
-  /** The header's list, for the waits that are not forms. */
-  waits?: LegatusWaits;
 }
 
-export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, now, onClose, notices = NO_NOTICES, onOpenNotice, onClearNotice, onNoticesSeen, filterActive = false, onToggleFilter, waits }: LegatusNeedsSheetProps) {
+export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, now, onClose, notices = NO_NOTICES, onOpenNotice, onClearNotice, onNoticesSeen, filterActive = false, onToggleFilter }: LegatusNeedsSheetProps) {
   const { t } = useLocale();
   const origin = useLegatusOrigin(projectDisplayNames);
   const [tab, setTab] = useState<DecisionTab>("decisions");
@@ -140,7 +138,7 @@ export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, 
       ) : null}
       <DecisionOriginProvider value={origin}>
         <div data-legatus-sheet="" className="flex min-h-[50dvh] flex-col">
-          <LegatusColumn project={legatusProject} tab={tab} onTab={setTab} count={count} touch {...(waits ? { waits } : {})} />
+          <LegatusColumn project={legatusProject} tab={tab} onTab={setTab} count={count} touch />
         </div>
       </DecisionOriginProvider>
     </MobileSheet>

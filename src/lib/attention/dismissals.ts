@@ -5,7 +5,6 @@ import { currentPrototypeSummary, prototypeReviewSummary } from "@/lib/prototype
 import { ABBREVIATED_PROTOTYPE_ID } from "@/lib/prototypeReview/reference";
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { redactMonitorText } from "@/lib/monitor/redact";
-import { isSecretRequestId } from "@/lib/secretRequests/view";
 
 import { statePath } from "@/lib/configDir";
 import type { PipelinePatchResult } from "@/lib/pipelines/engine";
@@ -46,8 +45,6 @@ import { laneWaitCleared, parseEscalationMark, type AttentionEscalationMark } fr
  *    itself (`resolvedAsks`), which is the record the report log's tick
  *    writes too, so the two surfaces are one action on one record;
  *  - a prototype round has an exact-round record in this collection;
- *  - a secret request has one too: it hides the notice and leaves the request
- *    open in its own store (docs/design/needs-attention.md §5.1);
  *  - a task has none: dismissing a task dismisses what is on it.
  *
  * A dismissal hides only what its maker saw, so nothing here ever has to be
@@ -67,9 +64,8 @@ export const DISMISSAL_CAPACITY = 2_000;
 export interface AttentionDismissalV1 {
   /** The durable conversation id, a legacy transcript path, a prototype
       round key prefixed with `prototype:`, or a seat's escalation of one
-      routed wait prefixed with `escalation:` (docs/design/attention-auto-resolve.md),
-      or a secret request prefixed with `secret-request:`. */
-  kind?: "conversation" | "prototype" | "escalation" | "secret-request";
+      routed wait prefixed with `escalation:` (docs/design/attention-auto-resolve.md). */
+  kind?: "conversation" | "prototype" | "escalation";
   taskId?: string | null;
   note?: string;
   subject: string;
@@ -131,7 +127,6 @@ function parseRecord(value: unknown): AttentionDismissalV1 | null {
   }
   return {
     ...(record.kind === "prototype" ? { kind: "prototype" as const, taskId: typeof record.taskId === "string" || record.taskId === null ? record.taskId : undefined } : {}),
-    ...(record.kind === "secret-request" ? { kind: "secret-request" as const } : {}),
     ...(typeof record.note === "string" ? { note: record.note } : {}),
     subject: record.subject,
     conversationId: nullableString(record.conversationId) ? record.conversationId : null,
@@ -254,21 +249,6 @@ export function readExistingPrototypeDismissals(filePath = attentionDismissalsFi
   return prototypeIndex(filePath);
 }
 
-const secretRequestSubject = (id: string) => `secret-request:${id}`;
-const secretRequestIndex = dismissalsStore.existingIndex(file => new Map(file.records
-  .filter(record => record.kind === "secret-request").map(record => [record.subject, record])));
-
-/** Which secret requests the operator took off «Needs you». A record the store
-    cannot read costs a card that flags again, never the read. */
-export function dismissedSecretRequests(filePath = attentionDismissalsFile()): (id: string) => boolean {
-  try {
-    const index = secretRequestIndex(filePath);
-    return id => index.has(secretRequestSubject(id));
-  } catch {
-    return () => false;
-  }
-}
-
 /** Each conversation's dismissal, by durable id and by transcript path, for
     the `/api/files` projection. */
 export function attentionDismissalIndex(file: AttentionDismissalsFileV1 = readAttentionDismissals(), includeRestored = false): Map<string, AttentionDismissalV1> {
@@ -353,8 +333,6 @@ export interface DismissalPorts {
   /** Stamp or clear a lane. `drawnMovedAt`, when stated, is the movement the
       card drew; a lane that moved since answers `moved` and is not stamped. */
   setPipelineDismissal(pipelineId: string, dismiss: boolean, by: DismissedBy, drawnMovedAt?: number | null, note?: string): Promise<PipelinePatchResult>;
-  /** Whether a secret request still waits for the operator. */
-  secretRequestOpen?(requestId: string): boolean;
   /** Resolve decision requests in the report log, or take the mark back. */
   resolveReports(seqs: readonly number[], resolve: boolean, by: DismissedBy, at: string, project?: string, note?: string): { resolved: number[]; alreadyClear: number[]; unknown: number[] };
 }
@@ -445,10 +423,6 @@ export function parseDismissalTarget(value: unknown, options: { allowSubjects: b
       return { kind: "prototype", taskId: target.taskId === null ? null : requiredId(target.taskId, "taskId"), reviewId: requiredId(target.reviewId, "reviewId") };
     case "report":
       return parseSubject(target) as DismissalTarget;
-    case "secret-request":
-      if (!options.allowSubjects) break;
-      if (typeof target.requestId !== "string" || !isSecretRequestId(target.requestId)) throw new DismissalError("INVALID_TARGET", "requestId is required");
-      return { kind: "secret-request", requestId: target.requestId };
     case "update":
       throw new DismissalError("UPDATE_NEEDS_ANSWER", "The operator chooses deploy now or keep waiting");
     case "task":
@@ -484,7 +458,6 @@ function subjectsOf(target: DismissalTarget, ports: DismissalPorts): Array<Dismi
     case "pipeline":
     case "report":
     case "prototype":
-    case "secret-request":
       return [target];
     case "subjects":
       return target.subjects;
@@ -618,19 +591,6 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
       continue;
     }
     (result ? dismissed : alreadyClear).push(answer);
-  }
-
-  for (const request of requested) {
-    if (request.kind !== "secret-request") continue;
-    const subject = secretRequestSubject(request.requestId);
-    const open = undo || ports.secretRequestOpen?.(request.requestId) === true;
-    if (!open) throw new DismissalError("SECRET_REQUEST_NOT_FOUND", "no open secret request by that id", 404);
-    const changedRecord = mutate((records) => {
-      const held = records.find(record => record.kind === "secret-request" && record.subject === subject);
-      if (undo) return held ? { records: records.filter(record => record !== held), result: true } : { result: false };
-      return held ? { result: false } : { records: [...records, { kind: "secret-request" as const, subject, conversationId: null, path: null, at, by, reason: null, reasonId: null }], result: true };
-    }, now);
-    (changedRecord ? dismissed : alreadyClear).push({ kind: "secret-request", requestId: request.requestId });
   }
 
   for (const request of requested) {
@@ -782,13 +742,12 @@ export function writeAttentionEscalation(
 /** Production ports, loaded on first use so this module stays free of the
     engine's import graph until a dismissal is actually written. */
 async function productionDismissalPorts(): Promise<DismissalPorts> {
-  const [{ agentRegistry }, { loadTasksByIds }, { getPipeline, setPipelineDismissal }, { loadPipelinesForList }, { resolveBridgeAsks }, { findSecretRequestRecord }] = await Promise.all([
+  const [{ agentRegistry }, { loadTasksByIds }, { getPipeline, setPipelineDismissal }, { loadPipelinesForList }, { resolveBridgeAsks }] = await Promise.all([
     import("@/lib/agent/registry"),
     import("@/lib/tasks/store"),
     import("@/lib/pipelines/engine"),
     import("@/lib/pipelines/store"),
     import("@/lib/bridge/store"),
-    import("@/lib/secretRequests/store"),
   ]);
   const registry = agentRegistry();
   return {
@@ -805,7 +764,6 @@ async function productionDismissalPorts(): Promise<DismissalPorts> {
     pipelines: () => loadPipelinesForList(),
     pipeline: (pipelineId) => getPipeline(pipelineId) ?? null,
     setPipelineDismissal: (pipelineId, dismiss, by, drawnMovedAt, note) => setPipelineDismissal(pipelineId, dismiss, by, undefined, drawnMovedAt, note),
-    secretRequestOpen: (requestId) => ["pending", "writing"].includes(findSecretRequestRecord(requestId)?.state ?? ""),
     resolveReports: (seqs, resolve, by, at, project, note) => resolveBridgeAsks(seqs, { by, at, undo: !resolve, inProject: project ? (held) => canonicalOrchestratorProject(held) === project : undefined, note }),
   };
 }

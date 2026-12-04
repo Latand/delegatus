@@ -3,7 +3,6 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { DismissalError, dismissAttention, parseDismissalTarget } from "@/lib/attention/dismissals";
 import { readBoundedJson } from "@/lib/attention/validation";
-import { keysOwnerGate } from "@/lib/keys/access";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
@@ -38,11 +37,6 @@ async function workspacePOST(request: NextRequest): Promise<NextResponse> {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new DismissalError("INVALID_REQUEST", "request body must be an object");
     const fields = body as Record<string, unknown>;
     const target = parseDismissalTarget(fields.target, { allowSubjects: true });
-    /* A secret request is the owner's alone, so is its notice. */
-    if (target.kind === "secret-request") {
-      const refusal = keysOwnerGate(request);
-      if (refusal) return refusal;
-    }
     const surface = fields.surface === "phone" ? "phone" : "desktop";
     const assertCurrent = target.kind === "prototype" ? () => {
       if (!directOperatorActivityAuthority(request).ok) throw new DismissalError("DISMISS_NOT_PERMITTED", "operator session is no longer current", 403);
@@ -50,8 +44,6 @@ async function workspacePOST(request: NextRequest): Promise<NextResponse> {
       if (!project) throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
       try { assertWorkspaceProject(request, project); }
       catch { throw new DismissalError("DISMISS_NOT_PERMITTED", "workspace access denied", 403); }
-    } : target.kind === "secret-request" ? () => {
-      if (keysOwnerGate(request)) throw new DismissalError("DISMISS_NOT_PERMITTED", "owner session is no longer current", 403);
     } : undefined;
     const outcome = await dismissAttention(target, { kind: "operator", surface }, { assertCurrent, undo: fields.undo === true, reason: fields.reason as string | undefined });
     return NextResponse.json({ ok: true, ...outcome }, { headers });

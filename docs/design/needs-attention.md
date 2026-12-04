@@ -297,37 +297,6 @@ something newer", and it is kept in one place:
 - **Undo** deletes the conversation record, or runs the pipeline's
   `undismiss`. A dismissal that already came back needs no undo.
 
-### 5.1 The short cards of «Needs you»
-
-The column of «Needs you» (the Legatus screen, the phone's sheet, a project's
-own column) draws what stopped and what asks for a secret as a two-line card,
-`WaitCard` in `src/components/decisions/WaitCard.tsx`: the reason in plain
-words over the project. Everything else stands under «Details».
-
-- **A stopped lane.** The reason comes from `laneStopCause`
-  (`src/lib/pipelines/laneStopCause.ts`), which refines `laneStopKind` with the
-  record's own state: the provider's cut and its reset, an agent that never
-  started, a preparation that parked, a stage that did not pass. A stop it
-  cannot name says so and points at «Details», which holds the lane's title
-  (pressing it opens the lane), the stage's question and the engine's words
-  whole. A failed launch is drawn the same way.
-- **A secret request.** The first line of what the agent asked it for. Opening
-  it turns the card into its entry form.
-- **«Dismiss».** One press sends the dismissal above, with a short Undo: the
-  phone's receipt, and on the desktop a line under the list. The list, the
-  header, the tab and the rail leave it out in the same frame.
-- **A secret request's record.** `{ kind: "secret-request", requestId }` is a
-  target of the operator's route alone, and only for the owner, as the request
-  itself is. It writes one record in the same `attention_dismissals`
-  collection. `SecretRequestNotice.dismissed` carries it to every surface, the
-  request stays open in its own store, and a link that names it still opens it.
-  A new request has a new id and asks.
-- **Another reason.** A lane parked again while it is already parked keeps its
-  dismissal only while `laneStopCause` names the same reason
-  (`parkPipelineState` in `src/lib/pipelines/engine.ts`).
-
-Forms that wait for an answer keep their questions and take none of this.
-
 ### One path for the click and the agent
 
 - **Service.** `dismissAttention(target, by, { undo?, operationKey? })` in

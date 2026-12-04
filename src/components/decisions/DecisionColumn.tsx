@@ -4,7 +4,6 @@ import { MessageCircleQuestionMark } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ChevronRight } from "@/components/icons";
-import { secretRequestHidden, useDismissalLayerVersion } from "@/components/attention/dismissalOverlay";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import { usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
 import { useLocale } from "@/lib/i18n";
@@ -12,9 +11,9 @@ import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
 import { DecisionCard, DecisionRecord, DecisionRow } from "./DecisionCard";
 import { useDecisionOrigin } from "./decisionOrigin";
-import { SecretRequestCard, secretRequestTitle } from "./SecretRequestCard";
+import { SecretRequestCard } from "./SecretRequestCard";
 import { useOperatorDecisions } from "./useOperatorDecisions";
-import { DismissButton, useWaitDismissal, WaitCard, type DismissWait } from "./WaitCard";
+import { WaitCard } from "./WaitCard";
 
 /*
  * Variant 3 of docs/design/operator-decision-forms.md: the column beside the
@@ -25,8 +24,7 @@ import { DismissButton, useWaitDismissal, WaitCard, type DismissWait } from "./W
  * it too, until the operator opens one again or a request names one. A saved
  * answer returns as a record while delivery needs attention; confirmed
  * delivery leaves the column, and the seat's feed keeps its record. A secret
- * request stands as its short card until the operator opens it, and leaves the
- * list on one touch while the request stays open (`WaitCard`).
+ * request stands as its short card until the operator opens it (`WaitCard`).
  */
 
 /** «Answered for you» exists only in the Legatus column (docs/design/legatus/build-plan.md, slice 4). */
@@ -54,10 +52,8 @@ export function useOpenDecisionCount(project: string): number {
   return awaitingAnswers + useSecretRequestCount(project);
 }
 
-export function DecisionList({ project, active = true, focus, touch = false, initial, tail }: {
+export function DecisionList({ project, active = true, focus, touch = false, initial }: {
   project: string;
-  /** Rows after the forms, in the same scroll (the Legatus column's other waits). */
-  tail?: { count: number; node: (dismiss: DismissWait) => ReactNode };
   active?: boolean;
   /** The decision a request asked to open; its nonce opens it again. */
   focus?: { reviewId?: string; nonce: number } | null;
@@ -81,10 +77,6 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   const follow = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const origin = useDecisionOrigin();
-  const waits = useWaitDismissal(listRef, touch);
-  useDismissalLayerVersion();
-  /* The request a link named: shown even when its card was taken off the list. */
-  const [linked, setLinked] = useState<string | null>(focus?.reviewId ?? null);
   /* The status line stands above the list, so a list left scrolled down hides it. */
   useEffect(() => {
     if (feedback) listRef.current?.scrollTo?.({ top: 0 });
@@ -103,7 +95,6 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
     setSeenFocus(focus.nonce);
     if (focus.reviewId) {
       setPicked(focus.reviewId);
-      setLinked(focus.reviewId);
       setCollapsed(false);
     }
   }
@@ -113,7 +104,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   const decisions = newestDecisionsFirst(read.decisions ?? []);
   const rows = [
     ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, decision })),
-    ...(read.secretRequests ?? []).filter(secret => secret.id === linked || !secretRequestHidden(secret)).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
+    ...(read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
   ].sort((a, b) => b.at - a.at);
   const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows.find(row => "decision" in row) ?? null;
   if (expanded && expanded.id !== held) setHeld(expanded.id);
@@ -159,26 +150,18 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   let body: ReactNode;
   if (!read.loaded) {
     body = <p role="status" data-decision-list-state={read.failed ? "failed" : "loading"} className="m-0 px-1 py-2 text-body text-muted">{t(read.failed ? "decisions.failed" : "decisions.loading")}</p>;
-  } else if (!rows.length && !tail?.count) {
+  } else if (!rows.length) {
     body = <p data-decision-list-empty="" className="m-0 px-1 py-2 text-body text-muted">{t("decisions.empty")}</p>;
   } else {
     body = rows.map(row => {
       if ("secret" in row) {
         const { secret } = row;
         const reason = t("secretRequest.titleFor", { target: secret.purpose.split(/\r?\n/, 1)[0] ?? "" });
-        const dismiss = () => {
-          setLinked(null);
-          if (picked === row.id) setPicked(null);
-          waits.dismiss({ kind: "secret-request", requestId: row.id }, secretRequestTitle(t, secret));
-        };
         return row.id === expanded?.id
-          ? <div key={row.id} className="flex shrink-0 flex-col gap-1">
-            <SecretRequestCard request={secret} onCollapse={() => collapse(row.id)}
-              onUpdate={(answer, status) => { read.updateSecrets(secret, answer); if (status) setFeedback(status); }} />
-            <div className="flex"><DismissButton name={reason} onDismiss={dismiss} touch={touch} /></div>
-          </div>
+          ? <SecretRequestCard key={row.id} request={secret} onCollapse={() => collapse(row.id)}
+            onUpdate={(answer, status) => { read.updateSecrets(secret, answer); if (status) setFeedback(status); }} />
           : <WaitCard key={row.id} toggleId={row.id} reason={reason} clip where={origin ? origin.projectName(secret.project) : null}
-            open={false} onToggle={() => open(row.id)} onDismiss={dismiss} touch={touch} />;
+            open={false} onToggle={() => open(row.id)} />;
       }
       const { decision } = row;
       return decision.id === expanded?.id
@@ -204,22 +187,17 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
      grows to its rows and the sheet's body or the screen scrolls; contained there, a finger on a card moves
      nothing, so the drag passes through to that scroller. */
   return (
-    <>
     <div
       ref={listRef}
       role="region"
       aria-label={t("decisions.listAria")}
-      data-decision-list={rows.length + (tail?.count ?? 0)}
+      data-decision-list={rows.length}
       data-decision-expanded={expandedId ?? ""}
       className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}
     >
       {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
-      {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
-      {tail?.count ? tail.node(waits.dismiss) : null}
     </div>
-    {waits.line}
-    </>
   );
 }
 

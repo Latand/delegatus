@@ -1,4 +1,3 @@
-import { dismissedSecretRequests } from "@/lib/attention/dismissals";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { secretRequestRecords } from "./store";
@@ -18,25 +17,22 @@ function active(rows: readonly SecretRequestRecord[], now: number) {
   return open.filter(row => row.state === "writing" || row.expiresAt > now);
 }
 
-function identity(row: SecretRequestRecord, project: string, dismissed: (id: string) => boolean) {
-  return { id: row.id, project, createdAt: row.createdAt, expiresAt: row.expiresAt, ...(dismissed(row.id) ? { dismissed: true as const } : {}) };
+function identity(row: SecretRequestRecord, project: string) {
+  return { id: row.id, project, createdAt: row.createdAt, expiresAt: row.expiresAt };
 }
 
-function notice(row: SecretRequestRecord, project: string, dismissed: (id: string) => boolean): SecretRequestNotice {
+function notice(row: SecretRequestRecord, project: string): SecretRequestNotice {
   const { destination } = row;
-  return { ...identity(row, project, dismissed), target: secretTarget(destination.path, destination.kind === "env" ? destination.key : undefined) };
+  return { ...identity(row, project), target: secretTarget(destination.path, destination.kind === "env" ? destination.key : undefined) };
 }
 
-/** The board needs only the project, count, link target and the name of what it
-    writes to. One whose card was dismissed is marked, and the surfaces leave it
-    out, so an Undo shows it again before the next poll. */
+/** The board needs only the project, count, link target and the name of what it writes to. */
 export async function secretRequestNotices(now = Date.now()): Promise<SecretRequestNotice[]> {
   const rows = await secretRequestRecords();
   const open = active(rows, now);
   if (!open.length) return [];
   const canonical = projectAliasResolver();
-  const dismissed = dismissedSecretRequests();
-  return open.map(row => notice(row, canonical(row.project), dismissed));
+  return open.map(row => notice(row, canonical(row.project)));
 }
 
 export async function operatorSecretRequests(project: string, now = Date.now()): Promise<SecretRequestView[]> {
@@ -54,7 +50,6 @@ export async function operatorSecretRequests(project: string, now = Date.now()):
   const taskIds = new Set(open.flatMap(row => row?.taskId ? [row.taskId] : []));
   const tasks = new Map((taskIds.size ? loadTasksByIds(taskIds) : [])
     .filter(task => canonical(task.project) === key).map(task => [task.id, task.text.split(/\r?\n/, 1)[0]?.slice(0, 120) ?? ""]));
-  const dismissed = open.length ? dismissedSecretRequests() : () => false;
   return open.flatMap((row): SecretRequestView[] => {
     if (!row || (row.state !== "pending" && row.state !== "writing") || (row.state === "pending" && row.expiresAt <= now)) return [];
     const { requester, destination } = row;
@@ -67,7 +62,7 @@ export async function operatorSecretRequests(project: string, now = Date.now()):
         ? { id: candidate.id, at: candidate.enteredAt } : last;
     }, undefined);
     return [{
-      ...identity(row, key, dismissed), state: row.state, purpose: row.purpose, format: row.format, minLength: row.minLength,
+      ...identity(row, key), state: row.state, purpose: row.purpose, format: row.format, minLength: row.minLength,
       requester: {
         title: requester.title, role: requester.role, engine: requester.engine,
         ...(requester.model ? { model: requester.model } : {}),
