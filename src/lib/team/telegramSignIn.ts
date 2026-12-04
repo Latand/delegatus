@@ -354,7 +354,7 @@ export function confirmTelegram(store: TeamStore, challenge: Challenge, codeInpu
         return { state: "taken" };
       }
       const linkedAt = new Date(nowMs).toISOString();
-      store.invalidateTelegramSignIns(member.id, linkedAt);
+      store.invalidateTelegramLinkProof(member.id, linkedAt);
       store.updateMember({ ...member, telegram: { userId: telegramUserId, username, firstName, linkedAt } });
       fresh.result = { kind: "telegram", telegramUserId, firstName, username, memberId: member.id };
       store.updateChallenge(fresh);
@@ -475,7 +475,7 @@ export function unlinkTelegram(store: TeamStore, member: Member, nowMs = Date.no
     const current = store.member(member.id) ?? member;
     if (!current.telegram) return current;
     const next = { ...current, telegram: null };
-    store.invalidateTelegramSignIns(current.id, new Date(nowMs).toISOString());
+    store.invalidateTelegramLinkProof(current.id, new Date(nowMs).toISOString());
     store.updateMember(next);
     appendTeamEvent(store, { actor: { kind: "member", memberId: current.id }, action: "telegram.unlinked", subject: { kind: "member", id: current.id, title: current.name } }, nowMs);
     return next;

@@ -157,9 +157,7 @@ test.each([
   expect(service.fileConfirmation(view.id)).toMatchObject({ id: view.id, state: "pending" });
 });
 
-/* A session records its sign-in method and no Telegram id, so the rule is the owner's account as linked now:
-   a Telegram session minted while the owner was linked to another account confirms once the owner links the paired one. */
-test("a Telegram session minted while linked to another account confirms after the owner relinks the paired account", async () => {
+test("Telegram file confirmation requires a sign-in for the paired account after relink", async () => {
   const { view } = await pending();
   const decision = { id: view.id, digest: view.digest, approve: true };
   linkOwner("700002");
@@ -171,9 +169,14 @@ test("a Telegram session minted while linked to another account confirms after t
   expect(transport.callsOf("sendDocument")).toHaveLength(0);
 
   linkOwner(OWNER);
-  expect((await GET(request("GET", undefined, headers, view.id))).status).toBe(200);
+  const stale = await GET(request("GET", undefined, headers, view.id));
+  expect({ status: stale.status, body: await stale.json() }).toEqual({ status: 401, body: { code: "OPERATOR_REQUIRED", missing: "telegram_session" } });
+  expect((await POST(request("POST", decision, headers))).status).toBe(401);
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+  const fresh = { cookie: `${MEMBER_COOKIE}=${mint("telegram")}` };
+  expect((await GET(request("GET", undefined, fresh, view.id))).status).toBe(200);
   transport.script("sendDocument", ok({ message_id: 100, date: 1 }));
-  expect((await POST(request("POST", decision, headers))).status).toBe(200);
+  expect((await POST(request("POST", decision, fresh))).status).toBe(200);
   expect(transport.callsOf("sendDocument")).toHaveLength(1);
 });
 

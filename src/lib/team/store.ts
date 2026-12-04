@@ -722,11 +722,12 @@ export class TeamStore {
     return this.db.query("UPDATE challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL").run(at, id).changes === 1;
   }
 
-  /** A Telegram link change voids confirmed sign-ins under the previous link. */
-  invalidateTelegramSignIns(memberId: string, at: string): void {
+  /** Clear proof under the previous Telegram link while keeping ordinary sessions live. */
+  invalidateTelegramLinkProof(memberId: string, at: string): void {
     this.db.query(`UPDATE challenges SET consumed_at = ? WHERE kind = 'telegram' AND consumed_at IS NULL AND expires_at > ?
       AND json_extract(result_json, '$.kind') = 'telegram' AND json_extract(result_json, '$.memberId') = ?
       AND json_extract(payload_json, '$.purpose') IS NOT 'link'`).run(at, at, memberId);
+    this.db.query(`UPDATE sessions SET telegram_user_id = NULL WHERE member_id = ? AND telegram_user_id IS NOT NULL`).run(memberId);
   }
 
   /** Consumes every open challenge that would sign someone in as this

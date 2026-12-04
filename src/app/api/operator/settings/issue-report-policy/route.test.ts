@@ -6,7 +6,7 @@ import { NextRequest } from "next/server";
 import { teamGate } from "@/lib/team/gate";
 import { OPERATOR_COOKIE } from "@/lib/agent/operatorSession";
 import { createHash } from "node:crypto";
-import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { MEMBER_COOKIE, mintSession, requestSession } from "@/lib/team/sessions";
 import { completeTelegram, confirmTelegram, handleTelegramStart, startTelegram, telegramState, unlinkTelegram } from "@/lib/team/telegramSignIn";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { destinationRelay } from "@/lib/externalRelay/ownerDestination.fixture";
@@ -133,6 +133,7 @@ test("a team owner also needs independent proof to enable the report policy", as
     setSystemTime(new Date("2026-10-26T12:01:00.000Z"));
     const pairedAccount = Number(relay.owner.id);
     confirmed("link", pairedAccount);
+    const sameClockSession = completeTelegram(store, confirmed("sign-in", pairedAccount), device);
     const replacedLink = confirmed("sign-in", pairedAccount);
     confirmed("link", pairedAccount);
     const unlinked = confirmed("sign-in", pairedAccount);
@@ -148,8 +149,10 @@ test("a team owner also needs independent proof to enable the report policy", as
       expect(telegramState(teamStore(), teamStore().challenge(obsolete.id)!)).toEqual({ state: "expired" });
       expect(() => completeTelegram(teamStore(), obsolete, device)).toThrow("Telegram has not confirmed this sign-in");
     }
-    for (const cookie of [stale.cookie, legacy.value]) {
-      expect((await reportPolicy.PUT(policyRequest(false, { cookie: MEMBER_COOKIE + "=" + cookie }))).status).toBe(403);
+    for (const oldCookie of [stale.cookie, sameClockSession.cookie, legacy.value]) {
+      const request = policyRequest(false, { cookie: MEMBER_COOKIE + "=" + oldCookie });
+      expect(requestSession(request)?.member.id).toBe(owner.id);
+      expect((await reportPolicy.PUT(request)).status).toBe(403);
     }
     expect(await reportPolicy.GET(policyRequest(undefined, pairedOwner)).json()).toMatchObject({ policy: { enabled: true } });
     updateRelayStore(state => ({ ...state, relays: [{ ...relay, targets: relay.targets.map(target => ({ ...target, enabled: false })) }] }));
