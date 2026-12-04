@@ -3,9 +3,16 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+const previousState = process.env.LLV_STATE_DIR;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-memory-launch-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+afterAll(async () => {
+  const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+  await shutdownTaskPageWorker();
+  if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = previousState;
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 const { composeStageInput } = await import("@/lib/pipelines/stageInput");
 const { resolveStageTestGuidance } = await import("@/lib/pipelines/testGuidance");
 const { renderStagePrompt } = await import("@/lib/pipelines/prompts");

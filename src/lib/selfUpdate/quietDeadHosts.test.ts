@@ -31,6 +31,11 @@ const FIVE_MINUTES = 5 * 60_000;
 let directory: string;
 let registry: AgentRegistry;
 let deadProcess: ProcessIdentity;
+const startIdleHost = () => Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
+  stdin: "pipe", stdout: "ignore", stderr: "ignore",
+});
+let idleHost: ReturnType<typeof startIdleHost>;
+let idleIdentity: ProcessIdentity;
 let previousCodexHome: string | undefined;
 
 beforeAll(async () => {
@@ -49,9 +54,16 @@ beforeAll(async () => {
   await child.exited;
   if (!identity) throw new Error("the fixture process left no identity");
   deadProcess = identity;
+  // The runner owns a guardian and may be executing other checks.
+  idleHost = startIdleHost();
+  idleIdentity = captureProcessIdentity(idleHost.pid);
 });
 
-afterAll(() => {
+afterAll(async () => {
+  if (idleHost) {
+    idleHost.stdin.end();
+    await idleHost.exited;
+  }
   setAgentRegistryForTests(null);
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
@@ -130,7 +142,7 @@ const row = (fixture: { conversation: { id: string }; artifactPath: string }, ho
 
 test.each(["dead", "idle", "stalled", "unknown", "ownerless", "live"] as const)("automatic drain counts only verified live turns: %s", async (state) => {
   const now = Date.now();
-  const fixture = state === "dead" ? ended("open") : hosted(state === "idle" ? "settled" : "open", captureProcessIdentity(process.pid)!);
+  const fixture = state === "dead" ? ended("open") : hosted(state === "idle" ? "settled" : "open", idleIdentity);
   if (state === "stalled" || state === "ownerless") {
     const at = new Date(now - 11 * 60_000).toISOString();
     writeFileSync(fixture.artifactPath, readFileSync(fixture.artifactPath, "utf8").trim().split("\n")
@@ -200,7 +212,7 @@ test.each(["codex", "claude", "child"] as const)("automatic drain protects a ver
 test.each((["reference", "handle", "journal"] as const).flatMap(source =>
   (["idle", "unknown", "missing"] as const).map(tail => ({ source, tail }))))(
 "automatic drain bounds a silent $source claim over the prior $tail tail and protects its replacement", async ({ source, tail }) => {
-  const identity = captureProcessIdentity(process.pid)!;
+  const identity = idleIdentity;
   const fixture = hosted("settled", identity);
   const completedTranscript = readFileSync(fixture.artifactPath, "utf8");
   if (tail === "unknown") writeFileSync(fixture.artifactPath, JSON.stringify({ timestamp: new Date().toISOString(), type: "session_meta", payload: { id: fixture.key.sessionId, cwd: directory } }) + "\n");
@@ -237,7 +249,7 @@ test.each((["reference", "handle", "journal"] as const).flatMap(source =>
 });
 
 test("a stale active reference still releases a truly stalled open turn", async () => {
-  const fixture = hosted("open", captureProcessIdentity(process.pid)!);
+  const fixture = hosted("open", idleIdentity);
   const entry = registry.readOnlySnapshot().entries[`codex:${fixture.key.sessionId}`]!;
   registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, activeTurnRef: "stalled-turn" } });
   const now = Date.now(), at = new Date(now - 11 * 60_000).toISOString();
@@ -247,7 +259,7 @@ test("a stale active reference still releases a truly stalled open turn", async 
 });
 
 test("a silent journal claim uses its retained acceptance time on a cold probe", async () => {
-  const fixture = hosted("settled", captureProcessIdentity(process.pid)!);
+  const fixture = hosted("settled", idleIdentity);
   const now = Date.now(), acceptedAt = now - 11 * 60_000;
   const session = { ...row(fixture, "hosted"), sessionKey: fixture.key, writerClaim: "structured-host:fixture:0",
     writerStatus: { sessionKey: fixture.key, writerClaim: "structured-host:fixture:0", host: "hosted", turn: "running", activeTurnId: "silent-turn" } };

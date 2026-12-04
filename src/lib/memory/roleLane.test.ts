@@ -11,7 +11,9 @@ import type { FileEntry } from "@/lib/types";
    defect, its fixer is asked for a lesson and leaves an abstract rule, a fresh
    builder of the same project starts with that rule, reviewers get nothing,
    and the installation's kill switch stops both writing and injection. */
-process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-memory-lane-"));
+const previousState = process.env.LLV_STATE_DIR;
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-role-memory-lane-"));
+process.env.LLV_STATE_DIR = sandbox;
 const { createPipelineFromRequest, reportStageCompletion, tickPipelines } = await import("@/lib/pipelines/engine");
 const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
 const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
@@ -22,7 +24,13 @@ type PipelinePorts = import("@/lib/pipelines/engine").PipelinePorts;
 type SpawnInput = Parameters<PipelinePorts["spawnAgent"]>[0];
 
 registerPipelineTick(async () => {});
-afterAll(() => fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true }));
+afterAll(async () => {
+  const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+  await shutdownTaskPageWorker();
+  if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = previousState;
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 
 const HEAD = "48c739bbcc87b3244aee7fb0e2d1b3f8e312548f";
 const PROJECT = "role-memory-trial";

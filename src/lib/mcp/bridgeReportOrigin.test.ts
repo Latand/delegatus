@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,7 +25,8 @@ beforeEach(() => {
   sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-bridge-origin-"));
   process.env.LLV_STATE_DIR = sandbox;
 });
-afterEach(() => {
+afterEach(async () => {
+  await shutdownTaskPageWorker();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
   fs.rmSync(sandbox, { recursive: true, force: true });

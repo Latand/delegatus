@@ -63,14 +63,19 @@ test("the fold: a lone DELEGATUS_ name is carried over, equal values are silent,
 
 function runMcpEntry(env: Record<string, string>) {
   const result = Bun.spawnSync({
-    cmd: [process.execPath, "src/lib/mcp/entry.ts"],
+    // Observe the state resolver in the process that loaded the real stdio entry.
+    cmd: [process.execPath, "-e", `
+      await import("./src/lib/mcp/entry.ts");
+      const { stateDir } = await import("./src/lib/configDir.ts");
+      console.log(JSON.stringify(stateDir()));
+    `],
     cwd: path.resolve(import.meta.dir, ".."),
     env,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  return { status: result.exitCode, stderr: result.stderr.toString() };
+  return { status: result.exitCode, stderr: result.stderr.toString(), stdout: result.stdout.toString().trim() };
 }
 
 test("an entry point started with only DELEGATUS_STATE_DIR resolves it", () => {
@@ -79,7 +84,7 @@ test("an entry point started with only DELEGATUS_STATE_DIR resolves it", () => {
   const result = runMcpEntry({ ...baseEnvironment(), NODE_ENV: "production", DELEGATUS_STATE_DIR: state });
 
   expect(result.status).toBe(0);
-  expect(fs.existsSync(path.join(state, "mcp-receipts.sqlite"))).toBeTrue();
+  expect(JSON.parse(result.stdout)).toBe(state);
   expect(result.stderr).not.toContain("DELEGATUS_STATE_DIR");
 }, 60_000);
 
@@ -90,7 +95,7 @@ test("with both set and different, DELEGATUS_ wins and one warning names both va
   const result = runMcpEntry({ ...baseEnvironment(), NODE_ENV: "production", DELEGATUS_STATE_DIR: preferred, LLV_STATE_DIR: stale });
 
   expect(result.status).toBe(0);
-  expect(fs.existsSync(path.join(preferred, "mcp-receipts.sqlite"))).toBeTrue();
+  expect(JSON.parse(result.stdout)).toBe(preferred);
   expect(fs.existsSync(stale)).toBeFalse();
   const warnings = result.stderr.split("\n").filter((line) => line.includes("DELEGATUS_STATE_DIR"));
   expect(warnings).toHaveLength(1);

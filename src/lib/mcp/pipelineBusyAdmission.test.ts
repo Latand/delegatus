@@ -8,26 +8,34 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
  * lease, held by another mutation — and the assertions are about what the
  * registry holds afterwards, never about the wording of the refusal.
  */
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, spyOn, test } from "bun:test";
 
-import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
+const previousPublicCodexHome = process.env.DELEGATUS_CODEX_HOME;
 const previousCodexHome = process.env.LLV_CODEX_HOME;
 const previousLockWait = process.env.LLV_PIPELINE_LOCK_WAIT_MS;
-const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-busy-mcp-"));
+const previousCapability = process.env.LLV_SPAWN_CAPABILITY;
+const sandbox = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "llv-pipeline-busy-mcp-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 process.env.LLV_CODEX_HOME = path.join(sandbox, "codex");
+process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME;
 fs.mkdirSync(path.join(process.env.LLV_CODEX_HOME, "sessions"), { recursive: true });
+const repoDir = path.join(sandbox, "repo");
+const remoteDir = path.join(sandbox, "origin.git");
+execFileSync("git", ["init", "--bare", "--template=", "--initial-branch=main", remoteDir]);
+execFileSync("git", ["init", "--template=", "--initial-branch=main", repoDir]);
+execFileSync("git", ["-C", repoDir, "remote", "add", "origin", remoteDir]);
 
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
-const busyProject = (await import("@/lib/scanner/describe")).projectForCwd(process.cwd())!;
+const busyProject = (await import("@/lib/scanner/describe")).projectForCwd(repoDir)!;
 const { agentRegistry } = await import("@/lib/agent/registry");
 const pipelineStore = await import("@/lib/pipelines/store");
 const { loadPipelines, withPipelineMutation } = pipelineStore;
@@ -36,14 +44,20 @@ const { tickPipelinesController } = await import("@/lib/pipelines/controllerPass
 const { publishHotStateAuthority } = await import("@/lib/state/hotStateAuthority");
 const { isoNow } = await import("@/lib/tasks/helpers");
 const { mutateTasks } = await import("@/lib/tasks/store");
-const { projectForCwd } = await import("@/lib/scanner/describe");
 const { FileTransactionBusyError } = await import("@/lib/state/fileTransaction");
-const { productionDomainDependencies, viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
+const { viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
 const { SqliteMcpReceiptStore, createMcpToolService } = await import("./server");
+const receiptsPath = path.join(sandbox, "mcp-receipts.sqlite");
+const receipts = new SqliteMcpReceiptStore(receiptsPath);
 
 afterAll(() => {
+  receipts.close();
+  if (previousCapability === undefined) delete process.env.LLV_SPAWN_CAPABILITY;
+  else process.env.LLV_SPAWN_CAPABILITY = previousCapability;
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = previousStateDir;
+  if (previousPublicCodexHome === undefined) delete process.env.DELEGATUS_CODEX_HOME;
+  else process.env.DELEGATUS_CODEX_HOME = previousPublicCodexHome;
   if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME;
   else process.env.LLV_CODEX_HOME = previousCodexHome;
   if (previousLockWait === undefined) delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
@@ -51,11 +65,11 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function seedCaller(): { conversationId: ViewerConversationId; path: string } {
+function seedCaller() {
   const store = agentRegistry();
   const begun = beginLegacySpawnFixture(store, {
     engine: "codex",
-    cwd: process.cwd(),
+    cwd: repoDir,
     role: "builder",
     origin: { kind: "operator" },
   });
@@ -66,8 +80,8 @@ function seedCaller(): { conversationId: ViewerConversationId; path: string } {
   const settled = store.settleSpawn(begun.receipt.launchId, {
     key: { engine: "codex", sessionId },
     artifactPath,
-    cwd: process.cwd(),
-    accountId: "terra",
+    cwd: repoDir,
+    accountId: "default",
     status: "live",
     host: null,
     claimEpoch: 0,
@@ -75,18 +89,14 @@ function seedCaller(): { conversationId: ViewerConversationId; path: string } {
     pendingAction: null,
   });
   if (settled.kind !== "settled") throw new Error(`settlement conflict: ${settled.code}`);
-  return { conversationId: settled.conversation.id, path: artifactPath };
+  return { path: artifactPath, capability: store.rotateSpawnCapabilityForReceipt(begun.receipt.launchId) };
 }
 
 const caller = seedCaller();
+process.env.LLV_SPAWN_CAPABILITY = caller.capability;
 beginOrchestratorSeatIntent({ project: busyProject, mandate: "own the board", clientRequestId: "pipeline-busy-seat", mode: "existing", conversationId: "conversation_pipeline_busy_seat" });
 completeOrchestratorSeatIntent({ project: busyProject, clientRequestId: "pipeline-busy-seat", conversationId: "conversation_pipeline_busy_seat", path: null });
-const receiptsPath = path.join(sandbox, "mcp-receipts.sqlite");
-const receipts = new SqliteMcpReceiptStore(receiptsPath);
-const recovery = viewerMcpRecoverableTools({ ...productionDomainDependencies,
-  registrySnapshot: () => agentRegistry().readOnlySnapshot(),
-  attentionAuthority: () => ({ kind: "worker", role: "builder", conversationId: caller.conversationId }),
-});
+const recovery = viewerMcpRecoverableTools();
 const service = createMcpToolService(
   viewerMcpBindings(),
   receipts,
@@ -99,7 +109,7 @@ function createArgs(clientRequestId: string, task: string): Record<string, unkno
     clientRequestId,
     task,
     spec: task,
-    repoDir: process.cwd(),
+    repoDir,
     src: caller.path,
     autoStart: false,
     stages: [],
@@ -117,31 +127,35 @@ test("original-key recovery reconstructs a creation committed before its MCP rec
     if (args[0] === "create_pipeline:creation-recovery") throw new Error("simulated receipt interruption");
     return originalSettle(...args);
   });
-  try { expect((await service.callTool("create_pipeline", request)).ok).toBe(true); }
+  try { expect(await service.callTool("create_pipeline", request)).toMatchObject({ ok: true }); }
   finally { failSettlement.mockRestore(); }
   const originalIds = pipelinesNamed("recover committed creation");
   expect(originalIds).toHaveLength(1);
   expect(receipts.lookup("create_pipeline:creation-recovery")?.stage).toBe("dispatching");
-  const restarted = createMcpToolService(viewerMcpBindings(), new SqliteMcpReceiptStore(receiptsPath), undefined, { recovery });
-  const replay = await restarted.callTool("create_pipeline", { ...request, recoveryOnly: true });
-  expect(replay).toMatchObject({ ok: true, replayed: true, outcome: "settled", pipelineId: originalIds[0] });
-  expect(pipelinesNamed("recover committed creation")).toEqual(originalIds);
-  expect(await restarted.callTool("create_pipeline", { ...request, task: "different request" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+  const reopened = new SqliteMcpReceiptStore(receiptsPath);
+  try {
+    const restarted = createMcpToolService(viewerMcpBindings(), reopened, undefined, { recovery });
+    const replay = await restarted.callTool("create_pipeline", { ...request, recoveryOnly: true });
+    expect(replay).toMatchObject({ ok: true, replayed: true, outcome: "settled", pipelineId: originalIds[0] });
+    expect(pipelinesNamed("recover committed creation")).toEqual(originalIds);
+    expect(await restarted.callTool("create_pipeline", { ...request, task: "different request" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+  } finally {
+    reopened.close();
+  }
 });
 
 /** Hold the pipeline registry lease until the returned release is called. */
 async function holdRegistryLease(): Promise<() => Promise<void>> {
-  let release = (): void => {};
-  let acquired = (): void => {};
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const ready = new Promise<void>((resolve) => { acquired = resolve; });
+  const held = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
   const holder = withPipelineMutation(async () => {
-    acquired();
-    await held;
+    ready.resolve();
+    await held.promise;
   });
-  await ready;
+  void holder.catch(ready.reject);
+  await ready.promise;
   return async () => {
-    release();
+    held.resolve();
     await holder;
   };
 }
@@ -152,8 +166,8 @@ test("two creates racing on the registry lock both succeed under their own ids",
     service.callTool("create_pipeline", { ...createArgs(`race-b-${crypto.randomUUID()}`, "busy race b"), delivery: { branch: "refs/heads/shared-review-target" } }),
   ]);
 
-  expect(first.ok).toBe(true);
-  expect(second.ok).toBe(true);
+  expect(first).toMatchObject({ ok: true });
+  expect(second).toMatchObject({ ok: true });
   expect(pipelinesNamed("busy race a")).toHaveLength(1);
   expect(pipelinesNamed("busy race b")).toHaveLength(1);
   const records = loadPipelines().filter((pipeline) => pipeline.delivery?.target.branch === "refs/heads/shared-review-target");
@@ -171,13 +185,15 @@ test("a create that meets a held lease is queued under its id and stored exactly
   const clientRequestId = `busy-then-retry-${crypto.randomUUID()}`;
   const task = "busy refusal is queued";
 
-  const queued = await service.callTool("create_pipeline", createArgs(clientRequestId, task));
-  expect(queued).toMatchObject({ ok: true, replayed: false, queued: true });
-  const pipelineId = queued.ok ? String(queued.pipelineId) : "";
-  /* Nothing is stored while the lease is held. */
-  expect(pipelinesNamed(task)).toEqual([]);
-
-  await releaseLease();
+  let pipelineId: string;
+  try {
+    const queued = await service.callTool("create_pipeline", createArgs(clientRequestId, task));
+    expect(queued).toMatchObject({ ok: true, replayed: false, queued: true });
+    pipelineId = queued.ok ? String(queued.pipelineId) : "";
+    expect(pipelinesNamed(task)).toEqual([]);
+  } finally {
+    await releaseLease();
+  }
   /* A retry under the same id answers the same queued pipeline. */
   const retried = await service.callTool("create_pipeline", createArgs(clientRequestId, task));
   expect(retried).toMatchObject({ ok: true, replayed: true, pipelineId });
@@ -246,7 +262,7 @@ test("a refused create that carries no admission evidence still consumes its id"
      is released. An ordinary rejected request keeps answering from its
      receipt, so nothing about idempotency is loosened by #1766. */
   const clientRequestId = `invalid-${crypto.randomUUID()}`;
-  const invalid = { clientRequestId, task: "", repoDir: process.cwd(), src: caller.path, autoStart: false, stages: [] };
+  const invalid = { clientRequestId, task: "", repoDir, src: caller.path, autoStart: false, stages: [] };
 
   const refused = await service.callTool("create_pipeline", invalid);
   const repeated = await service.callTool("create_pipeline", invalid);
@@ -260,18 +276,15 @@ test("a refused create that carries no admission evidence still consumes its id"
 test("the bounded wait for the lock cannot hang a request", async () => {
   process.env.LLV_PIPELINE_LOCK_WAIT_MS = "300";
   const releaseLease = await holdRegistryLease();
-  const startedAt = Date.now();
-  const answered = await service.callTool("create_pipeline", createArgs(`bounded-${crypto.randomUUID()}`, "bounded wait"));
-  const elapsed = Date.now() - startedAt;
-  await releaseLease();
-
-  /* It waited for the lock rather than refusing on contact (the store gives up
-     only once its own clock has passed the configured wait), and it answered
-     rather than holding the request open: the lease is released only after
-     the answer arrived. */
-  expect(elapsed).toBeGreaterThanOrEqual(300);
-  expect(answered).toMatchObject({ ok: true, queued: true });
-  expect(pipelinesNamed("bounded wait")).toEqual([]);
+  try {
+    const startedAt = Date.now();
+    const answered = await service.callTool("create_pipeline", createArgs(`bounded-${crypto.randomUUID()}`, "bounded wait"));
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(300);
+    expect(answered).toMatchObject({ ok: true, queued: true });
+    expect(pipelinesNamed("bounded wait")).toEqual([]);
+  } finally {
+    await releaseLease();
+  }
   await tickPipelinesController([]);
   expect(pipelinesNamed("bounded wait")).toHaveLength(1);
 });
@@ -288,12 +301,14 @@ test("a pipeline_action refused on the lock keeps its id too", async () => {
   const clientRequestId = `action-close-${crypto.randomUUID()}`;
   const args = { clientRequestId, pipelineId, action: "update-draft", task: "pipeline action after busy, renamed" };
 
-  const refused = await service.callTool("pipeline_action", args);
-  expect(refused.ok).toBe(false);
-  if (!refused.ok) expect(refused.retryable).toBe(true);
-  expect(receipts.lookup(`pipeline_action:${clientRequestId}`)).toBeNull();
-
-  await releaseLease();
+  try {
+    const refused = await service.callTool("pipeline_action", args);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.retryable).toBe(true);
+    expect(receipts.lookup(`pipeline_action:${clientRequestId}`)).toBeNull();
+  } finally {
+    await releaseLease();
+  }
   delete process.env.LLV_PIPELINE_LOCK_WAIT_MS;
   const retried = await service.callTool("pipeline_action", args);
   expect(retried.ok).toBe(true);
@@ -330,7 +345,7 @@ test("a link-task refused on the task lock keeps its id too", async () => {
   const board = await linkService.callTool("create_task", withTaskDue({
     clientRequestId: `link-task-${crypto.randomUUID()}`,
     text: task,
-    project: projectForCwd(process.cwd())!,
+    project: busyProject,
   }));
   expect(board.ok).toBe(true);
   const taskId = board.ok ? board.taskId : null;

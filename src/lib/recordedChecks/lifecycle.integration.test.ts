@@ -109,6 +109,12 @@ async function fixture(queued: boolean, bootRuntime = false, outcomes = [{ name:
   projections.push(credentialFreeSocketFixture());
   const sandbox = createGateSandbox(); roots.push(sandbox); gateSandboxes.add(sandbox);
   const env = withoutInheritedGate(isolatedEnvironment(sandbox, checkEnvironment(process.env)));
+  if (process.platform === "linux") {
+    // The host and its reconnecting clients must reach the same short socket path.
+    const fd = fs.openSync(env.HOME!, "r");
+    projections.push(() => fs.closeSync(fd));
+    env.HOME = `/proc/${process.pid}/fd/${fd}`;
+  }
   env.LLV_CODEX_HOME = env.CODEX_HOME;
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) delete process.env[name]; else process.env[name] = value;

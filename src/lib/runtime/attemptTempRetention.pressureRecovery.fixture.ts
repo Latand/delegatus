@@ -17,7 +17,7 @@ export function mixedPressureRecoveryTests(lowSpace: boolean) {
         const state = path.join(f.root, "state"), scratch = path.join(state, "scratch"); fs.mkdirSync(scratch, { recursive: true });
         process.env.LLV_STATE_DIR = state;
         const store = new AttemptTempStore(), config = path.join(f.root, "fixture.json");
-        const directories: { directory: string; identity: string }[] = [];
+        const directories: { directory: string; identity: string; bytes: number }[] = [];
         const finiteCount = timeoutPrefix === 1 ? 32 : 8, count = timeoutPrefix + finiteCount;
         try {
           savePipelines([finishedLane(f.root, new Date(NOW - 2 * 86400_000).toISOString())]);
@@ -25,8 +25,13 @@ export function mixedPressureRecoveryTests(lowSpace: boolean) {
             const directory = path.join(scratch, `llv-stage-${String(n).padStart(6, "0")}`);
             fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "data"), Buffer.alloc(4096));
             store.register({ directory, pipelineId: "retention-lane", launchId: "retention-launch", retainUntilClose: false, createdAt: NOW - 1000 });
-            store.measure(directory, 12288);
-            const stat = fs.statSync(directory); directories.push({ directory, identity: `${stat.dev}:${stat.ino}` });
+            const stat = fs.statSync(directory);
+            const blocks = fs.readdirSync(directory).reduce(
+              (total, name) => total + fs.lstatSync(path.join(directory, name)).blocks, stat.blocks);
+            const bytes = blocks * 512;
+            expect(bytes).toBeGreaterThan(0);
+            store.measure(directory, bytes);
+            directories.push({ directory, identity: `${stat.dev}:${stat.ino}`, bytes });
           }
           process.env.LLV_TEMP_SWEEP = "on"; process.env.LLV_ATTEMPT_TEMP_CAP_BYTES = lowSpace ? "1000000000" : "0";
           process.env.LLV_PRESSURE_FIXTURE = config;
@@ -48,7 +53,9 @@ export function mixedPressureRecoveryTests(lowSpace: boolean) {
               previousFirst = first;
             }
             removed += report.removed;
-            expect(report.bytes).toBe((count - removed) * 12288);
+            const remaining = directories.filter(row => fs.existsSync(row.directory));
+            expect(remaining).toHaveLength(count - removed);
+            expect(report.bytes).toBe(remaining.reduce((total, row) => total + row.bytes, 0));
             for (const { directory, identity } of directories.slice(0, timeoutPrefix)) {
               const stat = fs.statSync(directory); expect(`${stat.dev}:${stat.ino}`).toBe(identity);
               expect(fs.readFileSync(path.join(directory, "data")).length).toBe(4096);

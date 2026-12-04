@@ -6,15 +6,20 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
-const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-catalog-freshness-"));
+const sandbox = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "llv-catalog-freshness-"));
+const projectDir = path.join(sandbox, "catalog-fixture");
+fs.mkdirSync(projectDir);
 const originalEnv = { ...process.env };
 Object.assign(process.env, {
   LLV_STATE_DIR: path.join(sandbox, "state"),
   LLV_CODEX_HOME: path.join(sandbox, "codex"),
   LLV_CLAUDE_HOME: path.join(sandbox, "claude"),
+  DELEGATUS_CODEX_HOME: path.join(sandbox, "codex"),
+  DELEGATUS_CLAUDE_HOME: path.join(sandbox, "claude"),
   COPILOT_HOME: path.join(sandbox, "copilot"),
   OPENCLAW_STATE_DIR: path.join(sandbox, "openclaw"),
-  TMPDIR: path.join(sandbox, "tmp"),
+  TMPDIR: sandbox,
+  CLAUDE_CODE_TMPDIR: sandbox,
   LLV_FILE_SCANNER_WORKER_DISABLED: "1",
   LLV_FILES_RESPONSE_WORKER_DISABLED: "1",
 });
@@ -28,6 +33,7 @@ const { collectSnapshot } = await import("@/lib/view/collect");
 const { upsertPresence, resetPresenceForTest } = await import("@/lib/view/presenceStore");
 const { replaceConversationCatalog } = await import("./conversationCatalog");
 const { fileCatalogMembership } = await import("./catalogMembership");
+const { projectForCwd } = await import("./describe");
 const { completedGenerationSelection } = await import("@/lib/lifecycle/inventorySelection");
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
@@ -44,7 +50,7 @@ Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.
 
 function writeSession(name: string): string {
   const pathname = path.join(sessions, `${name}.jsonl`);
-  fs.writeFileSync(pathname, JSON.stringify({ type: "session_meta", payload: { cwd: "/repo/catalog-fixture" } }) + "\n");
+  fs.writeFileSync(pathname, JSON.stringify({ type: "session_meta", payload: { cwd: projectDir } }) + "\n");
   return pathname;
 }
 
@@ -79,39 +85,51 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function Catalog() {
+function Catalog({ seat, onSeatVisible }: { seat: string; onSeatVisible: () => void }) {
   const data = useFiles();
-  return <div>{data.files.map(entry => <span key={entry.path}>{entry.path}</span>)}</div>;
+  return <div>{data.files.map(entry => <span key={entry.path}
+    ref={node => { if (node && entry.path === seat) onSeatVisible(); }}>{entry.path}</span>)}</div>;
 }
 
 test("an open live board gets a second launch inside the revision cooldown", async () => {
   const seat = writeSession("seat");
-  let source: EventSourceLike | undefined;
+  const stream = Promise.withResolvers<EventSourceLike>();
+  const seatVisible = Promise.withResolvers<void>();
+  const secondRead = Promise.withResolvers<number>();
   const bus = createRuntimeBus({
     fetch: async () => Response.json({ schemaVersion: 1, snapshotSeq: 100, retentionFloorSeq: 0,
       runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1, sessions: [],
       attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [] }),
-    createEventSource: () => source = { onopen: null, onmessage: null, onerror: null, close() {}, addEventListener() {} },
+    createEventSource: () => {
+      const source: EventSourceLike = { onopen: null, onmessage: null, onerror: null, close() {}, addEventListener() {} };
+      stream.resolve(source);
+      return source;
+    },
     now: () => clock, setTimeout, clearTimeout, setInterval, clearInterval,
   });
   setRuntimeBusForTests(bus);
   bus.start();
-  await Bun.sleep(20);
-  source!.onopen?.(null);
-  globalThis.fetch = ((input, init) => filesGet(new Request(`http://127.0.0.1${input}`, init))) as typeof fetch;
+  const source = await stream.promise;
+  source.onopen?.(null);
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(`http://127.0.0.1${input}`, init);
+    const response = await filesGet(request);
+    if (request.headers.get("x-llv-files-revision") === "2") secondRead.resolve(response.status);
+    return response;
+  }) as typeof fetch;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  const revision = (value: number) => source!.onmessage?.({ data: JSON.stringify({ schemaVersion: 1,
+  const revision = (value: number) => source.onmessage?.({ data: JSON.stringify({ schemaVersion: 1,
     seq: 100 + value, eventId: `revision-${value}`, scope: { type: "system", id: "files" },
     kind: "files.revision", payload: { filesRevision: value } }) });
   try {
-    flushSync(() => root.render(<Catalog />));
-    await Bun.sleep(150);
+    flushSync(() => root.render(<Catalog seat={seat} onSeatVisible={seatVisible.resolve} />));
+    await seatVisible.promise;
     expect(host.textContent).toContain(seat);
     clock += 10_000;
     revision(2);
-    await Bun.sleep(650);
+    expect([200, 304]).toContain(await secondRead.promise);
     await currentFileScan();
     const newAgent = writeSession("new-agent");
     clock += 10_000;
@@ -132,7 +150,7 @@ test("MCP completed catalog and scanner stamp advance on a new transcript", asyn
   const seat = writeSession("mcp-seat");
   const presence = (paths: string[]) => upsertPresence({ schemaVersion: 1, viewSessionId: "catalog-tab",
     deviceId: "desktop", device: { kind: "desktop", browser: "chrome" }, visibility: "visible",
-    sequence: paths.length, inputSequence: paths.length, project: "catalog-fixture", mode: "scheme",
+    sequence: paths.length, inputSequence: paths.length, project: projectForCwd(projectDir)!, mode: "scheme",
     viewport: { width: 100, height: 100, dpr: 1 }, camera: null, focusedPath: seat,
     selectedPaths: [], visiblePaths: paths, board: { renderedRevision: 1, durableRevision: 1, sync: "current" } });
   presence([seat]);

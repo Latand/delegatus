@@ -225,9 +225,24 @@ test("an unknown or hostile id is not an account", async () => {
 });
 
 test("the engine's active account answers through the live path, stamped with its id", async () => {
-  const payload = await readAccountBurndown("claude", "default");
-  expect(payload?.claudeAccountId).toBe("default");
-  expect(payload?.claude).not.toBeNull();
+  const claude = await import("@/lib/agent/claudeHeadless");
+  const { managedCodexRuntime } = await import("@/lib/accounts/codexRuntime");
+  const cli = spyOn(claude, "runHeadlessClaudeOnce").mockResolvedValue({ status: "done", records: [
+    { type: "assistant", usage_report: { rate_limits: { limits: [
+      { kind: "weekly_all", group: "weekly", percent: 42, resets_at: new Date((NOW + WEEK) * 1000).toISOString() },
+    ] } } },
+    { type: "result", subtype: "success", is_error: false, local_command: "usage", num_turns: 0 },
+  ] });
+  const codex = spyOn(managedCodexRuntime(), "readRateLimits").mockResolvedValue({ primary: null, secondary: null, planType: null });
+  try {
+    const payload = await readAccountBurndown("claude", "default");
+    expect(cli).toHaveBeenCalledTimes(1);
+    expect(payload?.claudeAccountId).toBe("default");
+    expect(payload?.claude?.weekly.lastReading?.remaining).toBe(58);
+  } finally {
+    cli.mockRestore();
+    codex.mockRestore();
+  }
 });
 
 const get = (query: string) => historyRoute.GET(new Request(`http://127.0.0.1/api/limits/history${query}`));

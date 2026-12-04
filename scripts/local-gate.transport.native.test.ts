@@ -1,7 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { seedForgeCommitAccount } from "../src/test-helpers/forgeCommitAccount";
 import { createPublicationFixtures } from "./publicationHook.fixture";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, readPublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
@@ -13,6 +14,7 @@ import { realExec, type ExecPort } from "../src/lib/workflows/provision";
 
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
+beforeAll(() => seedForgeCommitAccount());
 const nativeTest = test.skipIf(process.platform !== "linux" || !["x64", "arm64"].includes(process.arch));
 afterEach(() => { for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 const { fixture, nativeFixture, touchedChecks, httpFixture } = createPublicationFixtures(root, roots);
