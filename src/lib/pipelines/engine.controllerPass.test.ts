@@ -546,6 +546,112 @@ test("an attempt-window read failure yields the only free settlement slot to a r
     }
   }), 20_000);
 
+test.each(["peer in the same pass", "peer in the next pass", "sole waiter"] as const)("a retry timer during a held defer write preserves admission with %s", mode =>
+  withControllerAuditState(async () => {
+    const { h, lane } = await committing();
+    const oldest = settlementWaiter(lane, "slow-defer-oldest", "2026-10-29T08:00:00.000Z");
+    const peer = settlementWaiter(lane, "slow-defer-peer", "2026-10-29T08:00:01.000Z");
+    h.ports.now = () => "2026-10-29T08:01:00.000Z";
+    // Fill the ordinary walk so only the next priority selection can admit
+    // the peer. Keep the real scheduler's four-row budget and ordering.
+    const filler = (mode === "peer in the next pass" ? ["paused-a", "paused-b", "paused-c"] : []).map(id => ({
+      ...structuredClone(lane), id, ...pipelineIdentity(id, lane.task, lane.repoDir),
+      state: "paused" as const, cursor: null, delivery: undefined,
+    }));
+    savePipelines(mode === "sole waiter" ? [oldest] : [oldest, ...filler, peer]);
+    const current = (id: string) => loadPipelines().find(row => row.id === id)!;
+    const exec = h.ports.exec;
+    h.ports.exec = (command, args, cwd, env, options) => {
+      const branch = cwd === peer.worktreeDir ? peer.branch : oldest.branch;
+      if (args[0] === "branch" && args[1] === "--show-current") return { code: 0, stdout: branch + "\n", stderr: "" };
+      if (args[0] === "symbolic-ref") return { code: 0, stdout: `refs/heads/${branch}\n`, stderr: "" };
+      return exec(command, args, cwd, env, options);
+    };
+
+    const held = latch(), deferEntered = latch(), releaseDefer = latch();
+    let deferHeld = false, unreadable = true, wakes = 0;
+    const reads: string[] = [], preferred: string[][] = [], selections: string[][] = [];
+    const originalWindow = SqliteStateCollection.prototype.pipelineAttemptWindow;
+    const window = spyOn(SqliteStateCollection.prototype, "pipelineAttemptWindow").mockImplementation(function (this: SqliteStateCollection<unknown>, id, after, limit) {
+      if (id === oldest.id || id === peer.id) reads.push(id);
+      if (id === oldest.id && unreadable) throw new PipelineStoreError("attempt window temporarily unreadable");
+      return originalWindow.call(this, id, after, limit);
+    });
+    const originalDefer = SqliteStateCollection.prototype.deferPipelineTick;
+    const defer = spyOn(SqliteStateCollection.prototype, "deferPipelineTick").mockImplementation(async function (this: SqliteStateCollection<unknown>, work) {
+      if (work.row_key === oldest.id && !deferHeld) {
+        deferHeld = true;
+        deferEntered.resolve();
+        await releaseDefer.promise;
+      }
+      return originalDefer.call(this, work);
+    });
+    const originalSelect = SqliteStateCollection.prototype.pipelineTickWork;
+    const select = spyOn(SqliteStateCollection.prototype, "pipelineTickWork").mockImplementation(function (this: SqliteStateCollection<unknown>, now, excluded, limit, grants) {
+      const work = originalSelect.call(this, now, excluded, limit, grants);
+      preferred.push([...(grants ?? [])]);
+      selections.push(work.map(item => item.row_key));
+      return work;
+    });
+    const retry = holdCapacityReadRetry();
+    const unregister = registerPipelineTick(async () => { wakes++; });
+    const pass = async () => {
+      await tickPipelinesController([], h.ports);
+      await Promise.all([oldest.id, peer.id].map(id => waitForPipelineControllerJob(id, "settlement")));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    let firstPass: Promise<void> | undefined;
+    try {
+      for (let i = 0; i < 3; i++)
+        expect(startPipelineControllerJob(`slow-defer-slot-${i}`, () => held.promise, async () => "held")).toBe(true);
+      firstPass = pass();
+      await until(deferEntered.promise);
+      expect(preferred).toEqual([[oldest.id]]);
+      expect(selections[0]).toEqual([oldest.id, ...filler.map(row => row.id), ...(mode === "peer in the same pass" ? [peer.id] : [])]);
+      expect(reads).toEqual([oldest.id]);
+
+      const beforeTimer = wakes;
+      retry.fire();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wakes).toBe(beforeTimer + 1);
+      expect(reads).toEqual([oldest.id]);
+      releaseDefer.resolve();
+      await firstPass;
+      expect(current(oldest.id)).toMatchObject({ stateDetail: oldest.stateDetail, cursor: oldest.cursor! });
+
+      if (mode !== "sole waiter") {
+        if (mode === "peer in the next pass") {
+          await pass();
+          expect(preferred[1]).toEqual([peer.id]);
+        }
+        expect(reads).toEqual([oldest.id, peer.id]);
+        expect(current(peer.id).runs[0]!.attempts[0]!.state).toBe("passed");
+        expect(current(oldest.id)).toMatchObject({ stateDetail: oldest.stateDetail, cursor: oldest.cursor! });
+      } else {
+        unreadable = false;
+        const beforeTurn = wakes;
+        await pass();
+        if (preferred[1]?.length === 0) {
+          expect(wakes).toBe(beforeTurn + 1);
+          await pass();
+        }
+        expect(reads).toEqual([oldest.id, oldest.id]);
+        expect(current(oldest.id).runs[0]!.attempts[0]!.state).toBe("passed");
+      }
+    } finally {
+      releaseDefer.resolve();
+      try { await firstPass; }
+      finally {
+        unregister();
+        retry.dispose();
+        select.mockRestore(); defer.mockRestore(); window.mockRestore();
+        for (const id of [oldest.id, peer.id]) forgetControllerCapacityWait(id, "settlement");
+        held.resolve();
+        await settlePipelineControllerJobs();
+      }
+    }
+  }), 20_000);
+
 test("a sole settlement waiter commits once after its initial job version read fails", () =>
   withControllerAuditState(async () => {
     const { h, lane } = await committing();

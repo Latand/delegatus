@@ -38,11 +38,15 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
     const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    grants = await takeControllerCapacityGrants(excluded);
+    const capacityReadTurn: { finish?: () => void } = {};
+    grants = await takeControllerCapacityGrants(excluded, capacityReadTurn);
     const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now,
       [...excluded, ...deferredControllerCapacityLanes()], slot ? 3 : 4, grants.map(grant => grant.id)));
     selectedWork = true;
-    if (!slot && !work.length) return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
+    if (!slot && !work.length) {
+      capacityReadTurn.finish?.();
+      return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
+    }
     let changed = jobChanged || admitted.length > 0;
     const ports = suppliedPorts ?? defaultPipelinePorts();
     if (slot) {
@@ -116,7 +120,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           if (failedGrant) {
             // Keep the queued origin and let the next eligible lane use the grant's slots.
             preflightGrant = undefined;
-            retryControllerCapacityRead(item.row_key);
+            failedGrant.deferRead();
             failedGrant.release();
           }
           if (error instanceof InterruptionJournalBusyError) {
@@ -134,9 +138,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
       await yieldToRuntime();
     }
     const pending = pendingLanes();
-    return { changed, pendingWork: pending.length,
-      readyWork: await awaitLeasedOperation("pipelineControllerReady", async () =>
-        await pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]) || Boolean(await selectExcludedProvisioning(now, pending))) };
+    const readyWork = await awaitLeasedOperation("pipelineControllerReady", async () =>
+      await pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]) || Boolean(await selectExcludedProvisioning(now, pending)));
+    capacityReadTurn.finish?.();
+    return { changed, pendingWork: pending.length, readyWork };
   })).catch(error => {
     const snapshotChanged = error instanceof StateSnapshotChangedError;
     // The pass lease can expire before the lane reports its read error.
