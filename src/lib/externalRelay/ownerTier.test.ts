@@ -188,7 +188,7 @@ test("owner transcript controls keep first-line meaning in guest and handed-off 
   expect(ownerAnswer(text, request(), instruction(), [], true)).toMatchObject({ action: "handoff" });
 });
 
-test("runOwnerAgent retains a first-line handoff beside a framed reply for guests and handed-off turns", async () => {
+test("runOwnerAgent retains a first-line handoff and reports an uncertain receipt after recovery", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-handoff-"));
   const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_handoff";
   const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
@@ -207,24 +207,32 @@ test("runOwnerAgent retains a first-line handoff beside a framed reply for guest
     ].map(row => JSON.stringify(row)).join("\n") + "\n");
     const observed = await observeOwnerTurn(turn, sources);
     expect(observed.finalText).toBe("[handoff]\n<relay_reply>\nThe full group reply.\n</relay_reply>");
-    for (const context of ["guest", "handed-off"] as const) {
+    for (const context of ["guest", "handed-off", "recovered"] as const) {
       const relayRequest = request();
       relayRequest.request_id = `first_line_${context}`;
       if (context === "guest") (relayRequest as unknown as { delivery: string }).delivery = "guest";
       const owner = instruction();
-      if (context === "handed-off") {
+      if (context === "recovered") {
+        relayRequest.answer.max_chars = 4000;
+        owner.serviceLanguage = "en";
+      }
+      if (context !== "guest") {
         owner.entry = { id: "fixture_owner", kind: "paired-owner", project: null, label: "Owner", tier: "owner" };
         expect(reserveRun({ requestId: relayRequest.request_id, leaseId: relayRequest.lease_id,
           relayId: "fixture", targetId: relayRequest.target_id, ownerPid: process.pid, ownerIdentity: null,
           childPid: null, childIdentity: null, startedAt, runDir: root, conversationId: id,
           ownerTurn: { clientAttemptId: "fixture_handoff", entry: owner.entry,
-            handoffOutcome: { status: "accepted", project: null, code: null } } }, 1)).toBe("added");
+            ...(context === "handed-off" ? { handoffOutcome: { status: "accepted", project: null, code: null } } : {}) } }, 1)).toBe("added");
       }
       try {
         const run = runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+          ...(context === "recovered" ? { priorHandoffStatus: "uncertain" } : {}),
           ports: { launch: async () => ({ status: 202, body: { conversationId: id } }),
-            observe: async () => await observeOwnerTurn(turn, sources), stop: async () => {}, pollMs: 1 } });
-        expect(await run.done).toMatchObject({ status: "done", answer: { action: "handoff" } });
+            observe: async () => context === "recovered" ? { state: "ended", finalText: null } : await observeOwnerTurn(turn, sources),
+            stop: async () => {}, pollMs: 1 } });
+        const answer = context === "recovered" ? { action: "reply", text: "Delivery to the project seat could not be confirmed.",
+          service: { code: "handoff_uncertain", language: "en" } } : { action: "handoff" };
+        expect(await run.done).toMatchObject({ status: "done", answer });
       } finally { dropRun(relayRequest.request_id); }
     }
   } finally {

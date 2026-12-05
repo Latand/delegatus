@@ -1007,9 +1007,10 @@ export async function runClaimedRequest(
       clientAttemptId: `relay-owner-${requestId}${recovery ? "-retry" : ""}`,
       ...(recovery ? { restartRetries: 1 as const } : {}),
       ...(handoffOnly ? { seatHandoff: true as const } : {}),
-      ...(handoffOnly && request.delivery === "guest" ?
-        { guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false } : {}),
-      ...(recovery?.ownerTurn?.handoffOutcome ? { handoffOutcome: recovery.ownerTurn.handoffOutcome } : {}),
+      ...(handoffOnly && request.delivery === "guest" ? {
+        guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false,
+        ...(recovery?.ownerTurn?.handoffOutcome ? { handoffOutcome: recovery.ownerTurn.handoffOutcome } : {}),
+      } : {}),
       // Chat history can still carry a reserved enrolment code; recovery
       // re-derives the same redacted request the run used.
       rawRequest: redactRequesterCodes(raw), context: instruction, ...(!prototype && instruction.entry?.tier === "owner" ? { delivery: request.owner_delivery } : {}),
@@ -1399,6 +1400,7 @@ export async function runClaimedRequest(
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
+            priorHandoffStatus: recovery?.ownerTurn?.handoffOutcome?.status,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
