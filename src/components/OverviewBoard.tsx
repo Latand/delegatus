@@ -1,7 +1,7 @@
 "use client";
 
 import { Bot, EyeOff } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { reachLineText, useServerReach } from "@/hooks/serverReach";
@@ -79,6 +79,9 @@ interface Props {
   /** A team install's workspaces (docs/design/workspaces.md §13.4): the board
       shows the chosen workspace's projects. Absent, it shows them all. */
   workspace?: WorkspaceRailState;
+  /** A standing alarm that belongs to no one project (Legatus's own recovery):
+      drawn above the board, as every project board draws it. */
+  boardAlarm?: ReactNode;
 }
 
 const NO_TASKS: readonly BoardTask[] = [];
@@ -94,7 +97,7 @@ const NO_FLOWS: Flow[] = [];
  * that used to live here was a second, smaller board beside the real one, and
  * the rail already lists the projects it listed.
  */
-export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {}, pipelines, workflows, archivedProjects, tasks = NO_TASKS, flows = NO_FLOWS, loaded = true, cached = false, placesKnown = loaded, now, needsYouCounts, catalogFailures = 0, onSelectProject, onOpenSearch, mobileShell = null, onOpenConversation, workspace }: Props) {
+export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {}, pipelines, workflows, archivedProjects, tasks = NO_TASKS, flows = NO_FLOWS, loaded = true, cached = false, placesKnown = loaded, now, needsYouCounts, catalogFailures = 0, onSelectProject, onOpenSearch, mobileShell = null, onOpenConversation, workspace, boardAlarm = null }: Props) {
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
   const mobileNav = useMobileNavStore();
@@ -298,6 +301,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
         searchTestId="overview-search"
         renderSheet={renderSheet}
       >
+        {boardAlarm}
         {grid}
       </MobileShell>
     );
@@ -355,6 +359,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
           ) : null}
         </span>
       </div>
+      {boardAlarm}
       {grid}
     </div>
   );

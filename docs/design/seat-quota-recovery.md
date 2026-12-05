@@ -94,7 +94,7 @@ The project board also keeps one Inbox card with the same title and no counts;
 a failed host claim reuses the existing failed revival card with these words.
 Legatus has no board of its own. The owner's `GET /api/legatus` read, which
 every screen already polls, carries Legatus's alarm, and every project board
-draws it in its alert slot on the desktop and the phone. Its Replace moves to
+and the Overview draw it in their alert slot on the desktop and the phone. Its Replace moves to
 Legatus's seat and opens that seat's draft there, for the conversation it was
 pressed for only. The next check reconciles changes to the blocker. A
 replacement epoch has its own alarm state.

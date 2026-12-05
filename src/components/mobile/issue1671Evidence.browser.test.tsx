@@ -8634,7 +8634,7 @@ describe("blocked seat recovery alarm on the phone", () => {
   /*
    * The phone twin of the desktop case in `kanbanBoard.browser.test.tsx`: the
    * alarm on the delegatus seat's card, on Legatus's card and Legatus's alarm on
-   * the delegatus board, at 390 and 560 px, with the same readings, a click on
+   * the delegatus board and on the Overview, at 390 and 560 px, with the same readings, a click on
    * its action read for its visible result, and a check that nothing is
    * written. Frames go to `$LLV_EVIDENCE_DIR/seat-recovery-alarm/phone/`.
    *

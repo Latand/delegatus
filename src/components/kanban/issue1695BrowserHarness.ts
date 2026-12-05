@@ -5799,7 +5799,7 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * A blocked seat recovery in the browser, on the surfaces the operator reads it
  * on, over `needsYouPanel.fixture.tsx?alarm=`: the delegatus project's seat
  * (`project`), Legatus's own screen (`legatus`) and Legatus's alarm on the
- * delegatus project's board (`board`), desktop or phone, both languages and
+ * delegatus project's board (`board`) and on the Overview (`overview`), desktop or phone, both languages and
  * themes. Each frame records the exact visible text, the control labels and
  * sizes, and whether the alarm and its button lie whole on the first screen.
  * Then its action is clicked and the RESULT is read where the operator would
@@ -5820,9 +5820,9 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number };
   const cases: Case[] = [];
-  for (const alarm of alarms) for (const seat of ["project", "legatus", "board"] as const) for (const width of widths)
+  for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
       cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
   for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
@@ -5841,6 +5841,10 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           await page.click('[data-mobile2-open="projects"]');
           await page.click("[data-mobile2-legatus]");
           await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click('[data-mobile2-project="__overview__"]');
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
         } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
         else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
       } else {
@@ -5850,6 +5854,9 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         if (seat === "legatus") {
           await page.click("[data-attention-count]");
           await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click("[data-rail-overview]");
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
         } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
         else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
       }
@@ -5895,7 +5902,13 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
       if (reading.role !== "alert") fail(`role ${reading.role}`);
       if (reading.seatRole !== subject) fail(`the alarm is ${reading.seatRole}'s, wanted ${subject}'s`);
-      if (seat === "board" && reading.onLegatusScreen) fail("the board case is drawn on Legatus's screen, not on the project board");
+      if ((seat === "board" || seat === "overview") && reading.onLegatusScreen) fail(`the ${seat} case is drawn on Legatus's screen, not on the board`);
+      if (seat === "overview") {
+        /* The Overview names itself: the rail's row is current (desktop), or the phone bar's title says so. */
+        const onOverview = await page.evaluate((word) => document.querySelector("[data-rail-overview]")?.getAttribute("aria-current") === "page"
+          || (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes(word), translate(lang, "rail.overview"));
+        if (!onOverview) fail("the overview case is not drawn on the Overview board");
+      }
       if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
       if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
       if (reading.textCut) fail("a text line is cut by the alarm's frame");

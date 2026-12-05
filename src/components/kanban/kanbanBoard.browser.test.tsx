@@ -23468,7 +23468,7 @@ describe("blocked seat recovery alarm on the desktop", () => {
   /*
    * A seat whose recovery is blocked draws one alarm with its action beside it,
    * on the delegatus project's (folded) seat, on Legatus's screen and, for
-   * Legatus's own alarm, on the delegatus project's board, over
+   * Legatus's own alarm, on the delegatus project's board and on the Overview, over
    * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
    * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
    * 10:00 UTC, plus the Ukrainian counts 1 and 5. Each frame is read (exact

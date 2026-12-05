@@ -1896,6 +1896,7 @@ function ViewerApp() {
             mobileShell={mobileShell}
             onOpenConversation={openOverOverview}
             workspace={workspaceState}
+            boardAlarm={boardLegatusAlarm}
           />
         ) : (
           <ProjectDashboard
