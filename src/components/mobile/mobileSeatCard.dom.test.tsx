@@ -1244,6 +1244,9 @@ test("a blocked recovery shows its title and a touch-size Replace button on the 
     await settle(root, view([conversation({}), orchestrator]), 4);
     expect(sheet(host)).not.toBeNull();
     expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+    /* The draft's own header names the seat's state in the alarm's terms, never «live». */
+    const sheetBadge = sheet(host)!.querySelector("[data-mobile2-seat-badge]") as HTMLElement;
+    expect([sheetBadge.getAttribute("data-mobile2-seat-badge"), sheetBadge.textContent]).toEqual(["danger", "не відповідає"]);
     expect(requests.filter((request) => request.method === "POST" && request.url.startsWith("/api/orchestrator/rotate"))).toEqual([]);
     expect(seatPosts()).toEqual([]);
   } finally { setLocale("en"); }

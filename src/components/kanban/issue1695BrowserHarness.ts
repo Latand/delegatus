@@ -5933,6 +5933,9 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
         return {
           draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
+          /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
+          draftWord: (form?.closest('[data-testid="mobile-orchestrator-sheet"], [data-orchestrator-panel]'))
+            ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
           review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
@@ -5946,6 +5949,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
         else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
         if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
       } else {
         const tag = seat === "project" ? "delegatus" : "legatus";
         const total = count ?? 3;
