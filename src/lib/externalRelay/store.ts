@@ -130,6 +130,8 @@ export type RunRecord = {
   /** Durable custody survives a lost lease, cutoff, or Viewer restart. */
   ownerTurn?: { rawRequest?: unknown; context?: import("./profile").OwnerInstruction; restartRetries?: 1; restartPending?: true;
     seatHandoff?: true;
+    /** A guest handoff records admission before dispatch. Older turns have no negative proof. */
+    guestHandoffAttempted?: boolean;
     handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
