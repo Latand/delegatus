@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n/core";
 
-import { parseSeatRecoveryAlarmView, parseSeatUnconfirmedMessages, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
+import { parseSeatRecoveryAlarmView, parseSeatUnconfirmedMessages, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView, type SeatUnconfirmedMessage } from "./seatRecoveryAlarm";
 
 const NOW = Date.parse("2026-12-05T10:00:00.000Z");
 const base: SeatRecoveryAlarmView = {
@@ -97,7 +97,7 @@ describe("the alarm's time", () => {
 });
 
 describe("the review's reading", () => {
-  const row = { operationId: "op_1", admittedAt: "2026-12-05T09:30:00.000Z", sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: true };
+  const row: SeatUnconfirmedMessage = { operationId: "op_1", admittedAt: "2026-12-05T09:30:00.000Z", sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: true };
   test("accepts what the route answers and drops a malformed row without failing the rest", () => {
     expect(parseSeatUnconfirmedMessages({ conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row, { ...row, admittedAt: "never" }, null] })).toEqual({
       conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row],
