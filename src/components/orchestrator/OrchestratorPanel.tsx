@@ -37,6 +37,7 @@ import { seatDraftReadiness, useOrchestratorDraftPrefill, useOrchestratorDraftRe
 import { FailureTime } from "./FailureTime";
 import { IncumbentHeader } from "./IncumbentHeader";
 import { SeatRecoveryAlarm } from "./SeatRecoveryAlarm";
+import { takeSeatReplaceRequest, useSeatReplaceRequest } from "./seatReplaceRequest";
 import { MandateDiff } from "./MandateDiff";
 import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
 import { DeputyTwin, liveSeatDeputy, SeatDeputyChip } from "./SeatDeputyChip";
@@ -524,6 +525,23 @@ export function OrchestratorPanel({
     }
   };
 
+  /* The alarm's Replace: the draft is the seat's own, so a folded seat unfolds
+     first. Folded, the draft would be drawn inside a seat that shows only its
+     header, and the press would have taken the alarm away and shown nothing. */
+  const replaceFromAlarm = (conversationId: string) => {
+    if (collapsed && variant === "seat") onClose();
+    void openRotate(conversationId);
+  };
+  /* «Replace Legatus» pressed on a project board lands here and opens this
+     seat's draft once, for the conversation it was pressed for. */
+  const replaceRequest = useSeatReplaceRequest();
+  const liveConversation = state.kind === "live" && !rotating ? state.conversationId : null;
+  useEffect(() => {
+    if (!replaceRequest || !liveConversation || !takeSeatReplaceRequest(project, liveConversation)) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a Replace pressed on another screen opens this draft once */
+    replaceFromAlarm(liveConversation);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens the draft once
+  }, [replaceRequest, liveConversation, project]);
   /* A press on «Needs you» anywhere opens the Legatus column on its first tab. */
   const needsNonce = useLegatusNeedsRequest();
   const isLegatus = Boolean(legatus);
@@ -728,13 +746,17 @@ export function OrchestratorPanel({
       </header>
       )}
       {legatus && !collapsed ? legatus.belowHeader : null}
-      {/* A blocked recovery stays above everything else, folded or not, with its action beside it. */}
-      {state.kind === "live" && !rotating && status?.recoveryAlarm?.conversationId === state.conversationId ? (
+      {/* A blocked recovery stays above everything else, folded or not, with
+          its action beside it. Folded at the side the seat is a 44 px rail:
+          the alarm waits for the rail to open, and the rail's dot says
+          «not responding» meanwhile. */}
+      {state.kind === "live" && !rotating && state.recoveryAlarm && !(collapsed && variant === "seat" && placement === "side") ? (
         <SeatRecoveryAlarm
-          alarm={status.recoveryAlarm}
+          alarm={state.recoveryAlarm}
+          project={project}
           opening={rotateOpening}
-          onReplace={() => void openRotate(state.conversationId)}
-          onReview={(from) => {
+          onReplace={() => replaceFromAlarm(state.conversationId)}
+          onOpenConversation={(from) => {
             if (windowFile && onOpenWindow) onOpenWindow(windowFile, from, t("composer.placeholderOrchestrator", { project: projectName }));
             else window.location.hash = "c=" + encodeURIComponent(state.conversationId);
           }}
@@ -1372,6 +1394,8 @@ const WARNING_BADGE = "border-warning/45 bg-warning-soft text-warning";
 const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
   "needs-you": { tone: WARNING_BADGE, key: SEAT_BADGE_WORD["needs-you"] },
   working: { tone: "border-success/45 bg-success-soft text-success", key: SEAT_BADGE_WORD.working },
+  /* The recovery alarm stands: the seat has not answered since the time it names. */
+  unresponsive: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.unresponsive },
   /* Hosted and idle. Not green: green is the word for a turn that is running,
      and an agent awaiting input is a state the operator may want to act on. */
   waiting: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.waiting },

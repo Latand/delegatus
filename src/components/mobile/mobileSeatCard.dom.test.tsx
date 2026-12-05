@@ -77,6 +77,7 @@ interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputie
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
 let seatAnswer: SeatAnswer = { seat: null, pending: null, exists: true };
+let unconfirmedAnswer: Record<string, unknown> | null = null;
 let postSeat: (body: Record<string, unknown>) => Promise<Response> = async () =>
   new Response(JSON.stringify({ ok: true, state: "starting" }), { status: 200, headers: { "content-type": "application/json" } });
 const requests: Recorded[] = [];
@@ -94,6 +95,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   requests.push({ url, method, body });
   if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptAnswer(init?.signal);
   if (url.startsWith("/api/orchestrator/seat/status")) return Response.json(incumbentAnswer);
+  if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
   if (url.startsWith("/api/orchestrator/seat") && method === "POST") return postSeat(body);
   if (url.startsWith("/api/orchestrator/seat")) {
     return new Response(JSON.stringify(seatAnswer), { status: 200, headers: { "content-type": "application/json" } });
@@ -1227,6 +1229,9 @@ test("a blocked recovery shows its title and a touch-size Replace button on the 
     const { host, root } = await mount([conversation({}), orchestrator]);
     const alarm = card(host).querySelector('[data-seat-recovery-alarm="replacement-failed"]') as HTMLElement;
     expect(alarm).not.toBeNull();
+    /* The card's own word agrees with the alarm under it. */
+    expect(badge(host)!.getAttribute("data-mobile2-seat-badge")).toBe("danger");
+    expect(badge(host)!.textContent).toBe("не відповідає");
     expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
     expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
       "Новий сеанс не вдалося запустити.",
@@ -1244,23 +1249,36 @@ test("a blocked recovery shows its title and a touch-size Replace button on the 
   } finally { setLocale("en"); }
 });
 
-test("a recovered seat with unconfirmed messages shows the count and a Review button that opens its conversation", async () => {
+test("a recovered seat with unconfirmed messages shows the count, and Review lists those messages on the card", async () => {
   const { setLocale } = await import("@/lib/i18n");
   setLocale("uk");
   try {
     seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
-      kind: "unconfirmed-messages", recovered: true, unconfirmed: 2, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
+      kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
+    unconfirmedAnswer = { conversationId: "conv_orchestrator", seatEpoch: 4, total: 1, unread: 0, rows: [
+      { operationId: "op_only", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Постав shop-web на паузу.", images: 0, settled: false },
+    ] };
     const files = [conversation({}), orchestrator];
     const { host, root } = await mount(files);
     const alarm = card(host).querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]') as HTMLElement;
     expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
-    expect(alarm.querySelector("[data-seat-recovery-line]")!.textContent).toBe("2 повідомлення без підтвердження доставки. Повторно вони не надсилаються.");
+    expect(alarm.querySelector("[data-seat-recovery-line]")!.textContent).toBe("1 повідомлення без підтвердження доставки. Повторно воно не надсилається.");
     expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
     const review = alarm.querySelector('[data-seat-recovery-action="review"]') as HTMLButtonElement;
     expect(review.textContent).toBe("Переглянути повідомлення");
+    expect(review.className).toContain("min-h-11");
     flushSync(() => review.click());
+    await settle(root, view(files), 4);
+    expect(requests.filter((request) => request.url.startsWith("/api/orchestrator/seat/unconfirmed?")).map((request) => request.url))
+      .toEqual(["/api/orchestrator/seat/unconfirmed?project=atlas"]);
+    const rows = [...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+    expect(rows.map((row) => row.getAttribute("data-seat-unconfirmed-row"))).toEqual(["op_only"]);
+    expect(rows[0]!.textContent).toContain("Постав shop-web на паузу.");
+    /* The conversation is one press further, from the review itself. */
+    flushSync(() => (alarm.querySelector("[data-seat-unconfirmed-conversation]") as HTMLButtonElement).click());
     await settle(root, view(files), 2);
     expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/orchestrator.jsonl");
     expect(seatPosts()).toEqual([]);
-  } finally { setLocale("en"); }
+    expect(requests.filter((request) => request.method === "POST" && /\/api\/(orchestrator|send|spawn)/.test(request.url))).toEqual([]);
+  } finally { setLocale("en"); unconfirmedAnswer = null; }
 });

@@ -3,9 +3,10 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import { translate } from "@/lib/i18n/core";
 import { projectTitle } from "@/lib/displayNames";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
-import { seatRecoveryAlarmCardText, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
+import { seatRecoveryAlarmCardText, type SeatRecoveryAlarmView, type SeatUnconfirmedMessage, type SeatUnconfirmedMessagesView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 
+import { redactMonitorText } from "./redact";
 import type { SeatHostRecoveryAlarm } from "./seatHostRecovery";
 import type { SeatTickProjectState } from "./types";
 
@@ -63,6 +64,42 @@ export function seatRecoveryAlarmView(input: SeatRecoveryAlarmInput): SeatRecove
   const retryAt = alarm.reason === "host-claim" && retry?.conversationId === alarm.conversationId && retry.seatEpoch === alarm.seatEpoch
     && (retry.state === "unrevived" || retry.state === "unstable") && retry.retryAt && Date.parse(retry.retryAt) > input.now ? retry.retryAt : null;
   return { ...view, waiting: queued !== null && queued < OPEN_DELIVERY_PAGE ? queued : null, nextAttemptAt: retryAt };
+}
+
+/** The most rows the review list carries, and the characters of each message it quotes. */
+export const UNCONFIRMED_ROWS = 50;
+const UNCONFIRMED_EXCERPT = 280;
+
+/**
+ * The messages behind the alarm's «N messages have no delivery confirmation»,
+ * for its review: each one as it was admitted (when, from whom, its opening
+ * words), read from the delivery owners the count itself is kept from. Only a
+ * standing alarm of the designated seat answers, so a stale or foreign
+ * conversation id reads nothing. A read; nothing here sends, settles or retries.
+ */
+export function seatUnconfirmedMessages(input: SeatRecoveryAlarmInput & {
+  registry: AlarmRegistry & Pick<AgentRegistry, "unconfirmedDeliveryOwners">;
+}): SeatUnconfirmedMessagesView | null {
+  const view = seatRecoveryAlarmView(input);
+  if (!view) return null;
+  const conversationId = view.conversationId as ViewerConversationId;
+  const total = attempt(() => input.registry.incomingDeliveryHealth(conversationId)?.uncertain ?? 0);
+  const owners = input.registry.unconfirmedDeliveryOwners(conversationId);
+  const rows: SeatUnconfirmedMessage[] = owners.slice(-UNCONFIRMED_ROWS).map((owner) => {
+    const origin = owner.command.origin;
+    const text = redactMonitorText(owner.evidenceText ?? "").replace(/\s+/g, " ").trim();
+    return {
+      operationId: owner.command.operationId,
+      admittedAt: owner.createdAt,
+      sender: origin?.kind === "agent"
+        ? { kind: "agent", role: origin.role ?? null, project: origin.project ?? null }
+        : { kind: "operator" },
+      text: text.length > UNCONFIRMED_EXCERPT ? `${text.slice(0, UNCONFIRMED_EXCERPT - 1)}…` : text,
+      images: owner.evidenceImageCount ?? 0,
+      settled: owner.terminalState !== null,
+    };
+  });
+  return { conversationId: view.conversationId, seatEpoch: view.seatEpoch, total, rows, unread: Math.max(0, (total ?? owners.length) - rows.length) };
 }
 
 /** The card the project board keeps for a standing alarm, in the operator's language and time zone. */

@@ -31,6 +31,52 @@ export interface SeatRecoveryAlarmView {
   nextAttemptAt: string | null;
 }
 
+/** One message behind the alarm's count, as it was admitted to the seat. */
+export interface SeatUnconfirmedMessage {
+  /** The delivery's own operation: its identity, never offered for a resend. */
+  operationId: string;
+  admittedAt: string;
+  sender: { kind: "operator" } | { kind: "agent"; role: string | null; project: string | null };
+  /** The message's opening words, redacted and cut to one short paragraph. */
+  text: string;
+  images: number;
+  /** Its delivery attempt has ended without a confirmation; false while it is still open. */
+  settled: boolean;
+}
+
+/** The review the alarm's «Review messages» opens: the seat's unconfirmed messages, oldest first. */
+export interface SeatUnconfirmedMessagesView {
+  conversationId: string;
+  seatEpoch: number;
+  /** The count the alarm states; null when unreadable. */
+  total: number | null;
+  rows: SeatUnconfirmedMessage[];
+  /** Counted messages this list does not show: beyond its bound or no longer retained. */
+  unread: number;
+}
+
+/** Crash-safe read of the review as the route carries it; null for anything malformed. */
+export function parseSeatUnconfirmedMessages(value: unknown): SeatUnconfirmedMessagesView | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const body = value as Record<string, unknown>;
+  if (typeof body.conversationId !== "string" || !Number.isSafeInteger(body.seatEpoch) || !Array.isArray(body.rows)) return null;
+  const rows = body.rows.flatMap((raw): SeatUnconfirmedMessage[] => {
+    if (!raw || typeof raw !== "object") return [];
+    const row = raw as Record<string, unknown>;
+    const sender = row.sender as Record<string, unknown> | undefined;
+    if (typeof row.operationId !== "string" || !iso(row.admittedAt) || typeof row.text !== "string" || !sender) return [];
+    return [{
+      operationId: row.operationId, admittedAt: row.admittedAt, text: row.text,
+      sender: sender.kind === "agent"
+        ? { kind: "agent", role: typeof sender.role === "string" ? sender.role : null, project: typeof sender.project === "string" ? sender.project : null }
+        : { kind: "operator" },
+      images: count(row.images) ? row.images : 0, settled: row.settled === true,
+    }];
+  });
+  return { conversationId: body.conversationId, seatEpoch: body.seatEpoch as number, total: count(body.total) ? body.total : null,
+    rows, unread: count(body.unread) ? body.unread : 0 };
+}
+
 const KINDS: readonly SeatRecoveryAlarmKind[] = ["unfinished-session", "replacement-failed", "unconfirmed-messages"];
 const iso = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;

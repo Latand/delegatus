@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n/core";
 
-import { parseSeatRecoveryAlarmView, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
+import { parseSeatRecoveryAlarmView, parseSeatUnconfirmedMessages, seatRecoveryAlarmCardText, seatRecoveryAlarmCopy, seatRecoveryAlarmTime, type SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
 
 const NOW = Date.parse("2026-12-05T10:00:00.000Z");
 const base: SeatRecoveryAlarmView = {
@@ -55,7 +55,7 @@ describe("the alarm's words", () => {
     expect(uk(recovered)).toEqual({
       title: "Легат знову відповідає.", timeLine: "Востаннє сеанс не відповідав о 09:40.",
       lines: ["3 повідомлення без підтвердження доставки. Повторно вони не надсилаються.", "Востаннє сеанс не відповідав о 09:40."],
-      action: { kind: "review", label: "Переглянути повідомлення", hint: "Відкрити розмову цього сеансу, щоб перевірити, для яких повідомлень немає підтвердження." },
+      action: { kind: "review", label: "Переглянути повідомлення", hint: "Показати повідомлення без підтвердження доставки. Нічого не надсилається повторно." },
     });
     expect(en(recovered).title).toBe("Legatus responds again.");
   });
@@ -68,8 +68,22 @@ describe("the alarm's words", () => {
   });
 
   test("the board card carries the same title with no count that would change between checks", () => {
-    expect(seatRecoveryAlarmCardText({ ...base, waiting: 9 }, (key, params) => translate("uk", key, params), "uk", NOW, "UTC")).toBe(
-      "Оркестратор проєкту «Atlas» не відповідає з 08:14.\nПопередній сеанс не завершився, тому новий не запущено. Кнопка «Замінити оркестратора» у сіті проєкту відкриває форму заміни.");
+    const card = (view: SeatRecoveryAlarmView, locale: "uk" | "en") => seatRecoveryAlarmCardText(view, (key, params) => translate(locale, key, params), locale, NOW, "UTC");
+    expect(card({ ...base, waiting: 9 }, "uk")).toBe(
+      "Оркестратор проєкту «Atlas» не відповідає з 08:14.\nПопередній сеанс не завершився, тому новий не запущено. Кнопка «Замінити оркестратора» в блоці «Оркестратор» на дошці проєкту відкриває форму заміни.");
+    expect(card({ ...base, kind: "replacement-failed" }, "en")).toBe(
+      "The orchestrator of project “Atlas” has not responded since 08:14.\nA new session could not be started. The “Replace the orchestrator” button in the “Orchestrator” block on the project’s board opens the replacement form.");
+    /* The review button now lists the messages, and the card says so. */
+    expect(card({ ...base, kind: "unconfirmed-messages", recovered: true, unconfirmed: 3, waiting: null, lastUnresponsiveAt: "2026-12-05T09:40:00.000Z" }, "uk")).toBe(
+      "Оркестратор проєкту «Atlas» знову відповідає.\nВостаннє сеанс не відповідав о 09:40. Кнопка «Переглянути повідомлення» в блоці «Оркестратор» на дошці проєкту показує повідомлення без підтвердження.");
+  });
+
+  test.each([
+    [1, "Ще 1 повідомлення враховано, але вже не збережено, тому його не показано."],
+    [3, "Ще 3 повідомлення враховано, але вже не збережено, тому їх не показано."],
+    [5, "Ще 5 повідомлень враховано, але вже не збережено, тому їх не показано."],
+  ])("the review's rest %i is pluralised in Ukrainian", (count, line) => {
+    expect(translate("uk", "seatAlarm.list.unread", { count })).toBe(line);
   });
 });
 
@@ -79,6 +93,19 @@ describe("the alarm's time", () => {
     expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "uk", NOW, "UTC")).toMatch(/^4 груд\.?, 22:14$/);
     expect(seatRecoveryAlarmTime("2026-12-05T08:14:00.000Z", "uk", NOW, "Europe/Kyiv")).toBe("10:14");
     expect(seatRecoveryAlarmTime("2026-12-04T22:14:00.000Z", "en", NOW, "UTC")).toBe("4 Dec, 22:14");
+  });
+});
+
+describe("the review's reading", () => {
+  const row = { operationId: "op_1", admittedAt: "2026-12-05T09:30:00.000Z", sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: true };
+  test("accepts what the route answers and drops a malformed row without failing the rest", () => {
+    expect(parseSeatUnconfirmedMessages({ conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row, { ...row, admittedAt: "never" }, null] })).toEqual({
+      conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row],
+    });
+    expect(parseSeatUnconfirmedMessages({ conversationId: "c", seatEpoch: 1, total: "2", unread: -1, rows: [{ ...row, sender: { kind: "operator", role: "x" } }] }))
+      .toEqual({ conversationId: "c", seatEpoch: 1, total: null, unread: 0, rows: [{ ...row, sender: { kind: "operator" } }] });
+    for (const broken of [null, [], { conversationId: 1, seatEpoch: 1, rows: [] }, { conversationId: "c", seatEpoch: 1.5, rows: [] }, { conversationId: "c", seatEpoch: 1 }])
+      expect(parseSeatUnconfirmedMessages(broken)).toBeNull();
   });
 });
 

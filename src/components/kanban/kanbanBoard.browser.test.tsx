@@ -23467,13 +23467,16 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
 describe("blocked seat recovery alarm on the desktop", () => {
   /*
    * A seat whose recovery is blocked draws one alarm with its action beside it,
-   * on the delegatus project's seat and on Legatus's screen, over
-   * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 and
-   * 1000 px, uk and en, light and dark, the clock fixed at 2026-12-05 10:00 UTC.
-   * Each frame is read (exact text, control labels, whole on the first screen,
-   * no text cut or under the button) and the action is clicked: Replace opens
-   * the rotate draft and Review opens the conversation, and the page writes
-   * nothing. Frames and `readings.json` go to
+   * on the delegatus project's (folded) seat, on Legatus's screen and, for
+   * Legatus's own alarm, on the delegatus project's board, over
+   * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
+   * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5. Each frame is read (exact
+   * text, the seat's status word, control labels, whole on the first screen, no
+   * text cut or under the button) and the action is clicked: Replace must leave
+   * the rotate draft drawn and uncovered on the screen, Review must list exactly
+   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * Frames and `readings.json` go to
    * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
    * narrows a run to the frames whose name holds one of its comma-separated terms.
    *

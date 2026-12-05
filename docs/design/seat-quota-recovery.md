@@ -78,13 +78,25 @@ retrying without the field that proves it.
 
 Both surfaces draw the alarm beside its action. The seat read
 (`GET /api/orchestrator/seat`) carries the view to owners, and the desktop seat
-panel and the phone seat card render it with the existing controls: Replace
+panel and the phone seat card render it with the existing controls. Replace
 opens the rotate draft (the operator still confirms, and the route still checks
-the incumbent's epoch), Review opens the seat's conversation. Neither sends,
-resends or replaces by itself. The project board also keeps one Inbox card with
-the same title and no counts; a failed host claim reuses the existing failed
-revival card with these words. Legatus has no board, so its owner sees the alarm
-on the seat alone. The next check reconciles changes to the blocker. A
+the incumbent's epoch); on a folded desktop seat it unfolds the seat first, so
+the draft is drawn. Review lists, inside the alarm, the messages the count is
+kept from: when each was admitted, who sent it and its opening words, read by
+the owner-only `GET /api/orchestrator/seat/unconfirmed` from the delivery
+owners whose outcome stayed unverified. The answer names the seat it was read
+for, and the alarm shows it only for its own conversation and epoch. Neither
+action sends, resends or replaces by itself. While the loss of response stands,
+the seat's status word on both surfaces reads «not responding» rather than a
+word from the transcript; a confirmed recovery returns the seat's own word.
+
+The project board also keeps one Inbox card with the same title and no counts;
+a failed host claim reuses the existing failed revival card with these words.
+Legatus has no board of its own. The owner's `GET /api/legatus` read, which
+every screen already polls, carries Legatus's alarm, and every project board
+draws it in its alert slot on the desktop and the phone. Its Replace moves to
+Legatus's seat and opens that seat's draft there, for the conversation it was
+pressed for only. The next check reconciles changes to the blocker. A
 replacement epoch has its own alarm state.
 
 Intent is persisted before delivery. Lost acknowledgements replay the same

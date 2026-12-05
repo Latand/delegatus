@@ -27,6 +27,7 @@ import {
   newSeatRequestId,
   SEAT_BADGE_WORD,
   seatBadgeOf,
+  seatRecoveryLost,
   seatBindPending,
   seatRequestSettled,
   vacatedSeatReplacement,
@@ -51,6 +52,7 @@ import { deputyAskLabel, DeputyTwin, liveSeatDeputy } from "../orchestrator/Seat
 import { PrototypeNoticeChip } from "@/components/prototypeReview/PrototypeNoticeRow";
 import { speedBody } from "@/components/ReasoningControls";
 import { SeatRecoveryAlarm } from "../orchestrator/SeatRecoveryAlarm";
+import { takeSeatReplaceRequest, useSeatReplaceRequest } from "../orchestrator/seatReplaceRequest";
 
 /**
  * Why the sheet is open. `handoff` arms the landing: the sheet was opened to
@@ -86,7 +88,7 @@ const STATE_DOT: Record<SeatBadgeTone, string> = {
 };
 /** The desktop seat header's tone for each of its words, on the phone's tone scale. */
 const SEAT_WORD_TONE: Record<SeatBadgeKind, SeatBadgeTone> = {
-  "needs-you": "warning", working: "success", waiting: "neutral", stalled: "warning",
+  "needs-you": "warning", working: "success", unresponsive: "danger", waiting: "neutral", stalled: "warning",
   resumable: "neutral", dead: "danger", resolving: "neutral", missing: "danger",
 };
 
@@ -467,6 +469,16 @@ export function MobileSeatCard({
     }
   }, [status?.seat?.conversationId, refreshIncumbent, nav, openSheet]);
 
+  /* «Replace Legatus» pressed on a project board opens this seat's draft
+     once, for the conversation it was pressed for. */
+  const replaceRequest = useSeatReplaceRequest();
+  const liveForRequest = state.kind === "live" && !rotating ? state.conversationId : null;
+  useEffect(() => {
+    if (!replaceRequest || !liveForRequest || !takeSeatReplaceRequest(project, liveForRequest)) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a Replace pressed on another screen opens this draft once */
+    void openRotate();
+  }, [replaceRequest, liveForRequest, project, openRotate]);
+
   const rotateFlow: SeatRotateFlow = {
     open: rotating,
     seat: rotatingLive && state.kind === "live" ? state.seat : rotatingVacant ? status?.seat ?? null : null,
@@ -528,8 +540,13 @@ export function MobileSeatCard({
   /* Legatus's card says the word its desktop seat header says, from the same
      derivation: its own turn, never the forms its «Needs you N» counts. */
   const legatusWord = legatus && state.kind === "live" ? seatBadgeOf(state) : null;
-  const badge = legatusWord
-    ? { tone: SEAT_WORD_TONE[legatusWord], text: t(SEAT_BADGE_WORD[legatusWord]) }
+  /* A project seat's word comes from its conversation row, so a standing loss
+     of response replaces it here too: «finished» above «has not responded
+     since …» contradicted the alarm under it. */
+  const lostWord = !legatusWord && state.kind === "live" && seatRecoveryLost(state.recoveryAlarm) ? "unresponsive" as const : null;
+  const word = legatusWord ?? lostWord;
+  const badge = word
+    ? { tone: SEAT_WORD_TONE[word], text: t(SEAT_BADGE_WORD[word]) }
     : seatBadgeReading(t, view, file, clock, decisionWaiting);
   /* What the seat is doing this minute, in its own words (README §10 P2-3):
      the plan step it published, else the goal it declared. Never a guess. */
@@ -688,9 +705,9 @@ export function MobileSeatCard({
         </button>
       ) : null}
       {/* A blocked recovery, with its action beside it, before anything the card says about the seat. */}
-      {state.kind === "live" && !rotating && view.shape !== "invitation" && status?.recoveryAlarm?.conversationId === state.conversationId ? (
-        <SeatRecoveryAlarm framed touch alarm={status.recoveryAlarm} opening={rotateOpening}
-          onReplace={() => void openRotate()} onReview={() => openConversation()} />
+      {state.kind === "live" && !rotating && view.shape !== "invitation" && state.recoveryAlarm ? (
+        <SeatRecoveryAlarm framed touch alarm={state.recoveryAlarm} project={project} opening={rotateOpening}
+          onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
           the facts, the card's one action, then the section. */}

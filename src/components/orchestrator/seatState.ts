@@ -496,7 +496,7 @@ export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resum
 
 /** What the dock's badge says from shared task motion, while retaining stronger
     lifecycle words for stalled, resumable, dead and unresolved seats. */
-export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
+export type SeatBadge = "needs-you" | "working" | "unresponsive" | Exclude<SeatLiveness, "live">;
 
 /**
  * What the seat's own turn asks the operator, as an attention id: a question,
@@ -526,6 +526,10 @@ export function seatTurnAsks(file: FileEntry, now?: number): string | null {
  * OPERATOR owes it.
  */
 export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
+  /* A standing loss of response outranks every word the transcript suggests:
+     «working» or «finished» beside «has not responded since …» would contradict
+     the alarm drawn under it. A recovered seat goes back to its own words. */
+  if (seatRecoveryLost(state.recoveryAlarm)) return "unresponsive";
   const motion = taskMotion({
     status: "assigned",
     needsYou: Boolean(state.attention) || state.formsWaiting === true,
@@ -543,6 +547,7 @@ export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
 export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
   "needs-you": "orchPanel.badgeNeedsYou",
   working: "orchPanel.badgeWorking",
+  unresponsive: "orchPanel.badgeUnresponsive",
   waiting: "orchPanel.badgeWaiting",
   stalled: "orchPanel.badgeStalled",
   resumable: "orchPanel.badgeResumable",
@@ -659,6 +664,15 @@ export interface OrchestratorLiveState {
   bindFailure: SeatBindFailure | null;
   rotation: RotationHint | null;
   transition: SeatTransition | null;
+  /** The standing block on THIS seat's recovery (`status.recoveryAlarm` for
+      its own conversation); absent or null when there is none. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
+}
+
+/** The seat has lost its response and has not been confirmed back: the alarm
+    says «has not responded since …», so no status word may say otherwise. */
+export function seatRecoveryLost(alarm: SeatRecoveryAlarmView | null | undefined): boolean {
+  return !!alarm && alarm.kind !== "unconfirmed-messages";
 }
 
 export type OrchestratorPanelState =
@@ -739,6 +753,8 @@ export function deriveOrchestratorPanelState(input: {
         unboundForMs: input.unboundForMs ?? null,
       }),
       rotation: rotationHintOf(input.file, liveness, input.incumbent ?? null),
+      ...(status?.recoveryAlarm?.conversationId === active.conversationId && status.recoveryAlarm.seatEpoch === active.seatEpoch
+        ? { recoveryAlarm: status.recoveryAlarm } : {}),
       transition: input.submitting
         ? { kind: "creating", launchId: pending?.intent.launchId ?? null }
         : pendingError
