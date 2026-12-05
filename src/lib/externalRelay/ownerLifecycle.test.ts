@@ -8,7 +8,7 @@ import { runClaimedRequest } from "./runner";
 import { relayReply, contextRequest } from "./request.fixture";
 import { updateRelayStore, type PairedRelay } from "./store";
 import { setRelaySwitch } from "./switches";
-import { RELAY_SERVICE_STATUS } from "./protocol";
+import { RELAY_SERVICE_STATUS, type ExternalRelayAnswer } from "./protocol";
 
 import { startTestRelay } from "./testRelay";
 import { cloneReceipt } from "./clone.fixture";
@@ -470,8 +470,8 @@ test.each([
     deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
     input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
   const text = "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз.";
-  const answer = { action: "reply", text, reply_to: "m1",
-    ...(marked ? { service: { code: "missing_outcome", language: "uk" } } : {}) };
+  const service: ExternalRelayAnswer["service"] = marked ? { code: "missing_outcome", language: "uk" } : undefined;
+  const answer: ExternalRelayAnswer = { action: "reply", text, reply_to: "m1", ...(service ? { service } : {}) };
   const completions: unknown[] = [], sends: unknown[] = [];
   const peer = await startTestRelay((req, payload) => {
     if (req.url?.endsWith("/complete")) {
