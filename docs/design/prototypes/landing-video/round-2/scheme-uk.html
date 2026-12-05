@@ -65,26 +65,36 @@
                 <div class="art"><img src="../../../../../public/brand/schemes/uk/06-orchestrator-map.svg" width="1440" height="660" alt="Звіт про роботу"></div>
                 <div class="scene-copy"><h2>Звіт про роботу</h2><p>У звіті є посилання на перевірений пул-реквест. Ви вирішуєте, коли зливати зміни.</p></div>
               </div>
+            <div class="scene" hidden>
+              <div class="lesson-art">
+                <ol class="record">
+                  <li><h3>Знахідка Рев’юера</h3><p>Пошук «Лампа» не знайшов товар.</p></li>
+                  <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
+                  <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник починає з цього правила.</p></li>
+                </ol>
+              </div>
+              <div class="scene-copy"><h2>Правило для наступної задачі</h2></div>
+            </div>
             <div class="transport"><span>Анімована схема</span><div>
               <button type="button" data-back aria-label="Попередня сцена">←</button>
-              <output aria-live="off">1 / 7</output>
+              <output aria-live="off">1 / 8</output>
               <button type="button" data-next aria-label="Наступна сцена">→</button>
               <button type="button" data-toggle data-play="Старт" data-pause="Пауза">Старт</button>
             </div></div></section>
     </section>
-    <section class="interface" id="board">
-      <div class="wrap">
-        <div class="section-head"><h2>Дошка проєкту</h2><p>Оркестратор веде кожен запит до незалежного рев’ю. На Дошці видно, як просувається робота й де потрібне ваше рішення.</p></div>
-        <img class="board" width="1200" height="590" src="board-uk.svg" alt="Дошка із задачами про повернення платежів у колонках «Вхідні», «У роботі» й «Очікують». На картці видно етапи розробки та перевірки.">
-      </div>
-    </section>
     <section class="lesson wrap" id="learning">
-      <div class="lesson-intro"><h2>Як агенти вчаться на рев’ю</h2><p>Після звіту Розробник зберігає урок. Куратор об’єднує дублікати й архівує застарілі правила. Кожен новий Розробник починає роботу з чинними правилами.</p></div>
+      <div class="lesson-intro"><h2>Як агенти вчаться на рев’ю</h2><p>Куратор об’єднує дублікати й архівує застарілі правила. Так кожен Розробник починає нову задачу з чинними правилами своєї ролі.</p></div>
       <ol class="record">
         <li><h3>Знахідка Рев’юера</h3><p>За запитом «Лампа» пошук пропустив лампу через велику літеру.</p></li>
-        <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
+        <li class="rule"><h3>Правило для всієї ролі</h3><p>Розробник зберігає перевірку, щоб нею могли скористатися інші Розробники.</p></li>
         <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник отримує це правило й перевіряє, що «Чернетка» і «чернетка» знаходять ті самі звіти.</p></li>
       </ol>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>Дошка проєкту</h2><p>Колонки «Вхідні», «У роботі» й «Очікують» показують стан задач. На картці видно етапи пайплайна й причину очікування.</p></div>
+        <img class="board" width="1200" height="590" src="board-uk.svg" alt="Дошка із задачами про повернення платежів у колонках «Вхідні», «У роботі» й «Очікують». На картці видно етапи розробки та перевірки.">
+      </div>
     </section>
     <section class="install" id="install"><div class="wrap section-head"><div><h2>Встановити Delegatus</h2><p>Встановіть CLI за допомогою Bun і запустіть Delegatus.</p></div>
       <pre><code>bun add -g delegatus-cli

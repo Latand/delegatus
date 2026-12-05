@@ -69,6 +69,7 @@ if (video) {
     play();
   });
   video.addEventListener("playing", () => {
+    document.querySelector(".poster").hidden = true;
     watch.closest("figcaption").hidden = true;
     picker.hidden = true;
   });

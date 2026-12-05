@@ -12,11 +12,31 @@
   --fg: var(--paper);
   --muted: color-mix(in srgb, var(--fg) 73%, var(--bg));
   --edge: color-mix(in srgb, var(--fg) 23%, var(--bg));
+  --stage: #14151b;
+  --stage-panel: var(--raised);
+  --stage-ink: var(--paper);
+  --stage-muted: color-mix(in srgb, var(--stage-ink) 78%, var(--stage));
+  --stage-line: var(--line);
+  --stage-accent: var(--accent);
   --display: "Unbounded", system-ui, sans-serif;
   --mono: "Martian Mono", monospace;
 }
 @media (prefers-color-scheme: light) {
   :root { color-scheme: light; --bg: var(--paper); --fg: var(--ink) }
+  .guide {
+    --stage: #f8f5f0;
+    --stage-panel: #fffdfa;
+    --stage-ink: var(--ink);
+    --stage-muted: #6c6c79;
+    --stage-line: #cbc3b7;
+    --stage-accent: #5a51e0;
+  }
+  /* The shared film artwork has transparent backgrounds and cream outlines. */
+  .art img { filter: invert(1) hue-rotate(180deg) }
+  .node i { box-shadow: 0 0 0 1px var(--stage-muted) }
+  .project-art rect { fill: var(--stage-panel); stroke: var(--stage-line) }
+  .project-art circle { fill: #177a37 }
+  .project-art text { fill: var(--stage-ink) }
 }
 * { box-sizing: border-box }
 [hidden] { display: none !important }
@@ -44,32 +64,54 @@ button { cursor: pointer }
 .hero { padding-block: 48px 54px }
 .intro > p, .section-head p, .lesson-intro p { color: var(--muted); font-size: 21px; line-height: 1.45 }
 .scheme .intro, .section-head { display: grid; grid-template-columns: 1.6fr 1fr; align-items: end; gap: 7% }
-.scheme .hero { padding-bottom: 90px }
+.scheme .hero { padding-bottom: 14px }
 .scheme .intro { margin-bottom: 32px }
 .scheme .intro p { max-width: 32ch; padding-bottom: 4px }
-.guide, .cinema { background: var(--raised); color: var(--paper); border: 1px solid var(--line); overflow: hidden; border-radius: 12px }
+.guide, .cinema { overflow: hidden; border-radius: 12px }
+.guide { background: var(--stage-panel); color: var(--stage-ink); border: 1px solid var(--stage-line) }
 .scene { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); align-items: center }
-.art { padding: 16px; background: var(--ground) }
-.art img, video, .board { display: block; width: 100%; height: auto }
+.art { padding: 16px; background: var(--stage) }
+.art img, .poster img, video, .board { display: block; width: 100%; height: auto }
 .project-art { position: relative }
 .project-art svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
 .scene-copy { padding: 26px 34px }
 .scene-copy h2 { font-size: clamp(22px, 2.1vw, 32px) }
-.scene-copy p { margin-top: 16px; color: color-mix(in srgb, var(--paper) 78%, var(--ground)) }
+.scene-copy p { margin-top: 16px; color: var(--stage-muted) }
+.lesson-art {
+  display: grid; align-items: center; min-height: 100%; aspect-ratio: 2.09;
+  background: var(--stage); padding: 24px 9%;
+}
+.guide .record {
+  --edge: var(--stage-line);
+  --muted: var(--stage-muted);
+  --accent: var(--stage-accent);
+}
 @keyframes assemble { from { opacity: .25; clip-path: inset(0 92% 0 0) } to { opacity: 1; clip-path: inset(0) } }
 @media (prefers-reduced-motion: no-preference) {
   .guide.playing .scene:not([hidden]) .art > :first-child { animation: assemble 1s ease-out both }
+  .scene:not([hidden]) .lesson-art li { animation: reveal-rule .35s ease-out both }
+  .lesson-art li:nth-child(2) { animation-delay: .25s }
+  .lesson-art li:nth-child(3) { animation-delay: .5s }
 }
+@keyframes reveal-rule { from { opacity: 0; translate: 0 6px } }
 .transport, .cinema figcaption { min-height: 58px; padding: 6px 20px; justify-content: space-between; gap: 16px; border-top: 1px solid var(--line) }
-.transport > span, .cinema figcaption > span, output { font: 12px/1.5 var(--mono) }
+.transport { border-color: var(--stage-line) }
+.transport > span { font-size: 14px }
+.cinema figcaption > span, output { font: 12px/1.5 var(--mono) }
 .transport button, .watch { min-height: 44px; min-width: 44px; border: 0; background: transparent; border-radius: 6px }
-.transport button:hover, .watch:hover { background: var(--line) }
+.transport button:hover { background: color-mix(in srgb, var(--stage-ink) 9%, var(--stage-panel)) }
 .transport button:disabled { opacity: .4; cursor: default }
-.transport [data-toggle] { font-size: 15px; min-width: 86px; margin-left: 14px; border: 1px solid var(--line) }
-.film .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); align-items: center; gap: 5%; padding-block: 64px 76px }
+.transport [data-toggle] { font-size: 15px; min-width: 86px; margin-left: 14px; border: 1px solid var(--stage-line) }
+.film .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); align-items: center; gap: 5%; padding-block: 64px 40px }
+.film:lang(uk) h1 { font-size: clamp(42px, 3.9vw, 58px) }
 .film .intro > p { max-width: 32ch; margin-top: 26px }
-.cinema { background: var(--ground) }
-.cinema video { aspect-ratio: 16/9; object-fit: contain }
+.cinema { background: var(--ground); color: var(--paper); border: 1px solid var(--line) }
+.screen { position: relative; aspect-ratio: 16/9 }
+.screen video { height: 100%; object-fit: contain }
+.poster { position: absolute; inset: 0; display: grid; align-items: center; background: var(--ground); pointer-events: none }
+/* Trim the shared map's outlined title so it can sit clear of the top node. */
+.poster img { clip-path: inset(19% 0 0); translate: 0 2% }
+.poster p { position: absolute; top: 12%; left: 4.7%; font: 650 clamp(18px, 1.8vw, 27px)/1.2 var(--display); letter-spacing: -.035em }
 .watch { font-weight: 550; padding: 0 12px }
 .watch span { color: var(--accent); font-size: 15px; margin-right: 8px }
 .pick { display: block; padding: 12px 24px; border-top: 1px solid var(--line) }
@@ -78,14 +120,18 @@ button { cursor: pointer }
 .section-head { margin-bottom: 30px; align-items: center }
 .section-head p { font-size: 18px }
 .board { border: 1px solid var(--line); border-radius: 10px; background: var(--ground) }
-.lesson { padding-block: 74px; display: grid; grid-template-columns: 1fr 1.25fr; gap: 9% }
+@media (prefers-color-scheme: light) {
+  .board { border-color: #cbc3b7; background: #f4f1ec }
+}
+.lesson { border-top: 1px solid var(--edge); padding-block: 42px 60px; display: grid; grid-template-columns: 1fr 1.25fr; gap: 9% }
+.scheme .lesson { padding-top: 14px }
 .lesson-intro p { margin-top: 24px; font-size: 19px; max-width: 42ch }
 .record { list-style: none; padding: 0; border-top: 1px solid var(--edge) }
 .record li { padding: 18px 2px; border-bottom: 1px solid var(--edge) }
 .record h3 { font: 500 15px/1.5 "Geologica", sans-serif; color: var(--muted); margin-bottom: 6px }
 .rule p { font: 550 22px/1.4 var(--display); letter-spacing: -.035em }
 .record .rule { border-left: 4px solid var(--accent); padding-left: 18px }
-.install { border-top: 1px solid var(--edge); padding-block: 52px 64px }
+.install { padding-block: 52px 64px }
 .install .section-head { margin-bottom: 0; grid-template-columns: 1.1fr 1fr }
 .install p { margin-top: 12px }
 .install pre { background: var(--raised); color: var(--paper); border-left: 3px solid var(--accent); border-radius: 4px; padding: 18px 24px; line-height: 1.9 }
@@ -103,12 +149,12 @@ h1 span { display: block; color: var(--accent) }
 }
 .map {
   --atlas: url("../../../../../public/brand/schemes/en/06-orchestrator-map.svg");
-  position: relative; aspect-ratio: 2.09; background: var(--ground);
+  position: relative; aspect-ratio: 2.09; background: var(--stage);
 }
 :lang(uk) .map { --atlas: url("../../../../../public/brand/schemes/uk/06-orchestrator-map.svg") }
 .wires { width: 100%; height: 100%; position: absolute; inset: 0 }
-.wires marker path { fill: var(--accent) }
-.wires g { stroke: var(--accent) }
+.wires marker path { fill: var(--stage-accent) }
+.wires g { stroke: var(--stage-accent) }
 .node {
   position: absolute; translate: -50% -50%; display: grid; place-items: center;
   gap: 8px; font: 550 19px/1.2 "Geologica", sans-serif;
