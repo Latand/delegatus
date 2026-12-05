@@ -18554,6 +18554,36 @@ async function applyPipelinePatch(
       }
       if (!unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict && ["running", "needs_decision"].includes(pipeline.state)
         && (attempt.suspension || stageAccountBlocked(pipeline, attempt, ports))) {
+        if (attempt.state === "failed" && attempt.suspension) {
+          const { conversationId, launchId } = attempt;
+          const exitRefusal = { error: "the suspended attempt's host exit and current custody could not be verified. Retry was cancelled", status: 409 };
+          if (pipeline.state !== "needs_decision" || !pipeline.lastPassedCommit || !attempt.completedAt
+            || !attempt.providerWait?.retryCancelled || attempt.paneId || openRuntimeSwitch(attempt)
+            || !conversationId || !launchId || !ports.conversationHostExited?.(conversationId, launchId)) return exitRefusal;
+          const reserve = async (cut: StageInterruption | null): Promise<PipelinePatchResult> => {
+            // Prepare the replacement in the mutation snapshot. A custody refusal leaves it unwritten.
+            const now = ports.now();
+            resetStageForRetry(pipeline, stage);
+            pipeline.cursor!.admittedAt = now;
+            recordHandLaunch(pipeline, actor, now);
+            await newAttempt(pipeline, stage, now, req.repeatReason ?? "unknown");
+            // Confirm the original exit and the latest generation after admission to the cut journal.
+            const host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+            if (host?.state !== "gone" || !ports.conversationHostExited?.(conversationId, launchId)
+              || ports.spawnReceipt(launchId)?.generationMatches !== true
+              || ports.stageHostTreeStillRunning?.([conversationId])) return exitRefusal;
+            if (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
+              || ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId)) {
+              return { error: "the suspended attempt has pending delivery or continuation custody. Retry once it settles", status: 409 };
+            }
+            await persist();
+            return { pipeline };
+          };
+          const result = ports.withRetryCut ? await ports.withRetryCut(conversationId, reserve)
+            : await reserve(await deployCutOf(attempt, ports, true));
+          if (result.pipeline) requestPipelineTick();
+          return result;
+        }
         attempt.suspension ??= { reason: "account", detail: stageAccountBlocked(pipeline, attempt, ports)!, requestedAt: ports.now() };
         attempt.suspension.retryRequestedAt ??= ports.now();
         if (attempt.suspension?.operatorStoppedAt) {
