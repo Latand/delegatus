@@ -5892,6 +5892,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
           textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
           textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+          /* Nothing drawn over the button: what a press at its centre would hit. */
+          buttonUncovered: !buttonBox || (() => {
+            const hit = document.elementFromPoint(buttonBox.left + buttonBox.width / 2, buttonBox.top + buttonBox.height / 2);
+            return !!hit && (hit === button || button!.contains(hit));
+          })(),
           alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
         };
       });
@@ -5913,6 +5918,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
       if (reading.textCut) fail("a text line is cut by the alarm's frame");
       if (reading.textUnderButton) fail("text runs under the button");
+      if (!reading.buttonUncovered) fail("something is drawn over the button");
       if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
       if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
       const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
@@ -5977,7 +5983,12 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
       readings[name] = { ...reading, click: { kind: wantsKind, ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
-    } catch (error) { fail(error instanceof Error ? error.message.split("\n")[0]! : String(error)); }
+    } catch (error) {
+      fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      /* What the page showed when it failed, and the whole error, for the reader of the failure. */
+      readings[name] = { error: error instanceof Error ? error.message.slice(0, 2_000) : String(error) };
+      await opened.page.screenshot({ path: path.join(out, `${name}-error.png`) }).catch(() => undefined);
+    }
     finally { await opened.context.close(); }
   }
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");

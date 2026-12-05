@@ -197,6 +197,11 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
       {/* The phone's band sits above the tabs; the desktop's rides the board's
           own slot above its columns, where a project draws its seat. */}
       {isMobile && projects.length > 0 && noSeatEver ? <OrchestratorBand phone /> : null}
+      {/* With no board there is no bar whose reserve holds the corner's «Needs you»:
+          the alarm starts below it instead, so the corner never covers its button. */}
+      {!isMobile && !projects.length && boardAlarm ? (
+        <div data-overview-board-alarm="" className="mx-3 mt-14 shrink-0 overflow-hidden rounded-[12px] border border-border">{boardAlarm}</div>
+      ) : null}
       {projects.length ? (
         <OverviewKanban
           projects={projects}
@@ -210,7 +215,15 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
           onSelectProject={onSelectProject}
           onOpenConversations={onOpenSearch ?? noop}
           phone={phoneDoors}
-          lead={!isMobile && noSeatEver ? <OrchestratorBand phone={false} /> : null}
+          lead={!isMobile && (noSeatEver || boardAlarm) ? (
+            <>
+              {/* Under the board's bar, inset like the band below it: the
+                  corner's «Needs you» and filter sit in the bar's reserve,
+                  so nothing fixed is drawn over the alarm's button. */}
+              {boardAlarm ? <div data-overview-board-alarm="" className="kb-lead mx-[var(--kb-edge)] mt-[var(--kb-stack)] overflow-hidden rounded-[12px] border border-border">{boardAlarm}</div> : null}
+              {noSeatEver ? <OrchestratorBand phone={false} /> : null}
+            </>
+          ) : null}
         />
       ) : scope && everySummary.length && !allSummaries.length ? (
         /* A workspace with nothing in it yet; the installation has projects,
@@ -359,7 +372,6 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
           ) : null}
         </span>
       </div>
-      {boardAlarm}
       {grid}
     </div>
   );
