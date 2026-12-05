@@ -67,27 +67,31 @@ function candidates(root: string, from: string, specifier: string): string[] {
 /** Repo-relative paths the given entry files execute, followed transitively
     through static and dynamic imports and through file paths they name. */
 export function executedPaths(root: string, entries: readonly string[], onRead?: (file: string, contents: Buffer | null) => void): Set<string> {
-  const reached = new Set<string>();
-  const queue = entries.map((entry) => path.resolve(root, entry));
-  const visited = new Set<string>();
+  return executedPathGroups(root, [entries], onRead)[0]!;
+}
+
+/** Keep each selection's reachability while probing and parsing shared files
+ * once in this discovery. The caller can validate the observed bytes later. */
+export function executedPathGroups(root: string, groups: readonly (readonly string[])[],
+  onRead?: (file: string, contents: Buffer | null) => void): Set<string>[] {
+  const prefix = root + path.sep;
+  const relative = (file: string) => file.startsWith(prefix) ? file.slice(prefix.length) : path.relative(root, file);
   const fileStatus = new Map<string, boolean>();
+  const fileTargets = new Map<string, string[]>();
   const exists = (file: string) => {
     let present = fileStatus.get(file);
     if (present === undefined) {
       present = isFile(file);
       fileStatus.set(file, present);
-      if (!present) onRead?.(path.relative(root, file), null);
+      if (!present) onRead?.(relative(file), null);
     }
     return present;
   };
-  while (queue.length > 0) {
-    const file = queue.pop()!;
-    if (visited.has(file)) continue;
-    visited.add(file);
-    reached.add(path.relative(root, file));
-    if (!exists(file)) continue;
+  const targetsOf = (file: string) => {
+    const cached = fileTargets.get(file);
+    if (cached) return cached;
     const raw = fs.readFileSync(file);
-    onRead?.(path.relative(root, file), raw);
+    onRead?.(relative(file), raw);
     const source = raw.toString("utf8").replace(TYPE_ONLY_STATEMENT, "").replace(TYPE_ONLY_IMPORT, "");
     const targets: string[] = [];
     for (const match of source.matchAll(IMPORT_SPECIFIER)) targets.push(...candidates(root, file, match[1]!));
@@ -109,16 +113,30 @@ export function executedPaths(root: string, entries: readonly string[], onRead?:
         targets.push(path.join(path.dirname(file), literal));
       }
     }
-    for (const target of targets) {
-      if (!target.startsWith(root + path.sep)) continue;
-      if (exists(target)) {
-        if (!visited.has(target)) queue.push(target);
-      } else {
-        reached.add(path.relative(root, target));
+    const local = targets.filter(target => target.startsWith(prefix));
+    fileTargets.set(file, local);
+    return local;
+  };
+  return groups.map(entries => {
+    const reached = new Set<string>();
+    const queue = entries.map(entry => path.resolve(root, entry));
+    const visited = new Set<string>();
+    while (queue.length > 0) {
+      const file = queue.pop()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      reached.add(relative(file));
+      if (!exists(file)) continue;
+      for (const target of targetsOf(file)) {
+        if (exists(target)) {
+          if (!visited.has(target)) queue.push(target);
+        } else {
+          reached.add(relative(target));
+        }
       }
     }
-  }
-  return reached;
+    return reached;
+  });
 }
 
 /** The repo paths a workflow file names in its steps. */

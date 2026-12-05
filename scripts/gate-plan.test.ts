@@ -233,7 +233,7 @@ test("platform helper bytes invalidate cached discovery without changing the Git
   f.git("update-ref", "refs/remotes/origin/main", "HEAD");
   write(f, "example.ts", "export const value = 2;\n");
   commit(f);
-  const closure = spyOn(platformScopeModule, "executedPaths");
+  const closure = spyOn(platformScopeModule, "executedPathGroups");
   let first: ReturnType<typeof gatePlan>;
   try {
     first = gatePlan(f.dir, { profile: "pre-push" }, f.env);
@@ -257,6 +257,26 @@ test("platform helper bytes invalidate cached discovery without changing the Git
   expect(names(after)).toContain("Linux backend");
   expect(names(after)).toContain("Linux tests");
   expect(after.planId).not.toBe(first.planId);
+});
+
+test.skipIf(process.platform !== "linux")("an ignored helper in a new directory invalidates a plan handoff", () => {
+  const f = fixture();
+  const helper = "scripts/ignored-platform-directory/entry.sh";
+  const workflow = f.writablePath(".github/workflows/platform-tests.yml");
+  writeFileSync(workflow, readFileSync(workflow, "utf8") + `\n# ${helper}\n`);
+  writeFileSync(f.writablePath(".git/info/exclude"), "scripts/ignored-platform-directory/\n");
+  commit(f);
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  write(f, "example.ts"); commit(f);
+  const request = { profile: "pre-push" } as const;
+  const parent = gatePlan(f.dir, request, f.env);
+  expect(names(parent)).not.toContain("Linux tests");
+  write(f, helper, '#!/bin/sh\nbun "../../example.ts"\n');
+  expect(f.git("status", "--porcelain").toString()).toBe("");
+  const admitted = gatePlan(f.dir, request, f.env, process.execPath, parent.planId);
+  expect(admitted.changedPaths).toEqual(parent.changedPaths);
+  expect(admitted.planId).not.toBe(parent.planId);
+  expect(names(admitted).filter(name => name.startsWith("Linux"))).toEqual(linux);
 });
 
 test.skipIf(process.platform !== "linux").each(["helper", "missing helper", "workflow"])("a changed %s cannot hand off stale Linux discovery", input => {
@@ -408,10 +428,11 @@ test("image and host obligations match and name different compiler observations"
 });
 
 test.skipIf(process.platform !== "linux").each([
-  { entry: "check-step", change: false, verdict: "reuses the selection in the admitted worker" },
-  { entry: "pre-push", change: false, verdict: "reuses the selection in the admitted worker" },
-  { entry: "pre-push", change: true, verdict: "rebuilds when an ignored discovery input changes" },
-])("$entry discovers once before admission and $verdict", async ({ entry, change }) => {
+  { entry: "check-step", change: false, large: false, verdict: "reuses the selection in the admitted worker" },
+  { entry: "pre-push", change: false, large: false, verdict: "reuses the selection in the admitted worker" },
+  { entry: "pre-push", change: true, large: false, verdict: "rebuilds when an ignored discovery input changes" },
+  { entry: "pre-push", change: false, large: true, verdict: "reuses a large selection in the admitted worker" },
+])("$entry discovers once before admission and $verdict", async ({ entry, change, large }) => {
   const f = fixture();
   const preload = f.writablePath(".git/trace-discovery.ts");
   const traces = f.writablePath(".git/traversals.jsonl");
@@ -437,7 +458,7 @@ test.skipIf(process.platform !== "linux").each([
         if (args[0] === ${JSON.stringify(helperPath)}) {
           // The traversal reads the entry. Digest verification also reads it
           // in the fixed planner and is counted separately by its stack.
-          if (new Error().stack.includes("at executedPaths")) {
+          if (new Error().stack.includes("ci-platform-scope.ts")) {
             fs.appendFileSync(${JSON.stringify(traces)}, JSON.stringify(phase) + "\\n");
           }
         }
@@ -446,7 +467,15 @@ test.skipIf(process.platform !== "linux").each([
     }
   `);
   const workflow = f.writablePath(".github/workflows/platform-tests.yml");
-  writeFileSync(workflow, readFileSync(workflow, "utf8") + `\n# ${helper}\n`);
+  const entries = [helper];
+  if (large) {
+    // The repeated directory alone exceeds one MiB in a flat list of
+    // discovery inputs. Privacy and platform also reach the same helper.
+    const directory = `scripts/${"discovery-candidates-".repeat(5)}`;
+    for (let index = 0; index < 12_000; index++) entries.push(`${directory}/input-${index}.sh`);
+    write(f, "scripts/privacy-shared-discovery.test.ts", `import "./discovery-probe.sh";\n`);
+  }
+  writeFileSync(workflow, readFileSync(workflow, "utf8") + entries.map(file => `\n# ${file}`).join("") + "\n");
   mkdirSync(f.writablePath(".git/info"), { recursive: true });
   writeFileSync(f.writablePath(".git/info/exclude"), `${helper}\n`);
   write(f, helper, "#!/bin/sh\nexit 0\n");
@@ -474,6 +503,12 @@ test.skipIf(process.platform !== "linux").each([
     return;
   }
   expect(code, stderr).toBe(0);
+  if (large) {
+    const cache = f.writablePath(".git/delegatus-gate/plans");
+    const records = readdirSync(cache).map(file => statSync(path.join(cache, file)).size);
+    expect(records.length).toBeGreaterThan(0);
+    expect(Math.max(...records)).toBeLessThanOrEqual(1024 * 1024);
+  }
   expect(f.calls().map(call => call.args[0])).toContain("tsc");
   if (entry === "pre-push") expect(f.calls().map(call => call.args[0])).toContain("scripts/privacy-publication-gate.ts");
 }, 35_000);
