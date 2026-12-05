@@ -209,11 +209,23 @@ test("runOwnerAgent retains a first-line handoff beside a framed reply for guest
     expect(observed.finalText).toBe("[handoff]\n<relay_reply>\nThe full group reply.\n</relay_reply>");
     for (const context of ["guest", "handed-off"] as const) {
       const relayRequest = request();
+      relayRequest.request_id = `first_line_${context}`;
       if (context === "guest") (relayRequest as unknown as { delivery: string }).delivery = "guest";
-      const run = runOwnerAgent({ request: relayRequest, owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
-        onConversation: () => {}, handoffOutcome: context === "handed-off" ? () => "accepted" : undefined,
-        ports: { launch, observe: async () => await observeOwnerTurn(turn, sources), stop: async () => {}, pollMs: 1 } });
-      expect(await run.done).toMatchObject({ status: "done", answer: { action: "handoff" } });
+      const owner = instruction();
+      if (context === "handed-off") {
+        owner.entry = { id: "fixture_owner", kind: "paired-owner", project: null, label: "Owner", tier: "owner" };
+        expect(reserveRun({ requestId: relayRequest.request_id, leaseId: relayRequest.lease_id,
+          relayId: "fixture", targetId: relayRequest.target_id, ownerPid: process.pid, ownerIdentity: null,
+          childPid: null, childIdentity: null, startedAt, runDir: root, conversationId: id,
+          ownerTurn: { clientAttemptId: "fixture_handoff", entry: owner.entry,
+            handoffOutcome: { status: "accepted", project: null, code: null } } }, 1)).toBe("added");
+      }
+      try {
+        const run = runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+          ports: { launch: async () => ({ status: 202, body: { conversationId: id } }),
+            observe: async () => await observeOwnerTurn(turn, sources), stop: async () => {}, pollMs: 1 } });
+        expect(await run.done).toMatchObject({ status: "done", answer: { action: "handoff" } });
+      } finally { dropRun(relayRequest.request_id); }
     }
   } finally {
     delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();

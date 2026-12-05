@@ -1,4 +1,4 @@
-import { operatorLocale } from "@/lib/operator/settings";
+import { readOperatorSettings } from "@/lib/operator/settings";
 import { RELAY_SERVICE_STATUS, type ExternalRelayRequest, type ExternalRelayDecision, type RelayServiceStatus } from "./protocol";
 import type { PairedRelay } from "./store";
 
@@ -7,7 +7,13 @@ export const offersRelayServiceStatus = (relay?: Pick<PairedRelay, "features">) 
 
 /** Called after the claim's trigger is bound to the installation owner. */
 export function relayServiceLanguage(relay: PairedRelay, request: ExternalRelayRequest): RelayServiceStatus["language"] | undefined {
-  return offersRelayServiceStatus(relay) && request.features?.includes(RELAY_SERVICE_STATUS) ? operatorLocale() : undefined;
+  if (!offersRelayServiceStatus(relay) || !request.features?.includes(RELAY_SERVICE_STATUS)) return undefined;
+  try {
+    const locale = readOperatorSettings().locale;
+    return locale?.source === "chosen" ? locale.value : null;
+  } catch {
+    return null;
+  }
 }
 
 // The local owner result crosses the same answer sanitizer as model output.

@@ -6,7 +6,8 @@ import { sweepExternalRelayOrphans } from "./poller";
 import { readRelayStore, readRunLedger } from "./store";
 import { accountManager } from "@/lib/accounts/manager";
 
-const { relay, request, phase, epoch, clockFile, observedAt, finalText, controlFile } = JSON.parse(fs.readFileSync(process.argv[2]!, "utf8"));
+const { relay, request, phase, epoch, clockFile, observedAt, finalText = relayReply("Restart answer"), controlFile, leaseWorker = false } =
+  JSON.parse(fs.readFileSync(process.argv[2]!, "utf8"));
 let now = epoch;
 Date.now = () => clockFile ? Number(fs.readFileSync(clockFile, "utf8")) : now;
 const cap = phase.startsWith("cap-");
@@ -36,7 +37,7 @@ const ports = {
     }
     if (phase !== "finish" && phase !== "complete-now") await new Promise(() => {});
     if (observedAt !== undefined) await fs.promises.writeFile(clockFile, String(observedAt));
-    return { state: "ended" as const, finalText: finalText ?? relayReply("Restart answer") };
+    return { state: "ended" as const, finalText };
   },
   stop: async (_id: string, action: string) => { console.log(`fixture-stop:${action}`); },
   pollMs: 10,
@@ -44,7 +45,7 @@ const ports = {
 const keepAlive = setInterval(() => {}, 1000);
 try {
 if (phase === "start" || phase === "complete-now" || cap) {
-  const result = await runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: ports });
+  const result = await runClaimedRequest(relay, request, undefined, { leaseWorker, ownerPorts: ports });
   console.log(`fixture-result:${JSON.stringify(result)}`);
 }
 else {

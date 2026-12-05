@@ -81,6 +81,11 @@ export async function expireOwnerLateAnswer(requestId: string, now = Date.now())
   return expired;
 }
 const FILE_NOTE = "[Files were produced; late delivery supports text only, so files are omitted.]";
+
+function requiresPrivateCompletion(body: ExternalRelayCompletion): boolean {
+  return body.outcome === "answered" && body.answer.service !== undefined;
+}
+
 // Telegram measures parsed text in UTF-16 units. Plain text avoids expansion
 // and preserves literal markup; a code point is never cut between surrogates.
 function payloadsFor(pending: LateAnswer, relayId: string, requestId: string,
@@ -119,6 +124,7 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
   const prepared = { pending: undefined as LateAnswer | undefined, run: undefined as RunRecord | undefined };
   let targetId = "";
   let missingContextAlarm = false;
+  let privateCompletionUnavailable = false;
   try {
     await changeRunAsync(requestId, row => {
       if (!row.ownerTurn || row.relayId !== relay.id || !authorize() || !ownerLateDeliveryAllowed(row)) return row;
@@ -129,7 +135,7 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
       // Some older writers persisted the diagnostic and lateAnswer before
       // failureReply was added. Treat that durable diagnostic as failure
       // custody too, so legacy payloads receive the same sanitation.
-      if (row.ownerTurn.failureReply || row.ownerTurn.diagnostic) {
+      if (!requiresPrivateCompletion(pending.body) && (row.ownerTurn.failureReply || row.ownerTurn.diagnostic)) {
         const request = requestSchema.safeParse(ownerRecoveryRequest(row, relay));
         const owner = request.success && (row.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request.data));
         if (!request.success || !owner || pending.body.outcome !== "answered") return row;
@@ -150,7 +156,12 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
           pending = attempted ? { ...pending, status: "uncertain" } : clean;
         }
       }
-      if (pending.status !== "uncertain") {
+      // Only the lease completion transports service metadata to Celestia.
+      // Keep the marked answer for reconciliation and never reuse a /send payload.
+      if (requiresPrivateCompletion(pending.body)) {
+        privateCompletionUnavailable = !ownerLateAnswerTerminal(pending);
+        if (privateCompletionUnavailable) pending.status = "refused";
+      } else if (pending.status !== "uncertain") {
         pending.clientKey ??= cloneClientKey(relay.id, "owner-late-answer", requestId, 0);
         if (!pending.parts) {
           // Retain the exact payload of an older possibly delivered attempt. A
@@ -175,6 +186,10 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
     const run = prepared.run;
     if (!pending || !run || !authorize() || !ownerLateDeliveryAllowed(run)) return { body, delivery: "refused" };
     body = pending.body;
+    if (requiresPrivateCompletion(body)) {
+      if (privateCompletionUnavailable) console.error("Owner relay service reply retained; private completion unavailable", JSON.stringify({ requestId }));
+      return { body, delivery: "unconfirmed" };
+    }
     if (pending.status === "uncertain") return { body, delivery: "unconfirmed" };
     if (!pending.parts) {
       if (missingContextAlarm) console.error("ALARM: Owner relay late delivery pending-delivery-context; answer retained without execution reservation", JSON.stringify({ requestId }));

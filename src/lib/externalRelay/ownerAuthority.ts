@@ -96,23 +96,15 @@ export function liveOwnerRelayProject(conversationId: string): string | null {
   return store?.relays.find(relay => relay.id === run?.relayId)?.targets.find(target => target.id === run?.targetId)?.project ?? null;
 }
 
-export function ownerRelayHandoffOutcome(relayId: string, targetId: string, requestId: string) {
-  return readOwnerHandoffTurn(relayId, targetId, requestId)?.handoffOutcome ?? null;
-}
-
-function readOwnerHandoffTurn(relayId: string, targetId: string, requestId: string, expected?: Pick<RunRecord, "leaseId" | "conversationId" | "ownerTurn">) {
+export function ownerHandoffEvidence(expected: RunRecord) {
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     if (ledger.v !== 1) return null;
-    const run = ledger.runs.find(run => run.requestId === requestId && run.relayId === relayId && run.targetId === targetId);
-    if (expected && (run?.leaseId !== expected.leaseId || run?.conversationId !== expected.conversationId
-      || run?.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId)) return null;
-    return run?.ownerTurn ?? null;
+    const run = ledger.runs.find(run => run.requestId === expected.requestId && run.relayId === expected.relayId && run.targetId === expected.targetId);
+    if (!run || run.leaseId !== expected.leaseId || run.conversationId !== expected.conversationId
+      || run.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId) return null;
+    return run.ownerTurn ?? null;
   } catch { return null; }
-}
-
-export function guestOwnerHandoffEvidence(run: RunRecord) {
-  return readOwnerHandoffTurn(run.relayId, run.targetId, run.requestId, run);
 }
 
 /** Persist the actual Viewer handoff result on the live owner request. */

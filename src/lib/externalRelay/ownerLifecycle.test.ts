@@ -2,11 +2,13 @@ import fs from "node:fs";
 import { expect, jest, spyOn, test } from "bun:test";
 import type { EphemeralAgentResult } from "@/lib/agent/ephemeral";
 import { accountManager } from "@/lib/accounts/manager";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import * as client from "./client";
 import { runClaimedRequest } from "./runner";
 import { relayReply, contextRequest } from "./request.fixture";
 import { updateRelayStore, type PairedRelay } from "./store";
 import { setRelaySwitch } from "./switches";
+import { RELAY_SERVICE_STATUS } from "./protocol";
 
 import { startTestRelay } from "./testRelay";
 import { cloneReceipt } from "./clone.fixture";
@@ -451,6 +453,71 @@ async function deliveryProcess(directory: string, config: Record<string, unknown
     await child.exited; await output; await errors;
   }
 }
+
+test.each([
+  ["expired", true], ["lease_lost", true], ["expired", false], ["lease_lost", false],
+] as const)("late owner reply over the lease worker (%s, service=%p)", async (lease, marked) => {
+  const { readRunLedger, dropRun } = await import("./store");
+  const { readAnswerRecord } = await import("./answers");
+  const epoch = Date.parse("2026-10-24T15:00:00Z");
+  const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/late-service-reply-`);
+  const clockFile = `${directory}/clock`;
+  await fs.promises.writeFile(clockFile, String(epoch));
+  const relay = setupRelay();
+  relay.features = [RELAY_SERVICE_STATUS];
+  expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, new Date(epoch).toISOString())?.locale?.value).toBe("uk");
+  const request = { ...contextRequest, request_id: `late_service_${lease}_${marked}`, features: relay.features,
+    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  const text = "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз.";
+  const answer = { action: "reply", text, reply_to: "m1",
+    ...(marked ? { service: { code: "missing_outcome", language: "uk" } } : {}) };
+  const completions: unknown[] = [], sends: unknown[] = [];
+  const peer = await startTestRelay((req, payload) => {
+    if (req.url?.endsWith("/complete")) {
+      completions.push(payload);
+      return { status: 409, body: { error: { code: "lease_lost" } } };
+    }
+    if (req.url?.endsWith("/send")) {
+      sends.push(payload);
+      return { body: cloneReceipt() };
+    }
+    return { body: { status: "ok" } };
+  });
+  relay.origin = peer.origin; relay.api_base = `${peer.origin}/api/relay/v1`;
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const config = { relay, request, epoch, clockFile, leaseWorker: true };
+  const clock = spyOn(Date, "now").mockReturnValue(epoch + 121_000);
+  try {
+    const result = await deliveryProcess(directory, { ...config, phase: "complete-now", finalText: marked ? null : relayReply(text),
+      observedAt: epoch + (lease === "expired" ? 121_000 : 1000) });
+    const completion = result.split("\n").find(line => line.startsWith("fixture-result:"));
+    expect(JSON.parse(completion?.slice("fixture-result:".length) ?? "null")).toMatchObject({ outcome: "answered", answer });
+    expect(await deliveryProcess(directory, { ...config, phase: "finish" })).not.toContain("fixture-launch:");
+    const record = readAnswerRecord(relay.id, request.target_id, request.request_id);
+    expect(record?.answer).toEqual(answer);
+    expect(record?.delivery).toBe(marked ? "unconfirmed" : "accepted");
+    const row = readRunLedger().runs.find(row => row.requestId === request.request_id);
+    if (marked) {
+      expect(sends).toEqual([]);
+      expect(row).toMatchObject({ capacityReleased: true, ownerTurn: { lateAnswer: { status: "refused", body: { answer } } } });
+      expect(row?.ownerTurn?.completionAttempt).toBeUndefined();
+    } else {
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toMatchObject({ ...delivery, text });
+      expect(row).toBeUndefined();
+    }
+    expect(completions).toHaveLength(lease === "lease_lost" ? 1 : 0);
+    if (lease === "lease_lost") expect(completions[0]).toMatchObject({ outcome: "answered", answer });
+  } finally {
+    clock.mockRestore();
+    const row = readRunLedger().runs.find(row => row.requestId === request.request_id);
+    dropRun(request.request_id);
+    if (row?.runDir) await fs.promises.rm(row.runDir, { recursive: true, force: true });
+    await peer.close();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
 
 for (const timing of ["before", "after", "refusal"] as const) test(`owner handoff ${timing}: preserves its outcome through restart`, async () => {
   const late = timing !== "before";
