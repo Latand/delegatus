@@ -220,7 +220,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
               {/* Under the board's bar, inset like the band below it: the
                   corner's «Needs you» and filter sit in the bar's reserve,
                   so nothing fixed is drawn over the alarm's button. */}
-              {boardAlarm ? <div data-overview-board-alarm="" className="kb-lead mx-[var(--kb-edge)] mt-[var(--kb-stack)] overflow-hidden rounded-[12px] border border-border">{boardAlarm}</div> : null}
+              {boardAlarm ? <div data-overview-board-alarm="" className="kb-lead mx-[var(--kb-edge)] mt-[var(--kb-stack)] shrink-0 overflow-hidden rounded-[12px] border border-border">{boardAlarm}</div> : null}
               {noSeatEver ? <OrchestratorBand phone={false} /> : null}
             </>
           ) : null}
