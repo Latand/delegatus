@@ -1065,7 +1065,9 @@ function serviceCleanupIdentity(root: string, isolated: NodeJS.ProcessEnv): stri
 const HEAD_FILE_LIMITS = { entries: 8192, bytes: 256 * 1024 * 1024 };
 export const headFileCache = (root: string) => new GateCache<TestRun>(cacheDirectory(root, "head-files"), isGreenHeadFile, 24 * 60 * 60_000, HEAD_FILE_LIMITS);
 
-export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets } = {}) {
+export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: {
+  env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets; requireComplete?: boolean;
+} = {}) {
   const started = performance.now();
   const request = options.env ?? process.env;
   const runnerCap = effectiveTestRunnerCap(request);
@@ -1372,6 +1374,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       throw new Error(comparison.baseProblems.map(site => `baseline: ${singleTestLine(site.file)}: incomplete runner has no matching incomplete head evidence: ${singleTestLine(diagnosticName(site))}`).join("\n"));
     }
     if (cutoff && !comparison.introduced.length) throw cutoff;
+    if (options.requireComplete && !comparison.introduced.length) {
+      const missingHead = files.filter(file => !head.completed.includes(file));
+      const missingBase = oldFiles.filter(file => !baseline.completed.includes(file));
+      if (missingHead.length || missingBase.length) {
+        const missing = [...missingHead.map(file => `head: ${file}`), ...missingBase.map(file => `base: ${file}`)];
+        throw new Error(`Incomplete test coverage: ${missing.map(singleTestLine).join(", ")}`);
+      }
+    }
     log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, ${comparison.flaky.length} flaky`);
     return comparison;
   } finally {
