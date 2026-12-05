@@ -17,6 +17,10 @@ export interface CandidateTiming {
   step: keyof typeof PERCEPTIBLE_STEP_MS;
 }
 export type CandidateTimingVector = Record<string, number>;
+export const CANDIDATE_CONFIRMATION_PAIRS = 3;
+// Local measurements allow one extra pair when a measurement is spoiled.
+export const MAX_REHEARSAL_ATTEMPTS = CANDIDATE_CONFIRMATION_PAIRS + 1;
+export interface CandidateTimingPair { base: CandidateTimingVector; candidate: CandidateTimingVector }
 export interface CandidateTimingChange {
   metric: string;
   class: CandidateTiming["step"];
@@ -37,7 +41,7 @@ export function candidateTimingVector(metrics: readonly CandidateTiming[]): Cand
 export function candidateTimingComparison(
   metrics: readonly CandidateTiming[],
   base: CandidateTimingVector | null,
-  confirmation?: { base: CandidateTimingVector; candidate: CandidateTimingVector },
+  pairs: readonly CandidateTimingPair[] = [],
 ): { flags: CandidateTimingChange[]; regressions: CandidateTimingChange[]; notes: CandidateTimingChange[] } {
   const flags: CandidateTimingChange[] = [];
   const regressions: CandidateTimingChange[] = [];
@@ -47,7 +51,7 @@ export function candidateTimingComparison(
     const isFlag = (before: number | undefined, after: number | undefined) =>
       before !== undefined && after !== undefined
       && after - before >= PERCEPTIBLE_STEP_MS[metric.step]
-      && (after >= 2 * before || after > metric.line);
+      && after >= 2 * before;
     const observation = {
       metric: metric.label,
       class: metric.step,
@@ -58,7 +62,9 @@ export function candidateTimingComparison(
     };
     if (isFlag(previous, metric.value)) {
       flags.push(observation);
-      if (confirmation && isFlag(confirmation.base[metric.label], confirmation.candidate[metric.label])) {
+      // With three paired ratios, two perceptible doublings put the median at or above 2×.
+      const reproduced = pairs.filter(pair => isFlag(pair.base[metric.label], pair.candidate[metric.label]));
+      if (pairs.length === CANDIDATE_CONFIRMATION_PAIRS && reproduced.length > pairs.length / 2) {
         regressions.push(observation);
         continue;
       }

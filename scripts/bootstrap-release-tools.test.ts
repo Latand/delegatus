@@ -4,9 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { bootstrapReleaseTools } from "./bootstrap-release-tools";
 
-test("a frozen release cut replaces existing verifier and hook with current main copies", async () => {
+test("a frozen release cut refreshes its tools and the verifier accepts the refreshed capture writer", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "release-tool-bootstrap-"));
   const main = path.join(root, "main");
   const cut = path.join(root, "cut");
@@ -15,7 +14,7 @@ test("a frozen release cut replaces existing verifier and hook with current main
     GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" };
   for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) delete env[key];
   const checkout = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  const tools = ["scripts/release-verify.ts", "scripts/local-gate.ts"] as const;
+  const tools = ["scripts/bootstrap-release-tools.ts", "scripts/capture-readme-media.ts", "scripts/release-verify.ts", "scripts/local-gate.ts"] as const;
   try {
     fs.mkdirSync(main);
     fs.mkdirSync(path.join(main, "scripts"));
@@ -41,9 +40,29 @@ test("a frozen release cut replaces existing verifier and hook with current main
     checkout(cut, "add", ...tools);
     checkout(cut, "commit", "-m", "frozen cut has older tools");
 
-    bootstrapReleaseTools(cut);
+    checkout(cut, "fetch", "--no-tags", "origin", "main");
+    checkout(cut, "restore", "--source=FETCH_HEAD", "--", "scripts/bootstrap-release-tools.ts");
+    execFileSync(process.execPath, ["scripts/bootstrap-release-tools.ts"], { cwd: cut, env });
+    // The frozen checkout supplies the driver's existing imports.
+    for (const file of ["capture-directory.ts", "privacy-publication-gate.ts", "readme-demo-state.ts"]) {
+      fs.symlinkSync(path.join(import.meta.dir, file), path.join(cut, "scripts", file));
+    }
+    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(cut, "node_modules"), "dir");
+    const writer = await import(pathToFileURL(path.join(cut, "scripts/capture-readme-media.ts")).href);
+    const evidence = path.join(root, "retained");
+    const media = path.join(cut, "docs/media/readme");
+    fs.mkdirSync(evidence);
+    fs.mkdirSync(media, { recursive: true });
+    const assets = Array.from({ length: 8 }, (_, i) => {
+      const file = `frame-${i}.svg`;
+      const svg = `<svg><desc>${i}</desc></svg>`;
+      fs.writeFileSync(path.join(media, file), svg);
+      return { path: file, sha256: writer.sha256(svg) };
+    });
+    writer.writeReadmeCaptureRecord(evidence, media, "llv-readme-frozen", 0, writer.readmeCaptureInputs(cut), assets);
     // Execute the refreshed verifier from the old checkout, using real Git.
-    const { verifyRelease } = await import(pathToFileURL(path.join(cut, "scripts/release-verify.ts")).href);
+    const { readmeProvenance, verifyRelease } = await import(pathToFileURL(path.join(cut, "scripts/release-verify.ts")).href);
+    expect(readmeProvenance(cut, undefined, evidence)).toBe(true);
     const cutSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: cut, env, encoding: "utf8" }).trim();
     const ports = { command: async (file: string, args: string[]) => file === "git"
       ? execFileSync(file, args, { cwd: cut, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()

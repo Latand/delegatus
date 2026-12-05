@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateTimingChange } from "@/runtime-host/candidatePerformanceMetrics";
 import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
@@ -1045,13 +1046,13 @@ export interface ViewerHealthEvidence {
   performance?: CandidatePerformanceEvidence;
   artifactPerformance?: { expected: false } | {
     expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
-    scenarioVersion: number; producerRunId: number;
+    scenarioVersion: number; producerRunId: number; notes?: CandidateTimingChange[];
   };
   localChecks?: {
     readiness?: CandidateLocalCheck;
     storage?: CandidateLocalCheck;
     board?: CandidateLocalCheck | null;
-    timing?: CandidateLocalCheck | null;
+    timing?: CandidateRehearsalOutcome["timing"];
     rollback?: CandidateLocalCheck;
     handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
     rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };
@@ -1075,7 +1076,34 @@ export interface ViewerDeploymentOwner {
   startIdentity: string | null;
 }
 
+/** Native checkout recovery is observed independently of release health. */
+export interface DeploymentWorkItem {
+  conversationId: string | null;
+  hostKey: string | null;
+  stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
+  owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
+  state: "recovered" | "owed" | "given_up";
+  reason: string;
+}
+
+export interface DeploymentWorkVerdict {
+  noRestart?: true;
+  state: "observing" | "recovered" | "needs_decision";
+  cutAt: string;
+  deadlineAt: string;
+  settledAt: string | null;
+  recovered: number;
+  owed: number;
+  givenUp: number;
+  inventoryError?: string;
+  /** A bounded sample, with unresolved identities first. */
+  items: DeploymentWorkItem[];
+  /** Relative to the installation state directory. */
+  inventory: string;
+}
+
 export interface ViewerDeploymentStatus {
+  protectedWork?: DeploymentWorkVerdict;
   /** Live adapter observation; does not authorize readiness or terminal state. */
   servingProgress?: string;
   /** Request keys that joined this deployment while it was already active. */
@@ -1133,6 +1161,7 @@ export interface ViewerDeploymentListOptions {
 }
 
 export interface ViewerDeploymentSummary {
+  protectedWork?: DeploymentWorkVerdict;
   deploymentId: string;
   phase: ViewerDeploymentPhase;
   sha: string;
@@ -1202,6 +1231,7 @@ export function viewerDeploymentSummary(row: ViewerDeploymentStatus): ViewerDepl
   return { deploymentId: row.deploymentId, phase: row.phase, sha: row.revision, terminal: row.terminal,
     startedAt: row.createdAt ?? null, finishedAt: row.terminal ? row.updatedAt ?? null : null,
     error: compactViewerDeploymentError(row.error),
+    ...(row.protectedWork ? { protectedWork: row.protectedWork } : {}),
     ...(row.servingProgress ? { servingProgress: compactViewerDeploymentError(row.servingProgress)! } : {}) };
 }
 

@@ -57,7 +57,7 @@ const rawCreatePipelineFromRequest = engineModule.createPipelineFromRequest;
 const createPipelineFromRequest: typeof rawCreatePipelineFromRequest = async (request, ports, options) =>
   await rawCreatePipelineFromRequest({ src: "/codex/creator.jsonl", ...request }, ports, options);
 const { registerPipelineTick } = await import("./controllerSignal");
-const { loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
+const { findPipelineRecord, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision } = await import("./store");
 const { durableStageTurnEvidence } = await import("./durableEvidence");
 const { projectPipelineEvents } = await import("@/lib/lifecycle/projector");
 const { edgeRoundsUsed, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeMaxRounds, failEdgeRoundsUsed, pipelineCompletedUnreviewed } = await import("./failEdgeBudget");
@@ -1760,15 +1760,14 @@ function expectPipelineLeaseFree() {
 
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
-  await create(h.ports, stages);
+  const lane = await create(h.ports, stages);
+  const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
+  // Let admission persist its intent, then hold dispatch at that exact boundary.
+  h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
   await tickPipelines([], h.ports);
-  process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
-  let checks = 0;
-  h.ports.structuredDeliveryPublication = () => ++checks <= 2 ? "ready" : "unbound";
-  try { await tickPipelines([], h.ports); }
-  finally { delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; }
+  if (!reservation()) await tickPipelines([], h.ports);
+  expect(reservation()?.phase).toBe("reserved");
   h.ports.structuredDeliveryPublication = () => "ready";
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.activation?.phase).toBe("reserved");
   return h;
 }
 

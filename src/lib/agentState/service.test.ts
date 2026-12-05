@@ -61,24 +61,27 @@ test.each(["same-process", "new-process"] as const)("a reconciliation publicatio
     boundary === "same-process" ? { ...row, cursorEvidence: undefined } : row, current);
   const writerClaim = `${claimOwner}:${entry.structuredHost!.writerClaimEpoch}`;
   const conversationId = FIXTURE_CONVERSATION;
+  const coveredCursor = boundary === "same-process" ? 5 : 3;
   try {
     const first = journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
       sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "current-turn",
       idleSubject: boundary === "same-process" ? subjectId(entry) : "b".repeat(48), writerClaim,
-      writerEventCursor: boundary === "same-process" ? 3 : 9 } });
+      writerEventCursor: boundary === "same-process" ? coveredCursor : 9 } });
     await f.service.reconcile(f.entry());
     expect(journal.readSession({ conversationId })!.revision).toBeGreaterThan(first.revision);
+    const publication = journal.replay(first.seq).events.find(event => event.kind === "session-status");
+    expect(publication?.payload).toMatchObject({ nativeCursor: 3, writerEventCursor: coveredCursor });
     for (const event of [{ kind: "turn-started", turnId: "prior-turn", seq: 1 },
       { kind: "turn-ended", turnId: "prior-turn", seq: 2, status: "completed" }] as const) {
       journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`, event)!);
       const session = journal.readSession({ conversationId })!;
-      expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn", writerStatus: { eventCursor: 3 } });
+      expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn", writerStatus: { eventCursor: coveredCursor } });
       const operationId = `retire-after-${event.seq}`;
       expect(journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId, idempotencyKey: operationId,
         onlyIfIdle: { revision: session.revision, writerClaim } }).receipt.status).toBe("rejected");
     }
     journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`,
-      { kind: "turn-ended", turnId: "current-turn", seq: 4, status: "completed" })!);
+      { kind: "turn-ended", turnId: "current-turn", seq: coveredCursor + 1, status: "completed" })!);
     expect(journal.readSession({ conversationId })?.turn).toBe("idle");
   } finally { f.service.stop(); journal.close(); }
 });

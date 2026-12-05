@@ -3,7 +3,7 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
 import { publishStructuredHostProjection } from "@/lib/runtime/structuredDeliveryController";
-import type { AgentProjection } from "./model";
+import { agentTurnNativeCursor, type AgentProjection } from "./model";
 import { requireAgentFilesRevision } from "./store";
 
 export async function publishAgentProjection(registry: AgentRegistry, client: RuntimeHostClient | null,
@@ -27,6 +27,7 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
   const observed = projection.facts.owner.value === "held" && projection.facts.turn.evidence.source === "host-memory"
     ? projection.cursorEvidence?.memory : null;
   const writerEventCursor = Math.max(covered ?? -1, observed ?? -1);
+  const nativeCursor = agentTurnNativeCursor(projection.facts.turn);
   let invalidateFiles = projection.pendingFilesRevision !== false;
   if (!invalidateFiles && (session.host !== host || session.turn !== turn || session.activeTurnId !== activeTurnId
     || (session.writerClaim ?? null) !== writerClaim)) {
@@ -39,6 +40,7 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
     expectedSessionRevision: session.revision,
     producer: { kind: "viewer", eventKey: `agent-state:${projection.subject}:${projection.revision}` },
     payload: { conversationId: projection.conversationId, sessionKey: entry.key, idleSubject: projection.subject, idleBoundary: turnBinding(entry), host, turn, activeTurnId,
-      writerClaim, ...(writerEventCursor >= 0 && { writerEventCursor }), reconciliationRevision: projection.revision } }, invalidateFiles);
+      writerClaim, ...(writerEventCursor >= 0 && { writerEventCursor }),
+      ...(nativeCursor !== undefined && { nativeCursor }), reconciliationRevision: projection.revision } }, invalidateFiles);
   return current();
 }

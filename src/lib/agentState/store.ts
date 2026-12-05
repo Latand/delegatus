@@ -12,7 +12,7 @@ import {
   type AntigravityAgentStatesView,
 } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { AGENT_STATE_POLICY, emptyAgentStateMetrics, cursorEvidenceMatches, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
+import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, cursorEvidenceMatches, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
 
 export function copyAgentStateRow<T>(row: T): T {
   if (row === null || typeof row !== "object") return row;
@@ -42,7 +42,9 @@ export function normalizeAgentStateRows(value: unknown, kind: "projection" | "jo
   const journalSubjectIndex = kind === "journal" ? new Map<string, AgentStateJournal>() : null;
   for (const [key, row] of Object.entries(value)) {
     if (!row || row.version !== 1 || key.length > 128 || Buffer.byteLength(JSON.stringify(row)) > 8192
-      || (kind === "projection" && (!validAgentFacts(row.facts) || row.subject !== row.facts.subject || !row.verdict || !Number.isSafeInteger(row.revision)))
+      || (kind === "projection" && (!validAgentFacts(row.facts) || row.subject !== row.facts.subject
+        || !validHandoffObservation(row)
+        || !row.verdict || !Number.isSafeInteger(row.revision)))
       || (kind === "journal" && (row.id !== key || typeof row.at !== "number" || !Array.isArray(row.evidence) || row.evidence.length > 16 || !row.evidence.every(validAgentEvidence)))) throw new Error("invalid agent-state row");
     if (kind === "metrics") {
       const metrics = normalizeAgentStateMetrics(row);
@@ -95,6 +97,7 @@ export interface StateObservation {
   conversationRevision: string;
   projection: AgentProjection;
   journal: AgentStateJournal;
+  previousRevision: number | undefined;
   repair: boolean;
   repairConversation?: boolean;
 }
@@ -183,7 +186,7 @@ function semantic(row: AgentProjection): string {
         : undefined;
       return [key, factMeaning(value, semanticValue)];
     }));
-  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.verdict.state, row.verdict.reason,
+  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
     row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable]);
 }
 /** Inputs exposed by the board that can change even while the session stays idle. */
@@ -193,6 +196,40 @@ function boardFacts(row: AgentProjection): string {
     transcript.determined ? transcript.value.artifact : null,
     obligations.determined ? obligations.value : null, attention.determined ? attention.value : null,
     row.verdict.state, row.verdict.quality, row.verdict.reason, row.verdict.stuck]);
+}
+
+/** Carry evidence across a projection replacement under the registry write lock. */
+function retainHandoffEvidence(file: RegistryFile, old: AgentProjection, next: AgentProjection): void {
+  const { owner, turn } = old.facts;
+  const position = agentTurnNativeCursor(turn);
+  let priorCursor = old.observedEventCursor ?? position;
+  if (priorCursor === undefined && owner.determined && owner.value === "held") {
+    // Before observedEventCursor a conflict kept its memory position only in
+    // the observation journal. An exit or pruning can remove that witness.
+    const journal = registryLatestAgentStateJournalBySubject(file, old.subject);
+    if (journal?.at === owner.evidence.observedAt && journal.evidence.some(e =>
+      e.source === turn.evidence.source && e.ref === turn.evidence.ref && e.subjectRevision === turn.evidence.subjectRevision)) {
+      for (const evidence of journal.evidence) {
+        const cursor = memoryEvidenceCursor(evidence);
+        if (cursor !== undefined) priorCursor = Math.max(priorCursor ?? 0, cursor);
+      }
+    }
+    if (priorCursor === undefined) next.handoffCoverageUnknown = true;
+  }
+  if (old.handoffCoverageUnknown) next.handoffCoverageUnknown = true;
+  if (priorCursor !== undefined) next.observedEventCursor = Math.max(next.observedEventCursor ?? 0, priorCursor);
+
+  next.handoffTurns = old.handoffTurns;
+  if (old.turnPublished || !turn.determined || turn.value.state !== "open" || turn.evidence.source !== "host-memory") return;
+  const id = turn.value.localRef;
+  const current = next.facts.turn;
+  if (id && position !== undefined && current.determined && current.value.state === "open"
+    && current.value.localRef === id && (agentTurnNativeCursor(current) ?? -1) >= position) return;
+  if (!id || position === undefined || old.handoffTurns === null) { next.handoffTurns = null; return; }
+  const turns = new Map(old.handoffTurns?.map(t => [t.id, t.cursor]));
+  turns.set(id, Math.max(turns.get(id) ?? 0, position));
+  const retained = [...turns].map(([id, cursor]) => ({ id, cursor }));
+  next.handoffTurns = Buffer.byteLength(JSON.stringify(retained)) <= 2048 ? retained : null;
 }
 
 /** The repair, conversation axis, journal, metrics and Antigravity projection
@@ -207,7 +244,9 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
     const old = isAntigravity
       ? antigravityStates.get(observation.projection.subject) ?? file.agentStates[observation.projection.subject]
       : file.agentStates[observation.projection.subject];
+    if (old?.revision !== observation.previousRevision) return null;
     const next = copyAgentStateRow(observation.projection);
+    if (old) retainHandoffEvidence(file, old, next);
     const open = next.facts.turn.determined && next.facts.turn.value.state === "open";
     if (observation.repair) {
       current.structuredHost!.activeTurnRef = null;
@@ -303,6 +342,14 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
         nativeId: old?.facts.turn.determined ? old.facts.turn.value.nativeId : null, cacheRef: observation.entry.structuredHost?.activeTurnRef ?? null },
       toTurn: { state: next.facts.turn.determined ? next.facts.turn.value.state : null,
         nativeId: next.facts.turn.determined ? next.facts.turn.value.nativeId : null, cacheRef: current.structuredHost?.activeTurnRef ?? null } };
+    // Oversized retained evidence has an explicit unknown disposition. Keep the
+    // projection readable under the same row limit after a predecessor restart.
+    if ((next.handoffTurns?.length || next.nativeConflicts?.length || next.retainedBackground?.length)
+      && Buffer.byteLength(JSON.stringify(next)) > 8192) {
+      if (next.handoffTurns?.length) next.handoffTurns = null;
+      if (next.nativeConflicts?.length) next.nativeConflicts = null;
+      if (next.retainedBackground?.length) next.retainedBackground = null;
+    }
     normalizeAgentStateRows({ [next.subject]: next }, "projection");
     normalizeAgentStateRows({ [journal.id]: journal }, "journal");
     if (!file.agentStateJournal[journal.id]) {
@@ -389,6 +436,9 @@ export function acknowledgeAgentProjection(registry: AgentRegistry, subject: str
     const primary = file.agentStates[subject];
     const row = primary ?? antigravityStates.get(subject);
     if (!row || row.revision !== revision || !row.pendingPublication) return false;
+    if (row.facts.turn.determined && row.facts.turn.value.state === "open" && agentTurnNativeCursor(row.facts.turn) !== undefined) {
+      row.turnPublished = true;
+    }
     row.pendingPublication = false;
     row.pendingFilesRevision = false;
     if (!primary) antigravityStates.set(subject, row);

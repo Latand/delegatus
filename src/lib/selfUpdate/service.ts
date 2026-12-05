@@ -63,6 +63,7 @@ import { checkoutDeploymentByIdempotencyKey, checkoutDeployments, saveCheckoutDe
 import { firstError, runGit } from "./git";
 import { comparePackageVersions, manualInstallRoot, PackageRunner, packageRoot, packageVersion, registryRevision } from "./package";
 import { installAction, launcherService, runInstallAction, type ServiceRecovery } from "./actions";
+import { CheckoutWorkObserver, type WorkEvidence } from "./protectedWork";
 import { ApplyController, writeAtomic } from "./apply";
 import { rememberedStartIdentity } from "./pid";
 import { LAUNCHER_RECORD_ENV, type ModeDecision } from "./mode";
@@ -96,6 +97,7 @@ export interface RunnerPort {
 
 export interface ServiceDeps {
   now(): number;
+  protectedWork?: WorkEvidence;
   env: Readonly<Record<string, string | undefined>>;
   /** `<state>/self-update`. */
   dir: string;
@@ -258,11 +260,13 @@ export class SelfUpdateService {
   private admittedWork: { gateId: string; ids: Set<string> } | null = null;
   private autoBlockers: QuietBlockers | null = null;
   private readonly greenReader: NonNullable<ServiceDeps["green"]>;
+  private readonly protectedWork?: CheckoutWorkObserver;
   private observedWork: ObservedWork | null = null;
 
   constructor(private readonly deps: ServiceDeps) {
     this.disabledByAdmin = (deps.env.DELEGATUS_DISABLE_SELF_UPDATE ?? deps.env.LLV_DISABLE_SELF_UPDATE) === "1";
-    this.apply = new ApplyController(deps.dir);
+    this.protectedWork = deps.protectedWork && new CheckoutWorkObserver(deps.dir, deps.protectedWork, deps.now);
+    this.apply = new ApplyController(deps.dir, this.protectedWork && ((id, mode) => this.protectedWork!.capture(id, mode)), deps.now);
     this.recoverReadyApply = this.apply.current?.state === "ready";
     this.auto = readAuto(join(deps.dir, "auto.json"));
     this.greenReader = deps.green ?? new GreenReader();
@@ -326,6 +330,7 @@ export class SelfUpdateService {
 
   /** Called only by the release-owning web process after its fence is active. */
   startAuto(): void {
+    this.protectedWork?.start();
     this.stopPressureSweep ??= registerDiskPressureSweep("releases", () => { void this.retentionTick(); });
     this.stopCleanerSweep ??= registerCleanerReleaseSweep(id => this.retainForCleaner(id));
     if (this.autoTimer) return;
@@ -1782,6 +1787,7 @@ export class SelfUpdateService {
     const applyIntent = this.apply.current!;
     const binding = JSON.stringify(applyIntent);
     await this.waitForLaunchSetup(applyIntent);
+    if (applyIntent.deploymentId) await this.protectedWork?.prepare(applyIntent.deploymentId);
     const activity = quietDispatchVersion(this.deps.quiet, this.deps.now());
     const current = await this.decide();
     if (!current.record) throw new StaleApplyDispatch("The launcher is unavailable; accepted custody is retained");
@@ -1927,7 +1933,7 @@ export class SelfUpdateService {
           const detail = "The replacement launcher failed its load check before restart";
           const occupied = this.reserve(record, () => {
             writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
-            this.apply.patch({ state: "switching", switchedAt: new Date(this.deps.now()).toISOString(), detail });
+            this.apply.patch({ state: "switching", detail });
             this.apply.restoreUntaken(record);
             writeAtomic(launcherControlFile(record.requestFile, "trial"), {
               requestId: intent.requestId, target: intent.target, rollbackPointer: intent.rollbackPointer, previousEntry,
@@ -1978,7 +1984,10 @@ export class SelfUpdateService {
         this.saveNow(); intent = this.apply.current;
       }
       if (!intent || intent.state !== "ready") return refuse(409, "cannot-restart", "A launcher apply is already active");
-      try { await this.waitForLaunchSetup(intent); }
+      try {
+        await this.waitForLaunchSetup(intent);
+        if (intent.deploymentId) await this.protectedWork?.prepare(intent.deploymentId);
+      }
       catch (error) { this.failApply(error); return refuse(409, "cannot-restart", error instanceof Error ? error.message : String(error)); }
       if (this.apply.current?.requestId !== intent.requestId || this.apply.current.state !== "ready") {
         return refuse(409, "cannot-restart", "Update custody changed while waiting for stage launch setup");
@@ -1992,7 +2001,7 @@ export class SelfUpdateService {
         requestId: intent.requestId, target: intent.target, rollbackPointer: intent.rollbackPointer, previousEntry, state: "starting", at: intent.startedAt,
       });
       writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
-      this.apply.patch({ state: "switching", externalRestart: true, switchedAt: new Date(this.deps.now()).toISOString() });
+      this.apply.patch({ state: "switching", externalRestart: true });
     }
     try {
       if (this.deps.install) this.deps.install.run(action);
@@ -2187,7 +2196,8 @@ export class SelfUpdateService {
         const at = new Date(this.deps.now()).toISOString();
         saveCheckoutDeployment(this.deps.dir, { deploymentId, idempotencyKey: request.idempotencyKey, requestedRevision: requestedRevision ?? target, revision: target,
           phase: alreadyServing ? "succeeded" : "admitted", terminal: alreadyServing, candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
-          health: [], error: null, ...(alreadyServing ? { servingProgress: "Already serving the requested revision; nothing was restarted." } : {}),
+          health: [], error: null, ...(alreadyServing && this.protectedWork ? { protectedWork: this.protectedWork.capture(deploymentId, "no-restart") } : {}),
+          ...(alreadyServing ? { servingProgress: "Already serving the requested revision; nothing was restarted." } : {}),
           owner: { pid: record.launcher.pid, startIdentity: record.launcher.startIdentity }, createdAt: at, updatedAt: at, revisionNumber: 1 });
         try { if (!alreadyServing) {
           const started = this.startCheckout(record, revision, "seat", deploymentId);
@@ -2682,6 +2692,7 @@ export class SelfUpdateService {
   }
 
   stop(): void {
+    this.protectedWork?.stop();
     this.stopPressureSweep?.(); this.stopPressureSweep = undefined;
     this.stopCleanerSweep?.(); this.stopCleanerSweep = undefined;
     this.stopped = true;

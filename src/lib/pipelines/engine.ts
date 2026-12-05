@@ -39,7 +39,7 @@ import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
 import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
-import { startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
+import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -5528,7 +5528,8 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   const error = deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }) ?? pipeline);
   if (error) return { ok: false, error };
   let operation = delivery.operation;
-  if (operation?.state === "settled" && operation.result?.outcome === "superseded") {
+  if (operation?.state === "settled" && supersededAdmission(operation)) {
+    operation.result!.outcome = "superseded";
     // The old admission executed nothing. Record its disposition before a
     // replacement is reserved under this tick's current ownership and fence.
     recordSettledPublicationFailure(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null,
@@ -5550,6 +5551,22 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
   return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
+}
+
+function retirePendingStageReservation(pipeline: Pipeline): void {
+  const operation = pipeline.delivery?.operation;
+  if (operation?.state === "pending") {
+    operation.state = "settled";
+    operation.result = { ok: false, outcome: "superseded", error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED };
+  } else if (operation?.state === "settled" && supersededAdmission(operation)) {
+    operation.result!.outcome = "superseded";
+  }
+}
+
+function supersededAdmission(operation: NonNullable<NonNullable<Pipeline["delivery"]>["operation"]>): boolean {
+  const result = operation.result;
+  return result?.outcome === "superseded" || (result?.ok === false && !result.outcome && !result.failure
+    && !operation.executor && result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED);
 }
 
 function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAttempt | null): boolean {
@@ -5638,7 +5655,7 @@ function settledPublicationRefusal(pipeline: Pipeline): RefusedPublication | nul
   const operation = pipeline.delivery?.operation;
   const result = operation?.result;
   if (operation?.state !== "settled" || !result) return null;
-  if (!result.ok) return result;
+  if (!result.ok) return supersededAdmission(operation) ? { ...result, outcome: "superseded" } : result;
   return result.remote === "unreachable" && !result.uncertain
     ? { ok: false, error: result.detail, remote: "unreachable" } : null;
 }
@@ -5682,7 +5699,7 @@ function publicationDeadlineCause(published: RefusedPublication): string | null 
   if (publicationDependencyValidationDeadline(published)) return "validation of the existing dependency installation reached its deadline";
   if (!published.failure?.retryableDeadline) return null;
   if (published.failure.memoryAdmissionDeferred) return PUBLICATION_MEMORY_DEFERRAL;
-  return published.failure.admissionDeadline ? "the pre-push hook's CPU admission lock-wait budget expired before checks started"
+  return published.failure.admissionDeadline ? "waiting for CPU admission for publication checks"
     : "a check reached its execution deadline without a verdict";
 }
 
@@ -5770,7 +5787,7 @@ async function retryRefusedPublication(
     ports.scheduleTick?.(0);
     return true;
   }
-  const schedule = app403 ? `${unixMs(record.retryAt) === appDeadline ? "automatic retry window ends" : "next automatic retry"} at ${record.retryAt}` : deadlineCause ? `automatic capacity retry ${record!.failures} at ${record!.retryAt}`
+  const schedule = failure?.admissionDeadline ? `next automatic retry at ${record.retryAt}` : app403 ? `${unixMs(record.retryAt) === appDeadline ? "automatic retry window ends" : "next automatic retry"} at ${record.retryAt}` : deadlineCause ? `automatic capacity retry ${record!.failures} at ${record!.retryAt}`
     : `automatic retry ${record!.failures} of ${PUBLICATION_RETRY_DELAYS_MS.length} at ${record!.retryAt}`;
   await keepPassedStageUnpublished(pipeline, attempt, app403 ? `${APP_PUSH_WAIT_REASON}; ${schedule}` : deadlineCause ? `${deadlineCause}; ${schedule}`
     : notLanded ? `${publicationInterruptionCause(failure)}; ${schedule}`
@@ -5790,7 +5807,7 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
   const notLanded = publicationNotLanded(result);
   const deadlineCause = publicationDeadlineCause(result);
   recordPublicationFailure(pipeline, attempt ?? undefined, { operationId: operation.id, epoch: operation.epoch, at: ports.now(),
-    cause: failure?.retryableApp403 ? "app-git-403" : deadlineCause ? "infrastructure-deadline" : notLanded ? "interrupted" : publicationRemoteRefusal(failure) ? "remote-refusal" : "check-failure",
+    cause: result.outcome === "superseded" ? "superseded" : failure?.retryableApp403 ? "app-git-403" : deadlineCause ? "infrastructure-deadline" : notLanded ? "interrupted" : publicationRemoteRefusal(failure) ? "remote-refusal" : "check-failure",
     detail: (deadlineCause
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : result.error)).slice(0, 400),
     recoverable: result.remote === "unreachable" || recoverablePublication(result) },
@@ -6907,7 +6924,7 @@ async function retryPassedStageCommit(pipeline: Pipeline, ports: PipelinePorts):
   }
   attempt.state = "committing";
   attempt.error = null;
-  // An explicit retry grants a fresh admission window for this preserved pass.
+  // Discard any legacy capacity timer when retrying the preserved pass.
   delete attempt.settlementAdmissionRetry;
   delete attempt.settlementPreparationWait;
   pipeline.state = "running";
@@ -14229,10 +14246,6 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
     const stage = currentStage(preview);
     const attempt = stage ? currentAttempt(preview, stage.id) : null;
     if (!stage || !attempt) continue;
-    if (attempt.settlementAdmissionRetry && unixMs(attempt.settlementAdmissionRetry.retryAt) > unixMs(ports.now())) {
-      ports.scheduleTick?.(unixMs(attempt.settlementAdmissionRetry.retryAt) - unixMs(ports.now()));
-      continue;
-    }
     const flow = stage.kind === "review-loop" && attempt.flowId ? ports.getFlow(attempt.flowId) : null;
     const approved = stage.kind === "review-loop" && flow?.state === "approved";
     if (preview.cursor?.state !== "committing" && !approved) continue;
@@ -14291,6 +14304,8 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
       continue;
     }
     if (descriptor === null) { ports.scheduleTick?.(250); continue; }
+    // Direct settlement can take over a handoff queued by a scoped pass.
+    forgetControllerCapacityWait(preview.id, "settlement");
     const abort = new AbortController();
     let validation: Promise<void> | undefined;
     const revalidate = () => validation ??= withViewerOperation("pipelines.revalidate", async () => {
@@ -14454,14 +14469,32 @@ export async function settlePendingStageGit(ports: PipelinePorts = defaultPipeli
   return changed;
 }
 
-// Unavailable controller capacity gets a durable clock on the attempt. A
-// producer's report may precede its terminal turn, so its clock starts only
-// when this stage first asks for a job and capacity refuses it.
-const STAGE_SETTLEMENT_ADMISSION_WAIT_MS = 15 * 60_000;
+const STAGE_SETTLEMENT_PREPARATION_WAIT_MS = 15 * 60_000;
 const STAGE_SETTLEMENT_ADMISSION_SUPERSEDED = "publication admission superseded by the passed-stage settlement decision";
 const STAGE_SETTLEMENT_PREPARATION_DETAIL = "passed-stage settlement is waiting for fresh branch ownership evidence";
 const STAGE_SETTLEMENT_OWNERSHIP_PARK = "committing the passed stage: branch ownership preparation did not stabilize within 15 minutes: ";
 const LEGACY_SETTLEMENT_OWNERSHIP_CHANGE = "pipeline branch ownership changed during settlement";
+
+const legacyCapacityPark = "no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
+
+function resumeLegacyCapacityPark(pipeline: Pipeline): boolean {
+  const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
+  const operation = pipeline.delivery?.operation;
+  if (pipeline.state !== "needs_decision" || pipeline.closedAt || pipeline.hiddenAt || pipeline.dismissedAt
+    || pipeline.cursor?.state !== "committing" || attempt?.verdict?.status !== "pass"
+    || attempt.settlementAdmissionRetry?.failures !== 3 || pipeline.remoteAction?.state === "pending"
+    || (operation && (operation.state !== "settled" || operation.epoch !== pipeline.delivery?.epoch))) return false;
+  const custody = attempt.state === "needs_decision" && pipeline.stateDetail === attempt.error
+    && attempt.error === `settling the stage push: ${legacyCapacityPark}\n${CUSTODY_ACCEPTANCE_RECOVERY}`;
+  if (!custody && !(attempt.state === "passed" && pipeline.stateDetail === `publishing the passed stage: ${legacyCapacityPark}`)) return false;
+  if (operation && supersededAdmission(operation)) operation.result!.outcome = "superseded";
+  attempt.state = custody ? "committing" : "passed";
+  attempt.error = null;
+  delete attempt.settlementAdmissionRetry;
+  pipeline.state = "running";
+  pipeline.stateDetail = null;
+  return true;
+}
 
 /** Recover parks written before ownership changes stayed on automatic backoff. */
 function resumeParkedStageSettlement(pipeline: Pipeline, ports: PipelinePorts, explicit = false): boolean {
@@ -14523,7 +14556,7 @@ async function recordStageSettlementPreparationFailure(preview: Pipeline, identi
     // A recorded competing write calls for another read. Keep the accepted
     // attempt and its dismissal intact while the controller backs off.
     if (!(error instanceof StageBranchOwnershipChange)
-      && unixMs(now) - unixMs(attempt.settlementPreparationWait.startedAt) >= STAGE_SETTLEMENT_ADMISSION_WAIT_MS) {
+      && unixMs(now) - unixMs(attempt.settlementPreparationWait.startedAt) >= STAGE_SETTLEMENT_PREPARATION_WAIT_MS) {
       const detail = `${STAGE_SETTLEMENT_OWNERSHIP_PARK}${reason}; retry-stage to settle the preserved head`;
       stageSettlementEffects.set(current, notes);
       try { await park(current, detail, attempt); }
@@ -14550,49 +14583,26 @@ async function recordStageSettlementPreparationFailure(preview: Pipeline, identi
   }
 }
 
-async function parkUnadmittedStageSettlement(preview: Pipeline, ports: PipelinePorts, publicationCapacityMissing = false): Promise<boolean> {
+/** Only the scheduling hint is volatile. Leave the accepted attempt and exact
+ * reservation under their existing fences until a fresh controller selection. */
+async function waitForStageHandoff(preview: Pipeline, pool: "settlement" | "publication", ports: PipelinePorts): Promise<boolean> {
   const attempt = preview.cursor && currentAttempt(preview, preview.cursor.stageId);
   if (preview.state !== "running" || preview.cursor?.state !== "committing" || attempt?.verdict?.status !== "pass"
-    || (!publicationCapacityMissing && pipelineControllerJobLanes().includes(preview.id)) || preview.delivery?.operation?.state === "running") return false;
-  const windowStartsAt = attempt.settlementAdmissionRetry?.retryAt;
-  const remaining = windowStartsAt
-    ? unixMs(windowStartsAt) + STAGE_SETTLEMENT_ADMISSION_WAIT_MS - unixMs(ports.now()) : 0;
-  if (remaining > 0) { ports.scheduleTick?.(remaining); return false; }
+    || preview.delivery?.operation?.state === "running") return false;
+  const detail = handoffWaitDetail(pool);
+  if (preview.stateDetail?.startsWith(detail)) {
+    waitForControllerCapacity(preview.id, pool, preview.stateDetail.slice(detail.length));
+    return false;
+  }
   const fence = controllerTickFingerprint(preview);
   return withPipelineMutation(async (pipelines, persist) => {
     const current = pipelines.find(pipeline => pipeline.id === preview.id);
-    if (!current || controllerTickFingerprint(current) !== fence
-      || (!publicationCapacityMissing && pipelineControllerJobLanes().includes(current.id))) return false;
-    const recorded = currentAttempt(current, current.cursor!.stageId)!;
-    if (!recorded.settlementAdmissionRetry) {
-      // A report can precede the end of the producer's turn by hours. Start
-      // this clock only when this stage actually asks for unavailable capacity.
-      recorded.settlementAdmissionRetry = { failures: 0, retryAt: ports.now() };
-      current.stateDetail = "passed-stage settlement is waiting for a controller job";
-      await persist([current]);
-      ports.scheduleTick?.(STAGE_SETTLEMENT_ADMISSION_WAIT_MS);
-      return true;
-    }
-    const failures = (recorded.settlementAdmissionRetry?.failures ?? 0) + 1;
-    if (failures <= 3) {
-      const delay = [60_000, 5 * 60_000, 15 * 60_000][failures - 1]!;
-      recorded.settlementAdmissionRetry = { failures, retryAt: new Date(unixMs(ports.now()) + delay).toISOString() };
-      current.stateDetail = `no controller job became available for passed-stage settlement within 15 minutes; automatic retry ${failures}/3 at ${recorded.settlementAdmissionRetry.retryAt}`;
-      await persist([current]);
-      ports.scheduleTick?.(delay);
-      return true;
-    }
-    const detail = "no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
-    // Pending means no executor was admitted. Retire this reservation under
-    // the same lane/epoch fence; a stale publisher can no longer consume it.
-    const operation = current.delivery?.operation;
-    if (operation?.state === "pending") {
-      operation.state = "settled";
-      operation.result = { ok: false, error: STAGE_SETTLEMENT_ADMISSION_SUPERSEDED };
-    }
-    if (recorded.state === "passed") await park(current, `publishing the passed stage: ${detail}`);
-    else await park(current, `settling the stage push: ${detail}\n${CUSTODY_ACCEPTANCE_RECOVERY}`, recorded);
+    if (!current || controllerTickFingerprint(current) !== fence || controllerJobRunning(current.id, pool)) return false;
+    delete currentAttempt(current, current.cursor!.stageId)!.settlementAdmissionRetry;
+    const since = ports.now();
+    current.stateDetail = detail + since;
     await persist([current]);
+    waitForControllerCapacity(current.id, pool, since);
     return true;
   });
 }
@@ -15119,6 +15129,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
           pipelineChanged = reconcileParkedUsageLimit(pipeline) || pipelineChanged;
           pipelineChanged = await reconcileParkedProviderRetry(pipeline, lanePorts, persistPipeline) || pipelineChanged;
           pipelineChanged = reconcileParkedVerdictMiss(pipeline, lanePorts) || pipelineChanged;
+          pipelineChanged = resumeLegacyCapacityPark(pipeline) || pipelineChanged;
           pipelineChanged = resumeParkedStageSettlement(pipeline, lanePorts) || pipelineChanged;
           pipelineChanged = await reconcileParkedPublicationRepair(pipeline, lanePorts) || pipelineChanged;
           pipelineChanged = await reconcileParkedDelivery(pipeline, lanePorts) || pipelineChanged;
@@ -15160,7 +15171,11 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         if (lane.cursor?.state !== "committing" && !lane.delivery?.pendingFirstPullRequest
           && !(stage?.kind === "review-loop" && attempt?.flowId && ports.getFlow(attempt.flowId)?.state === "approved")) continue;
         settlementOwnedPublications.add(lane.id);
-        if (attempt?.settlementAdmissionRetry && unixMs(attempt.settlementAdmissionRetry.retryAt) > unixMs(ports.now())) continue;
+        if (lane.stateDetail?.startsWith(handoffWaitDetail("publication")) && lane.delivery?.operation?.state === "pending"
+          && (!controllerCapacityAvailable(lane.id, "publication") || !controllerCapacityAvailable(lane.id, "settlement"))) {
+          await waitForStageHandoff(lane, "publication", ports);
+          continue;
+        }
         const jobPorts = { ...ports };
         const admitted = queueControllerJob(lane.id, waitOutsideCapacity => withControllerPipelineScope([lane.id], async () => {
           const changed = await settlePendingStageGit(jobPorts);
@@ -15171,11 +15186,11 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
               await publishPipelineBranch(current, jobPorts.exec, { acceptedSha: operation.sha, now: jobPorts.now });
             }, () => controllerPipelineVersion(lane.id), "publication");
             if (admitted) await waitOutsideCapacity(waitForPipelineControllerJob(lane.id, "publication"));
-            else await parkUnadmittedStageSettlement(current, jobPorts, true);
+            else await waitForStageHandoff(current, "publication", jobPorts);
           }
           return changed;
         }));
-        if (!admitted) result.changed = await parkUnadmittedStageSettlement(lane, ports) || result.changed;
+        if (!admitted) result.changed = await waitForStageHandoff(lane, "settlement", ports) || result.changed;
       }
     } else result.changed = await settlePendingStageGit(ports, settledGitIds) || result.changed;
     result.changed = await drainRuntimeSwitches(ports) || result.changed;
@@ -17850,14 +17865,7 @@ async function applyPipelinePatch(
         current.state = "running";
         current.pausedState = null;
         current.stateDetail = "passed stage head verification and publication pending";
-        const operation = current.delivery?.operation;
-        // This result records unavailable admission, with no publisher or hook
-        // verdict. Replaying it would undo the renewed window after custody
-        // succeeds. Real publication refusals retain their existing receipt.
-        const expiredAdmission = operation?.state === "settled" && operation.epoch === current.delivery?.epoch
-          && operation.sha === current.lastPassedCommit && operation.result?.ok === false
-          && operation.result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED && !operation.result.failure;
-        if (current.delivery && (operation?.state === "pending" || expiredAdmission)) delete current.delivery.operation;
+        retirePendingStageReservation(current);
         delete current.publicationAdmission;
         await persist(); requestPipelineTick();
         return { pipeline: current };
@@ -17901,7 +17909,7 @@ async function applyPipelinePatch(
         current.stateDetail = null;
         // The old pending fence named the parked state. A replacement remains
         // per-lane and cannot race a running writer (refused above).
-        if (current.delivery.operation?.state === "pending") delete current.delivery.operation;
+        retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
       const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,

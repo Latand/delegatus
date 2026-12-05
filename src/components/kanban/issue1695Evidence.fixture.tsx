@@ -3983,8 +3983,11 @@ if (PROTO) {
    frames, a taskless round with no review window to open them in. `&decisions=long`
    gives the first seat question a ninety-character title and a long recommended option. */
 const DECISIONS = params.get("decisions");
+/* `&decisions=secrets-long` is the same board with two more requests whose names are long: a file with a
+   54-character name, and a 57-character variable written to the short file `.env`. */
+const SECRETS = DECISIONS === "secrets" || DECISIONS === "secrets-long";
 let secretRequests: import("@/lib/secretRequests/view").SecretRequestView[] = [];
-if (DECISIONS === "secrets") {
+if (SECRETS) {
   const common = {
     project: PROJECT, state: "pending", expiresAt: Date.parse(iso(-55 * MIN)), format: "token", minLength: 12,
     requester: { title: L("Integration stage", "Етап налаштування інтеграції"), engine: "codex", role: "stage",
@@ -3998,6 +4001,12 @@ if (DECISIONS === "secrets") {
       destination: { kind: "file", path: "/workspace/atlas/integrations/report-service/local/report-token.txt", effect: "file-create", git: "ignored" } },
     { ...common, id: `sr_${"2".repeat(32)}`, createdAt: Date.parse(iso(20)), destinationRevision: "b".repeat(64),
       destination: { kind: "env", path: "/workspace/atlas/integrations/report-service/.env", key: "REPORT_SERVICE_TOKEN", effect: "env-add", git: "ignored" } },
+    ...(DECISIONS === "secrets-long" ? [
+      { ...common, id: `sr_${"3".repeat(32)}`, createdAt: Date.parse(iso(30)), destinationRevision: "d".repeat(64),
+        destination: { kind: "file", path: "/workspace/atlas/integrations/report-service/local/remote-desktop-gateway-service-account-credentials.txt", effect: "file-create", git: "ignored" } },
+      { ...common, id: `sr_${"4".repeat(32)}`, createdAt: Date.parse(iso(40)), destinationRevision: "e".repeat(64),
+        destination: { kind: "env", path: "/workspace/atlas/integrations/report-service/.env", key: "REMOTE_DESKTOP_GATEWAY_SERVICE_ACCOUNT_PASSWORD_PRODUCTION", effect: "env-add", git: "ignored" } },
+    ] as const : []),
   ];
   window.addEventListener("fixture-secret-closed", (event) => {
     secretRequests = secretRequests.filter(({ id }) => id !== (event as CustomEvent<string>).detail);
@@ -4033,7 +4042,7 @@ if (DECISIONS) {
       { id: "variant", text: L("Which variant do we build?", "Який варіант будуємо?"), options: [{ label: L("1 — List by project", "1 — Список за проєктами"), recommended: true }, { label: L("2 — Summary and «Show»", "2 — Підсумок і «Показати»") }] },
       { id: "phone", text: L("On the phone: a bottom sheet or a centred window?", "На телефоні: шторка знизу чи вікно по центру?"), options: [{ label: L("Bottom sheet", "Шторка знизу"), recommended: true }, { label: L("Centred window", "Вікно по центру") }] },
     ] }];
-  if (DECISIONS === "secrets") {
+  if (SECRETS) {
     seatRounds.splice(1);
     delete protoRounds["t-search"];
   }
@@ -4721,7 +4730,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
-  if (DECISIONS === "secrets" && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
+  if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
   // transcript feed, so its loading/opened/missing states come from its response map.
@@ -4770,6 +4779,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     let project = url.searchParams.get("project");
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body));
+      document.documentElement.dataset.workerConfirmation = JSON.stringify(body);
       if (body.project) { project = body.project; workerProject = body.value; }
       else workerMachine = body.value ?? 3;
     }
@@ -4884,7 +4894,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     const review = url.searchParams.get("review");
     const round = review ? [...seatRounds, ...Object.values(protoRounds).flat()].find((entry) => entry.id === review) ?? null : undefined;
-    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(DECISIONS === "secrets" ? { secretRequests } : {}),
+    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(SECRETS ? { secretRequests } : {}),
       ...(round === undefined ? {} : { round }) });
   }
   if (url.pathname === "/api/prototype-reviews/telegram" && init?.method === "POST") {
@@ -5109,7 +5119,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.stringify({ ...scoped, ...retiredBoard,
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
-      ...(DECISIONS === "secrets" ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
+      ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
       const required = headers.get("x-llv-files-generation");
@@ -5823,7 +5833,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const diskRole = resourceParams.get("disk-role");
     const diskRows = resourceParams.get("disk-rows");
     const GiB = 1024 ** 3;
-    const priority = new URLSearchParams(location.search).get("service-priority");
+    const priority = resourceParams.get("service-priority");
+    const containerPriority = priority?.startsWith("container-");
+    const priorityWarning = priority?.endsWith("warning") ?? false;
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
     const memory = new URLSearchParams(location.search).get("memory");
@@ -5836,9 +5848,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
     return json({
       ...(priority ? { servicePriority: {
-        viewer: { cpu: 1000, io: priority === "warning" ? null : 1000 },
-        agents: { cpu: priority === "warning" ? 100 : 20, io: priority === "warning" ? null : 20 },
-        warning: priority === "warning",
+        viewer: { cpu: containerPriority ? 51200 : 1000, io: priorityWarning ? null : 1000 },
+        agents: containerPriority ? null : { cpu: priorityWarning ? 100 : 20, io: priorityWarning ? null : 20 },
+        warning: priorityWarning,
       } } : {}),
       ...(new URLSearchParams(location.search).has("worktree-state") ? { worktreeSweep: {
         at: "2026-10-23T10:00:00.000Z", mode: "on", summary: "", removed: 0, removedBytes: 0, trimmedBytes: 0,

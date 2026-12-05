@@ -1,61 +1,195 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import type { ViewerHealthEvidence, ViewerReleaseIdentity } from "@/lib/runtime/contracts";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
-import type { ProcessIdentity } from "@/lib/processIdentity";
+import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 
-type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost">;
+type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
 export type CandidateHandoffCensus = Record<string, number>;
 
-export function readCandidateHandoffRows(directory: string, sqlite: boolean): Map<string, HostRow> {
+type HandoffRowSelection =
+  | { purpose: "adoption"; pollKeys?: readonly string[] }
+  | { purpose: "census"; includeCold?: readonly string[]; claimOwner?: string };
+
+export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection: HandoffRowSelection): Map<string, HostRow> {
   if (!sqlite) {
     const file = path.join(directory, "agent-registry.json");
-    if (!fs.existsSync(file)) return new Map();
     const registry = JSON.parse(fs.readFileSync(file, "utf8")) as { entries?: Record<string, HostRow> };
     if (!registry.entries || typeof registry.entries !== "object" || Array.isArray(registry.entries)) throw new Error("the registry's host rows are unreadable");
     return new Map(Object.entries(registry.entries));
   }
   const file = path.join(directory, "agent-registry.sqlite");
-  if (!fs.existsSync(file)) {
-    if (fs.existsSync(path.join(directory, "agent-registry.json"))) throw new Error("the SQLite registry is missing");
-    return new Map();
-  }
+  if (!fs.statSync(file, { throwIfNoEntry: false })) throw new Error("the SQLite registry is missing");
   const db = new Database(file, { readonly: true });
   try {
+    // The host-row SELECT must see claims released after schema discovery.
     const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get();
     const table = hot ? "registry_hot_rows" : "registry_rows";
-    const rows = db.query<{ row_key: string; value_json: string }, []>(`
-      SELECT row_key, value_json FROM ${table}
-      WHERE collection='entries'
-        AND json_type(value_json, '$.structuredHost')='object'
-        AND (json_extract(value_json, '$.status') IN ('live', 'idle', 'starting', 'handoff')
-          OR json_extract(value_json, '$.pendingAction')='handoff')
-    `).all();
-    return new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
+    return db.transaction(() => {
+      // Decode every eligible hot row during verification. Only fence observations
+      // may add obligations from other processes, handoff markers or cold rows.
+      const additionalCensusRows = selection.purpose === "census" ? `OR json_type(value_json, '$.structuredHost.process')='object'
+          OR json_extract(value_json, '$.pendingAction')='handoff'` : "";
+      const owner = selection.purpose === "census" ? selection.claimOwner : undefined;
+      const keys = selection.purpose === "adoption" ? selection.pollKeys : undefined;
+      const rows = db.query<{ row_key: string; value_json: string }, string[]>(`
+        SELECT row_key, value_json FROM ${table}
+        WHERE collection='entries' ${keys ? "AND row_key IN (SELECT value FROM json_each(?))" : ""} AND (
+          (json_type(value_json, '$.structuredHost')='object'
+            AND (json_extract(value_json, '$.status') IN ('live', 'idle', 'starting', 'handoff')
+              OR json_extract(value_json, '$.pendingAction')='handoff'))
+          ${additionalCensusRows}
+          ${owner ? "OR json_extract(value_json, '$.claimOwner')=?" : ""}
+        )
+      `).all(...(owner ? [owner] : keys ? [JSON.stringify(keys)] : []));
+      const result = new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
+      if (selection.purpose === "adoption") return result;
+      const missing = selection.includeCold?.filter(key => !result.has(key));
+      if (missing?.length && db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_records'").get()) {
+        const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM registry_records WHERE collection='entries' AND row_key=?");
+        for (const key of missing) {
+          const row = read.get(key);
+          if (row) result.set(key, JSON.parse(row.value_json));
+        }
+      }
+      return result;
+    })();
   } finally { db.close(); }
 }
 
-export function candidateHandoffCensus(
-  rows: ReadonlyMap<string, HostRow>, live: (process: ProcessIdentity) => boolean,
-): CandidateHandoffCensus {
-  return Object.fromEntries([...rows].flatMap(([key, row]) => {
-    const process = row.structuredHost?.process;
-    return row.claimOwner && process && ["live", "idle", "starting", "handoff"].includes(row.status) && live(process)
-      && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch >= 0 ? [[key, row.claimEpoch] as const] : [];
-  }));
+type ProcessStatus = (identity: ProcessIdentity) => ProcessIdentityStatus;
+
+export interface HistoricalMarkerIdentity {
+  claimEpoch: number;
+  markerEpoch: number;
+  process: ProcessIdentity;
 }
 
-/** The frozen predecessor can name an additional release that completed
- * between the first read and the fence. The durable marker identifies it. */
-export function candidateHandoffAtFence(
-  before: CandidateHandoffCensus, rows: ReadonlyMap<string, HostRow>,
+/** A missing PID does not date a death. Keep the exact, already ended
+ * identity while the predecessor still has ordinary writer authority. */
+export function historicalMarkerIdentity(row: HostRow, status: ProcessStatus): HistoricalMarkerIdentity | null {
+  const host = row.structuredHost;
+  const process = host?.exitProcess ?? row.hostExitProcess;
+  const markerEpoch = host?.releaseHandoffClaimEpoch;
+  if (row.claimOwner !== null || row.pendingAction !== "handoff" || row.status !== "dead"
+    || typeof markerEpoch !== "number" || !Number.isSafeInteger(markerEpoch) || markerEpoch < 0 || !Number.isSafeInteger(row.claimEpoch)
+    || row.claimEpoch !== markerEpoch || !process || !Number.isSafeInteger(process.pid) || process.pid < 1
+    || typeof process.startIdentity !== "string" || !process.startIdentity || typeof process.bootEpoch !== "string" || !process.bootEpoch
+    || host?.writerClaimEpoch !== markerEpoch || row.pendingHostExits?.length || row.structuredTerminationSurvivors?.length
+    || row.paneAgent || row.structuredWriterRetired || host?.scope || host?.signalDomain || host?.process
+    || (row.hostExitProcess && !sameRecordedProcessIdentity(row.hostExitProcess, process)) || status(process) !== "dead") return null;
+  return { claimEpoch: row.claimEpoch, markerEpoch, process: { pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch } };
+}
+
+export interface MarkerDeathObservation {
+  predecessor: ViewerReleaseIdentity;
+  candidate: ViewerReleaseIdentity;
+  predecessorEpoch: number;
+  activationOwner: ProcessIdentity;
+  markers: Record<string, HistoricalMarkerIdentity>;
+}
+
+export function observeHistoricalDeaths(rows: ReadonlyMap<string, HostRow>, authority: HotStateAuthority | null, status: ProcessStatus,
+  predecessor: ViewerReleaseIdentity, candidate: ViewerReleaseIdentity) {
+  if (authority?.mode !== "sqlite" || authority.releaseRevision !== predecessor.revision || !authority.activationOwner?.startIdentity || !authority.activationOwner.bootEpoch) return undefined;
+  const markers: Record<string, HistoricalMarkerIdentity> = Object.create(null);
+  for (const [key, row] of rows) {
+    const identity = historicalMarkerIdentity(row, status);
+    if (identity) markers[key] = identity;
+  }
+  return Object.keys(markers).length ? { predecessor, candidate, predecessorEpoch: authority.epoch, activationOwner: authority.activationOwner, markers } : undefined;
+}
+
+export function candidateHandoffCensus(
+  rows: ReadonlyMap<string, HostRow>, status: ProcessStatus,
 ): CandidateHandoffCensus {
-  const marked = [...rows].flatMap(([key, row]) => {
-    const epoch = row.structuredHost?.releaseHandoffClaimEpoch;
-    return row.pendingAction === "handoff" && typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0
-      ? [[key, Math.max(epoch, Object.hasOwn(before, key) ? before[key]! : 0)] as const] : [];
-  });
-  return { ...before, ...Object.fromEntries(marked) };
+  const census: CandidateHandoffCensus = Object.create(null);
+  for (const [key, row] of rows) {
+    const host = row.structuredHost;
+    const process = host?.process ?? (row.pendingAction === "handoff" ? host?.exitProcess ?? row.hostExitProcess : null);
+    if (!process) continue;
+    if (!Number.isSafeInteger(process.pid) || process.pid <= 0) throw new Error("an incumbent host has no verifiable process identity");
+    const disposition = status(process);
+    if (disposition === "dead") continue;
+    if (disposition !== "alive" || !Number.isSafeInteger(row.claimEpoch) || row.claimEpoch < 0) {
+      throw new Error("an incumbent host's process or writer epoch could not be verified");
+    }
+    census[key] = row.claimEpoch;
+  }
+  return census;
+}
+
+/** A retirement inventory is positive evidence about this exact release. Its
+ * delivery and launch lists cannot certify that any other host owes no work. */
+export function retiredHandoffHosts(directory: string, fence: HotStateAuthority): CandidateHandoffCensus {
+  if (fence.mode !== "fencing" || !fence.checkpoint) throw new Error("the host retirement fence is incomplete");
+  const file = path.join(directory, "deployments", `retirement-${fence.epoch}.json`);
+  let raw: string;
+  try { raw = fs.readFileSync(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  const report = JSON.parse(raw);
+  const owner = fence.activationOwner;
+  if (report.version !== 1 || report.epoch !== fence.epoch || report.revision !== fence.releaseRevision
+    || !owner?.startIdentity || !owner.bootEpoch || !report.activationOwner
+    || !sameRecordedProcessIdentity(report.activationOwner, owner) || !Array.isArray(report.hosts)) {
+    throw new Error("host retirement evidence differs from the promotion fence");
+  }
+  const hosts: CandidateHandoffCensus = Object.create(null);
+  for (const host of report.hosts) {
+    if (host.claimOwner !== `structured-host:${JSON.stringify(report.activationOwner)}`
+      || typeof host.key?.engine !== "string" || !host.key.engine || typeof host.key.sessionId !== "string" || !host.key.sessionId
+      || !Number.isSafeInteger(host.claimEpoch) || host.claimEpoch < 0) throw new Error("invalid host retirement evidence");
+    const key = sessionKeyId(host.key);
+    hosts[key] = Math.max(hosts[key] ?? 0, host.claimEpoch);
+  }
+  return hosts;
+}
+
+export interface CandidateHandoffFence {
+  hosts: CandidateHandoffCensus;
+  pendingMarkers: CandidateHandoffCensus;
+}
+
+export function isHandoffEpochMap(value: unknown): value is CandidateHandoffCensus {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+    && Object.values(value).every(epoch => Number.isSafeInteger(epoch) && epoch >= 0);
+}
+
+/** Keep unbound markers pending independently of membership in this release.
+ * The legacy writers publish no exhaustive settlement attestation for them. */
+export function candidateHandoffAtFence(
+  before: CandidateHandoffFence, rows: ReadonlyMap<string, HostRow>, status: ProcessStatus,
+  retired: CandidateHandoffCensus = {}, claimOwner?: string,
+): CandidateHandoffFence {
+  const hosts: CandidateHandoffCensus = Object.assign(Object.create(null), before.hosts);
+  const pendingMarkers: CandidateHandoffCensus = Object.assign(Object.create(null), before.pendingMarkers);
+  for (const observed of [retired, candidateHandoffCensus(rows, status)]) {
+    for (const [key, epoch] of Object.entries(observed)) hosts[key] = Math.max(hosts[key] ?? 0, epoch);
+  }
+  for (const [key, row] of rows) {
+    const bound = Object.hasOwn(hosts, key) || (claimOwner !== undefined && row.claimOwner === claimOwner);
+    const marked = row.pendingAction === "handoff";
+    if (!bound && !marked && !Object.hasOwn(pendingMarkers, key)) continue;
+    const epoch = marked ? row.structuredHost?.releaseHandoffClaimEpoch ?? row.claimEpoch : row.claimEpoch;
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(row.claimEpoch) || row.claimEpoch < 0) {
+      throw new Error("an incumbent handoff has no verifiable writer epoch");
+    }
+    const required = bound ? hosts : pendingMarkers;
+    required[key] = Math.max(required[key] ?? 0, epoch, row.claimEpoch);
+  }
+  for (const [key, epoch] of Object.entries(pendingMarkers)) {
+    if (Object.hasOwn(hosts, key)) {
+      hosts[key] = Math.max(hosts[key]!, epoch);
+      delete pendingMarkers[key];
+    }
+  }
+  return { hosts, pendingMarkers };
 }
 
 export function candidateHandoffAdopted(
@@ -71,4 +205,53 @@ export function candidateHandoffAdopted(
       && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process);
   }).length;
   return { total: entries.length, completed };
+}
+
+export function readyActivation(authority: HotStateAuthority | null, revision: string, status: ProcessStatus): string | null {
+  if (authority?.mode !== "sqlite" || authority.releaseRevision !== revision || !authority.releaseReadyAt
+    || !authority.activationOwner?.startIdentity || status(authority.activationOwner) !== "alive") return null;
+  const { pid, startIdentity, bootEpoch } = authority.activationOwner;
+  return JSON.stringify([authority.epoch, pid, startIdentity, bootEpoch, authority.releaseReadyAt]);
+}
+
+/** The adapter process is owned by the host's single progress timer and
+ * absolute ceiling. Only a new high-water count reports further progress. */
+export async function awaitPromotedHandoff(
+  ready: () => Promise<ViewerHealthEvidence>,
+  observe: (poll: boolean) => { hosts: { completed: number; total: number }; markers: { completed: number; total: number }; activation?: string | null },
+  phase: (message: string) => void,
+  sleep: () => Promise<void>,
+  activation?: () => string | null,
+): Promise<ViewerHealthEvidence> {
+  let probeOwner = activation?.();
+  let health = await ready();
+  let waited = false;
+  let highWater = -1;
+  while (health.ok) {
+    let result: ReturnType<typeof observe>;
+    try { result = observe(waited); }
+    catch (error) {
+      const detail = `live-work handoff refused: ${error instanceof Error ? error.message : "evidence unavailable"}`;
+      return { ...health, ok: false, detail, localChecks: { ...health.localChecks, handoff: { completed: null, total: null, ok: false, detail } } };
+    }
+    const { hosts, markers } = result;
+    if (hosts.completed === hosts.total && markers.completed === markers.total) {
+      if (waited || (activation && (!probeOwner || result.activation !== probeOwner))) {
+        if (!waited) await sleep();
+        probeOwner = activation?.();
+        health = await ready();
+        waited = false;
+        continue; // Only the full read after fresh web and MCP probes can pass.
+      }
+      return { ...health, localChecks: { ...health.localChecks, handoff: { ...hosts, ok: true } } };
+    }
+    const adopted = hosts.completed + markers.completed;
+    if (adopted > highWater) {
+      highWater = adopted;
+      phase(`waiting for live-work handoff - adopted ${hosts.completed} of ${hosts.total} - resolved ${markers.completed} of ${markers.total} prior markers`);
+    }
+    await sleep();
+    waited = true;
+  }
+  return health;
 }

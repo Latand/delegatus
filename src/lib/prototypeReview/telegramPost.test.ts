@@ -25,7 +25,7 @@ import * as claude from "@/lib/accounts/claude";
 import { decodeHTML } from "entities";
 import { matchPrototypeAnswer, prototypeReference } from "./telegramAnswer";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
-import { cloneMethodDescriptor, cloneMethodsNow, decodeCloneMultipart } from "@/lib/externalRelay/cloneMethods.fixture";
+import { cloneMethodDescriptor, cloneMethodLimits, cloneMethodsNow, decodeCloneMultipart } from "@/lib/externalRelay/cloneMethods.fixture";
 import { cloneReceipt } from "@/lib/externalRelay/clone.fixture";
 import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone } from "@/lib/externalRelay/cloneSend";
@@ -279,7 +279,9 @@ describe("pipeline and seat Telegram destinations", () => {
   });
 });
 
-test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered owner carousel parts keep their review reference when %s", async mode => {
+test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback-with-replay", "rollback-without-refresh", "marked-body-limit",
+  "legacy-body-limit", "body-limit-cooldown"] as const)(
+  "ordered owner carousel parts keep their review reference when %s", async mode => {
   const round = telegramRound(`clone-carousel-${mode}`);
   const directory = roundDirectory(round.id);
   await fs.mkdir(directory, { recursive: true }); roots.push(directory);
@@ -290,17 +292,58 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     frames: Array.from({ length: 23 }, (_, index) => ({ image, caption: `Frame ${index + 1}` })) }];
   saveTasks([telegramTask([round])]);
   const pairing = destinationRelay();
-  const requests: Array<{ client_key: string; chat_id: number; rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  const requests: Array<{ client_key: string; chat_id: number; publication_kind?: unknown;
+    rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  const accepted = new Map<string, { bytes: Buffer; id: number }>();
+  const rollback = mode === "rollback" || mode === "rollback-with-replay" || mode === "rollback-without-refresh";
+  const bodyLimit = mode === "marked-body-limit" || mode === "legacy-body-limit" || mode === "body-limit-cooldown";
+  const cooldown = mode === "cooldown" || mode === "body-limit-cooldown";
+  const limits = cloneMethodLimits();
+  if (bodyLimit) {
+    // The full unmarked first part is exactly at the advertised boundary.
+    await setProjectPresentation(round.project, { name: "project-a" }, "operator");
+    limits.max_body_bytes = 5884;
+  }
+  let descriptorReads = 0;
+  let publicationSupported = mode !== "legacy-body-limit";
+  let refreshDescriptor!: () => Promise<unknown>;
   let now = cloneMethodsNow;
   const server = await startTestRelay(async (req, body) => {
-    if (req.url === "/.well-known/delegatus-relay.json") return { body: cloneMethodDescriptor(server.origin) };
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      descriptorReads++;
+      const descriptor = cloneMethodDescriptor(server.origin, limits);
+      return { body: { ...descriptor, features: publicationSupported ? [...descriptor.features, "relay_publication_kind"] : descriptor.features } };
+    }
     if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
     expect(req.url).toBe("/api/relay/v1/targets/first/send");
+    if (Buffer.byteLength(body as Buffer) > limits.max_body_bytes)
+      return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
     const decoded = await decodeCloneMultipart(req.headers, body as Buffer);
     requests.push(decoded.input as typeof requests[number]);
     expect([...decoded.files.keys()]).toEqual(requests.at(-1)!.rich_message.media.map(item => item.id));
     if (mode === "uncertain" && requests.length > 1) return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
-    if (mode === "cooldown" && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (cooldown && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (rollback || bodyLimit) {
+      const request = requests.at(-1)!;
+      const previous = accepted.get(request.client_key);
+      if (previous) {
+        expect(body).toEqual(previous.bytes);
+        return { body: { ...cloneReceipt(previous.id), replayed: true } };
+      }
+      if (!publicationSupported && Object.hasOwn(request, "publication_kind"))
+        return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+      const id = 101 + accepted.size;
+      accepted.set(request.client_key, { bytes: body as Buffer, id });
+      if ((rollback || mode === "body-limit-cooldown") && id === 101) {
+        publicationSupported = false;
+        if (mode !== "rollback-without-refresh") {
+          now += 61_000;
+          await refreshDescriptor();
+        }
+        if (mode === "rollback-with-replay") return { drop: true };
+      }
+      return { body: cloneReceipt(id) };
+    }
     if (mode === "revoked") updateRelayStore(s => ({ ...s, relays: s.relays.map(r => ({ ...r, paused: true })) }));
     if (mode === "complete" && requests.length === 1) now += 61_000;
     return { body: cloneReceipt(100 + requests.length) };
@@ -309,33 +352,127 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1`, features: ["clone_send_methods"] };
     updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
     const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => now, origin: server.origin });
+    refreshDescriptor = () => clones.route(pairing.owner.id, { discoverFileCapabilities: true,
+      preferred: { relayId: relay.id, targetId: "first" } });
     const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      supportsPublicationKind: route => clones.supportsPublicationKind(route),
       valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     let posted = await postPrototypeReviewToTelegram(round);
-    expect(posted?.state).toBe(mode === "complete" ? "sent" : mode === "cooldown" ? "failed" : "uncertain");
-    if (mode === "cooldown") {
+    const sent = mode === "complete" || rollback || bodyLimit;
+    expect(posted?.state).toBe(cooldown ? "failed" : sent ? "sent" : "uncertain");
+    if (cooldown) {
       expect(posted?.reason).toBe("rate_limited");
       now += 3000;
       posted = await postPrototypeReviewToTelegram(round);
       expect(posted?.state).toBe("sent");
       expect(requests[1]!.client_key).toBe(requests[2]!.client_key);
     }
-      if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toMatchObject({
-        key: posted?.key, state: posted?.state,
-      });
+    if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toMatchObject({
+      key: posted?.key, state: posted?.state,
+    });
     const limit = mode === "revoked" ? 10 : mode === "uncertain" ? 20 : 23;
-    const delivered = mode === "cooldown" ? requests.filter((_, index) => index !== 1) : requests;
+    const repeated = cooldown || mode === "rollback-with-replay" || mode === "rollback-without-refresh";
+    const delivered = repeated ? requests.filter((_, index) => index !== 1) : requests;
     expect(delivered.flatMap(req => req.rich_message.media.map(item => item.id))).toEqual(Array.from({ length: limit }, (_, i) => `v1f${i + 1}`));
     expect(requests.every(req => req.chat_id === Number(pairing.owner.id) && req.rich_message.markdown.includes(prototypeReference(round)))).toBe(true);
+    expect(requests.map(req => req.publication_kind)).toEqual(rollback
+      ? mode === "rollback" ? ["form", undefined, undefined] : ["form", "form", undefined, undefined]
+      : requests.map((_, i) => mode === "legacy-body-limit" || (mode === "body-limit-cooldown" && i > 0) ? undefined : "form"));
+    if (mode === "rollback-without-refresh") {
+      expect(descriptorReads).toBe(1);
+      const { client_key, publication_kind: marker, ...refused } = requests[1]!;
+      expect(marker).toBe("form");
+      expect(requests[2]).toEqual({ ...refused, client_key: expect.any(String) });
+      expect(requests[2]!.client_key).not.toBe(client_key);
+    }
+    if (rollback) expect([...accepted.values()].map(item => item.id)).toEqual([101, 102, 103]);
     expect(requests.map(req => req.rich_message.markdown.includes("Повне рев’ю у Delegatus")))
-      .toEqual(mode === "complete" || mode === "cooldown" ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
+      .toEqual(sent || cooldown ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
     for (const req of requests) expect(matchPrototypeAnswer("1a", [telegramTask([round])], undefined, [], req.rich_message.markdown)?.round.id).toBe(round.id);
-    expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10));
-    expect(store.sendRow("prototype-review", round.id)).toMatchObject(mode === "complete" ? { state: "sent", messageIds: [101, 102, 103], parts: 3 }
+    if (bodyLimit) {
+      expect(descriptorReads).toBe(mode === "body-limit-cooldown" ? 2 : 1);
+      expect(accepted.size).toBe(delivered.length);
+      expect([...accepted.values()].every(item => item.bytes.length <= limits.max_body_bytes)).toBe(true);
+      if (mode === "legacy-body-limit") {
+        expect(requests.map(req => req.rich_message.media.length)).toEqual([10, 10, 3]);
+        expect(accepted.get(requests[0]!.client_key)?.bytes.length).toBe(limits.max_body_bytes);
+      }
+    } else {
+      expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10) + (mode === "rollback-without-refresh" ? 1 : 0));
+    }
+    const messageIds = bodyLimit ? [...accepted.values()].map(item => item.id) : [101, 102, 103];
+    expect(store.sendRow("prototype-review", round.id)).toMatchObject(sent ? { state: "sent", messageIds, parts: messageIds.length }
       : mode === "cooldown" ? { state: "sent", messageIds: [101, 103, 104], parts: 3 } : { state: "pending" });
     expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
     expect(transport.callsOf("getChat")).toHaveLength(0);
+  } finally { await server.close(); }
+});
+
+test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)(
+  "a single-frame continuation respects the marked multipart limit with %s", async mode => {
+  const round = telegramRound("clone-single-frame-limit");
+  const directory = roundDirectory(round.id);
+  await fs.mkdir(directory, { recursive: true }); roots.push(directory);
+  const root = await fs.realpath(prototypeRoot());
+  const frames = await Promise.all([9, 0].map(async (compressionLevel, index) => {
+    const bytes = await sharp({ create: { width: 40, height: 40, channels: 3, background: index ? "blue" : "white" } })
+      .png({ compressionLevel }).toBuffer();
+    const image = { id: createHash("sha256").update(bytes).digest("hex"), mime: "image/png" as const, bytes: bytes.length };
+    await fs.writeFile(storedMediaPath(root, round.id, image), bytes);
+    return { image, caption: `Frame ${index + 1}` };
+  }));
+  round.variants = [{ number: 1, name: "Preview", description: "", videos: [], frames }];
+  saveTasks([telegramTask([round])]);
+  const pairing = destinationRelay();
+  // The unmarked continuation with the original PNG is 5987 bytes.
+  const limits = { ...cloneMethodLimits(), max_files: 1, max_body_bytes: mode === "impossible limit" ? 300 : 5987 };
+  if (mode === "PNG-only relay") limits.files.photo!.mime_types = ["image/png"];
+  const received = new Map<string, { bytes: Buffer; kind: unknown; frameIds: string[]; messageId: number }>();
+  let sendAttempts = 0;
+  const server = await startTestRelay(async (req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      const descriptor = cloneMethodDescriptor(server.origin, limits);
+      return { body: { ...descriptor, features: [...descriptor.features, "relay_publication_kind"] } };
+    }
+    if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
+    expect(req.url).toBe("/api/relay/v1/targets/first/send");
+    sendAttempts++;
+    if (!Buffer.isBuffer(body)) return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
+    const bytes = body;
+    if (bytes.length > limits.max_body_bytes) return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
+    const { input, files } = await decodeCloneMultipart(req.headers, bytes);
+    const key = String(input.client_key);
+    const previous = received.get(key);
+    if (previous) {
+      expect(bytes).toEqual(previous.bytes);
+      return { body: cloneReceipt(previous.messageId, true) };
+    }
+    const messageId = 101 + received.size;
+    received.set(key, { bytes, kind: input.publication_kind, frameIds: [...files.keys()], messageId });
+    return { body: cloneReceipt(messageId) };
+  });
+  try {
+    const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1`, features: ["clone_send_methods"] };
+    updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
+    const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => cloneMethodsNow, origin: server.origin });
+    const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      supportsPublicationKind: route => clones.supportsPublicationKind(route),
+      valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) });
+    const result = await postPrototypeReviewToTelegram(round);
+    if (mode === "impossible limit") {
+      expect(result).toMatchObject({ state: "failed", reason: "document_too_large" });
+      expect(sendAttempts).toBe(0);
+    } else {
+      expect(result?.state).toBe("sent");
+      expect(sendAttempts).toBe(2);
+      expect([...received.values()].map(({ kind, frameIds }) => ({ kind, frameIds })))
+        .toEqual([{ kind: "form", frameIds: ["v1f1"] }, { kind: "form", frameIds: ["v1f2"] }]);
+      expect([...received.values()].every(({ bytes }) => bytes.length <= limits.max_body_bytes)).toBe(true);
+      expect(store.sendRow("prototype-review", round.id)).toMatchObject({ state: "sent", messageIds: [101, 102], parts: 2 });
+    }
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
   } finally { await server.close(); }
 });
 
@@ -366,6 +503,7 @@ test("clone carousel batches preserve variant frame order across ten image bound
       invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     expect((await postPrototypeReviewToTelegram(round))?.state).toBe("sent");
+    for (const request of requests) expect(request).not.toHaveProperty("publication_kind");
     expect(requests.every(request => request.rich_message.media.length <= 10)).toBe(true);
     expect(requests.flatMap(request => request.rich_message.media.map(media => media.id)))
       .toEqual([...Array.from({ length: 26 }, (_, i) => `v1f${i + 1}`), ...Array.from({ length: 24 }, (_, i) => `v2f${i + 1}`)]);

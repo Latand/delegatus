@@ -2657,6 +2657,10 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(Date.parse(retrying.retryAt) - Date.parse(retrying.at)).toBe(30_000);
     expect(Date.parse(retrying.at)).toBeGreaterThanOrEqual(before - 1);
 
+    const cursor = (await host.health()).eventCursor;
+    child.emitJson({ type: "keep_alive" });
+    expect(await host.health()).toMatchObject({ eventCursor: cursor, providerRetry: retrying, activeTurnRef: "turn-retry" });
+
     child.emitJson({ type: "control_request", request_id: "permission-safety", request: {
       subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf $R/*.json" },
       decision_reason: "Dangerous rm operation on possibly-empty variable path: $R/*.json", decision_reason_type: "safetyCheck",
@@ -5860,6 +5864,10 @@ describe("native evidence with admission contained", () => {
     { option: false, setting: "1", version: "2.1.325", enabled: false },
     { option: true, setting: "0", version: "2.1.325", enabled: false },
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
+    { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
+    { option: true, setting: "0", version: "2.1.334", enabled: false },
+    { option: true, setting: "1", version: "2.1.332", enabled: false },
+    { option: true, setting: "1", version: "2.1.335", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {

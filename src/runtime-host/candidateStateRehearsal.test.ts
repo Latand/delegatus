@@ -87,14 +87,19 @@ function observation(boardMs: number, load = clean): CandidateRehearsalReport {
   };
 }
 
-test("the same-host slowdown refuses only after an independent reverse-order confirmation", async () => {
-  const orders: string[] = [];
-  const result = await compareCandidateRehearsal(true, async order => {
-    orders.push(order.join(","));
-    return { base: { report: observation(orders.length === 1 ? 6_000 : 6_500) }, candidate: { report: observation(orders.length === 1 ? 13_000 : 12_800) } };
-  }, () => true);
-  expect(orders).toEqual(["base,candidate", "candidate,base"]);
-  expect(result).toMatchObject({ storage: { ok: true }, board: { ok: true }, timing: { ok: false, detail: expect.stringContaining("small-machine degradation: cold board read") }, retryable: false });
+test("the local rehearsal confirms a slowdown with three clean alternating pairs", async () => {
+  for (const last of [12_000, 11_999]) {
+    const orders: string[] = [];
+    const values = [13_000, 11_800, last];
+    const result = await compareCandidateRehearsal(true, async order => {
+      orders.push(order.join(","));
+      return { base: { report: observation(6_000) }, candidate: { report: observation(values.shift()!) } };
+    }, () => true);
+    expect(orders).toEqual(["base,candidate", "candidate,base", "base,candidate"]);
+    expect(result.timing?.ok).toBe(last < 12_000);
+    expect(result.retryable).toBeFalse();
+    if (last < 12_000) expect(result.timing?.notes).toContainEqual(expect.objectContaining({ metric: "cold board read" }));
+  }
 });
 
 test("outside load requires a clean repeat and never overrides storage failure", async () => {

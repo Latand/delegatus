@@ -95,7 +95,7 @@ import {
   InterruptionJournalBusyError,
   interruptionStageOf,
   withInterruptionObligationAdmission,
-  type InterruptionObligationStore,
+  type InterruptionObligation, type InterruptionObligationStore,
 } from "./interruptionObligations";
 import { structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
@@ -673,7 +673,7 @@ type RegistrySessionProjection = Pick<RuntimeSession,
 
 /** The one runtime projection a conversation's current durable registry row
     supports while no live host publishes for it. */
-function registrySessionProjection(
+export function registrySessionProjection(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   conversationId: string,
@@ -3288,6 +3288,8 @@ export interface DemotionInterruptionOptions {
   /** The deployment boundary this release belongs to; part of each
       obligation's identity. */
   boundary?: string;
+  onCut?: (cut: InterruptionObligation) => void;
+  onCompletedTurn?: (hostKey: string, epoch: number, turnRef: string) => void;
   store?: InterruptionObligationStore;
   /** The active orchestrator seats. Defaults to the durable seat file. */
   seats?: () => readonly Pick<OrchestratorSeat, "project" | "seatEpoch" | "conversationId">[];
@@ -3460,6 +3462,7 @@ export async function recordDemotionInterruption(
            the cut to the stage's controller instead of continuing it. */
         stage: interruptionStageOf(fresh.memberships, conversationId),
       }, { importPending: false });
+      options.onCut?.(obligation);
       if (created) {
         controllerDiagnosticError("[viewer release] recorded an interrupted turn owed one continuation", {
           conversationId, hostKey, turnRef, obligation: obligation.id,
@@ -3669,11 +3672,11 @@ async function settleClaudeWorkBeforeDemotion(
   deadline: number,
   options: DemotionInterruptionOptions,
   assertActive: () => void,
-): Promise<() => boolean> {
+): Promise<{ stands: () => boolean; completedTurn?: string }> {
   const process = ownerRow.structuredHost?.process;
   if (!process) {
     if ((await host.health()).pid !== null) throw new Error(`Claude host ${sessionKeyId(key)} has no recorded process during planned-succession custody`);
-    return () => true;
+    return { stands: () => true };
   }
   let artifactIdentity: string | undefined;
   let waitingFor: string | undefined;
@@ -3708,12 +3711,13 @@ async function settleClaudeWorkBeforeDemotion(
   const events = host.attach(initial.eventCursor)[Symbol.asyncIterator]();
   let next = events.next();
   let lastTerminal = -1;
+  let completedTurn: string | undefined;
   let backgroundAfter: number | null = null;
   const native = new AgentTranscriptCache(1);
   try {
     for (;;) {
       assertClaim();
-      if (processIdentityStatus(process) === "dead") return () => { assertClaim(); return true; };
+      if (processIdentityStatus(process) === "dead") return { stands: () => { assertClaim(); return true; } };
       const current = await host.health();
       assertClaim();
       if (current.pid !== process.pid || current.processStartIdentity !== process.startIdentity) {
@@ -3764,7 +3768,7 @@ async function settleClaudeWorkBeforeDemotion(
           && boundary.turn.value.nativeId === delivered;
         if (work.state === "read" && (work.names.length || !nativeSettled || !nativeDelivered)) backgroundAfter ??= current.eventCursor;
         if (nativeSettled && nativeDelivered && work.state === "read" && work.names.length === 0 && (backgroundAfter === null || lastTerminal > backgroundAfter)
-          && evidenceStands()) return evidenceStands;
+          && evidenceStands()) return { stands: evidenceStands, completedTurn };
       }
       // One pending stream read survives polling ticks. A transcript completion
       // alone cannot release the broker before it delivers the terminal result.
@@ -3783,7 +3787,10 @@ async function settleClaudeWorkBeforeDemotion(
           assertClaim();
           throw new Error(`Claude host ${sessionKeyId(key)} event stream ended during planned-succession custody`);
         }
-        if (event.value.kind === "turn-ended") lastTerminal = event.value.seq;
+        if (event.value.kind === "turn-ended") {
+          lastTerminal = event.value.seq;
+          completedTurn = event.value.status === "completed" ? event.value.turnId : undefined;
+        }
         next = events.next();
       }
     }
@@ -3816,7 +3823,7 @@ export async function releaseClaudeHostForDemotion(
     }
   }
   for (;;) {
-    const custodyStands = registry && rowBefore
+    const custody = registry && rowBefore
       ? await settleClaudeWorkBeforeDemotion(registry, key, host, rowBefore, deadline, options, assertActive) : undefined;
     const current = await host.health();
     assertActive();
@@ -3824,13 +3831,17 @@ export async function releaseClaudeHostForDemotion(
       && current.status !== "dead" && current.status !== "unhosted") {
       throw new Error(`Claude host ${sessionKeyId(key)} has no recorded process during planned-succession custody`);
     }
-    if (registry) await handOverHostForDemotion(registry, key, current, options, () => host.health());
+    let handedOver = false;
+    if (registry) handedOver = await handOverHostForDemotion(registry, key, current, options, () => host.health());
     else if ((current.status === "active" || current.status === "attention")
       && current.pid !== null && current.processStartIdentity !== null) {
       throw new Error(`Claude host ${sessionKeyId(key)} changed before Viewer demotion`);
     }
-    if (custodyStands && !custodyStands()) continue;
+    if (custody && !custody.stands()) continue;
     assertActive();
+    if (!handedOver && custody?.completedTurn && rowBefore && current.status === "idle") {
+      options.onCompletedTurn?.(sessionKeyId(key), rowBefore.claimEpoch, custody.completedTurn);
+    }
     await release();
     return;
   }

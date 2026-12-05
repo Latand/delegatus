@@ -1235,7 +1235,35 @@ type SpawnMarkerJournal = {
 export class SpawnMarkerBackupChangedError extends Error {}
 const spawnMarkerJournalKey = (launchId: string) => `spawn_marker_settlement:${launchId}`;
 
-const STARTUP_FALLBACK_WATERMARK = "startup_fallback_watermark";
+const recoveryIndexes = [
+  ...["heldDeliveries", "deliveryOperationOwners"].flatMap(collection => [
+    [`registry_lookup_clientMessageId_${collection}`, "registry_rows", "clientMessageId", collection],
+    [`registry_archive_clientMessageId_${collection}`, "registry_archive", "clientMessageId", collection],
+    [`registry_lookup_clientMessageId_conversationId_${collection}`, "registry_rows", "clientMessageId", collection, "conversationId"],
+  ]),
+  ["registry_lookup_launchId", "registry_rows", "launchId", "receipts"],
+  ["registry_archive_launchId", "registry_archive", "launchId", "receipts"],
+  ["registry_lookup_parentConversationId", "registry_rows", "parentConversationId", "receipts"],
+  ["registry_lookup_launchProfile_parentConversationId", "registry_rows", "launchProfile.parentConversationId", "receipts"],
+  ["registry_lookup_pendingSpawnCapability_operationId", "registry_rows", "pendingSpawnCapability.operationId", "receipts"],
+  ["registry_archive_launchProfile_parentConversationId", "registry_archive", "launchProfile.parentConversationId", "receipts"],
+  ["registry_archive_pendingSpawnCapability_operationId", "registry_archive", "pendingSpawnCapability.operationId", "receipts"],
+  ["registry_archive_pendingSpawnCapability_digest", "registry_archive", "pendingSpawnCapability.digest", "receipts"],
+  ["registry_lookup_requestDigest", "registry_rows", "requestDigest", "receipts"],
+  ["registry_lookup_supersedes_conversationId", "registry_rows", "supersedes.conversationId", "receipts"],
+  ["registry_archive_request_digest", "registry_archive", "requestDigest", "receipts"],
+  ["registry_archive_supersedes", "registry_archive", "supersedes.conversationId", "receipts"],
+  ["registry_lookup_structuredHost_kind", "registry_rows", "structuredHost.kind", "entries"],
+  ["registry_archive_structured_host_kind", "registry_archive", "structuredHost.kind", "entries"],
+] as [string, string, string, string, string?][];
+
+const recoveryIndexNames = recoveryIndexes.map(([name]) => name);
+export function registryRecoveryIndexCount(db: BunDatabase): number {
+  return db.query<{ count: number }, string[]>(`SELECT COUNT(*) AS count FROM sqlite_master
+    WHERE type='index' AND name IN (${recoveryIndexNames.map(() => "?").join(",")})`).get(...recoveryIndexNames)!.count;
+}
+
+export const STARTUP_FALLBACK_WATERMARK = "startup_fallback_watermark";
 export type StartupFallbackSweep = {
   registry: string | null;
   journal: string | null;
@@ -3169,27 +3197,6 @@ export class SqliteAgentRegistryStore {
     }
 
     let indexSliceStarted = performance.now(), indexSliceRows = 0;
-    const recoveryIndexes = [
-      ...["heldDeliveries", "deliveryOperationOwners"].flatMap(collection => [
-        [`registry_lookup_clientMessageId_${collection}`, "registry_rows", "clientMessageId", collection],
-        [`registry_archive_clientMessageId_${collection}`, "registry_archive", "clientMessageId", collection],
-        [`registry_lookup_clientMessageId_conversationId_${collection}`, "registry_rows", "clientMessageId", collection, "conversationId"],
-      ]),
-      ["registry_lookup_launchId", "registry_rows", "launchId", "receipts"],
-      ["registry_archive_launchId", "registry_archive", "launchId", "receipts"],
-      ["registry_lookup_parentConversationId", "registry_rows", "parentConversationId", "receipts"],
-      ["registry_lookup_launchProfile_parentConversationId", "registry_rows", "launchProfile.parentConversationId", "receipts"],
-      ["registry_lookup_pendingSpawnCapability_operationId", "registry_rows", "pendingSpawnCapability.operationId", "receipts"],
-      ["registry_archive_launchProfile_parentConversationId", "registry_archive", "launchProfile.parentConversationId", "receipts"],
-      ["registry_archive_pendingSpawnCapability_operationId", "registry_archive", "pendingSpawnCapability.operationId", "receipts"],
-      ["registry_archive_pendingSpawnCapability_digest", "registry_archive", "pendingSpawnCapability.digest", "receipts"],
-      ["registry_lookup_requestDigest", "registry_rows", "requestDigest", "receipts"],
-      ["registry_lookup_supersedes_conversationId", "registry_rows", "supersedes.conversationId", "receipts"],
-      ["registry_archive_request_digest", "registry_archive", "requestDigest", "receipts"],
-      ["registry_archive_supersedes", "registry_archive", "supersedes.conversationId", "receipts"],
-      ["registry_lookup_structuredHost_kind", "registry_rows", "structuredHost.kind", "entries"],
-      ["registry_archive_structured_host_kind", "registry_archive", "structuredHost.kind", "entries"],
-    ] as [string, string, string, string, string?][];
     for (const [name, table, field, collection, secondField] of recoveryIndexes) {
       signal?.throwIfAborted();
       if (++indexSliceRows >= 16 || performance.now() - indexSliceStarted >= 8) {
@@ -3212,11 +3219,9 @@ export class SqliteAgentRegistryStore {
       onSlice?.();
     }
     const before = indexSignature();
-    const names = recoveryIndexes.map(([name]) => name);
-    const found = this.db.query<{ count: number }, string[]>(`SELECT COUNT(*) AS count FROM sqlite_master
-      WHERE type='index' AND name IN (${names.map(() => "?").join(",")})`).get(...names)!.count;
+    const found = registryRecoveryIndexCount(this.db);
     const after = indexSignature();
-    if (before !== after || found !== names.length) throw new Error("registry recovery indexes changed during preparation");
+    if (before !== after || found !== recoveryIndexes.length) throw new Error("registry recovery indexes changed during preparation");
     this.recoveryIndexesSignature = after;
   }
 

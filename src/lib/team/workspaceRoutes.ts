@@ -76,6 +76,7 @@ export const WORKSPACE_ROUTES = {
   "/api/recorded-check": "capability",
   "/api/keys": "owner",
   "/api/keys/[id]": "owner",
+  "/api/legatus/decisions/[id]/mine": "owner",
   "/api/keys/[id]/reveal": "owner",
   "/api/keys/export": "owner",
   "/api/keys/import": "owner",

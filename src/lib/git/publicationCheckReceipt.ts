@@ -6,6 +6,27 @@ import path from "node:path";
 export const PUBLICATION_TRANSPORT_MS = 60_000;
 const MAX_RECEIPT_BYTES = 16_384;
 
+export const PRIVACY_SLOT_UNAVAILABLE = "privacy publication slot unavailable";
+export interface PublicationPrivacySlot { fd: number; release(): void }
+type AcquirePrivacySlot = (env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<PublicationPrivacySlot>;
+
+/** A literal optional dependency lets the packaged runner and Viewer include
+ * their own helper. Older installations run the same scan directly. */
+export function installedPrivacyAdmission(): AcquirePrivacySlot | undefined {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- A static import would prevent older gates from loading.
+    const slot = require("../../../scripts/privacy-publication-slot") as { acquirePrivacyPublicationSlot?: AcquirePrivacySlot };
+    if (typeof slot.acquirePrivacyPublicationSlot !== "function") throw new Error(PRIVACY_SLOT_UNAVAILABLE);
+    return slot.acquirePrivacyPublicationSlot;
+  } catch (error) {
+    const cause = error as NodeJS.ErrnoException;
+    // Bun.build emits this plain Error for an unresolved optional require.
+    if (cause.code === undefined && cause.message === "Cannot require module ../../../scripts/privacy-publication-slot") return;
+    if (cause.code === "MODULE_NOT_FOUND" && cause.message.startsWith("Cannot find module '../../../scripts/privacy-publication-slot'")) return;
+    throw error;
+  }
+}
+
 /** Read a declaration without executing an older gate's unknown arguments. */
 export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefined {
   try {
@@ -20,12 +41,12 @@ export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefin
 /** Preparation and per-file checkpointing shipped in different revisions.
  * An older candidate can create a publication receipt while still deferring
  * every comparator write until final completion. */
-export function supportsPublicationCheckpoints(root: string): boolean {
+export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission"): boolean {
   try {
     const file = path.join(root, "scripts/local-gate-capabilities.json");
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > 1024) return false;
-    return JSON.parse(fs.readFileSync(file, "utf8"))?.publicationCheckpoints === 1;
+    return JSON.parse(fs.readFileSync(file, "utf8"))?.[capability] === 1;
   } catch { return false; }
 }
 export interface PublicationCheckReceipt {

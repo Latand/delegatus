@@ -295,7 +295,10 @@ privacy hints still run on every new rule.
   draws it from fixture data now.
 - Orchestrator grid: one collapsed `.kb .card` per seat on any machine (one
   row on a desktop, as many 220 px columns as fit, two cards on a phone, then
-  «All N (M more)»); a stalling seat first; a remote card has the remote look,
+  «All N (M more)»); seats whose tick is on first, the shortest wake interval
+  first, then the most recently active, every one of them shown without «All N»,
+  then the seats with no active tick by recent activity (only the owner's read
+  carries the tick, so a member's cards order by activity); a remote card has the remote look,
   one plain line with a lock saying its tick is set there (no box: the
   machine is named on the line above), and opens that machine's own Delegatus; a
   local card opens the project's board with its seat. Its count badge is
@@ -646,7 +649,10 @@ and one lane per problem; it fills slice 4's incident line.
 (`:12-17`); signals from CPU pressure (`src/lib/runtime/cpuPressure.ts:30`),
 available memory and swap, `/proc/stat` and hwmon; the design's raise, hold,
 lower and critical table; heavy gates serialised through `gate-slot.sh`. A
-limit the operator set stays. It fills slice 4's load gauge.
+limit the operator set stays. The local Legatus check publishes the latest
+CPU and RAM percentages, pressure, swap, temperature and decision through the
+owner's screen read. Check admission under load, including the gate-slot part
+of this slice, is covered by the separate gate admission lane.
 
 **12c. Spend tracking and runaway CI** (Claude Opus, M: it reads provider
 billing). AI credits (`src/components/AccountSpendCredits.tsx`), task spend,

@@ -2,7 +2,7 @@ import type { HostReleaseGuard } from "./engineHost";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
+import { CLAUDE_NATIVE_INPUT_LIMIT, supportsClaudeNativeDelivery, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -1103,7 +1103,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.protocolVersion = auth.version ?? null;
     // Batch admission is exact-version scoped. A contained zero-byte retry
     // can bind its writer later without enabling sends during a running turn.
-    this.nativeWriter = auth.version === "2.1.325" ? this.bindNativeWriter() : null;
+    this.nativeWriter = supportsClaudeNativeDelivery(auth.version) ? this.bindNativeWriter() : null;
     const nativeSetting = (options.env ?? process.env).LLV_CLAUDE_NATIVE_QUEUED_SEND;
     this.nativeAdmission = !!this.nativeWriter && !!this.deliveryLedger.recordNativeTerminal && !!this.deliveryLedger.recordNativeTurnBoundary
       && options.nativeQueuedSend !== false
@@ -1323,7 +1323,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };
     try {
       initialDeliveries = options.deliveryLedger!.loadDurable
-        ? await options.deliveryLedger!.loadDurable(sessionId, auth.version === "2.1.325")
+        ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
@@ -1657,7 +1657,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (!this.nativeCurrent()) return { receipt: { outcome: "rejected", reason: "dead-host", refusal: "claude-native-broker/admission: writer-unavailable" } };
       if (this.nativeUncertain && !this.nativeIdleSafe(entry.id) || this.attentions.size || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused || this.manualCompaction || this.backgroundTurn(this.activeTurnId)
-        || this.protocolVersion !== "2.1.325" && this.activeTurnId !== null
+        || !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null
         || this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2)
         || this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId)
         || entry.attemptTurnId !== undefined && entry.attemptTurnId !== this.activeTurnId
@@ -1668,7 +1668,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           : this.manualCompaction ? "compaction-pending"
           : this.backgroundTurn(this.activeTurnId) ? "background-turn"
           : this.turnQueue.length >= (this.supportsQueuedSend ? CLAUDE_NATIVE_INPUT_LIMIT : 2) ? "input-window-full"
-          : this.protocolVersion !== "2.1.325" && this.activeTurnId !== null ? "protocol-window-contained"
+          : !supportsClaudeNativeDelivery(this.protocolVersion) && this.activeTurnId !== null ? "protocol-window-contained"
           : this.activeTurnId && !this.nativeOutstanding.has(this.activeTurnId) ? "foreign-turn"
           : "turn-fence-mismatch";
         return { receipt: this.nativeRefusal(entry, reason) };

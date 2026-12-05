@@ -4,12 +4,163 @@ import fs from "node:fs";
 import path from "node:path";
 import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox";
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CpuAdmissionQueue, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
-import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
+import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited } from "../src/lib/runtime/signalSandboxContext";
+import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { realExec } from "../src/lib/workflows/provision";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
 import { runSteps } from "./local-gate";
 import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
+
+test("an expired publication ticket releases the queue before launching a check", async () => {
+  const f = fixture();
+  try {
+    const [command, ...args] = f.command("unexpected");
+    const result = await realExec(command!, args, process.cwd(), {
+      ...f.env, LLV_GATE_PUBLICATION_ADMIT_BY: "1", LLV_GATE_RUNNER: "off",
+    }, { timeoutMs: 10_000 });
+    expect(result.code, result.stderr).toBe(76);
+    expect(result.stderr).toContain("publication CPU admission expired before checks started");
+    expect(f.count()).toBe(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+  } finally { f.close(); }
+});
+
+function publicationQueueFixture() {
+  const f = fixture(), minute = 60_000, start = Date.UTC(2030, 0, 1);
+  const clock = path.join(f.dir, "clock"), preload = path.join(f.dir, "clock.ts"), bun = path.join(f.dir, "gate-bun");
+  const advance = (minutes: number) => {
+    fs.writeFileSync(clock + ".next", String(start + minutes * minute));
+    fs.renameSync(clock + ".next", clock);
+  };
+  advance(0);
+  fs.writeFileSync(preload, 'import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(process.env.QUEUE_CLOCK!, "utf8"));');
+  fs.writeFileSync(bun, '#!/bin/sh\ncase "$1" in */cpu-admission.ts) exec "$QUEUE_BUN" --preload "$QUEUE_PRELOAD" "$@" ;; esac\nexec "$QUEUE_BUN" "$@"\n', { mode: 0o700 });
+  const database = path.join(f.dir, "admission.sqlite");
+  const q = new CpuAdmissionQueue(database, () => Number(fs.readFileSync(clock, "utf8")), CPU_QUEUE_SPACING_MS,
+    CPU_QUEUE_MAX_WAIT_MS, undefined, { status: cpuOwnerStatus, exited: cpuOwnerExited });
+  f.db.exec("CREATE TABLE state_rows (collection TEXT, row_key TEXT, value_json TEXT, PRIMARY KEY(collection, row_key))");
+  for (const priority of ["high", "low"]) f.db.query("INSERT INTO state_rows VALUES ('tasks', ?, ?)").run("t:" + priority, JSON.stringify({ priority }));
+  const owner = cpuOwnerIdentity(process.pid);
+  const high = { database, taskIds: ["high"] }, low = { database, taskIds: ["low"] };
+  const peer = (name: string, claim = false) => q.check("command:bounded:peer:" + name, claim, owner, claim, high, true);
+  const control = new AbortController();
+  const head = "a".repeat(40), lane = "waiting-lane";
+  const launch = (deadline: number, acceptedHead = head, waitingLane = lane) => realExec("bash", f.command("admitted").slice(1), process.cwd(), {
+    ...f.env, ...cpuPriorityEnv(low), DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_RUNNER: "off", LLV_GATE_SLOTS: "1",
+    LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: "250", LLV_GATE_BUN: bun, QUEUE_BUN: process.execPath, QUEUE_PRELOAD: preload, QUEUE_CLOCK: clock,
+    LLV_GATE_LANE_ID: waitingLane, LLV_GATE_PUSH_HEAD: acceptedHead, LLV_GATE_PUBLICATION_ADMIT_BY: String(start + deadline * minute),
+  }, { timeoutMs: 30_000, signal: AbortSignal.any([control.signal, AbortSignal.timeout(30_000)]) });
+  const ticket = () => f.db.query<{ since: number; fifo_seq: number }, []>(
+    "SELECT since, fifo_seq FROM tickets WHERE key GLOB 'command:bounded:drained:*' AND priority = 2").get();
+  const saved = () => f.db.query<{ since: number; fifo_seq: number }, [string]>(
+    "SELECT since, fifo_seq FROM deferred_publications WHERE publication = ?").get(JSON.stringify([lane, head]));
+  return { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control };
+}
+
+test.skipIf(process.platform === "win32")("a publication keeps its FIFO age through a writer lock timeout and two hook expiries", async () => {
+  const { f, q, start, minute, lane, head, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  let running: ReturnType<typeof launch> | undefined;
+  try {
+    peer("initial");
+    running = launch(7);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    f.db.exec("BEGIN IMMEDIATE");
+    try {
+      advance(1);
+      const locked = await running;
+      expect(locked.code, locked.stderr).toBe(1);
+      expect(locked.stderr).toContain("CPU admission queue lock deadline exceeded");
+    } finally { f.db.exec("ROLLBACK"); }
+    expect(saved()).toEqual(first);
+    expect(peer("initial", true)).toBeNull();
+    expect(ticket()).toBeNull();
+    expect(q.activeGateSlots()).toHaveLength(0);
+    peer("first-arrival");
+    for (const [from, deadline, departing, next] of [[2, 7, "first-arrival", "second-arrival"], [8, 15, "second-arrival", "third-arrival"]] as const) {
+      advance(from);
+      running = launch(deadline);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()).toEqual(first);
+      peer(next);
+      advance(deadline);
+      const expired = await running;
+      expect(expired.code, expired.stderr).toBe(76);
+      expect(ticket()).toBeNull();
+      expect(saved()).toEqual(first);
+      expect(peer(departing, true)).toBeNull();
+      expect(q.activeGateSlots()).toHaveLength(0);
+      expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    }
+    for (const [from, otherHead, otherLane] of [[16, "b".repeat(40), lane], [18, head, "another-lane"]] as const) {
+      advance(from);
+      running = launch(from + 1, otherHead, otherLane);
+      await until(() => !!ticket(), 10_000);
+      expect(ticket()?.since).toBe(start + from * minute);
+      advance(from + 1);
+      expect((await running).code).toBe(76);
+    }
+    advance(20);
+    peer("fourth-arrival");
+    expect(peer("third-arrival", true)).toBeNull();
+    advance(21);
+    running = launch(27);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(saved()).toBeNull();
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(q.activeGateSlots()).toHaveLength(0);
+  } finally { control.abort(); await running; q.close(); f.close(); }
+}, 90_000);
+
+test.skipIf(process.platform !== "linux")("a legacy holder timeout preserves the publication ticket for a fresh wrapper", async () => {
+  const { f, q, start, advance, launch, peer, ticket, saved, control } = publicationQueueFixture();
+  const release = path.join(f.dir, "release"), ready = path.join(f.dir, "holder-ready");
+  let holder: ReturnType<typeof realExec> | undefined, running: ReturnType<typeof launch> | undefined;
+  try {
+    const legacy = legacyGateTree(f.dir), bin = pathWithoutFlock(f.dir);
+    fs.rmSync(path.join(bin, "systemctl"), { force: true });
+    const env = { ...f.env, PATH: bin, LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off",
+      LLV_GATE_SLOTS: "1", DELEGATUS_CPU_PRESSURE: "off", HOLDER_READY: ready, HOLDER_RELEASE: release };
+    withoutInheritedGate(env);
+    holder = realExec("/bin/bash", ["scripts/gate-slot.sh", "bash", "-c",
+      'touch "$HOLDER_READY"; while [[ ! -f "$HOLDER_RELEASE" ]]; do sleep 0.02; done'],
+      legacy, env, { timeoutMs: 30_000, signal: control.signal });
+    await until(() => fs.existsSync(ready), 10_000);
+    running = launch(30);
+    await until(() => !!ticket(), 10_000);
+    const first = ticket();
+    expect(first?.since).toBe(start);
+    advance(12);
+    const expired = await running;
+    expect(expired.code, expired.stderr).toBe(75);
+    expect(expired.stderr).toContain("legacy heavy-command ownership is unverified");
+    expect(ticket()).toBeNull();
+    expect(saved()).toEqual(first);
+    expect(q.activeGateSlots()).toHaveLength(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    fs.writeFileSync(release, "release");
+    expect((await holder).code).toBe(0);
+    expect(peer("during-backoff", true)).toBeNull();
+    peer("later");
+    advance(15);
+    running = launch(26);
+    await until(() => !!ticket(), 10_000);
+    expect(ticket()).toEqual(first);
+    advance(20);
+    const admitted = await running;
+    expect(admitted.code, admitted.stderr).toBe(0);
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("admitted\n");
+    expect(saved()).toBeNull();
+  } finally {
+    fs.writeFileSync(release, "release");
+    control.abort();
+    await Promise.allSettled([holder, running]);
+    q.close(); f.close();
+  }
+}, 90_000);
 
 for (const exitCode of [0, 23]) test.skipIf(process.platform === "win32")(`macOS identity workflow admits a loaded runner and preserves command exit ${exitCode}`, async () => {
   const workflow = Bun.YAML.parse(fs.readFileSync(path.join(import.meta.dir, "../.github/workflows/macos-identity.yml"), "utf8")) as {
@@ -771,14 +922,19 @@ test.skipIf(process.platform !== "linux")("a prepared publication keeps its age 
     expect(gates.ready("prepared")).toBe(false);
     expect(tickets()).toEqual(reservation);
 
+    const next = gates.hold("next-publication", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 2);
     gates.release("holder");
     expect((await holder).code).toBe(0);
     await until(() => gates.ready("prepared"));
     expect(gates.slots()).toEqual([{ slot: 1, cap: 2 }, { slot: 2, cap: 3 }]);
-    expect(tickets()).toEqual([]);
+    expect(gates.ready("next-publication")).toBe(false);
     gates.release("prepared");
+    await until(() => gates.ready("next-publication"));
+    expect(tickets()).toEqual([]);
+    gates.release("next-publication");
     gates.release("independent");
-    expect((await Promise.all([prepared, independent])).map(result => result.code)).toEqual([0, 0]);
+    expect((await Promise.all([prepared, independent, next])).map(result => result.code)).toEqual([0, 0, 0]);
     expect(gates.slots()).toEqual([]);
   } finally { await gates.close(); f.close(); }
 }, 30_000);

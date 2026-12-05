@@ -64,6 +64,7 @@ export type BackgroundTaskLedger = {
   /** Epoch ms of the newest delivered completion notification or stop: the
       moment the agent last heard that background work ended. */
   lastReportedAt: number | null;
+  wakeupClearedAt?: number;
 };
 
 const MAX_ENDED_IDS = 500;
@@ -90,7 +91,7 @@ function taskNotifications(text: string): Array<{ id: string; terminal: boolean 
     const body = block[1] ?? "";
     /* A Monitor's expiry is terminal for the watch even if the watched
        stream remains alive. Claude reports that notice without <status>. */
-    const terminal = /<status>\s*[^<]+?\s*<\/status>/.test(body)
+    const terminal = /<status>\s*(?:completed|failed|killed|stopped)\s*<\/status>/i.test(body)
       || /\[Monitor expired after\s+\d+(?:\.\d+)?\s*[smh]\b/i.test(body);
     for (const match of body.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
       const id = match[1]!;
@@ -177,7 +178,10 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   const ts = recordTs(record);
   if (record.type === "assistant") {
     for (const part of contentParts(record)) {
-      if (part.type === "tool_use" && part.name === "ScheduleWakeup") next.wakeup = null;
+      if (part.type === "tool_use" && part.name === "ScheduleWakeup") {
+        next.wakeup = null;
+        next.wakeupClearedAt = ts;
+      }
       if (part.type === "tool_use" && part.name === "TaskStop") {
         const callId = stringValue(part.id);
         const taskId = stringValue(recordValue(part.input)?.task_id);
@@ -199,7 +203,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
     }
     const killed = killedBackgroundWork(prompt);
     for (const id of killed.ids) end(next, id, ts);
-    if (killed.wakeup) next.wakeup = null;
+    if (killed.wakeup) { next.wakeup = null; next.wakeupClearedAt = ts; }
     return next;
   }
   if (record.type !== "user") return next;
@@ -244,7 +248,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   }
   const killed = killedBackgroundWork(text);
   for (const id of killed.ids) end(next, id, ts);
-  if (killed.wakeup) next.wakeup = null;
+  if (killed.wakeup) { next.wakeup = null; next.wakeupClearedAt = ts; }
   return next;
 }
 
@@ -428,6 +432,28 @@ export type VerifiedBackgroundWork =
   | { state: "read"; names: string[] }
   | { state: "unreadable"; reason: string };
 
+interface PreviousBackgroundObservation { names: readonly string[]; observedAt: number }
+
+function verifiedNames(ledger: BackgroundTaskLedger, now: number, previous?: PreviousBackgroundObservation): VerifiedBackgroundWork {
+  const names = new Set(pendingBackgroundTasks(ledger, now).map(backgroundTaskName));
+  if (!previous) return { state: "read", names: [...names] };
+  for (const name of previous.names) {
+    if (names.has(name)) continue;
+    if (name === WAKEUP_NAME) {
+      const endedAt = Math.max(ledger.wakeup?.expiresAt ?? 0, ledger.wakeupClearedAt ?? 0);
+      if (endedAt <= previous.observedAt || endedAt > now) names.add(name);
+    } else {
+      const id = /^(?:background task|monitor) (.+)$/.exec(name)?.[1];
+      // A monitor still in the fold can have expired by its own deadline.
+      const task = id && Object.hasOwn(ledger.running, id) ? ledger.running[id] : null;
+      const expired = task?.kind === "monitor" && backgroundTaskName(task) === name
+        && task.expiresAt !== null && task.expiresAt > previous.observedAt && task.expiresAt <= now;
+      if (!id || (!ledger.ended.includes(id) && !expired)) names.add(name);
+    }
+  }
+  return { state: "read", names: [...names] };
+}
+
 /** Strict background evidence owned by one bounded cache. Unchanged versions
  * read no payload. Append reads fold a bounded suffix after validating the old
  * boundary; replacement, truncation and same-size edits start a fresh fold.
@@ -454,16 +480,16 @@ export class VerifiedBackgroundWorkCache {
         && pendingBackgroundTasks(row.ledger, nowMs).length === 0;
     } catch { return false; }
   }
-  async acquire(transcriptPath: string, nowMs: number): Promise<VerifiedBackgroundWork> {
+  async acquire(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
     // Serialize a file's incremental cursor, while unrelated files progress.
     while (this.pending.has(transcriptPath)) await this.pending.get(transcriptPath);
     if (this.pending.size >= this.capacity) return { state: "unreadable", reason: "background read concurrency exceeds its bound" };
     let release!: () => void;
     this.pending.set(transcriptPath, new Promise<void>(resolve => { release = resolve; }));
-    try { return await this.read(transcriptPath, nowMs); }
+    try { return await this.read(transcriptPath, nowMs, previous); }
     finally { this.pending.delete(transcriptPath); release(); }
   }
-  private async read(transcriptPath: string, nowMs: number): Promise<VerifiedBackgroundWork> {
+  private async read(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
     let handle: fs.promises.FileHandle | null = null;
     const refused = (reason: string): VerifiedBackgroundWork => ({ state: "unreadable", reason });
     try {
@@ -509,7 +535,7 @@ export class VerifiedBackgroundWorkCache {
         cached!.lastAccessMs = nowMs;
         this.rows.delete(transcriptPath); this.rows.set(transcriptPath, cached!);
         return cached!.refusal ? refused(cached!.refusal)
-          : { state: "read", names: pendingBackgroundTasks(cached!.ledger, nowMs).map(backgroundTaskName) };
+          : verifiedNames(cached!.ledger, nowMs, previous);
       }
       if (!same && cached) {
         if (cached.version.dev !== before.dev || cached.version.ino !== before.ino
@@ -561,7 +587,7 @@ export class VerifiedBackgroundWorkCache {
       this.rows.delete(transcriptPath);
       this.rows.set(transcriptPath, { version: before, offset, ledger, edge, lastAccessMs: nowMs, ...(refusal ? { refusal } : {}) });
       return refusal ? refused(refusal) : offset < size ? refused("background transcript recovery is pending")
-        : { state: "read", names: pendingBackgroundTasks(ledger, nowMs).map(backgroundTaskName) };
+        : verifiedNames(ledger, nowMs, previous);
     } catch (error) {
       return refused(`the transcript could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown"})`);
     } finally { await handle?.close().catch(() => {}); }
@@ -571,6 +597,6 @@ const verifiedCache = new VerifiedBackgroundWorkCache();
 export function backgroundWorkStillIdle(transcriptPath: string, nowMs: number): boolean {
   return verifiedCache.idleAtCurrentVersion(transcriptPath, nowMs);
 }
-export async function verifiedBackgroundWork(transcriptPath: string, nowMs: number): Promise<VerifiedBackgroundWork> {
-  return verifiedCache.acquire(transcriptPath, nowMs);
+export async function verifiedBackgroundWork(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
+  return verifiedCache.acquire(transcriptPath, nowMs, previous);
 }
