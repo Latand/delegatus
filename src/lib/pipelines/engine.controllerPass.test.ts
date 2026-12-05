@@ -6,7 +6,7 @@ import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
 import { controllerCapacityAvailable, forgetControllerCapacityWait, handoffWaitDetail, pipelineControllerJobLanes, settlePipelineControllerJobs, startPipelineControllerJob, takePipelineControllerJobChanges, takeControllerCapacityGrants, waitForControllerCapacity, waitForPipelineControllerJob } from "./controllerJobs";
-import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, controllerFlowAttached, acknowledgePipelineControllerWork, archiveSettledPipelines, controllerPipelineVersion, findControllerPipeline, pipelineControllerReady, selectControllerPipelines, selectPipelineControllerWork, withPipelineMutation, withDeliveryMutationAsync, withPipelineControllerMutation, controllerUnclaimedPublications, PipelineStoreError } from "./store";
+import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, controllerFlowAttached, acknowledgePipelineControllerWork, archiveSettledPipelines, controllerPipelineVersion, findControllerPipeline, pipelineControllerReady, selectControllerPipelines, selectExcludedProvisioning, selectPipelineControllerWork, withPipelineMutation, withDeliveryMutationAsync, withPipelineControllerMutation, controllerUnclaimedPublications, PipelineStoreError } from "./store";
 import { SqliteStateCollection, StateSnapshotChangedError, resetStateReadonlyConnectionCountForTests, stateReadonlyConnectionCountForTests } from "@/lib/state/sqliteStateStore";
 import { setSystemTime, spyOn } from "bun:test";
 import { performanceSpans, performanceSites } from "@/lib/performanceSpans";
@@ -15,7 +15,8 @@ import { stateDir } from "@/lib/configDir";
 import { withControllerPipelineScope } from "./controllerScope";
 import { CpuAdmissionQueue } from "@/lib/runtime/cpuAdmission";
 import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
-import { assertOperationLease, currentOperationLease, OperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
+import { currentOperationLease, OperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
+import { settleProvisioningJobsForTests } from "./provisioningJob";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
@@ -546,18 +547,39 @@ const capacityReadScenarios = [1, 2, 3].flatMap(count =>
   (count === 1 ? ["none"] : ["same pass", "next pass"]).flatMap(peerTurn =>
     ["during defer", "after defer"].flatMap(timer =>
       ["absent", "expires", "held provisioning acknowledgment"].map(barrier => [count, peerTurn, timer, barrier] as const))));
+capacityReadScenarios.push([1, "none", "after defer", "expired provisioning acknowledgment"]);
 
 test.each(capacityReadScenarios)(
   "a retry timer preserves bounded admission (%i waiters, peer %s, timer %s, barrier %s)",
   (count, peerTurn, timer, barrier) => withControllerAuditState(async () => {
     const stall = barrier === "expires";
-    const holdProvisioningAck = barrier === "held provisioning acknowledgment";
+    const expireProvisioningAck = barrier === "expired provisioning acknowledgment";
+    const holdProvisioningAck = expireProvisioningAck || barrier === "held provisioning acknowledgment";
     const { h, lane } = await committing();
     const waiters = Array.from({ length: count }, (_, i) =>
       settlementWaiter(lane, `slow-defer-${i}`, `2026-10-29T08:00:0${i}.000Z`));
     const oldest = waiters[0]!;
     const peers = waiters.slice(1);
-    h.ports.now = () => "2026-10-29T08:01:00.000Z";
+    const initialTime = Date.parse("2026-10-29T08:01:00.000Z");
+    let elapsed = 0;
+    h.ports.now = () => new Date(initialTime + elapsed).toISOString();
+    const provisioningDeadlines = new Set<{ at: number; run: () => void; canceled: ReturnType<typeof latch> }>();
+    h.ports.provisionClock = {
+      wallMs: () => initialTime + elapsed,
+      monotonicMs: () => elapsed,
+      arm(delay, run) {
+        const timer = { at: elapsed + delay, run, canceled: latch() };
+        provisioningDeadlines.add(timer);
+        return () => { provisioningDeadlines.delete(timer); timer.canceled.resolve(); };
+      },
+    };
+    const advanceProvisioningTime = (by: number) => {
+      elapsed += by;
+      for (const timer of provisioningDeadlines) if (timer.at <= elapsed) {
+        provisioningDeadlines.delete(timer);
+        timer.run();
+      }
+    };
     const ordinaryLane = (id: string) => ({
       ...structuredClone(lane), id, ...pipelineIdentity(id, lane.task, lane.repoDir),
       state: "paused" as const, cursor: null, delivery: undefined,
@@ -572,7 +594,7 @@ test.each(capacityReadScenarios)(
         version: 1 as const, kind: "provision" as const, status: "waiting" as const, step: "resolvingRepository" as const,
         subject: "0".repeat(64), planSubject: "0".repeat(64), generation: 1, token: "unrelated-job",
         owner: { pid: 1, startIdentity: null, bootEpoch: null, instance: "fixture", release: "fixture" },
-        since: Date.parse(h.ports.now()) - 1_000, deadlineAt: Date.parse(h.ports.now()), executionDeadlineAt: Date.parse(h.ports.now()),
+        since: initialTime - 1_000, deadlineAt: initialTime, executionDeadlineAt: initialTime,
       },
     };
     savePipelines([oldest, ...filler, ...peers]);
@@ -591,20 +613,16 @@ test.each(capacityReadScenarios)(
     const starts = new Map<string, number>();
     const selections: Array<{ preferred: readonly string[]; rows: string[] }> = [];
     const held = latch(), deferEntered = latch(), releaseDefer = latch();
-    const acknowledgmentEntered = latch(), releaseAcknowledgment = latch();
-    const acknowledgments: Promise<void>[] = [];
-    let passAcknowledgment: ReturnType<typeof latch> | undefined;
+    const acknowledgmentEntered = [latch(), latch()];
+    const acknowledgments: Array<{ pass: number; retryAt: number; release: ReturnType<typeof latch>; completion: Promise<void> }> = [];
     const originalAcknowledge = SqliteStateCollection.prototype.acknowledgeExcludedProvisioning;
     const acknowledge = spyOn(SqliteStateCollection.prototype, "acknowledgeExcludedProvisioning").mockImplementation(function (this: SqliteStateCollection<unknown>, work, retryAt) {
       if (work.row_key !== provisioning.id) return originalAcknowledge.call(this, work, retryAt);
       event("hold provisioning acknowledgment");
-      const completion = releaseAcknowledgment.promise.then(() => {
-        assertOperationLease();
-        return originalAcknowledge.call(this, work, retryAt);
-      });
-      acknowledgments.push(completion);
-      acknowledgmentEntered.resolve();
-      passAcknowledgment?.resolve();
+      const release = latch();
+      const completion = release.promise.then(() => originalAcknowledge.call(this, work, retryAt));
+      acknowledgmentEntered[acknowledgments.length]?.resolve();
+      acknowledgments.push({ pass: passNumber, retryAt, release, completion });
       return completion;
     });
     let ordinaryWrite: { entered: ReturnType<typeof latch>; release: ReturnType<typeof latch> } | undefined;
@@ -701,8 +719,6 @@ test.each(capacityReadScenarios)(
           !starts.has(id) && controllerCapacityAvailable(id, "settlement"))).toBe(true);
         const lease = new OperationLease();
         const write = stall ? { entered: latch(), release: latch() } : undefined;
-        const ack = latch();
-        passAcknowledgment = ack;
         ordinaryWrite = write;
         const tick = lease.run(() => tickPipelinesController([], h.ports));
         const outcome = tick.then(() => "complete", error => error);
@@ -714,18 +730,8 @@ test.each(capacityReadScenarios)(
             lease.expire();
             expect(await outcome).toBeInstanceOf(OperationLeaseExpiredError);
           } else if (holdProvisioningAck) {
-            let entered = false;
-            await until(Promise.race([ack.promise.then(() => { entered = true; }), outcome]));
-            // Reproduce expiry only when this acknowledgment is on the
-            // scheduler's own lease. Leave the acknowledgment held either way.
-            if (entered && lease.snapshot().operations.some(({ name }) => name === "acknowledgeExcludedProvisioning")) {
-              event("expire scheduler lease at provisioning acknowledgment");
-              lease.expire();
-              expect(await outcome).toBeInstanceOf(OperationLeaseExpiredError);
-            } else {
-              await until(tick);
-            }
-            await until(acknowledgmentEntered.promise);
+            await until(tick);
+            await until(acknowledgmentEntered[0]!.promise);
           } else {
             await tick;
           }
@@ -733,11 +739,22 @@ test.each(capacityReadScenarios)(
           write?.release.resolve();
           if (holdProvisioningAck) lease.expire();
           await outcome;
-          passAcknowledgment = undefined;
           ordinaryWrite = undefined;
           await drain();
         }
-        if (passNumber === 1) wakesAfterFirstTurn = wakes;
+        if (passNumber === 1) {
+          wakesAfterFirstTurn = wakes;
+          if (expireProvisioningAck) {
+            expect(acknowledgments.map(ack => ack.pass)).toEqual([1]);
+            expect(provisioningDeadlines.size).toBe(1);
+            const [deadline] = provisioningDeadlines;
+            advanceProvisioningTime(4_999);
+            expect(provisioningDeadlines.has(deadline!)).toBe(true);
+            event("expire provisioning acknowledgment");
+            advanceProvisioningTime(1);
+            await until(deadline!.canceled.promise);
+          }
+        }
       }
 
       for (const { id } of waiters) {
@@ -745,8 +762,29 @@ test.each(capacityReadScenarios)(
         expect(starts.get(id)!).toBeLessThanOrEqual(bound);
         expect(current(id).runs[0]!.attempts[0]!.state).toBe("passed");
       }
-      if (holdProvisioningAck) {
-        expect(acknowledgments).toHaveLength(1);
+      if (expireProvisioningAck) {
+        await until(acknowledgmentEntered[1]!.promise);
+        expect(acknowledgments.map(ack => ack.pass)).toEqual([1, 2]);
+        const [stale, retry] = acknowledgments;
+        expect(provisioningDeadlines.size).toBe(1);
+        const [retryDeadline] = provisioningDeadlines;
+        const now = initialTime + elapsed;
+        const excluded = [provisioning.id];
+        const due = await selectExcludedProvisioning(now, excluded);
+        expect(due?.row_key).toBe(provisioning.id);
+        stale!.release.resolve();
+        await expect(stale!.completion).rejects.toBeInstanceOf(OperationLeaseExpiredError);
+        expect(await selectExcludedProvisioning(now, excluded)).toEqual(due);
+
+        expect(retry!.retryAt).toBe(now + 5_000);
+        retry!.release.resolve();
+        await retry!.completion;
+        await until(retryDeadline!.canceled.promise);
+        expect(await selectExcludedProvisioning(retry!.retryAt - 1, excluded)).toBeNull();
+        expect(await selectExcludedProvisioning(retry!.retryAt, excluded)).toEqual(due);
+      } else if (holdProvisioningAck) {
+        expect(acknowledgments.map(ack => ack.pass)).toEqual([1]);
+        expect(provisioningDeadlines.size).toBe(1);
         expect(pipelineControllerJobLanes()).toContain(provisioning.id);
       }
       const order = [...starts.keys()];
@@ -761,16 +799,17 @@ test.each(capacityReadScenarios)(
         expect(starts.get(oldest.id)).toBe(2);
       }
     } catch (error) {
-      console.error("Capacity retry replay", { count, peerTurn, timer, stall, trace });
+      console.error("Capacity retry replay", { count, peerTurn, timer, barrier, trace });
       throw error;
     } finally {
       releaseDefer.resolve();
-      releaseAcknowledgment.resolve();
+      for (const acknowledgment of acknowledgments) acknowledgment.release.resolve();
       try { await faultPass; }
       finally {
         unregister();
         retry.dispose();
-        await Promise.allSettled(acknowledgments);
+        await settleProvisioningJobsForTests();
+        await Promise.allSettled(acknowledgments.map(ack => ack.completion));
         acknowledge.mockRestore(); select.mockRestore(); defer.mockRestore(); window.mockRestore(); version.mockRestore();
         for (const { id } of waiters) forgetControllerCapacityWait(id, "settlement");
         held.resolve();
