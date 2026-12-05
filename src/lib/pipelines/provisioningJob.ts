@@ -325,7 +325,7 @@ export function startExcludedProvisioningPass(now: number, ports: ProvisionPorts
   withoutOperationLease(() => {
     const lease = new OperationLease();
     const cancelDeadline = clockFor(ports).arm(EXCLUDED_PROVISIONING_BUDGET_MS, () => lease.expire());
-    const finished = lease.run(() => withViewerOperation("pipelines.excluded-provisioning", async () => {
+    const finished = lease.run(() => withViewerOperation("pipelines.provisioning", async () => {
       const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
       if (!slot || stateDir() !== root) return false;
       const row = await awaitLeasedOperation("findControllerPipeline", () => findControllerPipeline(slot.row_key));
