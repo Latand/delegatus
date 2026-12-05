@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { accountManager } from "@/lib/accounts/manager";
 import { updateOperatorSettings } from "@/lib/operator/settings";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, RELAY_SERVICE_STATUS, type ExternalRelayRequest, type RelayServiceStatus } from "./protocol";
+import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, RELAY_SERVICE_STATUS, type ExternalRelayAnswer, type ExternalRelayRequest, type RelayServiceStatus } from "./protocol";
 import { relayClaimBody } from "./poller";
 import { relayCall } from "./client";
 import { effectiveRequester, ownerTierFor, ownerHandoffFor, elevatedRequesterFor } from "./profile";
@@ -116,8 +116,8 @@ for (const scenario of serviceCases) test(`owner service status on ${scenario.id
   const clock = spyOn(Date, "now").mockReturnValue(Date.parse(at));
   const conversationId = `conversation_service_${scenario.id}`;
   const replyTo = scenario.guest ? null : request.input.respond_to;
-  const service = scenario.code ? { code: scenario.code, language: scenario.locale === "uk" ? "uk" : null } : undefined;
-  const answer = { action: "reply", text: scenario.text, reply_to: replyTo, ...(service ? { service } : {}) };
+  const service: RelayServiceStatus | undefined = scenario.code ? { code: scenario.code, language: scenario.locale === "uk" ? "uk" : null } : undefined;
+  const answer: ExternalRelayAnswer = { action: "reply", text: scenario.text, reply_to: replyTo, ...(service ? { service } : {}) };
   try {
     const features = relayClaimBody(relay).features;
     expect(features.includes(RELAY_SERVICE_STATUS)).toBe(scenario.id !== "legacy_descriptor");
