@@ -52,6 +52,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -456,7 +457,9 @@ export async function runClaimedRequest(
       }
       if (request?.delivery === "guest" && body.outcome === "answered") {
         const answer = checkedAnswer(body.answer, request, { handoff: false, ignore: false });
-        body = answer && answer.action !== "handoff" ? { ...body, answer } : failed(leaseId, "invalid_answer");
+        const { service } = body.answer;
+        body = answer && answer.action !== "handoff"
+          ? { ...body, answer: { ...answer, ...(service ? { service } : {}) } } : failed(leaseId, "invalid_answer");
       }
       // Persist the local decision before any delivery wait: a restart must
       // leave the generated answer and early declines inspectable.
@@ -938,6 +941,11 @@ export async function runClaimedRequest(
         ? ownerRelayStatusReplyAuthorized(relay.id, target.id, requestId, ownerStatusReply, caps!.plainMax)
         : (failureReply ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(relay.id, target.id, requestId);
     };
+    const bindServiceLanguage = (instruction: OwnerInstruction) => {
+      if (instruction.entry?.tier !== "owner") return;
+      instruction.serviceLanguage = recovery ? recovery.ownerTurn?.context?.serviceLanguage : relayServiceLanguage(relay, request);
+    };
+    if (owner && !prototype) bindServiceLanguage(owner);
     if (!intentOwner) bindOwnerReply();
     if (owner && recovery?.ownerTurn?.context) {
       const { localContext, bridgeReport, forward } = recovery.ownerTurn.context;
@@ -1179,6 +1187,7 @@ export async function runClaimedRequest(
       if (releaseRequested || Date.now() >= admissionCutoff()) return await finish(declined(leaseId, "busy"));
       handoffOnly = (ownerIntent === "explicit" || ownerIntent === "accepted") && canRouteOwner();
       if (guestOwner && handoffOnly) {
+        bindServiceLanguage(guestOwner);
         record.ownerTurn = ownerTurn(guestOwner);
         await changeRunAsync(requestId, current => ({ ...current, ownerTurn: record.ownerTurn }), ownerRelayStoreDeadline());
         if (leaseUnavailable || callAbort.signal.aborted) return null;
@@ -1593,6 +1602,7 @@ export async function runClaimedRequest(
       if (pendingBeat) await pendingBeat;
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
+      const service = authoredRelayServiceStatus(result.answer);
       const guest = request.delivery === "guest";
       if (guest && result.status === "done")
         result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
@@ -1625,7 +1635,10 @@ export async function runClaimedRequest(
           transport?.progress(newestProgress);
         }
       }
-      if (!decision || !("kind" in decision)) { completion = decision; break; }
+      if (!decision || !("kind" in decision)) {
+        completion = decision?.action === "reply" && service ? { ...decision, service } : decision;
+        break;
+      }
       const tools = loop!.runCalls(decision.calls, rounds);
       if (executionExpired && await Promise.race([tools, executionExpired]) === "expired") return await finishOwnerTimeout(started);
       await tools;

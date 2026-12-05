@@ -6,6 +6,27 @@ import { startTestRelay } from "./testRelay";
 import type { PairedRelay } from "./store";
 import type { ExternalRelayCompletion } from "./protocol";
 
+test("a service completion keeps its marker on downgrade and sends no substitute on a length refusal", async () => {
+  const sent: unknown[] = [];
+  const server = await startTestRelay((_request, body) => {
+    sent.push(body);
+    return { status: 422, body: { error: { code: "invalid_format" } } };
+  });
+  const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+  const body: ExternalRelayCompletion = { lease_id: "fixture", outcome: "answered", duration_ms: 1,
+    answer: { action: "reply", text: "Delivery could not be confirmed.", reply_to: "m1", format: "rich_markdown", buttons: [],
+      service: { code: "handoff_uncertain", language: "en" } } };
+  try {
+    const plain = { ...body, answer: { ...body.answer, format: "plain" } };
+    expect(await completeRelayRequest(relay, "service_downgrade", body, () => Date.now() + 5000))
+      .toEqual({ delivery: "refused", body: plain });
+    expect(sent).toEqual([body, plain]);
+    expect(await completeRelayRequest(relay, "service_length", body, () => Date.now() + 5000, undefined, undefined, 12))
+      .toEqual({ delivery: "refused", body });
+    expect(sent).toEqual([body, plain, body]);
+  } finally { await server.close(); }
+});
+
 test("refusal diagnostics keep only approved service vocabulary", () => {
   expect(answerTooLongNotice(20)).toBe("Answer too long.");
   expect(answerTooLongNotice(32)).toBe("Answer too long to deliver.");

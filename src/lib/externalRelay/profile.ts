@@ -11,7 +11,10 @@ import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
  */
 export type RelayAnswerProfile = { webSearch: boolean; pageRead?: boolean; owner?: true; prototype?: string };
 
-export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry; forward?: import("./ownerForward").OwnerForward };
+export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry; forward?: import("./ownerForward").OwnerForward;
+  /** Captured from operator settings for a verified owner claim. Null means no supported setting was available. */
+  serviceLanguage?: import("./protocol").RelayServiceStatus["language"];
+};
 /** Keep prompt and chain identity tied to the author of the message being answered. */
 export function effectiveRequester(request: ExternalRelayRequest): ExternalRelayRequest["input"]["requester"] {
   const requester = request.input.requester;
