@@ -2231,7 +2231,11 @@ async function check(
       const sameSeat = prior && active && prior.conversationId === active.conversationId && prior.seatEpoch === active.seatEpoch;
       const recovery = fresh.hostRecovery;
       const sameRecovery = !!active && recovery?.conversationId === active.conversationId && recovery.seatEpoch === active.seatEpoch;
-      const currentProbe = reachability?.current() ? reachability : null;
+      /* The registry identity behind `current()` is read only when this check
+         has something to decide from it: an unverified retirement, an alarm
+         already standing, or a failed revival. A healthy check reads nothing more. */
+      const needsProbe = !!reachability && (reachability.retirementUnverified || !!prior || (sameRecovery && recovery?.state === "unrevived"));
+      const currentProbe = needsProbe && reachability?.current() ? reachability : null;
       let reason: SeatHostRecoveryAlarm["reason"] | undefined;
       if (active?.conversationId) {
         if (currentProbe?.retirementUnverified) reason = "orphan-retirement";

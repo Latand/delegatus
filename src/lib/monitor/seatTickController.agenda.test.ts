@@ -1607,9 +1607,13 @@ test("a wake the record ended without proof keeps its identity inside its bound,
   expect(fixture.acknowledged()).toEqual([]);
   expect(record).toMatchObject({ verdict: "wake", delivery: { clientMessageId: expect.not.stringMatching(wake.clientMessageId), outcome: "deferred-outstanding" } });
   expect(rig.sent).toEqual([]);
-  expect(rig.cards.map((entry) => entry.card)).toMatchObject([{ ref: SEAT_TICK_WAKE_UNRESOLVED_REF, kind: "wake-unresolved", instance: wake.clientMessageId }]);
-  expect(rig.cards[0]!.card.detail).toContain('last answered "uncertain"');
-  expect(rig.cards[0]!.card.detail).toContain("dispatches no replacement wake");
+  /* The unconfirmed delivery also raises the recovery alarm card, once and apart from the wake's own card. */
+  const wakeCards = (cards: typeof rig.cards) => cards.map((entry) => entry.card).filter((card) => card.kind === "wake-unresolved");
+  const alarmCards = (cards: typeof rig.cards) => cards.map((entry) => entry.card).filter((card) => card.ref === "seat-recovery-blocked");
+  expect(wakeCards(rig.cards)).toMatchObject([{ ref: SEAT_TICK_WAKE_UNRESOLVED_REF, kind: "wake-unresolved", instance: wake.clientMessageId }]);
+  expect(alarmCards(rig.cards)).toHaveLength(1);
+  expect(wakeCards(rig.cards)[0]!.detail).toContain('last answered "uncertain"');
+  expect(wakeCards(rig.cards)[0]!.detail).toContain("dispatches no replacement wake");
 
   /* Past the wake interval, and past a re-designation of the SAME conversation
      at a higher epoch — one seat, so no supersession (#1594) — with the first
@@ -1629,7 +1633,8 @@ test("a wake the record ended without proof keeps its identity inside its bound,
     expect(deferred!.detail).toContain(`under key ${wake.clientMessageId}`);
     expect(deferred!.detail).toContain(`the fence lapses at ${new Date(fixture.now + 120 * MINUTE).toISOString().slice(0, 16).replace("T", " ")} UTC`);
     /* One occurrence, one card: the board's create receipt collapses the rest. */
-    expect(later.cards.map((entry) => entry.card.instance)).toEqual([wake.clientMessageId]);
+    expect(wakeCards(later.cards).map((card) => card.instance)).toEqual([wake.clientMessageId]);
+    expect(alarmCards(later.cards)).toEqual([]);
   }
 
   /* The bound spent, with the record still unable to prove anything either way:

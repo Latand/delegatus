@@ -118,7 +118,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
-    recoveryAlarm: parseSeatRecoveryAlarmView(raw?.recoveryAlarm) ?? null,
+    ...(parseSeatRecoveryAlarmView(raw?.recoveryAlarm) ? { recoveryAlarm: parseSeatRecoveryAlarmView(raw?.recoveryAlarm) } : {}),
     exists: raw?.exists !== false,
     viewerMcpRegistered: raw?.viewerMcpRegistered === true,
     previous: Array.isArray(raw?.previous) ? raw.previous.flatMap((entry) => previousSeatOf(entry) ?? []) : [],
