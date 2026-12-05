@@ -12,9 +12,9 @@ import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engin
 import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProvisioningPhase, retryControllerCapacityRead, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
-import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, reconcileExcludedProvisioning } from "./provisioningJob";
+import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, startExcludedProvisioningPass } from "./provisioningJob";
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
-import { acknowledgeExcludedProvisioning, controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectExcludedProvisioning, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
+import { controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
 
 export const PIPELINE_CONTROLLER_ATTEMPTS_PER_LANE = 16;
 const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> };
@@ -37,26 +37,19 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const now = suppliedPorts?.provisionClock?.wallMs() ?? (suppliedPorts ? Date.parse(suppliedPorts.now()) : Date.now());
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
-    const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    const capacityReadTurn: { skipped: string[]; finish?: () => void } = { skipped: [] };
-    grants = await takeControllerCapacityGrants(excluded, capacityReadTurn);
+    const ports = suppliedPorts ?? defaultPipelinePorts();
+    startExcludedProvisioningPass(now, ports, pendingLanes);
+    const skipped: string[] = [];
+    grants = await takeControllerCapacityGrants(excluded, skipped);
+    // The existing selector puts the bounded set of grants ahead of the
+    // ordinary walk. Both paths use the same lane and publication fences.
     const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now,
-      [...excluded, ...capacityReadTurn.skipped, ...deferredControllerCapacityLanes()], slot ? 3 : 4, grants.map(grant => grant.id)));
+      [...excluded, ...skipped, ...deferredControllerCapacityLanes()], 4, grants.map(grant => grant.id)));
     selectedWork = true;
-    if (!slot && !work.length) {
-      capacityReadTurn.finish?.();
+    if (!work.length) {
       return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
     }
     let changed = jobChanged || admitted.length > 0;
-    const ports = suppliedPorts ?? defaultPipelinePorts();
-    if (slot) {
-      const row = await awaitLeasedOperation("findControllerPipeline", () => findControllerPipeline(slot.row_key));
-      if (row) {
-        changed = await awaitLeasedOperation("reconcileExcludedProvisioning", () => reconcileExcludedProvisioning(row, ports)) || changed;
-      }
-      await awaitLeasedOperation("acknowledgeExcludedProvisioning", () => acknowledgeExcludedProvisioning(slot, now + 5_000));
-      ports.scheduleTick?.(5_000);
-    }
     for (const item of work) {
       assertOperationLease();
       if (pendingLanes().includes(item.row_key)) continue;
@@ -138,9 +131,8 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
       await yieldToRuntime();
     }
     const pending = pendingLanes();
-    const readyWork = await awaitLeasedOperation("pipelineControllerReady", async () =>
-      await pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]) || Boolean(await selectExcludedProvisioning(now, pending)));
-    capacityReadTurn.finish?.();
+    const readyWork = await awaitLeasedOperation("pipelineControllerReady", () =>
+      pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]));
     return { changed, pendingWork: pending.length, readyWork };
   })).catch(error => {
     const snapshotChanged = error instanceof StateSnapshotChangedError;

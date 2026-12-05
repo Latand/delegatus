@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { stateDir } from "@/lib/configDir";
 import { describeTransientGitFailure, transientGitFailure } from "@/lib/git/transientFailure";
-import { operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
+import { awaitLeasedOperation, currentOperationLease, operationPortIdentity, OperationLease, withoutOperationLease } from "@/lib/operationLease";
+import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { bootEpochProvesExit, captureProcessIdentity, processIdentityStatus, systemBootEpoch } from "@/lib/processIdentity";
 import { DISK_SPACE_RETRY_MS, DISK_SPACE_WAIT_PREFIX, worktreeDiskWait } from "@/lib/state/diskPressure";
 import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
@@ -26,11 +27,13 @@ import { ProvisionToolchainFailure, runProvisionToolchain } from "./provisionToo
 import { provisionToolchainEntry } from "./provisionToolchainEntry";
 import { recordProvisionFixtureEvent } from "./provisionFixtureSupervisor";
 import { PROVISION_STEPS, provisioningStepView, validProvisioningRecord, type ProvisioningRecord, type ProvisioningStepView, type ProvisionStep } from "./provisioningRecord";
-import { controllerPipelineVersionNow, deliveryJournal, findControllerPipeline, provisioningCacheOwnerKeys, withProvisioningCheckpoint } from "./store";
+import { acknowledgeExcludedProvisioning, controllerPipelineVersionNow, deliveryJournal, findControllerPipeline, provisioningCacheOwnerKeys, selectExcludedProvisioning, withProvisioningCheckpoint } from "./store";
 import type { Pipeline, PipelineBoundedWait } from "./types";
 import type { StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
 
 const MAX_EXECUTORS = 4;
+const EXCLUDED_PROVISIONING_BUDGET_MS = 5_000;
+const EXCLUDED_PROVISIONING_RECHECK_MS = 5_000;
 const EXECUTION_MS = 360_000;
 const RETRY_MS = 180_000;
 const ADD_ROLLBACK_DEFERRAL_MS = 300_000;
@@ -68,10 +71,15 @@ type Pool = {
   poll?: ReturnType<typeof setInterval>;
 };
 const pools = new Map<string, Pool>();
+const excludedPasses = new Map<string, { lease: OperationLease; finished: Promise<void> }>();
 
 export async function stopProvisioningJobsForDemotion(): Promise<void> {
   stopped = true;
-  const pending: Promise<boolean>[] = [];
+  const pending: Promise<unknown>[] = [];
+  for (const { lease, finished } of excludedPasses.values()) {
+    lease.expire();
+    pending.push(finished);
+  }
   for (const pool of pools.values()) {
     pool.cancelWake?.();
     for (const handle of pool.handles.values()) {
@@ -99,7 +107,11 @@ export function resumeProvisioningJobsAfterFenceWithdrawal(ownsWriterAuthority: 
 
 /** Each fixture owns one isolated state root and its remaining helper leases. */
 export async function settleProvisioningJobsForTests(): Promise<void> {
-  const pool = pools.get(stateDir());
+  const root = stateDir();
+  const excludedPass = excludedPasses.get(root);
+  excludedPass?.lease.expire();
+  await excludedPass?.finished;
+  const pool = pools.get(root);
   if (!pool) return;
   pool.cancelWake?.();
   delete pool.wake;
@@ -113,7 +125,7 @@ export async function settleProvisioningJobsForTests(): Promise<void> {
   });
   for (const handle of handles) handle.abort.abort(new JobRevoked());
   await Promise.all([...handles.map(handle => handle.finished), ...closing]);
-  if (!pool.handles.size) pools.delete(stateDir());
+  if (!pool.handles.size) pools.delete(root);
 }
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -247,10 +259,12 @@ async function retireProvisioningJob(row: Pipeline, root: string, native: boolea
   if (!validProvisioningRecord(slot)) return false;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 5_000);
+  const lease = currentOperationLease();
+  const signal = lease ? AbortSignal.any([abort.signal, lease.abort.signal]) : abort.signal;
   const grants: ProvisioningGrant[] = [];
   try {
     if (slot.worker && !workerExited(slot.worker)) return false;
-    if (slot.admittedAdd && !await tryProvisioningLock(root, "add", slot.admittedAdd.stripe, native, abort.signal, grant => grants.push(grant))) return false;
+    if (slot.admittedAdd && !await tryProvisioningLock(root, "add", slot.admittedAdd.stripe, native, signal, grant => grants.push(grant))) return false;
     return await withProvisioningCheckpoint(tx => {
       const current = tx.get(row.id);
       if (!current || current.createdAt !== row.createdAt || eligible(current) || current.provisioningJob?.token !== slot.token) return false;
@@ -272,7 +286,7 @@ async function retireProvisioningJob(row: Pipeline, root: string, native: boolea
 
 /** An excluded lane may retire or revoke a slot. It may never start a new
  * claim while a legacy domain walk owns the lane. */
-export async function reconcileExcludedProvisioning(row: Pipeline, ports: ProvisionPorts): Promise<boolean> {
+async function reconcileExcludedProvisioning(row: Pipeline, ports: ProvisionPorts): Promise<boolean> {
   if (stopped) return false;
   const slot = row.provisioningJob;
   if (!validProvisioningRecord(slot)) return false;
@@ -299,6 +313,42 @@ export async function reconcileExcludedProvisioning(row: Pipeline, ports: Provis
     tx.put(current);
     return true;
   }, 500);
+}
+
+/** Give excluded provisioning one row and its own deadline. Its checkpoint
+ * and generation acknowledgment keep their existing write fences. */
+export function startExcludedProvisioningPass(now: number, ports: ProvisionPorts, excludedLanes: () => readonly string[]): void {
+  const root = stateDir();
+  if (stopped || excludedPasses.has(root)) return;
+  const excluded = excludedLanes();
+  if (!excluded.length) return;
+  withoutOperationLease(() => {
+    const lease = new OperationLease();
+    const cancelDeadline = clockFor(ports).arm(EXCLUDED_PROVISIONING_BUDGET_MS, () => lease.expire());
+    const finished = lease.run(() => withViewerOperation("pipelines.provisioning", async () => {
+      const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
+      if (!slot || stateDir() !== root) return false;
+      const row = await awaitLeasedOperation("findControllerPipeline", () => findControllerPipeline(slot.row_key));
+      if (stateDir() !== root) return false;
+      if (!excludedLanes().includes(slot.row_key)) return true;
+      if (row) await awaitLeasedOperation("reconcileExcludedProvisioning", () => reconcileExcludedProvisioning(row, ports));
+      if (stateDir() !== root) return false;
+      await awaitLeasedOperation("acknowledgeExcludedProvisioning", () => acknowledgeExcludedProvisioning(slot, now + EXCLUDED_PROVISIONING_RECHECK_MS));
+      return true;
+    })).finally(() => {
+      cancelDeadline();
+      excludedPasses.delete(root);
+    }).then(advance => {
+      if (stopped || !advance || stateDir() !== root) return;
+      ports.scheduleTick?.(EXCLUDED_PROVISIONING_RECHECK_MS);
+      requestPipelineTick();
+    }, error => {
+      if (stopped || stateDir() !== root) return;
+      console.warn("[pipelines] deferring excluded provisioning", error);
+      ports.scheduleTick?.(EXCLUDED_PROVISIONING_RECHECK_MS);
+    });
+    excludedPasses.set(root, { lease, finished });
+  });
 }
 
 export function advanceProvisioningJob(row: Pipeline, ports: ProvisionPorts, hooks: JobHooks): Promise<boolean> | undefined {
