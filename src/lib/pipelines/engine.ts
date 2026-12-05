@@ -500,6 +500,7 @@ export interface PipelinePorts {
   conversationInterruption?(conversationId: string, options?: { fresh?: boolean }): StageInterruption | null | Promise<StageInterruption | null>;
   /** Keep the cut fence through the retry cursor's commit. */
   withRetryCut?<T>(conversationId: string, commit: (cut: StageInterruption | null) => Promise<T>): Promise<T>;
+  withRetryRegistryWriter?(commit: () => void): boolean;
   /** When a service restart last cut this conversation's turn: the release
       that handed its host over, or the boot that found the turn in flight,
       recorded it. Null for every conversation no restart cut. */
@@ -2816,6 +2817,7 @@ export function defaultPipelinePorts(
     conversationInterruption: async (conversationId, options) => cutView(await newestCut(conversationId, options?.fresh)),
     withRetryCut: async (conversationId, commit) => await withInterruptionObligationAdmission(interruptionObligationDirectory(registry.filename),
       store => commit(cutView(cutFor(store.list(), conversationId)))),
+    withRetryRegistryWriter: commit => registry.deliveryWriteNow({ label: "pipelines.suspended-retry" }, commit).acquired,
     /* A release records the cut as it hands a host over and a booting Viewer
        records the ones nobody released; either is the service restarting. */
     conversationRestartCut: async (conversationId) => {
@@ -17585,7 +17587,7 @@ async function applyPipelinePatch(
     inputPrincipal(pipelines);
     const before = pipelines.find(item => item.id === id);
     if (before) observeText?.(before);
-    return mutate(pipelines, async (records?: readonly Pipeline[]) => {
+    return mutate(pipelines, async (records, withCommit) => {
       assertAuthority?.();
       const rows = records ?? pipelines;
       const principal = inputPrincipal(rows);
@@ -17593,7 +17595,7 @@ async function applyPipelinePatch(
       // Keep the caller's revision guards over the original record. Authority
       // joins the accepted edit in its transaction, before any later launch.
       if (pipeline && principal) pipeline.workspace ??= principal;
-      if (records) await persist(records); else await persist();
+      await persist(records, withCommit);
     });
   }, observeHold);
   if (assertAuthority) {
@@ -18557,6 +18559,7 @@ async function applyPipelinePatch(
         if (attempt.state === "failed" && attempt.suspension) {
           const { conversationId, launchId } = attempt;
           const exitRefusal = { error: "the suspended attempt's host exit and current custody could not be verified. Retry was cancelled", status: 409 };
+          const custodyRefusal = { error: "the suspended attempt has pending delivery or continuation custody. Retry once it settles", status: 409 };
           if (pipeline.state !== "needs_decision" || !pipeline.lastPassedCommit || !attempt.completedAt
             || !attempt.providerWait?.retryCancelled || attempt.paneId || openRuntimeSwitch(attempt)
             || !conversationId || !launchId || !ports.conversationHostExited?.(conversationId, launchId)) return exitRefusal;
@@ -18569,14 +18572,33 @@ async function applyPipelinePatch(
             await newAttempt(pipeline, stage, now, req.repeatReason ?? "unknown");
             // Confirm the original exit and the latest generation after admission to the cut journal.
             const host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
-            if (host?.state !== "gone" || !ports.conversationHostExited?.(conversationId, launchId)
-              || ports.spawnReceipt(launchId)?.generationMatches !== true
-              || ports.stageHostTreeStillRunning?.([conversationId])) return exitRefusal;
+            const exitStillCurrent = () => ports.conversationHostExited?.(conversationId, launchId)
+              && ports.spawnReceipt(launchId)?.generationMatches === true
+              && !ports.stageHostTreeStillRunning?.([conversationId]);
+            if (host?.state !== "gone" || !exitStillCurrent()) return exitRefusal;
+            const continuationHeld = () => ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId);
             if (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
-              || ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId)) {
-              return { error: "the suspended attempt has pending delivery or continuation custody. Retry once it settles", status: 409 };
+              || continuationHeld()) return custodyRefusal;
+            const exitChanged = new Error(exitRefusal.error);
+            const custodyChanged = new Error(custodyRefusal.error);
+            const registryUnavailable = new Error("the suspended attempt's delivery custody could not be verified because the registry writer was unavailable. Retry once it settles");
+            try {
+              await persist([pipeline], commit => {
+                // Admission to the state writer can wait. Take the registry writer
+                // without waiting and keep delivery fenced until the retry commits.
+                if (!ports.withRetryRegistryWriter?.(() => {
+                  assertAuthority?.();
+                  if (!exitStillCurrent()) throw exitChanged;
+                  if (continuationHeld()) throw custodyChanged;
+                  commit();
+                })) throw registryUnavailable;
+              });
+            } catch (error) {
+              if (error === exitChanged) return exitRefusal;
+              if (error === custodyChanged) return custodyRefusal;
+              if (error === registryUnavailable) return { error: registryUnavailable.message, status: 409 };
+              throw error;
             }
-            await persist();
             return { pipeline };
           };
           const result = ports.withRetryCut ? await ports.withRetryCut(conversationId, reserve)

@@ -1062,7 +1062,15 @@ function isBusyError(error: unknown): boolean {
   return /database is (?:locked|busy)|SQLITE_BUSY/i.test(message);
 }
 
-function withImmediateTransaction<T>(db: Database, busyMessage: string, operation: () => T, collection?: string): T {
+function withImmediateTransaction<T>(
+  db: Database,
+  busyMessage: string,
+  operation: () => T,
+  collection?: string,
+  // An external writer fence can span the commit. The callback must commit
+  // synchronously or throw so this transaction rolls back.
+  withCommit?: (commit: () => void) => void,
+): T {
   assertOperationLease();
   stateLockAttempt(`state.transaction.${collection ?? "import"}`, () => db.exec("BEGIN IMMEDIATE"), collection);
   noteWriterAdmitted();
@@ -1080,8 +1088,12 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
     }
     const after = db.query<{ changes: number }, []>("SELECT total_changes() AS changes").get()!.changes;
     injectWriteFault("commit", collection);
-    assertOperationLease();
-    db.exec("COMMIT");
+    const commit = () => {
+      assertOperationLease();
+      db.exec("COMMIT");
+    };
+    if (withCommit) withCommit(commit);
+    else commit();
     if (after > before) noteStateCommit();
     return result;
   } catch (error) {
@@ -1095,9 +1107,15 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
   }
 }
 
-export async function stateTransactionAsync<T>(filename: string, collection: string, operation: (db: Database) => T, afterCommit?: (result: T) => void): Promise<T> {
+export async function stateTransactionAsync<T>(
+  filename: string,
+  collection: string,
+  operation: (db: Database) => T,
+  afterCommit?: (result: T) => void,
+  withCommit?: (commit: () => void) => void,
+): Promise<T> {
   return waitForStateLock(`state.transaction.${collection}`, () => withStateWriter(filename, (db) => {
-    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection);
+    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection, withCommit);
     // Apply the committed baseline before yielding to queued edits. Keep
     // bookkeeping failures from replaying a transaction that already committed.
     try { afterCommit?.(result); }
@@ -3737,7 +3755,7 @@ export class SqliteStateCollection<T> {
   }
 
   async mutate<R>(
-    operation: (records: T[], persist: (records?: readonly T[]) => Promise<void>) => Promise<R> | R,
+    operation: (records: T[], persist: (records?: readonly T[], withCommit?: (commit: () => void) => void) => Promise<void>) => Promise<R> | R,
     beforePersist?: (context: StateMutationContext<T>) => void,
     controllerOnly = false,
     lockWaitMs?: number,
@@ -3751,9 +3769,9 @@ export class SqliteStateCollection<T> {
       const source = keys ? keys.flatMap(key => { const row = this.get(key); return row ? [row] : []; })
         : controllerOnly ? this.loadControllerReadonly() : this.loadReadonly();
       const session = this.track(source);
-      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records) => {
+      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records, withCommit) => {
         await stateTransactionAsync(this.filename, this.options.collection,
-          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply());
+          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply(), withCommit);
       }));
     } finally {
       await this.releaseLease(lease);

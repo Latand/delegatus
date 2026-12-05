@@ -11,6 +11,7 @@
  * whatever ended its attempt and refuses one that moved on.
  */
 import { afterAll, expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -47,6 +48,7 @@ const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import(
 const { captureProcessIdentity } = await import("@/lib/processIdentity");
 const { observeHostExit, readHostExit } = await import("@/lib/runtime/hostExit");
 const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+const { stateLockWaitsInFlight } = await import("@/lib/state/lockWait");
 expect(loadPipelines()).toEqual([]);
 
 const { POST } = await import("@/app/api/mcp/route");
@@ -190,7 +192,7 @@ test("retry-stage by stage retries a stage whose agent started and ended on a fa
   }
 });
 
-test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"] as const)("retry-stage preserves a failed suspension with %s", async custody => {
+test.each(["confirmed exit", "missing exit", "new generation", "queued delivery", "delivery during writer admission", "registry writer busy"] as const)("retry-stage preserves a failed suspension with %s", async custody => {
   const root = fs.mkdtempSync(path.join(sandbox, "suspended-"));
   const pipeline = parkedPipeline();
   pipeline.repoDir = path.join(root, "repo");
@@ -222,7 +224,8 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
   fs.writeFileSync(notes, "Untracked notes\n");
   const changes = git("diff");
 
-  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const registryFile = path.join(root, "registry.sqlite");
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: registryFile });
   const receipts = new SqliteMcpReceiptStore(path.join(root, "mcp.sqlite"));
   const previousRegistry = agentRegistry();
   setAgentRegistryForTests(registry);
@@ -247,6 +250,8 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
     return { sessionId: key.sessionId, transcript: artifactPath };
   };
   let p: Awaited<ReturnType<typeof protocol>> | undefined;
+  let writer: Database | undefined;
+  let deliveryRace: Promise<{ waited: boolean; delivery: ReturnType<typeof registry.holdDelivery> }> | undefined;
   try {
     const identity = captureProcessIdentity(child.pid!);
     if (custody !== "missing exit") observeHostExit(child, identity);
@@ -298,6 +303,30 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
         }
         return host;
       },
+      conversationDeliveryOutstanding: conversationId => {
+        const outstanding = production.conversationDeliveryOutstanding!(conversationId);
+        if (writer || conversationId !== original.conversationId) return outstanding;
+        if (custody === "delivery during writer admission") {
+          expect(outstanding).toBe(false);
+          const stateWriter = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+          writer = stateWriter;
+          stateWriter.exec("BEGIN IMMEDIATE");
+          deliveryRace = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+            try {
+              const waited = stateLockWaitsInFlight().some(wait => wait.callSite === "state.transaction.pipelines");
+              const delivery = await registry.holdDeliveryOffLoop(original.conversationId, "Continue the fixture", "fixture-race-delivery");
+              if (!delivery) throw new Error("fixture delivery failed to acquire the registry writer");
+              return { waited, delivery };
+            } finally {
+              stateWriter.exec("ROLLBACK");
+            }
+          });
+        } else if (custody === "registry writer busy") {
+          writer = new Database(registryFile);
+          writer.exec("BEGIN IMMEDIATE");
+        }
+        return outstanding;
+      },
       spawnAgent: async (input, reserved) => {
         spawns.push(input);
         const { round } = input.membership;
@@ -337,10 +366,28 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
       expect(next).toMatchObject({ n: 3, accountId: "spare" });
       expect(registryReceipts()).toHaveLength(2);
       expect(registry.spawnReceiptForClientAttempt(spawns[0]!.clientAttemptId)).toMatchObject({ launchId: next.launchId, state: "completed", accountId: "spare", cwd: checkout });
+    } else if (custody === "delivery during writer admission") {
+      const guarded = { ...args, expectedStageId: stage.id, expectedAttempt: 2, clientRequestId: "fixture-retry-writer-race" };
+      const result = await p.call("pipeline_action", guarded);
+      const race = await deliveryRace;
+      expect(race).toMatchObject({ waited: true, delivery: { conversationId: original.conversationId, state: "held" } });
+      await tickPipelines([], ports);
+      const replay = await p.call("pipeline_action", guarded);
+      expect({ refused: result.isError, replayRefused: replay.isError, attempts: run(read()).attempts.length, dispatches: spawns.length })
+        .toEqual({ refused: true, replayRefused: true, attempts: 2, dispatches: 0 });
+      expect(result.raw).toContain("pending delivery or continuation custody");
+      expect(replay.raw).toContain("pending delivery or continuation custody");
+      expect(replay.answer.replayed).toBe(true);
+      expect(read()).toEqual(before);
+      expect(registryReceipts()).toHaveLength(1);
+      expect(registry.heldDeliveryById(race!.delivery.id)).toEqual(race!.delivery);
     } else {
       const result = await p.call("pipeline_action", args);
       expect(result.isError, result.raw).toBe(true);
-      expect(result.raw).toContain(custody === "queued delivery" ? "pending delivery or continuation custody" : "host exit and current custody could not be verified");
+      const refusal = custody === "queued delivery" ? "pending delivery or continuation custody"
+        : custody === "registry writer busy" ? "registry writer was unavailable"
+        : "host exit and current custody could not be verified";
+      expect(result.raw).toContain(refusal);
       expect(read()).toEqual(before);
       expect(registryReceipts()).toHaveLength(custody === "new generation" ? 2 : 1);
       if (custody === "new generation") expect(production.spawnReceipt(original.launchId)?.generationMatches).toBe(false);
@@ -356,6 +403,8 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
     expect(fs.readFileSync(work, "utf8")).toBe("Uncommitted work\n");
     expect(fs.readFileSync(notes, "utf8")).toBe("Untracked notes\n");
   } finally {
+    await deliveryRace?.catch(() => undefined);
+    writer?.close();
     setSystemTime(new Date("2026-01-03T00:00:00.000Z"));
     if (!child.stdin!.writableEnded) child.stdin!.end();
     await exited;

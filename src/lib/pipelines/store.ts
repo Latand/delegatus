@@ -996,10 +996,7 @@ export function pipelineLockWaitMs(): number {
  * earlier persist may have committed. Lease release never throws; failed
  * releases are retried in the background. */
 export async function withPipelineMutation<T>(
-  mutate: (pipelines: Pipeline[], persist: {
-    (): Promise<void>;
-    (records: readonly Pipeline[]): Promise<void>;
-  }) => Promise<T> | T,
+  mutate: (pipelines: Pipeline[], persist: (records?: readonly Pipeline[], withCommit?: (commit: () => void) => void) => Promise<void>) => Promise<T> | T,
   observeHold?: (heldMs: number) => void,
 ): Promise<T> {
   return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(async (admitted) => (await waitForStateLock("pipelines.open", pipelineStore, { waitMs: pipelineLockWaitMs() })).mutate((pipelines, persist) => {
