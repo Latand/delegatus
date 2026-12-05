@@ -549,11 +549,12 @@ test("an attempt-window read failure yields the only free settlement slot to a r
 const capacityReadScenarios = [1, 2, 3].flatMap(count =>
   (count === 1 ? ["none"] : ["same pass", "next pass"]).flatMap(peerTurn =>
     ["during defer", "after defer"].flatMap(timer =>
-      [false, true].map(stall => [count, peerTurn, timer, stall] as const))));
+      ["absent", "expires"].map(ordinary => [count, peerTurn, timer, ordinary] as const))));
 
 test.each(capacityReadScenarios)(
-  "a retry timer preserves bounded admission (%i waiters, peer %s, timer %s, stalled ordinary lane %s)",
-  (count, peerTurn, timer, stall) => withControllerAuditState(async () => {
+  "a retry timer preserves bounded admission (%i waiters, peer %s, timer %s, ordinary lane %s)",
+  (count, peerTurn, timer, ordinary) => withControllerAuditState(async () => {
+    const stall = ordinary === "expires";
     const { h, lane } = await committing();
     const waiters = Array.from({ length: count }, (_, i) =>
       settlementWaiter(lane, `slow-defer-${i}`, `2026-10-29T08:00:0${i}.000Z`));
@@ -700,7 +701,12 @@ test.each(capacityReadScenarios)(
         expect(starts.get(id)!).toBeLessThanOrEqual(bound);
         expect(current(id).runs[0]!.attempts[0]!.state).toBe("passed");
       }
-      expect([...starts.keys()]).toEqual([...peers, oldest].map(({ id }) => id));
+      // When the first peer takes the next pass and that pass completes,
+      // the oldest has yielded its turn and resumes ahead of the third.
+      const order = peers.length === 2 && peerTurn === "next pass" && !stall
+        ? [peers[0]!, oldest, peers[1]!]
+        : [...peers, oldest];
+      expect([...starts.keys()]).toEqual(order.map(({ id }) => id));
       if (peerTurn === "next pass") expect(selections[1]?.preferred).toEqual([peers[0]!.id]);
       if (count === 1) {
         expect(selections[1]?.preferred).toEqual([]);
