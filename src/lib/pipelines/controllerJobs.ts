@@ -29,8 +29,7 @@ const host = globalThis as typeof globalThis & {
   __llvPipelineControllerActiveJobs?: Set<string>;
   __llvPipelineCapacityWaitOrigins?: Map<string, Map<HandoffPool, Map<string, string>>>;
   __llvPipelineCapacityGrants?: Map<string, symbol>;
-  __llvPipelineCapacityReadRetries?: Map<string, Set<string>>;
-  __llvPipelineCapacityReadYields?: Map<string, Map<string, { pool: HandoffPool }>>;
+  __llvPipelineCapacityReadWaits?: Map<string, Map<string | undefined, CapacityReadWait>>;
   __llvPipelineControllerJobResumes?: Map<string, () => void>;
 };
 const jobs = host.__llvPipelineControllerJobs ??= new Map<string, Promise<void>>();
@@ -45,10 +44,10 @@ const jobKind = (identity: string): JobKind => JSON.parse(identity)[2] ?? "settl
 const freeSlots = (kind: JobKind) => PIPELINE_CONTROLLER_MAX_JOBS - [...active].filter(identity => jobKind(identity) === kind).length;
 const hasCapacity = (kind: JobKind) => freeSlots(kind) > 0;
 type HandoffPool = "settlement" | "publication";
+type CapacityReadWait = { retry?: ReturnType<typeof setTimeout>; peerTurn?: HandoffPool };
 const waiters = host.__llvPipelineCapacityWaitOrigins ??= new Map<string, Map<HandoffPool, Map<string, string>>>();
 const grants = host.__llvPipelineCapacityGrants ??= new Map<string, symbol>();
-const readRetries = host.__llvPipelineCapacityReadRetries ??= new Map<string, Set<string>>();
-const readYields = host.__llvPipelineCapacityReadYields ??= new Map<string, Map<string, { pool: HandoffPool }>>();
+const readWaits = host.__llvPipelineCapacityReadWaits ??= new Map<string, Map<string | undefined, CapacityReadWait>>();
 const handoffCapacity = (kind: HandoffPool) => hasCapacity("settlement") && (kind === "settlement" || hasCapacity("publication"));
 const localPools = () => waiters.get(statePath("pipelines"));
 
@@ -61,32 +60,56 @@ const waitOrder = ([id, since]: WaitEntry, [otherId, otherSince]: WaitEntry) =>
   compare(since, otherSince) || compare(id, otherId);
 
 export function deferredControllerCapacityLanes(): readonly string[] {
-  const root = statePath("pipelines");
-  return [...new Set([...(readRetries.get(root) ?? []), ...(readYields.get(root)?.keys() ?? [])])];
+  return [...(readWaits.get(statePath("pipelines"))?.keys() ?? [])].filter(id => id !== undefined);
 }
 
-export function retryControllerCapacityRead(id?: string): void {
+export function retryControllerCapacityRead(id?: string, peerTurn?: HandoffPool): void {
   const root = statePath("pipelines");
-  let deferred = readRetries.get(root);
-  if (!deferred) {
-    deferred = new Set();
-    readRetries.set(root, deferred);
-    // Keep the wake after the failed pass returns. Share it across refusals
-    // in the same interval and let unrelated work take free slots meanwhile.
-    withoutOperationLease(() => {
-      const timer = setTimeout(() => {
-        readRetries.delete(root);
-        if (statePath("pipelines") === root) requestPipelineTick();
-      }, 1_000);
-      timer.unref?.();
-    });
+  const waits = readWaits.get(root) ?? new Map<string | undefined, CapacityReadWait>();
+  const wait = waits.get(id) ?? {};
+  wait.peerTurn ??= peerTurn;
+  if (wait.retry) return;
+  waits.set(id, wait);
+  readWaits.set(root, waits);
+  withoutOperationLease(() => {
+    wait.retry = setTimeout(() => {
+      delete wait.retry;
+      if (!wait.peerTurn) clearCapacityReadWait(root, waits, id);
+      if (statePath("pipelines") === root) requestPipelineTick();
+    }, 1_000);
+    wait.retry.unref?.();
+  });
+}
+
+function clearCapacityReadWait(root: string, waits: Map<string | undefined, CapacityReadWait>, id: string | undefined): void {
+  waits.delete(id);
+  if (!waits.size) readWaits.delete(root);
+}
+
+/** A peer admission or a complete empty search spends the opportunity.
+ * The retry timer remains independent of that event. */
+function completeCapacityPeerTurns(pool: HandoffPool, entries: Iterable<[string | undefined, CapacityReadWait]>, peer?: string): string[] {
+  const root = statePath("pipelines");
+  const waits = readWaits.get(root);
+  const completed: string[] = [];
+  let wake = false;
+  if (!waits) return completed;
+  for (const [id, wait] of entries) {
+    if (id === undefined || id === peer || waits.get(id) !== wait || wait.peerTurn !== pool) continue;
+    delete wait.peerTurn;
+    completed.push(id);
+    if (!wait.retry) {
+      clearCapacityReadWait(root, waits, id);
+      wake = true;
+    }
   }
-  if (id !== undefined) deferred.add(id);
+  if (wake) withoutOperationLease(requestPipelineTick);
+  return completed;
 }
 
 function canTakeHandoff(id: string, pool: HandoffPool, forWake = false): boolean {
-  const root = statePath("pipelines");
-  if (readRetries.get(root)?.has(id) || (!forWake && readYields.get(root)?.has(id))) return false;
+  const wait = readWaits.get(statePath("pipelines"))?.get(id);
+  if (wait?.retry || !forWake && wait?.peerTurn) return false;
   const available = (kind: HandoffPool) => !controllerJobRunning(id, kind) && !active.has(key(id, kind));
   return available("settlement") && (pool === "settlement" || available("publication"));
 }
@@ -97,6 +120,7 @@ export function controllerCapacityAvailable(id: string, kind: JobKind): boolean 
   if (grants.has(key(id, kind))) return true;
   const free = freeSlots(kind);
   if (free <= 0 || kind === "provisioning") return free > 0;
+  if (readWaits.get(statePath("pipelines"))?.has(id)) return false;
   const queued = localPools()?.get(kind);
   if (!queued?.size) return true;
   // A publication handoff first needs a settlement job. Only contenders
@@ -128,36 +152,25 @@ function rememberCapacityWait(id: string, kind: HandoffPool, since: string): voi
 }
 
 export function forgetControllerCapacityWait(id: string, kind: HandoffPool): void {
+  const root = statePath("pipelines");
   const pools = localPools();
   const queued = pools?.get(kind);
-  if (queued?.delete(id) && !queued.size) pools!.delete(kind);
-  if (pools?.size === 0) waiters.delete(statePath("pipelines"));
+  if (!queued?.delete(id)) return;
+  if (!queued.size) pools!.delete(kind);
+  if (pools?.size === 0) waiters.delete(root);
+  const reads = readWaits.get(root);
+  const wait = reads?.get(id);
+  if (reads && wait?.peerTurn === kind) {
+    delete wait.peerTurn;
+    if (!wait.retry) clearCapacityReadWait(root, reads, id);
+  }
 }
 
 /** Each pool gets one priority selection. The remaining scheduler budget
  * still serves the durable dirty, due and fair walks. */
-export async function takeControllerCapacityGrants(excluded: readonly string[], readTurn?: { skipped: string[]; finish?: () => void }) {
+export async function takeControllerCapacityGrants(excluded: readonly string[], skipped: string[] = []) {
   const root = statePath("pipelines");
-  const deferred = readYields.get(root);
-  const yielding = [...(deferred ?? [])];
-  const offered = new Set<HandoffPool>();
-  const finishReadTurn = (pool: HandoffPool, skipped?: string[]) => {
-    if (!deferred) return;
-    // Keep refusals from this pass excluded, even when their timer expires
-    // during I/O. Only a later pass offering their pool a turn can clear them.
-    let wake = false;
-    for (const [id, entry] of yielding) {
-      if (entry.pool !== pool || deferred.get(id) !== entry) continue;
-      deferred.delete(id);
-      skipped?.push(id);
-      wake ||= !readRetries.get(root)?.has(id);
-    }
-    if (deferred.size === 0 && readYields.get(root) === deferred) readYields.delete(root);
-    if (wake) withoutOperationLease(requestPipelineTick);
-  };
-  if (readTurn && deferred) readTurn.finish = () => {
-    for (const pool of offered) finishReadTurn(pool);
-  };
+  const yielding = [...(readWaits.get(root) ?? [])].filter(([, wait]) => wait.peerTurn);
   const selected: Array<{ id: string; deferRead: () => void; release: (wake?: boolean) => void }> = [];
   const restore = async (kind: HandoffPool, skip: readonly string[]) => {
     const waits = await awaitLeasedOperation("selectPipelineControllerHandoffWaits", () =>
@@ -216,7 +229,7 @@ export async function takeControllerCapacityGrants(excluded: readonly string[], 
       if (!last) {
         // An empty search completes the turn here, even if unrelated work
         // later expires the pass. The ordinary walk still skips these lanes.
-        if (readTurn && handoffCapacity(kind)) finishReadTurn(kind, readTurn.skipped);
+        if (handoffCapacity(kind)) skipped.push(...completeCapacityPeerTurns(kind, yielding));
         break;
       }
       for (const [id] of restoredPage) skip.add(id);
@@ -239,12 +252,8 @@ export async function takeControllerCapacityGrants(excluded: readonly string[], 
     }
     currentPools.delete(kind);
     currentPools.set(kind, queued);
-    offered.add(kind);
     selected.push({ id, deferRead() {
-      const deferred = readYields.get(root) ?? new Map();
-      deferred.set(id, { pool: kind });
-      readYields.set(root, deferred);
-      retryControllerCapacityRead(id);
+      retryControllerCapacityRead(id, kind);
     }, release(wake = true) {
       const unused = identities.filter(identity => grants.get(identity) === token);
       if (!unused.length) return;
@@ -289,6 +298,15 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
   // Publishers can wait on CPU admission for minutes. Settlement and
   // provisioning each retain their own bounded capacity while they wait.
   if (jobs.has(identity) || !controllerCapacityAvailable(id, kind)) return false;
+  const root = statePath("pipelines");
+  const queued = localPools();
+  const pendingReads = readWaits.get(root);
+  if (pendingReads && kind !== "provisioning") {
+    if (kind === "settlement" && queued?.get("settlement")?.has(id))
+      completeCapacityPeerTurns("settlement", pendingReads, id);
+    if (grants.has(key(id, "publication")) || kind === "publication" && queued?.get("publication")?.has(id))
+      completeCapacityPeerTurns("publication", pendingReads, id);
+  }
   grants.delete(identity);
   active.add(identity);
   const waitOutsideCapacity = async (wait: Promise<void>) => {
@@ -305,7 +323,6 @@ export function startPipelineControllerJob(id: string, run: (waitOutsideCapacity
     }
   };
   let changed = false;
-  const root = statePath("pipelines");
   const job = withoutOperationLease(() => yieldToRuntime().then(() => withViewerOperation(kind === "provisioning" ? "pipelines.provisioning" : "pipelines.controller-job", () =>
     performanceSpans.wait("controller.job-wait", async () => {
       let before: string;
