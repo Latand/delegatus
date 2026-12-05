@@ -9656,9 +9656,13 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: "more than one launch receipt claims this key; the match is ambiguous", ids: {}, ...(legacy ? { ownership: "unknown" as const } : {}) };
   }
   const receipt = receipts[0]!;
-  /* A deputy's launch is parented to its seat (docs/design/ghost-seat.md §4),
-     so the parent that proves this caller's ownership is the seat's. */
-  const callerParent = binding.caller.conversationId !== null ? spawnParentForCaller(binding.caller.conversationId) : null;
+  /* Bound claims identify the requester. The route records that actor as the
+     launcher, even when the request gives the child a different parent.
+     Parent evidence still applies to legacy claims and unstamped receipts.
+     For a deputy, that fallback parent is the seat. */
+  const requester = legacy ? null : receipt.launcher?.conversationId;
+  const callerParent = !requester && binding.caller.conversationId !== null
+    ? spawnParentForCaller(binding.caller.conversationId) : null;
   const ownership = legacy
     ? (callerParent !== null && receipt.parentConversationId === callerParent ? "established" : "unknown")
     : undefined;
@@ -9672,7 +9676,10 @@ async function recoverSpawn(
   if (binding.caller.kind === "unidentified") {
     return refused("caller authority is unavailable; restore the caller's MCP registration before inspecting this original launch. No redispatch is permitted");
   }
-  if (receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent) {
+  const ownerContradicts = requester
+    ? requester !== binding.caller.conversationId
+    : receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent;
+  if (ownerContradicts) {
     return refused("the durable launch owner contradicts the bound request");
   }
   if (binding.target.identity && path.resolve(receipt.cwd) !== binding.target.identity) {
