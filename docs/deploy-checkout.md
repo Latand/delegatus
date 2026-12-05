@@ -456,3 +456,106 @@ preserves the candidate output tail. Read them locally when investigating a
 failure and redact output before sharing it. These checks do not drain open
 agent turns before the Viewer swap; transport continuity needs a separate
 change.
+## Close one stale resume setup before a switch
+
+The checkout owner can run `scripts/repair-checkout-resume.py` from the exact
+reviewed maintenance commit while the current release continues serving. It uses
+the existing checkout plan, authenticated serving checks, installation lock,
+hot-state authority fence and SQLite registry writer. The normal preflight and
+operator-approved switch remain separate actions. Run under the installation's
+unprivileged local account.
+
+The operation accepts one unstaged structured resume successor whose durable
+setup deadline passed and whose process tree was reported unverified. A private
+approval file binds the full launch and conversation IDs, SHA-256 of the exact
+persisted receipt JSON, checkout identity, and owner evidence. The operator
+approves the SHA-256 of the complete approval file over the authenticated
+handoff. Record the original owner observation and the input preservation
+evidence in that handoff. Keep the payloads and primary receipts in private
+custody. The approval file carries their digests and evidence references.
+If the runtime still shows a registering session, its retained terminal spawn
+receipt must name the same launch and conversation. Active writer and native
+turn claims, pending input and unsettled handoff work keep the repair fenced.
+
+The file is version 1. Set `mode` to `copy` for rehearsal or `apply` for
+the named installation. Include `installId`, full `baselineSha` and
+`targetSha`, `stateIdentity`, `registryIdentity` and `journalIdentity` as
+Linux decimal device and inode pairs, `launchId`, `conversationId` and
+`expectedRowSha256`. The `evidence` object includes
+`type` equal to `owner-attestation`, `approvalRef`, `observationRef`,
+`observationSha256`, `observedAt` in UTC, `bootEpoch` including the PID
+namespace, and `inputPreservationSha256`. The owner observation should bind
+the exact launch, account for the original process tree, and explain any
+missing native evidence. The input record should account for accepted input
+and preserve its original outcomes. Approval for a copy names that copy's
+filesystem identity. Treat a changed receipt as a new decision.
+
+### Rehearse on a protected copy
+
+Use the seat-supplied SQLite online snapshots for the registry and the
+installation's runtime journal, plus the published registry backend
+descriptor. Put them in a dedicated private directory on the same host and
+boot namespace. Verify the supplied checksums and retain the original bundle.
+Name the files as they were published. Use independent files and keep the
+checkout's control directory out of the copy. Use the same reviewed artifact
+and pinned Bun as the planned live operation. Run the following sequentially
+in the assigned isolated check window. Each command's output is private.
+
+```sh
+export LLV_STATE_DIR="$protected_copy"
+bun --no-env-file scripts/repair-checkout-resume.ts inspect-copy "$launch_id" "$install_id"
+bun --no-env-file scripts/repair-checkout-resume.ts copy \
+  "$copy_approval" "$copy_approval_sha256" "$backup_dir"
+bun --no-env-file scripts/repair-checkout-resume.ts copy \
+  "$copy_approval" "$copy_approval_sha256" "$backup_dir"
+```
+
+The inspection prints the copy identity and receipt revision for approval. The
+second invocation must report `replayed` with the original revision, time and
+backup digest. Read the original snapshot, resulting copy and recovered backup
+with the installed and target revisions' read-only registry probes. Compare the
+checkout setup blocker and the underlying setup candidate keys. Verify all
+other receipt, conversation and delivery rows have identical persisted values
+and compare the runtime journal with its preserved snapshot. Check the backup
+SHA-256, restore it into a fresh private directory and confirm the original
+setup guard and native evidence are readable there. A remaining unrelated
+blocker keeps the ordinary deploy fence in effect.
+
+The following probe can run from a source export of each exact revision and
+against each copy. Its output omits other launch IDs.
+
+```sh
+LLV_MCP_PROBE_READ_ONLY=1 bun --no-env-file -e '
+  import { AgentRegistry, launchSetupIdentities } from "./src/lib/agent/registry";
+  const registry = new AgentRegistry(undefined, undefined, undefined, { resolveBackendIdentity: true });
+  try {
+    const launch = process.argv.at(-1);
+    const row = registry.spawnReceipt(launch);
+    const blocker = registry.launchSetupBlocker();
+    console.log(JSON.stringify({ state: row?.state, setupIdentities: row && launchSetupIdentities(row).length,
+      blocker: blocker === launch ? "target" : blocker ? "other" : "none" }));
+  } finally { registry.close(); }
+' "$launch_id"
+```
+
+### Apply through the checkout owner
+
+```sh
+LLV_STATE_DIR="$installation_state" python3 scripts/repair-checkout-resume.py \
+  --config "$checkout_plan" --artifact-sha "$reviewed_maintenance_sha" \
+  --approval "$apply_approval" --approval-digest "$apply_approval_sha256" \
+  --backup-dir "$backup_dir"
+```
+
+The terminal transition changes the active receipt to `failed` and moves the
+original setup and admission custody into its `owner-attestation` receipt.
+The same commit retains native exit fields and saves the evidence binding
+and backup digest. The installed reader sees a terminal resume without an
+active setup. This representation uses the existing registry schema and
+requires no prior production upgrade. Runtime and registry writers may make
+the maintenance attempt refuse with a busy result. A timeout or interrupted
+caller should recover by replaying the identical approved input. If the
+settlement committed, replay checks its durable backup and returns the
+original result. Preserve the verified backup for recovery. A full production
+restore requires separate authorization and the existing database recovery
+procedure because subsequent writes may have landed.
