@@ -353,7 +353,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
         expect(input.mcpServers).toContain("viewer");
         return { status: 202, body: { conversationId: "conversation_verified_guest_owner" } };
       },
-      observe: async () => ({ state: "ended", finalText: relayReply("I can only reply here.") }),
+      observe: async () => ({ state: "ended", finalText: relayReply("Which part should I send to the project?") }),
       stop: async () => {}, pollMs: 1,
     } });
     expect(launches).toBe(1);
@@ -384,7 +384,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
     expect(launchPrompt).not.toContain("PRIVATE_GUEST_MEMORY");
     expect(readConversations()).toEqual([]);
     expect(result).toMatchObject({ outcome: "answered", answer: {
-      action: "reply", text: "The handoff attempt ended without a receipt from Delegatus.", reply_to: null,
+      action: "reply", text: "Which part should I send to the project?", reply_to: null,
     } });
   } finally { await server.close(); }
 }, 30_000);
