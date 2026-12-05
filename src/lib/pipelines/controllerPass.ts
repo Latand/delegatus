@@ -38,10 +38,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
     const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    const capacityReadTurn: { finish?: () => void } = {};
+    const capacityReadTurn: { skipped: string[]; finish?: () => void } = { skipped: [] };
     grants = await takeControllerCapacityGrants(excluded, capacityReadTurn);
     const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now,
-      [...excluded, ...deferredControllerCapacityLanes()], slot ? 3 : 4, grants.map(grant => grant.id)));
+      [...excluded, ...capacityReadTurn.skipped, ...deferredControllerCapacityLanes()], slot ? 3 : 4, grants.map(grant => grant.id)));
     selectedWork = true;
     if (!slot && !work.length) {
       capacityReadTurn.finish?.();

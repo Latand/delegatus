@@ -136,22 +136,27 @@ export function forgetControllerCapacityWait(id: string, kind: HandoffPool): voi
 
 /** Each pool gets one priority selection. The remaining scheduler budget
  * still serves the durable dirty, due and fair walks. */
-export async function takeControllerCapacityGrants(excluded: readonly string[], readTurn?: { finish?: () => void }) {
+export async function takeControllerCapacityGrants(excluded: readonly string[], readTurn?: { skipped: string[]; finish?: () => void }) {
   const root = statePath("pipelines");
   const deferred = readYields.get(root);
   const yielding = [...(deferred ?? [])];
   const offered = new Set<HandoffPool>();
-  if (readTurn && deferred) readTurn.finish = () => {
+  const finishReadTurn = (pool: HandoffPool, skipped?: string[]) => {
+    if (!deferred) return;
     // Keep refusals from this pass excluded, even when their timer expires
     // during I/O. Only a later pass offering their pool a turn can clear them.
     let wake = false;
     for (const [id, entry] of yielding) {
-      if (!offered.has(entry.pool) || deferred.get(id) !== entry) continue;
+      if (entry.pool !== pool || deferred.get(id) !== entry) continue;
       deferred.delete(id);
+      skipped?.push(id);
       wake ||= !readRetries.get(root)?.has(id);
     }
     if (deferred.size === 0 && readYields.get(root) === deferred) readYields.delete(root);
     if (wake) withoutOperationLease(requestPipelineTick);
+  };
+  if (readTurn && deferred) readTurn.finish = () => {
+    for (const pool of offered) finishReadTurn(pool);
   };
   const selected: Array<{ id: string; deferRead: () => void; release: (wake?: boolean) => void }> = [];
   const restore = async (kind: HandoffPool, skip: readonly string[]) => {
@@ -209,7 +214,9 @@ export async function takeControllerCapacityGrants(excluded: readonly string[], 
         break;
       }
       if (!last) {
-        offered.add(kind);
+        // An empty search completes the turn here, even if unrelated work
+        // later expires the pass. The ordinary walk still skips these lanes.
+        if (readTurn && handoffCapacity(kind)) finishReadTurn(kind, readTurn.skipped);
         break;
       }
       for (const [id] of restoredPage) skip.add(id);
