@@ -896,7 +896,7 @@ test.each([
     journal.executeOperation({ kind: "send", operationId: queued.command.operationId, idempotencyKey: "fixture-queued",
       conversationId: incumbent, text: queued.text, policy: "queue" });
 
-    const settings = { ...defaultSeatTickSettings(project), autoRotate: { enabled: false, thresholdPercent: 70 } };
+    const settings = { ...defaultSeatTickSettings(project), autoRotate: { enabled: false, thresholdPercent: 70, updatedAt: new Date(NOW).toISOString(), setBy: { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null }, why: null } };
     writeSeatTickSettings(project, settings);
     const launches: { accountId: unknown; role: unknown; prompt: unknown }[] = [];
     const commands: SeatCommandDependencies = {
@@ -927,7 +927,7 @@ test.each([
       return executeOrchestratorRotation(body, commands, actor, admission);
     });
     const continuations: string[] = [];
-    ports.send = async request => { continuations.push(request.conversationId); };
+    ports.send = async request => { continuations.push(String(request.conversationId)); };
     const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
