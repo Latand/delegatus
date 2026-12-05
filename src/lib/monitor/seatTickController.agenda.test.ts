@@ -1634,7 +1634,8 @@ test("a wake the record ended without proof keeps its identity inside its bound,
     expect(deferred!.detail).toContain(`the fence lapses at ${new Date(fixture.now + 120 * MINUTE).toISOString().slice(0, 16).replace("T", " ")} UTC`);
     /* One occurrence, one card: the board's create receipt collapses the rest. */
     expect(wakeCards(later.cards).map((card) => card.instance)).toEqual([wake.clientMessageId]);
-    expect(alarmCards(later.cards)).toEqual([]);
+    /* The same epoch keeps its standing alarm card; a re-designated epoch opens its own, once. */
+    expect(alarmCards(later.cards)).toHaveLength(seat.seatEpoch === fixture.seat.seatEpoch ? 0 : 1);
   }
 
   /* The bound spent, with the record still unable to prove anything either way:
