@@ -17,7 +17,7 @@ test("a service completion keeps its marker on downgrade and sends no substitute
     answer: { action: "reply", text: "Delivery could not be confirmed.", reply_to: "m1", format: "rich_markdown", buttons: [],
       service: { code: "handoff_uncertain", language: "en" } } };
   try {
-    const plain = { ...body, answer: { ...body.answer, format: "plain" } };
+    const plain: ExternalRelayCompletion = { ...body, answer: { ...body.answer, format: "plain" } };
     expect(await completeRelayRequest(relay, "service_downgrade", body, () => Date.now() + 5000))
       .toEqual({ delivery: "refused", body: plain });
     expect(sent).toEqual([body, plain]);
