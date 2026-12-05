@@ -43,11 +43,11 @@ afterEach(async () => {
 
 const FIXTURE_BARRIER_MS = 15_000;
 
-async function until(check: () => boolean) {
+async function until(check: () => boolean, advance = () => Bun.sleep(10), barrier = "its barrier") {
   const deadline = performance.now() + FIXTURE_BARRIER_MS;
   while (!check()) {
-    if (performance.now() > deadline) throw new Error("CPU polling fixture did not reach its barrier");
-    await Bun.sleep(10);
+    if (performance.now() > deadline) throw new Error(`CPU polling fixture did not reach ${barrier}`);
+    await advance();
   }
 }
 
@@ -108,14 +108,26 @@ async function harness(words = ["one", "two"]) {
     durableTurnEvidence: async () => null, lastMessage: () => null,
     scheduleTick: () => {}, monotonicNow: Date.now, now: () => new Date().toISOString(),
   } as unknown as engine.PipelinePorts;
-  for (const word of words) {
-    const result = await engine.createPipelineFromRequest({ task: word, spec: "CPU queue", repoDir: path.join(directory, word),
-      src: "/fixture/creator.jsonl", publication: "internal", baseRef: "a".repeat(40),
-      stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null, onFail: null }] }, ports);
-    expect(result.error).toBeUndefined();
+  const stageTicket = db.query("SELECT key FROM tickets WHERE owner IS NULL AND key LIKE ?");
+  const driveQueue = async () => {
+    await engine.tickPipelines([], ports);
+    await Bun.sleep(10);
+  };
+  try {
+    for (const word of words) {
+      const result = await engine.createPipelineFromRequest({ task: word, spec: "CPU queue", repoDir: path.join(directory, word),
+        src: "/fixture/creator.jsonl", publication: "internal", baseRef: "a".repeat(40),
+        stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null, onFail: null }] }, ports);
+      expect(result.error).toBeUndefined();
+      const key = `stage:%:${result.pipeline!.id}:build:%`;
+      // Provisioning can outlast a tick. Establish FIFO order from real
+      // tickets before changing a queued lane or ageing the head.
+      await until(() => stageTicket.get(key) !== null, driveQueue, `the queued CPU ticket for ${word}`);
+    }
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  await engine.tickPipelines([], ports);
-  await engine.tickPipelines([], ports);
   const age = () => db.query("UPDATE tickets SET since = ? WHERE owner IS NULL").run(Date.now() - 100 * CPU_QUEUE_MAX_WAIT_MS);
   db.query("UPDATE tickets SET since = ? WHERE seq = (SELECT MIN(seq) FROM tickets)").run(Date.now() - CPU_QUEUE_MAX_WAIT_MS);
   await engine.tickPipelines([], ports);
