@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusOwnsTasks, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -130,6 +130,8 @@ type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_projec
 
 /** Recheck the rows carried by the frozen payload at transport admission. */
 export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[]): boolean {
+  if (isLegatusProject(project) && versions.some(version => version.startsWith("reminder:"))
+    && !legatusOwnsTasks(currentLegatusSeat(recipient), project)) return false;
   const ids = agendaIds(versions);
   if (!ids.length) return true;
   const db = readableAgenda();

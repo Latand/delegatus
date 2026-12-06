@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { LANE_STUCK_AFTER_MS } from "@/lib/pipelines/laneMovement";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { SeatTickCheckInput, SeatTickItem, SeatTickTaskInput, SeatTickPipelineInput, SeatTickTaskPage, SeatTickLanePage } from "./types";
 
 export const SEAT_REMINDER_AFTER_MS = 60 * 60_000;
@@ -28,6 +29,16 @@ export function recentReminderVersion(version: string, now: number): boolean {
   if (!isReminderVersion(version)) return false;
   const stamp = Number(version.split("@")[1]);
   return Number.isFinite(stamp) && now - stamp < SEAT_REMINDER_REPEAT_MS;
+}
+
+/** Recover delivered service task keys so an unstarted backlog can advance. */
+export function shownLegatusUnstartedTasks(versions: readonly string[], now: number): string[] {
+  return versions.flatMap(version => {
+    if (!version.startsWith(`${PREFIX}task:`) || !recentReminderVersion(version, now)) return [];
+    const [key, , encoded] = version.split("@");
+    const id = encoded && Buffer.from(encoded, "base64url").toString();
+    return id && key === taskKey(id, "task") ? [`t:${id}`] : [];
+  });
 }
 
 export function pauseReminderReady(pipeline: SeatTickPipelineInput, now: number): boolean {
@@ -180,9 +191,10 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
     const key = `${PREFIX}task:${createHash("sha256").update(task.id).digest("hex")}`;
     const last = shown.get(key);
     if (last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS) continue;
+    const metadata = isLegatusProject(input.project) ? `@${Buffer.from(task.id).toString("base64url")}` : "";
     items.push({ dueAt: last === undefined ? since : Math.max(since, last + SEAT_REMINDER_REPEAT_MS), item: {
       kind: "task", reminderKind: "task", id: task.id, occurredAt: new Date(since).toISOString(),
-      itemVersion: `${key}@${input.now}`,
+      itemVersion: `${key}@${input.now}${metadata}`,
       label: `Accepted work, no open lane; waited ${Math.floor((input.now - since) / SEAT_REMINDER_AFTER_MS)}h — ${task.title}` } });
   }
   for (const pipeline of input.pipelines) {

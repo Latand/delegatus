@@ -3,6 +3,8 @@ import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { appendLifecycleEvents } from "@/lib/lifecycle/journal";
 import { operatorSafeSummary } from "@/lib/lifecycle/vocabulary";
+import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { recordSpawnNoticeObligation } from "@/lib/spawnNotice/store";
 import { loadPipelinesForProjection, findPipelineRecord } from "@/lib/pipelines/store";
@@ -213,13 +215,20 @@ export function admitReservedLaunch(
       });
       return error ? { error, status: 403, code: "PROACTIVE_EXECUTION_FENCED" } : null;
     };
+    const designation = launch.role === "legatus" && launch.explicitProject && isLegatusProject(launch.explicitProject)
+      && launch.explicitProject === localLegatusProject();
+    const resuming = launch.purpose === "resume-successor" || launch.purpose === "migration-successor";
+    const ownService = designation ? launch.explicitProject : resuming ? currentLegatusSeat(receipt.conversationId)?.project : null;
+    const serviceRefusal = { error: "the service task belongs to the local Legatus seat", status: 403, code: "TASK_PROJECT_REFUSED" };
     const admit: MembershipAdmission = tasks => proactive(tasks) ?? (() => {
+      if (tasks.some(task => isLegatusProject(task.project) && task.project !== ownService)) return serviceRefusal;
       const refusal = firstRunsElsewhere(tasks);
       return refusal ? { error: refusal.error, status: refusal.status, code: refusal.code } : null;
     })();
     const input: MembershipInput = { ...launchMembershipInput(launch, receipt, ports.pipelineContext, ports.projectForCwd, ports.seatIdentity),
       admit, admitRelated: { identities, ...(taskIds.length ? { taskIds } : {}), admit: proactive } };
-    result = ports.commit(input);
+    result = isLegatusProject(input.project) && input.project !== ownService
+      ? { ok: false, ...serviceRefusal } : ports.commit(input);
     // Receipt-owned targets survive detaching the visible assignment. Carry
     // them into this launch so its dispatch, descendants and recovery stay fenced.
     if (result.ok && taskIds.length) result = { ...result, taskIds: [...new Set([...result.taskIds, ...taskIds])] };
@@ -247,6 +256,8 @@ export function admitReservedLaunch(
 /** The durable receipt fields the membership prerequisite reads when a
     reserved launch is recovered for its first execution. */
 export interface RecoverableReceipt extends ReservedReceipt {
+  agentRole?: string | null;
+  purpose?: string | null;
   engine: string;
   /** Absent for the same reason as {@link ReservedLaunch.cwd}: the reservation
       recorded whatever directory the launch named, which may be none. */
@@ -269,6 +280,8 @@ export interface RecoverableReceipt extends ReservedReceipt {
 export function admitRecoveredLaunch(receipt: RecoverableReceipt, ports: LaunchMembershipPorts = productionLaunchMembershipPorts): MembershipResult {
   const launch: ReservedLaunch = {
     engine: receipt.engine,
+    role: receipt.agentRole,
+    purpose: receipt.purpose,
     cwd: receipt.cwd,
     clientAttemptId: receipt.clientAttemptId,
     explicitProject: receipt.explicitProject,

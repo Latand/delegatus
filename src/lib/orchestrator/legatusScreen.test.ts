@@ -4,6 +4,8 @@ import type { LinkedContext } from "@/lib/links/linked";
 
 import { defaultSeatTickSettings, type SeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { emptySeatTickState } from "@/lib/monitor/types";
+import { taskRevision, type TaskWithRevision } from "@/lib/tasks/revision";
+import type { BoardTask } from "@/lib/tasks/types";
 
 import { legatusScreenRead, seatTickSummaries, type LegatusScreenSources } from "./legatusScreen";
 import type { OrchestratorSeat } from "./seatRecords";
@@ -33,6 +35,7 @@ const peerRow = (project: string, install: string, peer: string, over: Record<st
 
 function sources(over: Partial<LegatusScreenSources> = {}): LegatusScreenSources {
   return {
+    tasks: () => [],
     legatusProject: () => LEGATUS,
     seatFor: (project) => ({ active: project === LEGATUS ? seat(LEGATUS, { engine: "codex" }) : null, pending: null }),
     seats: () => [seat(LEGATUS), seat("repo-ledger"), seat("repo-private")],
@@ -66,6 +69,37 @@ test("the owner reads the Legatus seat and every orchestrator here and on linked
   const staging = read.orchestrators.find((card) => card.machine === "staging")!;
   expect(staging).toMatchObject({ state: "waiting", stale: true, url: null, conversationId: null });
   expect(read.orchestrators.find((card) => card.machine === "PC" && card.project === "repo-shared")!.url).toBe("https://pc.example.test/");
+});
+
+test("only the owner's screen loads service tasks and rotation keeps the same project list", () => {
+  const keys: string[] = [];
+  const tasks: LegatusScreenSources["tasks"] = project => {
+    keys.push(project);
+    return [{ id: "local-task", project, text: "Review work", status: "inbox", placement: "unplaced",
+      assignments: [], createdAt: "2026-12-01T10:00:00Z", updatedAt: "2026-12-01T10:00:00Z" }];
+  };
+  for (const seatEpoch of [1, 2]) {
+    const source = sources({ tasks, seatFor: project => ({ active: seat(project, { seatEpoch }), pending: null }) });
+    expect(legatusScreenRead(() => true, true, source).tasks).toMatchObject([{ id: "local-task", project: LEGATUS }]);
+    expect(legatusScreenRead(() => true, false, source).tasks).toEqual([]);
+    expect(legatusScreenRead(() => true, true, source, false).tasks).toEqual([]);
+  }
+  expect(keys).toEqual([LEGATUS, LEGATUS]);
+});
+
+test("the owner's task summaries carry the ordinary update token for stamped and legacy tasks", () => {
+  const legacy: BoardTask = {
+    id: "legacy", project: LEGATUS, text: "Review work", details: "Full task details",
+    status: "inbox", placement: "unplaced", assignments: [],
+    createdAt: "2026-12-01T10:00:00Z", updatedAt: "2026-12-01T10:00:00Z",
+  };
+  const stamped: TaskWithRevision = {
+    ...legacy, id: "stamped", revision: ["task-v1:00000000", "0000", "4000", "8000", "000000000001"].join("-"),
+  };
+  const read = legatusScreenRead(() => true, true, sources({ tasks: () => [legacy, stamped] }));
+  expect(read.tasks?.map(task => [task.id, task.revision])).toEqual([
+    [legacy.id, taskRevision(legacy)], [stamped.id, stamped.revision],
+  ]);
 });
 
 test("a member reads only the projects in reach, local and remote, without the peers' addresses or the Legatus seat", () => {

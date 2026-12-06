@@ -41,6 +41,14 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
+test("service rows stay off scan and incremental feeds even when requested alongside a shared project", () => {
+  const service = "legatus:local-install";
+  const f = fixture([task(validId), task(withheldId, { project: service })]);
+  f.filter.projects.add(service);
+  expect(readScanPage("", f.filter).rows.map(row => row.id)).toEqual([validId]);
+  expect(readLogPage([0], f.filter)).toMatchObject({ kind: "page", rows: [{ id: validId }], withheld: [] });
+});
+
 test("scan and log skip the legacy quarantine stub and preserve valid withheld rows", () => {
   const privateText = "Private oversized fixture text";
   const f = fixture([task(legacyId, { text: privateText }), task(validId), task(withheldId, { details: privateText.repeat(Math.ceil(MAX_WIRE_ROW_BYTES / privateText.length) + 1) })]);

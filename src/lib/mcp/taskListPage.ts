@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { createHash } from "node:crypto";
 import type { SQLQueryBindings } from "bun:sqlite";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
@@ -92,7 +93,7 @@ export async function indexedTaskPage<Row>(
 
   const matchesText = (task: ReferenceTask) => matchesReference ? matchesReference(task)
     : !scope.query || task.text.toLowerCase().includes(scope.query);
-  const matchesTask = (task: BoardTask) => (!scope.project || canonicalProject(task.project) === scope.project)
+  const matchesTask = (task: BoardTask) => (scope.project ? canonicalProject(task.project) === scope.project : !isLegatusProject(task.project))
     && statuses.includes(task.status) && (!scope.placement || task.placement === scope.placement)
     && (!scope.priorities?.length || scope.priorities.includes(taskPriority(task)))
     && task.updatedAt >= scope.updatedSince && matchesText(task);

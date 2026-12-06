@@ -28,6 +28,6 @@ export function taskListSeekSql(scoped: boolean, phase: "head" | "tied" | "older
   const order = phase === "tied" ? `${id} DESC` : `${time} DESC,${id} DESC`;
   return `SELECT ${id} AS id,${time} AS time,${project} AS project,${status} AS status
     FROM state_rows INDEXED BY ${index}
-    WHERE ${taskListPredicate} ${scoped ? `AND ${project}=?` : ""} AND ${status}=? AND ${range}
+    WHERE ${taskListPredicate} ${scoped ? `AND ${project}=?` : `AND ${project} NOT GLOB 'legatus:*'`} AND ${status}=? AND ${range}
     ORDER BY ${order} LIMIT ?`;
 }
