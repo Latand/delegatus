@@ -69,6 +69,17 @@ function legatusTaskView(task: BoardTask): LegatusTaskView {
   return { id, project, revision: taskRevision(task), text, status, progress, hold, dueAt, dueTz, priority, updatedAt };
 }
 
+/** One open incident: what happened, what Legatus does about it, and the form
+    whose answer it waits on. The texts are the detector's own sentences. */
+export interface LegatusIncident {
+  /** When it was first seen, ISO. */
+  since: string;
+  what: string;
+  doing: string;
+  /** The waiting form that holds the fix; null when nothing waits on the operator. */
+  form: { reviewId: string; title: string } | null;
+}
+
 export interface LegatusScreenRead {
   /** The service project key; null while this installation has no identity yet. */
   project: string | null;
@@ -86,6 +97,9 @@ export interface LegatusScreenRead {
   workers: { running: number; limit: number } | null;
   /** Older screen responses omit this field. */
   tasks?: LegatusTaskView[];
+  /** The open incident. No detector writes one before slice 12a of the build
+      plan, so this read leaves it out until then. */
+  incident?: LegatusIncident | null;
   orchestrators: LegatusOrchestratorCard[];
 }
 
