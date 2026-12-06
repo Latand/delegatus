@@ -232,7 +232,9 @@ test.skipIf(process.platform !== "linux")("conversation aliases keep their unres
   const copy = path.join(f.state, "alias-registry.sqlite");
   const runtimeCopy = path.join(f.state, "runtime-alias-registry.sqlite");
   try {
-    const delivery = f.registry.holdDelivery(f.approval.conversationId, "alias accepted input", "alias-input-key");
+    const conversation = f.registry.ensureConversation("codex", "/fixture/history.jsonl", null);
+    expect(conversation.id).toBe(f.approval.conversationId);
+    const delivery = f.registry.holdDelivery(conversation.id, "alias accepted input", "alias-input-key");
     const withDelivery = f.registry.snapshot();
     withDelivery.conversationAliases[alias] = f.approval.conversationId as `conversation_${string}`;
     withDelivery.heldDeliveries[delivery.id]!.conversationId = runtimeAliasId;
