@@ -167,7 +167,7 @@ const ports: SeatQuotaRecoveryPorts = {
   held: () => false, current: () => true,
   stopped: async (conversationId, since, cursor) => phase.startsWith("control-")
     ? readSeatQuotaControlPage({ effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after) }, conversationId, since, cursor) : false,
-  observe: async () => ({ accountId: "account-a", path: "seat.jsonl", capacity: exhausted ? "exhausted" : "unknown",
+  observe: async () => ({ engine: "claude", accountId: "account-a", path: "seat.jsonl", capacity: exhausted ? "exhausted" : "unknown",
     observedAt: exhausted ? now : null, resetsAt: exhausted ? null : reset / 1000,
     request: { operationId: "original-operation", clientMessageId: "original-submission", createdAt: new Date(cut - 1000).toISOString() },
     evidence: { turn: "terminal", message: null, promptHistoryComplete: true, requestedCutOpen: true,

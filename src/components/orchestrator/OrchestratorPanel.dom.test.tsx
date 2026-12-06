@@ -126,6 +126,7 @@ interface SeatFile {
   viewerMcpRegistered?: boolean;
   deputies?: unknown[];
   lastFailure?: Record<string, unknown> | null;
+  recoveryAlarm?: Record<string, unknown> | null;
 }
 
 let seatStatus: SeatFile;
@@ -150,6 +151,9 @@ let incumbentReadDown: boolean;
 let seatReadGate: Promise<void> | null;
 let transcriptRead: (signal: AbortSignal | null | undefined) => Promise<Response>;
 const realFetch = globalThis.fetch;
+/** `GET /api/orchestrator/seat/unconfirmed`: the alarm's review, and who asked for it. */
+let unconfirmedAnswer: Record<string, unknown> | null = null;
+let unconfirmedReads: string[] = [];
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
   const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -177,6 +181,10 @@ function installFetch(): void {
       return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
+    if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) {
+      unconfirmedReads.push(new URL(url, "http://localhost").searchParams.get("project") ?? "");
+      return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
+    }
     if (url.startsWith("/api/orchestrator/seat?")) {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
@@ -2614,4 +2622,172 @@ test("a failure with no plain sentence is still shown as it was recorded", async
 
   expect(failureText(host)).toBe("the project's folder could not be found on disk");
   expect(failureHint(host)).toBe(translate("en", "orchPanel.errorHint"));
+});
+
+const recoveryAlarm = (overrides: Record<string, unknown> = {}) => ({
+  kind: "unfinished-session", role: "orchestrator", projectName: "Atlas", conversationId: "conversation_orch", seatEpoch: 2,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  ...overrides,
+});
+
+/** The seat as the kanban board draws it: folded by default, the fold being its parent's. */
+function mountFoldedSeat(files: FileEntry[]): { host: HTMLElement; folds: () => boolean[] } {
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const history: boolean[] = [];
+  let collapsed = true;
+  const render = () => flushSync(() => root.render(
+    <OrchestratorPanel project="atlas" projectName="Atlas" projectCwd="/repos/atlas" files={files} variant="seat" collapsed={collapsed}
+      onClose={() => { collapsed = !collapsed; history.push(collapsed); setTimeout(render, 0); }} />,
+  ));
+  render();
+  return { host: host as unknown as HTMLElement, folds: () => [...history] };
+}
+
+test("a blocked recovery shows its words with a Replace button beside them that opens the rotate draft and sends nothing", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  const refreshed = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  const alarm = refreshed.querySelector('[data-seat-recovery-alarm="unfinished-session"]')!;
+  expect(alarm.getAttribute("role")).toBe("alert");
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
+  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+    "Попередній сеанс не завершився, тому новий не запущено.",
+    "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються.",
+  ]);
+  /* The seat's own word agrees with the alarm instead of calling a silent seat «working». */
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).toBe("unresponsive");
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.textContent).toBe("не відповідає");
+  const button = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  expect(button.textContent).toBe("Замінити оркестратора");
+  expect(alarm.querySelector('[data-seat-recovery-action="review"]')).toBeNull();
+  flushSync(() => button.click());
+  await settle();
+  expect(refreshed.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("Replace on a folded seat unfolds it, so the rotate draft it opens is drawn rather than folded away", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "replacement-failed" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const { host, folds } = mountFoldedSeat([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  /* Folded, the alarm and its button are the seat's one drawn body. */
+  expect(host.querySelector('[data-seat-head="strip"]')).not.toBeNull();
+  const button = host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  flushSync(() => button.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(folds()).toEqual([false]);
+  expect(host.querySelector('[data-seat-head="full"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("a Replace pressed on a project board for Legatus's seat opens this seat's draft once, and only for the conversation it named", async () => {
+  const { requestSeatReplace, resetSeatReplaceRequestForTests } = await import("./seatReplaceRequest");
+  resetSeatReplaceRequestForTests();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  /* A request for a seat that has since been replaced opens nothing. */
+  requestSeatReplace("atlas", "conversation_predecessor");
+  const stale = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  /* Another project's request is left standing for its own seat. */
+  requestSeatReplace("legatus:install", "conversation_legatus");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  requestSeatReplace("atlas", "conversation_orch");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  resetSeatReplaceRequestForTests();
+});
+
+test("a recovered session with unconfirmed messages shows the count, and Review lists exactly those messages in place", async () => {
+  setLocale("uk");
+  unconfirmedReads = [];
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
+  }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 1, notKept: 2, rows: [
+    { operationId: "op_one", admittedAt: new Date(Date.now() - 30 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Перевір нічний деплой.", images: 0, settled: true },
+    { operationId: "op_two", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: false },
+  ] };
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  const alarm = host.querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]')!;
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
+  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+    "5 повідомлень без підтвердження доставки. Повторно вони не надсилаються.",
+    expect.stringMatching(/^Востаннє сеанс не відповідав о (\d{1,2} \S+, )?\d\d:\d\d\.$/),
+  ] as string[]);
+  /* Recovered: the seat's own word stands again. */
+  expect(host.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("unresponsive");
+  expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
+  const review = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!;
+  expect(review.textContent).toBe("Переглянути повідомлення");
+  expect(review.getAttribute("aria-expanded")).toBe("false");
+  flushSync(() => review.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(unconfirmedReads).toEqual(["atlas"]);
+  expect(review.getAttribute("aria-expanded")).toBe("true");
+  const rows = [...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+  expect(rows.map((row) => row.getAttribute("data-seat-unconfirmed-row"))).toEqual(["op_one", "op_two"]);
+  expect(rows[0]!.textContent).toMatch(/від вас · спроба завершилась без підтвердження/);
+  expect(rows[0]!.textContent).toContain("Перевір нічний деплой.");
+  expect(rows[1]!.textContent).toMatch(/від: Рев'юер · спроба ще не завершилась/);
+  expect(rows[1]!.textContent).toContain("+ 1 зображення");
+  /* The rest names its two causes apart: one kept past the list's bound, two gone. */
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-listed]")!.textContent).toBe("Ще 1 старіше повідомлення збережено, але тут його не показано.");
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-kept]")!.textContent).toBe("Ще 2 повідомлення враховано, але вже не збережено, тому їх не показано.");
+  /* The review only reads: no resend, no rotation, no designation. */
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+  expect(dom.location.hash).not.toBe("#c=conversation_orch");
+  unconfirmedAnswer = null;
+});
+
+test("a review answered for another seat is not shown under this alarm", async () => {
+  setLocale("en");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_other", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
+    { operationId: "op_foreign", admittedAt: new Date().toISOString(), sender: { kind: "operator" }, text: "not this seat's", images: 0, settled: true },
+  ] };
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(host.querySelector("[data-seat-unconfirmed-row]")).toBeNull();
+  expect(host.querySelector("[data-seat-unconfirmed-failed]")!.textContent).toBe("The messages could not be read.");
+  unconfirmedAnswer = null;
+});
+
+test("an alarm for another conversation, or none, draws nothing", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ conversationId: "conversation_predecessor" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
 });

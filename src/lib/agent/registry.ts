@@ -7524,6 +7524,22 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** The recipient's deliveries whose outcome nobody confirmed: the operation
+      owners its `incomingDeliveryHealth.uncertain` counts, open or settled as
+      unverified, in admission order. Bounded keyed reads; nothing is changed. */
+  unconfirmedDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
+    return this.readKeyed(file => {
+      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
+      const keys = new Set(ids.flatMap(id => ["pending", "terminal"].flatMap(custodyState => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+        { field: "conversationId", value: id }, { field: "custodyState", value: custodyState },
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT))));
+      return [...keys].flatMap(key => {
+        const owner = file.deliveryOperationOwners[key];
+        return owner?.incomingUncertaintyObserved ? [clone(owner)] : [];
+      }).sort((left, right) => (left.admissionSeq ?? 0) - (right.admissionSeq ?? 0) || left.createdAt.localeCompare(right.createdAt));
+    }, { skipColdKeyInitialization: true });
+  }
+
   heldDeliveryById(id: string): HeldDelivery | undefined {
     return this.readKeyed(file => {
       const row = file.heldDeliveries[id];
