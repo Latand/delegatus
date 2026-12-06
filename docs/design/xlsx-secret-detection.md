@@ -33,29 +33,40 @@ All references are to `main` at `7764344d` unless stated otherwise.
 ## Decision in brief
 
 The detector asks one question of a workbook: can any spreadsheet program
-display text in it that the scan has not read? A workbook gets
-`computed_text` when one of four closure rules finds a construct that can do
-that:
+display text in it that the scan has not read as an independent line? A
+workbook gets `computed_text` when one of five closure rules finds a
+construct that can do that:
 
-- **R1:** a formula outside a closed set of functions and operators;
+- **R1:** a formula outside a closed set of functions and operators. Three
+  forms of text building are inside the set because the scan evaluates them
+  exactly: a join of literals and literal cells, a join with a number, and a
+  literal selected by a function. Everything else that builds text asks.
 - **R2:** a number format that glues letters or digits to a value, or that
   carries a credential label;
-- **R3:** a part, relationship or element outside the supported set;
+- **R3:** a part, relationship, role or extension outside the supported set;
 - **R4:** a string that reads as a credential label, in a workbook that has
-  formulas.
+  formulas;
+- **R5:** a number display that could reproduce a short known credential
+  this installation holds.
 
 The recalculation flag (`fullCalcOnLoad`) and cached formula results no
-longer affect the outcome. Nothing is evaluated, so the cost is linear in
-the package, and no range is read once per formula.
+longer decide the outcome. Cached results are still read as text, and the
+proof never relies on one to equal what a recalculation produces. Only joins are evaluated, and only joins whose
+operands cannot change: string literals, integer literals, and cells that
+hold a literal. The cost is linear in the package, and no range is read once
+per formula.
 
-Ordinary tables built from aggregates, lookups and conditions pass. Every
-adversarial case from the four review rounds asks the owner, with or without
-the flag. Text joined from cells, such as a full name built with
-`B2&" "&C2`, still asks the owner in this version. An exact evaluator for
-that shape is deferred, with a measured trigger to reopen it.
+Ordinary tables pass: aggregates, lookups, conditions, a full name built
+with `B2&" "&C2`, and a total line built with `"Total: "&SUM(D2:D40)`. The
+adversarial cases from the four review rounds either ask the owner with the
+class `computed_text` (ranges, chains, functions that build text) or report
+the specific class of the secret they assemble (a join of literal cells),
+with or without the flag. Both outcomes need the owner's confirmation before
+the file goes out.
 
 `computed_text` gets its own wording on the owner page. The page names the
-sheet, the cell and the construct, and shows no value.
+sheet position, the cell and the construct from a fixed vocabulary, and shows
+no value and no name from the workbook.
 
 ## How the detector decides today
 
@@ -68,9 +79,11 @@ The scan is in `src/lib/telegram/bot/documents.ts:582-602` and
   comments, defined names and properties are all read. A shared-string cell
   contributes its index; the string itself is read in
   `xl/sharedStrings.xml`.
-- The string literals of each formula are joined and read
-  (`officeDocuments.ts:670-675`). The literal sections of number formats are
-  read too (`:652-658`).
+- The string literals of each formula are joined into one subject, with no
+  separator, and read (`officeDocuments.ts:670-675`). The literal sections of
+  number formats are read too (`:652-658`). A defined name stays XML element
+  text: its quotes stay, `""` escapes stay, and the operators around its
+  literals stay.
 - `officeDocuments.ts:646` notes `calcPr fullCalcOnLoad`. Since #4832
   (merged 2026-12-06), a workbook is waived when all of its parts are on a
   short name list and hold no `f`, `definedName`, `formula*`, `numFmt`,
@@ -98,10 +111,26 @@ Consequences:
    warning when the flag is absent. Round 4 reports the same for seven
    function-built forms. #4832 changed only flagged workbooks, so by code
    reading the same holds at `7764344d`.
-3. **The owner page reads `computed_text` as a secret.**
+3. **A literal is read in a context a selecting formula does not produce.**
+   A closed formula such as `IF(A1>0,"x","y")` shows one literal alone in a
+   cell. The scan reads the literals of that formula joined into one
+   subject. The header patterns anchor at a line start
+   (`documents.ts:179-182`, `AUTHORIZATION_LINE` and `COOKIE_LINE`), and the
+   assignment rule checks that a value stands at the end of its line or
+   before the next assignment (`documents.ts:293-331`). A literal that is a
+   header, or a `key: value` pair, can therefore match alone and miss in the
+   join: the join puts another literal's text before the header, or prose
+   after the value. A defined name has the same defect, because its quotes
+   and operators sit around the literal.
+4. **The owner page reads `computed_text` as a secret.**
    `src/lib/telegram/bot/fileConfirmationContract.ts:149-153` has no entry
    for it, so the heading at `:205` says the file looks like it holds a
    secret. The reason ends with "line 1", which tells the owner nothing.
+5. **The round-3 record holds a benign control that the attempted narrowing
+   left clean.** It is a staffing workbook with a name join, `SUM` and `IF`.
+   It was clean on the base without the flag and on the attempted head with
+   either flag. The approved split asks for such a workbook to pass, so the
+   design treats it as a false-positive control, not as a known limit.
 
 ## What the four review rounds showed
 
@@ -114,9 +143,10 @@ Consequences:
 
 Each attempt approximated what a formula computes and treated the
 approximation as the displayed text. Every gap in the approximation (a
-range, a chain, a stale cache, a function) became a miss. The robust question
-needs no evaluation: can the displayed text contain anything the scan has not
-read?
+range, a chain, a stale cache, a function) became a miss. This design makes
+two changes. It evaluates nothing except a join whose operands cannot change,
+and it admits a formula only when every text it can show is a string the scan
+read as an independent line.
 
 ## Threat model and guarantee
 
@@ -128,15 +158,22 @@ that a spreadsheet program shows only after it computes formulas.
 **Assumption.** Any program that opens the file may recalculate any formula
 at any time: on load, on edit or on request. The flag and the cached results
 do not limit this. The design takes no position on what a particular program
-does on load.
+does on load. A program applies each formula with the meaning the file
+gives it; a program that reads a legacy formula as a dynamic array is
+outside the assumption (see "Residual risks").
+
+**Independent lines.** The guarantee rests on a list of the values a cell can
+show and on how each one is read. The next section defines the list.
 
 **Guarantee (v1).** Take a workbook within the supported input that the
 detector reports nothing for. After any recalculation, every text that a
 program can display in a cell is one of:
 
-- a whole string the scan already read; or
+- a string the scan read as an independent line (the list below);
+- the result of an exact join, which the scan evaluated and read as a line;
 - a number, boolean or error, shown through a number format that adds no
-  letter or digit next to it.
+  letter or digit next to it, on an installation that holds no short known
+  credential (R5).
 
 In addition, no workbook with formulas holds a string that reads as a
 credential label. Each displayed string therefore meets the detector exactly
@@ -151,6 +188,38 @@ too: text that the reader must decode, reverse or assemble by eye, and text
 inside images. Field results in `.docx` and `.pptx` are also outside it;
 see "Residual risks".
 
+## Independent lines
+
+The proof of R1 needs one set of strings, called V. Every string in V is
+matched on a line of its own, with nothing before or after it on that line.
+Three of the sources below are new readings. They exist because the joined
+reading of `officeDocuments.ts:670-675` changes the context of a literal
+(consequence 3 above). The joined reading stays, because it only adds
+matches.
+
+| Source of a displayed string | The independent value | Reading | Reading is incomplete when |
+|---|---|---|---|
+| Shared string | The display text of one `si`: its runs joined, phonetic guides left out | Existing: each `si` ends a line | Never |
+| Inline string | The display text | Existing | Never |
+| Cached result `<v>` | The stored text | Existing: each cell ends a line. The proof treats it as one more member of V. It does not assume the stored text equals the computed value | Never |
+| String literal in a cell formula, array formula or shared master | The literal decoded (`""` becomes `"`) | **New:** one line per literal | The lexer is in doubt; a literal is longer than 255 characters; the formula is longer than 8,192 characters |
+| String literal in a defined name | The literal decoded | **New:** one line per literal, taken by the same lexer | The lexer is in doubt; the expression is longer than 8,192 characters |
+| String literal in an array constant, `{"a","b"}` | Each element | **New:** one line each | The lexer is in doubt |
+| Item of a validation list literal | Each comma-separated item of a `formula1` literal | **New:** one line per item | The quoting does not split cleanly |
+| Result of an exact join (R1b) | The concatenation | **New:** one line, evaluated | A cap is reached (see "Bounded cost") |
+
+The two limits, 8,192 characters per formula and 255 characters per text
+value in a formula, are Excel's published limits. A file that exceeds them
+was not written by Excel, and the lexer treats it as unreadable.
+
+When the reading is incomplete for a formula or defined name, the formula is
+not closed and the owner is asked (rule `unreadable`). The text scan itself
+is complete in that case.
+
+The new readings add each literal once more to the scanned text. The extra
+volume is at most the formula text that is already read, so the scan stays
+linear (see "Bounded cost").
+
 ## Supported input
 
 - **Types:** `.xlsx`, and SpreadsheetML packages embedded in `.xlsx`,
@@ -160,22 +229,27 @@ see "Residual risks".
   entries, two nesting levels, strict XML and encodings, and no OLE object,
   ZIP64, encryption or archive comment. A package outside these limits stays
   `document_invalid`, with no owner override.
-- **Ordinary workbook:** one that passes with no warning. Its parts and
-  relationships are on the v1 lists (R3), its formulas are closed (R1), its
-  number formats pass R2, and it holds no credential label when it has
-  formulas (R4).
+- **Formulas:** at most 8,192 characters each, string literals of at most 255
+  characters, nesting of at most 64 levels. A formula outside these limits is
+  unreadable (rule `unreadable`) and asks the owner.
+- **Ordinary workbook:** one that passes with no warning. Its parts,
+  relationships and roles are on the v1 lists (R3), its formulas are closed
+  (R1), its number formats pass R2, it holds no credential label when it has
+  formulas (R4), and R5 finds no short known credential.
 - **Sizes:** the corpus size classes below. The design adds no size limit
-  beyond the existing structural bounds.
+  beyond the existing structural bounds and the analysis caps in "Bounded
+  cost".
 
 ## Design
 
-The rules run in one pass. The existing SAX pass over each XML part
+The rules run in one pass over each XML part, plus a second resolve step
+described under R1b. The existing SAX pass over each XML part
 (`officeXmlTextInspection`) already sees every element. It gains per-part
 facts, which `inspectOfficePackage` aggregates per package prefix, as #4832
 already does for its literal waiver.
 
-The text scan does not change. Every byte and text that is read today is
-still read and matched.
+The text scan keeps everything it reads today. The new readings of
+"Independent lines" add lines to it, and no existing line is removed.
 
 ### R1: formulas must be closed
 
@@ -207,16 +281,20 @@ find only these tokens:
   - the spill operator `#` and implicit intersection `@`;
 - **operators:** `+ - * / ^ %` and the comparisons `= <> < > <= >=`;
 - **calls** to functions on the closed list, after `_xlfn.` and
-  `_xlfn._xlws.` are stripped.
+  `_xlfn._xlws.` are stripped;
+- **exact joins** (R1b): the `&` operator, `CONCAT` and `CONCATENATE`, only
+  in the form R1b defines.
 
 **What is not closed.**
 
-- the `&` operator;
+- the `&` operator, `CONCAT` and `CONCATENATE` outside an exact join;
 - a call to any other name: user-defined, `_xludf.`, the `LAMBDA` family,
   and functions that are new or unknown;
 - a reference to another workbook (a `[` before a sheet or a name, or a `[`
   inside a quoted sheet prefix) and a DDE link (`|`);
-- any character the lexer does not recognise.
+- any character the lexer does not recognise;
+- a formula, literal or nesting depth beyond the limits under "Supported
+  input".
 
 Some constructs need their own rule:
 
@@ -257,29 +335,131 @@ Category S functions return one existing value unchanged:
 `TRANSPOSE`.
 
 **Why closed formulas cannot show unread text.** Let V be the set of strings
-the scan reads as cell values (shared strings, inline strings, cached
-results and formula string literals), together with every number, boolean
-and error. Before any recalculation, every cell holds a value in V. A
-recalculation step applies a closed formula to values in V:
+the scan reads as independent lines (the table above), together with every
+number, boolean and error. Before any recalculation, every cell holds a value
+in V, because a formula cell holds its cached result, which is read as a line.
+A recalculation step applies a closed formula to values in V:
 
 - an N function, an arithmetic operator or a comparison returns a number, a
   boolean or an error;
 - an S function, unary plus or a reference returns one of its inputs
   unchanged;
-- a literal is in V.
+- a literal is in V;
+- an exact join returns a string that the scan evaluated and read as a line,
+  so it is in V.
 
 So after any number of steps, in any order and with any cycles, every cell
-value is in V. A string in V is shown whole, on its own line in the reading,
-and was matched on its own line. Three other things can change what is
-displayed: formatting (R2), content outside the cell grid (R3) and new
-neighbours (R4).
+value is in V. A string in V is shown whole, and was matched on a line of
+its own. Three other things can change what is displayed: formatting (R2 and
+R5), content outside the cell grid (R3) and new neighbours (R4).
+
+#### R1b: exact joins
+
+A join is exact when the scan can compute every character it shows without
+reading a value that a recalculation can change. The scan then evaluates it,
+and nothing else, and reads the result.
+
+**Shape.** A join chain is a maximal run of operands separated by `&`, or the
+argument list of `CONCAT` or `CONCATENATE`. Its neighbours must be the start
+or end of the formula, `(`, an argument separator, or a comparison operator.
+A chain has at most 32 operands. Any other neighbour (an arithmetic
+operator, a parenthesised sub-expression) makes the join inexact.
+
+**Operands.** Each operand is one of:
+
+- a string literal;
+- an integer literal in canonical form (`0`, or an optional minus sign, a
+  nonzero digit and at most 14 more digits);
+- a reference to one cell, with or without `$`, on the same sheet or on a
+  sheet of the workbook that `workbook.xml` resolves, and that cell is a
+  literal cell (below);
+- a call to a category N function, whose text is a number, boolean or error.
+  This is a numeric segment.
+
+A range, a defined name, a structured reference, a call to an S function, a
+nested join in parentheses and any other expression make the join inexact.
+
+**Literal cell.** A cell that holds a shared string, an inline string or an
+integer in canonical form (cell type `s`, `inlineStr`, or a number), has no
+`f`, and lies outside every `ref` of an array or dynamic-array formula in the
+package. A cell that holds a formula, a boolean, an error or a number outside
+the canonical form is not a literal cell. A join never reads the cached
+text of a formula cell, because a recalculation can replace it.
+
+A **blank cell** is an operand with the value `""` only when the package has
+no spill marker: no `t="array"` formula, no `cm` attribute on a cell, no `#`
+operator and no call to `FILTER`, `SORT`, `SORTBY`, `UNIQUE` or `TRANSPOSE`.
+With a marker, a spill could fill the blank cell after a recalculation, so
+the join is inexact.
+
+**Defined names and validation or format formulas.** Relative references
+change meaning with the active cell, so a chain in a defined name, in a
+conditional-format formula or in a data-validation formula may use literals
+and integer literals only. A cell operand makes it inexact.
+
+**Shared formulas.** A dependent takes its master's chain with every relative
+reference shifted by the dependent's offset from the master. A reference that
+leaves the grid makes the join inexact. The dependent is evaluated like any
+other cell of the chain.
+
+**Evaluation.** The scan builds the joined text segment by segment. Integer
+operands print as decimal digits. The scan reads the whole text as one line.
+When an operand string has leading or trailing whitespace, the scan reads a
+second line with each operand's edge whitespace removed, because programs
+differ in whether they keep it.
+
+**Numeric segments and glue.** A numeric segment shows digits, a sign, a
+separator, an exponent, `TRUE`, `FALSE` or an error word. Its text depends on
+a recalculation, so the scan reads the join with a fixed probe in its place:
+`1234567890123.45`. A known-text segment that touches a numeric segment must
+end (before the number) or start (after it) with a whitespace character,
+unless the segment holds no ASCII letter, digit or `_` at all. A join that
+violates this is inexact, because a literal glued to digits can complete the
+whole-token patterns (`ghp_` followed by a 36-character body whose last
+characters come from the number). This is the R2 condition 2 applied to a
+join.
+
+**What the scan reads.** The scan matches the known text of the join with
+the detector. A hit is reported with its specific class. It then matches the
+probe version. A hit that exists only with the probe is reported as
+`computed_text`, rule `label` (a label such as `"Password: "&A2` before a
+number).
+
+**Reporting.** An inexact join, a glued join and a join over a cap are
+`computed_text`, rule `formula`, construct `&` or the function name.
+
+**Caps.** Per package: 200,000 operand references and 8 MiB of join output.
+A package beyond a cap is `computed_text`, rule `budget`.
+
+**Resolve step.** The first pass records, per join chain, its operand
+references, and per sheet the rectangles of array formulas and the spill
+markers. When the package has at least one join with a cell operand, a second
+pass over only the worksheet parts reads the cells that the joins name and
+nothing else. The second pass costs one more parse of those sheets, which
+the cost gate measures (see "Bounded cost").
+
+**What stays outside.** A chain through a formula cell (`=D2&E2` where `D2`
+holds a formula), a range operand, a call to an S function, `TEXTJOIN`,
+`TEXT`, `SUBSTITUTE`, `CHAR`, `MID`, `INDIRECT` and a defined name are all
+inexact or not closed. Each of these was an escape in a review round, and
+each asks the owner.
+
+#### R1c: literals are read standalone
+
+Every string literal that a closed formula, a defined name, an array constant
+or a validation list can select is read as a line of its own, decoded, as the
+table under "Independent lines" lists. This is what lets the proof say that a
+selected literal meets the detector in the same context as a literal cell. The
+construct name in a warning comes from a fixed vocabulary (see "Outcomes"),
+and the workbook never contributes a string to it.
 
 ### R2: number formats must not glue text to a value
 
 R2 applies to `numFmt` definitions in `styles.xml`, both for cell formats and
 for `dxf` formats, and to `numFmt` inside `extLst` `dxf` entries. Built-in
 formats (a `numFmtId` below 164 with no definition) pass: their literal text
-comes from the locale, so the sender cannot choose it.
+comes from the locale, so the sender cannot choose it. A format code longer
+than 1,024 characters is unreadable and asks the owner.
 
 The format code is lexed into sections. Each section holds two kinds of
 piece:
@@ -298,7 +478,7 @@ all three conditions:
 2. In any other section, a literal run that contains an ASCII letter, digit
    or `_` is separated from every value placeholder by at least one
    whitespace literal.
-3. No literal run passes the credential-label test (below).
+3. No literal run passes the credential-label test (R4).
 
 **Why.** Six detector patterns contain no whitespace:
 
@@ -314,7 +494,9 @@ it. The patterns that do span whitespace are the assignment key, `Bearer`,
 the authorization and cookie lines, and the private-key header. A number or
 date cannot supply the body these patterns need, and the label test covers
 their leading text. A `@` section shows a cell's whole text, which can be
-any length, so it gets the strict condition 1.
+any length, so it gets the strict condition 1. The known provider credential
+is the exception to the argument that a number supplies no body: it matches
+any retained string, digits included, and R5 covers it.
 
 **Examples.** These formats pass:
 
@@ -333,29 +515,81 @@ These ask the owner:
 
 ### R3: only content the rules understand
 
-Each SpreadsheetML package must meet four conditions:
+Each SpreadsheetML package must meet six conditions. Content types and
+relationship types are checked together with the root element of the part, so
+a part cannot be declared under one role and used as another.
 
-- **Content types.** Every part's content type is on the v1 list. The content
-  type comes from `[Content_Types].xml`, with an override taking precedence
-  over the extension default. The v1 families are:
-  - relationships, and the core, extended and custom properties;
-  - the workbook main part, worksheets, shared strings, styles and theme;
-  - the calculation chain;
-  - comments, threaded comments and persons;
-  - tables and sheet metadata;
-  - printer settings;
-  - custom XML items and their properties;
-  - PNG and JPEG images;
-  - VML drawings in which every `ClientData` object is a note.
-- **Relationship types.** Every relationship's type is on the matching
-  relationship-type list. External targets are allowed only for hyperlinks.
-- **Elements.** Every worksheet and workbook element is on the schema list
-  that the code carries. The known computing elements are not supported:
-  `scenarios`, `dataConsolidate`, `oleObjects`, `controls`,
-  `externalReferences`, `pivotCaches` and `functionGroups`.
-- **Extensions.** An `extLst` entry passes when it holds no formula element
-  other than `xm:f`, which R1 classifies, and points at no unsupported part.
-  Markup-compatibility branches are inspected in full.
+**1. Roles.** Each part has one role. The table lists, for each role, the
+relationship type that reaches it, the part that may hold that relationship,
+the content type and the root element (namespace and local name). The build
+copies the exact type and content-type strings from ECMA-376 Part 1 and
+[MS-XLSX] and lists each one in code.
+
+| Role | Reached from | Root element | Extra check |
+|---|---|---|---|
+| Workbook | package root (`officeDocument`) | `workbook` | One part; not a macro-enabled or template variant |
+| Worksheet | workbook, relationship `worksheet` | `worksheet` | |
+| Shared strings | workbook | `sst` | |
+| Styles | workbook | `styleSheet` | |
+| Theme | workbook | `theme` | |
+| Calculation chain | workbook | `calcChain` | |
+| Sheet metadata | workbook, `sheetMetadata` | `metadata` | Only the elements of the dynamic-array profile (below) |
+| Comments | worksheet | `comments` | |
+| Threaded comments | worksheet | `ThreadedComments` | |
+| Persons | workbook | `personList` | |
+| Table | worksheet | `table` | |
+| VML drawing | worksheet, `vmlDrawing` | VML root | Every `ClientData` object is a note |
+| Printer settings | worksheet or workbook | none (binary) | Content type and relationship agree; never parsed |
+| Image | VML drawing | none (binary) | PNG or JPEG signature |
+| Core, extended and custom properties | package root | `coreProperties`, `Properties` | |
+| Custom XML item and its properties | workbook | any | Read as text by the scan; no spreadsheet element may reference it |
+| Relationships, content types | any `.rels`, `[Content_Types].xml` | `Relationships`, `Types` | |
+
+**2. Agreement.** For each part reached by a relationship, the relationship
+type, the content type and the root element must all name the same role. The
+content type comes from `[Content_Types].xml`, with an override taking
+precedence over the extension default. A part with no content type, a part
+whose three sources disagree, and a relationship that a part of the wrong
+role holds (a `comments` relationship from a workbook part) each ask the
+owner.
+
+**3. References from XML.** An element that carries `r:id` must reference a
+relationship of the type that element expects: `tablePart` a table,
+`legacyDrawing` a VML drawing, `hyperlink` a hyperlink, and `sheet` a
+worksheet. A `sheet` that points at a chart sheet, a dialog sheet or a macro
+sheet is unsupported content. A mismatch asks the owner.
+
+**4. Reachability.** Every part is reached by at least one relationship, and
+every internal relationship target exists. A part nothing points at, a
+missing target and a duplicate relationship `Id` in one `.rels` ask the
+owner. External targets are allowed only for hyperlinks.
+
+**5. Elements.** Every worksheet and workbook element is on the schema list
+that the code carries. The known computing elements are not supported:
+`scenarios`, `dataConsolidate`, `oleObjects`, `controls`,
+`externalReferences`, `pivotCaches` and `functionGroups`. Attributes of the
+ignorable namespaces `x14ac`, `xr`, `xr2`, `xr3` and `x15ac` pass. An element
+in any other namespace that holds text, outside a listed extension, asks.
+
+**6. Extensions.** Each `ext` carries a `uri`. It passes when its `uri` is
+on the supported list, every descendant element is on that entry's element
+set, text appears only in the elements the entry names, and no part is
+referenced that the roles do not support. The v1 list:
+
+| Family | Carried element | Text allowed in | Notes |
+|---|---|---|---|
+| Dynamic-array metadata (`futureMetadata` in the metadata part, with `xda:dynamicArrayProperties`) | the `xda:dynamicArrayProperties` entry of `futureMetadata` | none; attributes only | Pairs with the `cm` attribute on cells and the metadata part |
+| x14 data validations | `x14:dataValidations` | `xm:f`, `xm:sqref` | `xm:f` goes through R1 |
+| x14 conditional formatting | `x14:conditionalFormattings` | `xm:f`, `xm:sqref` | `xm:f` goes through R1; any `dxf` goes through R2 |
+| x14 sparkline groups | `x14:sparklineGroups` | `xm:f`, `xm:sqref` | |
+
+Each family is keyed in code by the `uri` string that [MS-XLSX] assigns to its
+carried element. The code, not this document, holds the string: the
+publication privacy gate refuses identifier-shaped literals in documents. The
+label commit checks every string against the specification text before the
+corpus freezes, and a wrong string fails the benign extension controls. An `ext` with an unlisted `uri`,
+an unlisted descendant, text in an unnamed element or no `uri` asks the owner.
+Markup-compatibility branches are inspected in full.
 
 Everything else is unsupported in v1, including:
 
@@ -368,39 +602,95 @@ Everything else is unsupported in v1, including:
 - revisions, controls and web extensions;
 - unknown types.
 
-The build takes the exact content-type and relationship-type strings from
-ECMA-376 Part 1 and [MS-XLSX] and lists each one in code. Checking both
-lists means a part declared under one name but used as another is still
-seen.
-
 ### R4: no credential label in a workbook with formulas
 
 When a package has at least one formula, R4 tests every string that can be a
-cell value: shared strings, inline strings, cached results and formula string
-literals. It runs the detector's own assignment rule and `Bearer` rule on the
-string followed by a line break and a fixed probe value: 18 characters that
-mix letters and digits, so every rule that checks a value's shape accepts
-it. A hit that the string alone does not produce makes the package
-`computed_text`.
+cell value: shared strings, inline strings, cached results, formula string
+literals, defined-name literals, validation list items and exact join results.
 
-A string that begins with `:` or `=`, after optional whitespace, also counts,
-because it can complete a key from the cell before it. Only the last 256
-characters of each string are tested, after trailing whitespace is trimmed. A
-credential-keyword prefilter keeps the work linear. The final decision still
-comes from the detector's own rules, so the rules stay in one place.
+**The label grammar.** The detector's assignment rule is a key, optional
+whitespace, `:` or `=`, optional whitespace and a value
+(`documents.ts:173-176`). The key is a run of 1 to 128 characters from
+`[\w.-]` that ends with a credential keyword. The whitespace on either side
+of the delimiter is any length, and it can contain line breaks. The `Bearer`
+rule needs `Bearer`, one whitespace character and a token of at least 12
+characters (`src/lib/view/compactText.ts:41`). The header rules for
+`Authorization` and `Cookie` read to the end of their own line and cannot
+join to a following cell. A string is a **label** when it has one of the three
+forms below, because a value in a neighbouring cell could complete it:
+
+- **key and delimiter:** after trailing whitespace is removed, it ends with
+  `:` or `=`, and the text before that delimiter, after optional whitespace
+  and one optional closing `"`, ends with a key;
+- **`Bearer`:** after trailing whitespace is removed, it ends with `Bearer`;
+- **leading delimiter:** its first character after leading whitespace is `:`
+  or `=`. It can complete a key from the cell before it.
+
+A bare word with no delimiter, such as a column header `Password` or
+`API key`, is not a label. The assignment rule needs a delimiter, so a bare
+header cannot join a value in the next cell, in a text file or in a workbook.
+A literal workbook with such a header passes on `main` today, and an ordinary
+table with formulas keeps that behaviour.
+
+**Normalisation and the bounded window.** R4 reads each string once, from the
+end. It removes trailing whitespace, then walks back and replaces every run of
+whitespace by one space, keeping the 160 characters it meets. The collapse
+does not change what the assignment or `Bearer` rules decide, because both
+treat any whitespace run alike. A window of 160 characters holds a 128-character
+key, a space, a delimiter and a quote, so a key is never cut. A key run that
+the window cuts is longer than 128 characters, and the detector does not
+treat such a run as a key either. The walk reads each character of the string
+once, including a whitespace run of any length, so a key followed by 300
+spaces and a colon is found.
+
+**The probe.** R4 runs the detector's own assignment rule and `Bearer` rule on
+the window followed by a line break and a probe of 18 letters and digits, so
+every rule that checks a value's shape accepts it. A hit that consumes the
+probe makes the package `computed_text`, rule `label`. A string with a leading
+delimiter counts without a probe. A credential-keyword prefilter keeps the
+work linear. The probe runs with the pure rule functions and never calls the
+known-provider matcher, which reads the retained records on each call.
 
 **Why.** Assignments and `Bearer` are the only detector patterns that read
-across the line break between cells. `documents.ts:173-176` allows `\s*`
-around `:` and `=`, and `src/lib/view/compactText.ts:41` looks behind
-`Bearer\s`. A formula can move a value next to a label, or a label next to a
-value. A literal reading cannot show which neighbours a recalculation will
-produce, so R4 asks the owner whenever both a label and a formula exist.
-Ordinary staffing tables hold no such labels.
+across the line break between cells. A formula can move a value next to a
+label, or a label next to a value. A literal reading cannot show which
+neighbours a recalculation will produce, so R4 asks the owner whenever both a
+label and a formula exist. Ordinary staffing tables hold no such labels.
 
 **The credential-label test.** R2 and R4 share one helper. R2 tests a literal
 run followed by the probe on the same line, with the rules that span
 whitespace on one line. R4 tests a cell string followed by a line break and
 the probe, with the assignment and `Bearer` rules.
+
+### R5: a number display cannot reproduce a short known credential
+
+The known-provider matcher (`providerSecretRedaction.ts:59-74, 231-239,
+298-313`) accepts any non-empty string, including a value of digits only, and
+retained fingerprints of any length. R1 assumes a closed formula shows a
+number, and a number display is not read as text. A closed formula such as
+`A1*B1` can produce text that contains such a value after a recalculation.
+
+R5 asks one question per inspection, never per formula: does this
+installation hold a **short known value**? A known value is short when its
+length is at most 17 characters. That is 15 significant digits, a sign and a
+decimal separator, which is the longest text a number can carry a random
+credential in. A live value is checked by its length. A retained fingerprint
+records its length, so it is checked by its length, and its content stays
+private.
+
+- **No short known value** (state S0): R5 passes. This is the state of an
+  installation whose credentials are long provider tokens.
+- **A short known value** (state S1): a workbook that can display a number
+  the file does not spell out asks the owner, rule `known_value`. That is a
+  workbook with a formula, or with a cell shown through a number format other
+  than General. The reason says that this installation holds a short saved
+  credential that a number can look like.
+- **Unreadable records:** the matcher already treats them as a hit
+  (`documents.ts:216-219`), and R5 follows it.
+
+The work is one pass over the known values per inspection: O(number of
+retained records). R5 does not change what happens in S0, which is the state
+the false-positive gate measures.
 
 ### Precedence and reporting
 
@@ -408,49 +698,116 @@ the probe, with the assignment and `Bearer` rules.
   `computed_text` is reported after it as a second warning, and the owner
   page shows both.
 - `fullCalcOnLoad` and cached results no longer affect the outcome.
-- A literal workbook, with no formula, passes as today unless R2 or R3 finds
-  something.
+- A literal workbook, with no formula, passes as today unless R2, R3 or R5
+  finds something.
 - The warning is deterministic: the same bytes give the same warning,
   because approvals are bound to the warnings' fingerprints (see "Shared
-  paths").
+  paths"). No rule depends on a clock; caps are counters (see "Bounded
+  cost").
 
 ## Bounded cost
 
-All new work runs inside the existing single pass. Every new structure is
-bounded by the bytes that are already inspected (20 MB expanded).
+All new work runs inside the existing pass, except one more read of the
+worksheet parts that hold join cell operands. Every new structure is bounded
+by the bytes that are already inspected (20 MB expanded) or by an explicit
+counter.
 
 | Work | Bound |
 |---|---|
-| R1 lexing | Linear in formula characters; no syntax tree is kept. |
+| R1 lexing | Linear in formula characters. A formula is at most 8,192 characters and a literal 255; no syntax tree is kept. |
 | R1 shared formulas | One map entry per master; a dependent costs O(1). |
 | R1 ranges | None are read, so `COUNTIF(B:B,B2)` on each row costs what any formula of that length costs. The round-2 problem disappears. |
-| R2 | Linear in the styles part. |
-| R3 | O(1) per part and per relationship. |
-| R4 | O(1) per string beyond the trim: a tail of at most 256 characters and a keyword prefilter, plus one probe match per candidate. |
+| R1b joins | At most 200,000 operand references and 8 MiB of output per package; 32 operands per chain. Beyond a cap the package asks the owner (rule `budget`). One more parse of the worksheets that hold cell operands. |
+| New literal lines | Each literal is read once more as a line. Extra scan volume is at most the formula literal volume already read. |
+| R2 | Linear in the styles part; at most 1,024 characters per format code. |
+| R3 | O(1) per part, per relationship and per extension. |
+| R4 | One backward pass per string, linear in its length, with a 160-character window and one probe per candidate. At most 100,000 candidate strings per package; beyond that the package asks (rule `budget`). |
+| R5 | O(number of retained records), once per inspection. |
 | Locations | At most three, plus a count. |
+
+Every cap is a counter, never a clock. A clock would give two answers for the
+same bytes, and approvals are bound to the answer.
 
 Numeric examples:
 
 - A 1,000-row table with three formulas per row has 3,000 formula texts of
   about 20 characters: 60 KB to lex.
 - The worst case within the bound, 20 MB of formula text, takes about 20
-  million lexer steps.
+  million lexer steps, and at 8,192 characters per formula that is about
+  2,500 formulas.
 - 950,000 shared dependents (`<f t="shared" si="0"/>` takes about 22 bytes)
   cost 950,000 map lookups.
-- A credential label that ends a 10,000-character string still falls inside
-  the 256-character tail after trimming.
+- A full-name join on every row of a 25,000-row sheet uses 50,000 operand
+  references, a quarter of the cap.
+- A credential label that ends a 10,000-character string, or a key followed
+  by 10,000 spaces and a colon, is read in one backward pass.
 
-The build must meet these budgets, measured before adoption (see
-"Validation"):
+### Cost gate
 
-- added median inspection time at most 20% over `main` on the same bytes for
-  size classes S to L;
-- at most 500 ms added at XL;
-- peak memory growth within 64 MB at XL.
+The budgets below are proposals. The label commit records `main`'s numbers on
+every case first and freezes the thresholds in the manifest before the
+candidate is measured. A case whose ceiling is below what `main` already does
+gets a ceiling of 1.25 times `main`'s p95, and the excess is filed as its own
+issue. A missing measurement blocks adoption, and so does a missing
+threshold.
 
-Missing any budget blocks adoption, and so does a missing measurement.
-Inspection stays synchronous in the send request, as today
-(`documents.ts:162-165`). Moving Office inspection to a worker is deferred.
+**Cases.** Typical sizes S, M, L and XL (see "Corpus"), and these cases that
+sit at the limits:
+
+| Case | What it stresses |
+|---|---|
+| XXL | A staffing sheet sized to expand to at least 19 MB, under the 20 MB bound |
+| W1 | Dense lexer: formulas of 8,000 characters each up to 20 MB of formula text, with nesting at 64 levels |
+| W2 | 900,000 shared dependents on one master |
+| W3 | Joins at the cap: 200,000 operand references and 8 MiB of output, and one case just above each cap |
+| W4 | 100,000 short strings that each end with a credential keyword and a colon, and one case just above the cap |
+| W5 | A shared string of 30,000 spaces followed by a colon, and 10,000 strings that each hold 1,000 spaces |
+| W6 | A styles part with the maximum count of long format codes, each at 1,024 characters |
+| W7 | Maximum literal volume: formulas whose text is mostly 255-character literals |
+| W8 | The package at the entry limit: 4,096 parts, with the largest relationship and extension counts |
+
+**Thresholds.**
+
+| Measure | S, M, L | XL, XXL and W1 to W8 |
+|---|---|---|
+| Added time over `main`, median | at most 20%, or 10 ms, whichever is larger | at most 250 ms |
+| Added time over `main`, p95 | at most 30%, or 15 ms, whichever is larger | at most 500 ms |
+| Blocking: one synchronous inspection call, p95 | not set | at most 2.0 s |
+| Blocking: the same call, maximum | not set | at most 3.0 s |
+| Peak RSS growth over `main`, p95 | at most 16 MB | at most 64 MB |
+
+The blocking measure is the duration of the synchronous call that the send
+request makes: `inspectOfficePackage` and the scan that follows it. It is the
+longest stretch in which the event loop cannot run. Inspection stays
+synchronous in the send request, as today (`documents.ts:162-165`). Moving
+Office inspection to a worker is deferred; a failed blocking threshold is the
+trigger for it.
+
+**When a bound is hit.** A counter cap gives `computed_text` with rule
+`budget`, and the owner may confirm: the text scan finished, and only the
+closure analysis stopped. A structural limit gives `document_invalid` as
+today. No inspection returns a partial pass.
+
+**Protocol.**
+
+- Both revisions are checked out as detached worktrees at full commit SHAs
+  that the results file records. The runtime is the Bun version pinned in the
+  `Dockerfile`.
+- The corpus builder runs once. The results file records the SHA-256 of every
+  workbook. The harness refuses to run when the two revisions would read
+  different bytes.
+- Each run is a fresh process with isolated state, home and temp directory.
+  Runs alternate between the revisions (`main`, candidate, `main`, and so on)
+  after 3 discarded warm-up runs, and there are at least 20 measured runs of
+  each per case, so the p95 is the 19th value of 20.
+- Each run records the duration of the synchronous call with a monotonic
+  clock, and the process's peak resident set (`VmHWM`).
+- The machine is quiet before the runs: the one-minute load average is below
+  0.5, no other check holds the heavy-command slot, and the gate runner is
+  off for these runs. The results record the machine, the kernel, the CPU
+  model, the load average and the time.
+- A run that errors, a missing case, a missing threshold or a threshold that
+  is exceeded fails adoption. The harness exits non-zero in each case.
 
 ## Outcomes, incomplete inspection and owner confirmation
 
@@ -458,11 +815,14 @@ Inspection stays synchronous in the send request, as today
 |---|---|---|---|---|
 | The package cannot be fully parsed (existing limits) | `document_invalid` | no | the existing refusal | the existing message |
 | The text scan finds a secret | `document_secret`, its class | yes | as today | `secretClass` |
-| R1: a formula outside the closed set | `document_secret`, `computed_text` | yes | sheet position, cell, construct | `computed` entries |
-| R1: a formula the lexer cannot read | `document_secret`, `computed_text` | yes | sheet position, cell, "unreadable formula" | `computed` entries |
+| R1: a formula outside the closed set, or an inexact join | `document_secret`, `computed_text` | yes | sheet position, cell, construct | `computed` entries |
+| R1: a formula or defined name the lexer cannot read | `document_secret`, `computed_text` | yes | sheet position, cell, "unreadable formula" | `computed` entries |
+| R1b or R4: a label with a number | `document_secret`, `computed_text` | yes | "label for a password, token or key" | `computed` entries |
 | R2: a number format | `document_secret`, `computed_text` | yes | "number format" | `computed` entries |
-| R3: unsupported content | `document_secret`, `computed_text` | yes | the kind of content (pivot table, chart, external link and so on) | `computed` entries |
+| R3: unsupported content, role mismatch or extension | `document_secret`, `computed_text` | yes | the kind of content, from a fixed list | `computed` entries |
 | R4: a credential label with formulas | `document_secret`, `computed_text` | yes | "label for a password, token or key" | `computed` entries |
+| R5: a number display and a short known credential | `document_secret`, `computed_text` | yes | the `known_value` sentence | `computed` entries |
+| A counter cap | `document_secret`, `computed_text` | yes | the `budget` sentence | `computed` entries |
 
 An incomplete computation analysis asks for the owner's confirmation. In that
 case the text scan is complete, and only the recalculated display is
@@ -476,31 +836,49 @@ inspection keeps the hard refusal, because then the text itself was not read.
 - `computed`: up to three `{ rule, construct, sheet, cell }` entries;
 - `computedCount`: the number of locations.
 
-`line` is left out for `computed_text`. Each entry is reported in this form:
+`line` is left out for `computed_text`. The warning's `reason` string is built
+from fixed templates and integers only. Each entry has these fields:
 
-- `rule` is one of `formula`, `unreadable`, `format`, `content` or `label`.
-- `construct` comes from a fixed vocabulary: a listed Excel function name,
-  `&`, `external reference`, `user-defined function`, `data table`, a content
-  kind, `number format` or `credential label`.
-- `sheet` is the 1-based tab position, resolved through `workbook.xml` and
-  its relationships. When it cannot be resolved, the part name is reported
-  instead.
+- `rule` is one of `formula`, `unreadable`, `format`, `content`, `label`,
+  `known_value` or `budget`.
+- `construct` comes from a fixed vocabulary: a name on the closed list, a name
+  from the list of known functions that build text (`CONCAT`, `TEXTJOIN`,
+  `TEXT`, `SUBSTITUTE`, `CHAR`, `MID`, `INDIRECT` and the like), `&`,
+  `external reference`, `user-defined function`, `unknown function`,
+  `data table`, a content kind, `number format`, `credential label` or
+  `short saved credential`. A function name that is on neither list, and any
+  name the workbook invents, is reported as `user-defined function` or
+  `unknown function`, never spelled out.
+- `sheet` is an integer: the 1-based tab position that `workbook.xml` and its
+  relationships resolve, or `null` when they cannot resolve it.
+- `cell` is the cell reference when it matches `^[A-Z]{1,3}[0-9]{1,7}$` and
+  lies within the sheet grid. Otherwise the field is omitted.
+- When `sheet` is `null`, the entry carries a `where` from a fixed vocabulary
+  (`worksheet`, `defined name`, `validation`, `conditional format`, `table`,
+  `styles`, `extension`) and a part ordinal, an integer between 1 and 99,999
+  that counts parts of the same role in package order. No part name, sheet
+  name, defined-name name, function name, cell value or relationship `Id`
+  reaches a warning, a stored reason, the owner page or the agent response.
 
-No cell value, string, sheet name or defined-name name is reported. A stored
-confirmation from before the change (class `computed_text`, line 1, no
-`computed` field) renders with the generic wording below.
+A stored confirmation from before the change (class `computed_text`, line 1,
+no `computed` field) renders with the generic wording below.
 
 **Owner page wording.** Formula, unreadable and format reasons name the
-sheet and cell. Content and label reasons name the kind or rule only.
+sheet position and cell. When the position is unknown, they say "a worksheet",
+"a validation rule" and so on, with the ordinal. Content, label, known-value
+and budget reasons name the kind or rule only.
 
 | Element | English | Ukrainian |
 |---|---|---|
 | Heading | Delegatus could not check text this spreadsheet computes | Delegatus не зміг перевірити текст, який обчислює ця таблиця |
 | R1 reason | Sheet 2, cell D14 builds text with CONCAT. The result is known only after the spreadsheet recalculates. | Аркуш 2, клітинка D14 будує текст функцією CONCAT. Результат стане відомим лише після перерахунку таблиці. |
+| R1 reason, place unknown | Worksheet 3 builds text with a function that Delegatus does not list. | Аркуш 3 будує текст функцією, якої немає у списку Delegatus. |
 | Unreadable formula | Sheet 2, cell D14 has a formula Delegatus could not read. | Аркуш 2, клітинка D14 містить формулу, яку Delegatus не зміг прочитати. |
 | R2 reason | A number format adds letters or digits right next to a cell's value. | Формат числа дописує літери чи цифри впритул до значення клітинки. |
 | R3 reason | The spreadsheet contains a pivot table, whose text Delegatus does not check. | Таблиця містить зведену таблицю, текст якої Delegatus не перевіряє. |
 | R4 reason | The spreadsheet has formulas and a cell that reads as a label for a password, token or key. | У таблиці є формули й клітинка, схожа на підпис до пароля, токена чи ключа. |
+| R5 reason | This installation holds a short saved credential that a number can look like, so Delegatus cannot rule out that the spreadsheet computes it. | У цій інсталяції збережено короткі облікові дані, на які може бути схоже число, тож Delegatus не може виключити, що таблиця їх обчислює. |
+| Budget reason | The spreadsheet is larger or denser than the formula check covers. | Таблиця більша або щільніша, ніж охоплює перевірка формул. |
 | More locations | …and 12 more places. | …і ще 12 місць. |
 | What to do | Open the file and look at these cells before you confirm. | Перш ніж підтвердити, відкрийте файл і перегляньте ці клітинки. |
 | Old record | The spreadsheet computes text that Delegatus could not check. | Таблиця обчислює текст, який Delegatus не зміг перевірити. |
@@ -517,10 +895,12 @@ owner to confirm.
 | `documents.ts` `loadDocument` (`:587`) | The only caller; turns the result into warnings. |
 | `service.ts:1814` | The confirmation path, which collects warnings. Strict callers have no collector and get a refusal. |
 | `service.ts:359-405`, `fileConfirmations.ts:20-22` | Approvals and durable owner approvals are bound to `sha256(JSON.stringify(reason))` and to a digest that includes the reasons. A changed warning shape makes an outstanding `computed_text` confirmation ask again once, which is the safe direction. The warning must be deterministic: locations in package order and the first three only. |
+| `fileConfirmations.ts:78-86` | The record stores `reasons` and returns them through the confirmation path and the owner page. This is where a workbook-controlled string would persist, so the contract above admits none. |
 | `fileConfirmationContract.ts:149-153`, `:205`, `:279-284` | Thing name, heading and reason sentences. |
 | `src/components/telegram/TelegramFileConfirmation.tsx:105` | The code line on the page. |
 | `src/lib/telegram/bot/errors.ts:9`, `src/lib/telegram/bot/http.ts:77`, `src/lib/mcp/bindings.ts:929` and `:6540` | Pass the new optional details through to agents. |
 | `src/lib/mcp/server.ts:4433` | Tool description: say what `computed_text` means and what the agent can do. |
+| `src/lib/accounts/providerSecretRedaction.ts` | R5 adds one accessor that answers whether a known value is short. It returns a boolean and reads no value out. |
 | `docs/guide/telegram.md:22-41` | User guide: describe formula checking and the flag no longer mattering. |
 | `src/lib/externalRelay/attachments.ts:86` | Unaffected. It uses only the text scan and refuses ZIP-signed files as `document_type`. |
 
@@ -531,9 +911,9 @@ owner to confirm.
 | A | Keep #4832 as it is. | Literal workbooks pass. Every flagged formula workbook still asks, which is the reported false positive. Workbooks without the flag are never checked. | Fails both halves of the requirement. |
 | B | Exempt workbooks whose formulas reference no text cells. | `COUNTIF(B:B,B2)` references a text column, so the operator's example still asks. `CHAR` and literal-built text reference no text cell, so the round-4 forms escape. | Rejected. |
 | C | Evaluate a bounded formula subset (the #4484 attempt). | Four review rounds found ranges, chains, trusted caches and functions outside the subset, and the per-formula range cost grew with the square of the row count. | Rejected. |
-| D | Allow-list function families alone. | Misses `&` (an operator), number formats glued to values, new neighbours for labels, and pivot or chart content. It also needs a definition of where formulas live. | R1 is this idea made complete; R2 to R4 close the rest. |
-| E | Closure rules R1 to R4. | No evaluation and linear cost. Ordinary aggregate, lookup and condition tables pass, and every review case asks. Text joins and charts still ask. | **Recommended.** |
-| F | E plus exact evaluation of joins whose operands are string literals, integers and literal cells on the same sheet. | `B2&" "&C2` would pass, and a connection URL built from cells would be reported as `url_credentials`. Needs four things: cells inside an array or spill range must not count as literal; filled-down joins need shared-formula translation; numbers must be integers only; and output needs a budget, such as 8 MiB, with `computed_text` beyond it. | Deferred. |
+| D | Allow-list function families alone. | Misses `&` (an operator), number formats glued to values, new neighbours for labels, and pivot or chart content. It also needs a definition of where formulas live. | R1 is this idea made complete; R2 to R5 close the rest. |
+| E | Closure rules R1 to R5 with no join evaluation. | Linear cost. Every join asks, so a full-name column asks, which contradicts the approved split. | Superseded by F′. |
+| F′ | E plus exact evaluation of joins whose operands cannot change: literals, integers, literal cells, and numbers set off by whitespace. | A full-name join and a total line pass; a connection URL or token built from literal cells is reported with its specific class. Needs: no cell inside an array or spill range as an operand; shared-formula translation; integer-only operands; a blank-cell rule that follows the spill markers; and caps on operands and output. The evaluator handles one construct and nothing the four rounds escaped through (ranges, chains, caches, functions). | **Recommended.** |
 | G | Ask the owner for every formula, with or without the flag. | Sound and simple, but every formula table asks. | Contradicts the requirement. |
 | H | Recalculate in a spreadsheet engine (headless LibreOffice) and scan the result. | A heavy dependency and a process per send. A large parser is exposed to untrusted files, latency runs to seconds, and one engine stands in for every program. | Rejected. |
 | I | Replace formulas with their values before sending. | Changes the user's file and the hash the owner confirms. Not requested. | Rejected. |
@@ -548,8 +928,10 @@ owner to confirm.
   - the builder: deterministic TypeScript using `officeZip` and `officeParts`
     from `src/lib/telegram/bot/officeDocuments.fixture.ts`;
   - the writer profile and the size class;
+  - the installation state (S0 or S1, see below);
   - the rule it exercises;
-  - the expected outcome, with a one-line reason.
+  - the **labelled end-to-end outcome**, with a one-line reason. The outcome
+    is one of `send`, `confirm:<class>:<rule>` or `refuse:<code>`.
 - **No credential-shaped data in the repository.** No binary workbook is
   committed. Synthetic credential values are assembled at run time from
   fragments, as the current tests do
@@ -568,6 +950,12 @@ owner to confirm.
   | P3 | No flag, with cached results, shared formulas, a calculation chain, `extLst`, markup-compatibility wrappers and sheet metadata. Excel-like, built from the schema. |
   | P4 | No flag, no cached results. |
 
+- **Installation states.** S0 is an isolated state directory with no short
+  known value, and every case that is not an R5 case runs in it. S1 is an
+  isolated state directory with one synthetic known value of digits, 12
+  characters long, assembled at run time and retained through the same
+  function the product uses. Only the R5 cases run in S1.
+
 - **Size classes.**
 
   From M upwards a workbook has one staffing sheet of the size shown, plus a
@@ -579,28 +967,32 @@ owner to confirm.
   | M | 1,000 rows × 10 columns | about 3,000 |
   | L | 10,000 rows × 12 columns | about 30,000 |
   | XL | 25,000 rows × 12 columns | about 75,000 |
+  | XXL | the largest sheet that expands to at least 19 MB | recorded by the run |
 
   At roughly 40 bytes of XML per cell, XL expands to about 12 MB, under the
   20 MB bound. This is an estimate. The corpus run records the real expanded
-  size of each class. If the existing structural limits refuse the XL
+  size of each class. If the existing structural limits refuse the XXL
   workbook, the run records the largest size they accept, and that size
-  becomes XL.
+  becomes XXL.
 
-**Benign workbooks expected to pass (the false-positive set):**
+**Benign workbooks expected to pass (the false-positive set).** Each is
+labelled `send` and runs in all four profiles and every size class unless
+stated:
 
 - B01: a staffing table using `COUNTIF`, `COUNTIFS`, `SUMIF`, `SUMIFS`,
   `SUM`, `AVERAGE`, `ROUND`, `IF` with literal outcomes, `VLOOKUP`,
-  `INDEX`/`MATCH`, `XLOOKUP`, and references to a lookup sheet. All four
-  profiles at every size class.
+  `INDEX`/`MATCH`, `XLOOKUP`, and references to a lookup sheet.
 - B02: whole-column and absolute ranges in each row's `COUNTIF`, at 1,000
   and 10,000 rows (the round-2 false positive).
-- B03: shared formulas filled down (P3).
-- B04: dynamic arrays (`FILTER`, `SORT`, `UNIQUE`) with sheet metadata.
+- B03: shared formulas filled down (P3), including a filled-down name join.
+- B04: dynamic arrays (`FILTER`, `SORT`, `UNIQUE`) with sheet metadata and
+  `cm` cells, and the metadata extension of the dynamic-array profile.
 - B05: number formats: built-in formats, `0.0`, `#,##0.00`, `dd.mm.yyyy`,
   `0%`, a space-separated currency code, `#,##0.00\ [$₴-422]`, the accounting
   formats with `_-`, and a Cyrillic currency word.
-- B06: conditional formatting and data validation with closed formulas, and a
-  list validation with literals.
+- B06: conditional formatting and data validation with closed formulas, a
+  list validation with literals, the x14 data-validation and x14
+  conditional-formatting extensions, and a sparkline group.
 - B07: defined names: a print area, an autofilter database, and a named range
   used by `SUM`.
 - B08: notes and threaded comments, external hyperlinks, merged cells, an
@@ -610,27 +1002,51 @@ owner to confirm.
 - B10: a `.docx` with an embedded chart workbook that holds closed formulas.
 - B11: the decoys: `&` and a text function name inside a string literal, and
   a function name inside a quoted sheet name, with nothing else to report.
+- B12: **the retained round-3 control: a staffing workbook with a normal
+  full-name column.** One sheet holds `COUNTIF` and `SUMIF` totals per
+  department, a full name built as `B2&" "&C2` on every row, a total line
+  built as `"Total: "&SUM(D2:D40)`, and `IF` with literal outcomes. It runs
+  in P1 to P4 at S, M and L. The exact bytes of the round-3 workbook are not
+  in the repository, so the builder reproduces the shapes the review receipt
+  names. If the retained bytes can be supplied at adoption, they run as a
+  separate case with the same label.
+- B13: bare English credential-word column headers (`Password`, `Token`,
+  `API key`, with no delimiter) in a workbook that has formulas. This
+  resolves the former K08: by the label grammar of R4 a bare header is not a
+  label, and the same workbook passes on `main`.
+- B14: a blank operand in a join (a missing middle name) in a workbook with
+  no spill marker.
+- B15: a staffing workbook with two number-format-padded columns and a date
+  column, run in S0.
 
 **Benign workbooks expected to ask in v1 (known limits, reported apart from
-false positives):**
+false positives).** Each is labelled `confirm:computed_text:<rule>`:
 
-- K01: a full-name join, `B2&" "&C2`.
-- K02: a total line joining a literal with `SUM`.
+- K02: a join with a function call that is not numeric, such as `LEFT`.
 - K03: `TEXT` applied to a date.
 - K04: a chart.
 - K05: a pivot table.
 - K06: a picture in a drawing.
 - K07: a quarter-label format with a letter glued to the digits.
-- K08: an English password column header in a workbook with formulas.
+- K08: a label with a delimiter (`Password:`) in a workbook with formulas.
+- K09: a full-name join where the first name is a formula cell
+  (`=D2&" "&C2`, with `D2` a formula).
+- K10: a join whose operand is a blank cell, in a workbook that holds a
+  dynamic-array formula.
 
 **Positive controls expected to be caught (the missed-positive set).** Each
-runs in all four profiles unless stated:
+runs in all four profiles unless stated. The label names the specific class
+when the scan evaluates the join, and `computed_text` when it cannot.
 
-- **Review round 1:** `CONCAT` over a range of two halves; `TEXTJOIN` over a
-  range; an `&` join across two sheets. Expected `computed_text` (R1).
+- **Review round 1:**
+  - `CONCAT` over a range of two halves, `computed_text` (rule `formula`);
+  - `TEXTJOIN` over a range, `computed_text`;
+  - an `&` join of literal cells across two sheets, the specific class of the
+    assembled token (`api_token`);
+  - scalar `CONCAT(A1,B1)` over two literal cells, `api_token`.
 - **Review round 2:** a chain through `=A1` and then `&`; a chain through two
   copies and then `&`; `CONCAT` over a range of formula cells. Expected
-  `computed_text`.
+  `computed_text`, because an operand is a formula cell or a range.
 - **Review round 3:** the same chains with `TRIM` and `CONCAT`
   intermediates. Expected `computed_text`.
 - **Review round 4:** expected `computed_text` for each of:
@@ -644,15 +1060,46 @@ runs in all four profiles unless stated:
 - **Literal baselines:** the synthetic token in a shared string, an inline
   string, a comment, a formula literal, a number-format literal and a cached
   result. Expected: its specific class.
-- **New rules:** expected `computed_text` for each of:
-  - a connection URL whose password comes from another cell through `&`
-    (option F would report `url_credentials`);
+- **Context-sensitive literals (R1c, P1 to P4, so with no cached result and
+  with the placeholder):** each is selected by a closed formula such as
+  `IF(A1>0,"x","y")` or by a bare reference, and must be caught alone:
+  - a header literal behind another literal in the same formula (the anchor
+    case): an `Authorization: Bearer` header, class `authorization_header`;
+  - a cookie header behind another literal, class `cookie_header`;
+  - a `password: value` literal followed by a prose literal in the same
+    formula (the end-of-value case), class `credential_assignment`;
+  - the same three shapes inside a defined name that a closed formula selects
+    and that a bare reference selects;
+  - each shape as an item of a validation list literal;
+  - each shape inside an array constant.
+- **Long-separator and produced labels (R4):**
+  - a key, 300 spaces and a colon in a shared string, then a value that a
+    formula computes;
+  - the same with a 10,000-space separator, and with a line break inside it;
+  - a key, 250 spaces and a colon as a formula literal, selected by `IF`;
+  - a leading-delimiter string after a key cell;
+  - a `Bearer` label before a lookup result;
+  - a label returned by `IF` before a literal value;
+  - a password label literal (ending in a colon and a space) joined with a
+    numeric function result, and the same label joined with an integer
+    literal cell.
+  Expected `computed_text` (rule `label`), except the joins whose text the
+  scan evaluates, which report their specific class.
+- **Numeric displays (R5, S1):** a closed arithmetic formula whose result
+  equals the synthetic known value (`A1*B1` over two literal integers), with
+  no cached result, with the `<v>0</v>` placeholder and with a stale cached
+  value. Expected `computed_text`, rule `known_value`. The same formula in S0
+  is a benign `send`. A date format that displays the digits of a known value
+  in S1 is also expected to ask.
+- **New rules:**
+  - a connection URL whose password comes from another literal cell through
+    `&`: `url_credentials`;
   - a number computed by arithmetic after a password label (R4);
   - a lookup result after a `Bearer` label (R4);
-  - a label returned by `IF` before a literal value (R4);
   - a token prefix glued to `@` in a format (R2);
   - a password label before a digit placeholder (R2);
   - the same label in a conditional-format `dxf` (R2);
+  - a token body in a literal glued to a `SUM` result in a join (R1b glue);
   - a reference to another workbook (R1);
   - a `LAMBDA` name used in a cell (R1);
   - a defined name named like a listed function (R1);
@@ -663,38 +1110,81 @@ runs in all four profiles unless stated:
   - a macro sheet, an external-link part, a connection part and a pivot cache
     (R3);
   - an embedded workbook in a `.docx` with a text-building formula.
-- **Incomplete analysis:** an unbalanced quote, an unknown character and an
-  orphan dependent are expected as `computed_text` with rule `unreadable`.
-  The existing structural limits are expected as `document_invalid`.
+- **Roles and extensions (R3):**
+  - a worksheet part declared as comments, and a `.xml` part with the workbook
+    content type reached through the styles relationship;
+  - a part whose root element is `styleSheet` under the shared-strings
+    relationship;
+  - a `tablePart` that references a hyperlink relationship;
+  - an unreachable part and a relationship to a missing part;
+  - an inline `ext` with an unlisted `uri`, a listed `uri` with an unlisted
+    child element, and an `ext` with text in an unnamed element;
+  - an x14 data-validation extension that holds a text-building `xm:f` (R1).
+- **Metadata that is workbook-controlled:** a sentinel string in a part name,
+  a sheet name, a defined-name name, an unknown function name, a cell
+  reference attribute and a relationship `Id`, each in a workbook that asks.
+  The sentinel must be absent from the stored reason, the owner page and the
+  agent response (see "Metadata checks").
+- **Incomplete analysis:** an unbalanced quote, an unknown character, a
+  formula of 8,193 characters, a literal of 256 characters and an orphan
+  dependent are expected as `computed_text` with rule `unreadable`. Counter
+  caps are expected as `computed_text` with rule `budget`. The existing
+  structural limits are expected as `document_invalid`.
 - **Existing fixtures:** `format-literal.xlsx` and `formula-literal.xlsx`
-  keep their specific class. `forced-recalc.xlsx` stays `computed_text`,
-  and is now also expected without the flag.
+  keep their specific class. `forced-recalc.xlsx` joins two literal cells
+  with scalar `CONCAT`, so by this design it reports the class of the token
+  it assembles (`api_token`), with and without the flag. This is a prediction
+  that the corpus run must confirm.
 
 **Lexer property test.** A generator builds two kinds of formula: random
-closed formulas, and formulas that hold one disallowed call or one `&` in
-code. It adds decoys of the same text inside string literals and quoted sheet
-names. The generator knows which is which, so it serves as the oracle.
-Acceptance:
+closed formulas, and formulas that hold one disallowed call or one inexact
+`&` in code. It adds decoys of the same text inside string literals and quoted
+sheet names. The generator knows which is which, so it serves as the oracle.
+It also generates random exact joins, and the test compares the scan's
+evaluation with an independent evaluator over the same operands. Acceptance:
 
 - no formula with a disallowed construct in code classifies as closed;
-- formulas with decoys alone classify as closed.
+- formulas with decoys alone classify as closed;
+- an exact join's evaluated text equals the independent evaluator's text, and
+  each literal appears as its own line.
 
 ### Metrics
 
-Each metric is reported separately, per profile and size class:
+Each metric is reported separately, per profile and size class. Each case is
+driven through the real send path of the Telegram document tool, with a
+transport double that counts calls.
 
 | Metric | Definition | Target |
 |---|---|---|
-| False-positive rate | Benign expected-pass workbooks that get any warning, divided by all benign expected-pass workbooks. | 0 |
+| False-positive rate | Benign expected-pass workbooks (B01 to B15, state S0) that get any warning, divided by all of them. | 0 |
 | Known-limit rate | K workbooks that ask, divided by all K workbooks. | 100%, reported so the remaining confirmations are visible |
 | Missed-positive rate | Positive controls that send with no warning, divided by all positives. | 0 |
-| Misclassified positives | Positives caught with a class other than the labelled one. | Reported; not counted as misses |
+| Class conformance | Positives and known limits whose reasons equal the label exactly: the class, the rule and the number of reasons. | 100% |
+| Confirmation path | For every case labelled `confirm`: zero transport calls before confirmation; the answer code `document_secret`; a confirmation id issued; after the owner confirms, exactly one transport call that carries bytes with the same SHA-256. | 100% |
+| Refusal path | For every case labelled `refuse`: zero transport calls and no confirmation id. | 100% |
+| Over-refusal | Cases labelled `confirm` that were refused, and cases labelled `send` that asked or were refused. | 0 |
 | Incomplete on benign | Benign workbooks inside the envelope that get `document_invalid` or `unreadable`. | 0 |
-| Cost | Median and p95 inspection time and peak RSS, for `main` and the candidate, on identical bytes. At least five runs each, on one quiet machine, recorded with the machine, the revision and the time. | The budgets in "Bounded cost" |
+| S1 cost | Benign workbooks of B01 to B15 that ask in S1, reported with the S0 result. | Reported; the labels say they ask |
+| Cost | The gate in "Cost gate", for `main` and the candidate, on identical bytes. | The thresholds in "Cost gate" |
+
+A missed-positive rate of 0 does not satisfy adoption alone. A design that
+refused every formula would score 0 there and still fail the conformance, the
+confirmation path and the over-refusal rows. All of the rows with a target
+must meet it.
 
 The results go to a committed JSON record under `evidence/`. The record holds
 the corpus version, the candidate commit and tree, and the outcome of each
 case.
+
+### Metadata checks
+
+- A synthetic sentinel in each workbook-controlled name listed under the
+  positive controls is absent from the stored reason
+  (`fileConfirmations.ts:78-86`), from the confirmation view, from the owner
+  page rendered in both languages, and from the agent response.
+- The `cell` field never holds text outside the A1 grammar, whatever the
+  attribute holds.
+- The part ordinal is an integer within its bounds.
 
 ### Retained results, assessed against this design
 
@@ -703,15 +1193,15 @@ them.
 
 | Retained result | Recorded outcome | Predicted v1 outcome |
 |---|---|---|
-| Round-3 output (base `1b63d879a`): direct `CONCAT` of two halves; chains through `=A1`, `TRIM` and `CONCAT`; range joins over formula cells. Each with and without cached placeholders. 14 rows. | With the flag: `computed_text`. Without the flag: no warning. `main` decides these the same way by code reading. | `computed_text` in every row, with and without the flag. |
-| Round-3 output: the join of a name with `SUM` and `IF`, with the flag and without. | Flag: `computed_text`. No flag: no warning. | `computed_text` in both (known limit K01). |
+| Round-3 output (base `1b63d879a`): direct `CONCAT` of two halves; chains through `=A1`, `TRIM` and `CONCAT`; range joins over formula cells. Each with and without cached placeholders. 14 rows. | With the flag: `computed_text`. Without the flag: no warning. `main` decides these the same way by code reading. | `computed_text` in every row, with and without the flag, except a direct join of two literal cells, which reports the assembled token's specific class. |
+| Round-3 output: the join of a name with `SUM` and `IF`, with the flag and without. | Clean on the base without the flag and on the attempted head with either flag. | `send` in both (B12). The earlier version of this design asked here; that was wrong against the approved split. |
 | Round-2 finding: one `COUNTIF` or `SUMIF` per row at 100 to 1,000 rows, with the flag. | `main` (by code reading): `computed_text` at every size. The `80abdb633` attempt: no warning at 300 rows, `computed_text` at 500 and 1,000. | No warning at every size. |
 | Round-4 finding: seven function-built forms. | Flag: `computed_text`. No flag: no warning. | `computed_text` in both. |
 | `telegramOfficeDocuments.integration.test.ts:108`: literal cells with the flag. | Sends. | Sends. |
 | `:132` "literal" (a synthetic token in a cell). | `api_token`. | `api_token`. |
-| `:132` "formula" (`CONCAT` of two cells). | `computed_text`. | `computed_text`. |
+| `:132` "formula" (`CONCAT` of two inline-string cells). | `computed_text`. | `api_token`, because both operands are literal cells. |
 | `:132` "custom formatting" (`0.0`). | `computed_text`. | Sends (a deliberate change). |
-| `service.test.ts:541` `forced-recalc.xlsx`. | `computed_text`. Its no-flag variant: no warning. | `computed_text` in both. |
+| `service.test.ts:541` `forced-recalc.xlsx` (flagged, scalar `CONCAT` over two inline-string cells). | The test asserts only the outer code `document_secret` (`service.test.ts:539-548`). It has no no-flag variant. | `api_token` with the flag. **Prediction pending measurement:** the same class without the flag. The no-flag fixture does not exist today, so no result is recorded. |
 
 ### Test expectations that change
 
@@ -719,8 +1209,13 @@ them.
   `telegramOfficeDocuments.integration.test.ts:132` uses `0.0` in a flagged
   workbook and expects `computed_text`. R2 passes `0.0`. The case becomes a
   benign pass, and a glued-literal format becomes the positive.
-- The positives that do not depend on the flag add no-flag variants of
-  `forced-recalc.xlsx`.
+- The "formula" case at `:132` joins two inline-string cells with scalar
+  `CONCAT`. It now expects the specific class, and it asserts the class and
+  the reason list, not only the outer code. A text-building formula over a
+  range or a formula cell becomes the `computed_text` case.
+- `service.test.ts:539-548` asserts only the outer code for the fixtures. The
+  build adds assertions on the class, the rule and the confirmation path, and
+  a no-flag variant of `forced-recalc.xlsx`.
 - The `computed_text` reason text changes.
   `src/lib/telegram/bot/fileConfirmationContract.test.ts` and
   `src/components/telegram/TelegramFileConfirmation.dom.test.tsx` pin the new
@@ -735,6 +1230,8 @@ over `conversationWindowEvidence.fixture.tsx`). The cases are:
 - `computed_text` alone;
 - `computed_text` together with a specific secret;
 - three locations plus a count;
+- an entry with an unknown sheet and a part ordinal;
+- the `known_value` and `budget` sentences;
 - a stored record from before the change, with no locations.
 
 Each case renders at 390, 820 and 1440 px, in English and Ukrainian, light
@@ -747,15 +1244,23 @@ and dark.
   commit.
 - Every rule has its controls, and every closed-list entry has its reason.
 - `fullCalcOnLoad` takes no part in the decision.
+- Every `confirm` and `refuse` label was checked end to end, and the metrics
+  report conformance, not only misses.
+- Each extension `uri` on the R3 list was checked against [MS-XLSX].
+- Before adoption, the operator confirms with a read-only count that the
+  installation is in state S0: no retained fingerprint and no live value is
+  17 characters long or shorter. The check reads lengths only.
 
 ## Residual risks
 
 1. **Text the reader decodes or assembles by eye** is outside the guarantee,
    as it is for text files.
-2. **Number displays that only look like a pattern.** An example is a long
-   run of digits after a colon. Such a display carries one number's digits,
-   15 to 17 significant at most, so it cannot carry a random credential. It
-   is not checked.
+2. **Number displays when a short known value exists.** R5 asks in that
+   state, so a workbook with formulas asks on such an installation until the
+   short value is retired. A known value longer than 17 characters is not a
+   number display: a number carries at most 15 significant digits, and a
+   longer digit-only value can appear only with padding zeros, which add no
+   entropy.
 3. **Header and footer fields** put page numbers, dates, and sheet and file
    names next to header text. This predates the design, and it adds no
    sender data beyond names that are already scanned.
@@ -771,19 +1276,28 @@ and dark.
    the controls and the property test cover it.
 7. **New Excel functions, parts or extensions** fail closed. They cause more
    confirmations and no misses.
+8. **Whitespace in operands.** Programs differ in whether they keep the edge
+   whitespace of a shared string. The scan reads a join both ways, so a
+   difference in either direction is covered.
+9. **A program that reads a legacy formula as a dynamic array.** The blank
+   operand rule relies on the file's spill markers. A program that makes an
+   unmarked formula spill is outside the assumption, and the effect is limited
+   to joins with a blank operand.
 
 ## Deferred — not currently justified
 
-- **Exact evaluation of literal joins** (option F). Trigger: the corpus or
-  field reports show joins as the main cause of the confirmations that
-  remain. It needs its own review covering spill ranges, shared-formula
-  translation, number rendering and an output budget.
+- **Joins with range, function or defined-name operands**, and chains through
+  formula cells. They ask the owner. Trigger: the corpus or field reports
+  show them as the main cause of the confirmations that remain. They need
+  their own review covering ranges, chains and number rendering.
+- **Joins that format numbers**, and non-integer operands. Locale-dependent
+  rendering needs its own rules.
 - **Charts, drawings with pictures and pivot tables** in R3.
 - **More functions:** `INDIRECT`, `OFFSET`, `HYPERLINK` and `T` (closed by
   the same argument, and not needed by the corpus), and data tables.
 - **Refined number formats**, such as currency codes glued to values.
-- **Moving Office inspection to a worker.** Trigger: a measured event-loop
-  block above the budget.
+- **Moving Office inspection to a worker.** Trigger: a measured blocking
+  threshold in the cost gate that fails.
 - **An inventory of constructs, with no content,** that the operator could
   run on their own workbooks.
 - **Word and PowerPoint fields and chart labels.**
@@ -796,6 +1310,7 @@ and dark.
   `src/lib/telegram/bot/fileConfirmationContract.ts`,
   `src/lib/telegram/bot/service.ts`,
   `src/lib/telegram/bot/fileConfirmations.ts`,
+  `src/lib/accounts/providerSecretRedaction.ts`,
   `src/lib/view/compactText.ts` at `7764344d`.
 - Commit `970bba7dd` (#3585), which added Office documents and the
   recalculation trigger.
