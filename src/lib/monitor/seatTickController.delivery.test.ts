@@ -926,12 +926,13 @@ test.each([
     const ports = defaultSeatQuotaRecoveryPorts(() => client);
     const continuations: string[] = [];
     ports.send = async request => { continuations.push(String(request.conversationId)); };
-    const production = defaultSeatTickSources().recoverQuota!;
-    expect(production).toBe(recoverSeatQuotaFromTick);
+    // Production wires exactly this function; calling it by name keeps its
+    // ports parameter, which the sources interface does not expose.
+    expect(defaultSeatTickSources().recoverQuota).toBe(recoverSeatQuotaFromTick);
     const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
-    rig.deps.sources!.recoverQuota = (key, rotate) => production(key, async (body, _commands, actor, admission) => {
+    rig.deps.sources!.recoverQuota = (key, rotate) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
       if (++attempts === 1 && (scenario === "rotate" || scenario === "manual")) {
         entered.resolve();
         await release.promise;
