@@ -30,7 +30,7 @@ import { ownerRequestTimeoutText } from "./requestTimeout";
 import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
-import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
+import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
@@ -252,6 +252,7 @@ export async function runClaimedRequest(
 ): Promise<ExternalRelayCompletion | null> {
   const serviceDeadline = relayRequestDeadline(raw);
   const recovery = runtime?.ownerRecovery;
+  const priorHandoffStatus = ownerFailureHandoffStatus(recovery?.ownerTurn);
   // Recovery has a fresh local admission window, but never reopens the service request.
   const deadline = recovery ? relayRequestDeadline(null) : serviceDeadline;
   const claimId = raw && typeof raw === "object" ? (raw as Record<string, unknown>).request_id : null;
@@ -394,7 +395,7 @@ export async function runClaimedRequest(
   const failureHandoffStatus = () => {
     if (!ownerFailureBinding || owner?.entry?.tier !== "owner") return undefined;
     const evidence = ownerHandoffEvidence({ ...ownerFailureBinding, conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
-    return evidence ? evidence.handoffOutcome?.status ?? recovery?.ownerTurn?.handoffOutcome?.status : undefined;
+    return evidence ? evidence.handoffOutcome?.status ?? priorHandoffStatus : undefined;
   };
   let loop: ReturnType<typeof createToolLoop> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -459,7 +460,7 @@ export async function runClaimedRequest(
         recordDiagnostic(cause);
         failureReply = true;
         await changeRunAsync(requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic: cause } }), ownerRelayStoreDeadline());
-        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials);
+        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials, priorHandoffStatus);
         if (answer) { body = { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt }; failureNotice = true; }
       }
       if (request?.delivery === "guest" && body.outcome === "answered") {
@@ -1018,6 +1019,8 @@ export async function runClaimedRequest(
     const ownerTurn = (instruction: OwnerInstruction): NonNullable<RunRecord["ownerTurn"]> => ({
       clientAttemptId: `relay-owner-${requestId}${recovery ? "-retry" : ""}`,
       ...(recovery ? { restartRetries: 1 as const } : {}),
+      ...(!handoffOnly && instruction.entry?.tier === "owner" && priorHandoffStatus === "uncertain"
+        ? { priorHandoffUncertain: true as const } : {}),
       ...(handoffOnly ? { seatHandoff: true as const } : {}),
       ...(handoffOnly && request.delivery === "guest" ? {
         guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false,
@@ -1413,7 +1416,7 @@ export async function runClaimedRequest(
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            priorHandoffStatus: recovery?.ownerTurn?.handoffOutcome?.status,
+            priorHandoffStatus,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,

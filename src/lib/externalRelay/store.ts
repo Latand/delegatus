@@ -133,6 +133,8 @@ export type RunRecord = {
     /** A guest handoff records admission before dispatch. Older turns have no negative proof. */
     guestHandoffAttempted?: boolean;
     handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
+    /** Prior ordinary attempt's uncertainty, retained for reply generation. */
+    priorHandoffUncertain?: true;
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;

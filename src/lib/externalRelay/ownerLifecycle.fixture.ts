@@ -32,9 +32,15 @@ const ports = {
       }
       return { state: "running" as const };
     }
-    if (phase === "fail-handoff") {
+    if (phase === "fail-handoff" || phase === "interrupt-handoff") {
       if (!await recordOwnerRelayHandoffOutcome("conversation_restart_fixture", { status: "uncertain", project: null, code: null }))
         throw new Error("fixture handoff receipt was refused");
+    }
+    if (phase === "interrupt-handoff" || phase === "interrupt-retry") {
+      await fetch(new URL(`/fixture-${phase}`, relay.origin), { method: "POST" });
+      await new Promise<void>(() => {});
+    }
+    if (phase === "fail-handoff") {
       return { state: "failed" as const, failure: { kind: "host-died" as const, detail: "Fixture observation failed" } };
     }
     if (cap) {
@@ -65,7 +71,7 @@ const ports = {
 };
 const keepAlive = setInterval(() => {}, 1000);
 try {
-if (["start", "complete-now", "complete-timeout", "fail-handoff"].includes(phase) || cap) {
+if (["start", "complete-now", "complete-timeout", "fail-handoff", "interrupt-handoff"].includes(phase) || cap) {
   const result = await runClaimedRequest(relay, request, undefined, { leaseWorker, ownerPorts: ports });
   console.log(`fixture-result:${JSON.stringify(result)}`);
 }

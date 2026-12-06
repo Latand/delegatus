@@ -558,7 +558,7 @@ export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerI
 /** Recovery can retain wording from the previous attempt without using its
  * receipt to grant authority on the current attempt. */
 export function ownerFailureHandoffStatus(turn: RunRecord["ownerTurn"]): HandoffStatus | undefined {
-  return turn?.handoffOutcome?.status ?? (turn?.failureReply?.handoffUncertain ? "uncertain" : undefined);
+  return turn?.handoffOutcome?.status ?? (turn?.priorHandoffUncertain || turn?.failureReply?.handoffUncertain ? "uncertain" : undefined);
 }
 
 export interface OwnerRunPorts {

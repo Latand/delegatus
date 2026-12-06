@@ -17,8 +17,8 @@ import { cloneReceipt } from "./clone.fixture";
 const delivery = { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: 12 };
 const flush = () => { jest.advanceTimersByTime(1); return fs.promises.stat(process.cwd()).then(() => {}); };
 
-function setupRelay(): PairedRelay {
-  const relay: PairedRelay = { id: "owner_lifecycle", origin: "http://127.0.0.1:1", api_base: "http://127.0.0.1:1/v1",
+function setupRelay(id = "owner_lifecycle"): PairedRelay {
+  const relay: PairedRelay = { id, origin: "http://127.0.0.1:1", api_base: "http://127.0.0.1:1/v1",
     name: "Fixture", description: "", credential: "fixture", owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
     pairedAt: new Date().toISOString(), paused: false, limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
     targets: [{ id: "target_1", name: "Target", answered_by: "install", fallback: "none", enabled: true, engine: "codex", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 30, ownerTier: true }] };
@@ -607,6 +607,112 @@ test.each([
     const row = readRunLedger().runs.find(row => row.requestId === request.request_id);
     dropRun(request.request_id);
     if (row?.runDir) await fs.promises.rm(row.runDir, { recursive: true, force: true });
+    await peer.close();
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("historical owner timeout stays in the journal when startup recovers a lost lease", async () => {
+  const { reserveRun, readRunLedger, dropRun } = await import("./store");
+  const { elevatedRequesterFor } = await import("./profile");
+  const { requestSchema } = await import("./protocol");
+  const { answerRecorder, readAnswerRecord } = await import("./answers");
+  const epoch = Date.parse("2026-10-24T15:00:00Z");
+  const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/historical-timeout-`);
+  const runDir = await fs.promises.mkdtemp(`${process.env.TMPDIR}/llv-external-relay-`);
+  const relay = setupRelay("historical_timeout");
+  relay.features = [RELAY_SERVICE_STATUS];
+  const request = { ...contextRequest, request_id: "historical_owner_timeout", features: relay.features,
+    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  const context = elevatedRequesterFor(relay, relay.targets[0]!, requestSchema.parse(request), [relay])!.instruction;
+  const answer: ExternalRelayAnswer = { action: "reply", reply_to: "m1",
+    text: "Delegatus ran out of time before the work finished. Check the relay conversation for progress before retrying." };
+  const body: ExternalRelayCompletion = { lease_id: request.lease_id, outcome: "answered", answer, duration_ms: 121_000 };
+  const deliveryRoutes: string[] = [];
+  const peer = await startTestRelay(req => {
+    if (req.url?.endsWith("/complete") || req.url?.endsWith("/send")) deliveryRoutes.push(req.url);
+    return { body: req.url?.endsWith("/send") ? cloneReceipt() : { status: "ok" } };
+  });
+  relay.origin = peer.origin; relay.api_base = `${peer.origin}/api/relay/v1`;
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const settledAt = epoch + 121_000;
+  const clock = spyOn(Date, "now").mockReturnValue(settledAt);
+  try {
+    answerRecorder({ requestId: request.request_id, relayId: relay.id, targetId: request.target_id,
+      targetName: null, claimedAt: request.claimed_at, input: request.input, features: request.features })
+      ?.finish({ outcome: "failure_notice", answer, delivery: "unconfirmed" });
+    expect(reserveRun({ requestId: request.request_id, leaseId: request.lease_id, relayId: relay.id, targetId: request.target_id,
+      ownerPid: 2147483647, ownerIdentity: "gone", childPid: null, childIdentity: null, runDir,
+      startedAt: new Date(epoch).toISOString(), ownerTurn: { clientAttemptId: `relay-owner-${request.request_id}`,
+        rawRequest: request, context: { ...context, serviceLanguage: "uk" }, entry: context.entry, delivery, cancel: "kill", confirmed: true,
+        diagnostic: { source: "hard-cap", message: "Fixture execution cap" }, lateAnswer: { body, files: [] } } }, 1)).toBe("added");
+    for (let sweep = 0; sweep < 2; sweep++) {
+      expect(await deliveryProcess(directory, { relay, request, epoch: settledAt, phase: "finish" })).not.toContain("fixture-launch:");
+    }
+    expect(deliveryRoutes).toEqual([]);
+    expect(readRunLedger().runs.find(row => row.requestId === request.request_id)).toMatchObject({
+      capacityReleased: true, ownerTurn: { lateAnswer: { status: "refused", body } },
+    });
+    expect(readAnswerRecord(relay.id, request.target_id, request.request_id)).toMatchObject({
+      answer, outcome: "failure_notice", delivery: "unconfirmed",
+    });
+  } finally {
+    clock.mockRestore();
+    dropRun(request.request_id);
+    await peer.close();
+    await fs.promises.rm(runDir, { recursive: true, force: true });
+    await fs.promises.rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("twice-interrupted owner handoff preserves uncertainty without inheriting a receipt", async () => {
+  const { readRunLedger, dropRun } = await import("./store");
+  const epoch = Date.parse("2026-10-24T15:00:00Z");
+  const directory = await fs.promises.mkdtemp(`${process.env.TMPDIR}/interrupted-handoff-`);
+  const clockFile = `${directory}/clock`;
+  await fs.promises.writeFile(clockFile, String(epoch));
+  const relay = setupRelay("interrupted_handoff");
+  relay.features = [RELAY_SERVICE_STATUS];
+  expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, new Date(epoch).toISOString())?.locale?.value).toBe("uk");
+  const request = { ...contextRequest, request_id: "twice_interrupted_handoff", features: relay.features,
+    deadline_at: new Date(epoch + 120_000).toISOString(), owner_delivery: delivery, answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  let firstObserved!: () => void, retryObserved!: () => void;
+  const first = new Promise<void>(resolve => { firstObserved = resolve; });
+  const retry = new Promise<void>(resolve => { retryObserved = resolve; });
+  const deliveryRoutes: string[] = [];
+  const peer = await startTestRelay(req => {
+    if (req.url === "/fixture-interrupt-handoff") firstObserved();
+    if (req.url === "/fixture-interrupt-retry") retryObserved();
+    if (req.url?.endsWith("/complete") || req.url?.endsWith("/send")) deliveryRoutes.push(req.url);
+    return { body: req.url?.endsWith("/send") ? cloneReceipt() : { status: "ok" } };
+  });
+  relay.origin = peer.origin; relay.api_base = `${peer.origin}/api/relay/v1`;
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const config = { relay, request, epoch, clockFile, leaseWorker: true };
+  const row = () => readRunLedger().runs.find(row => row.requestId === request.request_id);
+  try {
+    expect(await deliveryProcess(directory, { ...config, phase: "interrupt-handoff" }, first))
+      .toContain(`fixture-launch:relay-owner-${request.request_id}`);
+    expect(row()?.ownerTurn?.handoffOutcome).toMatchObject({ status: "uncertain" });
+    await fs.promises.writeFile(clockFile, String(epoch + 121_000));
+    expect(await deliveryProcess(directory, { ...config, phase: "interrupt-retry" }, retry))
+      .toContain(`fixture-launch:relay-owner-${request.request_id}-retry`);
+    expect(row()?.ownerTurn?.restartRetries).toBe(1);
+    expect(row()?.ownerTurn?.handoffOutcome).toBeUndefined();
+    for (let sweep = 0; sweep < 2; sweep++) {
+      expect(await deliveryProcess(directory, { ...config, phase: "finish" })).not.toContain("fixture-launch:");
+    }
+    expect(row()).toMatchObject({ capacityReleased: true, ownerTurn: { lateAnswer: { status: "refused",
+      body: { outcome: "answered", answer: { action: "reply", reply_to: "m1",
+        text: "Не вдалося підтвердити доставку запиту оркестратору.", service: { code: "handoff_uncertain", language: "uk" } } },
+    } } });
+    expect(deliveryRoutes).toEqual([]);
+  } finally {
+    const runDir = row()?.runDir;
+    dropRun(request.request_id);
+    if (runDir) await fs.promises.rm(runDir, { recursive: true, force: true });
     await peer.close();
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
