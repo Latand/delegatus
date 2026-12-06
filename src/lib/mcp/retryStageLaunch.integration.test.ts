@@ -370,7 +370,7 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
       const guarded = { ...args, expectedStageId: stage.id, expectedAttempt: 2, clientRequestId: "fixture-retry-writer-race" };
       const result = await p.call("pipeline_action", guarded);
       const race = await deliveryRace;
-      expect(race).toMatchObject({ waited: true, delivery: { conversationId: original.conversationId, state: "held" } });
+      expect(race).toMatchObject({ waited: true, delivery: { conversationId: original.conversationId, state: "assigned" } });
       await tickPipelines([], ports);
       const replay = await p.call("pipeline_action", guarded);
       expect({ refused: result.isError, replayRefused: replay.isError, attempts: run(read()).attempts.length, dispatches: spawns.length })
