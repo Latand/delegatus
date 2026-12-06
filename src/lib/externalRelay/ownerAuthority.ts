@@ -12,6 +12,7 @@ import type { ExternalRelayCompletion } from "./protocol";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
 import { bindRequesterEntry, canonicalRelayProject, legacyRequesterId, pairedOwnerTier, requesterEntries } from "./trustedRequesters";
 import { requesterLeaseActive, requesterLeaseUntilAsync } from "./requesterLease";
+import { OWNER_QUOTA_SWITCH_PREFIX, ownerQuotaTargetCurrent } from "./ownerQuota";
 
 function currentRunEntry(run: RunRecord, relay: PairedRelay, relays: readonly PairedRelay[]) {
   const target = relay.targets.find(item => item.id === run.targetId);
@@ -398,9 +399,40 @@ export function ownerRelayOperationAuthorized(operationId: string, conversationI
     const run = ledger.runs.find(row => row.ownerTurn?.continuation?.operationId === operationId
       && row.conversationId === conversationId);
     const continuation = run?.ownerTurn?.continuation;
-    if (continuation?.retryOfOperationId && (!Number.isFinite(Date.parse(continuation.deadlineAt ?? ""))
+    if ((continuation?.retryOfOperationId || continuation?.quota) && (!Number.isFinite(Date.parse(continuation.deadlineAt ?? ""))
       || Date.now() >= Date.parse(continuation.deadlineAt!))) return false;
     return !!run?.ownerTurn && !run.ownerTurn.prototype && !!run.ownerIdentity && procBackend.processIdentity(run.ownerPid) === run.ownerIdentity
-      && ownerRelayAuthorized(run.relayId, run.targetId, run.requestId);
+      && ownerRelayAuthorized(run.relayId, run.targetId, run.requestId)
+      && (!continuation?.quota || quotaRunAuthorized(run, conversationId, true));
   } catch { return false; }
+}
+
+function quotaRunAuthorized(run: RunRecord, conversationId: string, applied: boolean, accountId?: string | null): boolean {
+  const turn = run.ownerTurn;
+  const retry = turn?.continuation?.quota;
+  const store = readAuthorityStore();
+  const relay = store?.relays.find(item => item.id === run.relayId);
+  const target = relay?.targets.find(item => item.id === run.targetId);
+  return !!retry && !!turn && !!store && !!target && run.conversationId === conversationId
+    && effectiveOwnerRunTier(run, store) === "owner" && !guestOwnerTurn(turn) && !turn.seatHandoff
+    && !turn.cancel && !turn.handoffOutcome && !turn.completionAttempt && !turn.lateAnswer && runHoldsConversation(run)
+    && !!run.ownerIdentity && procBackend.processIdentity(run.ownerPid) === run.ownerIdentity
+    && canonicalRelayProject(target.project) === canonicalRelayProject(retry.project)
+    && (target.engine === "codex" || target.engine === "codex-cloud")
+    && (accountId === undefined || accountId === retry.targetAccountId)
+    && Date.now() < Date.parse(turn.continuation?.deadlineAt ?? "")
+    && ownerQuotaTargetCurrent(agentRegistry(), conversationId as ViewerConversationId, retry, applied);
+}
+
+/** Recovered queue effects must retain the owner's exact project and account. */
+export function ownerQuotaSwitchFence(operationId: string, conversationId: string) {
+  return {
+    authorize(accountId?: string | null) {
+      const requestId = operationId.slice(OWNER_QUOTA_SWITCH_PREFIX.length);
+      const run = (JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger).runs
+        .find(row => row.requestId === requestId && row.ownerTurn?.continuation?.quota?.switchId === operationId);
+      if (!run || !quotaRunAuthorized(run, conversationId, false, accountId))
+        throw new Error("Owner quota account switch authority changed");
+    },
+  };
 }

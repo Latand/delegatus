@@ -7049,6 +7049,18 @@ export class AgentRegistry {
       ? this.sqliteStore!.withMutationBatch(write) : write();
   }
 
+  /** Whether a writer on this SQLite path also fences delivery mutations. */
+  deliveryWriterSharesDatabase(databaseFilename: string): boolean {
+    if (this.sqliteMode !== "read" && this.sqliteMode !== "sqlite") return false;
+    try {
+      // SQLite WAL paths follow symlinks. Compare canonical paths so a
+      // hard link with separate WAL and shared-memory files cannot match.
+      return fs.realpathSync(this.sqliteStore!.filename) === fs.realpathSync(databaseFilename);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * {@link deliveryWrite} for a caller that may not wait at all, because it
    * runs inside another synchronous lock (account retirement holds the
