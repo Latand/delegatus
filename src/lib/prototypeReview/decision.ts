@@ -41,7 +41,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { issueReportOperatorProof, issueReportPairedOwner } from "@/lib/issueReports/policy";
-import { operatorOnlySeatQuestions } from "./legatusEligibility";
+import { legatusOperatorOnlyForm } from "./legatusEligibility";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
 import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
@@ -310,7 +310,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         }
         const ownReportForm = issueReportApproval && project === seat.project;
         if (round.nativeAssociation || (isLegatusProject(project) && !ownReportForm) || !round.questions?.length || round.variants.length
-          || operatorOnlySeatQuestions(round, !!issueReportApproval)
+          || legatusOperatorOnlyForm(round, request.conversationId, !!issueReportApproval)
           || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }

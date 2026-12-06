@@ -68,7 +68,9 @@ beforeEach(async () => {
   previousState = process.env.LLV_STATE_DIR;
   previousCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
   process.env.LLV_STATE_DIR = privacyState;
-  setAgentRegistryForTests(new AgentRegistry(path.join(privacyState, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" }));
+  const registry = new AgentRegistry(path.join(privacyState, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  setAgentRegistryForTests(registry);
+  legatusCaller.conversationId = registry.ensureConversation("codex", path.join(privacyState, "report-seat.jsonl"), null).id;
   sandbox = path.join(privacyState, "issue-reports"); fs.mkdirSync(sandbox);
   /* The seat's own capability; the fake Viewer below names the caller itself. */
   process.env[VIEWER_SPAWN_CAPABILITY_ENV] = "a".repeat(43);
@@ -1136,6 +1138,7 @@ test.each(["declined digest", "hints only", "conflict before decision", "conflic
       await h.call(REPORTER, { action: "preview", ...REPORT, privacyJudgment: { ...JUDGMENT, disposition: "operator-review" } });
       await previewed(h);
       expect(readIssueReportPreview(digest, sandbox)?.privacyJudgment?.disposition).toBe("operator-review");
+      expect(pendingSeatAgenda(project, 10).some(item => item.ref === reviewId)).toBe(false);
     }
     if (change === "legacy eviction") {
       await h.decides(reviewId, NO);

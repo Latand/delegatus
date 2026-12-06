@@ -1,5 +1,5 @@
 import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
-import { issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import type { PrototypeQuestion } from "@/lib/prototypeReview/types";
 import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { PrototypeError } from "@/lib/prototypeReview/input";
 import { redactMonitorText } from "./redact";
@@ -13,7 +13,7 @@ import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
-import { readOperatorSettings } from "@/lib/operator/settings";
+import { legatusDecisionsEnabled, readOperatorSettings } from "@/lib/operator/settings";
 
 export interface SeatAgendaEntry {
   seq: number;
@@ -59,12 +59,7 @@ function readableAgenda() {
 
 /** Render submitted text as JSON strings on one physical line. Clip after
  * redaction and count escaped units so quotes cannot inflate the wake. */
-function formPreview(entry: SeatAgendaEntry, recipient: string): string {
-  let target;
-  try { target = legatusFormTarget(recipient, entry.ref, entry.task_id); }
-  catch (error) { if (error instanceof PrototypeError) return ""; throw error; }
-  if (target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
-  const submitted = target.round.questions!;
+function formPreview(submitted: PrototypeQuestion[]): string {
   let shortened = submitted.length > 7;
   const quote = (value: string, limit: number) => {
     const clean = redactMonitorText(value).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
@@ -83,9 +78,21 @@ function formPreview(entry: SeatAgendaEntry, recipient: string): string {
   return `Form content${shortened ? " (shortened; read_prototype_review has the full form)" : ""}: ${questions.join(" | ")}`;
 }
 
+type AgendaFormRef = Pick<SeatAgendaEntry, "ref" | "task_id" | "source_project">;
+
+function waitingAgendaForm(entry: AgendaFormRef, recipient: string) {
+  try {
+    const target = legatusFormTarget(recipient, entry.ref, entry.task_id, "agenda");
+    return target.project === canonicalProject(entry.source_project) ? target : null;
+  } catch (error) {
+    if (error instanceof PrototypeError) return null;
+    throw error;
+  }
+}
+
 export function pendingSeatAgenda(project: string, limit: number, excluded: readonly string[] = [], holdUrgent = false): SeatAgendaEntry[] {
   const db = readableAgenda();
-  if (!db) return [];
+  if (!db || limit <= 0) return [];
   const legatus = isLegatusProject(project);
   if (legatus && project !== localLegatusProject()) return [];
   const keys = agendaTargetKeys(project);
@@ -95,38 +102,43 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   }
   const service = legatus ? project : localLegatusProject();
   const seat = service ? orchestratorSeatFor(service).active : null;
-  if (legatus && !seat?.conversationId) return [];
+  const recipient = seat?.conversationId;
+  if (legatus && !recipient) return [];
   const reachable = legatus && seat ? legatusReachableProjects(seat) : null;
   if (reachable?.length === 0) return [];
   const sender = !legatus && seat?.conversationId && legatusSeatProjectAccess(seat)(project) ? seat.conversationId : "";
-  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
+  const includeForms = legatus && legatusDecisionsEnabled();
+  // An early return from Bun's statement iterator leaves the read transaction
+  // open. Finalize this selection before the shared reader checks delivery.
+  using select = db.prepare<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
     `SELECT * FROM seat_agenda WHERE target = ?1 AND pending = 1 AND id NOT IN (SELECT value FROM json_each(?2))
       AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
-      AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5))) ORDER BY urgent DESC, seq LIMIT ?6`);
+      AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5)))
+      ${includeForms ? "" : "AND kind != 'legatus-question'"} ORDER BY urgent DESC, seq LIMIT ?6`);
   const excludedIds = JSON.stringify(agendaIds(excluded));
   const scope = reachable ? JSON.stringify(reachable) : null;
-  const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
-    .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
-  if (!legatus || !seat?.conversationId) return entries;
-  for (const entry of entries) {
-    if (entry.kind !== "legatus-question" || entry.task_id !== null) continue;
-    // The wake needs the issue_report show reference. Read only the option
-    // of this admitted project's round, never arbitrary form text into a wake.
-    const option = db.query<{ label: string }, [string, string, string]>(`
-      SELECT json_extract(value_json, '$.questions[0].options[0].label') AS label
-      FROM state_rows WHERE collection='seat-decisions' AND row_key=?
-        AND json_extract(value_json, '$.project')=? AND json_extract(value_json, '$.questions[0].id')=?
-    `).get(entry.ref, entry.source_project, ISSUE_REPORT_QUESTION_ID);
-    const digest = issueReportOptionDigest(option?.label);
-    if (digest) entry.reportDigest = digest;
+  if (!legatus || !recipient) {
+    return keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
+      .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
   }
-  const recipient = seat.conversationId;
-  return entries.map(entry => entry.kind === "legatus-question" && !entry.reportDigest ? { ...entry, text: formPreview(entry, recipient) } : entry);
+  const entries: SeatAgendaEntry[] = [];
+  // Stream pending entries in delivery order so a refused form consumes no slot.
+  for (const entry of select.iterate("", excludedIds, sender, holdUrgent ? 0 : 1, scope, -1)) {
+    if (entry.kind === "legatus-question") {
+      const form = waitingAgendaForm(entry, recipient);
+      if (!form) continue;
+      if (form.reportDigest) entry.reportDigest = form.reportDigest;
+      else entry.text = formPreview(form.round.questions!);
+    }
+    entries.push(entry);
+    if (entries.length >= limit) break;
+  }
+  return entries;
 }
 
-const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1
+const agendaRowsById = `SELECT id, target, source_project, kind, sender, ref, task_id FROM seat_agenda WHERE pending = 1
   AND target IN (SELECT value FROM json_each(?)) AND id IN (SELECT value FROM json_each(?))`;
-type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender">;
+type AgendaAuthorityRow = AgendaFormRef & Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender">;
 
 /** Recheck the rows carried by the frozen payload at transport admission. */
 export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[]): boolean {
@@ -141,7 +153,8 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
     const seat = currentLegatusSeat(recipient);
     if (!seat || seat.project !== project) return false;
     const reachable = legatusReachableProjects(seat);
-    return reachable === null || rows.every(row => reachable.includes(row.source_project));
+    return rows.every(row => (reachable === null || reachable.includes(row.source_project))
+      && (row.kind !== "legatus-question" || !!waitingAgendaForm(row, recipient)));
   }
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;
@@ -203,28 +216,30 @@ function legatusFormAgendaGeneration(): string | null {
   const project = setting?.enabled ? localLegatusProject() : null;
   const seat = project ? orchestratorSeatFor(project).active : null;
   return setting?.enabled && seat?.conversationId && seat.state === "active"
-    ? JSON.stringify([setting.changedAt, seat.conversationId, seat.seatEpoch]) : null;
+    ? setting.changedAt : null;
 }
 
-/** Rebuild the waiting-form events on enable and on seat succession. An
- * acknowledgement belongs to the generation whose wake carried the form. */
+/** Rebuild on opt-in. Pending episodes and their acknowledgements belong to
+ * the installation and carry across seat succession. Older markers also
+ * stored the conversation and epoch after the setting timestamp. */
 export async function reconcileLegatusFormAgenda(): Promise<void> {
   const generation = legatusFormAgendaGeneration();
   const db = generation ? readableAgenda() : null;
-  if (!db || !db.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_agenda_reconciliation'").get()) return;
-  const readGeneration = "SELECT generation FROM legatus_agenda_reconciliation WHERE singleton = 1";
+  if (!generation || !db || !db.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_agenda_reconciliation'").get()) return;
+  const readGeneration = "SELECT json_extract(generation, '$[0]') AS generation FROM legatus_agenda_reconciliation WHERE singleton = 1";
   if (db.query<{ generation: string }, []>(readGeneration).get()?.generation === generation) return;
   await seatTickMutation("reconcileLegatusFormAgenda", () => stateTransactionAsync(filename(), "seat-agenda", writer => {
     const current = legatusFormAgendaGeneration();
     if (!current || writer.query<{ generation: string }, []>(readGeneration).get()?.generation === current) return;
-    writer.query(requeueWaitingLegatusFormsSql).run(current);
+    const episode = JSON.stringify([current]);
+    writer.query(requeueWaitingLegatusFormsSql).run(episode);
     writer.query(`UPDATE seat_agenda SET pending = 0
       WHERE target = '' AND kind = 'legatus-question' AND pending = 1
         AND id != 'legatus-question:' || ref || ':' || ?1
         AND EXISTS (SELECT 1 FROM seat_agenda AS current WHERE current.id = 'legatus-question:' || seat_agenda.ref || ':' || ?1)`)
-      .run(current);
+      .run(episode);
     writer.query(`INSERT INTO legatus_agenda_reconciliation(singleton, generation) VALUES (1, ?)
-      ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation`).run(current);
+      ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation`).run(episode);
   }));
 }
 
