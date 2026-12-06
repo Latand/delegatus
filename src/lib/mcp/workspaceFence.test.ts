@@ -33,7 +33,7 @@ import { NextRequest } from "next/server";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { installSpawnCapabilityResolver } from "@/lib/agent/callerClaims";
 import { runAsMcpHttpCaller } from "./callerContext";
-import { viewerMcpBindings, productionDomainDependencies, productionViewerControlDependencies, type ViewerMcpDomainDependencies } from "./bindings";
+import { viewerMcpBindings, productionDomainDependencies, productionViewerControlDependencies, openPinnedTranscript, targetedConversationAtPath, type ViewerMcpDomainDependencies } from "./bindings";
 import { createMcpToolService, createProductionViewerMcpService, FileMcpReceiptStore, MemoryMcpReceiptStore, MCP_TOOL_NAMES, type McpToolArgs, type McpToolService } from "./server";
 import { withWorkspaceMcpFence } from "./workspaceFence";
 import { nativeCallerRefusal } from "@/lib/attention/nativeCaller";
@@ -42,7 +42,6 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { publishPrototype } from "@/lib/prototypeReview/store";
 import { indexTranscriptSources, searchTranscripts } from "@/lib/search/transcriptSearch";
-import { openPinnedTranscript, targetedConversationAtPath } from "./bindings";
 
 const W1 = `w_${"a".repeat(32)}`, W2 = `w_${"b".repeat(32)}`;
 const AT = "2026-10-20T09:00:00.000Z";
@@ -426,9 +425,9 @@ test("member history and search keep accessible Legatus messages and forms besid
   const project = "legatus:fixture";
   const id = "conversation_service";
   placeProject(store, owner, project, W1);
-  const [local, foreign] = await Promise.all([own, other].map((project, index) => publishPrototype({
+  const [local, foreign] = await Promise.all([own, other].map((sourceProject, index) => publishPrototype({
     clientRequestId: `history-form-${index}`, title: "Choose", questions: formQuestions,
-  }, null, { conversationId: id }, project)));
+  }, null, { conversationId: id }, sourceProject)));
   const transcriptPath = path.join(root, `${id}.jsonl`);
   const row = conversation(id, project, false);
   row.generations[0]!.path = transcriptPath;
@@ -436,7 +435,7 @@ test("member history and search keep accessible Legatus messages and forms besid
   const roots = { roots: [["codex-sessions", root]] as ["codex-sessions", string][], pathAllowed: (candidate: string) => candidate === transcriptPath };
   dependencies.pinnedTranscript = pathname => openPinnedTranscript(pathname, roots);
   dependencies.targetedFileEntry = (pathname, options) => targetedConversationAtPath(pathname, options, roots);
-  const header = { type: "session_meta", timestamp: AT, payload: { id: "fixture-thread", cwd: root } };
+  const header = { type: "session_meta", timestamp: AT, payload: { id: "fixture-thread", cwd: path.join(root, "other") } };
   const message = (text: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "user_message", message: text } });
   const wake = [`Seat tick — ${project}.`, "", "Items:",
     `- [agenda] ${foreign!.id} — Form in ${other} — Form content: hiddenorchid choice.`,

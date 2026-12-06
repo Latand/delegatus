@@ -429,7 +429,7 @@ export interface McpToolCallContext {
   /** Trusted read projection; never accepted from serialized tool arguments. */
   redactText?: (text: string) => string;
   /** Resolve the actual history source before reading or clipping its text. */
-  workspaceTranscript?: (path: string) => ((text: string) => string) | undefined;
+  workspaceTranscript?: (path: string) => { project: string; projectText?: (text: string) => string };
   signal?: AbortSignal;
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */

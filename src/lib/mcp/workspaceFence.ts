@@ -301,15 +301,14 @@ export function withWorkspaceMcpFence(
       const forms = new Map<string, { reviewId: string; taskId?: string; project: string | null }>();
       const transcriptOwner = (path: string) => {
         const row = lookup(path);
-        const project = conversationProjectKey(row?.projectOwnership, row?.generations.at(-1)?.launchProfile);
-        return project ? canonicalProject(project) : null;
+        return conversationProjectKey(row?.projectOwnership, row?.generations.at(-1)?.launchProfile);
       };
       const projectTranscript = (path: string) => {
         const owner = transcriptOwner(path);
         if (!owner || !allowed(owner)) denied("transcript-owner");
         transcriptOwners.set(path, owner);
-        if (!isLegatusProject(owner)) return undefined;
-        return (text: string) => legatusHistoryText(text, (reviewId, taskId) => {
+        if (!isLegatusProject(owner)) return { project: owner };
+        const projectText = (text: string) => legatusHistoryText(text, (reviewId, taskId) => {
           const key = JSON.stringify([reviewId, taskId]);
           let form = forms.get(key);
           if (!form) {
@@ -318,6 +317,7 @@ export function withWorkspaceMcpFence(
           }
           return !!form.project && allowed(form.project);
         }, allowed);
+        return { project: owner, projectText };
       };
       const assert = () => {
         assertTranscriptReader();
@@ -398,7 +398,7 @@ export function withWorkspaceMcpFence(
             for (const [index, row] of (answer.items as TranscriptSearchItem[]).entries()) {
               const owner = row.transcriptPath ? transcriptOwner(row.transcriptPath) : null;
               if (!owner || owner !== canonicalProject(row.project) || owner !== canonicalProject(scope.resolved) || !allowed(owner)) continue;
-              const projection = projectTranscript(row.transcriptPath);
+              const { projectText: projection } = projectTranscript(row.transcriptPath);
               if (!projection) searchRows.set(index, {});
               else {
                 const pinned = (dependencies.pinnedTranscript ?? openPinnedTranscript)(row.transcriptPath);

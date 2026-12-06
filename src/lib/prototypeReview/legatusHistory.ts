@@ -21,7 +21,7 @@ export function legatusHistoryText(text: string, permits: (reviewId: string, tas
   // Tool results and quotations outside the agenda carry the full review ID.
   // A record spanning several forms needs proof for each one.
   const withoutAgenda = wake ? visible.split("\n").filter(line => !line.startsWith("- [agenda] pr_")).join("\n") : visible;
-  if ([...withoutAgenda.matchAll(/\bpr_[a-f0-9]{32}\b/g)].some(([id]) => !permits(id))) return "";
+  for (const [id] of withoutAgenda.matchAll(/\bpr_[a-f0-9]{32}\b/g)) if (!permits(id)) return "";
   if (!wake && /Form content(?: \(|:)/.test(text) && !/\bpr_[a-f0-9]{32}\b/.test(text)) return "";
   // Signed media is issued by the live form read, never by a transcript.
   return visible.replace(/\/api\/prototype-reviews\/media\?[^\s"<>\\]+/g, "[form media]");

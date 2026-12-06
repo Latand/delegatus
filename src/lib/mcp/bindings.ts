@@ -3899,13 +3899,14 @@ async function getConversation(
       throw error;
     }
     throwIfCallEnded(context);
+    const workspace = context.workspaceTranscript?.(answer.tail.path);
     return redactPayload({
       conversationId: answer.record.conversationId,
       transcriptPath: answer.tail.path,
-      project: answer.record.project,
+      project: workspace?.project ?? answer.record.project,
       engine: answer.record.engine,
       scanned: false,
-      tail: conversationTailAnswer(answer.tail, args, context.workspaceTranscript?.(answer.tail.path)),
+      tail: conversationTailAnswer(answer.tail, args, workspace?.projectText),
       ...selectedContextEcho(selected.target),
     });
   }
@@ -3935,13 +3936,14 @@ async function getConversation(
     }
   }
   if (!entry || (entry.engine !== "claude" && entry.engine !== "codex")) throw new Error("conversation not found");
-  const projectText = context.workspaceTranscript?.(entry.path);
+  const workspace = context.workspaceTranscript?.(entry.path);
+  const projectText = workspace?.projectText;
   if (pathTailLines !== undefined) {
     if (!targeted?.tail) throw new Error("conversation tail is unavailable");
     return redactPayload({
       conversationId: (conversation?.id ?? entry.conversationId) || null,
       transcriptPath: entry.path,
-      project: entry.project,
+      project: workspace?.project ?? entry.project,
       title: projectText ? "Legatus" : entry.title,
       engine: entry.engine,
       scanned: false,
@@ -3989,7 +3991,7 @@ async function getConversation(
   return redactPayload({
     conversationId: (conversation?.id ?? entry.conversationId ?? requestedId) || null,
     transcriptPath: entry.path,
-    project: entry.project,
+    project: workspace?.project ?? entry.project,
     title: projectText ? "Legatus" : entry.title,
     engine: entry.engine,
     messages: messages.records,
@@ -4097,7 +4099,7 @@ async function conversationMessages(
     });
   }
   try {
-    const projectText = context.workspaceTranscript?.(transcriptPath);
+    const projectText = context.workspaceTranscript?.(transcriptPath).projectText;
     if (!engine) {
       engine = conversationEngineForRoot(pinned.rootName);
       if (!engine) {
