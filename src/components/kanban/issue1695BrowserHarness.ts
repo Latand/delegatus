@@ -5812,6 +5812,9 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * the plural forms the default fixture's 2 and 3 never reach. A third renders,
  * in both languages, the review's rest past its three rows: none of it kept,
  * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
+ * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * while its recovery is lost: the incident section stays drawn and the seat's
+ * word says «unresponsive», never the incident's word above the alarm.
  */
 export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
   only: string[] = []) {
@@ -5822,7 +5825,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean };
   const cases: Case[] = [];
   for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
@@ -5831,10 +5834,12 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
   for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
-  for (const { name, alarm, seat, width, lang, theme, count, beyond } of cases) {
+  for (const lang of ["uk", "en"] as const)
+    cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
+  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident } of cases) {
     if (only.length && !only.some((term) => name.includes(term))) continue;
     const alarmSeat = seat === "project" ? "project" : "legatus";
-    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
       { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
     const fail = (what: string) => failures.push(`${name}: ${what}`);
     try {
@@ -5906,6 +5911,10 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       });
       const reading = await read();
       await page.screenshot({ path: path.join(out, `${name}.png`) });
+      /* The incident and the lost recovery together: both stay drawn on Legatus's screen. */
+      const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
+      if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
+      if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
       const wantsKind = action[alarm];
       const subject = seat === "project" ? "orchestrator" : "legatus";
       if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
@@ -5996,7 +6005,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
       }
       const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
-      readings[name] = { ...reading, click: { kind: wantsKind, ...after } };
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
     } catch (error) {
       fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));

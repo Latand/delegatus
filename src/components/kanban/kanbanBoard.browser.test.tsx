@@ -23473,7 +23473,8 @@ describe("blocked seat recovery alarm on the desktop", () => {
    * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
    * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
    * review's rest past its rows: none kept, one kept beside one gone, and two
-   * kept but not listed. Each frame is read (exact
+   * kept but not listed, and Legatus's screen with an incident open beside its
+   * lost recovery, in uk and en. Each frame is read (exact
    * text, the seat's status word, control labels, whole on the first screen, no
    * text cut or under the button) and the action is clicked: Replace must leave
    * the rotate draft drawn and uncovered on the screen, Review must list exactly
