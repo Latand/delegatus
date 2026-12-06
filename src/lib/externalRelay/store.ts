@@ -130,6 +130,8 @@ export type RunRecord = {
   /** Durable custody survives a lost lease, cutoff, or Viewer restart. */
   ownerTurn?: { rawRequest?: unknown; context?: import("./profile").OwnerInstruction; restartRetries?: 1; restartPending?: true;
     seatHandoff?: true;
+    /** A guest handoff records admission before dispatch. Older turns have no negative proof. */
+    guestHandoffAttempted?: boolean;
     handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
@@ -141,7 +143,7 @@ export type RunRecord = {
       parts?: { payload: import("./cloneSend").CloneSendInput; firstAttemptAt?: number;
         receipt?: Extract<import("./cloneSend").CloneSendResult, { kind: "sent" }> }[];
       status?: "retry" | "pending-delivery-context" | "uncertain" | "retry-expired" | "refused" };
-    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"] }; clientAttemptId: string; prototype?: true;
+    diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"]; quota?: import("./ownerQuota").OwnerQuotaRetry }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
     request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;

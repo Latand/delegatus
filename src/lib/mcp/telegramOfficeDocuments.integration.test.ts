@@ -97,6 +97,105 @@ test.each(formats)("%s reaches sendDocument with its MIME through SDK, tool serv
   expect(Buffer.from(await document.arrayBuffer()).equals(bytes)).toBe(true);
 });
 
+function openpyxlRecalcParts(text?: string): Record<string, string> {
+  const parts = officeParts("xlsx", text);
+  // openpyxl 3.1.5 writes these workbook properties by default.
+  parts["xl/workbook.xml"] = parts["xl/workbook.xml"]!.replace("</workbook>",
+    '<definedNames/><calcPr calcId="124519" fullCalcOnLoad="1"/></workbook>');
+  return parts;
+}
+
+test("openpyxl's default recalculation flag allows one byte-identical upload of literal cells", async () => {
+  const parts = openpyxlRecalcParts();
+  parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"]!.replace("</row>", '<c r="B1"><v>12</v></c></row>');
+  const bytes = officeZip(parts);
+  const name = "ordinary.xlsx", filename = file(name, bytes);
+  const before = transport.callsOf("sendDocument").length;
+  const issued = confirmationSequence;
+  const request = { clientRequestId: "office-openpyxl-literal-cells" };
+  bot.setChat(String(chat.id), "reports", false);
+  try { expect(await send(filename)).toMatchObject({ ok: false, code: "chat_not_allowed" }); }
+  finally { bot.setChat(String(chat.id), "reports", true); }
+  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+  expect(await send(filename, request)).toMatchObject({ ok: true });
+  expect(await send(filename, request)).toMatchObject({ ok: true, replayed: true });
+  const calls = transport.callsOf("sendDocument");
+  expect(calls).toHaveLength(before + 1);
+  expect(calls.at(-1)!.params).toMatchObject({ chat_id: chat.id, message_thread_id: 7 });
+  const upload = calls.at(-1)!.params.document;
+  if (!(upload instanceof File)) throw new Error("Missing uploaded File");
+  expect([upload.name, upload.type]).toEqual([name, formats[0][1]]);
+  expect(Buffer.from(await upload.arrayBuffer()).equals(bytes)).toBe(true);
+  expect(confirmationSequence).toBe(issued);
+});
+
+test.each(["literal", "formula", "custom formatting"] as const)("recalc-enabled XLSX still requires consent with %s content", async kind => {
+  const fixtureToken = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const parts = openpyxlRecalcParts(kind === "literal" ? fixtureToken : undefined);
+  if (kind === "formula") {
+    parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"]!.replace("</row>",
+      `<c r="B1" t="inlineStr"><is><t>${fixtureToken.slice(0, 15)}</t></is></c><c r="C1" t="inlineStr"><is><t>${fixtureToken.slice(15)}</t></is></c><c r="D1"><f>CONCAT(B1,C1)</f><v/></c></row>`);
+  }
+  if (kind === "custom formatting") {
+    parts["xl/styles.xml"] = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0"/></numFmts></styleSheet>';
+  }
+  const before = transport.callsOf("sendDocument").length;
+  const answer = await send(file(`recalc-${kind}.xlsx`, officeZip(parts)));
+  expect(answer).toMatchObject({ ok: false, code: "document_secret" });
+  const id = object(object(answer.details).confirmation).id;
+  if (typeof id !== "string") throw new Error("Missing confirmation id");
+  expect(bot.fileConfirmation(id).reasons).toMatchObject([
+    kind === "literal" ? { code: "document_secret", secretClass: "api_token" }
+      : { code: "document_secret", secretClass: "computed_text", line: 1 },
+  ]);
+  expect(JSON.stringify(answer)).not.toContain(fixtureToken);
+  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+});
+
+test("a dense XLSX sends and still inspects a displayed secret after the ordinary cells", async () => {
+  const rows = Array.from({ length: 1_750 }, (_, index) => {
+    const row = index + 1;
+    const cells = Array.from("ABCDEFGHI", (column, offset) =>
+      `<c r="${column}${row}"><v>${row * 101 + offset * 37}</v></c>`).join("");
+    return `<row r="${row}">${cells}</row>`;
+  }).join("");
+  const workbook = (lastText: string) => {
+    const parts = officeParts("xlsx");
+    parts["xl/worksheets/sheet1.xml"] = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}<row r="1751"><c r="A1751" t="inlineStr"><is>${lastText}</is></c></row></sheetData></worksheet>`;
+    return officeZip(parts);
+  };
+  const before = transport.callsOf("sendDocument").length;
+  const issued = confirmationSequence;
+  const name = "dense.xlsx";
+  const clean = workbook("<t>Sample report</t>");
+  expect(await send(file(name, clean))).toMatchObject({ ok: true });
+  const calls = transport.callsOf("sendDocument");
+  expect(calls).toHaveLength(before + 1);
+  expect(calls.at(-1)!.params).toMatchObject({ chat_id: chat.id, message_thread_id: 7 });
+  const upload = calls.at(-1)!.params.document;
+  if (!(upload instanceof File)) throw new Error("Missing uploaded File");
+  expect([upload.name, upload.type]).toEqual([name, formats[0][1]]);
+  expect(Buffer.from(await upload.arrayBuffer()).equals(clean)).toBe(true);
+  expect(confirmationSequence).toBe(issued);
+
+  const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const split = `<r><t>${secret.slice(0, 10)}</t></r><rPh sb="0" eb="1"><t>.</t></rPh><r><t>${secret.slice(10)}</t></r>`;
+  expect(await send(file("dense-with-secret.xlsx", workbook(split)))).toMatchObject({
+    ok: false, code: "document_secret", details: { confirmation: { id: expect.any(String) } },
+  });
+  expect(transport.callsOf("sendDocument")).toHaveLength(before + 1);
+});
+
+test("XLSX with too many conditional display pieces still refuses before transport", async () => {
+  const parts = officeParts("xlsx");
+  parts["xl/worksheets/sheet1.xml"] = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="urn:fixture:extension" mc:Ignorable="x"><sheetData/>${"<x:note>Sample</x:note>".repeat(30_001)}</worksheet>`;
+  const before = transport.callsOf("sendDocument").length;
+  const answer = await send(file("too-many-display-pieces.xlsx", officeZip(parts)));
+  expect(answer).toMatchObject({ ok: false, code: "document_invalid" });
+  expect(object(answer.details)).not.toHaveProperty("confirmation");
+  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+});
+
 test.each(formats)("%s retains size, roots, destination opt-in and filename guards", async kind => {
   const before = transport.callsOf("sendDocument").length;
   const normal = file(`guard.${kind}`, content(kind));

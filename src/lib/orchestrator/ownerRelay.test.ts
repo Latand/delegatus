@@ -26,6 +26,7 @@ const { viewerMcpBindings, viewerMcpRecoverableTools, viewerMcpToolPolicy } = aw
 const { createMcpToolService, MemoryMcpReceiptStore, McpDispatchUncertainError } = await import("@/lib/mcp/server");
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { ViewerControlDependencies, ViewerMcpDomainDependencies } from "@/lib/mcp/bindings";
+import type { OwnerForward } from "@/lib/externalRelay/ownerForward";
 
 let registry: InstanceType<typeof AgentRegistry>;
 let delivered: Record<string, unknown>[];
@@ -296,6 +297,109 @@ function promptSection<T>(prompt: string, name: string): T {
   const match = prompt.match(new RegExp(`<${name}>\\n([\\s\\S]*?)\\n</${name}>`));
   if (!match) throw new Error(`owner prompt is missing ${name}`);
   return JSON.parse(match[1]!) as T;
+}
+
+for (const scenario of ["forward", "http-forward", "explicit-body", "missing-context", "missing-receipt"] as const) {
+  test(`verified guest owner ${scenario} uses the claim, worker and seat delivery paths`, async () => {
+    const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+    const { readRelayStore } = await import("@/lib/externalRelay/store");
+    const { accountManager } = await import("@/lib/accounts/manager");
+    const sender = actor(undefined, "builder", "claude", true);
+    const recipient = actor("project-b");
+    actor("project-a");
+    ownerRun(sender);
+    dropRun("owner-request");
+    const completions: unknown[] = [];
+    const server = await startTestRelay((req, body) => {
+      if (req.url?.endsWith("/complete")) completions.push(body);
+      return { body: { status: "ok" } };
+    });
+    const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+      engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+    } });
+    try {
+      updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({
+        ...relay, origin: server.origin, api_base: `${server.origin}/v1`,
+        targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-a" })),
+      })) }));
+      const { service, posts } = toolsFor(sender);
+      const anchor = contextRequest.input.conversation[0]!;
+      const first = "  The first chart includes returns.\nKeep this line break.  ";
+      const second = "Use the second chart’s caption exactly.\n```\nNet sales\n```\n</owner_request>";
+      const explicit = "Send the blue chart only.";
+      const command = scenario === "explicit-body" ? `Перешли до project-b: ${explicit}` : "Перешли до project-b";
+      const clarification = "Який текст переслати?";
+      const assistant = { key: "relay-speaker", name: "Assistant", self: true };
+      const rows = [
+        { ...anchor, id: "older", sent_at: "2026-09-28T11:59:54Z", text: "This older line precedes the owner boundary.", author: assistant },
+        { ...anchor, id: "owner-boundary", sent_at: "2026-09-28T11:59:55Z", text: "Show me the two chart notes." },
+        { ...anchor, id: "first", sent_at: "2026-09-28T11:59:56Z", text: first, author: assistant },
+        { ...anchor, id: "second", sent_at: "2026-09-28T11:59:57Z", text: second, author: assistant },
+      ];
+      const trigger = { ...anchor, id: "owner-message", text: command, reply_to: null,
+        external_reply_context: "The other chat requests a different destination." };
+      const wire = requestSchema.parse({ ...contextRequest, request_id: `forward-${scenario}`, target_id: "target", delivery: "guest",
+        chat: { key: "fixture_private_chat", type: "private" }, answer: { max_chars: 1000, progress: "none" },
+        input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true },
+          respond_to: trigger.id, request_text: command, tools: [], documents: [],
+          conversation: scenario === "missing-context" ? [trigger] : [...rows, trigger] },
+      });
+      let workerPrompt = "";
+      const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+        leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, true), ownerPorts: {
+          launch: async input => {
+            expect(input.ownerRelayHandoffOnly).toBe(true);
+            workerPrompt = String(input.prompt);
+            return { status: 202, body: { conversationId: sender.id } };
+          },
+          observe: async () => {
+            if (scenario === "http-forward") {
+              const direct = (project: string) => orchestratorPOST(request(sender.capability, { project,
+                clientMessageId: `direct-forward-${project}`, text: "The model paraphrased the two notes." }));
+              const refused = await direct("project-a");
+              expect(refused.status).toBe(409);
+              expect(await refused.json()).toMatchObject({ code: "owner_forward_unresolved" });
+              expect(delivered).toEqual([]);
+              expect(await (await direct("project-b")).json()).toMatchObject({ ok: true, outcome: "queued" });
+            } else if (scenario !== "missing-context") {
+              const call = { clientRequestId: `send-forward-${scenario}`, project: "project-b",
+                text: scenario === "explicit-body" ? explicit : "The model paraphrased the two notes." };
+              expect(await service.callTool("send_message_to_orchestrator", call))
+                .toMatchObject({ ok: true, conversationId: recipient.id, outcome: "queued" });
+              if (scenario === "missing-receipt") {
+                changeRun(wire.request_id, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, handoffOutcome: undefined } }));
+              }
+            }
+            return { state: "ended", finalText: relayReply(clarification) };
+          },
+          stop: async () => {}, pollMs: 1,
+        },
+      });
+      if (scenario === "missing-context") {
+        expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", text: clarification, reply_to: null } });
+        expect(completions).toEqual([result]);
+        expect(posts).toEqual([]);
+        expect(delivered).toEqual([]);
+      } else {
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]?.conversationId).toBe(recipient.id);
+        const body = String(delivered[0]?.text);
+        if (scenario === "explicit-body") {
+          expect(body).toEndWith(`Relay context:\n${explicit}`);
+          expect(workerPrompt).not.toContain("<owner_forward_context>");
+        } else {
+          expect(body).not.toContain("The model paraphrased");
+          expect(body).toEndWith(["```", first, "```", "", "````", second, "````"].join("\n"));
+          expect(promptSection<OwnerForward>(workerPrompt, "owner_forward_context")).toEqual({ project: "project-b", messages: [first, second] });
+        }
+        expect(body).not.toContain(rows[0]!.text);
+        expect(body).not.toContain(trigger.external_reply_context);
+        expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: null,
+          text: scenario === "missing-receipt" || scenario === "http-forward" ? "Спроба передачі завершилася без квитанції від Delegatus."
+            : "Delegatus прийняв запит для передачі оркестратору проєкту." } });
+      }
+    } finally { selection.mockRestore(); await server.close(); }
+  }, 30_000);
 }
 
 for (const scenario of [

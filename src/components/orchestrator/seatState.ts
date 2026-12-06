@@ -557,6 +557,17 @@ export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
 };
 
 /**
+ * Whether Legatus's open incident takes its seat's state word. It replaces a
+ * word that says the seat is well (working, waiting, finished, opening); a seat
+ * that is itself silent, gone or waiting on the operator keeps its own word,
+ * and the incident's section says the incident either way.
+ */
+export function seatIncidentShows(state: OrchestratorPanelState, incident: boolean | undefined): boolean {
+  if (!incident || state.kind !== "live") return false;
+  return !["needs-you", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
+}
+
+/**
  * Why a seat the server calls LIVE has still not reached this panel, once the
  * wait has run past {@link SEAT_BIND_TIMEOUT_MS} (issue #1182).
  *

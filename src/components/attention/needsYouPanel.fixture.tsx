@@ -497,8 +497,8 @@ if (FORMS !== null) {
    The Legatus screen over the same board: its seat (none before it is
    started, nor in `member`, a workspace member's read), its own forms beside the projects' (`scenario=forms&forms=N` adds
    theirs), every orchestrator on this machine and on two linked ones, and the
-   machine's load (above the 75–85 % band in `incident`, whose incident line
-   itself comes with slice 12a). Every route below answers only in this mode, so the other
+   machine's load (above the 75–85 % band in `incident`, which also carries one
+   open incident with the form that blocks it). Every route below answers only in this mode, so the other
    frames of this fixture stay as they were. */
 const LEGATUS_STATE = params.get("legatus");
 const LEGATUS_KEY = "legatus:fixture-install";
@@ -578,6 +578,12 @@ function legatusRead() {
   /* The owner's read carries Legatus's own recovery alarm, as `/api/legatus` does. */
   const recoveryAlarm = legatusSeat && LEGATUS_STATE !== "member" ? recoveryAlarmFor(LEGATUS_KEY, idOf(legatusSeat), LEGATUS_ROTATED ? 2 : 1) : null;
   return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+    ...(LEGATUS_STATE === "incident" ? { incident: {
+      since: iso(34 * MIN),
+      what: say("Пам’ять Viewer на робочому сервері росте на 1,2 ГБ за годину після релізу 1.42.0.", "Viewer memory on the work server grows 1.2 GB an hour since release 1.42.0."),
+      doing: say("відклав два нові лейни на цьому сервері й чекає вашої відповіді про відкат.", "holds two new lanes on that server and waits for your answer about the rollback."),
+      form: { reviewId: "pr_legatus_1", title: say("Відкотити реліз на 1.41.3?", "Roll the release back to 1.41.3?") },
+    } } : {}),
     orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
@@ -857,6 +863,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (LEGATUS_STATE === "member") return json({ error: "only the owner reviews a seat's messages" }, 403);
     const review = unconfirmedFor(url.searchParams.get("project") ?? D);
     return review ? json(review) : json({ error: "no unconfirmed messages are recorded for this seat" }, 404);
+  }
+  /* Legatus's own seat as the status read answers it: what its settings name. */
+  if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {
+    return json({ project: LEGATUS_KEY, designated: true, conversationId: idOf(legatusSeat), predecessorConversationId: null, engine: "codex", model: "gpt-6.2-sol", effort: "low", accountId: "main", cwd: null,
+      context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {

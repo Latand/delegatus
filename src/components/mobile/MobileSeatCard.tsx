@@ -29,6 +29,7 @@ import {
   seatBadgeOf,
   seatRecoveryLost,
   seatBindPending,
+  seatIncidentShows,
   seatRequestSettled,
   vacatedSeatReplacement,
   type SeatBadge as SeatBadgeKind,
@@ -78,7 +79,9 @@ export interface LegatusCardSlots {
   facts: ReactNode;
   /** «Needs you N» as the card's action, on the left edge. */
   action: ReactNode;
-  /** The section under them: the incident when one exists, the load, the autonomy disclosure. */
+  /** The open incident's own section under the action; the card's state word and dot say it too. */
+  incident?: ReactNode;
+  /** The section under them: the load, the autonomy disclosure. */
   section: ReactNode;
 }
 
@@ -545,7 +548,9 @@ export function MobileSeatCard({
      since …» contradicted the alarm under it. */
   const lostWord = !legatusWord && state.kind === "live" && seatRecoveryLost(state.recoveryAlarm) ? "unresponsive" as const : null;
   const word = legatusWord ?? lostWord;
-  const badge = word
+  const badge = seatIncidentShows(state, Boolean(legatus?.incident))
+    ? { tone: "danger" as const, text: t("legatus.incident.word") }
+    : word
     ? { tone: SEAT_WORD_TONE[word], text: t(SEAT_BADGE_WORD[word]) }
     : seatBadgeReading(t, view, file, clock, decisionWaiting);
   /* What the seat is doing this minute, in its own words (README §10 P2-3):
@@ -710,11 +715,12 @@ export function MobileSeatCard({
           onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
-          the facts, the card's one action, then the section. */}
+          the facts, the card's one action, the incident when one is open, then the section. */}
       {legatus && view.shape !== "invitation" ? (
         <div data-mobile2-legatus-body="" className="flex basis-full flex-col gap-2 pb-1.5 pl-0.5 pr-2">
           {legatus.facts}
           {legatus.action}
+          {legatus.incident}
           {legatus.section}
         </div>
       ) : null}

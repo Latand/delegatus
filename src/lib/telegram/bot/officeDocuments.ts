@@ -339,24 +339,43 @@ function rejectWordImports(members: Array<[string, Buffer, string]>): void {
   }
 }
 
+const LITERAL_SPREADSHEET_PARTS = new Set([
+  "[Content_Types].xml", "_rels/.rels",
+  "docProps/app.xml", "docProps/core.xml",
+  "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/sharedStrings.xml", "xl/styles.xml",
+]);
+const NUMBERED_SPREADSHEET_PART = /^xl\/(?:worksheets\/sheet|theme\/theme)[0-9]+\.xml$/;
+const SHEET_COMPUTATION_TAGS = new Set(["f", "definedName", "formula", "formula1", "formula2", "numFmt", "extLst"]);
+
 /** Inspect a package with {@link inspectOfficeZip} and hand every member, with
  * the text {@link officeXmlText} reads from it, to `visit`. Text is read once
  * the whole package has been checked, so the Word styles of each package
  * (the file itself or an embedded one) apply to all of its parts. */
-export function inspectOfficePackage(bytes: Buffer, maxBytes: number, visit: (name: string, bytes: Buffer, text: string | null, requiresConsent: boolean) => void): Set<string> {
+export function inspectOfficePackage(bytes: Buffer, maxBytes: number, visit: (name: string, bytes: Buffer, text: string | null, fullCalcOnLoad: boolean) => void): { names: Set<string>; requiresConsent: boolean } {
   const members: Array<[string, Buffer, string]> = [];
   const names = inspectOfficeZip(bytes, maxBytes, (name, content, prefix) => { members.push([name, content, prefix]); });
   rejectWordImports(members);
   const styles = new Map<string, WordStyles | undefined>();
+  let workbookFullCalcOnLoad = false, otherFullCalcOnLoad = false;
+  let literalSpreadsheet = true;
   for (const [name, content, prefix] of members) {
     if (!styles.has(prefix)) {
       const own = members.filter(member => member[2] === prefix).map(([member, data]) => [member.slice(prefix.length).toLowerCase(), data] as const);
       styles.set(prefix, packageWordStyles(new Map(own)));
     }
     const inspection = officeXmlTextInspection(name, content, styles.get(prefix));
-    visit(name, content, inspection.text, inspection.requiresConsent);
+    if (inspection.fullCalcOnLoad) {
+      if (name === "xl/workbook.xml") workbookFullCalcOnLoad = true;
+      else otherFullCalcOnLoad = true;
+    }
+    // Writers such as openpyxl set fullCalcOnLoad even on literal-cell books.
+    // Waive that warning only for a basic workbook whose every part has been
+    // inspected, including worksheets that follow workbook.xml in the ZIP.
+    literalSpreadsheet &&= !inspection.calculatedContent
+      && (LITERAL_SPREADSHEET_PARTS.has(name) || NUMBERED_SPREADSHEET_PART.test(name));
+    visit(name, content, inspection.text, inspection.fullCalcOnLoad);
   }
-  return names;
+  return { names, requiresConsent: otherFullCalcOnLoad || (workbookFullCalcOnLoad && !literalSpreadsheet) };
 }
 
 /* The displayed reading. Word, Excel and PowerPoint lay out only part of the
@@ -383,13 +402,33 @@ type View = "final" | "original" | "web";
 /** Distinct namespaces a part may make a consumer choose between; 2^6 readings at most. */
 const MAX_ALTERNATIVE_NAMESPACES = 6;
 const MAX_DISPLAY_PIECES = 30_000;
+const SHEET_TEXT_BATCH = 256;
 
 function displayedText(styles: WordStyles | undefined) {
   const frames: Frame[] = [{ kind: undefined, needs: [], own: [], story: 0, runs: [], flags: 0, ignorable: new Set(), process: new Set() }];
   const pieces: Piece[] = [];
-  const addPiece = (piece: Piece) => {
+  const sheetText: string[] = [];
+  const storePiece = (piece: Piece) => {
     if (pieces.length >= MAX_DISPLAY_PIECES) throw new Error("Office XML has too many text pieces to inspect within the synchronous work bound");
     pieces.push(piece);
+  };
+  const flushSheetText = () => {
+    if (sheetText.length === 0) return;
+    storePiece({ text: sheetText.join(""), needs: [], story: 0, runs: [], flags: 0 });
+    sheetText.length = 0;
+  };
+  const addPiece = (text: string, frame: Frame, mark?: WordParagraph) => {
+    // Consecutive worksheet text and cell boundaries in the main story
+    // participate in every reading together. Keep the replay budget on
+    // pieces, with a bounded batch for this unconditional text.
+    if (frame.tag && SHEET.has(frame.tag.uri) && frame.story === 0
+      && frame.own.length === 0 && frame.runs.length === 0 && frame.flags === 0 && !mark) {
+      sheetText.push(text);
+      if (sheetText.length === SHEET_TEXT_BATCH) flushSheetText();
+      return;
+    }
+    flushSheetText();
+    storePiece({ text, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags, mark });
   };
   let stories = 0;
 
@@ -480,19 +519,19 @@ function displayedText(styles: WordStyles | undefined) {
       // straight into a run, a paragraph or an alternative container are not shown.
       if (!text || frame.alternate || (tag && ((WORD.has(tag.uri) && !WORD_TEXT.has(tag.local))
         || ((DRAWING.has(tag.uri) || MATH.has(tag.uri)) && tag.local !== "t") || (SHEET.has(tag.uri) && SHEET_RUN_CONTAINERS.has(tag.local))))) return;
-      addPiece({ text, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags });
+      addPiece(text, frame);
     },
     close(tag: SaxesTagNS) {
       const frame = frames.pop()!;
       const parent = frames.at(-1)?.tag;
       const boundary = SHEET.has(tag.uri) && (tag.local === "phoneticPr" || tag.local === "rPh") ? "" : officeBoundary(tag, parent).text;
       if (boundary) {
-        addPiece({ text: boundary, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags,
-          ...(frame.kind === "p" ? { mark: frame.paragraph } : {}) });
+        addPiece(boundary, frame, frame.kind === "p" ? frame.paragraph : undefined);
       }
     },
     /** Every distinct story of every reading, within `limit` characters. */
     readings(limit: number): string[] {
+      flushSheetText();
       const alternates = new Set<Alternate>(), namespaces = new Set<string>(), views = new Set<View>(["final"]);
       for (const piece of pieces) {
         for (const need of piece.needs) {
@@ -555,8 +594,12 @@ function displayedText(styles: WordStyles | undefined) {
  * display cannot split a token it does. Those trim only a leaf that does not
  * itself preserve its spaces. Fatal decoding and parsing apply to XML parts
  * even after a secret is found. */
-function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyles): { text: string | null; requiresConsent: boolean } {
-  if (!/\.(?:xml|rels|vml|svg)$/i.test(name) && !startsWithXml(bytes, xmlEncoding(bytes))) return { text: null, requiresConsent: false };
+function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyles): {
+  text: string | null; fullCalcOnLoad: boolean; calculatedContent: boolean;
+} {
+  if (!/\.(?:xml|rels|vml|svg)$/i.test(name) && !startsWithXml(bytes, xmlEncoding(bytes))) {
+    return { text: null, fullCalcOnLoad: false, calculatedContent: false };
+  }
   const pieces: string[] = [];
   const compact: string[] = [];
   const separated: string[] = [];
@@ -564,7 +607,7 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
   const formulaLiterals: string[] = [];
   let formulaDepth = 0;
   let formulaText = "";
-  let requiresConsent = false;
+  let fullCalcOnLoad = false, calculatedContent = false;
   const open: SaxesTagNS[] = [];
   const hasChild: boolean[] = [];
   const preserve: boolean[] = [];
@@ -599,9 +642,13 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
       preserve.push(preserved);
       ownPreserve.push(own);
       shown.open(tag, resolve);
-      if (SHEET.has(tag.uri) && tag.local === "calcPr"
-        && /^(?:1|true|on)$/i.test(plainValue(tag, "fullCalcOnLoad") ?? "")) requiresConsent = true;
-      if (SHEET.has(tag.uri) && tag.local === "f") { formulaDepth++; formulaText = ""; }
+      if (SHEET.has(tag.uri)) {
+        if (tag.local === "calcPr" && /^(?:1|true|on)$/i.test(plainValue(tag, "fullCalcOnLoad") ?? "")) fullCalcOnLoad = true;
+        if (tag.local === "f") { formulaDepth++; formulaText = ""; }
+        calculatedContent ||= SHEET_COMPUTATION_TAGS.has(tag.local);
+      }
+      calculatedContent ||= (tag.uri === COMPATIBILITY && tag.local === "AlternateContent")
+        || (tag.local === "Relationship" && plainValue(tag, "TargetMode")?.toLowerCase() === "external");
       if (tag.local === "numFmt") {
         const format = Object.values(tag.attributes).find(value => value.uri === "" && value.local === "formatCode")?.value;
         if (format) {
@@ -634,7 +681,10 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
     },
   });
   // Attribute values are separate from the displayed text and from each other.
-  return { text: [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n"), requiresConsent };
+  return {
+    text: [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n"),
+    fullCalcOnLoad, calculatedContent,
+  };
 }
 
 export function officeXmlText(name: string, bytes: Buffer, styles?: WordStyles): string | null {
