@@ -519,6 +519,7 @@ const registryRowIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_state_page ON registry_rows(collection,json_extract(value_json,'$.state'),row_key)",
   "CREATE INDEX IF NOT EXISTS registry_migration_page ON registry_rows(collection,json_extract(value_json,'$.migration.phase'),row_key)",
   "CREATE INDEX IF NOT EXISTS registry_delivery_claim ON registry_rows(json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.state'),json_extract(value_json,'$.generationId'),json_extract(value_json,'$.admissionSeq'),json_extract(value_json,'$.createdAt'),json_extract(value_json,'$.id'),row_key) WHERE collection='heldDeliveries'",
+  "CREATE INDEX IF NOT EXISTS registry_delivery_runtime ON registry_rows(json_extract(value_json,'$.runtimeConversationId'),json_extract(value_json,'$.state'),row_key) WHERE collection='heldDeliveries'",
   "CREATE INDEX IF NOT EXISTS registry_receipt_claim_owner ON registry_rows(collection,json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.engine'),json_extract(value_json,'$.state'),row_order)",
   "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_origin ON registry_rows(json_extract(value_json,'$.conversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
   "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_runtime ON registry_rows(json_extract(value_json,'$.runtimeConversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
@@ -1530,6 +1531,8 @@ export interface SqliteRegistryStoreOptions {
       no file-mode changes. A preview uses it to see the registry without
       performing any of a writer's startup work. */
   readOnly?: boolean;
+  /** One-shot checkout maintenance on an already initialized registry. */
+  existingWriter?: boolean;
   /** The serving session route opens under async admission and prepares its
       first cold-key projection cooperatively before reading. */
   deferColdKeyInitialization?: boolean;
@@ -1978,12 +1981,19 @@ export class SqliteAgentRegistryStore {
     this.onRowPayloadParse = options.onRowPayloadParse;
     this.onRevisionQuery = options.onRevisionQuery;
     this.mcpGrantPolicy = options.mcpGrantPolicy;
-    if (options.readOnly) {
+    if (options.readOnly || options.existingWriter) {
       /* Bound to the file at its name like the writer below, so a preview
          held across a fallback restore reads the registry that now carries it. */
       this.db = openCurrentDatabase(filename, () => {
-        const db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "registry");
+        const db = observeSqlite(new Database(filename, options.existingWriter
+          ? { readwrite: true, create: false, strict: true }
+          : { readonly: true, strict: true }), "registry");
         db.exec("PRAGMA busy_timeout = 0");
+        if (options.existingWriter) {
+          db.exec("PRAGMA synchronous = FULL");
+          db.exec("PRAGMA foreign_keys = ON");
+          return observeRegistryWriter(db, filename);
+        }
         applySqliteMemoryMap(db);
         return db;
       }, { reopened: (db, previous) => this.onDatabaseReopened(db, previous) });
@@ -5406,6 +5416,77 @@ export class SqliteAgentRegistryStore {
       FROM registry_rows${index} WHERE ${launchSetupRows}
       AND row_key>? ORDER BY row_key LIMIT ?`)
       .all(selection.after, selection.limit).map(row => row.row_key);
+  }
+
+  /** Exact persisted bytes for an approval or a backup comparison. */
+  resumeSetupRow(launchId: string): string | null {
+    return this.db.query<{ value_json: string }, [string]>(
+      `SELECT value_json FROM ${this.recordsSource} WHERE collection='receipts' AND row_key=?`,
+    ).get(launchId)?.value_json ?? null;
+  }
+
+  /** Uses the same admitted writer and update triggers as the serving registry.
+   *  Housekeeping and unrelated projections belong to the serving writer.
+   */
+  settleAttestedResumeSetup<T>(
+    launchId: string,
+    decide: (current: string | null, revision: number) => { result: T; replacement?: string },
+  ): T {
+    if (!this.options.existingWriter || this.options.readOnly || !this.changesReady)
+      throw new Error("initialized maintenance writer required");
+    const written = this.tryWriter(() => {
+      const revision = Number(this.meta("revision"));
+      if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER)
+        throw new Error("registry revision unavailable");
+      const current = this.resumeSetupRow(launchId);
+      const { result, replacement } = decide(current, revision);
+      if (replacement === undefined) return result;
+      const hot = this.db.query<{ value_json: string }, [string]>(
+        "SELECT value_json FROM registry_rows WHERE collection='receipts' AND row_key=?",
+      ).get(launchId);
+      if (!hot || hot.value_json !== current) throw new Error("expected an active registry receipt");
+      this.upsertRow("receipts", launchId, replacement);
+      this.setMeta("revision", String(revision + 1));
+      this.db.exec("COMMIT");
+      this.writerHeld = false;
+      return result;
+    });
+    if (!written.acquired) throw new Error("agent registry writer busy");
+    return written.value;
+  }
+
+  /** Launch-bound and conversation-bound work must already be terminal. A
+   *  resume receipt can be the durable owner of accepted input even when that
+   *  input was admitted under another operation id or a historical alias. */
+  resumeSetupHasActiveDelivery(launchId: string, conversationId: string): boolean {
+    return !!this.db.query(`WITH RECURSIVE conversation_ids(id) AS (
+        SELECT ?1
+        UNION
+        SELECT a.row_key FROM registry_rows AS a JOIN conversation_ids AS c
+          ON json_extract(a.value_json,'$')=c.id WHERE a.collection='conversationAliases'
+        UNION
+        SELECT json_extract(a.value_json,'$') FROM registry_rows AS a JOIN conversation_ids AS c
+          ON a.row_key=c.id WHERE a.collection='conversationAliases'
+      )
+      SELECT 1 FROM registry_liveness_entries AS e CROSS JOIN registry_rows AS r
+        ON r.collection='entries' AND r.row_key=e.row_key
+      WHERE json_extract(r.value_json,'$.structuredHostOperationId')=?2
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?3
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries'
+        AND json_extract(value_json,'$.command.operationId')=?4
+        AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?4
+        AND COALESCE(json_extract(value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS d WHERE d.collection='heldDeliveries'
+        AND (json_extract(d.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(d.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(d.value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS o WHERE o.collection='deliveryOperationOwners'
+        AND (json_extract(o.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(o.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(o.value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      LIMIT 1`).get(conversationId, launchId, `spawn_${launchId}`, `spawn_message_${launchId}`);
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
