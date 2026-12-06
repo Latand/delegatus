@@ -109,7 +109,30 @@ test("attach-link partial flag sets, preserves, clears and reports changes", () 
   expect(edit(added.links)).toMatchObject({ changed: false, links: [{ part: true }] });
   const cleared = edit(added.links, false); expect(cleared).toMatchObject({ changed: true });
   if (!cleared.ok) throw new Error("Clear refused");
-  expect(cleared.links[0]).not.toHaveProperty("part");
+  expect(cleared.links[0]?.part).toBe(false);
+  expect(edit([link()], false)).toMatchObject({ changed: true, links: [{ part: false }] });
+  expect(edit([], false)).toMatchObject({ changed: true, links: [{ part: false }] });
+  expect(edit(cleared.links)).toMatchObject({ changed: false, links: [{ part: false }] });
+});
+test("a successor's change to partial during credential acquisition prevents closure", async () => {
+  const f = fixture();
+  const p = f.lanes[0]!;
+  p.delivery!.epoch = 2;
+  p.workLinks = [{ ...link(), part: false }];
+  const write = f.ports.write;
+  f.ports.write = async (args, repository, before) => {
+    await Promise.resolve();
+    p.workLinks![0]!.part = true;
+    return write(args, repository, before);
+  };
+  await f.sweep();
+  expect(f.writes).toEqual([]);
+  expect(p.issueDelivery).toMatchObject([{ mode: "close", state: "pending" }]);
+  await f.sweep();
+  expect(f.comments.map(c => c.body)).toEqual(["Part of this issue landed in #3909: Deliver widget controls"]);
+  expect(f.writes).toHaveLength(1);
+  expect(f.issue.state).toBe("open");
+  expect(p.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
 });
 test.each(["open", "own-close", "other-close", "full-close"])("partial delivery handles %s and deduplicates the note", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks = [link(3900, true)];

@@ -46,29 +46,38 @@ const titleReference = (text: string) => {
 };
 type PullRequestOf = (lane: Pipeline) => { repository: string; number: number } | null;
 
+function titleWorkLink(task: string, repository: string, cache: ForgeCacheView) {
+  const raw = titleReference(task);
+  const normalized = raw && normalizeWorkLinkInput(raw, { repository, kindOf: (r, n) => cache.repository(r)?.pr(n) ? "pr" : cache.repository(r)?.isIssue(n) ? "issue" : null });
+  return normalized && normalized.ok ? normalized.link : null;
+}
+
 /** Pure creation rule. A cache-known PR can only name a predecessor. */
 export function creationIssueLinks(lane: Pipeline, options: {
   repository: string | null; cache: ForgeCacheView | (() => ForgeCacheView);
   lanes: readonly Pipeline[] | (() => readonly Pipeline[]);
   predecessorId?: string; predecessor?: (id: string) => Pipeline | null; pullRequestOf: PullRequestOf;
+  previousDelivery?: () => Pipeline | null;
 }): StoredWorkLink[] {
   const { repository } = options;
   if (!repository) return [];
-  const raw = titleReference(lane.task);
-  if (!raw && !options.predecessorId) return [];
+  const previousDelivery = options.previousDelivery?.();
+  if (!titleReference(lane.task) && !options.predecessorId && !previousDelivery) return [];
   const cache = typeof options.cache === "function" ? options.cache() : options.cache;
   const lanes = () => typeof options.lanes === "function" ? options.lanes() : options.lanes;
   const repo = canonical(repository, cache);
-  const normalized = raw ? normalizeWorkLinkInput(raw, { repository, kindOf: (r, n) => cache.repository(r)?.pr(n) ? "pr" : cache.repository(r)?.isIssue(n) ? "issue" : null }) : null;
-  const link = normalized?.ok ? normalized.link : null;
+  const link = titleWorkLink(lane.task, repository, cache);
   const predecessor = options.predecessorId ? (options.predecessor ? options.predecessor(options.predecessorId) : lanes().find(p => p.id === options.predecessorId))
-    : link?.kind === "pr" ? lanes().find(p => p.taskIds.some(id => lane.taskIds.includes(id)) && (() => {
+    : (link?.kind === "pr" ? lanes().find(p => p.taskIds.some(id => lane.taskIds.includes(id)) && (() => {
       const pr = options.pullRequestOf(p);
       return pr?.number === link.number && canonical(pr.repository, cache) === canonical(link.repository, cache);
-    })()) : undefined;
-  const links = (predecessor?.workLinks ?? []).filter(l => l.kind !== "pr" && canonical(l.repository, cache) === repo).map(l => ({ ...l }));
+    })()) : undefined) ?? previousDelivery;
+  const partial = !!(options.predecessorId || predecessor || previousDelivery);
+  // A predecessor's closure authority belongs to its own delivery.
+  const links: StoredWorkLink[] = (predecessor?.workLinks ?? []).filter(l => l.kind !== "pr" && canonical(l.repository, cache) === repo)
+    .map(l => ({ ...l, part: true }));
   if (link && link.kind !== "pr" && canonical(link.repository, cache) === repo && !links.some(l => l.number === link.number)) {
-    links.push({ ...link, addedAt: lane.createdAt, addedBy: "agent" });
+    links.push({ ...link, addedAt: lane.createdAt, addedBy: "agent", ...(partial ? { part: true } : {}) });
   }
   return links.slice(0, MAX_WORK_LINKS);
 }
@@ -76,10 +85,14 @@ export function creationIssueLinks(lane: Pipeline, options: {
 /** Lane links override task markers. Tasks themselves never store partials. */
 export function deliveredIssues(lane: Pipeline, tasks: readonly Pick<BoardTask, "id" | "workLinks">[], repository: string, cache: ForgeCacheView): StoredWorkLink[] {
   const links = new Map<string, StoredWorkLink>();
+  const deliveryRepo = canonical(repository, cache);
+  const title = titleWorkLink(lane.task, repository, cache);
+  const successor = lane.refreshOf || (lane.delivery?.epoch ?? 0) > 1
+    || title?.kind === "pr" && canonical(title.repository, cache) === deliveryRepo;
   for (const link of [...tasks.filter(t => lane.taskIds.includes(t.id)).flatMap(t => t.workLinks ?? []), ...(lane.workLinks ?? [])]) {
     const repo = canonical(link.repository, cache);
-    if (link.kind === "pr" || cache.repository(repo)?.pr(link.number) || repo !== canonical(repository, cache)) continue;
-    links.set(workLinkKey(repo, link.number), { ...link, repository: repo });
+    if (link.kind === "pr" || repo !== deliveryRepo || cache.repository(repo)?.pr(link.number)) continue;
+    links.set(workLinkKey(repo, link.number), { ...link, repository: repo, ...(successor && link.part === undefined ? { part: true } : {}) });
   }
   return [...links.values()];
 }
@@ -105,6 +118,26 @@ export function laneLanding(lane: Pipeline, cache: ReadonlyMap<string, LaneLandi
   if (found) return found;
   return lane.merge?.state === "merged" && date(lane.merge.mergedAt)
     ? { repository: pr.repository, pr: pr.number, at: lane.merge.mergedAt } : null;
+}
+
+function deliveryBranchKey(lane: Pipeline) {
+  const delivery = lane.delivery;
+  return delivery?.disposition === "owner" && delivery.ownerId === lane.id
+    ? JSON.stringify([delivery.target.repository, delivery.target.branch]) : null;
+}
+
+/** Several lanes may have owned the same branch and point at the same PR. */
+function supersededAtLanding(lane: Pipeline, landing: LaneLanding, owners: readonly Pipeline[], prOf: PullRequestOf): boolean {
+  const epoch = lane.delivery?.epoch;
+  if (epoch === undefined) return false;
+  return owners.some(other => {
+    const delivery = other.delivery;
+    if (!delivery || delivery.epoch <= epoch) return false;
+    const claim = delivery.journal.find(entry => entry.epoch === delivery.epoch && (entry.kind === "claim" || entry.kind === "takeover"));
+    if (!(Date.parse(claim?.at ?? other.createdAt) <= Date.parse(landing.at))) return false;
+    const pr = prOf(other);
+    return pr?.number === landing.pr && pr.repository === landing.repository;
+  });
 }
 
 /** Called by the sole sweep slot, after the Viewer has taken its release fence.
@@ -158,6 +191,14 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
       const pr = ports.pullRequestOf(lane);
       return pr ? { ...pr, repository: canonical(pr.repository, snapshot.view) } : null;
     };
+    const successors = new Map<string, Pipeline[]>();
+    for (const lane of lanes) {
+      const key = deliveryBranchKey(lane);
+      if (!key || lane.delivery!.epoch <= 1) continue;
+      const owners = successors.get(key);
+      if (owners) owners.push(lane);
+      else successors.set(key, [lane]);
+    }
     // Read only tasks belonging to a landed lane in this rollout.
     const landed = lanes.flatMap(lane => {
       const repository = ports.repositoryOf(lane);
@@ -172,7 +213,9 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
       // A work PR's merge time can precede its carrier's landing. Keep old
       // candidates until the authoritative default-branch carrier is read;
       // the cutoff below is applied to that delivery time.
-      return landing ? [{ lane, landing, repository }] : [];
+      const key = deliveryBranchKey(lane);
+      return landing && (!key || !supersededAtLanding(lane, landing, successors.get(key) ?? [], prOf))
+        ? [{ lane, landing, repository }] : [];
     });
     const tasks = ports.loadTasks(new Set(landed.flatMap(({ lane }) => lane.taskIds)));
     const taskIndex = new Map(tasks.map(task => [task.id, task]));
@@ -187,19 +230,26 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
     let work = 0;
     for (const { lane, landing, link } of candidates) {
       const key = keyOf(link);
-      const held = lane.issueDelivery?.find(row => identity(row) === key);
-      if (held && (issueDeliveryFinal(held) || (held.retryAt && Date.parse(held.retryAt) > ports.now()))) continue;
-      if (work++ >= 10) break;
       const mode = link.part ? "part" : "close";
+      const prior = lane.issueDelivery?.find(row => identity(row) === key);
+      if (prior && issueDeliveryFinal(prior)) continue;
+      const held = prior?.mode === mode ? prior : undefined;
+      if (held?.retryAt && Date.parse(held.retryAt) > ports.now()) continue;
+      if (work++ >= 10) break;
+      const branch = deliveryBranchKey(lane);
+      const epoch = lane.delivery?.epoch;
       let headFence: { head: string; fromKnown: boolean } | undefined;
       // Revalidate after every await, including credential minting. No store
       // lock is held across a network call and detached links confer no write.
       const current = () => {
-        const live = ports.loadPipelines().find(p => p.id === lane.id);
+        const rows = ports.loadPipelines();
+        const live = rows.find(p => p.id === lane.id);
         const repo = live && ports.repositoryOf(live);
         if (!live || !repo || canonical(repo, snapshot.view) !== canonical(landing.repository, snapshot.view)) throw new DeliveryChanged();
         const pr = ports.pullRequestOf(live);
         if (!pr || pr.number !== landing.pr || canonical(pr.repository, snapshot.view) !== canonical(landing.repository, snapshot.view)) throw new DeliveryChanged();
+        if (branch && (deliveryBranchKey(live) !== branch || live.delivery?.epoch !== epoch
+          || supersededAtLanding(live, landing, rows.filter(other => deliveryBranchKey(other) === branch), prOf))) throw new DeliveryChanged();
         if (headFence) {
           const known = live.merge?.reviewedHead || live.lastPassedCommit || undefined;
           if (headFence.fromKnown ? known !== headFence.head : known && known !== headFence.head) throw new DeliveryChanged();
