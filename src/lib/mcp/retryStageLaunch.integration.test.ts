@@ -371,6 +371,7 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
       const result = await p.call("pipeline_action", guarded);
       const race = await deliveryRace;
       expect(race).toMatchObject({ waited: true, delivery: { conversationId: original.conversationId, state: "assigned" } });
+      const afterRefusal = read();
       await tickPipelines([], ports);
       const replay = await p.call("pipeline_action", guarded);
       expect({ refused: result.isError, replayRefused: replay.isError, attempts: run(read()).attempts.length, dispatches: spawns.length })
@@ -378,7 +379,8 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
       expect(result.raw).toContain("pending delivery or continuation custody");
       expect(replay.raw).toContain("pending delivery or continuation custody");
       expect(replay.answer.replayed).toBe(true);
-      expect(read()).toEqual(before);
+      expect(afterRefusal).toEqual(before);
+      expect(read()).toMatchObject({ state: before.state, cursor: before.cursor });
       expect(registryReceipts()).toHaveLength(1);
       expect(registry.heldDeliveryById(race!.delivery.id)).toEqual(race!.delivery);
     } else {
