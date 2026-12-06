@@ -2382,7 +2382,7 @@ async function seedSuccessorPublication(box: PublishSandbox, invalid?: "author" 
   const branch = "topic/existing";
   const base = "integration/release";
   const repository = "fixture-owner/fixture-repository";
-  const remote = `https://github.com/${repository}.git`;
+  const remote = `ssh://git@${["github", "com"].join(".")}/${repository}.git`;
   const tree = await git(cwd, "rev-parse", "HEAD^{tree}");
   const identity = controllerCommitIdentityEnv();
   const personal = ["person", "example.invalid"].join("@");
@@ -2399,8 +2399,11 @@ async function seedSuccessorPublication(box: PublishSandbox, invalid?: "author" 
   const integration = await commit("published integration", [root], historical);
   const liveBase = await commit("live integration advance", [integration], historical);
   const merge = await commit("reconcile integration", [destination, liveBase]);
-  const accepted = invalid ? await commit("new lane commit", [merge],
-    invalid === "author" ? { GIT_AUTHOR_EMAIL: personal } : { GIT_COMMITTER_EMAIL: personal }) : merge;
+  const offending = invalid ? await commit("new lane ancestor", [merge],
+    invalid === "author" ? { GIT_AUTHOR_EMAIL: personal } : { GIT_COMMITTER_EMAIL: personal }) : undefined;
+  const accepted = offending ? await commit("compliant accepted tip", [offending]) : merge;
+  const newer = await commit("later local work", [accepted]);
+  const diverged = await commit("concurrent topic work", [destination]);
   const topicRef = `refs/heads/${branch}`;
   const baseRef = `refs/heads/${base}`;
   await git(cwd, "push", "--atomic", origin, `${destination}:${topicRef}`, `${liveBase}:${baseRef}`,
@@ -2412,11 +2415,10 @@ async function seedSuccessorPublication(box: PublishSandbox, invalid?: "author" 
   subject.delivery!.target = { repository: projectIdentityFromRemote(remote, cwd)!.project, remote, branch: topicRef, pr: 17 };
   const pr = { number: 17, state: "open", head: { ref: branch, sha: destination, repo: { full_name: repository } },
     base: { ref: base, sha: integration, repo: { full_name: repository } } };
-  return { pr, remote, root, destination, integration, liveBase, accepted, topicRef, baseRef, personal };
+  return { pr, remote, root, destination, integration, liveBase, accepted, offending, newer, diverged, topicRef, baseRef, personal };
 }
 
 test.each([
-  ["integration merge", null],
   ["normal linked lane", null],
   ["new author", "author identity"],
   ["new committer", "committer identity"],
@@ -2426,6 +2428,11 @@ test.each([
   ["missing base repository", "pull request base repository does not match"],
   ["missing base branch", "pull request base branch is invalid"],
   ["deleted base ref", "live pull request base tip could not be verified"],
+  ["ambiguous base ref", "live pull request base tip could not be verified"],
+  ["ambiguous destination ref", "the remote did not return exact branch tips"],
+  ["base read timed out", "live pull request evidence is temporarily unavailable"],
+  ["base transport failed", "live pull request evidence is temporarily unavailable"],
+  ["final base read timed out", "live pull request evidence is temporarily unavailable"],
   ["other PR head", "pull request head does not match"],
   ["stale PR head", "pull request head does not match"],
   ["rewritten push remote", "delivery remote no longer matches"],
@@ -2433,11 +2440,13 @@ test.each([
   ["destination moved after attribution", "pull request head does not match"],
   ["base moved after attribution", "live pull request base changed after attribution checks"],
   ["PR retargeted after attribution", "live pull request base changed after attribution checks"],
+  ["HEAD moved after attribution", "the accepted revision changed after publication checks"],
+  ["destination diverged", "the local and remote pipeline branches diverged"],
 ] as const)("successor publication verifies its actual PR base and destination (%s)", async (mode, diagnostic) => {
   const box = await publishSandbox();
   try {
     const invalid = mode === "new author" ? "author" : mode === "new committer" ? "committer" : undefined;
-    const { pr, remote, root, destination, integration, liveBase, accepted, topicRef, baseRef, personal } =
+    const { pr, remote, root, destination, integration, liveBase, accepted, offending, newer, diverged, topicRef, baseRef, personal } =
       await seedSuccessorPublication(box, invalid);
     let expectedRemote = diagnostic ? destination : accepted;
     if (mode === "normal linked lane") {
@@ -2451,6 +2460,10 @@ test.each([
     if (mode === "deleted base ref") await git(box.origin, "update-ref", "-d", baseRef);
     if (mode === "other PR head") pr.head.ref = "topic/other";
     if (mode === "stale PR head") pr.head.sha = root;
+    if (mode === "destination diverged") {
+      await git(box.subject.worktreeDir, "push", box.origin, `${diverged}:${topicRef}`);
+      expectedRemote = diverged;
+    }
     if (mode === "rewritten push remote") {
       await git(box.repo, "config", "url.https://github.com/fixture-owner/other-repository.git.pushInsteadOf", remote);
     }
@@ -2474,10 +2487,24 @@ test.each([
         pushes++;
         expect(args).toEqual(["push", remote, `${accepted}:${topicRef}`]);
       }
+      const baseRead = command === "git" && args[0] === "ls-remote" && args.includes(baseRef) && args.includes(topicRef);
+      if (mode === "ambiguous destination ref" && command === "git" && args[0] === "ls-remote" && args.includes(topicRef)) {
+        return { code: 0, stdout: `${destination}\t${topicRef}\n${root}\t${topicRef}\n`, stderr: "" };
+      }
+      if (baseRead) {
+        if (mode === "ambiguous base ref") return { code: 0, stdout: `${destination}\t${topicRef}\n${liveBase}\t${baseRef}\n${integration}\t${baseRef}\n`, stderr: "" };
+        if (mode === "base read timed out" || mode === "final base read timed out" && prReads === 2) {
+          return { code: null, signal: "SIGKILL", stdout: "", stderr: `command timed out after 5000ms: ${personal}` };
+        }
+        if (mode === "base transport failed") return { code: 128, stdout: "", stderr: `connection reset: ${personal}` };
+      }
       // Route only transport to the synthetic bare repository. Git itself
       // still resolves the configured fetch and push URLs for the fence.
       const transport = command === "git" && ["ls-remote", "fetch", "push"].includes(args[0]!);
       const result = await realExec(command, transport ? args.map(arg => arg === remote ? box.origin : arg) : args, cwd, env, options);
+      if (baseRead && prReads === 2 && mode === "HEAD moved after attribution") {
+        await git(box.subject.worktreeDir, "update-ref", `refs/heads/${box.subject.branch}`, newer, accepted);
+      }
       if (command === "git" && args[0] === "log") {
         if (mode === "base moved after attribution") await git(box.origin, "update-ref", baseRef, integration, liveBase);
         if (mode === "PR retargeted after attribution") pr.base.ref = "integration/other";
@@ -2491,7 +2518,12 @@ test.each([
     };
     const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: accepted });
     if (diagnostic) {
-      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(invalid ? `${shortId(accepted)} ${diagnostic}` : diagnostic) });
+      if (mode === "base read timed out" || mode === "base transport failed" || mode === "final base read timed out") {
+        expect(result).toMatchObject({ ok: true, sha: accepted, remote: "unreachable", detail: diagnostic });
+        expect(findPipelineRecord(box.subject.id)?.delivery?.operation).toMatchObject({ state: "settled", result });
+      } else {
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining(offending ? `${shortId(offending)} ${diagnostic}` : diagnostic) });
+      }
       expect(JSON.stringify(result)).not.toContain(personal);
     } else {
       expect(result).toMatchObject({ ok: true, remote: "published", sha: accepted });
@@ -2500,9 +2532,143 @@ test.each([
     if (mode === "unlinked overlap" || mode === "rewritten push remote") expect(prReads).toBe(0);
     expect(pushes).toBe(diagnostic ? 0 : 1);
     expect(await git(box.origin, "rev-parse", topicRef)).toBe(expectedRemote);
-    expect(await git(box.subject.worktreeDir, "rev-parse", "HEAD")).toBe(accepted);
+    expect(await git(box.subject.worktreeDir, "rev-parse", "HEAD")).toBe(mode === "HEAD moved after attribution" ? newer : accepted);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
+
+test.each([
+  ["legacy success", false],
+  ["receipt success", true],
+  ["base rewound during receipt gate", true],
+  ["destination rewound before discovery", false],
+  ["destination deleted before discovery", false],
+  ["destination repository changed before discovery", false],
+  ["temporary loss of base read at transport", false],
+] as const)("native successor transport fences the comparison (%s)", async (mode, receipt) => {
+  const box = await publishSandbox();
+  try {
+    const { pr, remote, root, destination, integration, liveBase, accepted, topicRef, baseRef } = await seedSuccessorPublication(box);
+    const cwd = box.subject.worktreeDir;
+    const hooks = path.join(box.root, "hooks");
+    const bin = path.join(box.root, "bin");
+    fs.mkdirSync(hooks);
+    fs.mkdirSync(bin);
+    await git(box.repo, "config", "core.hooksPath", hooks);
+    const writeExecutable = (file: string, content: string) => fs.writeFileSync(file, `#!/usr/bin/env bash\nset -euo pipefail\n${content}\n`, { mode: 0o755 });
+    const prFile = path.join(box.root, "pr.json");
+    fs.writeFileSync(prFile, JSON.stringify(pr));
+    writeExecutable(path.join(bin, "gh"), 'printf "%s\\n" pr >> "$FIXTURE_READS"; cat "$FIXTURE_PR"');
+    const ssh = path.join(bin, "fixture-ssh");
+    writeExecutable(ssh, [
+      'case "${!#}" in',
+      '  git-upload-pack*)',
+      '    if [[ -f "$FIXTURE_READ_FAILURE" ]]; then echo "connection reset" >&2; exit 1; fi',
+      '    exec git-upload-pack "$FIXTURE_ORIGIN" ;;',
+      '  git-receive-pack*) exec git-receive-pack "$FIXTURE_ORIGIN" ;;',
+      '  *) exit 1 ;;',
+      'esac',
+    ].join("\n"));
+    const receiveLog = path.join(box.root, "received");
+    fs.mkdirSync(path.join(box.origin, "hooks"), { recursive: true });
+    writeExecutable(path.join(box.origin, "hooks", "pre-receive"), 'cat >> "$FIXTURE_RECEIVED"');
+    const checked = path.join(box.root, "checked");
+    const reads = path.join(box.root, "pr-reads");
+    const readFailure = path.join(box.root, "read-failure");
+    if (receipt) {
+      const exclude = path.join(box.root, "exclude");
+      fs.writeFileSync(exclude, "/scripts/\n");
+      await git(box.repo, "config", "core.excludesFile", exclude);
+      fs.mkdirSync(path.join(cwd, "scripts"));
+      fs.writeFileSync(path.join(cwd, "scripts/local-gate-capabilities.json"), JSON.stringify({
+        publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueRegistration: 1,
+      }));
+      const receiptModule = path.join(import.meta.dir, "../git/publicationCheckReceipt.ts");
+      fs.writeFileSync(path.join(cwd, "scripts/local-gate.ts"), `
+        import fs from "node:fs";
+        import { spawnSync } from "node:child_process";
+        import { consumePublicationCheckReceipt, publicationCheckBinding, writePublicationCheckReceipt } from ${JSON.stringify(receiptModule)};
+        const env = process.env;
+        const file = env.LLV_GATE_PUBLICATION_RECEIPT;
+        if (process.argv[3] === "--publication-prepare") {
+          writePublicationCheckReceipt(file, publicationCheckBinding(env), "a".repeat(64));
+        } else {
+          consumePublicationCheckReceipt(file, publicationCheckBinding(env));
+          if (env.LLV_GATE_PUBLICATION_OBSERVED !== [env.LLV_GATE_PUSH_HEAD, env.LLV_GATE_PUBLICATION_REF, env.LLV_GATE_PUBLICATION_REMOTE_HEAD].join(" ")) process.exit(1);
+          fs.writeFileSync(env.FIXTURE_CHECKED, "checked");
+          if (env.FIXTURE_MODE === "base rewound during receipt gate") {
+            const moved = spawnSync("git", ["--git-dir", env.FIXTURE_ORIGIN, "update-ref", env.FIXTURE_BASE_REF, env.FIXTURE_INTEGRATION, env.FIXTURE_LIVE_BASE]);
+            if (moved.status !== 0) process.exit(1);
+          }
+        }
+      `);
+      fs.copyFileSync(path.join(import.meta.dir, "../../../.githooks/pre-push"), path.join(hooks, "pre-push"));
+      fs.chmodSync(path.join(hooks, "pre-push"), 0o755);
+    } else {
+      writeExecutable(path.join(hooks, "pre-push"), [
+        'cat > "$FIXTURE_CHECKED"',
+        'if [[ "$FIXTURE_MODE" == "temporary loss of base read at transport" ]]; then touch "$FIXTURE_READ_FAILURE"; fi',
+      ].join("\n"));
+    }
+    savePipelines([box.subject]);
+
+    const fixtureEnv = {
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`, GIT_SSH: ssh, GIT_SSH_COMMAND: undefined, GIT_SSH_VARIANT: "ssh",
+      FIXTURE_MODE: mode, FIXTURE_ORIGIN: box.origin, FIXTURE_PR: prFile, FIXTURE_RECEIVED: receiveLog, FIXTURE_CHECKED: checked,
+      FIXTURE_BASE_REF: baseRef, FIXTURE_INTEGRATION: integration, FIXTURE_LIVE_BASE: liveBase,
+      FIXTURE_READS: reads, FIXTURE_READ_FAILURE: readFailure,
+    };
+    let pushes = 0;
+    const exec: ExecPort = async (command, args, dir, env, options) => {
+      if (command === "git" && args[0] === "push") {
+        pushes++;
+        expect(args).toEqual(["push", remote, `${accepted}:${topicRef}`]);
+        expect(!!env?.LLV_GATE_PUBLICATION_RECEIPT).toBe(receipt);
+        expect(fs.readFileSync(reads, "utf8")).toBe("pr\npr\n");
+        if (mode === "destination rewound before discovery") await git(box.origin, "update-ref", topicRef, root, destination);
+        if (mode === "destination deleted before discovery") await git(box.origin, "update-ref", "-d", topicRef, destination);
+        if (mode === "destination repository changed before discovery") {
+          const rewritten = remote.replace("fixture-repository", "other-repository");
+          const overrides = { ...env };
+          expect(appendGitConfigOverride(overrides, `url.${rewritten}.pushInsteadOf`, remote)).toBe(true);
+          env = overrides;
+        }
+      }
+      return realExec(command, args, dir, { ...env, ...fixtureEnv }, options);
+    };
+    const result = await publishPipelineBranch(box.subject, exec, { acceptedSha: accepted });
+    expect(pushes, JSON.stringify(result)).toBe(1);
+    expect(await git(cwd, "rev-parse", "HEAD")).toBe(accepted);
+    if (mode === "legacy success" || mode === "receipt success") {
+      expect(result).toMatchObject({ ok: true, sha: accepted, remote: "published" });
+      expect(await git(box.origin, "rev-parse", topicRef)).toBe(accepted);
+      expect(fs.readFileSync(receiveLog, "utf8")).toBe(`${destination} ${accepted} ${topicRef}\n`);
+    } else {
+      expect(fs.existsSync(receiveLog)).toBe(false);
+      if (mode === "base rewound during receipt gate") {
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining("live pull request base changed after attribution checks") });
+        expect(await git(box.origin, "rev-parse", baseRef)).toBe(integration);
+        expect(await git(box.origin, "rev-parse", topicRef)).toBe(destination);
+      } else if (mode === "temporary loss of base read at transport") {
+        expect(result).toMatchObject({ ok: true, sha: accepted, remote: "unreachable", detail: "live pull request evidence is temporarily unavailable" });
+        expect(await git(box.origin, "rev-parse", topicRef)).toBe(destination);
+      } else if (mode === "destination repository changed before discovery") {
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining("actual publication transport does not match") });
+        expect(await git(box.origin, "rev-parse", topicRef)).toBe(destination);
+        expect(fs.existsSync(checked)).toBe(true);
+        expect(fs.readFileSync(reads, "utf8")).toBe("pr\npr\n");
+        return;
+      } else {
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining("publication destination changed") });
+        expect(fs.existsSync(checked)).toBe(false);
+        if (mode === "destination rewound before discovery") expect(await git(box.origin, "rev-parse", topicRef)).toBe(root);
+        else expect((await realExec("git", ["show-ref", "--verify", "--quiet", topicRef], box.origin)).code).toBe(1);
+        return;
+      }
+    }
+    expect(fs.existsSync(checked)).toBe(true);
+    expect(fs.readFileSync(reads, "utf8")).toBe("pr\npr\npr\n");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 20_000);
 
 test.each(["stale fork base", "missing fork base"] as const)("fork publication proves inherited identity history from the verified PR base (%s)", async forkState => {
   const box = await publishSandbox();
