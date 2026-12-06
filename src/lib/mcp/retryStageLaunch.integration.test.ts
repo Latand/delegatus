@@ -316,7 +316,9 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
               const waited = stateLockWaitsInFlight().some(wait => wait.callSite === "state.transaction.pipelines");
               const delivery = await registry.holdDeliveryOffLoop(original.conversationId, "Continue the fixture", "fixture-race-delivery");
               if (!delivery) throw new Error("fixture delivery failed to acquire the registry writer");
-              return { waited, delivery };
+              const stored = registry.heldDeliveryById(delivery.id);
+              if (!stored) throw new Error("fixture delivery is missing from the registry");
+              return { waited, delivery: stored };
             } finally {
               stateWriter.exec("ROLLBACK");
             }
