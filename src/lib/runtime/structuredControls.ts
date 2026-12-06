@@ -29,6 +29,7 @@ import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability
 import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
 import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
 import { processLaunchedAt } from "./liveness";
+import { turnSilenceProgress } from "./turnSilence";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { recoverDeadStructuredConversation, structuredHostProcessAlive } from "./structuredRecovery";
 
@@ -384,9 +385,11 @@ export async function dispatchStructuredControl(
             const open = evidence?.claudeApiRequest;
             const now = dependencies.now ?? Date.now;
             const launchedAt = processLaunchedAt(entry.structuredHost.process?.startIdentity ?? null);
+            const turnRef = entry.structuredHost.activeTurnRef;
             if (open && evidence?.identity && (launchedAt === null || open.at >= launchedAt)
               && !entry.structuredHost.pendingAttention.length && !hostProviderRetryAt(entry.structuredHost.providerRetry, now())
-              && now() - open.at >= DEFAULT_STALL_AFTER_MS) {
+              && now() - open.at >= DEFAULT_STALL_AFTER_MS
+              && (!turnRef || (turnSilenceProgress("claude", generation.id, turnRef) ?? open.at) <= open.at)) {
               const recovered = await (dependencies.recover ?? recoverDeadStructuredConversation)({
                 path: generation.path, conversationId: conversation.id, operationId: request.operationId,
                 ...(request.actor?.kind === "agent" ? { origin: { kind: "agent", conversationId: request.actor.conversationId } } : {}),

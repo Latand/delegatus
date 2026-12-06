@@ -565,7 +565,8 @@ async function stopStalledClaudeHost(
     if (registration?.host !== host || !matchesStructuredHostCustody(registration.custody, current)
       || !memory || memory.attentionUnverified
       || memory.eventCursor !== health.eventCursor || memory.activeTurnRef !== health.activeTurnRef
-      || memory.pendingAttention.length || !treeHasOnlyMcpChildren(process, current.structuredTerminationSurvivors?.filter(identity =>
+      || (memory.lastActivityAt ?? stall.at) > stall.at || memory.pendingAttention.length
+      || !treeHasOnlyMcpChildren(process, current.structuredTerminationSurvivors?.filter(identity =>
         !domainProcesses.some(member => sameRecordedProcessIdentity(member, identity))))) return changed;
     try {
       const stat = fs.statSync(candidate.path, { bigint: true });

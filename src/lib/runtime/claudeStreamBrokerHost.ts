@@ -2278,6 +2278,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   agentStateMemory() {
     return { activeTurnRef: this.activeTurnId, pendingAttention: [...this.attentions.keys()], eventCursor: this.cursor,
       nativeTurnId: this.activeTurnId ? this.agentStateNativePromptId : null, startedAt: this.agentStateTurnStartedAt,
+      lastActivityAt: this.turnSilence?.activityAtFor(this.activeTurnId),
       deliveredNativeTurnId: this.agentStateDeliveredNativePromptId,
       attentionUnverified: [...this.attentions.values()].some(request => !this.agentStateLiveAttentions.has(request)) };
   }

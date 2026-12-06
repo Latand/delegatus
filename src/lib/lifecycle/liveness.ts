@@ -3,6 +3,7 @@ import { readHostExit, type HostExitRecord } from "@/lib/runtime/hostExit";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { hostTurnRecordIdentity, readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { engineRecordSince, processLaunchedAt } from "@/lib/runtime/liveness";
+import { turnSilenceProgress } from "@/lib/runtime/turnSilence";
 import { withoutExitBookkeeping } from "@/lib/pipelines/durableEvidence";
 import { isTaskNotificationRecord } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
@@ -1583,9 +1584,16 @@ async function livenessSnapshotWithin(
     const requestAt = evidence?.claudeApiRequest?.at;
     const hostStartedAt = requestAt !== undefined && host.state === "alive"
       ? processLaunchedAt(registryEntry?.structuredHost?.process?.startIdentity ?? null) : null;
-    const apiRequestAgeMs = requestAt !== undefined && requestAt <= now
+    const requestAgeMs = requestAt !== undefined && requestAt <= now
       && (hostStartedAt === null || requestAt >= hostStartedAt) ? now - requestAt : null;
-    const turnState = apiRequestAgeMs !== null && host.state === "alive" ? "busy" : turnStateFromEvidence(evidence, entry);
+    const activeTurn = registryEntry?.structuredHost?.activeTurnRef;
+    const streamingAt = requestAgeMs !== null && requestAgeMs >= stallAfterMs && registeredHost.state === "alive"
+      && registryEntry?.key.engine === "claude" && activeTurn
+      ? turnSilenceProgress("claude", registryEntry.key.sessionId, activeTurn) : undefined;
+    const streamingAgeMs = requestAt !== undefined && streamingAt !== undefined && streamingAt > requestAt && streamingAt <= now
+      ? now - streamingAt : null;
+    const apiRequestAgeMs = streamingAgeMs === null ? requestAgeMs : null;
+    const turnState = requestAgeMs !== null && host.state === "alive" ? "busy" : turnStateFromEvidence(evidence, entry);
     const providerThrottle = turnState === "busy" && host.state === "alive"
       ? hostProviderRetry(registryEntry, now)
       : { retryAt: null, throttledAt: null };
@@ -1613,7 +1621,7 @@ async function livenessSnapshotWithin(
     const verdict = evaluateActivityLiveness({
       host,
       turnState,
-      silentForMs,
+      silentForMs: streamingAgeMs === null ? silentForMs : Math.min(silentForMs ?? Infinity, streamingAgeMs),
       stallAfterMs,
       apiRequestAgeMs,
       now,

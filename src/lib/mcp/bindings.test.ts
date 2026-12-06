@@ -14,6 +14,8 @@ import { SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { TurnSilence } from "@/lib/runtime/turnSilence";
+import type { HostState } from "@/lib/runtime/engineHost";
 import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
@@ -2792,18 +2794,26 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
   const bookkeepingAt = new Date(opened + DEFAULT_STALL_AFTER_MS - 1).toISOString();
   const request = { type: "api-request", id: "fixture-request", timestamp: requestAt };
   const bookkeeping = { type: "session-owner", timestamp: bookkeepingAt };
+  const sessionId = "fixture-claude-api";
+  const turnId = "fixture-active";
   const write = (...events: object[]) => fs.writeFileSync(transcript, events.map(event => JSON.stringify(event)).join("\n") + "\n");
   write(request, bookkeeping);
   let now = opened + DEFAULT_STALL_AFTER_MS - 1;
+  let live = false;
   const bindings = viewerMcpBindings(undefined, undefined, {
     livenessSources: () => ({
       now: () => now,
-      probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
+      probe: { now: () => now, pidAlive: () => live, processIdentity: () => "fixture-host" },
       listFiles: async () => [{
         path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
         mtime: opened / 1000, conversationId: "conversation_request",
       }],
-      registrySnapshot: () => ({ entries: {}, conversations: {} }),
+      registrySnapshot: () => ({ entries: live ? {
+        [`claude:${sessionId}`]: { key: { engine: "claude", sessionId }, artifactPath: transcript,
+          status: "live", host: null, pendingAction: null, claimEpoch: 1,
+          structuredHost: { kind: "claude-broker", process: { pid: 42, startIdentity: "fixture-host" },
+            activeTurnRef: turnId, pendingAttention: [], eventCursor: 1, writerClaimEpoch: 1 } },
+      } : {}, conversations: {} }),
       pipelines: () => [],
       describeTranscript: async () => null,
       transcriptEvidence: readLivenessTranscriptEvidence,
@@ -2828,6 +2838,19 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
   fs.appendFileSync(transcript, '{"type":');
   now += DEFAULT_STALL_AFTER_MS;
   expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  live = true;
+  write(request);
+  let activityAt = opened - 1_000;
+  const watchdog = new TurnSilence({ engine: "claude", artifactPath: () => transcript,
+    state: () => ({ sessionKey: sessionId } as HostState), current: () => true, expire: () => {}, hold: () => {},
+  }, { now: () => activityAt, schedule: () => () => {} });
+  watchdog.observe({ kind: "turn-started", turnId });
+  activityAt = now - 1_000;
+  watchdog.observe({ kind: "delta", turnId, text: "Fixture provider progress." });
+  expect(await bindings.agent_activity({})).toMatchObject({
+    stalledCount: 0, conversations: [{ lifecycle: "running", turnState: "busy" }],
+  });
+  watchdog.stop();
 });
 
 test("agent_activity exposes a provider throttle retryAt without journaling a stall", async () => {

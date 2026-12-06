@@ -12,6 +12,8 @@ import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import { procBackend } from "@/lib/proc";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { TurnSilence } from "./turnSilence";
+import type { HostState } from "./engineHost";
 
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -675,7 +677,7 @@ test("stale-live Codex resume recovers the production conversation identity", as
   });
 });
 
-test.each(["expired", "young", "answered", "successor"] as const)(
+test.each(["expired", "young", "answered", "streaming", "successor"] as const)(
   "structured resume uses recovery only for the current expired Claude request (%s)", async control => {
     const fixture = structuredConversation({ engine: "claude", sessionId: `fixture-resume-${control}` });
     const id = fixture.conversationId as `conversation_${string}`;
@@ -692,6 +694,17 @@ test.each(["expired", "young", "answered", "successor"] as const)(
     if (control === "answered") records.push({ type: "assistant", timestamp: new Date(at + 1).toISOString(),
       message: { role: "assistant", content: [{ type: "text", text: "Fixture response." }] } });
     fs.writeFileSync(fixture.path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    if (control === "streaming") {
+      const turnId = entry.structuredHost!.activeTurnRef!;
+      let activityAt = at - 1_000;
+      const watchdog = new TurnSilence({ engine: "claude", artifactPath: () => fixture.path,
+        state: () => ({ sessionKey: generation.id } as HostState), current: () => true, expire: () => {}, hold: () => {},
+      }, { now: () => activityAt, schedule: () => () => {} });
+      watchdog.observe({ kind: "turn-started", turnId });
+      activityAt = now - 1_000;
+      watchdog.observe({ kind: "delta", turnId, text: "Fixture streaming output." });
+      watchdog.stop();
+    }
     const recoveries: unknown[] = [];
     let publications = 0;
     let kicks = 0;

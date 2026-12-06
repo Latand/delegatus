@@ -282,7 +282,7 @@ export interface EngineHost {
   /** Applies an in-place model/effort change while the host is idle, without restarting the child. */
   reconfigure?(settings: { model?: string | null; effort?: string | null }): Promise<void>;
   reconcileAgentStateTerminal?(turnRef: string, nativeId: string | null, at: number, outcome?: "completed" | "interrupted" | "error"): boolean;
-  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
+  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; lastActivityAt?: number; attentionUnverified?: boolean };
   agentControlState?(): import("@/lib/agentState/control").HostControlFacts;
   /** In-memory request identity, including replacements that reuse a ref. */
   agentAttentionRequest?(id: string): object | undefined;
