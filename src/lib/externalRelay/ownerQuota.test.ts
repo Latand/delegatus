@@ -5,19 +5,25 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { accountManager } from "@/lib/accounts/manager";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
+import { UnixRuntimeHostClient } from "@/lib/runtime/client";
+import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
+import { deliveryDedupToken, nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
+import { settleNativeQueueEntry } from "@/lib/runtime/nativeQueueSettlement";
+import { structuredContentDigest } from "@/lib/runtime/structuredContent";
+import { RuntimeJournal } from "@/runtime-host/journal";
 import { readAnswerRecord } from "./answers";
-import { codexOwnerQuotaFailure } from "./ownerQuota";
-import { observeOwnerContinuation, type OwnerRunPorts } from "./ownerRun";
+import { codexOwnerQuotaFailure, readOwnerQuotaFailure, type OwnerQuotaCut } from "./ownerQuota";
+import { observeOwnerContinuation, runOwnerAgent, type OwnerRunPorts } from "./ownerRun";
+import { requestSchema } from "./protocol";
 import { contextRequest, relayReply } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
-import { readRunLedger, updateRelayStore, type PairedRelay } from "./store";
+import { newTargetSettings, readRunLedger, updateRelayStore, type PairedRelay } from "./store";
 import { setRelaySwitch } from "./switches";
 import { startTestRelay } from "./testRelay";
 
 const now = Date.parse("2026-11-16T12:00:00Z");
 const at = new Date(now).toISOString();
-const conversationId = "conversation_owner_quota_fixture";
+const fixtureConversationId = "conversation_owner_quota_fixture";
 const requestId = "owner_quota_fixture";
 const operationId = `relay-owner-${requestId}`;
 const exhaustion = "You've hit your usage limit.";
@@ -28,19 +34,86 @@ const userText = (id: string) => `<!-- llv:structured-user dedup=${deliveryDedup
 const requestEcho = (id: string) => event("user_message", { message: userText(id) });
 const usageError = (code = "usage_limit_exceeded") => event("error", { message: exhaustion, codex_error_info: code });
 const current = [stepStart("current"), requestEcho(operationId), usageError(), taskComplete("current", null)];
-const nativeCurrent = [
+const nativeTurn = (text: string) => [
   stepStart("current"),
   { type: "turn_context", timestamp: at, payload: { turn_id: "current" } },
-  { type: "response_item", timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text: userText(operationId) }] } },
-  event("item_completed", { turn_id: "current", item: { type: "UserMessage", content: [{ type: "text", text: userText(operationId) }] } }),
+  { type: "response_item", timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } },
+  event("item_completed", { turn_id: "current", item: { type: "UserMessage", content: [{ type: "text", text }] } }),
   event("token_count"),
   event("task_complete", { turn_id: "current", last_agent_message: null, error: { codex_error_info: "usage_limit_exceeded" } }),
 ];
+const legacyDirectTurn = nativeTurn(userText(operationId));
 
-test("the latest empty native turn identifies the exact quota-refused operation even after earlier effects", () => {
+function nativeQuotaFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-native-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true, now: () => now });
+  const transcript = path.join(root, "quota.jsonl");
+  fs.writeFileSync(transcript, "");
+  const accountId = "account-a";
+  registry.reconcileConversations([{ engine: "codex", path: transcript, accountId,
+    launchProfile: emptyLaunchProfile({ model: "fixture-model", effort: "low", cwd: root, project: "dir-quota-fixture" }),
+    turn: { state: "terminal", source: "lifecycle", terminalAt: at }, observedAt: at }]);
+  const conversation = registry.conversationForPath(transcript)!;
+  const generation = conversation.generations.at(-1)!;
+  journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: {
+    conversationId: conversation.id, sessionKey: { engine: "codex", sessionId: generation.id },
+    hostKind: "codex-app-server", host: "hosted", turn: "idle", accountId,
+    capabilities: { steer: true, structuredAttention: true, nativeQueue: true },
+  } });
+  const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
+  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "unused-runtime.sock");
+  const status = spyOn(UnixRuntimeHostClient.prototype, "operationStatus").mockImplementation(async id => journal.operationResult(id));
+  const origin = { kind: "agent", role: "owner-relay" } as const;
+  const marker = (text: string, entryId: string, revision: number) =>
+    encodeCodexStructuredUserText(text, undefined, null, origin, deliveryDedupToken(nativeQueueDeliveryKey(entryId, revision)));
+  const writeTurn = (rows: readonly Record<string, unknown>[]) => fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  return {
+    conversation, generation, status, marker, writeTurn,
+    receipt: (id: string) => journal.operationResult(id),
+    async deliver(id: string, text: string) {
+      const contentDigest = structuredContentDigest({ text, images: [] });
+      const held = registry.holdDelivery(conversation.id, text, id, "text", [], contentDigest, { operationId: id, policy: "queue", origin });
+      expect(registry.beginDeliveryAttempt(held.id, generation.id)?.state).toBe("delivery-uncertain");
+      journal.executeOperation({ conversationId: conversation.id, operationId: id, idempotencyKey: id, kind: "send", text, contentDigest, policy: "queue", origin });
+      const [entry] = journal.nativeQueueRead(conversation.id);
+      expect(entry).toMatchObject({ entryId: id, revision: 1 });
+      const encoded = await marker(text, entry!.entryId, entry!.revision);
+      const input = [{ type: "text" as const, text: encoded }];
+      journal.nativeQueueTransition(id, { phase: "prepared", input });
+      journal.nativeQueueTransition(id, { phase: "acknowledged", nativeSubmissionId: "fixture-submission" });
+      journal.nativeQueueTransition(id, { phase: "proven", proof: { threadId: generation.id, clientUserMessageId: id,
+        revision: entry!.revision, turnId: "current", itemId: "fixture-item", input } });
+      expect(await settleNativeQueueEntry(registry, { conversationId: conversation.id, entryId: id, state: "delivered" })).toBe(true);
+      writeTurn(nativeTurn(encoded));
+      return encoded;
+    },
+    read: (id: string) => readOwnerQuotaFailure(registry, conversation.id, id, at),
+    observe: (turn: Parameters<typeof observeOwnerContinuation>[0]) => observeOwnerContinuation(turn,
+      { registry: () => registry, now: () => now, liveness: async () => [{
+        conversationId: conversation.id, transcriptPath: transcript, project: "dir-quota-fixture", engine: "codex", title: "Quota fixture",
+        lastRecordAt: at, turnState: "idle", host: { state: "alive", kind: "structured", pid: null }, lifecycle: "waiting",
+        reason: "host_alive_turn_idle", silentForMs: 0, stalledForMs: null, pipeline: null, evidenceSource: "transcript",
+      }] },
+      async id => journal.operationResult(id)?.receipt.status === "delivered"
+        ? { state: "delivered", acceptedAt: at, settledAt: at, conversationId: conversation.id } : null),
+    close() {
+      status.mockRestore();
+      if (previousSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
+      else process.env.LLV_RUNTIME_HOST_SOCKET = previousSocket;
+      journal.close();
+      registry.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("the latest empty turn identifies the exact quota-refused operation even after earlier effects", async () => {
   const prior = [stepStart("earlier"), requestEcho("earlier-operation"), event("mcp_tool_call_end"), taskComplete("earlier", "Already sent")];
+  const direct = await encodeCodexStructuredUserText("Current instruction", undefined, null,
+    { kind: "agent", role: "owner-relay" }, deliveryDedupToken(operationId));
   expect(codexOwnerQuotaFailure([...prior, ...current], operationId, at)).toEqual({ message: exhaustion, safe: true });
-  expect(codexOwnerQuotaFailure([...prior, ...nativeCurrent], operationId, at)).toMatchObject({ safe: true });
+  expect(codexOwnerQuotaFailure([...prior, ...nativeTurn(direct)], operationId, at)).toMatchObject({ safe: true });
   expect(codexOwnerQuotaFailure([...prior, ...current], "earlier-operation", at)).toBeNull();
   expect(codexOwnerQuotaFailure([...prior, ...current, stepStart("newer")], operationId, at)).toBeNull();
 });
@@ -71,7 +144,7 @@ test("a delivered continuation reports its native quota error and refuses the re
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-observation-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const transcript = path.join(root, "quota.jsonl");
-  fs.writeFileSync(transcript, nativeCurrent.map(row => JSON.stringify(row)).join("\n") + "\n");
+  fs.writeFileSync(transcript, legacyDirectTurn.map(row => JSON.stringify(row)).join("\n") + "\n");
   try {
     registry.reconcileConversations([{ engine: "codex", path: transcript, accountId: "account-a",
       launchProfile: emptyLaunchProfile({ model: "fixture-model", effort: "low", cwd: root, project: "dir-quota-fixture" }),
@@ -92,7 +165,68 @@ test("a delivered continuation reports its native quota error and refuses the re
   }
 });
 
-for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired-during-switch", "second-quota", "unknown-retry", "group", "group-late"] as const) {
+test("the native quota cut needs the exact settled version and a stable single prompt", async () => {
+  const fixture = nativeQuotaFixture();
+  const text = "Current instruction";
+  try {
+    const encoded = await fixture.deliver(operationId, text);
+    expect(encoded).toStartWith("<!-- llv:structured-user ctx=");
+    expect(fixture.receipt(operationId)?.receipt.nativeQueue).toMatchObject({ entryId: operationId, dispatchedRevision: 1 });
+    expect(await fixture.read(operationId)).toMatchObject({
+      cut: { accountId: "account-a", operationId, generationId: fixture.generation.id },
+    });
+    for (const [id, revision] of [[operationId, 2], ["foreign-operation", 1]] as const) {
+      fixture.writeTurn(nativeTurn(await fixture.marker(text, id, revision)));
+      expect(await fixture.read(operationId)).toBeNull();
+    }
+    const rows = nativeTurn(encoded);
+    const projected = nativeTurn(await fixture.marker("Different instruction", operationId, 1));
+    fixture.writeTurn(projected);
+    expect(await fixture.read(operationId)).toEqual({ message: expect.stringContaining("usage limit") });
+    fixture.writeTurn([...rows.slice(0, 2), projected[2]!, ...rows.slice(3)]);
+    expect(await fixture.read(operationId)).toEqual({ message: expect.stringContaining("usage limit") });
+    fixture.writeTurn([...rows.slice(0, 3), requestEcho(operationId), ...rows.slice(3)]);
+    expect(await fixture.read(operationId)).toBeNull();
+    fixture.writeTurn(rows);
+    fixture.status.mockImplementationOnce(async id => {
+      fixture.writeTurn([...rows, stepStart("newer")]);
+      return fixture.receipt(id);
+    });
+    expect(await fixture.read(operationId)).toBeNull();
+  } finally { fixture.close(); }
+});
+
+test("a guest seat handoff with a quota cut keeps the handoff reply", async () => {
+  const request = requestSchema.parse({ ...contextRequest, request_id: "guest-quota-fixture", delivery: "guest",
+    claimed_at: at, answer: { max_chars: 4000, progress: "none" },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } });
+  const project = "dir-quota-fixture";
+  const owner = { messageId: request.input.respond_to!, text: "Hello", requestText: null,
+    entry: { id: "fixture-owner", kind: "paired-owner", tier: "owner", label: "Paired owner", project } } as const;
+  const target = { ...newTargetSettings({ target_id: "target_1", name: "Fixture", answered_by: "install", fallback: "none" }), project };
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const guestOperationId = "spawn_message_guest-quota";
+  const effects: string[] = [];
+  try {
+    const ports: OwnerRunPorts = {
+      launch: async () => ({ status: 202, body: { conversationId: fixtureConversationId, initialMessage: "delivered" } }),
+      observe: async () => ({ state: "failed", turnError: exhaustion, firstMessagePending: false,
+        initialMessageOperationId: guestOperationId,
+        quotaCut: { operationId: guestOperationId, generationId: "source", accountId: "account-a", transcriptVersion: "fixture" } }),
+      selectQuotaAccount: async () => { effects.push("select"); return "account-b"; },
+      switchQuotaAccount: async () => { effects.push("switch"); return true; },
+      stop: async () => { effects.push("stop"); },
+      pollMs: 1,
+    };
+    const result = await runOwnerAgent({ request, owner, target, accountId: "account-a", handoffOnly: true,
+      hardCapMs: 5000, ports, onConversation: () => {} }).done;
+    expect(result).toMatchObject({ status: "done", answer: { action: "reply",
+      text: "The handoff attempt ended without a receipt from Delegatus.", reply_to: null } });
+    expect(effects).toEqual([]);
+  } finally { clock.mockRestore(); }
+});
+
+for (const mode of ["continue", "chain", "group-chain", "exhausted", "switch-refused", "expired-during-switch", "second-quota", "unknown-retry", "group", "group-late"] as const) {
   test(`owner lease quota result — ${mode}`, async () => {
     let time = now;
     const eventLog: string[] = [];
@@ -113,10 +247,13 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
     } });
     const clock = spyOn(Date, "now").mockImplementation(() => time);
     const id = `${requestId}-${mode}`;
-    const group = mode === "group" || mode === "group-late";
-    const successful = mode === "continue" || mode === "chain" || group;
-    const previousOperation = mode === "chain" ? `relay-owner-${id}` : "spawn_message_quota-fixture";
-    const cut = { operationId: previousOperation, generationId: "source", accountId: "account-a", transcriptVersion: "fixture" };
+    const chain = mode === "chain" || mode === "group-chain";
+    const group = mode === "group" || mode === "group-chain" || mode === "group-late";
+    const successful = mode === "continue" || chain || group;
+    const native = chain ? nativeQuotaFixture() : null;
+    const conversationId = native?.conversation.id ?? fixtureConversationId;
+    const previousOperation = chain ? `relay-owner-${id}` : "spawn_message_quota-fixture";
+    let cut: OwnerQuotaCut = { operationId: previousOperation, generationId: "source", accountId: "account-a", transcriptVersion: "fixture" };
     let prompt: string | undefined;
     const ports: OwnerRunPorts = {
       launch: async body => {
@@ -142,10 +279,11 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
       },
       continue: async (turn, text, _target, authorize) => {
         authorize();
-        if (mode === "chain" && !turn.continuation?.quota) {
+        if (native && !turn.continuation?.quota) {
           expect(turn.continuation?.operationId).toBe(previousOperation);
           prompt = text;
           eventLog.push("original-continuation");
+          await native.deliver(previousOperation, text);
           return { ok: true, structured: true, operationId: previousOperation, outcome: "held", target: conversationId };
         }
         expect([turn.conversationId, turn.clientAttemptId, text]).toEqual([conversationId, `relay-owner-${id}`, prompt]);
@@ -159,6 +297,12 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
           if (mode === "group-late") time += 60_001;
           return { state: "ended", finalText: relayReply("Continued once") };
         }
+        if (native) {
+          const observed = await native.observe(turn);
+          expect(observed.quotaCut).toMatchObject({ operationId: previousOperation, generationId: native.generation.id, accountId: "account-a" });
+          cut = observed.quotaCut!;
+          return observed;
+        }
         const quotaCut = turn.continuation?.quota ? { ...cut, operationId: turn.continuation.operationId, accountId: "account-b" } : cut;
         return { state: "failed", turnError: exhaustion, firstMessagePending: false, quotaCut,
           initialMessageOperationId: previousOperation };
@@ -171,16 +315,16 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
     };
     try {
       updateRelayStore(store => ({ ...store, relays: [relay] }));
-      setRelaySwitch("chain_conversations", mode === "chain");
+      setRelaySwitch("chain_conversations", chain);
       const request = { ...contextRequest, request_id: id, claimed_at: at,
         deadline_at: new Date(now + 60_000).toISOString(),
-        chat: { key: "owner_fixture_scope", type: group ? "group" : "private" },
+        chat: { key: `owner_fixture_scope_${mode}`, type: group ? "group" : "private" },
         ...(group ? { owner_delivery: { chat_id: -101, reply_to_message_id: 51, message_thread_id: null } } : {}),
         answer: { max_chars: 4000, progress: "none" },
         input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } },
       };
       let rawRequest: unknown = request;
-      if (mode === "chain") {
+      if (chain) {
         const earlier = contextRequest.input.conversation[0]!;
         const bot = { ...earlier, id: "earlier-answer", reply_to: earlier.id, text: "Earlier result",
           author: { key: "fixture-bot", name: "Assistant", self: true } };
@@ -193,7 +337,7 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
       expect(eventLog.filter(entry => entry.startsWith("launch:"))).toEqual(["launch:account-a"]);
       expect(eventLog.filter(entry => entry === "select")).toHaveLength(1);
       expect(eventLog.filter(entry => entry.startsWith("switch:"))).toHaveLength(mode === "exhausted" ? 0 : 1);
-      expect(eventLog.filter(entry => entry === "original-continuation")).toHaveLength(mode === "chain" ? 1 : 0);
+      expect(eventLog.filter(entry => entry === "original-continuation")).toHaveLength(chain ? 1 : 0);
       expect(eventLog.filter(entry => entry === "continue")).toHaveLength(successful || ["second-quota", "unknown-retry"].includes(mode) ? 1 : 0);
       expect(eventLog.filter(entry => entry === "stop")).toHaveLength(mode === "unknown-retry" ? 1 : 0);
       expect(eventLog).not.toContain("send");
@@ -202,11 +346,12 @@ for (const mode of ["continue", "chain", "exhausted", "switch-refused", "expired
         expect(result).toMatchObject({ outcome: "answered", answer: group
           ? { action: "ignore", text: "", reply_to: null }
           : { action: "reply", text: "Continued once" } });
-        expect(completions).toHaveLength(mode === "group-late" ? 0 : mode === "chain" ? 2 : 1);
+        expect(completions).toHaveLength(mode === "group-late" ? 0 : chain ? 2 : 1);
         if (mode !== "group-late") expect(completions.at(-1)).toEqual(result);
         expect(readAnswerRecord(relay.id, "target_1", id)?.answer).toMatchObject({ text: "Continued once" });
       }
     } finally {
+      native?.close();
       setRelaySwitch("chain_conversations", false);
       clock.mockRestore();
       selection.mockRestore();

@@ -8,7 +8,7 @@ import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
-import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
+import { deliveryDedupToken, nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { readStableTailRecords } from "@/lib/scanner/activity";
 import { recordValue, recordsValue, stringValue } from "@/lib/scanner/json";
@@ -46,13 +46,14 @@ function codexQuotaError(payload: Record<string, unknown>): string | null {
 /** Match the newest complete native turn, its operation echo, and every row
  * between start and end. Unknown items, including tool calls and responses,
  * allow the failure to be reported but withhold permission to repeat it. */
-export function codexOwnerQuotaFailure(rows: readonly Record<string, unknown>[], operationId: string, acceptedAt: string) {
+export function codexOwnerQuotaFailure(rows: readonly Record<string, unknown>[], operationId: string, acceptedAt: string,
+  nativeDelivery?: { revision: number; turnId: string; originalText: string | null }) {
   const start = rows.findLastIndex(row => row.type === "event_msg" && recordValue(row.payload)?.type === "task_started");
   if (start < 0 || !(Date.parse(String(rows[start]!.timestamp)) >= Date.parse(acceptedAt))) return null;
   const turn = recordValue(rows[start]!.payload);
   const turnId = stringValue(turn?.turn_id);
-  if (!turnId) return null;
-  const expectedDedup = deliveryDedupToken(operationId);
+  if (!turnId || nativeDelivery && nativeDelivery.turnId !== turnId) return null;
+  const expectedDedup = deliveryDedupToken(nativeDelivery ? nativeQueueDeliveryKey(operationId, nativeDelivery.revision) : operationId);
   const matches = (text: string | null) => decodeCodexStructuredUserText(text ?? "").deliveryDedup === expectedDedup;
   let projectedPrompt: string | null = null;
   let prompt: string | null = null;
@@ -99,8 +100,10 @@ export function codexOwnerQuotaFailure(rows: readonly Record<string, unknown>[],
       safe = false;
     }
   }
-  if (!ended || !error || !matches(prompt)) return null;
-  return { message: error, safe: safe && (projectedPrompt === null || projectedPrompt === prompt) };
+  const delivered = decodeCodexStructuredUserText(prompt ?? "");
+  if (!ended || !error || delivered.deliveryDedup !== expectedDedup) return null;
+  return { message: error, safe: safe && (projectedPrompt === null || projectedPrompt === prompt)
+    && (!nativeDelivery || delivered.text === nativeDelivery.originalText) };
 }
 
 export async function readOwnerQuotaFailure(registry: AgentRegistry, id: ConversationId, operationId: string, acceptedAt: string) {
@@ -111,10 +114,27 @@ export async function readOwnerQuotaFailure(registry: AgentRegistry, id: Convers
     const version = transcriptVersion(source.path);
     const tail = await readStableTailRecords(source.path, 1024 * 1024);
     if (tail.integrity !== "complete" || transcriptVersion(source.path) !== version) return null;
+    let failure = codexOwnerQuotaFailure(tail.records, operationId, acceptedAt);
+    if (!failure) {
+      // The exact operation receipt records the dispatched revision even if a
+      // subsequent queue edit changed the entry's current revision.
+      const result = await runtimeHostClient()?.operationStatus(operationId, { timeoutMs: 1000 });
+      const receipt = result?.receipt;
+      const queue = receipt?.nativeQueue;
+      const revision = queue?.dispatchedRevision;
+      if (result?.operationId !== operationId || receipt?.operationId !== operationId || receipt.kind !== "send"
+        || receipt.status !== "delivered" || queue?.entryId !== operationId || typeof revision !== "number"
+        || !Number.isSafeInteger(revision) || revision < 1 || !receipt.turnId) return null;
+      const owner = registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId];
+      if (receipt.conversationId !== id && (owner?.conversationId !== id || owner.runtimeConversationId !== receipt.conversationId)) return null;
+      // The relay retries its retained prompt. An edit that changed the
+      // delivered text can report the refusal but cannot authorize that retry.
+      failure = codexOwnerQuotaFailure(tail.records, operationId, acceptedAt,
+        { revision, turnId: receipt.turnId, originalText: owner?.conversationId === id ? owner.evidenceText ?? null : null });
+    }
+    if (!failure || transcriptVersion(source.path) !== version) return null;
     const latest = registry.conversation(id)?.generations.at(-1);
     if (latest?.id !== source.id || latest.path !== source.path || latest.accountId !== source.accountId) return null;
-    const failure = codexOwnerQuotaFailure(tail.records, operationId, acceptedAt);
-    if (!failure) return null;
     const cut = { operationId, generationId: source.id, accountId: source.accountId, transcriptVersion: version };
     return { message: failure.message, ...(failure.safe && ownerQuotaSourceCurrent(registry, id, cut) ? { cut } : {}) };
   } catch {

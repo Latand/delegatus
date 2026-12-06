@@ -537,7 +537,7 @@ export interface OwnerRunPorts {
   continue?(run: OwnerSpawnedTurn, prompt: string, target: RelayTargetSettings, authorize: () => void, repositoryBound?: boolean): Promise<StructuredMessageResult | null>;
   selectQuotaAccount?(conversationId: `conversation_${string}`, target: RelayTargetSettings, cut: OwnerQuotaCut): Promise<string | null>;
   switchQuotaAccount?(conversationId: `conversation_${string}`, retry: OwnerQuotaRetry, authorize: () => void): Promise<boolean>;
-  observe(run: OwnerSpawnedTurn, progressSteps?: boolean, allowSilentTerminal?: boolean): Promise<OwnerTurnObservation>;
+  observe(run: OwnerSpawnedTurn, progressSteps?: boolean, allowSilentTerminal?: boolean, detectQuota?: boolean): Promise<OwnerTurnObservation>;
   stop(conversationId: string, action: "interrupt" | "kill", clientAttemptId?: string, cutoff?: RunRecord): Promise<void>;
   /** Proof from durable registry evidence that this launch or continuation never executed. */
   noExecution?(run: RunRecord): Promise<boolean>;
@@ -635,11 +635,11 @@ const productionPorts: OwnerRunPorts = {
     authorize();
     return switchOwnerQuotaAccount(await prepareAgentRegistry(), id, retry, authorize);
   },
-  async observe(run, progressSteps, allowSilentTerminal) {
+  async observe(run, progressSteps, allowSilentTerminal, detectQuota) {
     const { defaultSeatTickSources } = await import("@/lib/monitor/seatTickSources");
     const sources = defaultSeatTickSources();
-    if (!run.continuation) return observeOwnerTurn(run, sources, progressSteps, allowSilentTerminal);
-    const observed = await observeOwnerContinuation(run, sources, undefined, allowSilentTerminal);
+    if (!run.continuation) return observeOwnerTurn(run, sources, progressSteps, allowSilentTerminal, detectQuota);
+    const observed = await observeOwnerContinuation(run, sources, undefined, allowSilentTerminal, detectQuota);
     if (progressSteps && run.conversationId) Object.assign(observed, readOwnerStepObservation(sources.registry(), run.conversationId));
     return observed;
   },
@@ -779,7 +779,7 @@ export function ownerStopRetryDelayMs(baseMs: number, failures: number): number 
 }
 const OWNER_STOP_LEDGER_WAIT_MS = 0;
 export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">, progressSteps = false,
-  allowSilentTerminal = true): Promise<OwnerTurnObservation> {
+  allowSilentTerminal = true, detectQuota = true): Promise<OwnerTurnObservation> {
   let finalTextChanged = false;
   const finalMessage = (child: string) => spawnNoticeFinalMessage(child, text => {
     const result = scrubObservedOwnerText(text); finalTextChanged ||= result.changed; return result.text;
@@ -795,7 +795,7 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   const receipt = sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
   if (receipt) observed.initialMessageOperationId = `spawn_message_${receipt.launchId}`;
   const initialOperationId = receipt ? `spawn_message_${receipt.launchId}` : null;
-  if (observed.state === "ended" && observed.finalText === null && initialOperationId && receipt?.state === "completed"
+  if (detectQuota && observed.state === "ended" && observed.finalText === null && initialOperationId && receipt?.state === "completed"
     && observed.conversationId === receipt.conversationId) {
     const quota = await readOwnerQuotaFailure(sources.registry(), receipt.conversationId, initialOperationId, run.launchedAt ?? run.claimedAt);
     if (quota) return { ...observed, state: "failed", firstMessagePending: false,
@@ -949,7 +949,7 @@ export async function settleOwnerContinuation(operationId: string, conversationI
 export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">,
   receipt: (operationId: string) => Promise<Pick<SendReceipt, "state" | "acceptedAt" | "settledAt" | "conversationId"> & Partial<Pick<SendReceipt, "reason" | "primaryFailure">> | null> = async operationId => {
     const { resolveSendReceipt } = await import("@/lib/runtime/sendSettlement"); return resolveSendReceipt(operationId);
-  }, allowSilentTerminal = true): Promise<OwnerTurnObservation> {
+  }, allowSilentTerminal = true, detectQuota = true): Promise<OwnerTurnObservation> {
   const id = run.conversationId!;
   const sent = await receipt(run.continuation!.operationId);
   if (sent?.state === "failed" && sent.conversationId === id) return { state: "failed", conversationId: id, deliveryFailure: true,
@@ -967,7 +967,7 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   const stat = await fs.promises.stat(generation.path);
   const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
   const transcript = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(sent.acceptedAt ?? run.claimedAt));
-  if (conversation.engine === "codex" && !transcript.reply) {
+  if (detectQuota && conversation.engine === "codex" && !transcript.reply) {
     const quota = await readOwnerQuotaFailure(sources.registry(), id as `conversation_${string}`, run.continuation!.operationId, sent.acceptedAt ?? run.claimedAt);
     if (quota) return { state: "failed", conversationId: id, firstMessagePending: false,
       turnError: scrubOwnerOutput(quota.message), quotaCut: quota.cut };
@@ -1327,6 +1327,7 @@ export function continueOwnerAgent(input: OwnerRunInput & { conversationId: stri
 }
 export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   const ports = input.ports ?? productionPorts;
+  const detectQuota = input.request.delivery !== "guest" && !input.handoffOnly && input.owner.entry?.tier === "owner";
   const localTarget = input.target.engine === "codex-cloud" ? { ...input.target, engine: "codex" as const } : input.target;
   const started = Date.now();
   const turn: OwnerSpawnedTurn = { clientAttemptId: `relay-owner-${input.request.request_id}`, claimedAt: new Date(started).toISOString(), ...(input.continuation ? { conversationId: input.continuation.conversationId, continuation: { operationId: `relay-owner-${input.request.request_id}` } } : {}) };
@@ -1473,8 +1474,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   };
   const retryQuota = async (cut: OwnerQuotaCut): Promise<"sent" | "unavailable"> => {
     const previous = turn.continuation;
-    if (input.request.delivery === "guest" || input.handoffOnly || input.owner.entry?.tier !== "owner"
-      || !input.target.project || !input.canRetryQuota?.() || !custody?.ownerTurn || !turn.conversationId?.startsWith("conversation_")
+    if (!input.target.project || !input.canRetryQuota?.() || !custody?.ownerTurn || !turn.conversationId?.startsWith("conversation_")
       || previous?.retryOfOperationId || previous?.quota || custody.ownerTurn.restartRetries || !continuationPrompt
       || !ports.selectQuotaAccount || !ports.switchQuotaAccount || !ports.continue) return "unavailable";
     const id = turn.conversationId as `conversation_${string}`;
@@ -1735,7 +1735,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       while (!settled && !stopped) {
         const guestSeatHandoff = input.handoffOnly === true && input.request.delivery === "guest";
         const rawObserved = await withViewerOperation("relay.owner-turn.observe", () => ports.observe(turn, !!input.onProgress,
-            guestSeatHandoff || input.request.delivery !== "guest"));
+            guestSeatHandoff || input.request.delivery !== "guest", detectQuota));
         const observed = input.request.delivery === "guest" && !guestSeatHandoff && rawObserved.state === "ended"
           && rawObserved.finalText === null && !rawObserved.turnError
           ? { ...rawObserved, state: "running" as const }
@@ -1744,7 +1744,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         authorize();
         if (observed.state === "failed" || observed.turnError) {
           const reason = observed.turnError || (observed.failure ? `${observed.failure.kind}: ${observed.failure.detail}` : "Owner turn observation failed without further details");
-          if (observed.quotaCut && observed.quotaCut.operationId === (turn.continuation?.operationId ?? observed.initialMessageOperationId)) {
+          if (detectQuota && observed.quotaCut && observed.quotaCut.operationId === (turn.continuation?.operationId ?? observed.initialMessageOperationId)) {
             const previous = turn.continuation;
             try { if (await retryQuota(observed.quotaCut) === "sent") continue; }
             catch { /* An admission with unknown fate keeps the new operation's stop custody. */ }
