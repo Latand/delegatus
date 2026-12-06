@@ -1430,9 +1430,11 @@ test("a guest owner's project answer hands the earlier request over once, with i
   } finally { directives.restore(); selection.mockRestore(); await server.close(); }
 }, 30_000);
 
-test("an unconfirmed project handover retries under the same key and then never again", async () => {
+for (const negotiated of [false, true]) test(`an unconfirmed project handover retries under the same key (service status ${negotiated})`, async () => {
   const { answerProjectFollowUp } = await import("@/lib/externalRelay/ownerProjectQuestion");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { RELAY_SERVICE_STATUS } = await import("@/lib/externalRelay/protocol");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
   await questionProjects();
   const sender = actor(undefined, "builder", "claude", true); actor("project-b"); actor("project-a");
   await refusedForProject(sender);
@@ -1446,8 +1448,16 @@ test("an unconfirmed project handover retries under the same key and then never 
   };
   const wire = questionWire("restart-answer", [{ id: "answer", text: "Atlas", reply_to: null }], "answer");
   const relay = readRelayStore().relays[0]!;
+  if (negotiated) {
+    relay.features = [RELAY_SERVICE_STATUS];
+    wire.features = [RELAY_SERVICE_STATUS];
+    expect(updateOperatorSettings({ locale: "en", source: "chosen" }, "2026-10-06T12:00:00Z")?.locale?.value).toBe("en");
+  }
   expect(await answerProjectFollowUp(relay, wire, caps, () => true, { deliver }))
-    .toMatchObject({ text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` });
+    .toEqual({ action: "reply", reply_to: null, ...(negotiated ? {
+      text: `The request "${questionWork}" was sent to the Atlas project's orchestrator; delivery is not confirmed yet.`,
+      service: { code: "handoff_uncertain", language: "en" },
+    } : { text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` }) });
   // While the send is unknown, the owner's other messages are ordinary chat: a
   // different project name offers no second destination, and a question is answered normally.
   const other = questionWire("restart-other", [{ id: "other", text: "Beacon", reply_to: null }], "other");

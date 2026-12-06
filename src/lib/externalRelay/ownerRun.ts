@@ -30,11 +30,12 @@ import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { spawnNoticeFinalMessage, transcriptErrorFromRecords } from "@/lib/spawnNotice/production";
 import { scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
-import { guestOwnerHandoffEvidence, ownerRelayAuthorized, ownerRelayHandoffOutcome } from "./ownerAuthority";
+import { ownerHandoffEvidence, ownerRelayAuthorized } from "./ownerAuthority";
 import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from "./ownerProjectQuestion";
 import type { RelayLanguage } from "./spokenProjects";
 import { noteRelayOutcome } from "./activity";
-import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer } from "./protocol";
+import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer, type RelayServiceStatus } from "./protocol";
+import { markRelayServiceReply } from "./serviceStatus";
 import type { OwnerInstruction } from "./profile";
 import type { RelayTargetSettings } from "./store";
 import { json, promptConversationMessage } from "./prompt";
@@ -425,22 +426,39 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
 function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, handoffAccepted: boolean) {
   const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
   if (handoffAccepted) return ownerAnswer(ukrainian ? "Передано оркестратору проєкту." : "Handed off to the project seat.", request, owner, [], false, null);
-  const explanation = ukrainian
+  const useUkrainian = (owner.serviceLanguage ?? (ukrainian ? "uk" : "en")) === "uk";
+  const explanation = useUkrainian
     ? "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз."
     : "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
-  const compact = ukrainian ? "Без звіту. Повтори." : "No report. Retry.";
-  return ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
+  const compact = useUkrainian ? "Без звіту. Повтори." : "No report. Retry.";
+  const answer = ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
+  return markRelayServiceReply(answer, "missing_outcome", owner.serviceLanguage);
 }
 
-function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, receipt: ReturnType<typeof ownerRelayHandoffOutcome>, relayId: string | null) {
+type HandoffEvidence = ReturnType<typeof ownerHandoffEvidence> | undefined;
+type HandoffStatus = NonNullable<NonNullable<HandoffEvidence>["handoffOutcome"]>["status"];
+
+function unconfirmedHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, outcome: HandoffStatus | undefined, attempted?: boolean) {
+  const language = owner.serviceLanguage ?? ownerRequestLanguage(request, owner);
+  const status = (code: RelayServiceStatus["code"], text: Record<RelayLanguage, string>) =>
+    markRelayServiceReply(ownerAnswer(text[language], request, owner, [], false, null), code, owner.serviceLanguage);
+  if (outcome === "uncertain") return status("handoff_uncertain", { uk: "Не вдалося підтвердити доставку запиту оркестратору.",
+    ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
+  if (outcome === undefined && attempted === true) return status("handoff_no_receipt", { uk: "Спроба передачі завершилася без квитанції від Delegatus.",
+    ru: "Попытка передачи завершилась без квитанции от Delegatus.", en: "The handoff attempt ended without a receipt from Delegatus." });
+  return null;
+}
+
+function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, evidence: HandoffEvidence, relayId: string | null,
+  failure?: OwnerTurnDiagnostic) {
+  const receipt = evidence?.handoffOutcome;
+  const status = unconfirmedHandoffAnswer(request, owner, receipt?.status, evidence?.guestHandoffAttempted);
+  if (status) return status;
+  if (!receipt) return failure ? ownerFailureAnswer(request, owner, failure) : ownerMissingOutcomeAnswer(request, owner, false);
   const language = ownerRequestLanguage(request, owner);
   const reply = (text: Record<RelayLanguage, string>) => ownerAnswer(text[language], request, owner, [], false, null);
-  if (receipt?.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
+  if (receipt.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
     ru: "Delegatus принял запрос для передачи оркестратору проекта.", en: "Delegatus accepted the request for delivery to the project seat." });
-  if (receipt?.status === "uncertain") return reply({ uk: "Не вдалося підтвердити доставку запиту оркестратору.",
-    ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
-  if (!receipt) return reply({ uk: "Спроба передачі завершилася без квитанції від Delegatus.",
-    ru: "Попытка передачи завершилась без квитанции от Delegatus.", en: "The handoff attempt ended without a receipt from Delegatus." });
   switch (receipt.code) {
     case "project_required":
     case "ambiguous_project":
@@ -486,8 +504,13 @@ function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boo
   return ukrainian ? "Не вдалося доставити продовження. Подробиці є в панелі чатів реле." : "Conversation continuation delivery failed. See the relay chats panel for details.";
 }
 
-export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, credentials: readonly string[] = []): ExternalRelayAnswer | null {
-  const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
+export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic,
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): ExternalRelayAnswer | null {
+  if (handoffStatus === "uncertain") {
+    const handoff = unconfirmedHandoffAnswer(request, owner, handoffStatus);
+    if (handoff) return handoff;
+  }
+  const ukrainian = (owner.serviceLanguage ?? (/[а-яіїєґ]/iu.test(owner.text) ? "uk" : "en")) === "uk";
   // Diagnostics stay in durable custody and the journal. They may contain
   // internal exception names and are never suitable as chat copy.
   const oversized = diagnostic.promptBudget?.kind === "mandatory_core_too_large";
@@ -519,17 +542,24 @@ export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerIn
   const text = Array.from(clean).length <= caps.plainMax ? clean : Array.from(scrubOwnerOutput(compact, credentials)).slice(0, caps.plainMax).join("");
   // A failure reply carries no answer parts the interrupted agent staged.
   const answer = checkedAnswerV2({ action: "reply", text, reply_to: owner.messageId, ...(caps.rich ? { format: "plain", buttons: [] } : {}) }, request, caps, { handoff: false, ignore: false });
-  return answer?.action === "reply" ? answer : null;
+  return markRelayServiceReply(answer, "no_answer", owner.serviceLanguage);
 }
 
 /** What durable custody keeps of a failure: its diagnostic and, when the
  * request admits one, the scrubbed reply that recovery after a restart may
  * still send before the request deadline. */
 export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, deadlineAt: number,
-  credentials: readonly string[] = []): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
   let answer: ExternalRelayAnswer | null = null;
-  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials); } catch { /* The diagnostic alone stays readable. */ }
-  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString() } } : {}) };
+  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials, handoffStatus); } catch { /* The diagnostic alone stays readable. */ }
+  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString(),
+    ...(handoffStatus === "uncertain" ? { handoffUncertain: true as const } : {}) } } : {}) };
+}
+
+/** Recovery can retain wording from the previous attempt without using its
+ * receipt to grant authority on the current attempt. */
+export function ownerFailureHandoffStatus(turn: RunRecord["ownerTurn"]): HandoffStatus | undefined {
+  return turn?.handoffOutcome?.status ?? (turn?.priorHandoffUncertain || turn?.failureReply?.handoffUncertain ? "uncertain" : undefined);
 }
 
 export interface OwnerRunPorts {
@@ -1307,7 +1337,8 @@ type OwnerRunInput = {
   request: ExternalRelayRequest; owner: OwnerInstruction; target: RelayTargetSettings;
   accountId: string | null; hardCapMs: number; ports?: OwnerRunPorts; deadline?: RelayRequestDeadline;
   authorize?: () => void; credentials?: readonly string[];
-  handoffOutcome?: () => NonNullable<NonNullable<RunRecord["ownerTurn"]>["handoffOutcome"]>["status"] | undefined;
+  /** Receipt status from the previous attempt for recovery reply generation. */
+  priorHandoffStatus?: HandoffStatus;
   handoffOnly?: boolean;
   inboundContext?: string;
   preparedPrompt?: PreparedOwnerPrompt;
@@ -1351,7 +1382,9 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     diagnostic = value;
     if (!journaled) console.error("Owner relay turn failed", JSON.stringify({ requestId: input.request.request_id, conversationId: turn.conversationId ?? null, diagnostic }));
     input.onDiagnostic?.(diagnostic);
-    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials);
+    const evidence = custody && input.owner.entry?.tier === "owner" ? ownerHandoffEvidence(custody) : undefined;
+    const handoffStatus = evidence ? evidence.handoffOutcome?.status ?? input.priorHandoffStatus : undefined;
+    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials, handoffStatus);
     if (custody?.ownerTurn && !custody.ownerTurn.diagnostic) custody = { ...custody, ownerTurn: { ...custody.ownerTurn, ...failureCustody } };
   };
   const diagnose = (source: OwnerTurnDiagnostic["source"], reason: unknown, details: Partial<Omit<OwnerTurnDiagnostic, "source" | "message">> = {}) =>
@@ -1759,8 +1792,8 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           catch { /* Preserve the primary send failure when proof, deadline or retry fails. */ }
           diagnose("observation", reason);
           if (guestSeatHandoff) {
-            const receipt = custody && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id);
-            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null, custody?.relayId ?? null));
+            const evidence = custody && ownerHandoffEvidence(custody);
+            finish("done", guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null, diagnostic));
             break;
           }
           cancel("failed"); break;
@@ -1771,23 +1804,26 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         input.onProgress?.(firstMessagePending ? { queued: true } : { currentTool: observed.currentTool, writingAnswer: observed.writingAnswer || observed.state === "ended" });
         if (observed.state === "ended") {
           const parts = sealOwnerAnswer(input.request.request_id);
+          const evidence = custody && (guestSeatHandoff || input.owner.entry?.tier === "owner") ? ownerHandoffEvidence(custody) : undefined;
           if (guestSeatHandoff) {
-            const evidence = custody && guestOwnerHandoffEvidence(custody);
-            const receipt = evidence?.handoffOutcome ?? null;
-            const clarification = !receipt && evidence?.guestHandoffAttempted === false
+            const clarification = !evidence?.handoffOutcome && evidence?.guestHandoffAttempted === false
               ? ownerAnswer(ownerTranscriptReply(observed.finalText, true), input.request, input.owner, input.credentials, false, null)
               : null;
             finish("done", clarification?.action === "reply" ? clarification
-              : guestSeatHandoffAnswer(input.request, input.owner, receipt, custody?.relayId ?? null));
+              : guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null));
             break;
           }
-          const handoff = input.handoffOutcome?.();
+          const handoff = evidence?.handoffOutcome?.status;
           const text = parts?.text ?? ownerTranscriptReply(observed.finalText, input.request.delivery === "guest" || handoff !== undefined);
           if (text !== null && parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
           const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoff !== undefined, parts ?? null);
+          const outcome = evidence ? handoff ?? input.priorHandoffStatus : undefined;
           const handoffAccepted = !answer && !text?.trim() && input.request.delivery !== "guest"
-            && input.owner.entry?.tier === "owner" && !!custody && handoff === "accepted";
-          finish("done", !answer || answer.action === "ignore" ? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted) : answer);
+            && input.owner.entry?.tier === "owner" && outcome === "accepted";
+          finish("done", !answer || answer.action === "ignore"
+            ? unconfirmedHandoffAnswer(input.request, input.owner, outcome, evidence?.guestHandoffAttempted)
+              ?? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted)
+            : answer);
           break;
         }
         await new Promise<void>(r => {
