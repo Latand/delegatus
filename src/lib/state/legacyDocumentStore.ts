@@ -124,9 +124,9 @@ export class LegacyDocumentStore<D> {
 
   /** fromRows and build must treat stored values as read-only. A collection commit or database
    * replacement changes the ordered source. Each caller owns its returned projection. */
-  existingIndex<V>(build: (document: D) => Map<string, V>): (filePath: string) => Map<string, V> {
+  existingIndex<V>(build: (document: D) => Map<string, V>) {
     const indices = new WeakMap<readonly DocumentRow[], Map<string, V>>();
-    return filePath => this.guard(() => {
+    const current = (filePath: string) => this.guard(() => {
       const database = this.databasePath(filePath);
       if (!this.readMarker(database)) return build(this.options.readLegacy(filePath));
       const rows = this.open(database).loadReadonly();
@@ -135,8 +135,18 @@ export class LegacyDocumentStore<D> {
         index = build(this.options.fromRows(rows));
         indices.set(rows, index);
       }
-      return performanceSpans.sync("state.copy", () => structuredClone(index), index.size);
+      return index;
     });
+    return {
+      snapshot(filePath: string) {
+        const index = current(filePath);
+        return performanceSpans.sync("state.copy", () => structuredClone(index), index.size);
+      },
+      get(filePath: string, key: string) {
+        const value = current(filePath).get(key);
+        return value === undefined ? undefined : structuredClone(value);
+      },
+    };
   }
 
   /** Narrow reads and writes for stores whose unrelated rows may grow. */
