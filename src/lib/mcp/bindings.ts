@@ -3958,7 +3958,7 @@ async function getConversation(
   if (!targeted?.session) throwIfCallEnded(context);
   const source = targeted.session ?? readSession(entry.path, entry.engine);
   const projectRecords = (records: SessionRecord[]) => projectText ? records.flatMap(record => {
-    const text = projectText(record.text);
+    const text = projectText(record.text, record.role);
     return text ? [{ ...record, text }] : [];
   }) : records;
   const session = { messages: projectRecords(source.messages), tools: projectRecords(source.tools) };
@@ -4143,7 +4143,9 @@ async function conversationMessages(
         size: pinned.stat.size,
         engine,
       }, { kinds, roles, since, limit, maxChars, cursor,
-        redactText: projectText ? value => projectText(context.redactText ? context.redactText(value) : value) : context.redactText });
+      redactText: projectText
+        ? (value, record) => projectText(context.redactText ? context.redactText(value) : value, record.role)
+        : context.redactText });
     } catch (error) {
       if (error instanceof StaleMessagesCursorError) {
         throw new McpToolRefusal(error.message, { code: "conversation_messages_cursor_stale" });
@@ -4157,7 +4159,8 @@ async function conversationMessages(
       });
     }
     /* sign-in-and-team §7.1: a human message names its member. */
-    const authored = projectText ? { records: page.records.filter(record => record.text), scannedBytes: 0 }
+    const projectedRecords = projectText ? page.records.filter(record => record.text) : page.records;
+    const authored = projectText ? { records: projectedRecords, scannedBytes: 0 }
       : withRecordAuthors(conversationId, transcriptPath, page.records, {
       descriptor: pinned.descriptor, size: pinned.stat.size, engine, redactText: context.redactText,
     });

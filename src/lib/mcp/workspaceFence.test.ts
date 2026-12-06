@@ -426,7 +426,8 @@ test("member history and search keep accessible Legatus messages and forms besid
   const id = "conversation_service";
   placeProject(store, owner, project, W1);
   const [local, foreign] = await Promise.all([own, other].map((sourceProject, index) => publishPrototype({
-    clientRequestId: `history-form-${index}`, title: "Choose", questions: formQuestions,
+    clientRequestId: `history-form-${index}`, title: "Choose", questions: [{ ...formQuestions[0]!,
+      text: index ? "hiddenorchid: choose a path" : "visibleorchid: choose a path" }],
   }, null, { conversationId: id }, sourceProject)));
   const transcriptPath = path.join(root, `${id}.jsonl`);
   const row = conversation(id, project, false);
@@ -437,10 +438,13 @@ test("member history and search keep accessible Legatus messages and forms besid
   dependencies.targetedFileEntry = (pathname, options) => targetedConversationAtPath(pathname, options, roots);
   const header = { type: "session_meta", timestamp: AT, payload: { id: "fixture-thread", cwd: path.join(root, "other") } };
   const message = (text: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "user_message", message: text } });
+  const assistant = (text: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "agent_message", message: text } });
+  const reasoning = (text: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "agent_reasoning", text } });
   const wake = [`Seat tick — ${project}.`, "", "Items:",
     `- [agenda] ${foreign!.id} — Form in ${other} — Form content: hiddenorchid choice.`,
     `- [agenda] ${local!.id} — Form in ${own} — Form content: visibleorchid choice.`].join("\n");
-  fs.writeFileSync(transcriptPath, [header, message("ordinaryorchid message"), message(wake)].map(row => JSON.stringify(row)).join("\n") + "\n");
+  fs.writeFileSync(transcriptPath, [header, message("ordinaryorchid message"), assistant("The other project asks whether to choose hiddenorchid or defer."),
+    reasoning("Its hiddenorchid question offers First or Second."), message(wake)].map(row => JSON.stringify(row)).join("\n") + "\n");
   const stat = fs.statSync(transcriptPath);
   await indexTranscriptSources([{ path: transcriptPath, project, engine: "codex", size: stat.size, mtimeMs: stat.mtimeMs }]);
   rebuild();
@@ -452,9 +456,10 @@ test("member history and search keep accessible Legatus messages and forms besid
     expect(JSON.stringify(history)).toContain("visibleorchid");
     expect(JSON.stringify(history)).not.toContain("hiddenorchid");
     expect(JSON.stringify(history)).not.toContain(foreign!.id);
+    expect(JSON.stringify(history)).not.toContain("First or Second");
   }
   for (const order of ["newest", "relevance"] as const) {
-    for (const [query, count] of [["ordinaryorchid", 1], ["visibleorchid", 1], ["hiddenorchid", 0]] as const) {
+    for (const [query, count] of [["ordinaryorchid", 1], ["visibleorchid", 1], ["hiddenorchid", 0], ["First or Second", 0]] as const) {
       searchReply = { ...searchTranscripts({ project, query, order }) };
       const search = await call("search_transcripts", { project, query, order, full: true });
       expect(search).toMatchObject({ ok: true, total: count, nextCursor: null });

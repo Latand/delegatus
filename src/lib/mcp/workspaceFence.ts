@@ -308,7 +308,7 @@ export function withWorkspaceMcpFence(
         if (!owner || !allowed(owner)) denied("transcript-owner");
         transcriptOwners.set(path, owner);
         if (!isLegatusProject(owner)) return { project: owner };
-        const projectText = (text: string) => legatusHistoryText(text, (reviewId, taskId) => {
+        const projectText = (text: string, role?: "user" | "assistant" | "system" | "tool") => legatusHistoryText(text, (reviewId, taskId) => {
           const key = JSON.stringify([reviewId, taskId]);
           let form = forms.get(key);
           if (!form) {
@@ -316,7 +316,7 @@ export function withWorkspaceMcpFence(
             forms.set(key, form);
           }
           return !!form.project && allowed(form.project);
-        }, allowed);
+        }, allowed, role);
         return { project: owner, projectText };
       };
       const assert = () => {
@@ -407,7 +407,7 @@ export function withWorkspaceMcpFence(
                   const excerpts = [row, ...(row.fragments ?? [])].flatMap(fragment => {
                     const source = readIndexedMessageAt(pinned.descriptor, pinned.stat.size, row.engine, fragment.byteOffset);
                     if (!source || source.speaker !== fragment.speaker) return [];
-                    const visible = projection(source.body);
+                    const visible = projection(source.body, source.speaker);
                     const snippet = projectedExcerpt(fragment.snippet, visible);
                     if (!snippet) return [];
                     const { byteOffset, lineNumber, speaker, timestamp } = fragment;
