@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { initializeStateCollections, readStateCollectionRevisions, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, readStateCollectionRevisions, sharedStateReadonlyDatabase, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
 import { issueReportDecisionApproves, issueReportFormLanguage, issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { readIssueReportText } from "@/lib/issueReports/store";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
@@ -275,6 +275,15 @@ function consentStore() {
   });
   cachedConsent = { identity: identity(filename), store };
   return store;
+}
+
+/** New previews track consent from creation. Before the ledger migration,
+ * legacy previews still require the decision path to establish operator proof. */
+export function existingDelegatedReportConsent(digest: string): boolean {
+  const filename = statePath("state.sqlite");
+  if (stateCollectionsInitialized(filename, [consentSeed])) return issueReportConsent(digest)(true);
+  const marker = sharedStateReadonlyDatabase(filename).query("SELECT 1 FROM state_collections WHERE collection = ?").get(consentSeed.collection);
+  return !marker && readIssueReportText(digest)?.consentTracked === true;
 }
 
 /** Open before decision admission so the migration never nests a write. */
