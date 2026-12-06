@@ -12,6 +12,7 @@ import type { ExternalRelayCompletion } from "./protocol";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
 import { bindRequesterEntry, canonicalRelayProject, legacyRequesterId, pairedOwnerTier, requesterEntries } from "./trustedRequesters";
 import { requesterLeaseActive, requesterLeaseUntilAsync } from "./requesterLease";
+import { OWNER_QUOTA_SWITCH_PREFIX, ownerQuotaTargetCurrent } from "./ownerQuota";
 
 function currentRunEntry(run: RunRecord, relay: PairedRelay, relays: readonly PairedRelay[]) {
   const target = relay.targets.find(item => item.id === run.targetId);
@@ -96,23 +97,15 @@ export function liveOwnerRelayProject(conversationId: string): string | null {
   return store?.relays.find(relay => relay.id === run?.relayId)?.targets.find(target => target.id === run?.targetId)?.project ?? null;
 }
 
-export function ownerRelayHandoffOutcome(relayId: string, targetId: string, requestId: string) {
-  return readOwnerHandoffTurn(relayId, targetId, requestId)?.handoffOutcome ?? null;
-}
-
-function readOwnerHandoffTurn(relayId: string, targetId: string, requestId: string, expected?: Pick<RunRecord, "leaseId" | "conversationId" | "ownerTurn">) {
+export function ownerHandoffEvidence(expected: RunRecord) {
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     if (ledger.v !== 1) return null;
-    const run = ledger.runs.find(run => run.requestId === requestId && run.relayId === relayId && run.targetId === targetId);
-    if (expected && (run?.leaseId !== expected.leaseId || run?.conversationId !== expected.conversationId
-      || run?.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId)) return null;
-    return run?.ownerTurn ?? null;
+    const run = ledger.runs.find(run => run.requestId === expected.requestId && run.relayId === expected.relayId && run.targetId === expected.targetId);
+    if (!run || run.leaseId !== expected.leaseId || run.conversationId !== expected.conversationId
+      || run.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId) return null;
+    return run.ownerTurn ?? null;
   } catch { return null; }
-}
-
-export function guestOwnerHandoffEvidence(run: RunRecord) {
-  return readOwnerHandoffTurn(run.relayId, run.targetId, run.requestId, run);
 }
 
 /** Persist the actual Viewer handoff result on the live owner request. */
@@ -314,18 +307,26 @@ export function ownerRelayFailureReplyAuthorized(relayId: string, targetId: stri
 /** The fixed deadline notice may precede stop confirmation. It grants no
  * execution authority and still requires current request/relay settings. */
 export function ownerRelayStatusReplyAuthorized(relayId: string, targetId: string, requestId: string, body: ExternalRelayCompletion, plainMax: number): boolean {
-  return isOwnerRequestTimeoutReply(body, plainMax) && ownerRelayReplyAuthorized(relayId, targetId, requestId, "status");
+  return ownerRelayReplyAuthorized(relayId, targetId, requestId, { body, plainMax });
 }
 
-function ownerRelayReplyAuthorized(relayId: string, targetId: string, requestId: string, reply: "agent" | "status" | "failure"): boolean {
+function ownerRelayReplyAuthorized(relayId: string, targetId: string, requestId: string,
+  reply: "agent" | "failure" | { body: ExternalRelayCompletion; plainMax: number }): boolean {
   try {
     const store = JSON.parse(fs.readFileSync(externalRelayFile("relays"), "utf8")) as RelayStore;
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     const run = ledger.runs.find(r => r.requestId === requestId && r.relayId === relayId && r.targetId === targetId);
-    return store.v === 1 && ledger.v === 1 && !!run?.ownerTurn
-      && (reply !== "agent" || !guestOwnerTurn(run.ownerTurn) || run.ownerTurn.seatHandoff === true)
-      && (!run.ownerTurn.cancel || reply === "status" || reply === "failure" && (run.ownerTurn.confirmed === true || !!run.ownerTurn.quarantinedAt) && !!run.ownerTurn.diagnostic)
-      && ownerRunSettingsAllow(run, store);
+    const turn = run?.ownerTurn;
+    if (store.v !== 1 || ledger.v !== 1 || !run || !turn || !ownerRunSettingsAllow(run, store)) return false;
+    if (typeof reply === "object") {
+      const { body, plainMax } = reply;
+      const context = turn.context;
+      return body.outcome === "answered" && body.lease_id === run.leaseId
+        && isOwnerRequestTimeoutReply(body, plainMax, context?.serviceLanguage)
+        && (!context || body.answer.reply_to === (guestOwnerTurn(turn) ? null : context.messageId));
+    }
+    return (reply !== "agent" || !guestOwnerTurn(turn) || turn.seatHandoff === true)
+      && (!turn.cancel || reply === "failure" && (turn.confirmed === true || !!turn.quarantinedAt) && !!turn.diagnostic);
   } catch { return false; }
 }
 
@@ -398,9 +399,40 @@ export function ownerRelayOperationAuthorized(operationId: string, conversationI
     const run = ledger.runs.find(row => row.ownerTurn?.continuation?.operationId === operationId
       && row.conversationId === conversationId);
     const continuation = run?.ownerTurn?.continuation;
-    if (continuation?.retryOfOperationId && (!Number.isFinite(Date.parse(continuation.deadlineAt ?? ""))
+    if ((continuation?.retryOfOperationId || continuation?.quota) && (!Number.isFinite(Date.parse(continuation.deadlineAt ?? ""))
       || Date.now() >= Date.parse(continuation.deadlineAt!))) return false;
     return !!run?.ownerTurn && !run.ownerTurn.prototype && !!run.ownerIdentity && procBackend.processIdentity(run.ownerPid) === run.ownerIdentity
-      && ownerRelayAuthorized(run.relayId, run.targetId, run.requestId);
+      && ownerRelayAuthorized(run.relayId, run.targetId, run.requestId)
+      && (!continuation?.quota || quotaRunAuthorized(run, conversationId, true));
   } catch { return false; }
+}
+
+function quotaRunAuthorized(run: RunRecord, conversationId: string, applied: boolean, accountId?: string | null): boolean {
+  const turn = run.ownerTurn;
+  const retry = turn?.continuation?.quota;
+  const store = readAuthorityStore();
+  const relay = store?.relays.find(item => item.id === run.relayId);
+  const target = relay?.targets.find(item => item.id === run.targetId);
+  return !!retry && !!turn && !!store && !!target && run.conversationId === conversationId
+    && effectiveOwnerRunTier(run, store) === "owner" && !guestOwnerTurn(turn) && !turn.seatHandoff
+    && !turn.cancel && !turn.handoffOutcome && !turn.completionAttempt && !turn.lateAnswer && runHoldsConversation(run)
+    && !!run.ownerIdentity && procBackend.processIdentity(run.ownerPid) === run.ownerIdentity
+    && canonicalRelayProject(target.project) === canonicalRelayProject(retry.project)
+    && (target.engine === "codex" || target.engine === "codex-cloud")
+    && (accountId === undefined || accountId === retry.targetAccountId)
+    && Date.now() < Date.parse(turn.continuation?.deadlineAt ?? "")
+    && ownerQuotaTargetCurrent(agentRegistry(), conversationId as ViewerConversationId, retry, applied);
+}
+
+/** Recovered queue effects must retain the owner's exact project and account. */
+export function ownerQuotaSwitchFence(operationId: string, conversationId: string) {
+  return {
+    authorize(accountId?: string | null) {
+      const requestId = operationId.slice(OWNER_QUOTA_SWITCH_PREFIX.length);
+      const run = (JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger).runs
+        .find(row => row.requestId === requestId && row.ownerTurn?.continuation?.quota?.switchId === operationId);
+      if (!run || !quotaRunAuthorized(run, conversationId, false, accountId))
+        throw new Error("Owner quota account switch authority changed");
+    },
+  };
 }

@@ -24,7 +24,7 @@ import { withdrawRuntimeWake } from "@/lib/orchestrator/seatChannel";
 import { defaultSeatTickAdmissionSources } from "./seatTickAdmissionSources";
 import { readReleaseProject } from "@/lib/release/store";
 import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
-import { recoverSeatQuota } from "./seatQuotaRecovery";
+import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
@@ -559,7 +559,9 @@ export interface SeatTickSources {
       the panel itself reads. Absent: none. Null: read skipped or unavailable. */
   workerAsks?: (project: string, seatConversationId?: string, pauses?: SeatAgendaPauses) => Promise<readonly SeatTickWorkerAskInput[] | import("./types").SeatTickAgendaInput | null>;
   seatTurnOutcome?: (conversationId: string) => Promise<SeatTurnOutcome | null>;
-  recoverQuota?: (project: string) => Promise<boolean>;
+  /** `rotate` is the seat command's rotation, supplied by the tick controller
+      so the quota module never imports the seat command graph itself. */
+  recoverQuota?: (project: string, rotate: typeof import("@/lib/orchestrator/seatCommand").executeOrchestratorRotation) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -868,7 +870,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     },
     wakeResponse: observeSeatWakeResponse,
     wakeResponseStart: captureSeatWakeResponseStart,
-    recoverQuota: recoverSeatQuota,
+    recoverQuota: recoverSeatQuotaFromTick,
     reviveSeatHost: async (request, dependencies) =>
       (await import("@/lib/runtime/structuredRecovery")).recoverDeadStructuredConversation(request, dependencies),
     maintenanceRuns,

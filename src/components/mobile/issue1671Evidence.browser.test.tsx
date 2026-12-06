@@ -8630,6 +8630,31 @@ describe("Legatus identity on the phone (slice 14a)", () => {
   }, 900_000);
 });
 
+describe("blocked seat recovery alarm on the phone", () => {
+  /*
+   * The phone twin of the desktop case in `kanbanBoard.browser.test.tsx`: the
+   * alarm on the delegatus seat's card, on Legatus's card and Legatus's alarm on
+   * the delegatus board and on the Overview, at 390 and 560 px, with the same readings, a click on
+   * its action read for its visible result, and a check that nothing is
+   * written. Frames go to `$LLV_EVIDENCE_DIR/seat-recovery-alarm/phone/`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its touch-size action on the project's seat card and on Legatus's card", async () => {
+    const { captureSeatRecoveryAlarms } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "phone");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-phone-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, true, [390, 560],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen on the phone", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over
@@ -8700,7 +8725,16 @@ describe("Legatus screen on the phone", () => {
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               /* The card's hierarchy (operator, 2026-12-01): facts, the action, the section, on one left edge. */
               body: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => child.hasAttribute("data-legatus-facts") ? "facts"
-                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-incident") ? "incident" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+              /* The incident: its texts inside its box, and a link a thumb can press. */
+              incident: (() => {
+                const section = document.querySelector<HTMLElement>("[data-legatus-incident]");
+                const link = section?.querySelector<HTMLElement>("[data-legatus-incident-form]");
+                return section ? { whole: section.scrollWidth <= section.clientWidth + 0.5, what: section.querySelector("[data-legatus-incident-what]")?.textContent ?? "", doing: section.querySelector("[data-legatus-incident-doing]")?.textContent ?? "",
+                  link: link?.textContent?.trim() ?? null, linkHeight: link ? link.getBoundingClientRect().height : 0 } : null;
+              })(),
+              tone: document.querySelector("[data-mobile2-seat-state-word]")?.getAttribute("data-mobile2-seat-badge") ?? null,
+              strayWithdraw: [...document.querySelectorAll("[data-decision-withdraw]")].filter((node) => !node.closest("[data-decision-card]")).length,
               lefts: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => Math.round(child.getBoundingClientRect().left)),
               /* The screen's own controls keep their fill and padding: the board's button reset never reaches them. */
               fills: [...document.querySelectorAll("[data-legatus-start], [data-legatus-needs-action]")].map((control) => ({
@@ -8741,7 +8775,8 @@ describe("Legatus screen on the phone", () => {
             };
           });
           readings[`${base}-screen`] = screen;
-          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
+          const bodyRows = state === "incident" ? "facts,action,incident,section" : "facts,action,section";
+          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== bodyRows) fail("screen", `the card's rows read ${screen.body.join(",")}`);
           if (new Set(screen.lefts).size > 1) fail("screen", `the card's rows start at ${screen.lefts.join(", ")}`);
           if (screen.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail("screen", `a meter is not a 4 px track ${JSON.stringify(screen.meters)}`);
           if (new Set(screen.meters.map((meter) => meter.right)).size > 1) fail("screen", `the meters' numbers do not line up ${JSON.stringify(screen.meters)}`);
@@ -8755,7 +8790,10 @@ describe("Legatus screen on the phone", () => {
           for (const name of screen.names) if (!name.whole && !name.named) fail("screen", `the card name «${name.text}» is cut with no full name`);
           if (screen.meters.some((meter) => !meter.order.startsWith("band,fill"))) fail("screen", `a meter's band is drawn over its fill ${JSON.stringify(screen.meters)}`);
           if (screen.innerScroll.length) fail("screen", `the column scrolls inside the screen ${JSON.stringify(screen.innerScroll)}`);
-          if (state !== "not-started" && state !== "member" && screen.word !== translate(lang, "orchPanel.badgeWorking")) fail("screen", `the card's word is «${screen.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
+          const word = translate(lang, state === "incident" ? "legatus.incident.word" : "orchPanel.badgeWorking");
+          if (state !== "not-started" && state !== "member" && (screen.word !== word || (state === "incident") !== (screen.tone === "danger"))) fail("screen", `the card's word is «${screen.word}» in ${screen.tone}, not «${word}»`);
+          if (screen.incident && (!screen.incident.whole || !screen.incident.what || !screen.incident.doing || !screen.incident.link || screen.incident.linkHeight < 44)) fail("screen", `the incident section ${JSON.stringify(screen.incident)}`);
+          if (screen.strayWithdraw) fail("screen", "«Withdraw form» is outside the open card");
           for (const head of screen.heads) if (!head.sameRow || head.rightGap > 16) fail("screen", `the controls of ${head.name} leave the name's row or its right edge ${JSON.stringify(head)}`);
           for (const top of new Set(screen.heads.map((head) => head.top))) {
             const row = screen.heads.filter((head) => head.top === top);
@@ -8778,6 +8816,20 @@ describe("Legatus screen on the phone", () => {
             readings[`${base}-answer`] = answer;
             if (answer.top < 0 || answer.bottom > answer.viewport || answer.listScroll !== 0) fail("answer", `the first form's Answer is not reached by the screen's scroll ${JSON.stringify(answer)}`);
             await page.screenshot({ path: path.join(out, `${base}-answer.png`) });
+          }
+          /* The incident's link brings its form into view, open. */
+          if (state === "incident") {
+            await page.locator("[data-legatus-column] [data-decision-row]").first().click();
+            await page.locator("[data-legatus-incident-form]").scrollIntoViewIfNeeded();
+            await page.click("[data-legatus-incident-form]");
+            const form = page.locator('[data-legatus-column] [data-decision-card="open"][data-decision-review="pr_legatus_1"]');
+            if (!await form.waitFor({ timeout: 5_000 }).then(() => true, () => false)) fail("form", "the incident's link does not open its form");
+            else {
+              await page.waitForTimeout(300);
+              const seen = await form.evaluate((node) => { const box = node.getBoundingClientRect(); return box.top < innerHeight && box.bottom > 0; });
+              if (!seen) fail("form", "the form the incident's link opened is off screen");
+            }
+            await page.screenshot({ path: path.join(out, `${base}-form.png`) });
           }
           /* The orchestrators, scrolled into view: the frame of their cards' rows. */
           const grid = page.locator("[data-legatus-screen] [data-legatus-grid]").first();

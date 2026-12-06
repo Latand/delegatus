@@ -2,7 +2,7 @@ import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { normalizeSeatWakeResponse, normalizeWakeResponseStart } from "./seatWakeResponse";
 import { validFormPage } from "./seatTickForms";
 import { normalizeSeatAutoRotation } from "./seatAutoRotationState";
-import { normalizeSeatHostRecovery } from "./seatHostRecovery";
+import { normalizeSeatHostRecovery, normalizeSeatHostRecoveryAlarm } from "./seatHostRecovery";
 import { normalizeSeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
 import { normalizeSeatAuthIncident, normalizeSeatAuthTelegramNotice, normalizeSeatAuthCardNotice } from "./seatAuthIncident";
 import fs from "node:fs";
@@ -286,6 +286,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
   return {
     ...(normalizeSeatAutoRotation(raw.autoRotation) ? { autoRotation: normalizeSeatAutoRotation(raw.autoRotation) } : {}),
     hostRecovery: normalizeSeatHostRecovery(raw.hostRecovery),
+    hostRecoveryAlarm: normalizeSeatHostRecoveryAlarm(raw.hostRecoveryAlarm),
     wakeResponse: normalizeSeatWakeResponse(raw.wakeResponse),
     authIncident: normalizeSeatAuthIncident(raw.authIncident),
     ...(Array.isArray(raw.authNoticesOwed) ? { authNoticesOwed: raw.authNoticesOwed.flatMap((value) => {
@@ -455,6 +456,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     ...(row.catchUpProgress ? { catchUpProgress: row.catchUpProgress } : {}),
     autoRotation: row.autoRotation,
     hostRecovery: row.hostRecovery,
+    hostRecoveryAlarm: row.hostRecoveryAlarm,
     wakeResponse: row.wakeResponse?.seatEpoch === seatEpoch ? row.wakeResponse : undefined,
     authIncident: row.authIncident,
     authNoticesOwed: row.authNoticesOwed,

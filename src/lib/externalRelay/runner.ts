@@ -8,6 +8,7 @@ import { actionOutcomeAnswer } from "./actionOutcome";
 import { CloudFailure, CloudLeaseUnsupported, cloudEnvironment, cloudTransport, runCloudRelay, type CloudTransport } from "./cloud";
 import { scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
+import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
 import { hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { createToolResultMedia } from "./toolResultMedia";
@@ -23,14 +24,14 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { resolveOwnerOutboundContext } from "./ownerOutboundContext";
 import { capacityWaiters, olderCapacityWaiter, enterRelayHold, leaveRelayHold, releasingRelayHolds, type RelayHoldCause } from "./hold";
 import { relayRequestDeadline, remainingMs } from "./deadline";
-import { ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayHandoffOutcome, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
+import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
 import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
-import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
+import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
@@ -52,6 +53,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -60,6 +62,7 @@ import {
   guestAnswerSchema,
   replyAnswerSchema,
   roundSchema,
+  type ExternalRelayAnswer,
   type ExternalRelayDecision,
   handoffAnswerSchema,
   INVALID_REQUESTER_DETAIL,
@@ -250,6 +253,7 @@ export async function runClaimedRequest(
 ): Promise<ExternalRelayCompletion | null> {
   const serviceDeadline = relayRequestDeadline(raw);
   const recovery = runtime?.ownerRecovery;
+  const priorHandoffStatus = ownerFailureHandoffStatus(recovery?.ownerTurn);
   // Recovery has a fresh local admission window, but never reopens the service request.
   const deadline = recovery ? relayRequestDeadline(null) : serviceDeadline;
   const claimId = raw && typeof raw === "object" ? (raw as Record<string, unknown>).request_id : null;
@@ -380,6 +384,7 @@ export async function runClaimedRequest(
   let leaseUnavailable = false;
   let owner: ReturnType<typeof ownerTierFor> = null;
   let ownerExecution = false;
+  let quotaResultStaysLocal = false;
   let executionDeadline = Infinity;
   let executionTimer: ReturnType<typeof setTimeout> | undefined;
   const ownerPastWindow = () => ownerExecution && (!!recovery || leaseUnavailable || Date.now() >= serviceDeadline.at);
@@ -388,6 +393,12 @@ export async function runClaimedRequest(
   let rounds = 0;
   let ownerTools: ReturnType<typeof openOwnerServiceTools> | null = null;
   let localOwnerConversationId: string | null = null;
+  let ownerFailureBinding: RunRecord | undefined;
+  const failureHandoffStatus = () => {
+    if (!ownerFailureBinding || owner?.entry?.tier !== "owner") return undefined;
+    const evidence = ownerHandoffEvidence({ ...ownerFailureBinding, conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
+    return evidence ? evidence.handoffOutcome?.status ?? priorHandoffStatus : undefined;
+  };
   let loop: ReturnType<typeof createToolLoop> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let transport: RelayLeaseTransport | InlineRelayLeaseTransport | null = null;
@@ -424,7 +435,7 @@ export async function runClaimedRequest(
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
-    const actionAnswer = request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
     if (actionAnswer) {
       stagedAttachments = [];
       body = { lease_id: leaseId, outcome: "answered", answer: actionAnswer, duration_ms: Date.now() - deadline.receivedAt };
@@ -451,12 +462,14 @@ export async function runClaimedRequest(
         recordDiagnostic(cause);
         failureReply = true;
         await changeRunAsync(requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic: cause } }), ownerRelayStoreDeadline());
-        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials);
+        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials, priorHandoffStatus);
         if (answer) { body = { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt }; failureNotice = true; }
       }
       if (request?.delivery === "guest" && body.outcome === "answered") {
         const answer = checkedAnswer(body.answer, request, { handoff: false, ignore: false });
-        body = answer && answer.action !== "handoff" ? { ...body, answer } : failed(leaseId, "invalid_answer");
+        const { service } = body.answer;
+        body = answer && answer.action !== "handoff"
+          ? { ...body, answer: { ...answer, ...(service ? { service } : {}) } } : failed(leaseId, "invalid_answer");
       }
       // Persist the local decision before any delivery wait: a restart must
       // leave the generated answer and early declines inspectable.
@@ -471,6 +484,8 @@ export async function runClaimedRequest(
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
+      const finishQuietly = quotaResultStaysLocal && !failureReply
+        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -482,6 +497,11 @@ export async function runClaimedRequest(
         delivery: "unconfirmed",
         ...loopRecord(),
       });
+      if (finishQuietly) {
+        stagedAttachments = [];
+        body = { lease_id: body.lease_id, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+          answer: { action: "ignore", text: "", reply_to: null } };
+      }
       if (!ownerPastWindow() && body.outcome === "answered" && body.answer.action === "reply" && caps?.media && request && stagedAttachments.length && !releaseRequested) {
         try {
           body.answer.attachments = await uploadAnswerAttachments(relay, request, stagedAttachments, deadline.at, callAbort.signal, answerDrops,
@@ -507,11 +527,16 @@ export async function runClaimedRequest(
         catch (error) { answerDrops.push({ part: "answer", reason: error instanceof ExternalRelayError ? error.code : "malformed" }); body = failed(body.lease_id, "invalid_answer"); }
       }
       if (body.outcome === "answered" && body.answer.action === "reply" && caps?.rich && !body.answer.text.trim() && !body.answer.attachments?.length) body = failed(body.lease_id, "invalid_answer");
-      if (caps?.rich) recorder?.annotateV2({ drops: answerDrops, attachments: stagedAttachments.map(({id,kind,filename,size,sha256}) => ({attachment_id:id,kind,filename,bytes:size,sha256})), ...(body.outcome === "answered" ? { answer: body.answer } : {outcome:`${body.outcome}:${body.reason}`}) });
+      if (caps?.rich && !finishQuietly) recorder?.annotateV2({ drops: answerDrops, attachments: stagedAttachments.map(({id,kind,filename,size,sha256}) => ({attachment_id:id,kind,filename,bytes:size,sha256})), ...(body.outcome === "answered" ? { answer: body.answer } : {outcome:`${body.outcome}:${body.reason}`}) });
       journal.outcome = outcomeLabel(body);
       const deliveryStart = Date.now();
       const until = releaseRequested ? deliveryStart : deadline.at;
       if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (finishQuietly && body.outcome === "answered" && ownerPastWindow()) {
+        claimTerminal = true;
+        journal.delivery = null;
+        return body;
+      }
       if (ownerPastWindow() && body.outcome === "answered") {
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
@@ -549,7 +574,7 @@ export async function runClaimedRequest(
           recorder?.annotateV2({ outcome: RELAY_FAILURE_NOTICE_OUTCOME, answer: explained.answer });
         }
       }
-      if (!initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
+      if (!finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
         && (ownerPastWindow() || sent.refusalCode === "lease_lost")
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
@@ -588,7 +613,7 @@ export async function runClaimedRequest(
         await changeRunAsync(requestId, row => ({ ...row,
           ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}) }), ownerRelayStoreDeadline());
       }
-      claimTerminal = sent.delivery !== "refused";
+      claimTerminal = finishQuietly || sent.delivery !== "refused";
       // An unknown acknowledgement still suppresses duplicate execution, but
       // cannot attest that the chat received the proposed answer.
       terminal.completion = claimTerminal && (sent.delivery === "accepted" || completion.outcome !== "answered") ? completion : null;
@@ -687,9 +712,14 @@ export async function runClaimedRequest(
     }
     console.info("External relay owner execution cap reached", { request: requestId.slice(0, 8), elapsed_ms: Date.now() - deadline.receivedAt });
     callAbort.abort();
+    stagedAttachments = [];
     failureNotice = true;
+    const language = owner!.serviceLanguage;
+    const service: ExternalRelayAnswer["service"] = language === undefined ? undefined : { code: "no_answer", language };
     ownerStatusReply = { lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - startedAt,
-      answer: { action: "reply", text: ownerRequestTimeoutText(caps!.plainMax), reply_to: owner!.messageId,
+      answer: { action: "reply", text: ownerRequestTimeoutText(caps!.plainMax, language),
+        reply_to: request?.delivery === "guest" ? null : owner!.messageId,
+        ...(service ? { service } : {}),
         ...(caps!.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } };
     return await finish(ownerStatusReply);
   };
@@ -938,6 +968,11 @@ export async function runClaimedRequest(
         ? ownerRelayStatusReplyAuthorized(relay.id, target.id, requestId, ownerStatusReply, caps!.plainMax)
         : (failureReply ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(relay.id, target.id, requestId);
     };
+    const bindServiceLanguage = (instruction: OwnerInstruction) => {
+      if (instruction.entry?.tier !== "owner") return;
+      instruction.serviceLanguage = recovery ? recovery.ownerTurn?.context?.serviceLanguage : relayServiceLanguage(relay, request);
+    };
+    if (owner && !prototype) bindServiceLanguage(owner);
     if (!intentOwner) bindOwnerReply();
     if (owner && recovery?.ownerTurn?.context) {
       const { localContext, bridgeReport, forward } = recovery.ownerTurn.context;
@@ -998,6 +1033,8 @@ export async function runClaimedRequest(
     const ownerTurn = (instruction: OwnerInstruction): NonNullable<RunRecord["ownerTurn"]> => ({
       clientAttemptId: `relay-owner-${requestId}${recovery ? "-retry" : ""}`,
       ...(recovery ? { restartRetries: 1 as const } : {}),
+      ...(!handoffOnly && instruction.entry?.tier === "owner" && priorHandoffStatus === "uncertain"
+        ? { priorHandoffUncertain: true as const } : {}),
       ...(handoffOnly ? { seatHandoff: true as const } : {}),
       ...(handoffOnly && request.delivery === "guest" ? {
         guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false,
@@ -1179,6 +1216,7 @@ export async function runClaimedRequest(
       if (releaseRequested || Date.now() >= admissionCutoff()) return await finish(declined(leaseId, "busy"));
       handoffOnly = (ownerIntent === "explicit" || ownerIntent === "accepted") && canRouteOwner();
       if (guestOwner && handoffOnly) {
+        bindServiceLanguage(guestOwner);
         record.ownerTurn = ownerTurn(guestOwner);
         await changeRunAsync(requestId, current => ({ ...current, ownerTurn: record.ownerTurn }), ownerRelayStoreDeadline());
         if (leaseUnavailable || callAbort.signal.aborted) return null;
@@ -1385,13 +1423,14 @@ export async function runClaimedRequest(
             turn = preparedOwner;
           }
           const continuing = !!conversation?.conversationId;
+          if (owner && !prototype) ownerFailureBinding = record;
           return prototype ? runPrototypeAnswer(prototype, owner!.messageId, () => {
             if (leaseUnavailable || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked");
           }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined }) : owner ? runOwnerAgent({
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            handoffOutcome: () => owner?.entry?.tier === "owner" ? ownerRelayHandoffOutcome(relay.id, target.id, requestId)?.status : undefined,
+            priorHandoffStatus,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
@@ -1402,6 +1441,9 @@ export async function runClaimedRequest(
             admissionDeadlineAt: requesterTier ? Math.min(executionDeadline, deadline.declineAt) : executionDeadline, accountId: conversation?.conversationId ? null : selectedAccount().accountId,
             hardCapMs: Math.min(cloud || requesterTier ? Math.max(0, executionDeadline - Date.now()) : target.hardCapMinutes * 60_000,
               runtime?.timeoutMs ?? Infinity), ports: runtime?.ownerPorts,
+            canRetryQuota: () => !ownerTools?.actionSent && !ownerTools?.sawUnknown && !ownerParts?.parts().text
+              && !ownerParts?.parts().attachments.length && !ownerParts?.parts().buttons.length,
+            onQuotaResult: () => { quotaResultStaysLocal = !privateOwnerQuotaRequest(request!); },
             onConversation: async (conversationId, initialPrompt) => {
               localOwnerConversationId = conversationId;
               await changeRunAsync(requestId, current => ({ ...current, conversationId }), ownerRelayStoreDeadline());
@@ -1593,6 +1635,7 @@ export async function runClaimedRequest(
       if (pendingBeat) await pendingBeat;
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
+      const service = authoredRelayServiceStatus(result.answer);
       const guest = request.delivery === "guest";
       if (guest && result.status === "done")
         result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
@@ -1625,7 +1668,10 @@ export async function runClaimedRequest(
           transport?.progress(newestProgress);
         }
       }
-      if (!decision || !("kind" in decision)) { completion = decision; break; }
+      if (!decision || !("kind" in decision)) {
+        completion = decision?.action === "reply" && service ? { ...decision, service } : decision;
+        break;
+      }
       const tools = loop!.runCalls(decision.calls, rounds);
       if (executionExpired && await Promise.race([tools, executionExpired]) === "expired") return await finishOwnerTimeout(started);
       await tools;
@@ -1652,7 +1698,7 @@ export async function runClaimedRequest(
           duration_ms: Date.now() - started,
         }
       : owner && diagnostic && failureNotice
-      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials)!, duration_ms: Date.now() - started }
+      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials, failureHandoffStatus())!, duration_ms: Date.now() - started }
       : failed(
           leaseId,
           result?.status === "violation"
@@ -1700,7 +1746,7 @@ export async function runClaimedRequest(
       // Durable custody keeps the reason and its reply even if host control
       // never confirms. Awaited before the stop: its synchronous cutoff write
       // must not contend with this write's file lock.
-      const kept = request ? ownerFailureCustody(request, owner, diagnostic, deadline.at, ownerCredentials) : { diagnostic };
+      const kept = request ? ownerFailureCustody(request, owner, diagnostic, deadline.at, ownerCredentials, failureHandoffStatus()) : { diagnostic };
       try { await changeRunAsync(requestId, current => current.ownerTurn && !current.ownerTurn.diagnostic
         ? { ...current, ownerTurn: { ...current.ownerTurn, ...kept } } : current, ownerRelayStoreDeadline()); }
       catch { console.error("Owner relay diagnostic persistence unavailable; the stop cutoff retries it"); }
@@ -1724,7 +1770,7 @@ export async function runClaimedRequest(
       if (allowOwnerReply?.()) {
         failureNotice = true;
         return await finish({ lease_id: leaseId, outcome: "answered",
-          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials)!, duration_ms: Date.now() - deadline.receivedAt });
+          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials, failureHandoffStatus())!, duration_ms: Date.now() - deadline.receivedAt });
       }
     }
     return await finish(failed(leaseId, "agent_error"));

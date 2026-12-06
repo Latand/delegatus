@@ -132,6 +132,7 @@ export const WORKSPACE_ROUTES = {
   "/api/orchestrator/seat": "project",
   "/api/orchestrator/seat/status": "project",
   "/api/orchestrator/seat/transcript": "project",
+  "/api/orchestrator/seat/unconfirmed": "owner",
   "/api/peer": "peer",
   "/api/peer/[...path]": "peer",
   "/api/peer/v1/[...path]": "peer",
