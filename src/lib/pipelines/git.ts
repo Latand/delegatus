@@ -16,6 +16,7 @@ import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { deliveryPullRequestRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import { appendGitConfigOverride } from "@/lib/git/commandConfig";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
 import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
@@ -1932,14 +1933,6 @@ async function publicationBudget(pipeline: Pipeline, acceptedSha: string, exec: 
 }
 
 const REMOTE_READ_TIMEOUT = "5s";
-export function appendGitConfigOverride(env: Record<string, string | undefined>, key: string, value: string): boolean {
-  const count = Number(env.GIT_CONFIG_COUNT ?? "0");
-  if (!Number.isInteger(count) || count < 0 || count > 64) return false;
-  env.GIT_CONFIG_COUNT = String(count + 1);
-  env[`GIT_CONFIG_KEY_${count}`] = key;
-  env[`GIT_CONFIG_VALUE_${count}`] = value;
-  return true;
-}
 /** A child can retain both inherited kernel fences after its Viewer exits.
     Probe the shared inode and the unique run fence without waiting. The
     executor's own command deadline still owns cancellation and cleanup. */
@@ -2924,7 +2917,8 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
 
       // Preserve the hook already selected for this publication. The installed
       // wrapper checks the advertised destination even on the legacy path.
-      const hooks = path.join(canonicalRoot, "scripts/publication-comparison-hooks");
+      const installedHooks = path.join(canonicalRoot, "dist/gate/publication-comparison-hooks");
+      const hooks = fs.existsSync(installedHooks) ? installedHooks : path.join(canonicalRoot, "scripts/publication-comparison-hooks");
       const hookPath = ["rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"];
       const next = await exec("git", hookPath, pipeline.worktreeDir, pushEnv);
       if (pushEnv.GIT_CONFIG_COUNT === undefined) pushEnv.GIT_CONFIG_COUNT = process.env.GIT_CONFIG_COUNT;
@@ -2936,6 +2930,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
       try {
         if (!fs.statSync(trustedHook).isFile()) throw new Error("expected a hook file");
         fs.accessSync(trustedHook, fs.constants.X_OK);
+        fs.accessSync(path.join(hooks, "../verify-publication-comparison.ts"), fs.constants.R_OK);
       } catch { return { ok: false, error: "the publication comparison hook is unavailable; nothing was published" }; }
       const selected = await exec("git", hookPath, pipeline.worktreeDir, pushEnv);
       if (selected.code !== 0 || selected.stdout.trim() !== trustedHook) {

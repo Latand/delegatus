@@ -1,4 +1,6 @@
-import { boundedRepository } from "@/lib/forge/workLinks";
+import { randomUUID } from "node:crypto";
+import { boundedRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { appendGitConfigOverride } from "@/lib/git/commandConfig";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 
@@ -43,6 +45,13 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   if (!boundedRepository(repository) || !Number.isSafeInteger(number) || !number || number < 1) {
     return refuse("the delivery pull request is invalid");
   }
+  const fetch = await exec("git", ["ls-remote", "--get-url", "--", remote], cwd, undefined,
+    { timeoutMs: REMOTE_READ_TIMEOUT_MS });
+  const endpoint = fetch.stdout.trim();
+  if (fetch.code !== 0 && unavailable(fetch)) return retry;
+  if (fetch.code !== 0 || /[\r\n\0]/.test(endpoint) || githubRepositoryOfRemote(endpoint) !== repository) {
+    return refuse("the publication comparison remote no longer matches the pull request repository");
+  }
   const result = await exec("gh", ["api", "--hostname", "github.com", "--method", "GET", `repos/${repository}/pulls/${number}`],
     cwd, undefined, { timeoutMs: 10_000, maxOutputBytes: 1_048_576 });
   if (result.code !== 0) return unavailable(result) ? retry : refuse("the delivery pull request lookup failed");
@@ -56,11 +65,21 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   if (!sameRepository(pr.head?.repo?.full_name) || typeof pr.head?.ref !== "string" || `refs/heads/${pr.head.ref}` !== destination
     || !remoteSha || pr.head?.sha !== remoteSha) return refuse("the pull request head does not match the observed publication destination");
   const branch = pr.base?.ref;
-  if (typeof branch !== "string" || !validBaseBranch(branch) || `refs/heads/${branch}` === destination) {
+  if (typeof branch !== "string" || branch.includes("\0")) return refuse("the pull request base branch is invalid");
+  const ref = `refs/heads/${branch}`;
+  const format = await exec("git", ["check-ref-format", ref], cwd, undefined, { timeoutMs: REMOTE_READ_TIMEOUT_MS });
+  if (ref === destination || format.code !== 0) {
     return refuse("the pull request base branch is invalid");
   }
-  const ref = `refs/heads/${branch}`;
-  const probe = await exec("git", ["ls-remote", "--heads", remote, destination, ref], cwd, undefined,
+  // Git applies insteadOf once. Map a fresh, exact alias straight to the
+  // verified endpoint and retain the checkout's transport configuration.
+  // Putting the endpoint in command-scoped config keeps it out of argv.
+  const alias = `delegatus-comparison-${randomUUID()}`;
+  const config = { GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT };
+  if (!appendGitConfigOverride(config, `url.${endpoint}.insteadOf`, alias)) {
+    return refuse("the publication comparison remote could not be bound to the ref read");
+  }
+  const probe = await exec("git", ["ls-remote", "--heads", "--", alias, destination, ref], cwd, config,
     { timeoutMs: REMOTE_READ_TIMEOUT_MS });
   if (probe.code !== 0) return unavailable(probe) ? retry : refuse("the live pull request base tip could not be verified");
   const tips = exactBranchTips(probe.stdout, [destination, ref]);

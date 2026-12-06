@@ -28,11 +28,11 @@ elif [[ -n "${LLV_GATE_PUBLICATION_RECEIPT:-}" ]]; then
   refuse_comparison "the publication gate hook is unavailable"
 fi
 
-scripts_root=$(cd "$(dirname "$0")/.." && pwd)
+tooling_root=$(cd "$(dirname "$0")/.." && pwd)
 gate_bun=bun
 if [[ -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
   gate_bun=/usr/local/bin/bun-container
 elif [[ "${LLV_GATE_IMAGE_BUN:-}" == bun-container ]]; then
   gate_bun=bun-container
 fi
-exec "$gate_bun" --no-env-file "$scripts_root/verify-publication-comparison.ts" "$2"
+exec "$gate_bun" --no-env-file "$tooling_root/verify-publication-comparison.ts" "$2"
