@@ -46,8 +46,10 @@ const requireAbsent = (filename: string) => {
 
 function main(): void {
   const [mode, input, approvedDigest, backupDir, lockDescriptor, extra] = process.argv.slice(2);
-  if (process.platform !== "linux" || (mode === "apply" && !process.getuid?.()) || !["inspect-copy", "copy", "apply"].includes(mode ?? "")
-    || !process.env.LLV_STATE_DIR || !input || extra || (mode === "apply") !== Boolean(lockDescriptor))
+  const applying = mode === "apply" || mode === "check-apply";
+  const checkOnly = mode === "check-apply";
+  if (process.platform !== "linux" || (applying && !process.getuid?.()) || !["inspect-copy", "copy", "apply", "check-apply"].includes(mode ?? "")
+    || !process.env.LLV_STATE_DIR || !input || extra || applying !== Boolean(lockDescriptor))
     throw new Error("explicit checkout maintenance mode and state required");
   const state = privateDirectory(process.env.LLV_STATE_DIR);
   const legacy = path.join(state, "agent-registry.json");
@@ -58,7 +60,7 @@ function main(): void {
   if (backend.source !== "descriptor" || backend.mode !== "sqlite" || backend.pendingJsonImport || !filename)
     throw new Error("initialized SQLite registry authority required");
   privateFile(filename);
-  if (mode !== "apply") {
+  if (!applying) {
     if (isOperatorOwnedDirectory(state)) throw new Error("copy must be outside operator state");
     requireAbsent(path.join(state, "self-update"));
   }
@@ -80,8 +82,8 @@ function main(): void {
   }
   if (!approvedDigest || !backupDir) throw new Error("approval digest and private backup directory required");
   const approval = readResumeSetupApproval(privateFile(input, 16 * 1024), approvedDigest);
-  if (approval.mode !== mode) throw new Error("approval mode mismatch");
-  if (mode === "apply") {
+  if (approval.mode !== (checkOnly ? "apply" : mode)) throw new Error("approval mode mismatch");
+  if (applying) {
     const descriptor = Number(lockDescriptor);
     const lockPath = path.join(state, "deploy-verdicts", `lock-${approval.installId}`);
     if (!Number.isSafeInteger(descriptor) || descriptor < 3 || descriptor > 1024
@@ -96,10 +98,12 @@ function main(): void {
   const pointer = path.join(update, `release-${approval.installId}.json`);
   const request = path.join(update, `request-${approval.installId}.json`);
   const launcher = launcherControlFile(request, "launcher");
-  const hotAuthority = mode === "apply" ? readHotStateAuthority(state) : null;
+  const hotAuthority = applying ? readHotStateAuthority(state) : null;
+  const hotReleaseTarget = applying ? readHotStateReleaseTarget(state) : null;
+  const checkoutInstall = applying && hotAuthority === null && hotReleaseTarget === null;
   const verifyAuthority = (owner: ProcessIdentity) => {
     if (!privateFile(descriptor, 4096).equals(backendAtOpen)) throw new Error("registry backend authority changed");
-    if (mode !== "apply") {
+    if (!applying) {
       requireAbsent(update);
       return;
     }
@@ -112,20 +116,46 @@ function main(): void {
       throw new Error("checkout release pointer changed");
     const release = JSON.parse(pointerBytes.toString("utf8"));
     const authority = readHotStateAuthority(state);
+    const releaseTarget = readHotStateReleaseTarget(state);
+    const checkoutInstallUnchanged = checkoutInstall && authority === null && releaseTarget === null;
+    const publishedHotAuthority = !checkoutInstall && hotAuthority !== null && hotReleaseTarget !== null
+      && authority?.mode === "sqlite"
+      && authority.releaseRevision === approval.baselineSha && Boolean(authority.releaseReadyAt)
+      && releaseTarget?.revision === approval.baselineSha
+      && authority.epoch === hotAuthority.epoch
+      && releaseTarget.revision === hotReleaseTarget.revision;
     const epoch = systemBootEpoch();
     if (!record?.checkout || record.releasePointer !== pointer || record.requestFile !== request
-      || release.sha !== approval.baselineSha || readHotStateReleaseTarget(state)?.revision !== approval.baselineSha
-      || authority?.mode !== "sqlite" || authority.releaseRevision !== approval.baselineSha || !authority.releaseReadyAt
-      || authority.epoch !== hotAuthority?.epoch || !epoch || record.web.state !== "healthy" || record.runtimeHost.state !== "healthy"
+      || release.sha !== approval.baselineSha || (!checkoutInstallUnchanged && !publishedHotAuthority)
+      || !epoch || record.web.state !== "healthy" || record.runtimeHost.state !== "healthy"
       || record.web.pid !== owner?.pid || `${owner.pid}:${record.web.startIdentity}` !== owner.startIdentity
       || owner.bootEpoch !== epoch || processIdentityStatus(owner) !== "alive"
       || [record.launcher, record.runtimeHost].some(entry => entry.pid === null || !entry.startIdentity
         || processIdentityStatus({ pid: entry.pid, startIdentity: `${entry.pid}:${entry.startIdentity}`, bootEpoch: epoch }) !== "alive"))
       throw new Error("serving checkout authority changed");
   };
+  if (checkOnly) {
+    if (databaseFileIdentity(state) !== approval.stateIdentity
+      || databaseFileIdentity(filename) !== approval.registryIdentity
+      || databaseFileIdentity(journal) !== approval.journalIdentity)
+      throw new Error("approved maintenance store identity changed");
+    const reader = openResumeSetupRegistry(filename);
+    try {
+      const raw = reader.resumeSetupRow(approval.launchId);
+      const row = raw ? JSON.parse(raw) as { launchId?: string; conversationId?: string; state?: string; admissionOwner?: ProcessIdentity } : null;
+      if (!raw || sha256(raw) !== approval.expectedRowSha256 || row?.launchId !== approval.launchId
+        || row.conversationId !== approval.conversationId || row.state !== "starting" || !row.admissionOwner)
+        throw new Error("approved receipt revision changed");
+      verifyAuthority(row.admissionOwner);
+      console.log(JSON.stringify({ outcome: "checked", mode: "apply",
+        authority: checkoutInstall ? "checkout-install" : "published-hot-state" }));
+      return;
+    } finally { reader.close(); }
+  }
   const result = repairAttestedResumeSetup({ state, filename, journalFile: journal, backupDirectory: backups,
     approval, approvalSha256: approvedDigest, assertAuthority: verifyAuthority,
-    withAuthority: run => mode === "apply" ? withHotStateAuthorityAttempt(state, run) : run() });
+    withAuthority: run => applying && (hotAuthority !== null || hotReleaseTarget !== null)
+      ? withHotStateAuthorityAttempt(state, run) : run() });
   console.log(JSON.stringify({ outcome: result.outcome, type: result.receipt.type,
     settledAt: result.receipt.settledAt, registryRevision: result.receipt.registryRevision,
     backupSha256: result.receipt.backup.sha256 }));

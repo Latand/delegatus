@@ -519,6 +519,7 @@ const registryRowIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_state_page ON registry_rows(collection,json_extract(value_json,'$.state'),row_key)",
   "CREATE INDEX IF NOT EXISTS registry_migration_page ON registry_rows(collection,json_extract(value_json,'$.migration.phase'),row_key)",
   "CREATE INDEX IF NOT EXISTS registry_delivery_claim ON registry_rows(json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.state'),json_extract(value_json,'$.generationId'),json_extract(value_json,'$.admissionSeq'),json_extract(value_json,'$.createdAt'),json_extract(value_json,'$.id'),row_key) WHERE collection='heldDeliveries'",
+  "CREATE INDEX IF NOT EXISTS registry_delivery_runtime ON registry_rows(json_extract(value_json,'$.runtimeConversationId'),json_extract(value_json,'$.state'),row_key) WHERE collection='heldDeliveries'",
   "CREATE INDEX IF NOT EXISTS registry_receipt_claim_owner ON registry_rows(collection,json_extract(value_json,'$.conversationId'),json_extract(value_json,'$.engine'),json_extract(value_json,'$.state'),row_order)",
   "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_origin ON registry_rows(json_extract(value_json,'$.conversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
   "CREATE INDEX IF NOT EXISTS registry_pending_delivery_owner_runtime ON registry_rows(json_extract(value_json,'$.runtimeConversationId'),row_order) WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.terminalState') IS NULL",
@@ -5454,20 +5455,38 @@ export class SqliteAgentRegistryStore {
     return written.value;
   }
 
-  /** Launch-bound work must already be terminal. Conversation work remains
-   *  in its own queue, including work for its predecessor or a later host. */
-  resumeSetupHasActiveDelivery(launchId: string): boolean {
-    return !!this.db.query(`SELECT 1 FROM registry_liveness_entries AS e CROSS JOIN registry_rows AS r
+  /** Launch-bound and conversation-bound work must already be terminal. A
+   *  resume receipt can be the durable owner of accepted input even when that
+   *  input was admitted under another operation id or a historical alias. */
+  resumeSetupHasActiveDelivery(launchId: string, conversationId: string): boolean {
+    return !!this.db.query(`WITH RECURSIVE conversation_ids(id) AS (
+        SELECT ?1
+        UNION
+        SELECT a.row_key FROM registry_rows AS a JOIN conversation_ids AS c
+          ON json_extract(a.value_json,'$')=c.id WHERE a.collection='conversationAliases'
+        UNION
+        SELECT json_extract(a.value_json,'$') FROM registry_rows AS a JOIN conversation_ids AS c
+          ON a.row_key=c.id WHERE a.collection='conversationAliases'
+      )
+      SELECT 1 FROM registry_liveness_entries AS e CROSS JOIN registry_rows AS r
         ON r.collection='entries' AND r.row_key=e.row_key
-      WHERE json_extract(r.value_json,'$.structuredHostOperationId')=?1
-      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?2
+      WHERE json_extract(r.value_json,'$.structuredHostOperationId')=?2
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?3
         AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
       UNION ALL SELECT 1 FROM registry_rows WHERE collection='heldDeliveries'
-        AND json_extract(value_json,'$.command.operationId')=?3
+        AND json_extract(value_json,'$.command.operationId')=?4
         AND COALESCE(json_extract(value_json,'$.state'),'') NOT IN ('delivered','failed')
-      UNION ALL SELECT 1 FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?3
+      UNION ALL SELECT 1 FROM registry_rows WHERE collection='deliveryOperationOwners' AND row_key=?4
         AND COALESCE(json_extract(value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
-      LIMIT 1`).get(launchId, `spawn_${launchId}`, `spawn_message_${launchId}`);
+      UNION ALL SELECT 1 FROM registry_rows AS d WHERE d.collection='heldDeliveries'
+        AND (json_extract(d.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(d.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(d.value_json,'$.state'),'') NOT IN ('delivered','failed')
+      UNION ALL SELECT 1 FROM registry_rows AS o WHERE o.collection='deliveryOperationOwners'
+        AND (json_extract(o.value_json,'$.conversationId') IN (SELECT id FROM conversation_ids)
+          OR json_extract(o.value_json,'$.runtimeConversationId') IN (SELECT id FROM conversation_ids))
+        AND COALESCE(json_extract(o.value_json,'$.terminalState'),'') NOT IN ('delivered','failed')
+      LIMIT 1`).get(conversationId, launchId, `spawn_${launchId}`, `spawn_message_${launchId}`);
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {

@@ -540,6 +540,24 @@ LLV_MCP_PROBE_READ_ONLY=1 bun --no-env-file -e '
 
 ### Apply through the checkout owner
 
+To validate the complete Python-wrapper and child authority path without
+changing the registry, pass `--check-only` to the same command below. This
+checks the private approval and row digest, checkout plan, serving identities,
+release pointer and install lock; it creates no backup and writes no registry
+rows. A checkout install may have neither `hot-state-authority.json` nor
+`viewer-release.json`; that shape is accepted only while both remain absent.
+If either file exists, both must exist and name the approved baseline revision.
+
+```sh
+LLV_STATE_DIR="$installation_state" python3 scripts/repair-checkout-resume.py \
+  --config "$checkout_plan" --artifact-sha "$reviewed_maintenance_sha" \
+  --approval "$apply_approval" --approval-digest "$apply_approval_sha256" \
+  --backup-dir "$backup_dir" --check-only
+```
+
+After the no-write check and the required review, run the authorized apply by
+omitting `--check-only`:
+
 ```sh
 LLV_STATE_DIR="$installation_state" python3 scripts/repair-checkout-resume.py \
   --config "$checkout_plan" --artifact-sha "$reviewed_maintenance_sha" \

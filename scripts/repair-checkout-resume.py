@@ -26,6 +26,12 @@ def private_read(filename, limit):
         return data
 
 
+def owned_lock_directory(lock_dir):
+    directory = lock_dir.lstat()
+    return (stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid()
+            and not directory.st_mode & 0o002)
+
+
 def apply(args, deploy, artifact):
     config = json.loads(private_read(args.config, 65536))
     raw = private_read(args.approval, 16384)
@@ -47,8 +53,7 @@ def apply(args, deploy, artifact):
                 or adapter.head(adapter.release) != adapter.target):
             raise RuntimeError("checkout plan differs from approved repair")
         lock_dir = adapter.state / "deploy-verdicts"
-        directory = lock_dir.lstat()
-        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        if not owned_lock_directory(lock_dir):
             raise RuntimeError("checkout installation lock directory unavailable")
         lock_file = lock_dir / ("lock-" + adapter.install)
         with os.fdopen(os.open(lock_file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "a") as lock:
@@ -73,7 +78,8 @@ def apply(args, deploy, artifact):
             environment["LLV_RESUME_REPAIR_POINTER_DIGEST"] = hashlib.sha256(pointer).hexdigest()
             status = subprocess.run(
                 [adapter.plan["bun"], "--no-env-file", str(artifact / "scripts/repair-checkout-resume.ts"),
-                 "apply", args.approval, args.approval_digest, args.backup_dir, str(lock.fileno())],
+                 "check-apply" if args.check_only else "apply", args.approval, args.approval_digest,
+                 args.backup_dir, str(lock.fileno())],
                 cwd=artifact, env=environment, stdin=subprocess.DEVNULL,
                 timeout=300, pass_fds=(lock.fileno(),), check=False).returncode
             return status if status >= 0 else 128 - status
@@ -88,6 +94,7 @@ def main():
     parser.add_argument("--approval-digest", required=True, help="SHA-256 recorded in the operator approval")
     parser.add_argument("--artifact-sha", required=True, help="reviewed maintenance commit")
     parser.add_argument("--backup-dir", required=True, help="existing private backup directory")
+    parser.add_argument("--check-only", action="store_true", help="verify apply authority and lock without writing")
     args = parser.parse_args()
     if (sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid()
             or not re.fullmatch(r"[a-f0-9]{40}", args.artifact_sha)

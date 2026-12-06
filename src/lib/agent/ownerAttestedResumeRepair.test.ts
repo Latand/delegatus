@@ -36,6 +36,11 @@ function fixture(root: ProcessIdentity = ROOT, artifactPath = "/fixture/history.
   const legacy = path.join(state, "agent-registry.json");
   const filename = path.join(state, "agent-registry.sqlite");
   const journal = path.join(state, `runtime-events-${INSTALL}.sqlite`);
+  const conversation = normalizeRegistry({ version: 2, entries: {}, receipts: {}, conversations: {
+    [CONVERSATION]: { id: CONVERSATION, engine: "codex", generations: [{ id: "fixture-session",
+      path: "/fixture/history.jsonl", accountId: null, launchProfile: {}, historyHash: null, host: null,
+      createdAt: STARTED, archivedAt: null }] },
+  } }).conversations[CONVERSATION]!;
   const owner = captureProcessIdentity(process.pid);
   const row: Partial<SpawnReceipt> = {
     launchId: LAUNCH, conversationId: CONVERSATION, purpose: "resume-successor", engine: "codex",
@@ -49,7 +54,7 @@ function fixture(root: ProcessIdentity = ROOT, artifactPath = "/fixture/history.
   };
   const store = new SqliteAgentRegistryStore(filename, {
     normalize: normalizeRegistry,
-    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {
+    initialSnapshot: normalizeRegistry({ version: 2, entries: {}, conversations: { [conversation.id]: conversation }, receipts: {
       [LAUNCH]: row,
       [LIVE]: { ...row, launchId: LIVE, state: "failed", hostSetup: { ...row.hostSetup, processes: [owner] } },
       [UNCERTAIN]: { ...row, launchId: UNCERTAIN, state: "failed" },
@@ -169,7 +174,7 @@ test.skipIf(process.platform !== "linux")("leaves accepted runtime input intact 
     const journal = new Database(f.journal);
     try {
       const input = JSON.stringify({ state: "unknown", payload: "fixture input" });
-      journal.query("INSERT INTO native_queue_entries VALUES (?, ?, ?)").run("fixture-input", CONVERSATION, input);
+      journal.query("INSERT INTO native_queue_entries VALUES (?, ?, ?)").run("fixture-input", f.approval.conversationId, input);
       expect(f.run().stderr.toString()).toContain("runtime input or host custody is unresolved");
       expect(journal.query("SELECT state_json FROM native_queue_entries").get()).toEqual({ state_json: input });
       expect(f.receiptRows()).toEqual(before);
@@ -186,6 +191,69 @@ test.skipIf(process.platform !== "linux")("leaves accepted runtime input intact 
     } finally { peer.close(); }
     expect(f.run().exitCode).toBe(0);
     expect(f.registry.launchSetupBlocker()).toBe(LIVE);
+  } finally { f.registry.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("fences accepted conversation deliveries until their outcome is terminal", () => {
+  const f = fixture();
+  try {
+    const before = f.receiptRows();
+    const conversation = f.registry.ensureConversation("codex", "/fixture/history.jsonl", null);
+    const delivery = f.registry.holdDelivery(conversation.id, "accepted user input", "accepted-input-key");
+    expect(delivery.state).toBe("assigned");
+    const assigned = f.registry.snapshot();
+    expect(f.run().stderr.toString()).toContain("launch or conversation still owns registry work");
+    expect(f.receiptRows()).toEqual(before);
+    expect(f.registry.snapshot().heldDeliveries[delivery.id]).toEqual(assigned.heldDeliveries[delivery.id]);
+    expect(f.registry.snapshot().deliveryOperationOwners[delivery.command.operationId])
+      .toEqual(assigned.deliveryOperationOwners[delivery.command.operationId]);
+
+    f.registry.recordDeliveryOutcome(delivery.id, "delivery-uncertain");
+    const uncertain = f.registry.snapshot();
+    expect(f.run().stderr.toString()).toContain("launch or conversation still owns registry work");
+    expect(f.receiptRows()).toEqual(before);
+    expect(f.registry.snapshot().heldDeliveries[delivery.id]).toEqual(uncertain.heldDeliveries[delivery.id]);
+    expect(f.registry.snapshot().deliveryOperationOwners[delivery.command.operationId])
+      .toEqual(uncertain.deliveryOperationOwners[delivery.command.operationId]);
+
+    f.registry.recordDeliveryOutcome(delivery.id, "failed");
+    expect(f.run().exitCode).toBe(0);
+    expect(f.registry.snapshot().heldDeliveries[delivery.id]).toMatchObject({
+      state: "failed", text: "accepted user input",
+    });
+  } finally { f.registry.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("conversation aliases keep their unresolved delivery rows fenced", () => {
+  const f = fixture();
+  const alias = `conversation_${fixtureId(9)}`;
+  const copy = path.join(f.state, "alias-registry.sqlite");
+  const runtimeCopy = path.join(f.state, "runtime-alias-registry.sqlite");
+  try {
+    const delivery = f.registry.holdDelivery(f.approval.conversationId, "alias accepted input", "alias-input-key");
+    const withDelivery = f.registry.snapshot();
+    withDelivery.conversationAliases[alias] = f.approval.conversationId;
+    withDelivery.heldDeliveries[delivery.id]!.conversationId = alias as typeof f.approval.conversationId;
+    withDelivery.heldDeliveries[delivery.id]!.runtimeConversationId = alias as typeof f.approval.conversationId;
+    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.conversationId = alias as typeof f.approval.conversationId;
+    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.runtimeConversationId = alias as typeof f.approval.conversationId;
+    const store = new SqliteAgentRegistryStore(copy, { normalize: normalizeRegistry, initialSnapshot: withDelivery });
+    try { expect(store.resumeSetupHasActiveDelivery(LAUNCH, f.approval.conversationId)).toBe(true); }
+    finally { store.close(); }
+
+    const runtimeAlias = { ...withDelivery,
+      heldDeliveries: { ...withDelivery.heldDeliveries,
+        [delivery.id]: { ...withDelivery.heldDeliveries[delivery.id]!,
+          conversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId,
+          runtimeConversationId: alias as typeof f.approval.conversationId } },
+      deliveryOperationOwners: { ...withDelivery.deliveryOperationOwners,
+        [delivery.command.operationId]: { ...withDelivery.deliveryOperationOwners[delivery.command.operationId]!,
+          conversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId,
+          runtimeConversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId } },
+    };
+    const runtimeStore = new SqliteAgentRegistryStore(runtimeCopy, { normalize: normalizeRegistry, initialSnapshot: runtimeAlias });
+    try { expect(runtimeStore.resumeSetupHasActiveDelivery(LAUNCH, f.approval.conversationId)).toBe(true); }
+    finally { runtimeStore.close(); }
   } finally { f.registry.close(); }
 });
 
@@ -241,10 +309,10 @@ test.skipIf(process.platform !== "linux")("a compacted registering projection re
   const f = fixture();
   const journal = new Database(f.journal);
   try {
-    const targetReceipt = { operationId: LAUNCH, idempotencyKey: LAUNCH, conversationId: CONVERSATION,
+    const targetReceipt = { operationId: LAUNCH, idempotencyKey: LAUNCH, conversationId: f.approval.conversationId,
       kind: "spawn", status: "failed", at: OBSERVED };
     const projection = {
-      conversationId: CONVERSATION, host: "registering", turn: "unknown", writerClaim: null, activeTurnId: null,
+      conversationId: f.approval.conversationId, host: "registering", turn: "unknown", writerClaim: null, activeTurnId: null,
       liveTurn: null, pendingReconfigure: null, artifactPath: null, attentionIds: [], nativeTurnClaims: [],
       writerStatus: { host: "unhosted", turn: "idle", activeTurnId: null },
       nativeTurnSeen: true, handoffWriterWorkV2: [{ turns: [] }], recentReceipts: [targetReceipt],
@@ -258,11 +326,11 @@ test.skipIf(process.platform !== "linux")("a compacted registering projection re
       { ...projection, handoffWriterWorkV2: [{ turns: [{}] }] },
       { ...projection, writerClaim: "fixture:1" },
     ]) {
-      save.run(CONVERSATION, JSON.stringify(candidate));
+      save.run(f.approval.conversationId, JSON.stringify(candidate));
       expect(f.run().stderr.toString()).toContain("runtime input or host custody is unresolved");
       expect(f.receiptRows()).toEqual(before);
     }
-    save.run(CONVERSATION, JSON.stringify(projection));
+    save.run(f.approval.conversationId, JSON.stringify(projection));
     const settled = f.run();
     expect(settled.stderr.toString()).toBe("");
     expect(settled.exitCode).toBe(0);
@@ -278,6 +346,7 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("the apply
     const update = path.join(f.state, "self-update");
     const verdicts = path.join(f.state, "deploy-verdicts");
     for (const dir of [update, verdicts]) fs.mkdirSync(dir, { mode: 0o700 });
+    fs.chmodSync(verdicts, 0o775);
     const pointer = path.join(update, `release-${INSTALL}.json`);
     const request = path.join(update, `request-${INSTALL}.json`);
     const launcher = path.join(update, `launcher-${INSTALL}.json`);
@@ -290,17 +359,111 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("the apply
     }
     const digest = write(plan, approval);
     const pointerDigest = write(pointer, { sha: approval.baselineSha });
-    write(path.join(f.state, "hot-state-authority.json"), { schemaVersion: 1, epoch: 1,
-      mode: "sqlite", releaseRevision: approval.baselineSha, updatedAt: OBSERVED,
-      activationReadyAt: OBSERVED, releaseReadyAt: OBSERVED });
-    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: approval.baselineSha });
     const recorded = captureProcessIdentity(process.pid);
     const serving = { pid: recorded.pid, startIdentity: recorded.startIdentity!.split(":").at(-1), state: "healthy" };
     write(launcher, { version: 1, launcher: serving, web: serving, runtimeHost: serving, socket: "/fixture/socket",
       requestFile: request, releasePointer: pointer, checkout: "/fixture/checkout", releasesDir: "/fixture/releases" });
 
+    const config = path.join(f.state, "checkout-plan.json");
+    const planValue = { installId: INSTALL, baselinePointer: { sha: approval.baselineSha }, target: approval.targetSha,
+      checkoutHead: "c".repeat(40), checkout: "/fixture/checkout", releaseDir: `/fixture/releases/${approval.targetSha.slice(0, 12)}`,
+      stateDir: f.state, bun: process.execPath, unit: "delegatus.service", tokenFile: "/fixture/token.env",
+      verificationFile: "/fixture/verification.json" };
+    write(config, planValue);
+    const env: NodeJS.ProcessEnv = { ...process.env, LLV_STATE_DIR: f.state, LLV_RESUME_REPAIR_POINTER_DIGEST: pointerDigest };
+    delete env.LLV_VIEWER_DEPLOY_TARGET;
+    const pythonCheck = `
+import json, pathlib, runpy, subprocess, sys
+wrapper_path = sys.argv[1]
+wrapper = runpy.run_path(wrapper_path)
+config, approval, digest, backup, artifact_sha, artifact = sys.argv[2:]
+plan = json.loads(pathlib.Path(config).read_text())
+class Adapter:
+    def __init__(self):
+        self.plan, self.state, self.install = plan, pathlib.Path(plan['stateDir']), plan['installId']
+        self.checkout, self.release = pathlib.Path(plan['checkout']), pathlib.Path(plan['releaseDir'])
+        self.baseline, self.target = plan['baselinePointer'], plan['target']
+        update = self.state / 'self-update'
+        self.pointer = update / ('release-' + self.install + '.json')
+        self.record_file = update / ('launcher-' + self.install + '.json')
+        self.request_file = update / ('request-' + self.install + '.json')
+        self.trial_file = update / ('trial-' + self.install + '.json')
+    def head(self, target):
+        if pathlib.Path(target) == pathlib.Path(artifact): return artifact_sha
+        if pathlib.Path(target) == self.checkout: return plan['checkoutHead']
+        if pathlib.Path(target) == self.release: return plan['target']
+        raise AssertionError('unexpected head target')
+    def command(self, *args, **kwargs): return []
+    def pending_update(self): return False
+    def jobs(self): return []
+    def serving(self): return {}
+    def close(self): pass
+deploy = {'Checkout': lambda unused: Adapter(), 'path_present': lambda unused: False,
+          'ready': lambda *unused, **kwargs: True,
+          'census_environment': lambda state: {
+              key: value for key, value in __import__('os').environ.items()
+              if key in {'PATH','HOME','TMPDIR','LANG','LANGUAGE','LC_ALL','LC_CTYPE','TZ'}
+          } | {'LLV_STATE_DIR': str(state), 'LLV_VIEWER_CONTROL_URL': 'http://127.0.0.1:1'}}
+real_run_path = runpy.run_path
+runpy.run_path = lambda filename, *args, **kwargs: (
+    deploy if pathlib.Path(filename).name == 'deploy-checkout.py' else real_run_path(filename, *args, **kwargs))
+sys.argv = [wrapper_path, '--config', config, '--approval', approval, '--approval-digest', digest,
+            '--artifact-sha', artifact_sha, '--backup-dir', backup, '--check-only']
+raise SystemExit(wrapper['main']())
+`;
+    const wrapperCheck = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
+      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
+      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    expect(wrapperCheck.stderr.toString()).toBe("");
+    expect(wrapperCheck.exitCode).toBe(0);
+    expect(JSON.parse(wrapperCheck.stdout.toString())).toMatchObject({ outcome: "checked", mode: "apply", authority: "checkout-install" });
+    expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
+    expect(fs.readdirSync(f.backupDirectory)).toEqual([]);
+
+    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: "e".repeat(40) });
+    const mismatchedTarget = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
+      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
+      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    expect(mismatchedTarget.exitCode).not.toBe(0);
+    expect(mismatchedTarget.stderr.toString()).toContain("serving checkout authority changed");
+    expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
+    fs.unlinkSync(path.join(f.state, "viewer-release.json"));
+
+    write(path.join(f.state, "hot-state-authority.json"), { schemaVersion: 1, epoch: 1,
+      mode: "sqlite", releaseRevision: "e".repeat(40), updatedAt: OBSERVED,
+      activationReadyAt: OBSERVED, releaseReadyAt: OBSERVED });
+    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: approval.baselineSha });
+    const mismatchedAuthority = Bun.spawnSync(["python3", "-c", pythonCheck, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"),
+      config, plan, digest, f.backupDirectory, "d".repeat(40), path.resolve(import.meta.dir, "../../..")], {
+      env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    expect(mismatchedAuthority.exitCode).not.toBe(0);
+    expect(mismatchedAuthority.stderr.toString()).toContain("serving checkout authority changed");
+    expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);
+
+    write(path.join(f.state, "hot-state-authority.json"), { schemaVersion: 1, epoch: 1,
+      mode: "sqlite", releaseRevision: approval.baselineSha, updatedAt: OBSERVED,
+      activationReadyAt: OBSERVED, releaseReadyAt: OBSERVED });
+    write(path.join(f.state, "viewer-release.json"), { endpoint: "http://127.0.0.1:1", revision: approval.baselineSha });
+
+    const lockValidation = `
+import os, pathlib, runpy, sys
+module = runpy.run_path(sys.argv[1]); directory = pathlib.Path(sys.argv[2])
+os.chmod(directory, 0o775)
+assert module['owned_lock_directory'](directory)
+os.chmod(directory, 0o777)
+assert not module['owned_lock_directory'](directory)
+os.chmod(directory, 0o775)
+original = os.getuid; os.getuid = lambda: original() + 1
+assert not module['owned_lock_directory'](directory)
+`;
+    expect(Bun.spawnSync(["python3", "-c", lockValidation, path.resolve(import.meta.dir, "../../../scripts/repair-checkout-resume.py"), verdicts], {
+      stdout: "pipe", stderr: "pipe", timeout: 5_000,
+    }).exitCode).toBe(0);
+
     const args = [process.execPath, "--no-env-file", cli, "apply", plan, digest, f.backupDirectory];
-    const env = { ...process.env, LLV_STATE_DIR: f.state, LLV_RESUME_REPAIR_POINTER_DIGEST: pointerDigest };
     const refused = Bun.spawnSync([...args, "3"], { env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
     expect(refused.exitCode).toBe(1);
     expect(f.registry.launchSetupBlocker()).toBe(LAUNCH);

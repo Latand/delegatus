@@ -284,7 +284,8 @@ export function repairAttestedResumeSetup(options: {
             return { result: { outcome: "replayed", receipt: committed } };
           }
           verifyPending(current, raw!, approval, now());
-          if (store.resumeSetupHasActiveDelivery(approval.launchId)) throw new Error("launch still owns registry work");
+          if (store.resumeSetupHasActiveDelivery(approval.launchId, current.conversationId))
+            throw new Error("launch or conversation still owns registry work");
           verifyRuntimeInput(journal, current);
           options.assertAuthority(current.admissionOwner!);
           const { hostSetup, admissionOwner, ...rest } = current;
