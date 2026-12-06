@@ -659,29 +659,51 @@ test("native form media authorizes one file through the team perimeter and reche
     null, { conversationId: destinationWorker }, DESTINATION);
   const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
   const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
-  const read = await runAsMcpHttpCaller({ nativePeer: { pid: 321, startIdentity: "form-reader" } }, () => service.callTool("read_prototype_review", { reviewId: form.id }));
-  if (!read.ok) throw new Error(read.error);
-  const image = (read.rounds as PrototypeRoundRead[])[0]!.variants[0]!.frames[0]!.image;
-  const url = new URL(image.url!, "http://localhost");
-  const fetchImage = (target = url) => {
+  const read = () => runAsMcpHttpCaller({ nativePeer: { pid: 321, startIdentity: "form-reader" } }, () =>
+    service.callTool("read_prototype_review", { reviewId: form.id, clientRequestId: "native-media-replay" }));
+  const urlFrom = (result: Awaited<ReturnType<typeof read>>) => {
+    if (!result.ok) throw new Error(result.error);
+    const image = (result.rounds as PrototypeRoundRead[])[0]!.variants[0]!.frames[0]!.image;
+    return new URL(image.url!, "http://localhost");
+  };
+  const fetchImage = (target: URL) => {
     const req = new NextRequest(target, { headers: { host: "localhost" } });
     expect(proxy(req).headers.get("x-middleware-next")).toBe("1");
     return nativeMediaGET(req);
   };
-  expect(Buffer.from(await (await fetchImage()).arrayBuffer())).toEqual(png);
-  for (const field of ["review", "media", "kind", "caller", "epoch", "task", "project", "until", "proof"]) {
-    const altered = new URL(url);
-    altered.searchParams.set(field, "different");
-    expect((await fetchImage(altered)).status).toBe(403);
-  }
-  const inFlight = await fetchImage();
-  revoke();
-  await expect(inFlight.arrayBuffer()).rejects.toThrow();
-  expect((await fetchImage()).status).toBe(403);
-  grant();
-  expect(Buffer.from(await (await fetchImage()).arrayBuffer())).toEqual(png);
-  designate(project, "conversation_native_form_successor");
-  expect((await fetchImage()).status).toBe(403);
+  setSystemTime(NOW);
+  try {
+    const original = await read();
+    const url = urlFrom(original);
+    expect(Buffer.from(await (await fetchImage(url)).arrayBuffer())).toEqual(png);
+    for (const field of ["review", "media", "kind", "caller", "epoch", "task", "project", "until", "authority", "proof"]) {
+      const altered = new URL(url);
+      altered.searchParams.set(field, "different");
+      expect((await fetchImage(altered)).status).toBe(403);
+    }
+
+    setSystemTime(NOW + 5 * MINUTE);
+    expect((await fetchImage(url)).status).toBe(403);
+    const replay = await read();
+    expect(replay).toMatchObject({ ok: true, replayed: true, waitingReviewId: form.id });
+    const renewed = urlFrom(replay);
+    expect(renewed.toString()).not.toBe(url.toString());
+    expect(Buffer.from(await (await fetchImage(renewed)).arrayBuffer())).toEqual(png);
+
+    const inFlight = await fetchImage(renewed);
+    revoke();
+    await expect(inFlight.arrayBuffer()).rejects.toThrow();
+    expect((await fetchImage(renewed)).status).toBe(403);
+    expect(await read()).toMatchObject({ ok: false });
+    grant();
+    expect((await fetchImage(renewed)).status).toBe(403);
+    const restored = await read();
+    expect(restored).toMatchObject({ ok: true, replayed: true });
+    const restoredUrl = urlFrom(restored);
+    expect(Buffer.from(await (await fetchImage(restoredUrl)).arrayBuffer())).toEqual(png);
+    designate(project, "conversation_native_form_successor");
+    expect((await fetchImage(restoredUrl)).status).toBe(403);
+  } finally { setSystemTime(); }
 }));
 
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {

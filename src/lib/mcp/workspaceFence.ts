@@ -5,7 +5,10 @@ import { runWithNativeCallProof } from "@/lib/attention/nativeCallProof";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { memberTranscriptProject } from "@/lib/team/workspaceAccess";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { legatusHistoryFormProject, legatusHistoryText } from "@/lib/prototypeReview/legatusHistory";
+import { readIndexedMessageAt, type TranscriptSearchItem } from "@/lib/search/transcriptSearch";
+import { snippetSegments } from "@/lib/search/snippet";
 import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
@@ -19,7 +22,7 @@ import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
 import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
-import { captureBoardAliasProof, captureBoardCaller, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
+import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
 
@@ -29,6 +32,16 @@ const NATIVE_PREPARATION_MS = 5_000;
 
 function denied(check: string): never {
   throw new McpToolRefusal(`workspace access denied (${check})`, { code: "workspace_forbidden", retryable: false, check });
+}
+
+function projectedExcerpt(snippet: string, visible: string): string {
+  const occurs = (excerpt: string) => {
+    const segments = snippetSegments(excerpt);
+    const literal = segments.map(segment => segment.text).join("").replace(/^…|…$/g, "");
+    return literal.trim() && segments.some(segment => segment.match) && visible.includes(literal);
+  };
+  if (occurs(snippet)) return snippet;
+  return snippet.split("\n").filter(occurs).join("\n");
 }
 
 // Closed vocabulary: new installation-wide tools cannot accidentally widen a
@@ -221,8 +234,7 @@ export function withWorkspaceMcpFence(
       if (COLLECTIONS.has(tool) && !args.project) args.project = project;
       const aliasesUnchanged = boardRead ? captureBoardAliasProof(named, typeof args.project === "string" ? args.project : "", aliases, aliasSnapshot.displayNames, dependencies, accepted) : undefined;
       const ownSettings = tool === "seat_tick_settings" && legatus ? legatus.project : null;
-      const allowsRead = (target: string | null | undefined) => allowed(target)
-        && (!historyRead || memberTranscriptProject(target));
+      const allowsRead = (target: string | null | undefined) => allowed(target);
       const allowsTarget = (target: string | null | undefined) => Boolean(ownSettings && target === ownSettings) || allowsRead(target);
       const checks: { name: string; project: () => string | null | undefined }[] = legatus ? [] : [{ name: "caller-project", project: () => project }];
       const add = (name: string, project: () => string | null | undefined) => checks.push({ name, project });
@@ -284,14 +296,42 @@ export function withWorkspaceMcpFence(
       }
       if (args.machine || ["bridge_report", "bridge_directive"].includes(tool) && (args.seq !== undefined || args.ref !== undefined)) denied("installation-target");
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
+      const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;
+      const transcriptOwners = new Map<string, string>();
+      const forms = new Map<string, { reviewId: string; taskId?: string; project: string | null }>();
+      const transcriptOwner = (path: string) => {
+        const row = lookup(path);
+        const project = conversationProjectKey(row?.projectOwnership, row?.generations.at(-1)?.launchProfile);
+        return project ? canonicalProject(project) : null;
+      };
+      const projectTranscript = (path: string) => {
+        const owner = transcriptOwner(path);
+        if (!owner || !allowed(owner)) denied("transcript-owner");
+        transcriptOwners.set(path, owner);
+        if (!isLegatusProject(owner)) return undefined;
+        return (text: string) => legatusHistoryText(text, (reviewId, taskId) => {
+          const key = JSON.stringify([reviewId, taskId]);
+          let form = forms.get(key);
+          if (!form) {
+            form = { reviewId, taskId, project: legatusHistoryFormProject(reviewId, taskId) };
+            forms.set(key, form);
+          }
+          return !!form.project && allowed(form.project);
+        }, allowed);
+      };
       const assert = () => {
         assertTranscriptReader();
         assertLegatusCaller();
+        if (historyRead && existingTeamStore()?.workspaceAccessRevision() !== workspaceRevision) denied("transcript-access-changed");
         if (boardRead) {
           assertBoardCaller();
           if (!aliasesUnchanged?.()) denied("board-alias");
         }
         allowed = liveAccess(principal);
+        for (const [path, owner] of transcriptOwners) if (transcriptOwner(path) !== owner || !allowed(owner)) denied("transcript-owner");
+        for (const { reviewId, taskId, project } of forms.values()) {
+          if (project && allowed(project) && legatusHistoryFormProject(reviewId, taskId) !== project) denied("form-project");
+        }
         for (const check of checks) {
           const target = check.project();
           if (check.name === "caller-project") {
@@ -308,7 +348,7 @@ export function withWorkspaceMcpFence(
       };
       assert();
       if (legatus || historyRead) retainResponseAuthority(context ?? {}, assert);
-      const withheldSearchRows = new Set<number>();
+      const searchRows = new Map<number, Partial<TranscriptSearchItem> & { title?: string }>();
       let answerProjects: string[] = [];
       const answerProject = (value: string): boolean => {
         if (allowsTarget(value)) return true;
@@ -336,6 +376,7 @@ export function withWorkspaceMcpFence(
       const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
       return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowsTarget(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
+          ...(historyRead ? { workspaceTranscript: projectTranscript } : {}),
           ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
             assertCaller() { context?.assertCaller?.(); assert(); } } : {}),
           assertResult(answer) {
@@ -353,18 +394,30 @@ export function withWorkspaceMcpFence(
             // The outer fence discards an unscoped search fallback wholesale.
             if (!scope?.resolved) return;
             if (!allowsRead(scope.resolved)) denied("response-scope");
-            // A scanner can group a transcript by its checkout while the registry
-            // owns it under the service project. Check before result compaction.
-            for (const [index, row] of (answer.items as { transcriptPath?: string }[]).entries()) {
-              if (row.transcriptPath) {
-                const path = row.transcriptPath;
-                const target = () => conversationProject(path) ?? scope.resolved;
-                const registered = target();
-                if (!memberTranscriptProject(registered)) withheldSearchRows.add(index);
-                else {
-                  add("transcript-result", target);
-                  if (!allowsRead(registered)) denied("transcript-result");
-                }
+            searchRows.clear();
+            for (const [index, row] of (answer.items as TranscriptSearchItem[]).entries()) {
+              const owner = row.transcriptPath ? transcriptOwner(row.transcriptPath) : null;
+              if (!owner || owner !== canonicalProject(row.project) || owner !== canonicalProject(scope.resolved) || !allowed(owner)) continue;
+              const projection = projectTranscript(row.transcriptPath);
+              if (!projection) searchRows.set(index, {});
+              else {
+                const pinned = (dependencies.pinnedTranscript ?? openPinnedTranscript)(row.transcriptPath);
+                if (!pinned) continue;
+                try {
+                  const excerpts = [row, ...(row.fragments ?? [])].flatMap(fragment => {
+                    const source = readIndexedMessageAt(pinned.descriptor, pinned.stat.size, row.engine, fragment.byteOffset);
+                    if (!source || source.speaker !== fragment.speaker) return [];
+                    const visible = projection(source.body);
+                    const snippet = projectedExcerpt(fragment.snippet, visible);
+                    if (!snippet) return [];
+                    const { byteOffset, lineNumber, speaker, timestamp } = fragment;
+                    return [{ snippet, byteOffset, lineNumber, speaker, timestamp }];
+                  });
+                  if (excerpts.length && pinned.sameIdentity()) {
+                    const [lead, ...fragments] = excerpts;
+                    searchRows.set(index, { ...lead, fragments, title: "Legatus", matched: undefined, missing: undefined });
+                  }
+                } finally { fs.closeSync(pinned.descriptor); }
               }
             }
           }
@@ -391,14 +444,15 @@ export function withWorkspaceMcpFence(
         answerProjects = workspaceDirectory(store).workspaces.flatMap(workspace => workspace.projects);
         if (tool === "search_transcripts" && result.ok) {
           const scope = result.projectScope as { resolved?: string } | undefined;
-          if (!scope?.resolved || !answerProject(scope.resolved)) return { ...result, items: [], total: 0, strongTotal: 0, nextCursor: null, stats: undefined };
-          // Corpus counts and duplicate paths describe the whole installation.
-          const items = (result.items as Record<string, unknown>[])
-            .filter((row, index) => !withheldSearchRows.has(index) && answerProject(String(row.project)))
-            .map(row => ({ ...row, alsoIn: undefined, duplicateCount: undefined }));
-          return { ...result, stats: undefined, items, ...(withheldSearchRows.size ? {
-            total: items.length, strongTotal: undefined, nextCursor: items.length ? result.nextCursor : null,
-          } : {}) };
+          // Index counts, interpretation and continuations include unseen rows
+          // whose current ownership this bounded page cannot prove.
+          const items = !scope?.resolved || !answerProject(scope.resolved) ? [] :
+            (result.items as Record<string, unknown>[]).flatMap((row, index) => {
+              const projected = searchRows.get(index);
+              return projected ? [{ ...row, ...projected, alsoIn: undefined, duplicateCount: undefined }] : [];
+            });
+          return { ...result, projectScope: scope?.resolved && answerProject(scope.resolved) ? scope : undefined,
+            stats: undefined, interpretedAs: undefined, items, total: items.length, strongTotal: undefined, nextCursor: null };
         }
         const answer = result.ok ? projectAnswer(result) : result;
         return answer === undefined ? refuse("response-project") : answer as typeof result;

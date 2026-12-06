@@ -50,7 +50,8 @@ export async function prototypeMediaGET(request: NextRequest,taskId: string,revi
       const currentCaller = world.caller(request);
       if (currentCaller.conversationId !== caller.conversationId) throw new PrototypeProjectAccessError();
       const current = legatusFormTarget(currentCaller.conversationId, reviewId, taskId || null);
-      if (current.seatEpoch !== admitted.seatEpoch || current.project !== admitted.project || current.round.mediaRemovedAt)
+      if (current.seatEpoch !== admitted.seatEpoch || current.project !== admitted.project || current.round.mediaRemovedAt
+        || current.mediaAuthority !== admitted.mediaAuthority)
         throw new PrototypeError("form media access changed", 403);
     } : undefined;
     return await storedMediaResponse(request, round, mediaId, kind, assertAccess);
@@ -63,7 +64,8 @@ export async function nativeFormMediaGET(request: NextRequest) {
     const grant = verifyNativeFormMedia(request.nextUrl.searchParams);
     const resolve = () => {
       const form = legatusFormTarget(grant.caller, grant.review, grant.taskId);
-      if (form.seatEpoch !== grant.epoch || form.project !== grant.project || form.round.mediaRemovedAt || Date.now() >= grant.expiresAt)
+      if (form.seatEpoch !== grant.epoch || form.project !== grant.project || form.round.mediaRemovedAt
+        || !grant.matchesAuthority(form) || Date.now() >= grant.expiresAt)
         throw new PrototypeError("form media access changed", 403);
       return form.round;
     };

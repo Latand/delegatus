@@ -428,6 +428,8 @@ export interface McpToolCallContext {
   curatorResponse?: { assertCurrent?: () => void };
   /** Trusted read projection; never accepted from serialized tool arguments. */
   redactText?: (text: string) => string;
+  /** Resolve the actual history source before reading or clipping its text. */
+  workspaceTranscript?: (path: string) => ((text: string) => string) | undefined;
   signal?: AbortSignal;
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
@@ -438,6 +440,8 @@ export interface McpToolCallContext {
   recordTiming?: (phase: "http", milliseconds: number) => void;
   /** Encoded HTTP-validated prototype identity; the effect endpoint rechecks it. */
   prototypeReceiptScope?: string;
+  /** Call-local media projection from an already authorized exact form read. */
+  refreshPrototypeFormReceipt?: (result: McpToolSuccess) => McpToolSuccess;
   /** #1490: the durable binding this call's dispatch must use. Present only on
       a recoverable mutation's single dispatch; the binding reads its downstream
       idempotency key from here rather than deriving one of its own. */
@@ -3009,7 +3013,9 @@ export function createMcpToolService(
       let effectiveArgs = normalized.args;
       // Receipt pages depend on current project access and retry authority on every call.
       const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
-      const bypassReceipt = RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+      const liveHistory = Boolean(context.workspaceTranscript)
+        && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
+      const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
         || recordedRead
@@ -3041,6 +3047,7 @@ export function createMcpToolService(
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
+        if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can
         // supply the draft bytes to render those locations, including on replay.
         if (typedTool === "issue_report" && effectiveArgs.action === "hints" && result.ok && Array.isArray(result.hintLocations)
@@ -3105,7 +3112,7 @@ export function createMcpToolService(
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
       if (bypassReceipt) {
-        const responseRequestId = recordedRead ? requestId : null;
+        const responseRequestId = recordedRead || liveHistory ? requestId : null;
         if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
         if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");

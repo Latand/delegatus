@@ -40,6 +40,9 @@ import { nativeCallerRefusal } from "@/lib/attention/nativeCaller";
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
+import { publishPrototype } from "@/lib/prototypeReview/store";
+import { indexTranscriptSources, searchTranscripts } from "@/lib/search/transcriptSearch";
+import { openPinnedTranscript, targetedConversationAtPath } from "./bindings";
 
 const W1 = `w_${"a".repeat(32)}`, W2 = `w_${"b".repeat(32)}`;
 const AT = "2026-10-20T09:00:00.000Z";
@@ -419,28 +422,69 @@ test("implicit stage and lesson targets cannot follow an assignment into a forei
   expect(await call("leave_lesson", { none: "No reusable lesson from this stage." })).toMatchObject(REFUSED);
 });
 
-test("placing Legatus in a member workspace does not expose cross-project form history or search fragments", async () => {
+test("member history and search keep accessible Legatus messages and forms beside a withheld form", async () => {
   const project = "legatus:fixture";
   const id = "conversation_service";
-  const transcriptPath = `${id}.jsonl`;
   placeProject(store, owner, project, W1);
-  snapshot.conversations[id] = conversation(id, project, false) as never;
-  for (const tool of ["conversation_messages", "get_conversation"]) {
-    for (const target of [{ conversationId: id }, { transcriptPath }])
-      expect(await call(tool, target)).toMatchObject(REFUSED);
-  }
-  expect(await call("search_transcripts", { project, query: "choice" })).toMatchObject(REFUSED);
-  expect(dispatched).toEqual([]);
+  const [local, foreign] = await Promise.all([own, other].map((project, index) => publishPrototype({
+    clientRequestId: `history-form-${index}`, title: "Choose", questions: formQuestions,
+  }, null, { conversationId: id }, project)));
+  const transcriptPath = path.join(root, `${id}.jsonl`);
+  const row = conversation(id, project, false);
+  row.generations[0]!.path = transcriptPath;
+  snapshot.conversations[id] = row as never;
+  const roots = { roots: [["codex-sessions", root]] as ["codex-sessions", string][], pathAllowed: (candidate: string) => candidate === transcriptPath };
+  dependencies.pinnedTranscript = pathname => openPinnedTranscript(pathname, roots);
+  dependencies.targetedFileEntry = (pathname, options) => targetedConversationAtPath(pathname, options, roots);
+  const header = { type: "session_meta", timestamp: AT, payload: { id: "fixture-thread", cwd: root } };
+  const message = (text: string) => ({ type: "event_msg", timestamp: AT, payload: { type: "user_message", message: text } });
+  const wake = [`Seat tick — ${project}.`, "", "Items:",
+    `- [agenda] ${foreign!.id} — Form in ${other} — Form content: hiddenorchid choice.`,
+    `- [agenda] ${local!.id} — Form in ${own} — Form content: visibleorchid choice.`].join("\n");
+  fs.writeFileSync(transcriptPath, [header, message("ordinaryorchid message"), message(wake)].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const stat = fs.statSync(transcriptPath);
+  await indexTranscriptSources([{ path: transcriptPath, project, engine: "codex", size: stat.size, mtimeMs: stat.mtimeMs }]);
+  rebuild();
 
-  // The index grouped the file by its checkout. Even a fragment with no
-  // review id can disclose the answer through its registered transcript path.
-  searchReply = { items: [{ project: own, transcriptPath, snippet: "Outside choice" },
+  for (const [tool, options] of [["conversation_messages", {}], ["get_conversation", {}], ["get_conversation", { tailLines: 5 }]] as const) {
+    const history = await call(tool, { transcriptPath, full: true, ...options });
+    expect(history).toMatchObject({ ok: true, replayed: false });
+    expect(JSON.stringify(history)).toContain("ordinaryorchid");
+    expect(JSON.stringify(history)).toContain("visibleorchid");
+    expect(JSON.stringify(history)).not.toContain("hiddenorchid");
+    expect(JSON.stringify(history)).not.toContain(foreign!.id);
+  }
+  for (const order of ["newest", "relevance"] as const) {
+    for (const [query, count] of [["ordinaryorchid", 1], ["visibleorchid", 1], ["hiddenorchid", 0]] as const) {
+      searchReply = { ...searchTranscripts({ project, query, order }) };
+      const search = await call("search_transcripts", { project, query, order, full: true });
+      expect(search).toMatchObject({ ok: true, total: count, nextCursor: null });
+      const wire = JSON.stringify(search.ok ? search.items : search);
+      if (count) expect(wire).toContain(query);
+      expect(wire).not.toContain("hiddenorchid");
+      expect(wire).not.toContain(foreign!.id);
+    }
+  }
+});
+
+test("a retired indexed path cannot borrow the requested project's authority", async () => {
+  const project = "legatus:fixture";
+  const old = "older-seat.jsonl", retired = "retired/older-seat.jsonl", current = "current-seat.jsonl";
+  const row = conversation("conversation_service", project, false);
+  row.generations[0]!.path = old;
+  row.generations.push({ ...row.generations[0]!, path: current });
+  snapshot.conversations[row.id] = row as never;
+  searchReply = { items: [{ project: own, transcriptPath: old, snippet: "Outside choice" },
     { project: own, transcriptPath: "conversation_member.jsonl", snippet: "Local choice" }],
-    total: 2, strongTotal: 2, nextCursor: null, projectScope: { resolved: own },
+    total: 120, strongTotal: 120, nextCursor: "unverified-index-continuation", projectScope: { resolved: own },
     stats: { conversationsIndexed: 1, messagesIndexed: 1, fieldsSearched: [], tokenizer: "unicode" } };
-  const search = await call("search_transcripts", { query: "choice", clientRequestId: "indexed-by-checkout" });
-  expect(search).toMatchObject({ ok: true, total: 1, items: [{ snippet: "Local choice" }] });
-  expect(JSON.stringify(search)).not.toContain("Outside choice");
+  for (const path of [old, retired]) {
+    row.generations[0]!.path = path;
+    const search = await call("search_transcripts", { query: "choice", full: true, clientRequestId: "indexed-by-checkout" });
+    expect(search).toMatchObject({ ok: true, total: 1, nextCursor: null, items: [{ snippet: "Local choice" }] });
+    expect(JSON.stringify(search)).not.toContain("Outside choice");
+    expect(JSON.stringify(search)).not.toContain("unverified-index-continuation");
+  }
 });
 
 test("transcript search suppresses global fallback and cross-workspace duplicate metadata", async () => {
@@ -449,12 +493,12 @@ test("transcript search suppresses global fallback and cross-workspace duplicate
   const fallback = await call("search_transcripts", { query: "secret" });
   expect(fallback).toMatchObject({ ok: true, items: [], total: 0, strongTotal: 0, nextCursor: null });
   expect(JSON.stringify(fallback)).not.toContain("Foreign secret");
-  searchReply = { items: [{ project: own, snippet: "Our message", alsoIn: { transcriptPaths: ["conversation_foreign.jsonl"] }, duplicateCount: 2 }],
+  searchReply = { items: [{ project: own, transcriptPath: "conversation_member.jsonl", snippet: "Our message", alsoIn: { transcriptPaths: ["conversation_foreign.jsonl"] }, duplicateCount: 2 }],
     total: 1, strongTotal: 1, nextCursor: null, stats, projectScope: { resolved: own } };
   const scoped = await call("search_transcripts", { query: "message", clientRequestId: "search-scoped" });
   expect(scoped.ok).toBe(true);
   if (!scoped.ok) throw new Error(scoped.error);
-  expect(scoped.items).toEqual([{ project: shortId(own), snippet: "Our message" }]);
+  expect(scoped.items).toEqual([{ project: shortId(own), transcriptPath: "conversation_member.jsonl", snippet: "Our message" }]);
   expect(scoped.stats).toBeUndefined();
 });
 
@@ -474,9 +518,10 @@ test("full result identities refuse colliding foreign and Unassigned projects be
     }
   }
   placeProject(store, owner, foreign, null);
-  searchReply = { items: [{ project: local, snippet: "Our message" }], total: 1, strongTotal: 1, nextCursor: null, projectScope: { resolved: own },
+  snapshot.conversations.conversation_local = conversation("conversation_local", local, false) as never;
+  searchReply = { items: [{ project: local, transcriptPath: "conversation_local.jsonl", snippet: "Our message" }], total: 1, strongTotal: 1, nextCursor: null, projectScope: { resolved: local },
     stats: { conversationsIndexed: 1, messagesIndexed: 1, fieldsSearched: [], tokenizer: "unicode" } };
-  expect(await call("search_transcripts", { query: "message", clientRequestId: "permitted-compact" }))
+  expect(await call("search_transcripts", { project: local, query: "message", clientRequestId: "permitted-compact" }))
     .toMatchObject({ ok: true, items: [{ project: shortId(local), snippet: "Our message" }] });
 });
 

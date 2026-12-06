@@ -69,6 +69,30 @@ export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: strin
   return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision ? null : round.id };
 }
 
+/** Replays keep the original form and decision. The live read owns availability
+ * and URLs, including whether this invocation is using native media grants. */
+export function refreshFormReceiptMedia(saved: PrototypeRoundRead[], current: PrototypeRoundRead[]): PrototypeRoundRead[] {
+  const live = current[0];
+  const media = new Map<string, PrototypeMediaView>();
+  for (const variant of live?.variants ?? []) {
+    for (const frame of variant.frames) {
+      media.set(frame.image.id, frame.image);
+      if (frame.original) media.set(frame.original.id, frame.original);
+    }
+    for (const video of variant.videos) media.set(video.media.id, video.media);
+  }
+  return saved.map(round => {
+    const refresh = (item: PrototypeMediaView) => {
+      const current = round.id === live?.id ? media.get(item.id) : undefined;
+      return { ...item, available: current?.available ?? false, url: current?.url ?? null };
+    };
+    return { ...round, variants: round.variants.map(variant => ({ ...variant,
+      frames: variant.frames.map(frame => ({ ...frame, image: refresh(frame.image), ...(frame.original ? { original: refresh(frame.original) } : {}) })),
+      videos: variant.videos.map(video => ({ ...video, media: refresh(video.media) })),
+    })) };
+  });
+}
+
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
   if (!task.prototypeReviews?.length && task.prototypeReviewReplica) {
     const summary = withPrototypeReviewSummaries([task], index)[0]!.prototypeReview!;
