@@ -9,7 +9,7 @@ import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
-import { currentLegatusSeat, legatusOwnsTasks } from "@/lib/orchestrator/legatusSeat";
+import { captureLegatusTaskAuthority, currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
@@ -17,7 +17,7 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
+import { McpToolRefusal, McpUnadmittedRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
@@ -117,13 +117,29 @@ export function withWorkspaceMcpFence(
         return conversationProjectKey(record?.projectOwnership, record?.generations.at(-1)?.launchProfile, { project: conversationCatalogEntry(id)?.project });
       };
       const project = principal || boardRead ? conversationProject(callerId ?? "") : null;
-      const ownTasks = legatus && ["list_tasks", "get_task", "create_task", "update_task"].includes(tool) ? legatus.project : null;
+      const named = typeof input.project === "string" ? input.project.trim() : "";
+      const serviceTaskCall = ["get_task", "create_task", "update_task"].includes(tool)
+        || tool === "list_tasks" && (!named || named === legatus?.project);
+      const taskAuthority = legatus && serviceTaskCall
+        ? captureLegatusTaskAuthority(legatus, () => {
+          const current = dependencies.attentionAuthority();
+          return current.kind !== "unidentified" && authority.kind !== "unidentified"
+            && current.kind === authority.kind && current.conversationId === callerId
+            && current.evidence === authority.evidence && current.nativeProof === authority.nativeProof
+            ? currentLegatusSeat(callerId) : null;
+        }, () => {
+          throw new McpUnadmittedRefusal("Legatus task authority changed or is off", {
+            code: "workspace_forbidden", check: "legatus-caller", retryable: false,
+          });
+        })
+        : null;
+      const ownTasks = taskAuthority && legatus ? legatus.project : null;
       const assertLegatusCaller = () => {
         if (!legatus) return;
+        taskAuthority?.();
         const current = currentLegatusSeat(callerId);
         const team = existingTeamStore();
         if (current?.seatEpoch !== legatus.seatEpoch || current.project !== legatus.project
-          || (ownTasks && !legatusOwnsTasks(current, ownTasks))
           || JSON.stringify(current.workspace) !== JSON.stringify(legatus.workspace)
           || JSON.stringify(resolvePrincipal(team)) !== principalIdentity
           || (current.workspace && team?.member(current.workspace.memberId)?.status !== "active")
@@ -159,6 +175,16 @@ export function withWorkspaceMcpFence(
         retainResponseAuthority(context ?? {}, assertBoardCaller);
       }
       if (!principal) {
+        if (taskAuthority && !boardRead) {
+          const assertCaller = () => runWithMcpCallerResolution(() => {
+            context?.assertCaller?.();
+            assertLegatusCaller();
+          });
+          retainResponseAuthority(context ?? {}, assertCaller);
+          const result = await service.callTool(tool, input, { ...context, assertCaller });
+          assertCaller();
+          return result;
+        }
         if (!boardRead) return service.callTool(tool, input, context);
         const result = await service.callTool(tool, input, { ...context, assertCaller: assertBoardCaller });
         assertBoardCaller();
@@ -179,7 +205,6 @@ export function withWorkspaceMcpFence(
       const allowedProjects = legatus ? [...new Set(workspaces.flatMap(workspace => workspace.projects))].filter(allowed)
         : workspaces.find(workspace => workspace.id === principal.workspaceId)?.projects ?? [];
       const args = { ...input };
-      const named = typeof input.project === "string" ? input.project.trim() : "";
       const aliasSnapshot = boardRead ? projectAliasSnapshot({ strict: true }) : { aliases: {}, displayNames: {} };
       const aliases = aliasSnapshot.aliases;
       const projectRefusal = (details: Record<string, unknown>) => {
@@ -323,8 +348,10 @@ export function withWorkspaceMcpFence(
       const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
       return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowsTarget(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
-          ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
-            assertCaller() { context?.assertCaller?.(); assert(); } } : {}),
+          ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined } : {}),
+          ...(boardRead || taskAuthority ? {
+            assertCaller() { runWithMcpCallerResolution(() => { context?.assertCaller?.(); assert(); }); },
+          } : {}),
           assertResult(answer) {
           context?.assertResult?.(answer);
           assert();

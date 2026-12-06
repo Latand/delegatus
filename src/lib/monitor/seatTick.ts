@@ -1198,13 +1198,15 @@ function decideLegatus(input: SeatTickCheckInput): SeatTickDecision {
   if (!input.settings.enabled) return { verdict: { kind: "quiet", detail: "Legatus ticking is off" }, state, cards: [] };
   const events = input.seatAgenda ?? [];
   const verdict = agendaWake(events, input.policy.itemsPerWake);
-  const released = input.tasks.filter(task => task.hold?.until && Date.parse(task.hold.until) <= input.now);
-  const taskPage = seatTickTaskPage({ ...input, tasks: released });
+  const taskPage = seatTickTaskPage({ ...input,
+    tasks: input.tasks.filter(task => !task.hold || task.hold.until && Date.parse(task.hold.until) <= input.now),
+  });
   if (taskPage?.rows.length) {
     verdict.taskPage = taskPage;
     const overdue = taskPage.rows.some(row => row.item.reminderKind === "overdue");
+    const unstarted = taskPage.rows.some(row => row.item.reminderKind === "task");
     verdict.reasons.push(overdue ? { kind: "overdue-task", detail: "Legatus has overdue tasks" }
-      : { kind: "interval", detail: "A Legatus task hold expired" });
+      : { kind: "interval", detail: unstarted ? "Legatus has unstarted tasks" : "A Legatus task hold expired" });
   }
   if (events.length || taskPage?.rows.length) return { verdict, state, cards: [] };
   if (!seatTickWakeDue(state.lastWakeAt ?? input.seat.designatedAt ?? null, input.now, input.settings.wakeIntervalMs)) {

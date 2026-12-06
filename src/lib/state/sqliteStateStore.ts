@@ -2857,6 +2857,24 @@ export class SqliteStateCollection<T> {
     `).all(project, now).map(row => row.row_key));
   }
 
+  /** Read one page of unstarted service work ready for its ordinary reminder. */
+  unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[]): string[] {
+    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string]>(`
+      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
+      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?1
+        AND json_extract(value_json,'$.status') IN ('inbox','assigned')
+        AND json_type(value_json,'$.chosen')='true'
+        AND json_extract(value_json,'$.hold') IS NULL
+        AND (task_due_ms IS NULL OR task_due_ms > ?2)
+        AND julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))) <= julianday(?3)
+        AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
+          WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
+        AND row_key NOT IN (SELECT value FROM json_each(?4))
+      ORDER BY julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))), row_key
+      LIMIT 51
+    `).all(project, now, waitingBefore, JSON.stringify(shown)).map(row => row.row_key));
+  }
+
   private prepareTaskTimeRead(): void {
     if (taskTimesReady(this.readDb)) return;
     const ready = withStateWriter(this.filename, db => {

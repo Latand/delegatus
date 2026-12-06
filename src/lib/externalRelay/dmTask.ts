@@ -416,7 +416,7 @@ export async function answerDmTask(
       if (choice && !alreadyCreated && !canUseChoice()) return { state: undefined, result: "expired" };
       const existing = readMutationTask(state.tasks, taskId);
       if (existing) return { state: undefined, result: existing.project !== selected ? "missing" : choice ? "replayed" : "created" };
-      if (alreadyCreated || state.recentCreates.some(receipt => receipt.clientRequestId === key))
+      if (alreadyCreated || state.recentCreates.some(receipt => receipt.scope === undefined && receipt.clientRequestId === key))
         return { state: undefined, result: "missing" };
       if (!seats().some(seat => seat.project === selected)) return { state: undefined, result: "noSeat" };
       const dueTimeZone = operatorTimeZone() ?? undefined;

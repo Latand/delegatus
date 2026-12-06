@@ -6,6 +6,7 @@ import { existingTeamStore } from "@/lib/team/store";
 import { agentRegistry } from "@/lib/agent/registry";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { projectAliasKeys } from "@/lib/projects/aliases";
+import { readOperatorSettings } from "@/lib/operator/settings";
 
 export function localLegatusProject(): string | null {
   const self = readSelf();
@@ -64,4 +65,37 @@ export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof cur
 /** A member-bound designation keeps its private task list while it has live workspace reach. */
 export function legatusOwnsTasks(seat: ReturnType<typeof currentLegatusSeat>, project: string): boolean {
   return !!seat && seat.project === project && legatusReachableProjects(seat)?.length !== 0;
+}
+
+/** Pin the switch revision alongside the designation before a task call can yield. */
+export function captureLegatusTaskAuthority(
+  seat: NonNullable<ReturnType<typeof currentLegatusSeat>>,
+  currentSeat: () => ReturnType<typeof currentLegatusSeat>,
+  refuse: () => never,
+): () => void {
+  const conversationId = seat.conversationId;
+  if (!conversationId) return refuse();
+  const revision = readOperatorSettings().legatus?.changedAt;
+  const workspace = JSON.stringify(seat.workspace);
+  const generation = () => {
+    const registry = agentRegistry();
+    const record = conversationId.startsWith("conversation_")
+      ? registry.conversation(conversationId as `conversation_${string}`)
+      : registry.conversationForPath(conversationId);
+    const latest = record?.generations.at(-1);
+    if (record?.supersededBy || latest?.archivedAt) refuse();
+    return latest?.id ?? null;
+  };
+  const pinnedGeneration = generation();
+  const assert = () => {
+    const current = currentSeat();
+    const setting = readOperatorSettings().legatus;
+    if (!setting?.enabled || setting.changedAt !== revision
+      || current?.state !== "active" || current.seatEpoch !== seat.seatEpoch
+      || current.conversationId !== conversationId || current.project !== seat.project
+      || JSON.stringify(current.workspace) !== workspace
+      || generation() !== pinnedGeneration || !legatusOwnsTasks(current, seat.project)) refuse();
+  };
+  assert();
+  return assert;
 }

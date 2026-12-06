@@ -901,8 +901,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     },
   );
   markTiming("files-project-rate-limits");
-  let effectiveProjectCatalog = projectedProjectCatalog(projectCatalog, registrySnapshot);
   const projectAliases = projectAliasSnapshot();
+  let effectiveProjectCatalog = projectedProjectCatalog(projectCatalog, registrySnapshot)
+    .filter(entry => !isLegatusProject(entry.project) && !isLegatusProject(resolveCatalogAlias(entry.project, projectAliases.aliases)));
   /* Operator-created projects (rail "create project"): catalog rows with zero
      conversations until real sessions land in their root, at which point the
      scanned entry carries the same minted identity and wins this guard. */
@@ -911,7 +912,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     const known = new Set(effectiveProjectCatalog.map((entry) => resolveCatalogAlias(entry.project, projectAliases.aliases)));
     for (const manual of curation.manualProjects) {
       const project = resolveCatalogAlias(manual.project, projectAliases.aliases);
-      if (known.has(project)) continue;
+      if (known.has(project) || isLegatusProject(manual.project) || isLegatusProject(project)) continue;
       known.add(project);
       effectiveProjectCatalog.push({
         project,

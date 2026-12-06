@@ -58,9 +58,9 @@ type ProjectionResult = {
   cacheStatus: "hit" | "joined" | "miss" | "stale";
 };
 type CachedProjection = { key: string; representation: ProjectionRepresentation };
-// v3: decision notices retain their publishing source for form currency.
+// v4: the project catalog excludes the Legatus service project.
 // Older bodies need rebuilding even when their stored data did not change.
-const PERSISTED_PROJECTION_VERSION = 3;
+const PERSISTED_PROJECTION_VERSION = 4;
 type PersistedProjection = {
   version: typeof PERSISTED_PROJECTION_VERSION;
   bodyFile: string;

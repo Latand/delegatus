@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { taskMonitorRef } from "./cards";
 import { postMergeSeatSignals } from "@/lib/forge/postMerge";
 import type { OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
-import { taskIsOverdue, overdueSweepCursor, shownOverdueDates } from "./seatTickReminders";
+import { taskIsOverdue, overdueSweepCursor, SEAT_REMINDER_AFTER_MS, shownLegatusUnstartedTasks, shownOverdueDates } from "./seatTickReminders";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { forEachCooperatively as forEachSharedRow } from "@/lib/cooperative";
 import { forEachSeatTickRow as forEachCooperatively, seatTickYield as yieldToRuntime, assertSeatTickWork, guardedSeatTickPort, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkSignal } from "./seatTickWork";
@@ -587,7 +587,7 @@ export interface SeatTickSources {
   archivedPipelines: () => readonly Pipeline[];
   archivedPipelinesAsync?: () => Promise<readonly Pipeline[]>;
   tasks: () => readonly BoardTask[];
-  legatusTasks?: (project: string, now: number, recipient: string) => BoardTask[];
+  legatusTasks?: (project: string, now: number, recipient: string, shown: readonly string[]) => BoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
   /** The registry's own activity verdict — `agent_activity`'s answer, which is
@@ -884,7 +884,12 @@ export function defaultSeatTickSources(): SeatTickSources {
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
     tasks: () => loadTasksForList(),
-    legatusTasks: (project, now, recipient) => legatusOwnsTasks(currentLegatusSeat(recipient), project) ? loadLegatusTasks(project, undefined, now) : [],
+    legatusTasks: (project, now, recipient, shown) => legatusOwnsTasks(currentLegatusSeat(recipient), project)
+      ? loadLegatusTasks(project, undefined, now, {
+        waitingBefore: new Date(now - SEAT_REMINDER_AFTER_MS).toISOString(),
+        shown: shownLegatusUnstartedTasks(shown, now),
+      })
+      : [],
     overdueTasks: (project, now, shown, cursor, known) => overdueTasks(project, now, undefined, shown, cursor, known),
     lifecycleJournal: readLifecycleJournal,
     seatDeployments: (conversationId) => seatDeploymentsFor(conversationId),
@@ -3533,7 +3538,7 @@ export async function gatherSeatTickInput(
 async function gatherLegatusInput(project: string, state: SeatTickProjectState, policy: SeatTickPolicy, sources: SeatTickSources): Promise<SeatTickCheckInput> {
   const seat = await seatInput(project, policy, sources);
   const now = sources.now();
-  const rows = seat ? sources.legatusTasks?.(project, now, seat.conversationId) ?? [] : [];
+  const rows = seat ? sources.legatusTasks?.(project, now, seat.conversationId, state.itemsShown ?? []) ?? [] : [];
   const tasks: SeatTickTaskInput[] = rows.filter(task => task.project === project && task.status !== "done").map(task => ({
     id: task.id, title: task.text.split(/\r?\n/, 1)[0]!, status: task.status,
     owned: taskEvidenceFor(task).owner !== null, accepted: task.chosen === true,

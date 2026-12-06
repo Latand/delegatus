@@ -15,6 +15,7 @@ import { agentRegistry, AgentRegistry, setAgentRegistryForTests } from "@/lib/ag
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { recordBridgeDirectiveAnswer, recordManagerReport } from "@/lib/bridge/service";
 import { createManualProject, setProjectCrown } from "@/lib/projects/curation";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { replaceConversationCatalog } from "@/lib/scanner/conversationCatalog";
 import { archivedTranscriptPaths } from "@/lib/scanner";
 import { globalCache } from "@/lib/scanner/caches";
@@ -42,7 +43,7 @@ import { filesResponseWorkerPoolDiagnostics, setFilesResponseWorkerRuntimeForTes
 import { deepFreeze } from "@/lib/deepFreeze";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "./projectionQueue";
 import { BoardEncoder } from "@/lib/boardEncoding";
-import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
+import { SUMMARY_BOOTSTRAP_FILE, writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { setFilesResponseDependenciesForTests } from "./dependencies";
 
@@ -2328,6 +2329,23 @@ function file(path: string): FileEntry {
   };
 }
 
+test.each([true, false])("Files keeps the service conversation and omits its project from the catalog (projection: %s)", async projected => {
+  const serviceProject = legatusProjectKey("fixture-install");
+  const service = { ...file("/sessions/service.jsonl"), project: serviceProject, projectName: "Shared name" };
+  const ordinary = { ...file("/sessions/ordinary.jsonl"), project: "ordinary", projectName: "Shared name" };
+  scannedFiles = [service, ordinary];
+  scannedProjectCatalog = scannedFiles.map(row => ({ project: row.project, displayName: "Shared name", smt: row.mtime, conversations: 1 }));
+  if (projected) replaceConversationCatalog(scannedFiles.map(row => ({
+    path: row.path, root: "codex-sessions", name: row.name, project: row.project, projectName: row.projectName,
+    title: row.title, firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: row.mtime, size: row.size,
+  })));
+  const response = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(response.status).toBe(200);
+  const body = await response.json() as { files: FileEntry[]; projectCatalog: ProjectCatalogEntry[] };
+  expect(body.files.find(row => row.path === service.path)?.project).toBe(serviceProject);
+  expect(body.projectCatalog).toMatchObject([{ project: ordinary.project, conversations: 1 }]);
+});
+
 test("a no-transcript structured reservation projects its card from canonical cwd truth", async () => {
   const registry = agentRegistry();
   const cwd = process.cwd();
@@ -4471,6 +4489,42 @@ async function seedSummaryBootstrap(): Promise<string> {
   resetFilesProjectionCacheForTests();
   return body;
 }
+
+test.each(["full", "summary"])("Files rebuilds a saved %s catalog from before service project exclusion", async view => {
+  const project = legatusProjectKey("fixture-install");
+  const service = { ...file("/sessions/saved-service.jsonl"), project };
+  scannedFiles = [service];
+  scannedProjectCatalog = [{ project, displayName: "Legatus", smt: 1, conversations: 1 }];
+  const url = `http://127.0.0.1/api/files${view === "summary" ? "?view=summary" : ""}`;
+  const data = await (await GET(new Request(url))).json();
+  const body = JSON.stringify({ ...data, projectCatalog: scannedProjectCatalog });
+  const digest = createHash("sha1").update(body).digest("hex");
+  const etag = `"${digest}"`;
+  if (view === "summary") {
+    await writeSummaryBootstrap(stateDir, body, etag);
+    const filename = path.join(stateDir, SUMMARY_BOOTSTRAP_FILE);
+    const contents = fs.readFileSync(filename);
+    const manifestEnd = 4 + contents.readUInt32BE();
+    const manifest = JSON.parse(contents.toString("utf8", 4, manifestEnd));
+    const oldManifest = Buffer.from(JSON.stringify({ ...manifest, version: 1 }));
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32BE(oldManifest.length);
+    fs.writeFileSync(filename, Buffer.concat([prefix, oldManifest, contents.subarray(manifestEnd)]));
+  } else {
+    const bodyFile = `files-response-cache-${digest}.json`;
+    fs.writeFileSync(path.join(stateDir, bodyFile), body);
+    fs.writeFileSync(path.join(stateDir, "files-response-cache.json"), JSON.stringify({
+      version: 3, bodyFile, etag, contentType: "application/json", timing: "",
+    }));
+  }
+  resetFilesRouteCacheForTests();
+  resetFilesProjectionCacheForTests();
+  const rebuilt = await GET(new Request(url), () => undefined);
+  expect(rebuilt.headers.get("x-llv-files-projection-cache")).toBe("miss");
+  const response = await rebuilt.json();
+  expect(response.projectCatalog).toEqual([]);
+  expect(response.files.find((row: FileEntry) => row.path === service.path)?.project).toBe(project);
+});
 
 test("a persisted v2 summary bootstraps exact bytes before the current board refines", async () => {
   const saved = await seedSummaryBootstrap();

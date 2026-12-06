@@ -292,7 +292,10 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
     changed = true;
   }
   if (update.legatus && current.legatus?.enabled !== update.legatus.enabled) {
-    next.legatus = { ...update.legatus, changedAt: now };
+    // Each switch transition invalidates earlier authority, even at the same clock tick.
+    const prior = Date.parse(current.legatus?.changedAt ?? "");
+    const changedAt = prior >= Date.parse(now) ? new Date(prior + 1).toISOString() : now;
+    next.legatus = { ...update.legatus, changedAt };
     changed = true;
   }
   if (typeof update.diskCleaner === "boolean" && current.diskCleaner?.value !== update.diskCleaner) {

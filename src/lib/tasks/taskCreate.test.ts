@@ -59,7 +59,7 @@ describe("createTask placement matrix", () => {
 test("service task creation, finding matches and both replay targets require the exact proved project", () => {
   const project = "legatus:local-install";
   const input = { project, placement: "unplaced", text: "Review pending work", findingKey: "pending", clientRequestId: "create-pending" };
-  const authorized = { ...deps, legatusProject: project };
+  const authorized = { ...deps, legatusProject: project, createReceiptScope: "fixture-designation" };
   const refusal = { ok: false, code: "TASK_PROJECT_REFUSED" };
   const forged = { ...input, legatusProject: project };
   expect(createTask([], forged, [], deps)).toMatchObject(refusal);
@@ -69,7 +69,12 @@ test("service task creation, finding matches and both replay targets require the
   expect(created.task).toMatchObject({ project, board: "hidden" });
   expect(deleteTask(created.tasks, created.task.id)).toMatchObject(refusal);
   expect(createTask(created.tasks, input, created.recentCreates, authorized)).toMatchObject({ ok: true, replay: true });
-  expect(createTask(created.tasks, { ...input, project: "ordinary" }, created.recentCreates, deps)).toMatchObject(refusal);
+  expect(createTask(created.tasks, { ...input, project: "ordinary" }, created.recentCreates, deps)).toMatchObject({
+    ok: true, replay: false, task: { project: "ordinary" },
+  });
+  const legacyReceipt = [{ clientRequestId: input.clientRequestId, taskId: created.task.id }];
+  expect(createTask(created.tasks, { ...input, project: "ordinary" }, legacyReceipt, deps)).toMatchObject(refusal);
+  expect(createTask(created.tasks, { ...input, findingKey: undefined }, legacyReceipt, authorized)).toMatchObject({ ok: true, replay: false });
   const recurring = { ...input, clientRequestId: "report-again", progress: 50 };
   expect(createTask(created.tasks, recurring, created.recentCreates, deps)).toMatchObject(refusal);
   expect(createTask(created.tasks, recurring, created.recentCreates, authorized)).toMatchObject({
