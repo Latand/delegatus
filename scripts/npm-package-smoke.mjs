@@ -662,10 +662,10 @@ async function main() {
     const assetCount = await auditStandaloneAssets(root, extractedPackage);
     console.log(`npm package smoke: ${assetCount} standalone runtime assets match their inputs.`);
     await command(bunRuntime, ["test", "src/lib/pipelines/git.test.ts", "-t",
-      "native successor transport fences the comparison \\(receipt success\\)$"], {
+      "native successor transport fences the comparison \\((receipt success|App-only PR receipt success)\\)$"], {
       cwd: root, env: { ...runtimeEnvironment, LLV_PACKAGE_COMPARISON_ROOT: standalone },
     });
-    console.log("npm package smoke: the installed comparison hook chained the receipt gate and verified a synthetic push.");
+    console.log("npm package smoke: the installed comparison hook chained the receipt gate for ordinary and App-only PR reads.");
     const entry = JSON.parse(await command(bunRuntime, ["-e", `
       const { viewerMcpServerEntry } = await import(process.argv[1]);
       console.log(JSON.stringify(viewerMcpServerEntry(process.argv[2], process.env)));

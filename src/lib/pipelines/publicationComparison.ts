@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { boundedRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { appendGitConfigOverride } from "@/lib/git/commandConfig";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 
 export const PUBLICATION_COMPARISON_DIAGNOSTIC = "pre-push: publication comparison: ";
@@ -27,10 +28,38 @@ export function exactBranchTips(stdout: string, refs: readonly string[]): Map<st
 export type PublicationPullRequest = { repository: string; pr: number | undefined; remote: string; branch: string };
 export type PublicationBaseEvidence = { ref: string; sha: string };
 
-function unavailable(result: ExecResult): boolean {
-  return (result.signal === "SIGKILL" && !result.stderr) || result.code === 124 || result.code === 137
-    || (result.code === null && result.stderr.startsWith("command timed out"))
-    || networkFailureIsTransient(`${result.stderr}\n${result.stdout}`);
+function unavailable(result: Partial<ExecResult>): boolean {
+  const { stdout = "", stderr = "" } = result;
+  return (result.signal === "SIGKILL" && !stderr) || result.code === 124 || result.code === 137
+    || (result.code === null && stderr.startsWith("command timed out"))
+    || networkFailureIsTransient(`${stderr}\n${stdout}`);
+}
+
+const refuse = (reason: string) => ({ ok: false as const, error: `publication refused because ${reason}` });
+const retry = { ok: false as const, error: PUBLICATION_COMPARISON_UNAVAILABLE, unavailable: true as const };
+
+async function readPullRequestRef(run: GithubRunner, repository: string, number: number, destination: string, remoteSha: string) {
+  let raw: string;
+  try {
+    // The repository-qualified endpoint is also how githubRunner selects the
+    // credential for this read.
+    raw = await run(["api", `repos/${repository}/pulls/${number}`, "--hostname", "github.com", "--method", "GET"]);
+  } catch (error) {
+    return error instanceof Error && unavailable(error as Partial<ExecResult>)
+      ? retry : refuse("the delivery pull request lookup failed");
+  }
+  let pr: { number?: unknown; state?: unknown; base?: { ref?: unknown; repo?: { full_name?: unknown } };
+    head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } } } | null;
+  try { pr = JSON.parse(raw); }
+  catch { return refuse("the delivery pull request response is invalid"); }
+  if (pr?.number !== number || pr.state !== "open") return refuse("the linked delivery pull request could not be verified as open");
+  const sameRepository = (name: unknown) => typeof name === "string" && name.toLowerCase() === repository;
+  if (!sameRepository(pr.base?.repo?.full_name)) return refuse("the pull request base repository does not match the delivery repository");
+  if (!sameRepository(pr.head?.repo?.full_name) || typeof pr.head?.ref !== "string" || `refs/heads/${pr.head.ref}` !== destination
+    || !remoteSha || pr.head?.sha !== remoteSha) return refuse("the pull request head does not match the observed publication destination");
+  const branch = pr.base?.ref;
+  if (typeof branch !== "string" || branch.includes("\0")) return refuse("the pull request base branch is invalid");
+  return { ok: true as const, ref: `refs/heads/${branch}` };
 }
 
 /** The PR identifies the repository and ref. Git supplies their live tips,
@@ -39,8 +68,6 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   remoteSha: string, exec: ExecPort): Promise<
     ({ ok: true } & PublicationBaseEvidence) | { ok: false; error: string; unavailable?: true }
   > {
-  const refuse = (reason: string) => ({ ok: false as const, error: `publication refused because ${reason}` });
-  const retry = { ok: false as const, error: PUBLICATION_COMPARISON_UNAVAILABLE, unavailable: true as const };
   const { repository, pr: number, remote, branch: destination } = target;
   if (!boundedRepository(repository) || !Number.isSafeInteger(number) || !number || number < 1) {
     return refuse("the delivery pull request is invalid");
@@ -52,21 +79,23 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   if (fetch.code !== 0 || /[\r\n\0]/.test(endpoint) || githubRepositoryOfRemote(endpoint) !== repository) {
     return refuse("the publication comparison remote no longer matches the pull request repository");
   }
-  const result = await exec("gh", ["api", "--hostname", "github.com", "--method", "GET", `repos/${repository}/pulls/${number}`],
-    cwd, undefined, { timeoutMs: 10_000, maxOutputBytes: 1_048_576 });
-  if (result.code !== 0) return unavailable(result) ? retry : refuse("the delivery pull request lookup failed");
-  let pr: { number?: unknown; state?: unknown; base?: { ref?: unknown; repo?: { full_name?: unknown } };
-    head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } } } | null;
-  try { pr = JSON.parse(result.stdout); }
-  catch { return refuse("the delivery pull request response is invalid"); }
-  if (pr?.number !== number || pr.state !== "open") return refuse("the linked delivery pull request could not be verified as open");
-  const sameRepository = (name: unknown) => typeof name === "string" && name.toLowerCase() === repository;
-  if (!sameRepository(pr.base?.repo?.full_name)) return refuse("the pull request base repository does not match the delivery repository");
-  if (!sameRepository(pr.head?.repo?.full_name) || typeof pr.head?.ref !== "string" || `refs/heads/${pr.head.ref}` !== destination
-    || !remoteSha || pr.head?.sha !== remoteSha) return refuse("the pull request head does not match the observed publication destination");
-  const branch = pr.base?.ref;
-  if (typeof branch !== "string" || branch.includes("\0")) return refuse("the pull request base branch is invalid");
-  const ref = `refs/heads/${branch}`;
+  const timeoutMs = 10_000;
+  const run = githubRunner(cwd, timeoutMs, {
+    readExec: async (args, env) => {
+      // ExecPort overlays the parent environment. Keep removals made by the
+      // App credential path when adapting its complete subprocess environment.
+      const overlay = env && { ...env };
+      if (overlay) {
+        for (const key of Object.keys(process.env)) if (!(key in overlay)) overlay[key] = undefined;
+      }
+      const result = await exec("gh", args, cwd, overlay, { timeoutMs, maxOutputBytes: 1_048_576 });
+      if (result.code !== 0) throw Object.assign(new Error("GitHub read failed"), result);
+      return result.stdout;
+    },
+  });
+  const initial = await readPullRequestRef(run, repository, number, destination, remoteSha);
+  if (!initial.ok) return initial;
+  const { ref } = initial;
   const format = await exec("git", ["check-ref-format", ref], cwd, undefined, { timeoutMs: REMOTE_READ_TIMEOUT_MS });
   if (ref === destination || format.code !== 0) {
     return refuse("the pull request base branch is invalid");
@@ -86,6 +115,9 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   const sha = tips?.get(ref);
   if (!sha) return refuse("the live pull request base tip could not be verified");
   if (tips?.get(destination) !== remoteSha) return refuse("the publication destination changed during pull request verification");
+  const confirmed = await readPullRequestRef(run, repository, number, destination, remoteSha);
+  if (!confirmed.ok) return confirmed;
+  if (confirmed.ref !== ref) return refuse("the live pull request base changed during verification");
   return { ok: true, ref, sha };
 }
 

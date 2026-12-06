@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import path from "node:path";
 import { githubRepositoryOfRemote } from "../src/lib/forge/workLinks";
 import {
   PUBLICATION_COMPARISON_CHANGED, PUBLICATION_COMPARISON_DIAGNOSTIC, REMOTE_READ_TIMEOUT_MS,
@@ -18,8 +19,8 @@ const exec: ExecPort = (command, args, cwd, env, options) => {
 };
 
 async function verify(): Promise<string | null> {
-  const { target, base } = JSON.parse(process.env.LLV_GATE_PR_COMPARISON ?? "") as {
-    target: PublicationPullRequest; base: PublicationBaseEvidence;
+  const { target, base, runtimeRoot } = JSON.parse(process.env.LLV_GATE_PR_COMPARISON ?? "") as {
+    target: PublicationPullRequest; base: PublicationBaseEvidence; runtimeRoot: string;
   };
   const cwd = process.cwd();
   const remoteSha = process.env.LLV_GATE_PUBLICATION_REMOTE_HEAD;
@@ -28,6 +29,14 @@ async function verify(): Promise<string | null> {
     || githubRepositoryOfRemote(process.argv[2]) !== target.repository) {
     return "the actual publication transport does not match the pull request destination";
   }
+  const state = process.env.LLV_GATE_STATE_DIR;
+  if (!state || !path.isAbsolute(state) || !path.isAbsolute(runtimeRoot)) {
+    return "the publication comparison could not resolve the publisher's credential context";
+  }
+  // Git commands still inspect the pushing checkout. Forge helpers come from
+  // the controller's runtime, and only this verifier receives its state root.
+  process.chdir(runtimeRoot);
+  process.env.LLV_STATE_DIR = state;
   const current = await readPublicationPullRequestBase(cwd, target, remoteSha, exec);
   if (!current.ok) return current.error;
   if (publicationComparisonChanged(base, current)) return PUBLICATION_COMPARISON_CHANGED;

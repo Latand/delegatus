@@ -2937,7 +2937,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
         return { ok: false, error: "the publication comparison hook could not be selected; nothing was published" };
       }
       Object.assign(pushEnv, {
-        LLV_GATE_PR_COMPARISON: JSON.stringify({ target: comparisonTarget, base: { ref: prBase.ref, sha: prBase.sha } }),
+        LLV_GATE_PR_COMPARISON: JSON.stringify({
+          target: comparisonTarget, base: { ref: prBase.ref, sha: prBase.sha }, runtimeRoot: canonicalRoot,
+        }),
         LLV_GATE_PR_COMPARISON_HOOK: next.stdout.trim(),
         LLV_GATE_PR_COMPARISON_TOKEN: crypto.randomUUID(),
         LLV_GATE_PUBLICATION_REF: comparisonTarget.branch,
