@@ -7,7 +7,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { PrototypeError } from "./input";
 import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
-import { operatorOnlySeatQuestions } from "./legatusEligibility";
+import { legatusOperatorOnlyForm, operatorOnlySeatQuestions } from "./legatusEligibility";
 import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
@@ -39,7 +39,9 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   }
   const approval = purpose === "agenda" && seatRound?.questions?.some(q => q.id === ISSUE_REPORT_QUESTION_ID)
     && conversationId && isCurrentOperatorSeat(conversationId, agentRegistry()) ? legatusReportApproval(round) : null;
-  if ((isLegatusProject(project) && !(approval && project === seat.project)) || operatorOnlySeatQuestions(round, !!approval)
+  const operatorOnly = purpose === "agenda" && conversationId
+    ? legatusOperatorOnlyForm(round, conversationId, !!approval) : operatorOnlySeatQuestions(round);
+  if ((isLegatusProject(project) && !(approval && project === seat.project)) || operatorOnly
     || (approval && !existingDelegatedReportConsent(approval.digest))) throw new PrototypeError("Legatus cannot read this form", 403);
   if (!round.decision) {
     const summary = prototypeReviewSummary(task?.prototypeReviews ?? []);

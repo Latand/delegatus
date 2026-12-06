@@ -16,6 +16,7 @@ import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
+import { operatorDecisions } from "@/lib/prototypeReview/read";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
@@ -874,7 +875,10 @@ test("rotation preserves delivered episodes and delivers unacknowledged and new 
   await reconcileLegatusFormAgenda();
   const first = pendingSeatAgenda(project, 20);
   expect(first.map(row => row.ref).sort()).toEqual([shown.id, settled.id].sort());
+  const firstPage = pendingSeatAgenda(project, 1).map(agendaVersionFor);
+  expect(firstPage).toHaveLength(1);
   await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
+  expect(seatAgendaAuthorized(project, LEGATUS, firstPage)).toBe(false);
   mutatePrototypeRound(null, settled.id, round => {
     round.decision = { chosen: [], comment: "", at: AT, decidedBy: { kind: "operator" },
       delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
@@ -897,8 +901,31 @@ test("rotation preserves delivered episodes and delivers unacknowledged and new 
   expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
   for (const id of [queued.id, fresh.id]) expect(rig.sent[0]!.text).toContain(id);
   for (const id of [shown.id, settled.id]) expect(rig.sent[0]!.text).not.toContain(id);
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
   await reconcileLegatusFormAgenda();
   expect(pendingSeatAgenda(project, 20)).toEqual([]);
+}));
+
+test("a taskless question published by the current Legatus waits for the operator without waking its author", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const service = createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), {
+    ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker", conversationId: LEGATUS, role: "legatus" }),
+  }), new MemoryMcpReceiptStore());
+  for (const target of [project, DESTINATION]) {
+    const round = await publishPrototype({ clientRequestId: target, title: "Operator choice", questions }, null, { conversationId: LEGATUS }, target);
+    expect(await service.callTool("legatus_decide", { reviewId: round.id, skip: true, clientRequestId: target }))
+      .toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(operatorDecisions(target).decisions.map(item => item.id)).toContain(round.id);
+    expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
+  }
+  await reconcileLegatusFormAgenda();
+  expect(pendingSeatAgenda(project, 1)).toEqual([]);
+  const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "operator-question-tick.json") }));
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(0);
 }));
 
 test("only the Legatus seat runs the capacity check, including a tick with no model wake due", () => isolated(async project => {

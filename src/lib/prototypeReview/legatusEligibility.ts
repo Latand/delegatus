@@ -7,3 +7,8 @@ export function operatorOnlySeatQuestions(round: PrototypeReviewRound, approvedI
   return round.taskId === null && !!round.questions?.some(question =>
     question.skippable === false || question.id === APP_CONNECT_QUESTION || (!approvedIssueReport && question.id === ISSUE_REPORT_QUESTION_ID));
 }
+
+export function legatusOperatorOnlyForm(round: PrototypeReviewRound, recipient: string, approvedIssueReport: boolean): boolean {
+  return operatorOnlySeatQuestions(round, approvedIssueReport)
+    || (round.taskId === null && round.source.conversationId === recipient && !approvedIssueReport);
+}

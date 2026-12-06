@@ -108,7 +108,9 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   if (reachable?.length === 0) return [];
   const sender = !legatus && seat?.conversationId && legatusSeatProjectAccess(seat)(project) ? seat.conversationId : "";
   const includeForms = legatus && legatusDecisionsEnabled();
-  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
+  // An early return from Bun's statement iterator leaves the read transaction
+  // open. Finalize this selection before the shared reader checks delivery.
+  using select = db.prepare<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
     `SELECT * FROM seat_agenda WHERE target = ?1 AND pending = 1 AND id NOT IN (SELECT value FROM json_each(?2))
       AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
       AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5)))

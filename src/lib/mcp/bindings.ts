@@ -31,6 +31,7 @@ import { resolvePrototypeReviewId as resolveStoredReviewId } from "@/lib/prototy
 import { resolveIssueReportDigest } from "@/lib/issueReports/store";
 import { shortId, shortenHashesInText } from "@/lib/shortIds";
 import { relayAnswerOp } from "@/lib/externalRelay/ownerAnswer";
+import { markGuestOwnerHandoffAttempt } from "@/lib/externalRelay/ownerAuthority";
 import { ExternalRelayError as RelayAnswerError } from "@/lib/externalRelay/client";
 import { DocumentRefusal as RelayDocumentRefusal } from "@/lib/telegram/bot/documents";
 import { relayServiceToolsOp } from "@/lib/externalRelay/ownerServiceTools";
@@ -9054,7 +9055,14 @@ function orchestratorSendProject(args: McpToolArgs, ownerConversationId: string 
 }
 
 async function bindOrchestratorSend(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, forRecovery = false): Promise<McpRequestBindingInput> {
-  try { return await bindOrchestratorSendCore(args, dependencies, forRecovery); }
+  try {
+    if (!forRecovery && ownerRelayCaller(dependencies)) {
+      const ownerConversationId = attributionOf(dependencies).conversationId!;
+      if (!await markGuestOwnerHandoffAttempt(ownerConversationId))
+        throw new McpToolRefusal("The guest handoff attempt could not be recorded.", { code: "relay_evidence_unavailable" });
+    }
+    return await bindOrchestratorSendCore(args, dependencies, forRecovery);
+  }
   catch (error) {
     const attribution = attributionOf(dependencies);
     if (!forRecovery && ownerRelayCaller(dependencies) && attribution.conversationId) {
@@ -9122,7 +9130,9 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   const ownerConversationId = !seat && owner && !owner.requesterRequestId ? attribution.conversationId : null;
   // An original claim already froze its project, including a default from the relay target.
   if (forRecovery && (args.project !== undefined || !ownerConversationId)) required(args, "project");
-  const named = forRecovery ? null : orchestratorSendProject(args, ownerConversationId);
+  const forward = ownerConversationId ? handoff?.forward : undefined;
+  const named = forRecovery ? null : args.project === undefined && forward
+    ? forward.project : orchestratorSendProject(args, ownerConversationId);
   let project: string | null = null;
   if (named !== null) {
     try { project = resolveOrchestratorToolProject(named, dependencies); }
@@ -9131,6 +9141,8 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
       project = ownerSpokenProject(named, dependencies, error);
     }
   }
+  if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
+    throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
   if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });

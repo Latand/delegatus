@@ -261,7 +261,7 @@ export function structuredClaimIdentity(owner: string): ProcessIdentity | null {
 }
 
 /** Indexed by generation; cleanup custody survives any change of claimant. */
-function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
+export function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
   return registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(receipt =>
     receipt.key?.engine === key.engine && receipt.hostSetup?.adoptionClaimEpoch !== undefined
       && !receipt.hostSetup.cleanupConfirmed);
@@ -2390,7 +2390,7 @@ const CLAIMABLE_RECEIPT_STATES = new Set(["starting", "pane-bound", "host-verifi
 
 type LaunchSetupReceipt = Pick<SpawnReceipt, "hostSetup" | "key" | "state" | "admissionOwner">;
 
-function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
+export function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
   return !receipt.key && !receipt.hostSetup?.cleanupConfirmed ? receipt.hostSetup : undefined;
 }
 
