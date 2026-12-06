@@ -300,6 +300,8 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
   currentGeneration?: boolean;
   /** Generation identity checked independently from the retry-claim fence. */
   generationMatches?: boolean;
+  /** The native entry exists and records no writer claim. */
+  writerClaimReleased?: boolean;
   /** Internal retry proof from the original receipt, current generation and
       native entry. It grants no public path resolution or execution completion. */
   retryIdentity?: { engine: string; sessionId: string; artifactPath: string } | null;
@@ -2228,6 +2230,7 @@ export function defaultPipelinePorts(
           && !engineProcessMayRun(evidence.entry) && !capturedTreeMayRun(evidence.entry),
         currentGeneration: stageLaunchGenerationMatches(receipt, evidence.generation, evidence.entry),
         generationMatches: stageLaunchGenerationIdentityMatches(receipt, evidence.generation, evidence.entry),
+        writerClaimReleased: evidence.entry?.claimOwner === null,
         retryIdentity: receipt.transport === "structured" && !receipt.retryClaim
           && stageLaunchGenerationIdentityMatches(receipt, evidence.generation, evidence.entry)
           && receipt.key?.engine === receipt.engine && evidence.generation?.id === receipt.key?.sessionId
@@ -18571,6 +18574,7 @@ async function applyPipelinePatch(
         if (attempt.state === "failed" && attempt.suspension) {
           const { conversationId, launchId } = attempt;
           const exitRefusal = { error: "the suspended attempt's host exit and current custody could not be verified. Retry was cancelled", status: 409 };
+          const writerRefusal = { error: "the suspended attempt has unresolved registry writer custody. Retry once it settles", status: 409 };
           const custodyRefusal = { error: "the suspended attempt has pending delivery or continuation custody. Retry once it settles", status: 409 };
           if (pipeline.state !== "needs_decision" || !pipeline.lastPassedCommit || !attempt.completedAt
             || !attempt.providerWait?.retryCancelled || attempt.paneId || openRuntimeSwitch(attempt)
@@ -18582,30 +18586,38 @@ async function applyPipelinePatch(
             pipeline.cursor!.admittedAt = now;
             recordHandLaunch(pipeline, actor, now);
             await newAttempt(pipeline, stage, now, req.repeatReason ?? "unknown");
-            // Confirm the original exit and the latest generation after admission to the cut journal.
             const host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
-            const exitStillCurrent = () => ports.conversationHostExited?.(conversationId, launchId)
-              && ports.spawnReceipt(launchId)?.generationMatches === true
-              && !ports.stageHostTreeStillRunning?.([conversationId]);
-            if (host?.state !== "gone" || !exitStillCurrent()) return exitRefusal;
+            const hostCustodyRefusal = () => {
+              const launch = ports.spawnReceipt(launchId);
+              if (!ports.conversationHostExited?.(conversationId, launchId) || launch?.generationMatches !== true
+                || ports.stageHostTreeStillRunning?.([conversationId])) return exitRefusal;
+              // Resume can acquire the writer before publishing a new native host or generation.
+              return launch.writerClaimReleased === true ? null : writerRefusal;
+            };
+            if (host?.state !== "gone") return exitRefusal;
+            const hostRefusal = hostCustodyRefusal();
+            if (hostRefusal) return hostRefusal;
             const continuationHeld = () => ports.conversationDeliveryOutstanding?.(conversationId) !== false || recordedHostHeld(conversationId);
             if (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
               || continuationHeld()) return custodyRefusal;
             const exitChanged = new Error(exitRefusal.error);
+            const writerChanged = new Error(writerRefusal.error);
             const custodyChanged = new Error(custodyRefusal.error);
             const registryUnavailable = new Error("the suspended attempt's delivery custody could not be verified because the registry writer was unavailable. Retry once it settles");
             try {
               await persist([pipeline], (commit, stateFilename) => {
                 // State writer admission can wait. Check custody again with
-                // delivery fenced through the retry commit.
+                // registry writes fenced through the retry commit.
                 if (!ports.withRetryRegistryWriter?.(stateFilename, () => {
                   assertAuthority?.();
-                  if (!exitStillCurrent()) throw exitChanged;
+                  const refusal = hostCustodyRefusal();
+                  if (refusal) throw refusal === writerRefusal ? writerChanged : exitChanged;
                   if (continuationHeld()) throw custodyChanged;
                 }, commit)) throw registryUnavailable;
               });
             } catch (error) {
               if (error === exitChanged) return exitRefusal;
+              if (error === writerChanged) return writerRefusal;
               if (error === custodyChanged) return custodyRefusal;
               if (error === registryUnavailable) return { error: registryUnavailable.message, status: 409 };
               throw error;

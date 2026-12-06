@@ -202,6 +202,7 @@ test.each([
   ["split", "registry writer busy"],
   ["shared", "confirmed exit"],
   ["shared", "delivery during writer admission"],
+  ["shared", "host claim during writer admission"],
 ] as const)("retry-stage preserves a failed suspension with %s storage and %s", async (layout, custody) => {
   const root = fs.mkdtempSync(path.join(sandbox, "suspended-"));
   const pipeline = parkedPipeline();
@@ -280,6 +281,7 @@ test.each([
   let p: Awaited<ReturnType<typeof protocol>> | undefined;
   let writer: Database | undefined;
   let deliveryRace: Promise<{ waited: boolean; delivery: ReturnType<typeof registry.holdDelivery> }> | undefined;
+  let claimRace: Promise<{ launchId: string; claimOwner: string; claimEpoch: number }> | undefined;
   try {
     if (layout === "shared") process.env.LLV_STATE_DIR = root;
     const identity = captureProcessIdentity(child.pid!);
@@ -335,7 +337,29 @@ test.each([
       conversationDeliveryOutstanding: conversationId => {
         const outstanding = production.conversationDeliveryOutstanding!(conversationId);
         if (writer || conversationId !== original.conversationId) return outstanding;
-        if (custody === "delivery during writer admission") {
+        if (custody === "host claim during writer admission") {
+          expect(outstanding).toBe(false);
+          const stateWriter = new Database(stateFile);
+          writer = stateWriter;
+          stateWriter.exec("BEGIN IMMEDIATE");
+          claimRace = new Promise<void>(resolve => setImmediate(resolve)).then(() => {
+            const waited = stateLockWaitsInFlight().some(wait => wait.callSite === "state.transaction.pipelines");
+            stateWriter.exec("ROLLBACK");
+            expect(waited).toBe(true);
+            const resume = registry.beginSpawnRequest({ engine: "codex", cwd: checkout, transport: "structured", accountId: "limited",
+              launchProfile: { title: "Resume fixture" }, conversationId: original.conversationId, purpose: "resume-successor",
+              expectedArtifactPath: transcript, clientAttemptId: "fixture-resume-claim" });
+            expect(resume.kind).toBe("created");
+            const claimed = registry.claimStructuredHost({ engine: "codex", sessionId }, captureProcessIdentity(process.pid), {
+              allowUnhosted: true, setupHost: { kind: "codex-app-server", endpoint: "stdio:pending", process: null,
+                eventCursor: 0, protocolVersion: null, writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+            });
+            if (!claimed?.claimOwner) throw new Error("fixture resume failed to claim the current generation");
+            expect(production.spawnReceipt(original.launchId)?.generationMatches).toBe(true);
+            expect(production.conversationDeliveryOutstanding!(original.conversationId)).toBe(false);
+            return { launchId: resume.receipt.launchId, claimOwner: claimed.claimOwner, claimEpoch: claimed.claimEpoch };
+          });
+        } else if (custody === "delivery during writer admission") {
           expect(outstanding).toBe(false);
           const stateWriter = new Database(stateFile);
           writer = stateWriter;
@@ -402,6 +426,25 @@ test.each([
       expect(next).toMatchObject({ n: 3, accountId: "spare" });
       expect(registryReceipts()).toHaveLength(2);
       expect(registry.spawnReceiptForClientAttempt(spawns[0]!.clientAttemptId)).toMatchObject({ launchId: next.launchId, state: "completed", accountId: "spare", cwd: checkout });
+    } else if (custody === "host claim during writer admission") {
+      const guarded = { ...args, expectedStageId: stage.id, expectedAttempt: 2, clientRequestId: "fixture-retry-active-claim" };
+      const result = await p.call("pipeline_action", guarded);
+      const resume = (await claimRace)!;
+      const afterRefusal = read();
+      await tickPipelines([], ports);
+      const replay = await p.call("pipeline_action", guarded);
+      expect({ refused: result.isError, replayRefused: replay.isError, attempts: run(read()).attempts.length, dispatches: spawns.length })
+        .toEqual({ refused: true, replayRefused: true, attempts: 2, dispatches: 0 });
+      expect(result.raw).toContain("unresolved registry writer custody");
+      expect(replay.raw).toContain("unresolved registry writer custody");
+      expect(replay.answer.replayed).toBe(true);
+      expect(afterRefusal).toEqual(before);
+      expect(read()).toMatchObject({ state: before.state, cursor: before.cursor });
+      expect(registryReceipts()).toHaveLength(2);
+      expect(registry.spawnReceipt(resume.launchId)).toMatchObject({
+        state: "starting", purpose: "resume-successor", conversationId: original.conversationId,
+      });
+      expect(registry.hostEntry({ engine: "codex", sessionId })).toMatchObject({ claimOwner: resume.claimOwner, claimEpoch: resume.claimEpoch });
     } else if (custody === "delivery during writer admission") {
       const guarded = { ...args, expectedStageId: stage.id, expectedAttempt: 2, clientRequestId: "fixture-retry-writer-race" };
       const result = await p.call("pipeline_action", guarded);
@@ -441,6 +484,7 @@ test.each([
     expect(fs.readFileSync(work, "utf8")).toBe("Uncommitted work\n");
     expect(fs.readFileSync(notes, "utf8")).toBe("Untracked notes\n");
   } finally {
+    await claimRace?.catch(() => undefined);
     await deliveryRace?.catch(() => undefined);
     writer?.close();
     setSystemTime(new Date("2026-01-03T00:00:00.000Z"));
