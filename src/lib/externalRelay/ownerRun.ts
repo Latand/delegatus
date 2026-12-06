@@ -1,5 +1,6 @@
 import { boundedRelayPrompt, RelayMandatoryPromptTooLargeError, requiredRelayMessageIds, type RelayPromptCuts } from "./promptBudget";
 import { assertStructuredTextEnvelope, MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
+import { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure, selectOwnerQuotaAccount, switchOwnerQuotaAccount, type OwnerQuotaCut, type OwnerQuotaRetry } from "./ownerQuota";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
 import { projectRootForCwd } from "@/lib/scanner/describe";
 import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
@@ -70,7 +71,7 @@ export function cloudOwnerDirectory(project: string | null, selected?: string): 
 export class OwnerContinuationRefused extends Error {
   constructor() { super("The conversation project directory is unavailable"); }
 }
-export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"] };
+export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
 
 function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction): string[] {
   if (request.input.respond_to !== owner.messageId || !callableReads(request).some(tool => tool.name === "get_media")) return [];
@@ -534,6 +535,8 @@ export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerI
 export interface OwnerRunPorts {
   launch(body: Record<string, unknown>, authorize?: () => void): Promise<ReportSpawnResult>;
   continue?(run: OwnerSpawnedTurn, prompt: string, target: RelayTargetSettings, authorize: () => void, repositoryBound?: boolean): Promise<StructuredMessageResult | null>;
+  selectQuotaAccount?(conversationId: `conversation_${string}`, target: RelayTargetSettings, cut: OwnerQuotaCut): Promise<string | null>;
+  switchQuotaAccount?(conversationId: `conversation_${string}`, retry: OwnerQuotaRetry, authorize: () => void): Promise<boolean>;
   observe(run: OwnerSpawnedTurn, progressSteps?: boolean, allowSilentTerminal?: boolean): Promise<OwnerTurnObservation>;
   stop(conversationId: string, action: "interrupt" | "kill", clientAttemptId?: string, cutoff?: RunRecord): Promise<void>;
   /** Proof from durable registry evidence that this launch or continuation never executed. */
@@ -549,16 +552,16 @@ export class OwnerContinuationDeadlineRefused extends Error {
 export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: string, target: RelayTargetSettings, authorize: () => void, repositoryBound = target.engine === "codex-cloud"): Promise<StructuredMessageResult | null> {
   let enqueueStarted = false;
   const authorizeDelivery = () => {
-    if (run.continuation?.retryOfOperationId
+    if ((run.continuation?.retryOfOperationId || run.continuation?.quota)
       && (!Number.isFinite(Date.parse(run.continuation.deadlineAt ?? "")) || Date.now() >= Date.parse(run.continuation.deadlineAt!))) {
       if (!enqueueStarted) throw new OwnerContinuationDeadlineRefused();
       throw new Error("owner continuation request deadline expired");
     }
     authorize();
   };
-  const [{ prepareAgentRegistry }, { accountManager }, { enqueueStructuredMessage }, { listClaudeAccounts }, { listCodexAccounts }] = await Promise.all([
+  const [{ prepareAgentRegistry }, { accountManager }, { enqueueStructuredMessage }, { listClaudeAccounts }, { listCodexAccounts }, { ownerRelayOperationAuthorized }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/accounts/manager"), import("@/lib/runtime/structuredMessageDelivery"),
-    import("@/lib/accounts/claude"), import("@/lib/accounts/codex"),
+    import("@/lib/accounts/claude"), import("@/lib/accounts/codex"), import("./ownerAuthority"),
   ]);
   authorizeDelivery();
   const registry = await prepareAgentRegistry();
@@ -575,6 +578,8 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
   catch { return refuse("Conversation history is unavailable"); }
   const authorizeDirectory = () => {
     authorizeDelivery();
+    if (run.continuation?.quota && !ownerRelayOperationAuthorized(run.continuation.operationId, conversation.id))
+      throw new Error("owner quota continuation account or authority changed");
     if (run.continuation?.retryOfOperationId) {
       const currentRun = readRunLedger().runs.find(row => row.ownerTurn?.clientAttemptId === run.clientAttemptId);
       if (currentRun?.conversationId !== conversation.id || currentRun.ownerTurn?.cancel
@@ -592,11 +597,11 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
   };
   const authorizeGeneration = () => {
     authorizeDirectory();
-    if (!repositoryBound) return;
+    if (!repositoryBound && !run.continuation?.quota) return;
     const current = registry.conversation(conversation.id);
     const active = current?.generations.at(-1);
     if (current?.engine !== engine || !active || active.id !== generation.id || active.path !== generation.path || active.accountId !== generation.accountId
-      || !active.launchProfile?.cwd || active.launchProfile.cwd !== generation.launchProfile?.cwd) throw new OwnerContinuationRefused();
+      || repositoryBound && (!active.launchProfile?.cwd || active.launchProfile.cwd !== generation.launchProfile?.cwd)) throw new OwnerContinuationRefused();
     authorizeDirectory();
   };
   try { authorizeGeneration(); } catch (error) { if (error instanceof OwnerContinuationRefused) return refuse(error.message); throw error; }
@@ -610,7 +615,7 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
   // Enqueue may admit before invoking a later guard or losing its reply.
   // From this boundary, a deadline cannot certify a pre-effect refusal.
   enqueueStarted = true;
-  return enqueueStructuredMessage({ path: generation.path, conversationId: conversation.id, clientMessageId: run.continuation?.retryOfOperationId ? run.continuation.operationId : run.clientAttemptId,
+  return enqueueStructuredMessage({ path: generation.path, conversationId: conversation.id, clientMessageId: run.continuation?.retryOfOperationId || run.continuation?.quota ? run.continuation.operationId : run.clientAttemptId,
     // The synchronous admission callback runs inside the registry mutation.
     // Read its active generation before that writer wait and again at dispatch.
     operationId: run.continuation!.operationId, policy: "queue", text: prompt, admissionGuard: authorizeDirectory,
@@ -621,6 +626,15 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
 const productionPorts: OwnerRunPorts = {
   launch: (body, authorize) => launchAutonomousConversation(body, authorize, { structured: true }),
   continue: sendOwnerContinuation,
+  async selectQuotaAccount(id, target, cut) {
+    const { prepareAgentRegistry } = await import("@/lib/agent/registry");
+    return selectOwnerQuotaAccount(await prepareAgentRegistry(), id, target, cut);
+  },
+  async switchQuotaAccount(id, retry, authorize) {
+    const { prepareAgentRegistry } = await import("@/lib/agent/registry");
+    authorize();
+    return switchOwnerQuotaAccount(await prepareAgentRegistry(), id, retry, authorize);
+  },
   async observe(run, progressSteps, allowSilentTerminal) {
     const { defaultSeatTickSources } = await import("@/lib/monitor/seatTickSources");
     const sources = defaultSeatTickSources();
@@ -781,6 +795,12 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   const receipt = sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
   if (receipt) observed.initialMessageOperationId = `spawn_message_${receipt.launchId}`;
   const initialOperationId = receipt ? `spawn_message_${receipt.launchId}` : null;
+  if (observed.state === "ended" && observed.finalText === null && initialOperationId && receipt?.state === "completed"
+    && observed.conversationId === receipt.conversationId) {
+    const quota = await readOwnerQuotaFailure(sources.registry(), receipt.conversationId, initialOperationId, run.launchedAt ?? run.claimedAt);
+    if (quota) return { ...observed, state: "failed", firstMessagePending: false,
+      turnError: scrubOwnerOutput(quota.message), quotaCut: quota.cut };
+  }
   const promptSnapshot = initialOperationId ? sources.registry().deliverySnapshotForOperation(initialOperationId, { recipientEvidence: true }) : null;
   const promptOwner = initialOperationId && promptSnapshot?.deliveryOperationOwners[initialOperationId];
   const prompt = promptOwner ? promptSnapshot?.heldDeliveries[promptOwner.deliveryId] : undefined;
@@ -947,6 +967,11 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   const stat = await fs.promises.stat(generation.path);
   const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
   const transcript = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(sent.acceptedAt ?? run.claimedAt));
+  if (conversation.engine === "codex" && !transcript.reply) {
+    const quota = await readOwnerQuotaFailure(sources.registry(), id as `conversation_${string}`, run.continuation!.operationId, sent.acceptedAt ?? run.claimedAt);
+    if (quota) return { state: "failed", conversationId: id, firstMessagePending: false,
+      turnError: scrubOwnerOutput(quota.message), quotaCut: quota.cut };
+  }
   if (transcript.error) return { state: "failed", conversationId: id, turnError: scrubOwnerOutput(transcript.error) };
   if (!transcript.reply) {
     if (!transcript.terminal || !allowSilentTerminal) return { state: "running", firstMessagePending: false };
@@ -1292,6 +1317,8 @@ type OwnerRunInput = {
   onConversation(conversationId: string, initialPrompt?: { operationId: string; initialMessage: string }): void | Promise<void>;
   onProgress?(observed: RelayStepObservation): void;
   onPromptBytes?(bytes: number): void;
+  canRetryQuota?: () => boolean;
+  onQuotaResult?(): void;
   onDiagnostic?(diagnostic: OwnerTurnDiagnostic): void;
   continuation?: { conversationId: string; prompt: string };
 };
@@ -1349,6 +1376,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     cancels.delete(input.request.request_id);
     activeOwnerRelays.delete(input.request.request_id);
     wake.abort();
+    if (status === "done" && turn.continuation?.quota) input.onQuotaResult?.();
     resolve({ status, answer, ...(diagnostic ? { diagnostic } : {}), durationMs: Date.now() - started, code: null, signal: null });
   };
   const persistStop = (): boolean => {
@@ -1362,7 +1390,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       changeRun(input.request.request_id, r => {
         if (custody && (r.leaseId !== custody.leaseId || r.ownerTurn?.clientAttemptId !== turn.clientAttemptId
           || r.ownerTurn?.continuation?.operationId !== turn.continuation?.operationId
-          || input.continuation && r.conversationId !== turn.conversationId)) {
+          || turn.continuation && r.conversationId !== turn.conversationId)) {
           custodyLost = true;
           return r;
         }
@@ -1425,14 +1453,14 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   const cancel = (status: typeof cancelStatus) => {
     if (settled && !stopped) return;
     if (!stopped) cancelStatus = status;
-    stopped ??= input.continuation || admitted && !firstMessagePending ? "interrupt" : "kill";
+    stopped ??= turn.continuation || admitted && !firstMessagePending ? "interrupt" : "kill";
     persistStop(); wake.abort();
     void applyStop();
   };
   const authorize = () => { if (stopped) throw new Error("owner relay turn revoked"); input.authorize?.(); };
   const authorizeContinuation = () => {
     authorize();
-    const retryDeadline = turn.continuation?.retryOfOperationId ? Date.parse(turn.continuation.deadlineAt ?? "") : Infinity;
+    const retryDeadline = turn.continuation?.retryOfOperationId || turn.continuation?.quota ? Date.parse(turn.continuation.deadlineAt ?? "") : Infinity;
     if (Number.isNaN(retryDeadline) || Date.now() >= Math.min(deadline.at, firstMessageDeadline, retryDeadline))
       throw new Error("owner continuation request deadline expired");
     if (custody) {
@@ -1443,9 +1471,75 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         throw new Error("owner continuation custody changed");
     }
   };
+  const retryQuota = async (cut: OwnerQuotaCut): Promise<"sent" | "unavailable"> => {
+    const previous = turn.continuation;
+    if (input.request.delivery === "guest" || input.handoffOnly || input.owner.entry?.tier !== "owner"
+      || !input.target.project || !input.canRetryQuota?.() || !custody?.ownerTurn || !turn.conversationId?.startsWith("conversation_")
+      || previous?.retryOfOperationId || previous?.quota || custody.ownerTurn.restartRetries || !continuationPrompt
+      || !ports.selectQuotaAccount || !ports.switchQuotaAccount || !ports.continue) return "unavailable";
+    const id = turn.conversationId as `conversation_${string}`;
+    const authorizeRetry = () => {
+      authorizeContinuation();
+      if (!input.canRetryQuota!()) throw new Error("Owner quota continuation already has action evidence");
+    };
+    authorizeRetry();
+    const accountId = await ports.selectQuotaAccount(id, localTarget, cut);
+    authorizeRetry();
+    if (!accountId || accountId === cut.accountId) return "unavailable";
+    const quota = { ...cut, switchId: `${OWNER_QUOTA_SWITCH_PREFIX}${input.request.request_id}`,
+      project: input.target.project, targetAccountId: accountId };
+    const next = { operationId: `relay-owner-${input.request.request_id}-quota`, quota,
+      deadlineAt: new Date(Math.min(firstMessageDeadline, deadline.at)).toISOString() };
+    let claimed = false;
+    await changeRunAsync(input.request.request_id, current => {
+      authorizeRetry();
+      if (!current.ownerTurn || current.ownerTurn.restartRetries || !current.ownerTurn.admissionComplete
+        || current.ownerTurn.handoffOutcome || current.ownerTurn.completionAttempt || current.ownerTurn.lateAnswer) return current;
+      claimed = true;
+      return { ...current, ownerTurn: { ...current.ownerTurn, continuation: next, restartRetries: 1 } };
+    }, Math.min(firstMessageDeadline, deadline.at));
+    if (!claimed) return "unavailable";
+    turn.continuation = next;
+    custody = { ...custody, ownerTurn: { ...custody.ownerTurn, continuation: next, restartRetries: 1 } };
+    firstMessagePending = false;
+    clearTimeout(admissionTimer);
+    let mayHaveSent = false;
+    try {
+      authorizeRetry();
+      if (!await ports.switchQuotaAccount(id, quota, authorizeRetry)) return "unavailable";
+      authorizeRetry();
+      await input.onConversation(id, { operationId: next.operationId, initialMessage: "pending" });
+      authorizeRetry();
+      mayHaveSent = true;
+      const sent = await withViewerOperation("relay.owner-continuation.send", () =>
+        ports.continue!(turn, continuationPrompt!, localTarget, authorizeRetry, input.target.engine === "codex-cloud"));
+      if (sent && !sent.ok && sent.admission === "refused") {
+        mayHaveSent = false;
+        return "unavailable";
+      }
+      if (!sent?.ok || sent.operationId !== next.operationId) throw new Error("Owner quota continuation delivery is unconfirmed");
+      authorizeContinuation();
+      return "sent";
+    } finally {
+      if (!mayHaveSent) {
+        let cleared = false;
+        await changeRunAsync(input.request.request_id, current => {
+          if (current.leaseId !== custody?.leaseId || current.conversationId !== id
+            || current.ownerTurn?.clientAttemptId !== turn.clientAttemptId || current.ownerTurn.cancel
+            || current.ownerTurn.continuation?.operationId !== next.operationId) return current;
+          cleared = true;
+          return { ...current, ownerTurn: { ...current.ownerTurn, continuation: previous } };
+        }, ownerRelayStoreDeadline());
+        if (cleared) {
+          turn.continuation = previous;
+          custody = { ...custody, ownerTurn: { ...custody.ownerTurn!, continuation: previous } };
+        }
+      }
+    }
+  };
   const retryContinuation = async (reason: string): Promise<boolean> => {
     if (!input.continuation || !custody?.ownerTurn || !turn.continuation || !continuationPrompt
-      || turn.continuation.retryOfOperationId || !ports.continue || !ports.noExecution) return false;
+      || turn.continuation.retryOfOperationId || turn.continuation.quota || !ports.continue || !ports.noExecution) return false;
     const previous = turn.continuation.operationId;
     if (!await bounded(ports.noExecution({ ...custody, ownerTurn: { ...custody.ownerTurn, admissionComplete: admitted,
       continuation: turn.continuation } }), 1000)) return false;
@@ -1543,7 +1637,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       const deliveredPrompt = prepared.context === undefined ? prepared.prompt : await ownerPromptWithContext(prepared, directory!);
       authorize();
       const initialPrompt = input.continuation ? null : deliveredPrompt!;
-      continuationPrompt = input.continuation ? deliveredPrompt! : null;
+      continuationPrompt = deliveredPrompt!;
       // Both entry points enforce the same final transport bound before effects.
       if (Buffer.byteLength(continuationPrompt ?? initialPrompt!) > MAX_STRUCTURED_TEXT_BYTES)
         throw new RelayMandatoryPromptTooLargeError(Buffer.byteLength(continuationPrompt ?? initialPrompt!));
@@ -1650,6 +1744,15 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         authorize();
         if (observed.state === "failed" || observed.turnError) {
           const reason = observed.turnError || (observed.failure ? `${observed.failure.kind}: ${observed.failure.detail}` : "Owner turn observation failed without further details");
+          if (observed.quotaCut && observed.quotaCut.operationId === (turn.continuation?.operationId ?? observed.initialMessageOperationId)) {
+            const previous = turn.continuation;
+            try { if (await retryQuota(observed.quotaCut) === "sent") continue; }
+            catch { /* An admission with unknown fate keeps the new operation's stop custody. */ }
+            diagnose("observation", reason);
+            if (turn.continuation === previous && !stopped) finish("failed");
+            else cancel("failed");
+            break;
+          }
           if (input.continuation) pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials, observed.primaryFailure),
             ...(observed.deliveryFailure ? { deliveryFailure: true as const } : {}) };
           try { if (await retryContinuation(reason)) continue; }

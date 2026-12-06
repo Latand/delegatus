@@ -31,6 +31,7 @@ import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
+import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
@@ -380,6 +381,7 @@ export async function runClaimedRequest(
   let leaseUnavailable = false;
   let owner: ReturnType<typeof ownerTierFor> = null;
   let ownerExecution = false;
+  let quotaResultStaysLocal = false;
   let executionDeadline = Infinity;
   let executionTimer: ReturnType<typeof setTimeout> | undefined;
   const ownerPastWindow = () => ownerExecution && (!!recovery || leaseUnavailable || Date.now() >= serviceDeadline.at);
@@ -471,6 +473,8 @@ export async function runClaimedRequest(
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
+      const finishQuietly = quotaResultStaysLocal && !failureReply
+        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -482,6 +486,11 @@ export async function runClaimedRequest(
         delivery: "unconfirmed",
         ...loopRecord(),
       });
+      if (finishQuietly) {
+        stagedAttachments = [];
+        body = { lease_id: body.lease_id, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+          answer: { action: "ignore", text: "", reply_to: null } };
+      }
       if (!ownerPastWindow() && body.outcome === "answered" && body.answer.action === "reply" && caps?.media && request && stagedAttachments.length && !releaseRequested) {
         try {
           body.answer.attachments = await uploadAnswerAttachments(relay, request, stagedAttachments, deadline.at, callAbort.signal, answerDrops,
@@ -507,11 +516,16 @@ export async function runClaimedRequest(
         catch (error) { answerDrops.push({ part: "answer", reason: error instanceof ExternalRelayError ? error.code : "malformed" }); body = failed(body.lease_id, "invalid_answer"); }
       }
       if (body.outcome === "answered" && body.answer.action === "reply" && caps?.rich && !body.answer.text.trim() && !body.answer.attachments?.length) body = failed(body.lease_id, "invalid_answer");
-      if (caps?.rich) recorder?.annotateV2({ drops: answerDrops, attachments: stagedAttachments.map(({id,kind,filename,size,sha256}) => ({attachment_id:id,kind,filename,bytes:size,sha256})), ...(body.outcome === "answered" ? { answer: body.answer } : {outcome:`${body.outcome}:${body.reason}`}) });
+      if (caps?.rich && !finishQuietly) recorder?.annotateV2({ drops: answerDrops, attachments: stagedAttachments.map(({id,kind,filename,size,sha256}) => ({attachment_id:id,kind,filename,bytes:size,sha256})), ...(body.outcome === "answered" ? { answer: body.answer } : {outcome:`${body.outcome}:${body.reason}`}) });
       journal.outcome = outcomeLabel(body);
       const deliveryStart = Date.now();
       const until = releaseRequested ? deliveryStart : deadline.at;
       if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (finishQuietly && body.outcome === "answered" && ownerPastWindow()) {
+        claimTerminal = true;
+        journal.delivery = null;
+        return body;
+      }
       if (ownerPastWindow() && body.outcome === "answered") {
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
@@ -549,7 +563,7 @@ export async function runClaimedRequest(
           recorder?.annotateV2({ outcome: RELAY_FAILURE_NOTICE_OUTCOME, answer: explained.answer });
         }
       }
-      if (!initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
+      if (!finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
         && (ownerPastWindow() || sent.refusalCode === "lease_lost")
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
@@ -588,7 +602,7 @@ export async function runClaimedRequest(
         await changeRunAsync(requestId, row => ({ ...row,
           ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}) }), ownerRelayStoreDeadline());
       }
-      claimTerminal = sent.delivery !== "refused";
+      claimTerminal = finishQuietly || sent.delivery !== "refused";
       // An unknown acknowledgement still suppresses duplicate execution, but
       // cannot attest that the chat received the proposed answer.
       terminal.completion = claimTerminal && (sent.delivery === "accepted" || completion.outcome !== "answered") ? completion : null;
@@ -1402,6 +1416,9 @@ export async function runClaimedRequest(
             admissionDeadlineAt: requesterTier ? Math.min(executionDeadline, deadline.declineAt) : executionDeadline, accountId: conversation?.conversationId ? null : selectedAccount().accountId,
             hardCapMs: Math.min(cloud || requesterTier ? Math.max(0, executionDeadline - Date.now()) : target.hardCapMinutes * 60_000,
               runtime?.timeoutMs ?? Infinity), ports: runtime?.ownerPorts,
+            canRetryQuota: () => !ownerTools?.actionSent && !ownerTools?.sawUnknown && !ownerParts?.parts().text
+              && !ownerParts?.parts().attachments.length && !ownerParts?.parts().buttons.length,
+            onQuotaResult: () => { quotaResultStaysLocal = !privateOwnerQuotaRequest(request!); },
             onConversation: async (conversationId, initialPrompt) => {
               localOwnerConversationId = conversationId;
               await changeRunAsync(requestId, current => ({ ...current, conversationId }), ownerRelayStoreDeadline());
