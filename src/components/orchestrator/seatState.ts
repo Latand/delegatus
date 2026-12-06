@@ -564,7 +564,7 @@ export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
  */
 export function seatIncidentShows(state: OrchestratorPanelState, incident: boolean | undefined): boolean {
   if (!incident || state.kind !== "live") return false;
-  return !["needs-you", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
+  return !["needs-you", "unresponsive", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
 }
 
 /**
