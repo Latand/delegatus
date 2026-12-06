@@ -44,7 +44,7 @@ import { PrototypeError } from "@/lib/prototypeReview/input";
 import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
-import type { DecidePrototypeInput, PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
@@ -133,11 +133,12 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, readExistingPrototypeDismissals, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, existingPrototypeDismissal, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
-import { seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import { refreshFormReceiptMedia, seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import { legatusHistoryTailLine } from "@/lib/prototypeReview/legatusHistory";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import {
   CONVERSATION_PATH_EXAMPLE,
@@ -2467,7 +2468,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
     const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
     if (delegated || legatusPublisher || current.priorDelegatedReport) {
-      if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
+      if (existingPrototypeDismissal(current.id)?.taskId === current.taskId) throw operatorRequired();
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
       const active = project && orchestratorSeatFor(project).active;
       if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
@@ -3816,7 +3817,12 @@ function boundedTailLines(lines: readonly string[], maxChars: number): { lines: 
 function conversationTailAnswer(
   tail: { lines: string[]; bytes: number; truncated: boolean },
   args: McpToolArgs,
+  project?: (text: string) => string,
 ) {
+  if (project) {
+    const lines = tail.lines.map(line => legatusHistoryTailLine(line, project)).filter(Boolean);
+    tail = { ...tail, lines, bytes: Buffer.byteLength(lines.join("\n")) };
+  }
   if (fullAnswer(args)) return { lines: tail.lines, bytes: tail.bytes, truncated: tail.truncated };
   const bounded = boundedTailLines(tail.lines, Math.max(1, Math.min(16_000, integer(args.maxChars, CONVERSATION_TAIL_LINE_CHARS))));
   return {
@@ -3893,13 +3899,14 @@ async function getConversation(
       throw error;
     }
     throwIfCallEnded(context);
+    const workspace = context.workspaceTranscript?.(answer.tail.path);
     return redactPayload({
       conversationId: answer.record.conversationId,
       transcriptPath: answer.tail.path,
-      project: answer.record.project,
+      project: workspace?.project ?? answer.record.project,
       engine: answer.record.engine,
       scanned: false,
-      tail: conversationTailAnswer(answer.tail, args),
+      tail: conversationTailAnswer(answer.tail, args, workspace?.projectText),
       ...selectedContextEcho(selected.target),
     });
   }
@@ -3929,16 +3936,18 @@ async function getConversation(
     }
   }
   if (!entry || (entry.engine !== "claude" && entry.engine !== "codex")) throw new Error("conversation not found");
+  const workspace = context.workspaceTranscript?.(entry.path);
+  const projectText = workspace?.projectText;
   if (pathTailLines !== undefined) {
     if (!targeted?.tail) throw new Error("conversation tail is unavailable");
     return redactPayload({
       conversationId: (conversation?.id ?? entry.conversationId) || null,
       transcriptPath: entry.path,
-      project: entry.project,
-      title: entry.title,
+      project: workspace?.project ?? entry.project,
+      title: projectText ? "Legatus" : entry.title,
       engine: entry.engine,
       scanned: false,
-      tail: conversationTailAnswer(targeted.tail, args),
+      tail: conversationTailAnswer(targeted.tail, args, projectText),
       ...(targeted.truncated === true ? {
         truncated: true,
         hint: targeted.hint ?? PARTIAL_CONVERSATION_DEADLINE_HINT,
@@ -3947,7 +3956,12 @@ async function getConversation(
     });
   }
   if (!targeted?.session) throwIfCallEnded(context);
-  const session = targeted.session ?? readSession(entry.path, entry.engine);
+  const source = targeted.session ?? readSession(entry.path, entry.engine);
+  const projectRecords = (records: SessionRecord[]) => projectText ? records.flatMap(record => {
+    const text = projectText(record.text, record.role);
+    return text ? [{ ...record, text }] : [];
+  }) : records;
+  const session = { messages: projectRecords(source.messages), tools: projectRecords(source.tools) };
   const partialAtDeadline = targeted.truncated === true || callDeadlineExceeded(context);
   if (!partialAtDeadline) throwIfCallEnded(context);
   const maxRecords = Math.max(1, Math.min(500, integer(args.maxRecords, 100)));
@@ -3977,8 +3991,8 @@ async function getConversation(
   return redactPayload({
     conversationId: (conversation?.id ?? entry.conversationId ?? requestedId) || null,
     transcriptPath: entry.path,
-    project: entry.project,
-    title: entry.title,
+    project: workspace?.project ?? entry.project,
+    title: projectText ? "Legatus" : entry.title,
     engine: entry.engine,
     messages: messages.records,
     tools: tools.records,
@@ -4085,6 +4099,7 @@ async function conversationMessages(
     });
   }
   try {
+    const projectText = context.workspaceTranscript?.(transcriptPath).projectText;
     if (!engine) {
       engine = conversationEngineForRoot(pinned.rootName);
       if (!engine) {
@@ -4127,7 +4142,10 @@ async function conversationMessages(
         descriptor: pinned.descriptor,
         size: pinned.stat.size,
         engine,
-      }, { kinds, roles, since, limit, maxChars, cursor, redactText: context.redactText });
+      }, { kinds, roles, since, limit, maxChars, cursor,
+      redactText: projectText
+        ? (value, record) => projectText(context.redactText ? context.redactText(value) : value, record.role)
+        : context.redactText });
     } catch (error) {
       if (error instanceof StaleMessagesCursorError) {
         throw new McpToolRefusal(error.message, { code: "conversation_messages_cursor_stale" });
@@ -4141,7 +4159,9 @@ async function conversationMessages(
       });
     }
     /* sign-in-and-team §7.1: a human message names its member. */
-    const authored = withRecordAuthors(conversationId, transcriptPath, page.records, {
+    const projectedRecords = projectText ? page.records.filter(record => record.text) : page.records;
+    const authored = projectText ? { records: projectedRecords, scannedBytes: 0 }
+      : withRecordAuthors(conversationId, transcriptPath, page.records, {
       descriptor: pinned.descriptor, size: pinned.stat.size, engine, redactText: context.redactText,
     });
     const scanned = authored.scannedBytes > 0
@@ -9280,7 +9300,7 @@ function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     retainResponseAuthority(context ?? {}, () => {
       runWithMcpCallerResolution(() => assert(target.project));
       const current = legatusFormTarget(conversationId, reviewId, target.taskId);
-      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch || current.mediaAuthority !== target.mediaAuthority)
         throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
     });
     return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
@@ -10131,8 +10151,14 @@ export function viewerMcpBindings(
       if (!capability) throw new Error("prototype reads require an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
-    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
-        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => {
+      if (args.reviewId === undefined) return prototypeReceiptScope("read", args, controlDependencies, context);
+      const { payload, scope } = await readLegatusForm(args, domainDependencies, controlDependencies, context);
+      if (context && Array.isArray(payload.rounds)) context.refreshPrototypeFormReceipt = saved => Array.isArray(saved.rounds)
+        ? { ...saved, rounds: refreshFormReceiptMedia(saved.rounds as PrototypeRoundRead[], payload.rounds as PrototypeRoundRead[]) }
+        : saved;
+      return scope;
+    },
       replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
     legatus_decide: legatusDecideBinding(domainDependencies, controlDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
