@@ -583,13 +583,16 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
       hit = documentBytesSecret(bytes);
-      const names = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, requiresConsent) => {
-        if (requiresConsent) hit ??= { secretClass: "computed_text", line: 1 };
+      let calcWarningFirst = false;
+      const { names, requiresConsent } = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, fullCalcOnLoad) => {
+        if (fullCalcOnLoad && hit === null) calcWarningFirst = true;
         hit ??= documentSecret(name) ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
       });
       if (!names.has("[Content_Types].xml") || !names.has("_rels/.rels") || !names.has(OFFICE_MAIN_PART[kind])) {
         throw new Error("Missing Office package parts");
       }
+      // Keep the original warning order for workbooks that still require consent.
+      if (requiresConsent && calcWarningFirst) hit = { secretClass: "computed_text", line: 1 };
     } catch {
       throw new DocumentRefusal("document_invalid", "The Office package could not be fully inspected. Its ZIP or XML is damaged, unsupported, encrypted or exceeds inspection limits, or it embeds an object that cannot be inspected.");
     }
