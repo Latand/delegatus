@@ -1085,6 +1085,130 @@ exit 1
   expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
 });
 
+test("promotion recovers a legacy census and reopens its fixed obligations after publication", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), hotStateBackend: undefined, artifactEvidence: true };
+  const incumbent = { ...release, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+exit 1
+`;
+  const promote = () => runAction({ action: "promote", input: { candidate }, sandbox, preserveSandbox: true,
+    snapshots: [incumbent.container], dockerScript });
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { legacy: 4 }, fenced: false }));
+    fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(incumbent));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)").run("old", JSON.stringify({
+        claimEpoch: 8, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const first = await promote();
+    expect(first.code, first.stderr).toBe(0);
+    const saved = fs.readFileSync(`${evidence}.handoff.json`, "utf8");
+    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: { old: 8 } } });
+    const recovered = await promote();
+    expect(recovered.code, recovered.stderr).toBe(0);
+    expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({
+      ...JSON.parse(saved), predecessor: { ...incumbent, hotStateBackend: HOT_STATE_BACKEND }, fenceEpoch: 17,
+    }));
+    const superseded = await promote();
+    expect(superseded.code).toBe(1);
+    expect(superseded.stderr).toContain("another promotion fence");
+    expect(superseded.authority).toEqual(recovered.authority);
+    expect(superseded.target).toEqual(recovered.target);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ ...JSON.parse(saved), census: { hosts: {} } }));
+    const refused = await promote();
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("saved host census is unreadable");
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
+});
+
+test.each(["recover", "supersede"] as const)("artifact promotion resumes only its restored SQLite checkpoint (%s)", async scenario => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), artifactEvidence: true };
+  const incumbent = { ...sqliteIncumbent, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+if [ "$1" = inspect ]; then echo running; exit 0; fi
+exit 1
+`;
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    const targetFile = path.join(state, "viewer-release.json");
+    fs.writeFileSync(targetFile, JSON.stringify(incumbent));
+    const checkpoint = { acknowledgedAt: "2026-01-01T00:00:00Z", revisions: { flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 } };
+    const fence = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+    const census = { hosts: { incumbent: 7 }, pendingMarkers: { older: 3 } };
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { incumbent: 7 }, fenced: false }));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', 'older', ?)").run(JSON.stringify({
+        claimEpoch: 3, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const promote = (options: Partial<Parameters<typeof runAction>[0]>) => runAction({
+      action: "promote", input: { candidate }, sandbox, preserveSandbox: true, snapshots: [incumbent.container], dockerScript, ...options,
+    });
+    const interrupted = await promote({ environment: { NODE_ENV: "test", LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY: "1" } });
+    expect(interrupted.code, interrupted.stderr).toBe(86);
+    expect(interrupted.releaseSwitchIntentExists).toBe(true);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch,
+    });
+    expect(interrupted.target).toEqual(incumbent);
+    expect(interrupted.authority?.epoch).toBe(fence.epoch + 1);
+    if (scenario === "supersede") {
+      // Identical predecessor, checkpoint and E+2, without a restoration by this intent.
+      const superseding = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+      const refused = await promote({});
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("unexpected hot-state authority");
+      expect(refused.authority).toEqual(superseding);
+      expect(refused.target).toEqual(incumbent);
+      expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).fenceEpoch).toBe(fence.epoch);
+      return;
+    }
+    const resumed = await promote({ observe: async (_, child) => {
+      const exited = child.exited.then(() => true);
+      while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
+        if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;
+      }
+      markHotStateActivationReady(state, readHotStateAuthority(state)!);
+    } });
+    expectAdapterSuccess(resumed);
+    expect(resumed.releaseSwitchIntentExists).toBe(false);
+    expect(resumed.target).toEqual(candidate);
+    expect(resumed.authority?.epoch).toBe(fence.epoch + 3);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch + 2,
+    });
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
+});
+
 test("SQLite promotion waits for completed runtime activation", async () => {
   const candidate = {
     ...release,

@@ -177,6 +177,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       : <DecisionRow key={decision.id} decision={decision} onOpen={() => open(decision.id)} />;
     });
   }
+  /* Containment is for a list that scrolls itself. In a phone sheet and on the phone Legatus screen the list
+     grows to its rows and the sheet's body or the screen scrolls; contained there, a finger on a card moves
+     nothing, so the drag passes through to that scroller. */
   return (
     <div
       ref={listRef}
@@ -184,9 +187,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       aria-label={t("decisions.listAria")}
       data-decision-list={rows.length + (tail?.count ?? 0)}
       data-decision-expanded={expandedId ?? ""}
-      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}
+      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}
     >
-      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
+      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
       {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
       {tail?.count ? tail.node : null}

@@ -4,7 +4,7 @@ import path from "node:path";
 import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
-import { FileTransactionBusyError, withFileTransaction, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, withFileTransaction, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 
 /*
  * The operator's own settings, installation-wide (docs/design/orchestrator-reports.md §4.2).
@@ -175,6 +175,13 @@ export function withLegatusDecisionSetting<T>(commit: () => T): T {
     cache.invalidate();
     return commit();
   });
+}
+
+export function withLegatusDecisionSettingAsync<T>(commit: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withFileTransactionAsync(settingsFile(), "operator settings are busy", () => {
+    cache.invalidate();
+    return commit();
+  }, { label: "capacity-governor", signal });
 }
 
 /** The operator's interface language, or null until a client has reported it. */

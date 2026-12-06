@@ -1,3 +1,4 @@
+import { readCapacityGauge, type CapacityGauge } from "@/lib/monitor/capacityGovernor";
 import { remoteAgents } from "@/lib/links/agentFeed";
 import { linkedContext, type LinkedContext } from "@/lib/links/linked";
 import { readPeers } from "@/lib/links/state";
@@ -79,7 +80,9 @@ export interface LegatusScreenRead {
   owner: boolean;
   /** A designation is under way. */
   pending: boolean;
-  /** The machine's workers against its default limit: what Legatus keeps loaded. Null when unread. */
+  /** Last sampled local CPU and RAM, measured in percent against the 75–80% target. */
+  capacity?: CapacityGauge | null;
+  /** The machine's workers against its default limit. */
   workers: { running: number; limit: number } | null;
   /** The open incident. No detector writes one before slice 12a of the build
       plan, so this read leaves it out until then. */
@@ -94,6 +97,7 @@ export interface LegatusScreenSources {
   linked: () => LinkedContext;
   remoteSeats: (project: string) => ReturnType<typeof remoteAgents>;
   peerUrls: () => ReadonlyMap<string, string>;
+  capacityGauge: () => CapacityGauge | null;
   machineWorkers: () => { running: number; limit: number } | null;
   /** Opened once per request; the function it returns answers one project's tick summary. */
   ticks: () => (project: string) => SeatTickSettingsAnswer | null;
@@ -130,6 +134,7 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
   linked: linkedContext,
   remoteSeats: (project) => remoteAgents(project).filter((row) => row.seat === 1),
   peerUrls: () => new Map(readPeers().peers.filter((peer) => peer.state !== "revoked").map((peer) => [peer.install, peer.url])),
+  capacityGauge: readCapacityGauge,
   machineWorkers: () => {
     const reading = workerReading("");
     return { running: reading.runningMachine, limit: reading.machine };
@@ -198,6 +203,7 @@ export function legatusScreenRead(
     owner,
     pending: Boolean(held?.pending),
     /* The machine's count is the owner's; a member reads only their projects' cards. */
+    capacity: owner ? safely(sources.capacityGauge) : null,
     workers: owner ? safely(sources.machineWorkers) : null,
     orchestrators: [...local, ...remote],
   };

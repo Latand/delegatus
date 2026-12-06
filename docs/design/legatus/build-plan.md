@@ -656,7 +656,10 @@ and one lane per problem; it fills slice 4's incident section.
 (`:12-17`); signals from CPU pressure (`src/lib/runtime/cpuPressure.ts:30`),
 available memory and swap, `/proc/stat` and hwmon; the design's raise, hold,
 lower and critical table; heavy gates serialised through `gate-slot.sh`. A
-limit the operator set stays. It fills slice 4's load gauge.
+limit the operator set stays. The local Legatus check publishes the latest
+CPU and RAM percentages, pressure, swap, temperature and decision through the
+owner's screen read. Check admission under load, including the gate-slot part
+of this slice, is covered by the separate gate admission lane.
 
 **12c. Spend tracking and runaway CI** (Claude Opus, M: it reads provider
 billing). AI credits (`src/components/AccountSpendCredits.tsx`), task spend,

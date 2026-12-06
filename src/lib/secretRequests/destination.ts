@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants as FS } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
@@ -41,10 +41,12 @@ export async function lstatIfPresent(filename: string): Promise<FileStats | null
   }
 }
 
+function safeName(filename: string): boolean {
+  return !UNSAFE_TEXT.test(filename) && !filename.split(path.sep).some(part => part.toLowerCase() === ".git");
+}
+
 function checkName(filename: string) {
-  if (UNSAFE_TEXT.test(filename) || filename.split(path.sep).some(part => part.toLowerCase() === ".git")) {
-    throw new SecretRequestError("secret_destination_name");
-  }
+  if (!safeName(filename)) throw new SecretRequestError("secret_destination_name");
 }
 
 function checkPrivate(filename: string) {
@@ -83,6 +85,37 @@ async function allowedRoots(project: string) {
   const extras = await configuredRoots.roots;
   const projects = await rootsAt(knownProjectFileRootsForProject(project), homes);
   return [...projects, ...extras].filter(root => safeRoot(root.lexical, homes) && safeRoot(root.real, homes));
+}
+
+export class SecretDestinationOutsideRoots extends SecretRequestError {
+  constructor(private readonly project: string, private readonly roots: string[]) {
+    super("secret_destination_outside_roots");
+  }
+
+  async retryMessage(): Promise<string> {
+    if (!this.roots.length) {
+      return "No destination roots are available for this project. Ask the operator to allow an existing folder, then retry with a new clientRequestId.";
+    }
+    const allowed = `Allowed destination roots: ${this.roots.map(root => JSON.stringify(root)).join(", ")}.`;
+    // A refusal can precede another request's save. Give each its own name
+    // and inspect it as a new file, even for env requests, to avoid reading values.
+    const name = `.env.${randomBytes(12).toString("hex")}.local`;
+    let ignoreAdvice: string | undefined;
+    for (const root of this.roots) {
+      const example = path.join(root, name);
+      const retry = `Use destination.path ${JSON.stringify(example)} and retry with a new clientRequestId.`;
+      try {
+        await fs.access(root, FS.R_OK | FS.W_OK | FS.X_OK);
+        await inspectDestination(this.project, { kind: "file", path: example });
+        return `${allowed} ${retry}`;
+      } catch (error) {
+        if (error instanceof SecretRequestError && error.code === "secret_destination_not_ignored") {
+          ignoreAdvice ??= `Add ${JSON.stringify(name)} to this worktree's Git ignore rules. ${retry}`;
+        }
+      }
+    }
+    return `${allowed} ${ignoreAdvice ?? "Ask the operator to allow a writable folder for this project, then retry with a new clientRequestId."}`;
+  }
 }
 
 export async function confirmPlace(handle: FileHandle, expected: string): Promise<void> {
@@ -201,12 +234,12 @@ export async function inspectDestination(project: string, target: SecretDestinat
     if (process.platform !== "linux" && process.platform !== "darwin") throw new SecretRequestError("secret_platform_unsupported");
     checkName(target.path);
     const written = target.path.startsWith("~/") ? homeRoot() + target.path.slice(1) : target.path;
-    if (!path.isAbsolute(written)) throw new SecretRequestError("secret_destination_outside_roots");
     const filename = path.resolve(written);
     const roots = await allowedRoots(project);
     const lexicalRoots = roots.filter(root => filename !== root.lexical && underRoot(filename, root.lexical));
-    if (!lexicalRoots.length) {
-      throw new SecretRequestError("secret_destination_outside_roots");
+    if (!path.isAbsolute(written) || !lexicalRoots.length) {
+      const usable = roots.filter(root => safeName(root.lexical) && safeName(root.real));
+      throw new SecretDestinationOutsideRoots(project, [...new Set(usable.map(root => root.lexical))]);
     }
     if (authorizedRoot && !roots.some(root => root.real === authorizedRoot.path
       && root.identity.device === authorizedRoot.identity.device && root.identity.inode === authorizedRoot.identity.inode)) {

@@ -312,7 +312,7 @@ constant changes to what the run shows; nothing else does.
 | Small-machine-only degradation | The rehearsal's timings against the serving release's own rehearsal on an identical copy, on this machine, in the same minute, under §5 | `verify-candidate` | new | refused: "small-machine degradation: `<metric>` `<c>` ms against `<b>` ms for the serving release on this machine"; spoiled: retryable |
 | Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing, unchanged | as today |
 | Broken rollback | Rollback preflight: the serving release's identity is readable, its image is present, its container passes `inspectRollbackIncumbent` or its compose snapshot can re-create it, and the state volume has room for the rollback mirrors (`priorRollbackMirrorSizes`) | `verify-candidate` | the functions exist (`scripts/runtime-host-viewer-adapter.ts:470`, `:1024`, `:1331`); running them before promotion is new | refused: "rollback unavailable: `<which part>`" |
-| Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback, as today, with "live-work handoff incomplete: adopted `<a>` of `<t>` live hosts" |
+| Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback on a refused handoff read or expiry of the serving verification deadline |
 
 ### The real-state rehearsal
 
@@ -674,12 +674,53 @@ measured by slice A's workflow.
   - `verify-promoted`: return `localChecks.handoff` from the fenced host census
     and the promoted registry's writer claims. Take a census before and after
     fencing the predecessor. Keep each live structured process, including an
-    ownerless listener, and every demotion marker. Keep the highest epoch
-    observed for each key. After readiness, each row needs a live or idle
+    ownerless listener. An acknowledged SQLite fence also includes hosts from
+    its retirement inventory when the epoch, revision and activation owner match.
+    A demotion marker without a matching host remains a separate pending
+    obligation. The retirement inventory supplies no proof of settlement for
+    absent sessions. Keep the highest epoch observed for each key. After readiness, each row needs a live or idle
     successor at a higher, matching writer epoch. Its claim must belong to
     the candidate's live activation owner and its native process must be alive.
     A release, process exit or missing row still owes that proof. An unreadable
-    process identity blocks the fence.
+    process identity blocks the fence. After web and MCP readiness, poll the
+    fixed keys and report increases in adoption. The runtime host enforces
+    its five-minute stall window and twenty-minute ceiling across this wait.
+    Recheck serving health and decode the complete eligible registry view
+    before accepting late claims.
+
+    A historical ownerless Claude marker can also carry settlement evidence in
+    the acknowledged census. The controller must have observed the same native
+    PID, start identity, boot and marker epoch dead under the predecessor
+    before fencing. The supported case has a single attributable generation,
+    complete recipient and alias admission history, terminal broker receipts
+    for every native input, matching transcript and event boundaries, and
+    complete journal and recovery evidence. The SQLite admission owners revoke
+    their tickets on writes. Startup can refresh its interruption cutover receipt
+    while the sealed recipient index, pending journal and interruption
+    collection revision still agree. Task migrations write their own
+    collection and preserve that revision. A completed first launch with retained setup history requires
+    its delivered first message and a settled native turn. Unfinished adoption
+    setup keeps custody.
+
+    When the verifier credits a historical marker, it returns the digest of the
+    census it read and the activation that answered the readiness probes.
+    The runtime host checks them again inside the journal transaction that
+    advances the deployment to `host-handoff`. It reserves the registry, replay
+    queue, delivery progress, interruption journal admission and state database writer through
+    journal commit. Contention releases partial reservations and retries
+    asynchronously within the remaining promoted-health stall and absolute
+    deadlines. A delivery settlement sweep may advance its metadata checkpoint.
+    Writes to a covered progress recipient or admitted operation revoke its
+    ticket in the same transaction. A guarded commit arms a durable fallback
+    beside the runtime journal. If the commit expires or the host restarts
+    before it lands, recovery restores the predecessor under the original
+    deployment ID when journal admission returns. A late admission, including
+    one subsequently discarded, revokes the earlier observation. A Linux
+    kernel watch held by the serving controller guards the native sources and
+    database bindings across both reads.
+    A different fence, a changed ticket, overflow, missing history or an
+    unsupported provider keeps the marker pending. Each incumbent-bound host
+    still requires live successor adoption.
 
     The runtime journal records writer observations by native generation and
     sequence, including voice progress and acknowledgement evidence. The

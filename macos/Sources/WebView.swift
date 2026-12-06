@@ -89,7 +89,11 @@ import WebKit
         panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) }
     }
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(origin.protocol == "http" && origin.host == "127.0.0.1" && origin.port == port && local(frame.request.url) && type == .microphone ? .prompt : .deny)
+        let localOrigin = origin.protocol == "http" && origin.host == "127.0.0.1" && origin.port == port
+        // The capture callback can carry an incomplete frame request URL for the main page.
+        let localMainFrame = frame.isMainFrame && local(webView.url)
+        let eligible = webView === view && localOrigin && localMainFrame && type == .microphone
+        decisionHandler(eligible ? .prompt : .deny)
     }
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = NSAlert(); alert.messageText = message; alert.beginSheetModal(for: window) { _ in completionHandler() }

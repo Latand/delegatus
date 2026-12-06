@@ -24,6 +24,7 @@ import { resolveOwnerOutboundContext } from "./ownerOutboundContext";
 import { capacityWaiters, olderCapacityWaiter, enterRelayHold, leaveRelayHold, releasingRelayHolds, type RelayHoldCause } from "./hold";
 import { relayRequestDeadline, remainingMs } from "./deadline";
 import { ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayHandoffOutcome, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
+import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
 import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
@@ -318,7 +319,8 @@ export async function runClaimedRequest(
   };
   const rawRequest = raw as Record<string, unknown>;
   const targetId = request?.target_id ?? rawRequest.target_id;
-  const codeMatch = verified && !recovery && deadline.fallback !== "past" ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
+  const codeMatch = verified && !verified.button_choice && !recovery && deadline.fallback !== "past"
+    ? requesterCodeMatch(relay, verified, deadline.at) : undefined;
   const dmTrigger = request && !codeMatch && !recovery ? dmTaskTrigger(request) : null;
   const recorder = codeMatch ? null : answerRecorder({
     requestId,
@@ -938,8 +940,8 @@ export async function runClaimedRequest(
     };
     if (!intentOwner) bindOwnerReply();
     if (owner && recovery?.ownerTurn?.context) {
-      const { localContext, bridgeReport } = recovery.ownerTurn.context;
-      owner = { ...owner, entry: recovery.ownerTurn.entry ?? owner.entry, localContext, bridgeReport };
+      const { localContext, bridgeReport, forward } = recovery.ownerTurn.context;
+      owner = { ...owner, entry: recovery.ownerTurn.entry ?? owner.entry, localContext, bridgeReport, forward };
     }
     if (owner && !prototype && !recovery && !requesterTier) {
       try { owner.localContext = await withViewerOperation("telegram.outbound-state", () =>
@@ -948,9 +950,12 @@ export async function runClaimedRequest(
       try { owner.bridgeReport = resolveOwnerBridgeContext(request, owner, relay.api_base); }
       catch { owner.bridgeReport = null; }
     }
-    // A verified owner may arrive through guest delivery. Keep that turn
-    // request-local: the handoff sees the triggering owner message and its
-    // media, never the guest's surrounding history or retained memory.
+    if (!recovery && !prototype) {
+      const candidate = guestOwner ?? owner;
+      if (candidate) candidate.forward = ownerForwardContext(request, candidate, target.project);
+    }
+    // Keep guest conversation rows and media within the explicit reply chain.
+    // A named forward carries only its selected chat text separately.
     if (owner && request.delivery === "guest") retainOwnerReplyChain(request, owner.messageId);
     // The local runner binds Viewer calls for owner chat turns and handoffs.
     // Legacy claims without chat scope can still use a bound Cloud repository.
@@ -994,6 +999,10 @@ export async function runClaimedRequest(
       clientAttemptId: `relay-owner-${requestId}${recovery ? "-retry" : ""}`,
       ...(recovery ? { restartRetries: 1 as const } : {}),
       ...(handoffOnly ? { seatHandoff: true as const } : {}),
+      ...(handoffOnly && request.delivery === "guest" ? {
+        guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false,
+        ...(recovery?.ownerTurn?.handoffOutcome ? { handoffOutcome: recovery.ownerTurn.handoffOutcome } : {}),
+      } : {}),
       // Chat history can still carry a reserved enrolment code; recovery
       // re-derives the same redacted request the run used.
       rawRequest: redactRequesterCodes(raw), context: instruction, ...(!prototype && instruction.entry?.tier === "owner" ? { delivery: request.owner_delivery } : {}),
@@ -1132,7 +1141,7 @@ export async function runClaimedRequest(
         if (leaseUnavailable || releaseRequested || activeDrain() || Date.now() >= admissionCutoff() || !canRouteOwner())
           throw new Error("relay owner intent admission expired");
       };
-      ownerIntent = explicitDelegatusHandoff(intentOwner) ? "explicit" : "unavailable";
+      ownerIntent = !!intentOwner.forward || explicitDelegatusHandoff(intentOwner) ? "explicit" : "unavailable";
       try {
         if (ownerIntent === "explicit") checkIntentLaunch();
         const routingAccount = ownerIntent === "explicit" ? null : accountManager.resolveHeadlessSpawn(target.engine, null, [], target.project, target.model);

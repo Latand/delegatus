@@ -39,6 +39,8 @@ import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
+import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { issueReportOperatorProof, issueReportPairedOwner } from "@/lib/issueReports/policy";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
 import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
 import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
@@ -62,7 +64,9 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void };
+export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
+  | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void;
+      approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
@@ -261,8 +265,8 @@ function decidedBy(request: PrototypeDeliveryContext, project: string, expectedP
   if (inProcess(request)) {
     if (request.kind === "legatus") {
       try {
-        const ruleId = legatusDecisionRule(project, request.conversationId, request.ruleId);
-        return { kind: "legatus", conversationId: request.conversationId, ...(ruleId ? { ruleId } : {}), ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
+        const citation = legatusDecisionRule(project, request.conversationId, request.ruleId);
+        return { kind: "legatus", conversationId: request.conversationId, ...citation, ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
       } catch (error) {
         if (error instanceof RoleMemoryRefusal) throw new PrototypeError(error.message, 409);
         throw error;
@@ -293,14 +297,20 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
   if (inProcess(request)) request.authorize();
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
     const project = task?.project ?? round.project;
+    let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {
       request.authorize(project);
       if (request.kind === "legatus") {
-        if (!legatusDecisionsEnabled() || !legatusSeatForProject(request.conversationId, project)) {
+        const seat = legatusSeatForProject(request.conversationId, project);
+        if (!legatusDecisionsEnabled() || !seat) {
           throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
         }
-        if (round.nativeAssociation || isLegatusProject(project) || !round.questions?.length || round.variants.length
-          || operatorOnlySeatQuestions(round)
+        if (taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)) {
+          issueReportApproval = request.approveIssueReport?.(round);
+        }
+        const ownReportForm = issueReportApproval && project === seat.project;
+        if (round.nativeAssociation || (isLegatusProject(project) && !ownReportForm) || !round.questions?.length || round.variants.length
+          || operatorOnlySeatQuestions(round, !!issueReportApproval)
           || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }
@@ -326,6 +336,9 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       }
     }
     const actor = decidedBy(request, project, expectedProject);
+    const reportOperatorProof = taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)
+      && (inProcess(request) ? request.kind === "operator-in-process" && !!request.telegramUserId && issueReportPairedOwner() === request.telegramUserId : issueReportOperatorProof(request))
+      ? true : undefined;
     if ("retry" in input) {
       if (!round.decision) throw new PrototypeError("save a decision before retrying");
       if (prototypeDeliverySettled(round.decision.delivery)) return false;
@@ -358,6 +371,9 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     let answers: PrototypeDecision["answers"];
     try { if (questionnaire) answers = input.skip ? recommendedAnswers(round.questions!) : normalizePrototypeAnswers(round.questions!, input.answers, input.comment, ownerReply, ownerReply || inProcess(request) && request.kind === "autonomous-seat"); }
     catch (error) { throw new PrototypeError((error as Error).message); }
+    if (issueReportApproval && (input.skip || !explicitIssueReportApproval(answers))) {
+      throw new PrototypeError("Choose the exact report approval option explicitly or leave this form for the operator", 403);
+    }
     const skipped = input.skip ? true : undefined;
     const chosen = [...input.chosen].sort((a,b) => a-b);
     if (round.nativeAssociation && !input.skip && !input.reject && !input.recommendedWithReservation
@@ -373,7 +389,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     if (prior && JSON.stringify(prior.decidedBy ?? { kind: "operator" }) === JSON.stringify(actor) && prior.comment === input.comment && JSON.stringify(prior.chosen) === JSON.stringify(chosen)
       && JSON.stringify(prior.answers) === JSON.stringify(answers) && prior.skipped === skipped && prior.rejected === input.reject
       && prior.originalReply === input.originalReply && prior.recommendedWithReservation === input.recommendedWithReservation
-      && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
+      && prior.reportOperatorProof === reportOperatorProof && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
     if (prior && inProcess(request) && !round.nativeAssociation) {
       const ownerReplacesLegatus = request.kind === "operator-in-process" && prior.decidedBy?.kind === "legatus"
         && (!task || task.prototypeReviews?.at(-1)?.id === round.id);
@@ -382,21 +398,24 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     /* A record written before revisions existed may have been handed over
        without a mark, unless it never had anyone to go to. */
     const handedOver = prior && (prior.revision === undefined ? prior.delivery.state !== "no-orchestrator" : prior.delivery.dispatchedAt !== undefined);
-    const revision = prior ? (prior.revision ?? 1) + 1 : 1;
+    const revision = (prior ? prior.revision ?? 1 : round.priorDelegatedReport?.revision ?? 0) + 1;
     const recipient = world.orchestrator(project);
     const autonomous = inProcess(request) && request.kind === "autonomous-seat";
-    let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : undefined, actor.kind === "legatus" ? "legatus" : autonomous ? "seat" : "operator");
+    let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : round.priorDelegatedReport, actor.kind === "legatus" ? "legatus" : autonomous ? "seat" : "operator");
     if (actor.kind === "legatus" && task) completeText = `Legatus decision.\n${completeText}`;
     if (actor.kind === "legatus" && actor.via === "deadline") completeText = `The operator's answer deadline passed; Legatus took the recommended answers.\n${completeText}`;
     if (autonomous) completeText = `Autonomous seat decision. The operator can amend this form to undo.\n${completeText}`;
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
+    if (prior?.issueReportApproval) round.priorDelegatedReport = { at: prior.at, revision: prior.revision ?? 1 };
     round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
+      ...(reportOperatorProof ? { reportOperatorProof } : {}),
+      ...(issueReportApproval ? { issueReportApproval } : {}),
       decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
-  });
+  }, !inProcess(request) || request.kind === "operator-in-process");
 }
 
 /** A delivery attempt's word on a decision that changed meanwhile is about a

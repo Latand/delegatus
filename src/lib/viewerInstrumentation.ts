@@ -152,6 +152,7 @@ interface CurrentReleaseControllerLoaders {
 }
 
 interface ViewerRuntimeActivationSteps {
+  migrateWaitingFormRefs?: () => Promise<void>;
   initializeOperatorCapability: () => Promise<void>;
   runIdentityMigration?: () => Promise<void> | void;
   runClaudeLoginRecovery?: () => Promise<void>;
@@ -1053,6 +1054,10 @@ export async function completeViewerRuntimeActivation(
   steps: ViewerRuntimeActivationSteps,
   onStep?: () => void,
 ): Promise<void> {
+  if (steps.migrateWaitingFormRefs) {
+    await steps.migrateWaitingFormRefs();
+    onStep?.();
+  }
   await steps.initializeOperatorCapability();
   onStep?.();
   if (steps.runIdentityMigration) {
@@ -1273,7 +1278,13 @@ export async function registerViewerRuntime(): Promise<void> {
     const { stopRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
     stopRecordedCheckObserver();
     const { releaseStructuredHostsForViewerDemotion } = await import("@/lib/runtime/startup");
-    await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary() });
+    const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+    const handoff = deploymentHandoff(statePath("self-update"));
+    let released = false;
+    try {
+      await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary(), onCut: handoff?.onCut, onCompletedTurn: handoff?.onCompletedTurn });
+      released = true;
+    } finally { handoff?.close(released); }
   };
   /* Until the cutover boundary is established this release holds no state: the
      adapter checkpoints a fence on its own, and a booting release that answered
@@ -1353,11 +1364,12 @@ export async function registerViewerRuntime(): Promise<void> {
     assertStartupActive();
     activationStep();
     const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
-    await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
-      migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
-    assertStartupActive();
-    activationStep();
     await completeViewerRuntimeActivation({
+      migrateWaitingFormRefs: async () => {
+        await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+          migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+        assertStartupActive();
+      },
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {
         const { recoverClaudeLoginsAtStartup } = await import("@/lib/accounts/claudeLogin");
@@ -1371,8 +1383,10 @@ export async function registerViewerRuntime(): Promise<void> {
         ? () => {
             const startup = startupBarrier.run(async () => {
               const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+              const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+              const handoff = deploymentHandoff(statePath("self-update"), "successor");
               await runStructuredHostStartup(
-                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal }),
+                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
             });

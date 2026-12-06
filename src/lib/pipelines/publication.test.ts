@@ -48,6 +48,12 @@ test("a bounded slot wait defers until admission and preserves an admitted refus
   }
 });
 
+test("privacy admission gets a retry unless a check issued a refusal", () => {
+  const output = "pre-push: no verdict from privacy admission";
+  expect(publicationDeadlineOnly(output)).toBe(true);
+  expect(publicationDeadlineOnly(output + "\nPRIVACY GATE: FAIL")).toBe(false);
+});
+
 test("a production admission lock deadline before checks start is retryable", async () => {
   expect(publicationDeadlineOnly(await admissionFailureOutput())).toBe(true);
 });

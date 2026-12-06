@@ -15436,6 +15436,26 @@ describe("the Settings window", () => {
   }, 3_000_000);
 });
 
+/* «Agent mapping» inside Settings on the phone (2026-12-02): each account state, the back row, at 390 × 844 and the
+   landscape sheet, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/phone`. */
+describe("Agent mapping in Settings", () => {
+  browserTest("every account state and the way back render whole on the phone", async () => {
+    const { captureAgentMappingFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "agent-mapping", "phone");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const tempFd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ...(tempFd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${tempFd}` } }),
+    }).catch(error => { if (tempFd !== null) fs.closeSync(tempFd); server.stop(); throw error; });
+    try {
+      const { readings, failures } = await captureAgentMappingFrames(browser, server.base, out, true);
+      expect(readings.length).toBeGreaterThan(0);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
+  }, 3_000_000);
+});
+
 describe("Telegram multiple bots", () => {
   browserTest("Telegram multiple bots settings and refused chats", async () => {
     const { captureTelegramMultiBot, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
@@ -16828,15 +16848,18 @@ describe("ChatGPT plan settings", () => {
 
 describe("secure secret input slice 2", () => {
   browserTest("renders and submits the secret request through the phone Decisions sheet", async () => {
-    const { captureSecretRequestCards, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const { captureSecretRequestCards, captureSecretRequestDrag, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
     try {
       const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-slice2");
       expect(await captureSecretRequestCards(browser, out, true)).toBe(12);
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, true);
+      /* Three readings per screen in both sheets: the row, the field and Save on the short ones; the row,
+         the summary and the last Details line on the tall ones. One more per Legatus screen: Answer. */
+      expect(await captureSecretRequestDrag(browser, `${out}-drag`)).toBe(156);
     } finally { await browser.close(); sockets.close(); }
-  }, 600_000);
+  }, 900_000);
 });
 
 describe("a closed conversation does not come back through Forward or a reload on the phone", () => {

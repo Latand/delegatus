@@ -138,7 +138,8 @@ export async function rememberProjectQuestion(conversationId: string, context: s
   if (typeof code !== "string" || !PROJECT_QUESTION_CODES.has(code) || !context.trim()) return none;
   const run = liveOwnerRelayRunRecord(conversationId);
   const turn = run?.ownerTurn;
-  if (!run || !turn?.request || turn.entry?.tier !== "owner" || turn.prototype) return none;
+  // An explicit forward already has a destination and frozen message text.
+  if (!run || !turn?.request || turn.entry?.tier !== "owner" || turn.prototype || turn.context?.forward) return none;
   // An accepted or unresolved handoff in this turn may already have reached a seat.
   if (turn.handoffOutcome && turn.handoffOutcome.status !== "refused") return none;
   const raw = turn.rawRequest as RequestKeys | undefined;

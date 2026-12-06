@@ -20,6 +20,8 @@
  *                         and a stage's own decision in a project with no seat
  *   &state=before         that scenario as it stood before Delegatus cleared
  *                         and routed it (after, by default)
+ *   &chat=long            Legatus's chat holds twenty earlier exchanges before
+ *                         its last ones, more than its seat shows at once
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
  *   &stopped=long         the parked lanes have stood for days, so a row's
  *                         stopped age reads in days
@@ -605,7 +607,14 @@ function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
   const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
   const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  const earlier = params.get("chat") === "long" ? Array.from({ length: 20 }, (_, index) => [
+    asked((240 - index * 10) * MIN, say(`Як іде черга о ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`, `How is the queue at ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`)),
+    said((239 - index * 10) * MIN, say(
+      `Черга рухається: ${index + 3} лейни в роботі, ${index % 4} чекають на перевірку, жодна машина не вище цілі. Наступний пакет на злиття зберу, коли пройде перевірка.`,
+      `The queue moves: ${index + 3} lanes running, ${index % 4} waiting for review, no machine above the target. I will build the next merge batch once review passes.`)),
+  ]).flat() : [];
   return `${[
+    ...earlier,
     asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
     said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
       "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
@@ -832,8 +841,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 try {
   localStorage.setItem("llv_lang", LANG);
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
-  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
-  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
+  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame.
+     A height dragged on this page is kept through a reload, as the Viewer keeps it. */
+  const dragged = (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "null") as { height?: unknown } | null)?.height;
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: typeof dragged === "number" ? dragged : null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
 } catch { /* private mode */ }
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
