@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
+import { deliveryPullRequestRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
 import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
@@ -33,7 +34,7 @@ import { redactBounded, redactMonitorText } from "@/lib/monitor/redact";
 import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifactsDir, pipelineDeliveryLookup, withDeliveryMutationAsync } from "./store";
 
 import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
-import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
+import type { Pipeline, PipelineDeliveryTarget, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
 import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
@@ -2634,6 +2635,40 @@ function publicationPhaseDetail(timing: PipelinePublishResult["phaseTimings"]): 
   return `; phases preparation=${timing.preparationMs}ms checks=${timing.checksMs}ms transport=${timing.transportMs}ms${peak}`;
 }
 
+async function verifyPublicationDeliveryRemote(pipeline: Pipeline, target: PipelineDeliveryTarget, exec: ExecPort): Promise<boolean> {
+  const resolved = await resolveDeliveryRemote(pipeline.worktreeDir, target.remote, exec, { allowLiteral: true });
+  return resolved.ok && resolved.remote === target.remote && resolved.repository === target.repository;
+}
+
+/** The linked PR supplies the branch name and repository. Git supplies the
+    live tips: GitHub's PR payload can report an older base SHA. */
+async function readPublicationPullRequestBase(pipeline: Pipeline, target: PipelineDeliveryTarget, repository: string,
+  remoteSha: string, exec: ExecPort): Promise<{ ok: true; ref: string; sha: string } | { ok: false; error: string }> {
+  const refuse = (reason: string) => ({ ok: false as const, error: `publication refused because ${reason}` });
+  if (!Number.isSafeInteger(target.pr) || !target.pr || target.pr < 1) return refuse("the delivery pull request number is invalid");
+  const result = await exec("gh", ["api", "--hostname", "github.com", "--method", "GET", `repos/${repository}/pulls/${target.pr}`],
+    pipeline.worktreeDir, undefined, { timeoutMs: 10_000, maxOutputBytes: 1_048_576 });
+  if (result.code !== 0) return refuse("the delivery pull request lookup failed");
+  let pr: { number?: unknown; state?: unknown; base?: { ref?: unknown; repo?: { full_name?: unknown } };
+    head?: { ref?: unknown; sha?: unknown; repo?: { full_name?: unknown } } } | null;
+  try { pr = JSON.parse(result.stdout); }
+  catch { return refuse("the delivery pull request response is invalid"); }
+  if (pr?.number !== target.pr || pr.state !== "open") return refuse("the linked delivery pull request could not be verified as open");
+  const sameRepository = (name: unknown) => typeof name === "string" && name.toLowerCase() === repository;
+  if (!sameRepository(pr.base?.repo?.full_name)) return refuse("the pull request base repository does not match the delivery repository");
+  if (!sameRepository(pr.head?.repo?.full_name) || typeof pr.head?.ref !== "string" || `refs/heads/${pr.head.ref}` !== target.branch
+    || !remoteSha || pr.head?.sha !== remoteSha) return refuse("the pull request head does not match the observed publication destination");
+  const branch = pr.base?.ref;
+  if (typeof branch !== "string" || !validBaseBranch(branch) || `refs/heads/${branch}` === target.branch) {
+    return refuse("the pull request base branch is invalid");
+  }
+  const ref = `refs/heads/${branch}`;
+  const probe = await readRemotePipelineBranch(pipeline, exec, "checking the live pull request base", ref);
+  if (!probe.ok || !probe.baseSha) return refuse("the live pull request base tip could not be verified");
+  if (probe.sha !== remoteSha) return refuse("the publication destination changed during pull request verification");
+  return { ok: true, ref, sha: probe.baseSha };
+}
+
 async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
   baseSha: string, baseRemote: string | undefined, exec: ExecPort): Promise<string | null> {
   const cwd = pipeline.worktreeDir;
@@ -2697,12 +2732,22 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
   if (!validBaseBranch(base)) return { ok: false, error: INVALID_BASE_BRANCH };
   const target = pipeline.delivery?.target;
+  // A continuation can pin its checkout to the branch it must update.
+  // The linked PR identifies the other side of that comparison.
+  const prRepository = deliveryPullRequestRepository(target);
+  const overlappingPullRequest = target?.pr !== undefined && target.branch === `refs/heads/${base}`
+    && prRepository !== null && prRepository === githubRepositoryOfRemote(target.remote)
+    ? { target, repository: prRepository } : null;
   const baseRepository = target?.prRepository;
   const isForkPullRequest = !!baseRepository && baseRepository.toLowerCase() !== target?.repository.toLowerCase();
   if (isForkPullRequest && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(baseRepository!)) {
     return { ok: false, error: "publication refused because the verified pull request base repository is invalid" };
   }
-  const baseRemote = isForkPullRequest ? `https://github.com/${baseRepository}.git` : undefined;
+  const baseRemote = isForkPullRequest && !overlappingPullRequest ? `https://github.com/${baseRepository}.git` : undefined;
+  const destinationRepositoryRefusal = "publication refused because the delivery remote no longer matches the owned repository";
+  if (overlappingPullRequest && !await verifyPublicationDeliveryRemote(pipeline, overlappingPullRequest.target, exec)) {
+    return { ok: false, error: destinationRepositoryRefusal };
+  }
   const probe = await readRemotePipelineBranch(pipeline, exec, "checking the remote pipeline branch", `refs/heads/${base}`, baseRemote);
   if (!probe.ok) return { ok: true, sha: acceptedSha, remote: "unreachable", detail: probe.error };
   const remoteSha = probe.sha;
@@ -2736,7 +2781,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
     if (remoteIsAncestor.code !== 0) return failure("comparing local and remote pipeline revisions", remoteIsAncestor);
   }
 
-  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, probe.baseSha ?? "", baseRemote, exec);
+  const prBase = overlappingPullRequest
+    ? await readPublicationPullRequestBase(pipeline, overlappingPullRequest.target, overlappingPullRequest.repository, remoteSha, exec)
+    : null;
+  if (prBase && !prBase.ok) return prBase;
+  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, prBase?.sha ?? probe.baseSha ?? "", baseRemote, exec);
   if (mailboxRefusal) return { ok: false, error: mailboxRefusal };
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
@@ -2829,6 +2878,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   let phaseTimings: NonNullable<PipelinePublishResult["phaseTimings"]> = { preparationMs: 0, checksMs: 0, transportMs: 0 };
   let push: ExecResult;
   let privacySlot: PublicationPrivacySlot | undefined;
+  let admittedReceipt: { binding: string; checks: ReturnType<typeof readPublicationCheckReceipt> } | undefined;
   try {
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
@@ -2878,16 +2928,35 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
             failure: { step: "privacy admission before transport", code: 75, signal: null,
               durationMs: Math.round(performance.now() - queued), outputTail: PRIVACY_SLOT_UNAVAILABLE, retryableDeadline: true } };
         }
+        admittedReceipt = { binding, checks: checkReceipt };
       }
       phaseTimings = { preparationMs: Math.max(0, preparationElapsed - (checkReceipt.checksMs ?? preparationElapsed)),
         checksMs: checkReceipt.checksMs ?? preparationElapsed, transportMs: 0,
         ...(checkReceipt.peakRssBytes === undefined ? {} : { peakRssBytes: checkReceipt.peakRssBytes }) };
+    }
+    if (overlappingPullRequest && prBase) {
+      // Preparation may take minutes. Reconfirm the evidence before opening
+      // transport, while Git's normal destination and ownership fences still
+      // protect the push itself.
+      if (!await verifyPublicationDeliveryRemote(pipeline, overlappingPullRequest.target, exec)) {
+        return { ok: false, error: destinationRepositoryRefusal };
+      }
+      const current = await readPublicationPullRequestBase(pipeline, overlappingPullRequest.target, overlappingPullRequest.repository, remoteSha, exec);
+      if (!current.ok) return current;
+      if (current.ref !== prBase.ref || current.sha !== prBase.sha) {
+        return { ok: false, error: "publication refused because the live pull request base changed after attribution checks" };
+      }
+    }
+    if (receiptFile || overlappingPullRequest) {
       const current = await currentPipelineBranchHead(pipeline, exec);
       if (!current.ok) return current;
       if (current.sha !== acceptedSha) return { ok: false, error: "the accepted revision changed after publication checks; nothing was published" };
-      if (privacySlot) {
-        writePublicationCheckReceipt(receiptFile, binding, checkReceipt.inputs, checkReceipt.components, checkReceipt.checksMs,
-          checkReceipt.peakRssBytes, checkReceipt.incompleteTestFiles);
+    }
+    if (receiptFile) {
+      if (admittedReceipt) {
+        const { binding, checks } = admittedReceipt;
+        writePublicationCheckReceipt(receiptFile, binding, checks.inputs, checks.components, checks.checksMs,
+          checks.peakRssBytes, checks.incompleteTestFiles);
         pushEnv.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED = "1";
       }
       pushEnv.LLV_GATE_PUSH_DEADLINE = String(publicationHookDeadline(transportBudgetMs, Date.now()));
