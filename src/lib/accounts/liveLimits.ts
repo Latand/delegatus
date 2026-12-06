@@ -146,9 +146,11 @@ export function exhaustionNeedsLiveRead(
   const exhausted = gatingWindows(observation.engine, observation.limits, model)
     .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry.value] : []);
   if (!exhausted.length) return false;
-  if (observation.provenance.source !== "live") return true;
   const nowSeconds = Math.floor(now / 1_000);
-  return exhausted.some((window) => window.resetsAt === null || window.resetsAt <= nowSeconds);
+  return exhausted.some(window => {
+    const source = observation.engine === "codex" ? window.source ?? observation.provenance.source : observation.provenance.source;
+    return source !== "live" || window.resetsAt === null || window.resetsAt <= nowSeconds;
+  });
 }
 
 type AdmissionRead = { at: number; read: Promise<void> };

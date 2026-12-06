@@ -82,6 +82,19 @@ export function gatingWindows(
   return reported ? [...windows, { window: tierWindowKey(reported.tier), value: reported }] : windows;
 }
 
+export function quotaWindowTime(window: LimitWindow, observedAt: number): number {
+  return window.observedAt == null ? observedAt : Math.round(window.observedAt * 1_000);
+}
+
+/** A retained Codex window keeps its age and source even after another window updates. */
+export function codexWindowsAreLive(limits: EngineLimits | null, observedAt: number, now: number): boolean {
+  return [limits?.session, limits?.weekly].every(window => {
+    if (!window) return true;
+    const age = now - quotaWindowTime(window, observedAt);
+    return (window.source ?? "live") === "live" && age >= 0 && age <= AUTO_BALANCE_FRESH_MS;
+  });
+}
+
 export function effectiveRemaining(observation: QuotaObservation, now = Date.now(), options: EffectiveRemainingOptions = {}): EffectiveRemaining | null {
   if (!Number.isFinite(now) || !Number.isFinite(observation.observedAt) ||
     (observation.authCheckedAt !== undefined && !Number.isFinite(observation.authCheckedAt))) return null;
@@ -91,6 +104,7 @@ export function effectiveRemaining(observation: QuotaObservation, now = Date.now
   // A provider that says the limit is reached leaves no headroom, whatever the windows show or whether it sent any.
   const reached = observation.limitReached === true;
   if (!observation.limits) return reached ? { window: "session", percent: 0 } : null;
+  if (!reached && observation.engine === "codex" && !codexWindowsAreLive(observation.limits, observation.observedAt, now)) return null;
   const reportedWindows = gatingWindows(observation.engine, observation.limits, options.model)
     .filter((entry): entry is { window: QuotaWindowKey; value: LimitWindow } => entry.value !== null && entry.value !== undefined);
   if (reportedWindows.some(({ value }) => !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100 ||

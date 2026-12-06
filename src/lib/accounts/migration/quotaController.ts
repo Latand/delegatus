@@ -23,9 +23,10 @@ import { readCopilotTranscriptLimits } from "@/lib/limits/copilotTranscriptLimit
 import { antigravityObservationEventSec, isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import { readAntigravityTranscriptLimits } from "@/lib/limits/antigravityTranscriptLimits";
 import { recordLimitSamples } from "@/lib/limitsHistoryStore";
+import type { LimitWindow } from "@/lib/types";
 
 import type { DurableQuotaObservation } from "./contracts";
-import { codexSignOutConfirmed, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./quotaPolicy";
+import { codexSignOutConfirmed, quotaWindowTime, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./quotaPolicy";
 
 type QuotaAccount = ClaudeAccount | CodexAccount | CopilotAccount | AntigravityAccount;
 
@@ -102,6 +103,21 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
   };
 }
 
+type ObservedCodexWindow = LimitWindow & { observedAt: number };
+
+function codexWindow(row: DurableQuotaObservation, key: "session" | "weekly"): ObservedCodexWindow | null {
+  const value = row.limits?.[key];
+  return value ? { ...value, observedAt: quotaWindowTime(value, Date.parse(row.observedAt)) / 1_000,
+    source: value.source ?? row.provenance.source } : null;
+}
+
+function newerCodexWindow(preferred: ObservedCodexWindow | null, alternate: ObservedCodexWindow | null): ObservedCodexWindow | null {
+  if (!preferred || !alternate) return preferred ?? alternate;
+  if (alternate.observedAt > preferred.observedAt
+    || (alternate.observedAt === preferred.observedAt && alternate.source === "live" && preferred.source !== "live")) return alternate;
+  return preferred;
+}
+
 /** Reconcile under writer admission, where both refresh paths can see the latest row. */
 export function reconcileCodexQuota(
   observation: QuotaObservation,
@@ -111,31 +127,49 @@ export function reconcileCodexQuota(
   const incoming = durableQuotaObservation(observation, bootId);
   if (!previous) return incoming;
 
-  // An empty failed probe has no quota timestamp to compete with a reading.
   const hasPreviousQuota = previous.limits || previous.provenance.source === "live" || previous.limitReached === true;
   const previousQuotaAt = Date.parse(previous.observedAt);
   const keepQuota = hasPreviousQuota && (observation.observedAt < previousQuotaAt
     || (observation.observedAt === previousQuotaAt && observation.provenance.source === "transcript"
-      && observation.authenticated === null && previous.provenance.source === "live"));
+      && observation.authenticated === null));
   const previousAuthAt = Date.parse(previous.authCheckedAt ?? "");
   const keepAuth = Number.isFinite(previousAuthAt) && typeof previous.authenticated === "boolean"
     && (incoming.authenticated === null || Date.parse(incoming.authCheckedAt ?? "") < previousAuthAt);
-  if (keepQuota && (keepAuth || incoming.authenticated === null)) return previous;
 
   const auth = keepAuth ? previous : incoming;
+  const quota = keepQuota ? previous : incoming;
+  const alternate = keepQuota ? incoming : previous;
   const next = {
-    ...(keepQuota ? previous : incoming),
-    bootId,
+    ...quota,
     authenticated: auth.authenticated,
     authCheckedAt: auth.authCheckedAt,
   };
   if (auth.authenticated === false) next.confirmedSignOut = codexSignOutConfirmed(auth);
   else delete next.confirmedSignOut;
+
+  // A partial reading can update either window without re-dating its peer.
+  if (quota.limits && (incoming.provenance.source === "live" || incoming.provenance.source === "transcript")) {
+    const session = codexWindow(quota, "session");
+    const weekly = codexWindow(quota, "weekly");
+    const mergedSession = newerCodexWindow(session, codexWindow(alternate, "session"));
+    const mergedWeekly = newerCodexWindow(weekly, codexWindow(alternate, "weekly"));
+    if (mergedSession !== session || mergedWeekly !== weekly) {
+      next.limits = { ...quota.limits, session: mergedSession, weekly: mergedWeekly };
+    }
+  }
   if (!keepQuota) {
-    next.limits = retainCreditGuardEvidence(previous.limits, observation.limits,
+    const prior = previous.limits && { ...previous.limits,
+      session: codexWindow(previous, "session"), weekly: codexWindow(previous, "weekly") };
+    next.limits = retainCreditGuardEvidence(prior, next.limits,
       observation.authenticated === true && observation.provenance.source === "live");
   }
-  return next;
+  if (next.limits && (next.limits.session?.observedAt != null || next.limits.weekly?.observedAt != null)) {
+    const times = [next.limits.session, next.limits.weekly].flatMap(window =>
+      window ? [quotaWindowTime(window, Date.parse(next.observedAt)) / 1_000] : []);
+    const capturedAt = Math.min(...times);
+    if (capturedAt !== next.limits.capturedAt) next.limits = { ...next.limits, capturedAt };
+  }
+  return isDeepStrictEqual(next, previous) ? previous : { ...next, bootId };
 }
 
 function carriedQuotaAuth(previous: DurableQuotaObservation | undefined): Pick<QuotaObservation, "authenticated" | "authCheckedAt"> {
@@ -281,17 +315,20 @@ const productionProbe: QuotaProbePort = {
     } catch (error) {
       // The reader owns redacted server-local detail and returns a closed code
       // suitable for the durable quota registry.
-      const limits = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
+      const { data, source, reason } = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
       /* An empty transcript fallback after a failed live probe observed
          nothing — rethrow so the controller keeps the last known reading. */
-      if (!limits.data || limits.data.capturedAt === null) throw error;
+      if (!data || data.capturedAt === null) throw error;
+      const capturedAt = Math.round(data.capturedAt * 1_000);
+      // A rejection can update one window while capturedAt still names the older one.
+      const windowTimes = [data.session, data.weekly].flatMap(window => window ? [quotaWindowTime(window, capturedAt)] : []);
       return {
         engine,
         accountId: candidate.id,
         authenticated: null,
-        limits: limits.data,
-        provenance: { source: limits.source, reason: limits.reason, staleSince: null },
-        observedAt: Math.round(limits.data.capturedAt * 1_000),
+        limits: data,
+        provenance: { source, reason, staleSince: null },
+        observedAt: Math.max(capturedAt, ...windowTimes),
         envelope: null,
       };
     }
@@ -425,12 +462,12 @@ export class QuotaController {
         const previous = previousByAccount.get(account.id);
         const observation = result.observation;
         if (engine === "codex") {
-          // A sweep with no quota answer can mark its own prior reading stale.
-          // Leave a peer's later reading in place when the provider never answered.
-          if (!observation && (Date.parse(previous?.authCheckedAt ?? "") > now
-            || Date.parse(previous?.observedAt ?? "") > now)) continue;
-          const reading = observation ?? this.carryForward(engine, account.id, result.reason ?? "quota-probe-failed", now, previous);
-          record(reading, reconcileCodexQuota(reading, previous, this.bootId));
+          if (observation) record(observation, reconcileCodexQuota(observation, previous, this.bootId));
+          else {
+            // Report this attempt separately and retain the admitted reading as it stood.
+            const failed = this.carryForward(engine, account.id, result.reason ?? "quota-probe-failed", now, undefined);
+            record(failed, previous ?? durableQuotaObservation(failed, this.bootId));
+          }
           continue;
         }
         // Another read may have committed while this one waited for its provider.
@@ -517,11 +554,11 @@ export class QuotaController {
     if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
     const readings = accepted.value;
     if (engine === "codex") {
-      recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && durable.limits
+      recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && probe.limits
         && probe.observedAt === Date.parse(durable.observedAt)
         && probe.provenance.reason !== "transcript-fallback"
         && (probe.provenance.source === "live" || probe.provenance.source === "transcript")
-        ? [{ accountId: probe.accountId, limits: durable.limits, source: probe.provenance.source }] : []), now);
+        ? [{ accountId: probe.accountId, limits: probe.limits, source: probe.provenance.source }] : []), now);
     }
     const accounts = new Map(snapshot.accounts.map(({ account }) => [account.id, account]));
     readings.forEach(({ probe: observation }) => {

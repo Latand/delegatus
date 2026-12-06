@@ -20,6 +20,7 @@ const { accountProjection } = await import("./accountProjection");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("./codexRuntime");
 const { refreshAccountLimits } = await import("./liveLimits");
 const { QuotaController, liveQuotaProbe } = await import("./migration/quotaController");
+const { proactiveAccountReserveError } = await import("./proactiveReserve");
 
 afterAll(() => {
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;
@@ -54,8 +55,10 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
   setAgentRegistryForTests(registry);
   const probe = { ...liveQuotaProbe, list: () => [account], active: () => account.id };
   const controller = new QuotaController(registry, probe, "fixture-boot", () => now);
-  const refreshQuota = () => refresh === "periodic" ? controller.tick("codex")
+  const refreshWith = (via: "periodic" | "manual") => via === "periodic" ? controller.tick("codex")
     : refreshAccountLimits("codex", account.id, { registry, probe, now });
+  const refreshQuota = () => refreshWith(refresh);
+  const peerRefresh = () => refreshWith(refresh === "periodic" ? "manual" : "periodic");
   const read = () => {
     const reader = open();
     try {
@@ -68,14 +71,15 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     selectHeadlessAccount([candidate], rows, null, [], now);
   const voice = (rows: ReturnType<typeof read>, candidate = account) =>
     selectVoiceAccount([candidate], rows, [], null, now);
-  const writeTranscript = (at: number) => {
+  const writeTranscript = (at: number, sessionUsed = 31, weeklyUsed?: number) => {
     fs.mkdirSync(path.dirname(transcript), { recursive: true });
     fs.writeFileSync(transcript, JSON.stringify({
       timestamp: iso(at),
       type: "event_msg",
       payload: { type: "token_count", rate_limits: {
-        primary: { used_percent: 31, window_minutes: 300, resets_at: at / 1_000 + 3600 },
-        secondary: null, plan_type: "pro",
+        primary: { used_percent: sessionUsed, window_minutes: 300, resets_at: at / 1_000 + 3600 },
+        secondary: weeklyUsed === undefined ? null : { used_percent: weeklyUsed, window_minutes: 10_080, resets_at: at / 1_000 + 86_400 },
+        plan_type: "pro",
       } },
     }) + "\n");
   };
@@ -89,23 +93,28 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
   });
   const available = { kind: "available", accountId: account.id };
   const unavailable = { kind: "unavailable" };
+  const expectExhausted = (rows: ReturnType<typeof read>, resetsAt: number) => {
+    expect(select(rows)).toEqual({ kind: "exhausted", resetsAt });
+    expect(() => voice(rows)).toThrow("CODEX_LIMIT_REACHED");
+  };
 
   try {
-    const first = await refreshQuota();
-    if (refresh === "manual") {
-      expect(first).toEqual({ kind: "probe_failed", detail: fixtureError.message });
-      expect(read()).toEqual([]);
-    } else {
-      expect(read()[0]).toMatchObject({ authenticated: null, authCheckedAt: null, limits: null,
-        provenance: { source: "unavailable", reason: "quota-probe-failed" } });
-    }
-    const firstRows = read();
-    expect(select(firstRows)).toEqual(available);
-    expect(voice(firstRows)).toEqual(account);
-
     let capturedAt = now + 1_000;
-    writeTranscript(capturedAt);
+    writeTranscript(capturedAt, 100);
     attributeQuotaFixture(transcript, account.id);
+    expect(read()).toEqual([]);
+    now += 2_000;
+    await refreshQuota();
+    const terminal = read();
+    expect(terminal[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(capturedAt),
+      provenance: { source: "transcript" }, limits: { session: { usedPercent: 100, observedAt: capturedAt / 1_000 } } });
+    expectExhausted(terminal, capturedAt / 1_000 + 3600);
+    const noCredentials = { ...account, authPresent: false };
+    expect(select(terminal, noCredentials)).toEqual(unavailable);
+    expect(() => voice(terminal, noCredentials)).toThrow("NO_CODEX_ACCOUNT");
+
+    capturedAt = now + 1_000;
+    writeTranscript(capturedAt);
     now += 2_000;
     await refreshQuota();
     const fallbackRows = read();
@@ -130,20 +139,27 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
       limits: { session: { usedPercent: 100 }, credits: { balance: "0" } },
       provenance: { source: "live" },
     });
-    expect(select([liveHold!])).toEqual({ kind: "exhausted", resetsAt: confirmedAt / 1_000 + 3600 });
-    expect(() => voice([liveHold!])).toThrow("CODEX_LIMIT_REACHED");
+    expectExhausted([liveHold!], confirmedAt / 1_000 + 3600);
+
+    fs.unlinkSync(transcript);
+    now += 1_000;
+    const failed = await refreshQuota();
+    if (refresh === "manual") expect(failed).toEqual({ kind: "probe_failed", detail: fixtureError.message });
+    const afterEmptyProbe = read();
+    expect(afterEmptyProbe).toEqual([liveHold]);
+    expectExhausted(afterEmptyProbe, confirmedAt / 1_000 + 3600);
 
     now += 1_000;
+    writeTranscript(capturedAt);
     const olderFallback = await refreshQuota();
     if (refresh === "manual") expect(olderFallback).toMatchObject({
       kind: "refreshed", probed: { authenticated: null, observedAt: capturedAt },
     });
     const held = read();
     expect(held).toEqual([liveHold]);
-    expect(select(held)).toEqual({ kind: "exhausted", resetsAt: confirmedAt / 1_000 + 3600 });
-    expect(() => voice(held)).toThrow("CODEX_LIMIT_REACHED");
+    expectExhausted(held, confirmedAt / 1_000 + 3600);
 
-    capturedAt = now;
+    capturedAt = confirmedAt + 1_000;
     writeTranscript(capturedAt);
     for (const delay of [2_000, 4_000, 300_001]) {
       now = confirmedAt + delay;
@@ -161,11 +177,24 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
       expect(accountQuotaVerdict(rows, account.id, now).capacity).toBe("unknown");
       expect(select(rows)).toEqual(available);
       expect(voice(rows)).toEqual(account);
-      const noCredentials = { ...account, authPresent: false };
       expect(select(rows, noCredentials)).toEqual(unavailable);
       expect(() => voice(rows, noCredentials)).toThrow("NO_CODEX_ACCOUNT");
       expect(() => voice(rows, { ...account, kind: "legacy" })).toThrow("NO_CODEX_ACCOUNT");
     }
+
+    capturedAt = now + 1_000;
+    now += 2_000;
+    writeTranscript(capturedAt, 100);
+    await refreshQuota();
+    const staleAuth = read();
+    expect(staleAuth[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(confirmedAt), observedAt: iso(capturedAt),
+      provenance: { source: "transcript" }, limits: { session: { usedPercent: 100, observedAt: capturedAt / 1_000 } } });
+    expect(accountProjection(staleAuth[0], true, now).auth).toMatchObject({ state: "unknown", checkedAt: iso(confirmedAt) });
+    expectExhausted(staleAuth, capturedAt / 1_000 + 3600);
+    capturedAt = now + 1_000;
+    now += 2_000;
+    writeTranscript(capturedAt);
+    await refreshQuota();
 
     fs.unlinkSync(transcript);
     now += 1_000;
@@ -186,7 +215,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(() => voice(explicitSignOut)).toThrow("NO_CODEX_ACCOUNT");
 
     capturedAt = now + 1_000;
-    writeTranscript(capturedAt);
+    writeTranscript(capturedAt, 100);
     now += 2_000;
     await refreshQuota();
     const signedOut = read()[0]!;
@@ -207,6 +236,8 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(() => voice(noTranscript)).toThrow("NO_CODEX_ACCOUNT");
 
     now = signedOutAt + 300_001;
+    expectExhausted(noTranscript, capturedAt / 1_000 + 3600);
+    now = capturedAt + 300_001;
     expect(select(noTranscript)).toEqual(available);
     expect(voice(noTranscript)).toEqual(account);
 
@@ -325,6 +356,75 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(blocked[0]).toMatchObject({ authenticated: true, limits: { session: { usedPercent: 100 } } });
     expect(select(blocked)).toMatchObject({ kind: "exhausted" });
     expect(() => voice(blocked)).toThrow("CODEX_LIMIT_REACHED");
+
+    fs.unlinkSync(transcript);
+    now += 1_000;
+    const weeklyAt = now;
+    const weeklyReset = weeklyAt / 1_000 + 86_400;
+    const spentWeek = liveAnswer(true);
+    spentWeek.rateLimits.secondary = { usedPercent: 100, windowDurationMins: 10_080, resetsAt: weeklyReset };
+    spentWeek.rateLimits.credits = { hasCredits: false, balance: "0", unlimited: false };
+    probeQuota.mockResolvedValueOnce(spentWeek);
+    await refreshQuota();
+    expectExhausted(read(), weeklyReset);
+
+    const partialAt = now + 1_000;
+    writeTranscript(partialAt);
+    now += 2_000;
+    await peerRefresh();
+    const partial = read();
+    expect(partial[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(weeklyAt), observedAt: iso(partialAt),
+      provenance: { source: "transcript" }, limits: { capturedAt: weeklyAt / 1_000,
+        session: { usedPercent: 31, observedAt: partialAt / 1_000, source: "transcript" },
+        weekly: { usedPercent: 100, resetsAt: weeklyReset, observedAt: weeklyAt / 1_000, source: "live" },
+      } });
+    expectExhausted(partial, weeklyReset);
+    expect(accountQuotaVerdict(partial, account.id, now).observedAt).toBe(iso(weeklyAt));
+    await refreshQuota();
+    expect(read()).toEqual(partial);
+    now = weeklyAt + 300_001;
+    expect(select(partial)).toEqual(available);
+    expect(voice(partial)).toEqual(account);
+
+    fs.unlinkSync(transcript);
+    now += 1_000;
+    const liveAt = now;
+    const openWeek = liveAnswer(true);
+    openWeek.rateLimits.secondary = { usedPercent: 20, windowDurationMins: 10_080, resetsAt: weeklyReset };
+    probeQuota.mockResolvedValueOnce(openWeek);
+    await refreshQuota();
+    expect(select(read())).toEqual(available);
+
+    const oldCapture = liveAt - 1_000;
+    const rejectedAt = liveAt + 360_000;
+    writeTranscript(oldCapture, 60, 24);
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: iso(rejectedAt),
+      payload: { type: "task_complete", codex_error_info: "usage_limit_exceeded" } }) + "\n");
+    now = rejectedAt + 1_000;
+    await peerRefresh();
+    const rejected = read();
+    expect(rejected[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(liveAt), observedAt: iso(rejectedAt),
+      provenance: { source: "transcript", reason: "transcript-fallback" }, limits: { capturedAt: liveAt / 1_000,
+        session: { usedPercent: 100, observedAt: rejectedAt / 1_000, source: "transcript" },
+        weekly: { usedPercent: 20, resetsAt: weeklyReset, observedAt: liveAt / 1_000, source: "live" },
+      } });
+    expectExhausted(rejected, oldCapture / 1_000 + 3600);
+    now = rejectedAt + 300_001;
+    expect(select(rejected)).toEqual(available);
+    expect(voice(rejected)).toEqual(account);
+
+    fs.unlinkSync(transcript);
+    now = rejectedAt + 301_000;
+    probeQuota.mockResolvedValueOnce(liveAnswer(true));
+    await refreshQuota();
+    const livePartial = read();
+    expect(livePartial[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(now), observedAt: iso(now),
+      provenance: { source: "live" }, limits: {
+        session: { usedPercent: 15, observedAt: now / 1_000, source: "live" },
+        weekly: { usedPercent: 20, observedAt: liveAt / 1_000, source: "live" },
+      } });
+    expect(accountQuotaVerdict(livePartial, account.id, now).capacity).toBe("unknown");
+    expect(proactiveAccountReserveError(account.id, [account.id], livePartial[0], now)).toBe("proactive capacity observation is stale");
   } finally {
     probeQuota.mockRestore();
     setManagedCodexRuntimeForTests(null);

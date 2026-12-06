@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -22,7 +22,8 @@ export function currentObservation(observation: DurableQuotaObservation | undefi
 export function currentLiveObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   return (observation?.provenance.source === "live"
     || ((observation?.engine === "copilot" || observation?.engine === "antigravity") && observation.provenance.source === "transcript"))
-    && currentObservation(observation, now);
+    && currentObservation(observation, now)
+    && (observation.engine !== "codex" || codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now));
 }
 
 export function liveFreshObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
