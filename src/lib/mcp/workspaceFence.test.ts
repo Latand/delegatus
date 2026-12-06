@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { emptyLaunchProfile, migrationSuccessorLaunchProfile } from "@/lib/accounts/migration/contracts";
-import type { RegistryFile } from "@/lib/agent/registry";
+import type { RegistryConversation, RegistryFile } from "@/lib/agent/registry";
 import { resetTeamStoreForTests, teamStore, teamStoreFile, TeamStore } from "@/lib/team/store";
 import { createWorkspace, placeProject } from "@/lib/team/workspaces";
 import { setWorkspaceDefaults } from "@/lib/team/workspaceDefaults";
@@ -441,9 +441,34 @@ function seedLegatusTranscript(engine: "claude" | "codex", records: object[], tr
   const project = HISTORY_PROJECT, id = HISTORY_CONVERSATION;
   placeProject(store, owner, project, W1);
   const transcriptPath = path.join(root, `${id}.jsonl`);
-  const row = conversation(id, project, false);
-  row.generations[0]!.path = transcriptPath;
-  const registered = { ...row, engine } as RegistryFile["conversations"][typeof id];
+  const generationId = "fixture-thread";
+  const registered: RegistryConversation = {
+    id,
+    engine,
+    generations: [{
+      id: generationId,
+      path: transcriptPath,
+      accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: root, project }),
+      historyHash: null,
+      host: null,
+      createdAt: AT,
+      archivedAt: null,
+    }],
+    continuityPaths: [],
+    abandonedContinuityPaths: [],
+    providerForkPaths: [],
+    projectOwnership: { project, source: "operator", setAt: AT, operationId: "fixture-project" },
+    migration: null,
+    migrationOptOut: null,
+    supersededBy: null,
+    agentRole: null,
+    delegationDepth: null,
+    turn: { state: "idle", source: "empty", terminalAt: null, observedAt: null },
+    deliveryEvidenceTracked: true,
+    createdAt: AT,
+    updatedAt: AT,
+  };
   snapshot.conversations[id] = registered;
   const roots = { roots: [[engine === "codex" ? "codex-sessions" : "claude-projects", root]] as [RootKey, string][],
     pathAllowed: (candidate: string) => candidate === transcriptPath };
@@ -454,7 +479,7 @@ function seedLegatusTranscript(engine: "claude" | "codex", records: object[], tr
     conversationForPath: candidate => candidate === transcriptPath ? registered : null,
     canonicalConversationId: candidate => candidate,
   }) };
-  const header = engine === "codex" ? [{ type: "session_meta", timestamp: AT, payload: { id: "fixture-thread", cwd: path.join(root, "other") } }] : [];
+  const header = engine === "codex" ? [{ type: "session_meta", timestamp: AT, payload: { id: generationId, cwd: path.join(root, "other") } }] : [];
   fs.writeFileSync(transcriptPath, [...header, ...records].map(row => JSON.stringify(row)).join("\n") + "\n" + trailing);
   rebuild();
   return transcriptPath;
