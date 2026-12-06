@@ -227,16 +227,18 @@ test.skipIf(process.platform !== "linux")("fences accepted conversation deliveri
 test.skipIf(process.platform !== "linux")("conversation aliases keep their unresolved delivery rows fenced", () => {
   const f = fixture();
   const alias = `conversation_${fixtureId(9)}`;
+  const runtimeAliasId = alias as `conversation_${string}`;
+  const otherConversation = `conversation_${fixtureId(10)}` as `conversation_${string}`;
   const copy = path.join(f.state, "alias-registry.sqlite");
   const runtimeCopy = path.join(f.state, "runtime-alias-registry.sqlite");
   try {
     const delivery = f.registry.holdDelivery(f.approval.conversationId, "alias accepted input", "alias-input-key");
     const withDelivery = f.registry.snapshot();
-    withDelivery.conversationAliases[alias] = f.approval.conversationId;
-    withDelivery.heldDeliveries[delivery.id]!.conversationId = alias as typeof f.approval.conversationId;
-    withDelivery.heldDeliveries[delivery.id]!.runtimeConversationId = alias as typeof f.approval.conversationId;
-    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.conversationId = alias as typeof f.approval.conversationId;
-    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.runtimeConversationId = alias as typeof f.approval.conversationId;
+    withDelivery.conversationAliases[alias] = f.approval.conversationId as `conversation_${string}`;
+    withDelivery.heldDeliveries[delivery.id]!.conversationId = runtimeAliasId;
+    withDelivery.heldDeliveries[delivery.id]!.runtimeConversationId = runtimeAliasId;
+    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.conversationId = runtimeAliasId;
+    withDelivery.deliveryOperationOwners[delivery.command.operationId]!.runtimeConversationId = runtimeAliasId;
     const store = new SqliteAgentRegistryStore(copy, { normalize: normalizeRegistry, initialSnapshot: withDelivery });
     try { expect(store.resumeSetupHasActiveDelivery(LAUNCH, f.approval.conversationId)).toBe(true); }
     finally { store.close(); }
@@ -244,12 +246,10 @@ test.skipIf(process.platform !== "linux")("conversation aliases keep their unres
     const runtimeAlias = { ...withDelivery,
       heldDeliveries: { ...withDelivery.heldDeliveries,
         [delivery.id]: { ...withDelivery.heldDeliveries[delivery.id]!,
-          conversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId,
-          runtimeConversationId: alias as typeof f.approval.conversationId } },
+          conversationId: otherConversation, runtimeConversationId: runtimeAliasId } },
       deliveryOperationOwners: { ...withDelivery.deliveryOperationOwners,
         [delivery.command.operationId]: { ...withDelivery.deliveryOperationOwners[delivery.command.operationId]!,
-          conversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId,
-          runtimeConversationId: `conversation_${fixtureId(10)}` as typeof f.approval.conversationId } },
+          conversationId: otherConversation, runtimeConversationId: otherConversation } },
     };
     const runtimeStore = new SqliteAgentRegistryStore(runtimeCopy, { normalize: normalizeRegistry, initialSnapshot: runtimeAlias });
     try { expect(runtimeStore.resumeSetupHasActiveDelivery(LAUNCH, f.approval.conversationId)).toBe(true); }
