@@ -326,9 +326,11 @@ function restartedViewer(prefix: string) {
   env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT; delete env.LLV_CLEANER;
   const run = async (script: string, at: number) => {
     const child = Bun.spawn([process.execPath, "-e", `
+      import fs from "node:fs";
       import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
       import { diskCleanerAllowed, readDiskCleanerPass } from "./src/lib/cleaner/diskState";
-      import { cleanerJournal } from "./src/lib/cleaner/diskJournal";
+      import { cleanerJournal, cleanerJournalFile, diskCleanerReportsFile, settleCleanerAudit } from "./src/lib/cleaner/diskJournal";
+      import { diskCleanerSignals, reconcileDiskCleanerReport } from "./src/lib/cleaner/diskReport";
       import { clearBackoff, passState } from "./src/lib/maintenance/passLedger";
       import { updateOperatorSettings } from "./src/lib/operator/settings";
       let at = ${at};
@@ -341,6 +343,7 @@ function restartedViewer(prefix: string) {
         releases: async () => { calls.push("releases"); return { kept: [], errors: 0 }; },
         sweep: async request => { calls.push(request.class); return empty; }, ...overrides });
       const output = value => console.log(JSON.stringify({ ...value, calls, pass: readDiskCleanerPass(), ledger: passState("disk-cleaner") }));
+      const rows = id => fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\\n").filter(Boolean).map(line => JSON.parse(line));
       ${script}
     `], { env, stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -351,6 +354,145 @@ function restartedViewer(prefix: string) {
 }
 
 const HOUR = 60 * 60_000;
+
+test("the pass journal explains each counted error, and the seat keeps distinct space readings and confirmed removals", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-error-journal-");
+  try {
+    const result = await run(`
+      let after = false;
+      await reconcileAutomaticDiskCleaner(pressure(), ports({
+        measure: () => after ? [] : [1024 ** 3, 1024 ** 3, 2 * 1024 ** 3].map((freeBytes, index) => ({
+          volume: "fixture-" + index, roles: ["temp"], freeBytes,
+        })),
+        releases: async id => {
+          const audit = cleanerJournal(id, "release");
+          audit("intent", "fixture/removed", 1024 ** 3, "validated fixture");
+          audit("removed", "fixture/removed", 1024 ** 3, "validated fixture");
+          audit("intent", "fixture/pending", 4096, "pending fixture");
+          return { kept: [], errors: 2, errorDetails: [
+            { path: "fixture/pending", reason: "release cleanup refused access" },
+            { reason: "release registration update failed" },
+          ] };
+        },
+        sweep: async request => {
+          if (request.class === "evidence") throw new Error("evidence ledger read failed");
+          if (request.class !== "attempt-temp") return empty;
+          after = true;
+          return { ...empty, errors: 1,
+            errorDetails: [{ path: "fixture/scratch", reason: "scratch directory could not be read" }] };
+        },
+      }));
+      const { id } = readDiskCleanerPass();
+      const [first] = await diskCleanerSignals("fixture");
+      await settleCleanerAudit({ passId: id, proof: "pending fixture" }, "release", "fixture/pending", "refused");
+      await reconcileDiskCleanerReport(id);
+      const [replayed] = await diskCleanerSignals("fixture");
+      output({ rows: rows(id), first: first.label, replayed: replayed.label,
+        archived: JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"))[0].finished });
+    `, NOW);
+    expect(result.pass.finished).toMatchObject({ errors: 4, missingErrorDetails: 0, uncertain: 1, removed: { release: 1024 ** 3 } });
+    expect(result.archived).toMatchObject({ errors: 4, missingErrorDetails: 0, uncertain: 0, removed: { release: 1024 ** 3 } });
+    expect(result.rows.filter((row: { phase: string }) => row.phase === "error")).toEqual([
+      { phase: "error", number: 1, operation: "release retention", path: "fixture/pending", reason: "release cleanup refused access" },
+      { phase: "error", number: 2, operation: "release retention", reason: "release registration update failed" },
+      { phase: "error", number: 3, operation: "evidence retention", reason: "evidence ledger read failed" },
+      { phase: "error", number: 4, operation: "attempt-temp retirement", path: "fixture/scratch", reason: "scratch directory could not be read" },
+    ].map(row => ({ ...row, at: new Date(NOW).toISOString() })));
+    expect(result.first.match(/temp 1\.00 GiB → невідомо/g)).toHaveLength(1);
+    expect(result.first).toContain("temp 2.00 GiB → невідомо");
+    expect(result.first).toContain("релізи 1.00 GiB");
+    expect(result.first).toContain(`Журнал disk-cleaner/${result.pass.id}.ndjson`);
+    expect(result.replayed).toContain("Неповний прохід: помилок 4, незавершених записів 0.");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test.each(["append", "sync", "create"])("the seat can find error details when journal %s fails", async failure => {
+  const { root, run } = restartedViewer("disk-cleaner-journal-failure-");
+  try {
+    const result = await run(`
+      const failure = ${JSON.stringify(failure)};
+      const open = fs.openSync, openFile = fs.promises.open;
+      fs.openSync = (file, flags, ...args) => {
+        if (failure === "create" && flags === "wx" && String(file).endsWith(".ndjson"))
+          throw new Error("fixture journal creation refused");
+        return open(file, flags, ...args);
+      };
+      let appendFailed = false;
+      fs.promises.open = async (file, flags, ...args) => {
+        if (String(file).endsWith(".ndjson") && typeof flags === "number" && flags & fs.constants.O_APPEND && !appendFailed) {
+          appendFailed = true;
+          if (failure === "append") throw new Error("fixture journal append refused");
+          const handle = await openFile(file, flags, ...args);
+          handle.sync = async () => { throw new Error("fixture journal sync refused"); };
+          return handle;
+        }
+        return openFile(file, flags, ...args);
+      };
+      try {
+        await reconcileAutomaticDiskCleaner(pressure(), ports({
+          releases: async id => {
+            calls.push("releases");
+            const audit = cleanerJournal(id, "release");
+            audit("intent", "fixture/removed", 1024 ** 3, "validated fixture");
+            audit("removed", "fixture/removed", 1024 ** 3, "validated fixture");
+            return { kept: [], errors: 1, errorDetails: [{ path: "fixture/held", reason: "fixture release failure" }] };
+          },
+        }));
+      } finally { fs.openSync = open; fs.promises.open = openFile; }
+      const [signal] = await diskCleanerSignals("fixture");
+      const [archived] = JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"));
+      output({ label: signal.label, archived, rows: failure === "create" ? [] : rows(archived.id) });
+    `, NOW);
+    expect(result.archived.finished).toMatchObject({ errors: 1, missingErrorDetails: 0 });
+    expect(result.label).toContain("disk-cleaner/reports.json");
+    if (failure === "create") {
+      expect(result.calls).toEqual([]);
+      expect(result.label).not.toContain(".ndjson");
+      expect(result.archived.errorFallback).toEqual([{
+        number: 1, operation: "create pass journal", reason: "fixture journal creation refused", writeError: "fixture journal creation refused",
+      }]);
+    } else {
+      expect(result.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+      expect(result.label).toContain("релізи 1.00 GiB");
+      expect(result.archived.errorFallback).toEqual([{
+        number: 1, operation: "release retention", path: "fixture/held", reason: "fixture release failure",
+        writeError: `fixture journal ${failure} refused`,
+      }]);
+      expect(result.rows.filter((row: { phase: string }) => row.phase === "error")).toHaveLength(failure === "sync" ? 1 : 0);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("restarting a deferred pass keeps its previous journal entries and records each new error once", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-continued-errors-");
+  try {
+    const first = await run(`
+      const { SweepWalkDeferred } = await import("./src/lib/pipelines/sweepWalkAdmission");
+      await reconcileAutomaticDiskCleaner(pressure(), ports({
+        releases: async () => ({ ...empty, errors: 1, errorDetails: [{ reason: "release report write failed" }] }),
+        sweep: async request => { if (request.class === "attempt-temp") throw new SweepWalkDeferred("busy"); return empty; },
+      }));
+      output({});
+    `, NOW);
+    expect(first.pass).toMatchObject({ phase: "scratch", errors: 1, deferredAt: NOW });
+    const resumed = await run(`
+      await reconcileAutomaticDiskCleaner(pressure(), ports({
+        sweep: async request => {
+          calls.push(request.class);
+          return { ...empty, errors: 1, errorDetails: [{ path: "fixture/scratch", reason: "scratch retirement claim failed" }] };
+        },
+      }));
+      output({ rows: rows(readDiskCleanerPass().id) });
+    `, NOW + 30_001);
+    expect(resumed.calls).toEqual(["attempt-temp"]);
+    expect(resumed.pass).toMatchObject({ id: first.pass.id, finished: { errors: 2, missingErrorDetails: 0 } });
+    expect(resumed.rows).toMatchObject([
+      { phase: "error", number: 1, reason: "release report write failed" },
+      { phase: "error", number: 2, path: "fixture/scratch", reason: "scratch retirement claim failed" },
+    ]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
 const unreadableOwners = `await reconcileAutomaticDiskCleaner(pressure(LEVEL, EPISODE), ports({ sweep: async request => {
   calls.push(request.class); return { ...empty, errors: 1, ownersUnreadable: true }; } }));
   output({});`;

@@ -343,7 +343,8 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
     const ports = (scan: NonNullable<Parameters<typeof runCleanerSweep>[1]>["scan"]) =>
       ({ scan, now: () => now, containerReferences: async () => { containers++; return true; } });
     for (const request of [{ id, class: "owners" }, { id, class: "attempt-temp", after: "" }, { id, class: "evidence" }] as const) {
-      expect(await runCleanerSweep(request, ports(unreadable))).toEqual({ kept: [], errors: 1, next: null, more: false, ownersUnreadable: true });
+      expect(await runCleanerSweep(request, ports(unreadable))).toEqual({ kept: [], errors: 1,
+        errorDetails: [{ reason: "process reference inventory contains unreadable owners" }], next: null, more: false, ownersUnreadable: true });
     }
     expect(measure).not.toHaveBeenCalled();
     expect(containers).toBe(0);
@@ -354,6 +355,10 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
       ports(roots => roots.length > 1 ? unreadable() : readable));
     expect(result).toMatchObject({ ownersUnreadable: true, next: null, more: false });
     expect(result.errors).toBeGreaterThan(0);
+    expect(result.errorDetails).toHaveLength(result.errors);
+    expect(result.errorDetails).toContainEqual({
+      path: directories[0], reason: expect.stringContaining("process reference inventory contains unreadable owners"),
+    });
     expect(measure).toHaveBeenCalledTimes(1);
     for (const directory of directories) expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("preserve");
     expect(await runCleanerSweep({ id, class: "owners" }, ports(() => readable))).toEqual({ kept: [], errors: 0, next: null, more: false });

@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { redactBounded } from "@/lib/monitor/redact";
 import type { SeatTickSignalInput } from "@/lib/monitor/types";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
@@ -8,7 +7,7 @@ import { formatDiskBytes } from "@/lib/state/diskPressure";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { STATE_LOCK_WAIT_MS } from "@/lib/state/lockWait";
-import { cleanerJournalFile, diskCleanerReportsFile, DISK_CLEANER_CLASSES } from "./diskJournal";
+import { cleanerJournalDiagnostics, diskCleanerReportsFile, readCleanerJournal } from "./diskJournal";
 import type { DiskCleanerPass } from "./diskState";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import type { SeatTickSeatInput } from "@/lib/monitor/types";
@@ -106,26 +105,15 @@ export async function reconcileDiskCleanerReport(passId: string): Promise<boolea
     const pending = readPending();
     const reports = readReports(), index = reports.findIndex(pass => pass.id === passId && pass.finished);
     if (index < 0) return false;
-    const removed: NonNullable<DiskCleanerPass["finished"]>["removed"] = { "attempt-temp": 0, release: 0, evidence: 0 };
-    const outstanding = new Set<string>();
-    let errors = 0;
-    const lines = createInterface({ input: fs.createReadStream(cleanerJournalFile(passId)), crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        try {
-          const row = JSON.parse(line), kind = row.class as keyof typeof removed;
-          if (!DISK_CLEANER_CLASSES.includes(kind) || typeof row.path !== "string" || !Number.isFinite(row.bytes) || row.bytes < 0) throw new Error("invalid journal row");
-          const key = JSON.stringify([kind, row.path]);
-          if (row.phase === "intent") outstanding.add(key);
-          else if (row.phase === "removed" && outstanding.delete(key)) removed[kind] += row.bytes;
-          else if (row.phase === "refused" && outstanding.delete(key)) continue;
-          else throw new Error("unbound journal outcome");
-        } catch { errors++; }
-      }
-    } catch { errors++; }
     const original = reports[index]!, finished = original.finished!;
-    const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, uncertain: outstanding.size,
-      errors: Math.max(finished.errors, errors), incomplete: errors > 0 || outstanding.size > 0 || finished.errors > 0 } };
+    const journal = await readCleanerJournal(passId, !original.journalUnavailable);
+    const counted = finished.missingErrorDetails === undefined
+      ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
+      : finished.errors - (finished.journalIssues?.length ?? 0);
+    const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
+    const { removed, removedCount, uncertain } = journal.journalReadFailed ? finished : journal;
+    const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
+      incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
     if (JSON.stringify(finished) === JSON.stringify(updated.finished)) return true;
     publishReport(updated, pending, reports);
     return true;
@@ -136,14 +124,18 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const result = pass.finished;
   if (!result) return "Автоматичне прибирання диска триває.";
   const space = (bytes: number | null) => bytes === null ? "невідомо" : formatDiskBytes(bytes);
-  const readings = pass.before.map(row => `${row.roles.join("/")} ${space(row.freeBytes)} → ${space(result.after.find(after => after.volume === row.volume)?.freeBytes ?? null)}`);
+  const readings = new Set(pass.before.map(row => `${row.roles.join("/")} ${space(row.freeBytes)} → ${space(result.after.find(after => after.volume === row.volume)?.freeBytes ?? null)}`));
   const kept = result.kept.map(row => `${redactBounded(path.basename(row.path), 120)} (${space(row.bytes)}, ${redactBounded(row.reason, 140)})`);
+  const missing = result.missingErrorDetails ?? result.errors;
   return [
-    `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${readings.join(", ")}.`,
+    `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${[...readings].join(", ")}.`,
     `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",
-    `Журнал disk-cleaner/${pass.id}.ndjson`,
+    result.journalReadFailed ? "" : `Журнал disk-cleaner/${pass.id}.ndjson`,
+    pass.errorFallback?.length || result.journalIssues?.length
+      ? `Діагностика збоїв журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.` : "",
+    missing ? `Для ${missing} з підрахованих помилок причини недоступні.` : "",
   ].filter(Boolean).join("\n");
 }

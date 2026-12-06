@@ -10,7 +10,10 @@ import { STATE_LOCK_WAIT_MS } from "@/lib/state/lockWait";
 export const DISK_CLEANER_CLASSES = ["attempt-temp", "release", "evidence"] as const;
 export type DiskCleanerClass = typeof DISK_CLEANER_CLASSES[number];
 export type CleanerHold = { path: string; bytes: number; reason: string };
-export type CleanerSlice = { kept: CleanerHold[]; errors: number };
+export type CleanerErrorDetail = { path?: string; reason: string };
+export type CleanerSlice = { kept: CleanerHold[]; errors: number; errorDetails?: CleanerErrorDetail[] };
+type CleanerErrorRecord = CleanerErrorDetail & { number: number; operation: string };
+export type CleanerErrorFallback = CleanerErrorRecord & { writeError: string };
 export type CleanerJournal = (phase: "intent" | "removed" | "refused", directory: string, bytes: number, proof: string) => void;
 export type CleanerAuditBinding = { passId: string; proof: string; bytes?: number };
 
@@ -50,6 +53,82 @@ export function createCleanerJournal(id: string) {
   fsyncPath(path.dirname(file));
 }
 
+export function cleanerErrorReason(error: unknown): string {
+  return ((error instanceof Error ? error.message : String(error)).trim() || "unknown error").slice(0, 1024);
+}
+
+export async function appendCleanerErrors(id: string, errors: CleanerErrorRecord[], at: number) {
+  const file = await fs.promises.open(cleanerJournalFile(id), fs.constants.O_WRONLY | fs.constants.O_APPEND
+    | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("invalid Cleaner journal");
+    // An interrupted append can leave a torn last line. Start a new line so
+    // that a removal write failure cannot swallow its own error record.
+    const timestamp = new Date(at).toISOString();
+    await file.appendFile("\n" + errors.map(error => JSON.stringify({ phase: "error", ...error, at: timestamp })).join("\n") + "\n");
+    await file.sync();
+  } finally { await file.close(); }
+}
+
+export async function readCleanerJournal(id: string, created = true) {
+  const removed: Record<DiskCleanerClass, number> = { "attempt-temp": 0, release: 0, evidence: 0 };
+  const pending = new Set<string>(), errorNumbers = new Set<number>();
+  const journalIssues: string[] = [];
+  let removedCount = 0, lastErrorNumber = 0, lineNumber = 0;
+  let journalReadFailed = !created;
+  if (created) try {
+    const file = await fs.promises.open(cleanerJournalFile(id), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) throw new Error("invalid Cleaner journal");
+      const input = file.createReadStream({ autoClose: false });
+      const lines = createInterface({ input, crlfDelay: Infinity });
+      try {
+        for await (const line of lines) {
+          lineNumber++;
+          if (!line) continue;
+          try {
+            const row = JSON.parse(line);
+            if (row.phase === "error") {
+              if (!Number.isSafeInteger(row.number) || row.number < 1 || errorNumbers.has(row.number)
+                || typeof row.operation !== "string" || !row.operation || typeof row.reason !== "string" || !row.reason
+                || row.path !== undefined && typeof row.path !== "string") throw new Error("invalid or repeated error record");
+              errorNumbers.add(row.number);
+              lastErrorNumber = Math.max(lastErrorNumber, row.number);
+              continue;
+            }
+            const kind = row.class as DiskCleanerClass;
+            if (!DISK_CLEANER_CLASSES.includes(kind) || typeof row.path !== "string"
+              || !Number.isFinite(row.bytes) || row.bytes < 0 || typeof row.proof !== "string") throw new Error("invalid removal record");
+            const key = JSON.stringify([kind, row.path]);
+            if (row.phase === "intent") pending.add(key);
+            else if (row.phase === "removed" && pending.delete(key)) { removed[kind] += row.bytes; removedCount++; }
+            else if (row.phase === "refused" && pending.delete(key)) continue;
+            else throw new Error("unbound removal record");
+          } catch (error) { journalIssues.push(`Read journal line ${lineNumber}: ${cleanerErrorReason(error)}`); }
+        }
+      } finally { lines.close(); }
+    } finally { await file.close(); }
+  } catch (error) {
+    journalReadFailed = true;
+    journalIssues.push(`Read pass journal: ${cleanerErrorReason(error)}`);
+  }
+  return { removed, removedCount, uncertain: pending.size, errorNumbers, lastErrorNumber, journalIssues, journalReadFailed };
+}
+
+export function cleanerJournalDiagnostics(journal: Awaited<ReturnType<typeof readCleanerJournal>>,
+  counted: number, fallback: readonly CleanerErrorFallback[] = []) {
+  // An append can reach disk before the pass checkpoint, or succeed before
+  // sync reports a failure. Recover its ordinal and count the fallback once.
+  const passErrors = Math.max(counted, journal.lastErrorNumber);
+  const archivedErrors = fallback.filter(row => !journal.errorNumbers.has(row.number)).length;
+  return {
+    errors: passErrors + journal.journalIssues.length,
+    missingErrorDetails: passErrors - journal.errorNumbers.size - archivedErrors,
+    journalIssues: journal.journalIssues.length ? journal.journalIssues : undefined,
+    journalReadFailed: journal.journalReadFailed || undefined,
+  };
+}
+
 async function readCleanerAudit(binding: CleanerAuditBinding, kind: DiskCleanerClass, directory: string) {
   const file = cleanerJournalFile(binding.passId);
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -63,6 +142,7 @@ async function readCleanerAudit(binding: CleanerAuditBinding, kind: DiskCleanerC
       for await (const line of lines) {
         if (!line) continue;
         const entry = JSON.parse(line);
+        if (entry.phase === "error") continue;
         if (entry.path !== directory || entry.class !== kind) continue;
         if (entry.phase === "intent") {
           bytes = entry.proof === binding.proof && (binding.bytes === undefined || entry.bytes === binding.bytes)

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { diskCleanerMode } from "./mode";
-import { diskCleanerStateFile, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
+import { diskCleanerStateFile, type CleanerErrorFallback, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
 
 export type CleanerSpace = { volume: string; roles: string[]; freeBytes: number | null };
 export type DiskCleanerPass = {
@@ -21,6 +21,8 @@ export type DiskCleanerPass = {
   activeMs?: number;
   kept?: CleanerHold[];
   errors?: number;
+  errorFallback?: CleanerErrorFallback[];
+  journalUnavailable?: true;
   incomplete?: boolean;
   retainedFingerprint?: string;
   finished?: {
@@ -32,6 +34,9 @@ export type DiskCleanerPass = {
     uncertain: number;
     kept: CleanerHold[];
     errors: number;
+    missingErrorDetails?: number;
+    journalIssues?: string[];
+    journalReadFailed?: true;
     incomplete: boolean;
     retained?: { fingerprint: string; stamp: string; retryAt: number };
     /** The pass stopped early because running processes could not be read. */
