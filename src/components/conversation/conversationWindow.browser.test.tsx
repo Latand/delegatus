@@ -7277,7 +7277,8 @@ describe("owner confirmation of one Telegram file send", () => {
             if (data === "media" && !firstScreen.secondImage) failures.push(`${name}: board-after.png is not whole on the first screen`);
             /* Both images share one reason: the heading says it for both, and no list repeats it. */
             if (data === "media" && await page.locator("[data-file-confirmation-reasons]").count() !== 0) failures.push(`${name}: a reason the heading already says is listed again`);
-            if (await page.getByRole("button", { name: words.refuse, exact: true }).count() !== 1 || await page.getByRole("button", { name: words.approve, exact: true }).count() !== 1) failures.push(`${name}: the two answers are not «${words.refuse}» and «${words.approve}»`);
+            const approve = data === "media" ? words.approve : words.approveRepeat;
+            if (await page.getByRole("button", { name: words.refuse, exact: true }).count() !== 1 || await page.getByRole("button", { name: approve, exact: true }).count() !== 1) failures.push(`${name}: expected decision buttons «${words.refuse}» and «${approve}»`);
           } else if (firstScreen.refuse !== null || firstScreen.send !== null) failures.push(`${name}: a closed request still offers a decision`);
           if (state === "details") {
             await page.click("[data-file-confirmation-details] button");

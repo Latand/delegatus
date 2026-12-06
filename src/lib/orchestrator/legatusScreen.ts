@@ -9,6 +9,7 @@ import { defaultSeatTickSettings, readSeatTickSettingsFile } from "@/lib/monitor
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer, type SeatTickSettingsAnswerPorts } from "@/lib/monitor/seatTickSettingsAnswer";
 import { seatTickPolicy } from "@/lib/monitor/seatTick";
 
+import { taskRevision, type TaskWithRevision } from "@/lib/tasks/revision";
 import { loadLegatusTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -61,7 +62,12 @@ export interface LegatusSeatView {
   designatedAt: string | null;
 }
 
-export type LegatusTaskView = Pick<BoardTask, "id" | "project" | "revision" | "text" | "status" | "progress" | "hold" | "dueAt" | "dueTz" | "priority" | "updatedAt">;
+export type LegatusTaskView = Pick<TaskWithRevision, "id" | "project" | "revision" | "text" | "status" | "progress" | "hold" | "dueAt" | "dueTz" | "priority" | "updatedAt">;
+
+function legatusTaskView(task: BoardTask): LegatusTaskView {
+  const { id, project, text, status, progress, hold, dueAt, dueTz, priority, updatedAt } = task;
+  return { id, project, revision: taskRevision(task), text, status, progress, hold, dueAt, dueTz, priority, updatedAt };
+}
 
 export interface LegatusScreenRead {
   /** The service project key; null while this installation has no identity yet. */
@@ -201,8 +207,7 @@ export function legatusScreenRead(
     /* The machine's count is the owner's; a member reads only their projects' cards. */
     capacity: owner ? safely(sources.capacityGauge) : null,
     workers: owner ? safely(sources.machineWorkers) : null,
-    tasks: project && owner && ownerTaskRead ? sources.tasks(project).map(({ id, project, revision, text, status, progress, hold, dueAt, dueTz, priority, updatedAt }) =>
-      ({ id, project, revision, text, status, progress, hold, dueAt, dueTz, priority, updatedAt })) : [],
+    tasks: project && owner && ownerTaskRead ? sources.tasks(project).map(legatusTaskView) : [],
     orchestrators: [...local, ...remote],
   };
 }

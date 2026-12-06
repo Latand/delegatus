@@ -383,13 +383,33 @@ type View = "final" | "original" | "web";
 /** Distinct namespaces a part may make a consumer choose between; 2^6 readings at most. */
 const MAX_ALTERNATIVE_NAMESPACES = 6;
 const MAX_DISPLAY_PIECES = 30_000;
+const SHEET_TEXT_BATCH = 256;
 
 function displayedText(styles: WordStyles | undefined) {
   const frames: Frame[] = [{ kind: undefined, needs: [], own: [], story: 0, runs: [], flags: 0, ignorable: new Set(), process: new Set() }];
   const pieces: Piece[] = [];
-  const addPiece = (piece: Piece) => {
+  const sheetText: string[] = [];
+  const storePiece = (piece: Piece) => {
     if (pieces.length >= MAX_DISPLAY_PIECES) throw new Error("Office XML has too many text pieces to inspect within the synchronous work bound");
     pieces.push(piece);
+  };
+  const flushSheetText = () => {
+    if (sheetText.length === 0) return;
+    storePiece({ text: sheetText.join(""), needs: [], story: 0, runs: [], flags: 0 });
+    sheetText.length = 0;
+  };
+  const addPiece = (text: string, frame: Frame, mark?: WordParagraph) => {
+    // Consecutive worksheet text and cell boundaries in the main story
+    // participate in every reading together. Keep the replay budget on
+    // pieces, with a bounded batch for this unconditional text.
+    if (frame.tag && SHEET.has(frame.tag.uri) && frame.story === 0
+      && frame.own.length === 0 && frame.runs.length === 0 && frame.flags === 0 && !mark) {
+      sheetText.push(text);
+      if (sheetText.length === SHEET_TEXT_BATCH) flushSheetText();
+      return;
+    }
+    flushSheetText();
+    storePiece({ text, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags, mark });
   };
   let stories = 0;
 
@@ -480,19 +500,19 @@ function displayedText(styles: WordStyles | undefined) {
       // straight into a run, a paragraph or an alternative container are not shown.
       if (!text || frame.alternate || (tag && ((WORD.has(tag.uri) && !WORD_TEXT.has(tag.local))
         || ((DRAWING.has(tag.uri) || MATH.has(tag.uri)) && tag.local !== "t") || (SHEET.has(tag.uri) && SHEET_RUN_CONTAINERS.has(tag.local))))) return;
-      addPiece({ text, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags });
+      addPiece(text, frame);
     },
     close(tag: SaxesTagNS) {
       const frame = frames.pop()!;
       const parent = frames.at(-1)?.tag;
       const boundary = SHEET.has(tag.uri) && (tag.local === "phoneticPr" || tag.local === "rPh") ? "" : officeBoundary(tag, parent).text;
       if (boundary) {
-        addPiece({ text: boundary, needs: frame.own, story: frame.story, runs: frame.runs, flags: frame.flags,
-          ...(frame.kind === "p" ? { mark: frame.paragraph } : {}) });
+        addPiece(boundary, frame, frame.kind === "p" ? frame.paragraph : undefined);
       }
     },
     /** Every distinct story of every reading, within `limit` characters. */
     readings(limit: number): string[] {
+      flushSheetText();
       const alternates = new Set<Alternate>(), namespaces = new Set<string>(), views = new Set<View>(["final"]);
       for (const piece of pieces) {
         for (const need of piece.needs) {
