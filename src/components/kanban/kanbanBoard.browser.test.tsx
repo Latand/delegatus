@@ -110,6 +110,35 @@ describe("accepted queued creation continuity", () => {
   }, 600_000);
 });
 
+/* A defining element is read where it first appears: every line of its text inside the window and inside each
+   box that clips it, with nothing drawn over it. Nothing is scrolled first. */
+const ink = (target: Locator) => target.evaluate((element) => {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.textContent?.trim()) continue;
+    const range = document.createRange(); range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) {
+      if (rect.width < 1 || rect.height < 1) continue;
+      let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
+      for (let box = node.parentElement; box; box = box.parentElement) {
+        const style = getComputedStyle(box);
+        if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+          const clip = box.getBoundingClientRect();
+          if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
+        }
+        /* A fixed box is clipped by the window alone. */
+        if (style.position === "fixed") break;
+      }
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+        clipped, covered: !hit || !element.contains(hit) });
+    }
+  }
+  return lines;
+});
+
 describe("#4273 seat transcript recovery rendering", () => {
   /* The board is answered with its newest rows only, and the seat's transcript is older than all of them. */
   const BOARD_WINDOW = 3;
@@ -162,34 +191,6 @@ describe("#4273 seat transcript recovery rendering", () => {
         : mode === "loading"
           ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
           : Response.json({ conversationId, file: null }),
-    });
-    /* A defining element is read where it first appears: every line of its text inside the window and inside each
-       box that clips it, with nothing drawn over it. Nothing is scrolled first. */
-    const ink = (target: Locator) => target.evaluate((element) => {
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (!node.textContent?.trim()) continue;
-        const range = document.createRange(); range.selectNodeContents(node);
-        for (const rect of range.getClientRects()) {
-          if (rect.width < 1 || rect.height < 1) continue;
-          let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
-          for (let box = node.parentElement; box; box = box.parentElement) {
-            const style = getComputedStyle(box);
-            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
-              const clip = box.getBoundingClientRect();
-              if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
-            }
-            /* A fixed box is clipped by the window alone. */
-            if (style.position === "fixed") break;
-          }
-          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-          lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
-            clipped, covered: !hit || !element.contains(hit) });
-        }
-      }
-      return lines;
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: Array<Record<string, unknown>> = [];
@@ -260,6 +261,246 @@ describe("#4273 seat transcript recovery rendering", () => {
     fs.writeFileSync(path.join(out, "rendered.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", boardWindow: BOARD_WINDOW, readings, failures }, null, 2)}\n`);
     expect(failures).toEqual([]);
     expect(readings).toHaveLength(48);
+  }, 600_000);
+});
+
+describe("a designated seat whose host is gone is replaced only by an explicit rotation", () => {
+  /*
+   * Reported 2026-10-18: a project's orchestrator was still designated, its transcript on disk and its host gone
+   * for days, and the phone's Create orchestrator dialog sent a create that the seat command refused in raw
+   * English, with only a retry of the same refusal. The seat's entry point now shows the designation, its gone
+   * host and a deliberate Rotate. This case renders exactly that state from synthetic answers: the seat read with
+   * its transcript present, the status read reporting the host gone as its rotation cause, and a runtime snapshot
+   * whose session for the seat is dead. At 390x844 (phone, touch) and 1280x800, in uk and en, it reads the gone
+   * host badge, the cause line and the Rotate control on the first screen, opens the rotation draft and cancels
+   * it, then opens it again and confirms. Opening and cancelling send no rotation and no create; the confirm
+   * sends exactly one rotation and no create.
+   *
+   *   CHROME_BIN=<absolute chrome path> LLV_KANBAN_BROWSER_TEST=1 \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "host is gone is replaced"
+   *
+   * Frames (<surface>-<size>-<lang>-<n>-<step>.png) and readings.json go to
+   * $LLV_EVIDENCE_DIR/gone-seat-replacement, or .artifacts/gone-seat-replacement without it.
+   */
+  browserTest("390x844 and 1280x800 in uk and en: badge, cause and Rotate; cancel sends nothing; confirm sends one rotation and no create", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "gone-seat-replacement");
+    fs.mkdirSync(out, { recursive: true });
+    const project = "atlas";
+    const incumbentId = "conversation_gone_seat_fixture";
+    const successorId = "conversation_successor_seat_fixture";
+    const incumbentPath = "/transcripts/atlas/gone-seat-fixture.jsonl";
+    const successorPath = "/transcripts/atlas/successor-seat-fixture.jsonl";
+    const mandate = "Keep the atlas board moving.";
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+    const designatedAt = new Date(Date.now() - 6 * DAY_MS).toISOString();
+    const reply = "Two lanes wait for review.";
+    const transcript = `${JSON.stringify({ timestamp: designatedAt, type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const seatOf = (conversationId: string, seatPath: string, seatEpoch: number, predecessorConversationId: string | null) => ({
+      project, seatEpoch, conversationId, path: seatPath, mandate, promptVersion: null, predecessorConversationId, state: "active",
+      intent: { clientRequestId: `fixture-seat-designation-${seatEpoch}`, mode: "spawn", launchId: null, error: null },
+      designatedAt, activatedAt: designatedAt,
+    });
+    const row = (conversationId: string, filePath: string, title: string, mtime: number) => ({
+      root: "claude-projects", name: filePath.split("/").at(-1)!, engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", path: filePath, project, title, mtime, conversationId,
+    });
+    const incumbentRow = row(incumbentId, incumbentPath, mandate, Math.floor(Date.parse(designatedAt) / 1_000) + 60);
+    const successorRow = row(successorId, successorPath, mandate, Math.floor(Date.now() / 1_000));
+    /* The runtime plane's own word for the seat: its session is dead, so the board classifies the host as gone. */
+    const session = (conversationId: string, artifactPath: string, host: "dead" | "hosted") => ({
+      conversationId, sessionKey: { engine: "claude", sessionId: `${conversationId}-session` }, hostKind: "claude-broker", host,
+      turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: "default",
+      parentConversationId: null, flowId: null, workflowId: null, cwd: "/repo/atlas", artifactPath,
+      capabilities: { steer: false, structuredAttention: true }, activeTurnId: null, pendingReconfigure: null,
+    });
+    /* One case's server state: whether a rotation has landed, and every create or rotation the page sent. */
+    let rotated = false;
+    let snapshots = 0;
+    const sent: Array<{ route: "create" | "rotate"; body: Record<string, unknown> }> = [];
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => {
+        const files = rotated ? [successorRow, incumbentRow] : [incumbentRow];
+        return Response.json({ files, projectCatalog: [{ project, conversations: files.length, smt: files[0]!.mtime }],
+          projectCwds: { [project]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} });
+      },
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === incumbentPath || read.path === successorPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": async (request: Request) => {
+        if (request.method !== "GET") {
+          sent.push({ route: "create", body: await request.json().catch(() => ({})) as Record<string, unknown> });
+          return Response.json({ error: "the fixture refuses a create over a designated seat" }, { status: 409 });
+        }
+        return Response.json({ seat: rotated ? seatOf(successorId, successorPath, 4, incumbentId) : seatOf(incumbentId, incumbentPath, 3, null),
+          pending: null, exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null });
+      },
+      "/api/orchestrator/seat/status": () => Response.json(rotated ? {
+        project, designated: true, conversationId: successorId, predecessorConversationId: incumbentId, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: successorPath,
+        liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 1_000 },
+        context: { tokens: 12_000, limit: 1_000_000, percent: 1, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false },
+      } : {
+        project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
+        liveness: { lifecycle: "gone", hostState: "gone", silentForMs: 6 * DAY_MS },
+        context: { tokens: 180_000, limit: 1_000_000, percent: 18, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null,
+        rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
+          reasons: ["the designated conversation's host is gone; rotate, or resume it with send_message_to_orchestrator"] },
+      }),
+      "/api/orchestrator/seat/transcript": () => Response.json(rotated
+        ? { conversationId: successorId, file: successorRow }
+        : { conversationId: incumbentId, file: incumbentRow }),
+      "/api/orchestrator/rotate": async (request: Request) => {
+        if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        sent.push({ route: "rotate", body: await request.json().catch(() => ({})) as Record<string, unknown> });
+        rotated = true;
+        return Response.json({ ok: true, launched: true, transport: "structured", launchId: "launch_successor_seat_fixture",
+          conversationId: successorId, state: "path-pending", initialMessage: "queued", path: null });
+      },
+      "/api/runtime/snapshot": () => {
+        snapshots += 1;
+        return Response.json({
+          schemaVersion: 1, snapshotSeq: snapshots, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
+          sessions: [session(incumbentId, incumbentPath, "dead"), ...(rotated ? [session(successorId, successorPath, "hosted")] : [])],
+          attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [],
+        });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      const surfaces = [{ phone: true, width: 390, height: 844 }, { phone: false, width: 1280, height: 800 }] as const;
+      for (const { phone, width, height } of surfaces) for (const lang of ["uk", "en"] as const) {
+        rotated = false;
+        snapshots = 0;
+        sent.length = 0;
+        const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
+        const tr = (key: Parameters<typeof translate>[1]) => translate(lang, key);
+        const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
+        const text = reading.text as Record<string, unknown>;
+        const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${label}: ${what}`); };
+        const words = async (target: Locator) => ((await target.textContent()) ?? "").replace(/\s+/g, " ").trim();
+        /* Each defining element: whole on the first screen, inside every box that clips it, nothing over it. */
+        const read = async (name: string, target: Locator) => {
+          await target.waitFor({ timeout: 20_000 });
+          const lines = await ink(target);
+          text[name] = lines;
+          if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+            failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+          }
+        };
+        const sentSoFar = () => sent.map((request) => request.route);
+        let step = 0;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat-driver=host-gone#p=${project}`,
+          { width, height }, "light", lang, "reduce", phone);
+        const frame = async (name: string) => page.screenshot({ path: path.join(out, `${label}-${++step}-${name}.png`) });
+        try {
+          /* 1. The seat's entry point: the designation with its gone host, never a Create invitation. */
+          const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+          if (phone) {
+            const card = page.locator(`[data-mobile2-seat-card="${project}"]`);
+            await card.waitFor({ timeout: 30_000 });
+            await page.waitForFunction((name) => document.querySelector(`[data-mobile2-seat-card="${name}"]`)?.getAttribute("data-mobile2-seat-state") === "dead",
+              project, { timeout: 20_000 });
+            check(await card.getAttribute("data-mobile2-seat-shape") === "seat", "the card is not the seat's own card");
+            const cardBadge = card.locator("[data-mobile2-seat-badge]").filter({ hasText: tr("orchPanel.badgeDead") }).first();
+            await read("card badge", cardBadge);
+            check(await words(cardBadge) === tr("orchPanel.badgeDead"), `the card's badge reads «${await words(cardBadge)}»`);
+            check(await card.locator("[data-mobile2-seat-invitation]").count() === 0, "the card invites a create");
+            await frame("card");
+            await card.locator("[data-mobile2-open=seat]").first().click();
+          }
+          await surface.waitFor({ timeout: 30_000 });
+          const badge = surface.locator(phone ? "[data-orchestrator-incumbent] [data-mobile2-seat-badge]" : '[data-orchestrator-badge="dead"]')
+            .filter({ hasText: tr("orchPanel.badgeDead") }).first();
+          await read("badge", badge);
+          check(await words(badge) === tr("orchPanel.badgeDead"), `the seat's badge reads «${await words(badge)}»`);
+          const cause = surface.locator("[data-orchestrator-rotation] [data-orchestrator-rotation-cause]");
+          await read("cause", cause.first());
+          check(JSON.stringify(await cause.allTextContents()) === JSON.stringify([tr("orchPanel.rotationDead")]),
+            `the cause lines read ${JSON.stringify(await cause.allTextContents())}`);
+          if (!phone) check(await words(surface.locator("[data-orchestrator-rotation] > p").first()) === tr("orchPanel.rotation"), "the banner title is not the localized advisory");
+          const rotate = surface.locator("[data-orchestrator-rotate]").first();
+          await read("rotate", rotate);
+          check(await words(rotate) === tr("orchPanel.rotate"), `the Rotate control reads «${await words(rotate)}»`);
+          check(await page.locator('[data-orchestrator-draft="create"], [data-orchestrator-sheet-mode="create"]').count() === 0, "a create draft is drawn");
+          for (const key of ["mobile2.seat.create", "orchPanel.confirm", "orchMobile.create"] as const) {
+            check(await page.getByText(tr(key), { exact: true }).filter({ visible: true }).count() === 0, `«${tr(key)}» is offered over the designated seat`);
+          }
+          await frame("seat");
+
+          /* 2. Opening the rotation draft reads; it sends nothing. */
+          const draft = page.locator(phone ? '[data-mobile2-sheet="rotate"]' : '[data-kanban-seat] [data-orchestrator-draft="rotate"]');
+          const openDraft = async () => {
+            await surface.locator("[data-orchestrator-rotate]").first().click();
+            if (phone) await page.locator('[data-mobile2-sheet="rotate"][data-orchestrator-sheet-mode="rotate"] [data-orchestrator-draft="rotate"]').waitFor({ timeout: 20_000 });
+            else await draft.waitFor({ timeout: 20_000 });
+          };
+          await openDraft();
+          const confirm = draft.locator("[data-orchestrator-confirm]");
+          const cancel = draft.locator("[data-orchestrator-rotate-cancel]");
+          await confirm.scrollIntoViewIfNeeded();
+          await read("confirm", confirm);
+          await read("cancel", cancel);
+          check(await words(confirm) === tr("orchPanel.rotateConfirm"), `the confirm reads «${await words(confirm)}»`);
+          check(await words(cancel) === tr(phone ? "mobile2.seat.draftCancel" : "orchPanel.rotateCancel"), `the cancel reads «${await words(cancel)}»`);
+          if (phone) {
+            check(await words(draft.locator("header [data-mobile2-seat-badge]")) === tr("orchPanel.badgeDead"), "the draft's header does not say the host is gone");
+            check(await draft.getByText(tr("orchPanel.rotateHeading"), { exact: true }).count() === 1, "the draft is not titled as a replacement");
+          }
+          check(await page.locator('[data-orchestrator-draft="create"], [data-orchestrator-sheet-mode="create"]').count() === 0, "a create draft is drawn beside the rotation");
+          await frame("draft");
+          check(sentSoFar().length === 0, `opening the draft sent ${JSON.stringify(sentSoFar())}`);
+
+          /* 3. Cancelling keeps the designation and sends nothing, including anything late. */
+          await cancel.click();
+          if (phone) await page.locator('[data-mobile2-sheet="rotate"]').waitFor({ state: "detached", timeout: 10_000 });
+          else await draft.waitFor({ state: "detached", timeout: 10_000 });
+          await page.waitForTimeout(1_500);
+          check(sentSoFar().length === 0, `cancelling sent ${JSON.stringify(sentSoFar())}`);
+          check(!rotated, "the designation moved after a cancel");
+          await read("badge after cancel", badge);
+          await frame("cancelled");
+
+          /* 4. Confirming sends exactly one rotation, no create. */
+          await openDraft();
+          await confirm.click();
+          for (const deadline = Date.now() + 15_000; !sent.length && Date.now() < deadline;) await Bun.sleep(100);
+          await page.waitForTimeout(2_000);
+          check(JSON.stringify(sentSoFar()) === JSON.stringify(["rotate"]), `confirming sent ${JSON.stringify(sentSoFar())}`);
+          const body = sent.find((request) => request.route === "rotate")?.body ?? {};
+          check(body.project === project, `the rotation names project ${JSON.stringify(body.project)}`);
+          check(typeof body.mandate === "string" && body.mandate.trim().length > 0, "the rotation carries no mandate");
+          check(typeof body.clientRequestId === "string" && body.clientRequestId.length > 0, "the rotation carries no request key");
+          check(!("replaceIncumbent" in body), "the rotation carries a create's replaceIncumbent");
+          reading.sent = sent.map((request) => ({ route: request.route, keys: Object.keys(request.body).sort() }));
+          reading.afterConfirm = await page.evaluate(() => ({
+            sheetMode: document.querySelector("[data-orchestrator-sheet-mode]")?.getAttribute("data-orchestrator-sheet-mode") ?? null,
+            panelMode: document.querySelector("[data-orchestrator-panel]")?.getAttribute("data-orchestrator-mode") ?? null,
+          }));
+          await frame("confirmed");
+          check(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+          await page.screenshot({ path: path.join(out, `${label}-failed.png`) }).catch(() => undefined);
+        } finally {
+          readings.push(reading);
+          await context.close();
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(4);
   }, 600_000);
 });
 
