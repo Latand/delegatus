@@ -99,7 +99,10 @@ export function seatUnconfirmedMessages(input: SeatRecoveryAlarmInput & {
       settled: owner.terminalState !== null,
     };
   });
-  return { conversationId: view.conversationId, seatEpoch: view.seatEpoch, total, rows, unread: Math.max(0, (total ?? owners.length) - rows.length) };
+  // Two causes, worded apart: owners beyond the bound are still retained;
+  // only a count above the retained owners names records that are gone.
+  return { conversationId: view.conversationId, seatEpoch: view.seatEpoch, total, rows,
+    notListed: owners.length - rows.length, notKept: Math.max(0, (total ?? owners.length) - owners.length) };
 }
 
 /** The card the project board keeps for a standing alarm, in the operator's language and time zone. */

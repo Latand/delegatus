@@ -41,7 +41,11 @@ policy still govern eligibility. The spawn reservation checks the choice again
 after launch preparation. The rotation key and incumbent epoch fence retries
 and competing replacements. The successor's mandate points to the delivered
 request, and undelivered input follows the seat channel. When there is no
-eligible replacement, the original provider wait stays in effect.
+eligible replacement, the original provider wait stays in effect. The seat tick
+controller supplies the rotation port to the quota source. The runtime delivery
+controller imports `seatQuotaRecovery.ts`, so that module never references the
+seat command module, even through a dynamic import. Otherwise the route-only
+graph would enter the delivery controller's production build.
 
 Incoming delivery recovery has its own receipts and host proofs. An orphan reap
 with a verified settled turn and a matching retired signal domain can admit a
@@ -84,7 +88,9 @@ the incumbent's epoch); on a folded desktop seat it unfolds the seat first, so
 the draft is drawn. Review lists, inside the alarm, the messages the count is
 kept from: when each was admitted, who sent it and its opening words, read by
 the owner-only `GET /api/orchestrator/seat/unconfirmed` from the delivery
-owners whose outcome stayed unverified. The answer names the seat it was read
+owners whose outcome stayed unverified. The list shows the newest 50. Older
+messages that are still kept are counted as not listed here. Only a count above
+the kept records is described as no longer kept. The answer names the seat it was read
 for, and the alarm shows it only for its own conversation and epoch. Neither
 action sends, resends or replaces by itself. While the loss of response stands,
 the seat's status word on both surfaces reads «not responding» rather than a

@@ -8,8 +8,9 @@ import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { createManagedCodexAccount } from "@/lib/accounts/codex";
 import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuota } from "./seatQuotaRecovery";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { writeSeatTickSettings } from "./seatTickSettings";
+import { defaultSeatTickSources } from "./seatTickSources";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { translate } from "@/lib/i18n/core";
 import { seatRecoveryAlarmCopy } from "@/lib/orchestrator/seatRecoveryAlarm";
@@ -919,19 +920,24 @@ test.each([
     const release = Promise.withResolvers<void>();
     let attempts = 0;
     const client = { ...journalClient(journal), readSnapshot: async () => journal.snapshot() };
-    const ports = defaultSeatQuotaRecoveryPorts(() => client, async (body, _commands, actor, admission) => {
+    // The rotation is the one the tick controller supplies to its production
+    // quota source; the fixture only gates the first call and supplies the
+    // command dependencies. A dropped port fails every rotating scenario.
+    const ports = defaultSeatQuotaRecoveryPorts(() => client);
+    const continuations: string[] = [];
+    ports.send = async request => { continuations.push(String(request.conversationId)); };
+    const production = defaultSeatTickSources().recoverQuota!;
+    expect(production).toBe(recoverSeatQuotaFromTick);
+    const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
+    rig.deps.sources!.seatFor = orchestratorSeatFor;
+    rig.deps.sources!.now = Date.now;
+    rig.deps.sources!.recoverQuota = (key, rotate) => production(key, async (body, _commands, actor, admission) => {
       if (++attempts === 1 && (scenario === "rotate" || scenario === "manual")) {
         entered.resolve();
         await release.promise;
       }
-      return executeOrchestratorRotation(body, commands, actor, admission);
-    });
-    const continuations: string[] = [];
-    ports.send = async request => { continuations.push(String(request.conversationId)); };
-    const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
-    rig.deps.sources!.seatFor = orchestratorSeatFor;
-    rig.deps.sources!.now = Date.now;
-    rig.deps.sources!.recoverQuota = key => recoverSeatQuota(key, ports);
+      return rotate(body, commands, actor, admission);
+    }, ports);
     const tick = () => runSeatTickCheck(project, rig.deps);
     const first = tick();
     if (scenario === "rotate" || scenario === "manual") {

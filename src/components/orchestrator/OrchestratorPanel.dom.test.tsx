@@ -2612,7 +2612,7 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
   seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
     kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
   }) } as SeatFile;
-  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, unread: 3, rows: [
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 1, notKept: 2, rows: [
     { operationId: "op_one", admittedAt: new Date(Date.now() - 30 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Перевір нічний деплой.", images: 0, settled: true },
     { operationId: "op_two", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: false },
   ] };
@@ -2643,7 +2643,9 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
   expect(rows[0]!.textContent).toContain("Перевір нічний деплой.");
   expect(rows[1]!.textContent).toMatch(/від: Рев'юер · спроба ще не завершилась/);
   expect(rows[1]!.textContent).toContain("+ 1 зображення");
-  expect(alarm.querySelector("[data-seat-unconfirmed-unread]")!.textContent).toBe("Ще 3 повідомлення враховано, але вже не збережено, тому їх не показано.");
+  /* The rest names its two causes apart: one kept past the list's bound, two gone. */
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-listed]")!.textContent).toBe("Ще 1 старіше повідомлення збережено, але тут його не показано.");
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-kept]")!.textContent).toBe("Ще 2 повідомлення враховано, але вже не збережено, тому їх не показано.");
   /* The review only reads: no resend, no rotation, no designation. */
   expect(rotatePosts).toEqual([]);
   expect(seatPosts).toEqual([]);
@@ -2654,7 +2656,7 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
 test("a review answered for another seat is not shown under this alarm", async () => {
   setLocale("en");
   seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null }) } as SeatFile;
-  unconfirmedAnswer = { conversationId: "conversation_other", seatEpoch: 2, total: 1, unread: 0, rows: [
+  unconfirmedAnswer = { conversationId: "conversation_other", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
     { operationId: "op_foreign", admittedAt: new Date().toISOString(), sender: { kind: "operator" }, text: "not this seat's", images: 0, settled: true },
   ] };
   incumbentStatus = incumbent();

@@ -23,7 +23,7 @@ import { releaseControllerForSources } from "@/lib/release/production";
 import type { ReleaseController } from "@/lib/release/run";
 import { runSeatAutoRotation, type SeatAutoRotationPorts } from "./seatAutoRotation";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
-import type { SeatCommandResult } from "@/lib/orchestrator/seatCommand";
+import type { executeOrchestratorRotation, SeatCommandResult } from "@/lib/orchestrator/seatCommand";
 import {
   recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRecoveryLossReason, seatHostRevivalBackoffMs,
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
@@ -1505,6 +1505,12 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
   return guardedSeatTickPort(new SeatTickAccounting(filename, project), "accounting");
 }
 
+/** The quota path's rotation port. This controller already loads the seat
+ * command module lazily; the quota module, which the runtime delivery
+ * controller imports, must not reference it at all. */
+const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
+  (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
+
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
 // Bind the admitted token across awaits before transport as well as inside it.
@@ -2552,7 +2558,7 @@ async function check(
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical); }
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation); }
   catch { quotaHeld = true; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 

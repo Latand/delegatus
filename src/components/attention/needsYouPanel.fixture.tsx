@@ -36,6 +36,9 @@
  *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
  *                         (default 2 waiting, 3 unconfirmed). The review answers
  *                         at most three of them, the rest as no longer kept.
+ *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
+ *                         are still kept and only beyond the list's bound
+ *                         (default 0: all of them are no longer kept)
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -754,6 +757,7 @@ const serverFetch = window.fetch.bind(window);
 const ALARM = params.get("alarm");
 const ALARM_SEAT = params.get("alarmSeat");
 const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
+const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
 const fixtureWrites: Array<{ method: string; path: string }> = [];
 (window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
 /* The standing recovery alarm the seat read carries, as the server builds it. */
@@ -787,7 +791,8 @@ function unconfirmedFor(project: string) {
     operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
     text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
   }));
-  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, unread: total - rows.length };
+  const notListed = Math.min(ALARM_BEYOND, total - rows.length);
+  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
 }
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);

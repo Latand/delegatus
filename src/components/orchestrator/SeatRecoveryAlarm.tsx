@@ -135,7 +135,8 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
                   ))}
                 </ol>
               ) : <span data-seat-unconfirmed-empty="">{t("seatAlarm.list.empty")}</span>}
-              {read.view.unread ? <span data-seat-unconfirmed-unread="">{t("seatAlarm.list.unread", { count: read.view.unread })}</span> : null}
+              {read.view.notListed ? <span data-seat-unconfirmed-not-listed="">{t("seatAlarm.list.notListed", { count: read.view.notListed })}</span> : null}
+              {read.view.notKept ? <span data-seat-unconfirmed-not-kept="">{t("seatAlarm.list.notKept", { count: read.view.notKept })}</span> : null}
             </>
           )}
           {onOpenConversation ? (

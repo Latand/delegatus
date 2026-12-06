@@ -5809,7 +5809,9 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
  * by their operation ids, whole on the screen. Nothing may be written (no
  * rotate, send or designation request). The clock is fixed at 2026-12-05
  * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
- * the plural forms the default fixture's 2 and 3 never reach.
+ * the plural forms the default fixture's 2 and 3 never reach. A third renders,
+ * in both languages, the review's rest past its three rows: none of it kept,
+ * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
  */
 export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
   only: string[] = []) {
@@ -5820,17 +5822,19 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
   /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
   const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
-  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number };
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number };
   const cases: Case[] = [];
   for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
     for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
       cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
   for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
     cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
-  for (const { name, alarm, seat, width, lang, theme, count } of cases) {
+  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
+  for (const { name, alarm, seat, width, lang, theme, count, beyond } of cases) {
     if (only.length && !only.some((term) => name.includes(term))) continue;
     const alarmSeat = seat === "project" ? "project" : "legatus";
-    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}`,
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
       { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
     const fail = (what: string) => failures.push(`${name}: ${what}`);
     try {
@@ -5959,7 +5963,10 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
           review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
           rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
-          unread: document.querySelector("[data-seat-unconfirmed-unread]")?.textContent ?? null,
+          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
+          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
+          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
+          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
           writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
         };
       });
@@ -5977,7 +5984,15 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
         const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
         if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
-        if (total > 3 && after.unread !== translate(lang, "seatAlarm.list.unread", { count: total - 3 })) fail(`the rest reads «${after.unread}»`);
+        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
+        const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
+        const notKept = Math.max(0, total - 3) - notListed;
+        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
+        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
+        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
+        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
+        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
+          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
       }
       const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);

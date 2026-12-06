@@ -79,11 +79,18 @@ describe("the alarm's words", () => {
   });
 
   test.each([
-    [1, "Ще 1 повідомлення враховано, але вже не збережено, тому його не показано."],
-    [3, "Ще 3 повідомлення враховано, але вже не збережено, тому їх не показано."],
-    [5, "Ще 5 повідомлень враховано, але вже не збережено, тому їх не показано."],
-  ])("the review's rest %i is pluralised in Ukrainian", (count, line) => {
-    expect(translate("uk", "seatAlarm.list.unread", { count })).toBe(line);
+    [1, "Ще 1 повідомлення враховано, але вже не збережено, тому його не показано.", "Ще 1 старіше повідомлення збережено, але тут його не показано."],
+    [3, "Ще 3 повідомлення враховано, але вже не збережено, тому їх не показано.", "Ще 3 старіші повідомлення збережено, але тут їх не показано."],
+    [5, "Ще 5 повідомлень враховано, але вже не збережено, тому їх не показано.", "Ще 5 старіших повідомлень збережено, але тут їх не показано."],
+  ])("the review's rest %i is pluralised in Ukrainian, gone and unlisted apart", (count, notKept, notListed) => {
+    expect(translate("uk", "seatAlarm.list.notKept", { count })).toBe(notKept);
+    expect(translate("uk", "seatAlarm.list.notListed", { count })).toBe(notListed);
+  });
+
+  test("the English rest names a kept-but-unlisted message apart from one no longer kept", () => {
+    expect(translate("en", "seatAlarm.list.notListed", { count: 1 })).toBe("1 older message is kept but not listed here.");
+    expect(translate("en", "seatAlarm.list.notListed", { count: 2 })).toBe("2 older messages are kept but not listed here.");
+    expect(translate("en", "seatAlarm.list.notKept", { count: 2 })).toBe("2 more messages are counted but no longer kept, so they cannot be shown.");
   });
 });
 
@@ -99,11 +106,11 @@ describe("the alarm's time", () => {
 describe("the review's reading", () => {
   const row: SeatUnconfirmedMessage = { operationId: "op_1", admittedAt: "2026-12-05T09:30:00.000Z", sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: true };
   test("accepts what the route answers and drops a malformed row without failing the rest", () => {
-    expect(parseSeatUnconfirmedMessages({ conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row, { ...row, admittedAt: "never" }, null] })).toEqual({
-      conversationId: "conversation_fixture", seatEpoch: 4, total: 2, unread: 1, rows: [row],
+    expect(parseSeatUnconfirmedMessages({ conversationId: "conversation_fixture", seatEpoch: 4, total: 4, notListed: 1, notKept: 1, rows: [row, { ...row, admittedAt: "never" }, null] })).toEqual({
+      conversationId: "conversation_fixture", seatEpoch: 4, total: 4, notListed: 1, notKept: 1, rows: [row],
     });
-    expect(parseSeatUnconfirmedMessages({ conversationId: "c", seatEpoch: 1, total: "2", unread: -1, rows: [{ ...row, sender: { kind: "operator", role: "x" } }] }))
-      .toEqual({ conversationId: "c", seatEpoch: 1, total: null, unread: 0, rows: [{ ...row, sender: { kind: "operator" } }] });
+    expect(parseSeatUnconfirmedMessages({ conversationId: "c", seatEpoch: 1, total: "2", notListed: -1, notKept: "1", rows: [{ ...row, sender: { kind: "operator", role: "x" } }] }))
+      .toEqual({ conversationId: "c", seatEpoch: 1, total: null, notListed: 0, notKept: 0, rows: [{ ...row, sender: { kind: "operator" } }] });
     for (const broken of [null, [], { conversationId: 1, seatEpoch: 1, rows: [] }, { conversationId: "c", seatEpoch: 1.5, rows: [] }, { conversationId: "c", seatEpoch: 1 }])
       expect(parseSeatUnconfirmedMessages(broken)).toBeNull();
   });

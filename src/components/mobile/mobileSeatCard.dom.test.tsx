@@ -1258,7 +1258,7 @@ test("a recovered seat with unconfirmed messages shows the count, and Review lis
   try {
     seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
       kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
-    unconfirmedAnswer = { conversationId: "conv_orchestrator", seatEpoch: 4, total: 1, unread: 0, rows: [
+    unconfirmedAnswer = { conversationId: "conv_orchestrator", seatEpoch: 4, total: 1, notListed: 0, notKept: 0, rows: [
       { operationId: "op_only", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Постав shop-web на паузу.", images: 0, settled: false },
     ] };
     const files = [conversation({}), orchestrator];

@@ -51,8 +51,10 @@ export interface SeatUnconfirmedMessagesView {
   /** The count the alarm states; null when unreadable. */
   total: number | null;
   rows: SeatUnconfirmedMessage[];
-  /** Counted messages this list does not show: beyond its bound or no longer retained. */
-  unread: number;
+  /** Retained messages older than the list's bound: kept, only not listed here. */
+  notListed: number;
+  /** Counted messages whose records are no longer retained, so nothing can show them. */
+  notKept: number;
 }
 
 /** Crash-safe read of the review as the route carries it; null for anything malformed. */
@@ -74,7 +76,7 @@ export function parseSeatUnconfirmedMessages(value: unknown): SeatUnconfirmedMes
     }];
   });
   return { conversationId: body.conversationId, seatEpoch: body.seatEpoch as number, total: count(body.total) ? body.total : null,
-    rows, unread: count(body.unread) ? body.unread : 0 };
+    rows, notListed: count(body.notListed) ? body.notListed : 0, notKept: count(body.notKept) ? body.notKept : 0 };
 }
 
 const KINDS: readonly SeatRecoveryAlarmKind[] = ["unfinished-session", "replacement-failed", "unconfirmed-messages"];

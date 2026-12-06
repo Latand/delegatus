@@ -456,8 +456,18 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   return true;
 }
 
+/** The seat tick's production entry. The tick supplies the rotation port:
+ * the runtime delivery controller imports this module, and any reference to
+ * the seat command module from here (even a dynamic import) pulls the Viewer's
+ * route-only graph into that controller's production build. */
+export function recoverSeatQuotaFromTick(project: string, rotate: typeof executeOrchestratorRotation,
+  ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts()): Promise<boolean> {
+  return recoverSeatQuota(project, { ...ports, rotate });
+}
+
+/** Without `rotate`, an exhausted seat waits for its provider reset. */
 export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
-  rotate: typeof executeOrchestratorRotation = async (...args) => (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args)): SeatQuotaRecoveryPorts {
+  rotate?: typeof executeOrchestratorRotation): SeatQuotaRecoveryPorts {
   const registry = agentRegistry();
   const seatFor = (project: string): Seat | null => {
     const authority = orchestratorSeatForOrUnknown(project);
