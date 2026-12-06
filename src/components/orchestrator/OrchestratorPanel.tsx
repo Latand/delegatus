@@ -41,6 +41,7 @@ import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
 import { DeputyTwin, liveSeatDeputy, SeatDeputyChip } from "./SeatDeputyChip";
 import { OrchestratorConversation } from "./OrchestratorConversation";
 import { PreviousSeatsControl } from "./PreviousSeats";
+import { SeatSettings } from "./SeatSettings";
 import { RunsOnRow } from "./RunsOnRow";
 import {
   deriveOrchestratorPanelState,
@@ -54,6 +55,7 @@ import {
   SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
+  seatIncidentShows,
   seatFailureCopy,
   seatRequestSettled,
   vacatedSeatReplacement,
@@ -182,14 +184,18 @@ const flowStorage = (flow: string, project: string): LaunchDraftStorage => ({
  */
 /** What the Legatus screen hands its seat (docs/design/legatus/build-plan.md, slice 4). */
 export interface LegatusSeatSlots {
-  /** Under the header: the state and next wake, the load gauge, the autonomy disclosure. */
+  /** Under the header: the incident when one is open, the next wake, the load gauge, the autonomy disclosure. */
   belowHeader: ReactNode;
   /** The column beside the chat: every project's forms, the reports, «Answered for you». */
   column: (tab: DecisionTab, onTab: (tab: DecisionTab) => void, focus: { reviewId?: string; nonce: number } | null) => ReactNode;
   /** The forms waiting across projects: the header button's own number. */
   count: number;
-  /** The machine's workers, in the header's facts row beside the engine and the tick. */
-  workersFact?: ReactNode;
+  /** The header's second row, the phone card's own: the tick's schedule, the
+      engine, the machine's workers. The seat's controls stand behind the
+      header's settings button. */
+  facts: ReactNode;
+  /** An incident is open: the header's word and dot say so. */
+  incident?: boolean;
 }
 
 export function OrchestratorPanel({
@@ -449,7 +455,8 @@ export function OrchestratorPanel({
   const rotating = rotatingLive || rotatingVacant;
   /* The seat's state as one word and one tone: the head's word, the side
      rail's dot and the header toggle's dot all read this. */
-  const signal = seatWordOf(t, state);
+  const incident = seatIncidentShows(state, legatus?.incident);
+  const signal: { label: string; tone: SeatWordTone } = incident ? { label: t("legatus.incident.word"), tone: "failed" } : seatWordOf(t, state);
   const seatEngine = file?.engine ?? status?.seat?.engine ?? null;
   const signalRef = useRef(onSeatSignal);
   signalRef.current = onSeatSignal;
@@ -611,7 +618,9 @@ export function OrchestratorPanel({
           <span className="seat-title">
             <strong>{t(seatTitleKey(project))}</strong>
             {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
-            <StateBadge state={state} file={file} word />
+            {incident ? (
+              <span className="state failed" data-orchestrator-badge="incident"><i aria-hidden />{signal.label}</span>
+            ) : <StateBadge state={state} file={file} word />}
             {liveDeputy && !collapsed ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
           </span>
           {state.kind === "loading" || failed ? null : (
@@ -625,7 +634,7 @@ export function OrchestratorPanel({
               more in Ukrainian. */}
           {state.kind === "live" && !rotating && !collapsed ? (
             <span className="seat-meta">
-              <IncumbentHeader
+              {legatus ? legatus.facts : <IncumbentHeader
                 inline
                 project={project}
                 projectName={projectName}
@@ -638,8 +647,7 @@ export function OrchestratorPanel({
                 opening={rotateOpening}
                 onRotate={() => void openRotate(state.conversationId)}
                 hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
-                {...(legatus?.workersFact ? { workersFact: legatus.workersFact } : {})}
-              />
+              />}
             </span>
           ) : null}
           {state.kind === "live" && !collapsed && file && rotating ? <ProcessStatusControls file={file} hideChip compact /> : null}
@@ -680,6 +688,20 @@ export function OrchestratorPanel({
             >
               <Maximize2 aria-hidden />
             </button>
+          ) : null}
+          {legatus && state.kind === "live" && !rotating && !collapsed ? (
+            <SeatSettings
+              project={project}
+              projectName={projectName}
+              incumbent={incumbent}
+              file={file}
+              catalog={catalog}
+              predecessorConversationId={state.seat.predecessorConversationId}
+              promptVersion={state.seat.promptVersion}
+              opening={rotateOpening}
+              onRotate={() => void openRotate(state.conversationId)}
+              hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
+            />
           ) : null}
           {/* The fold is the control the operator reaches for before a stream,
               so it is a labelled button rather than a bare chevron (#1802). */}

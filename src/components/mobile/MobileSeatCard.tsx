@@ -28,6 +28,7 @@ import {
   SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
+  seatIncidentShows,
   seatRequestSettled,
   vacatedSeatReplacement,
   type SeatBadge as SeatBadgeKind,
@@ -75,7 +76,9 @@ export interface LegatusCardSlots {
   facts: ReactNode;
   /** «Needs you N» as the card's action, on the left edge. */
   action: ReactNode;
-  /** The section under them: the incident when one exists, the load, the autonomy disclosure. */
+  /** The open incident's own section under the action; the card's state word and dot say it too. */
+  incident?: ReactNode;
+  /** The section under them: the load, the autonomy disclosure. */
   section: ReactNode;
 }
 
@@ -527,7 +530,9 @@ export function MobileSeatCard({
   /* Legatus's card says the word its desktop seat header says, from the same
      derivation: its own turn, never the forms its «Needs you N» counts. */
   const legatusWord = legatus && state.kind === "live" ? seatBadgeOf(state) : null;
-  const badge = legatusWord
+  const badge = seatIncidentShows(state, Boolean(legatus?.incident))
+    ? { tone: "danger" as const, text: t("legatus.incident.word") }
+    : legatusWord
     ? { tone: SEAT_WORD_TONE[legatusWord], text: t(SEAT_BADGE_WORD[legatusWord]) }
     : seatBadgeReading(t, view, file, clock, decisionWaiting);
   /* What the seat is doing this minute, in its own words (README §10 P2-3):
@@ -687,11 +692,12 @@ export function MobileSeatCard({
         </button>
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
-          the facts, the card's one action, then the section. */}
+          the facts, the card's one action, the incident when one is open, then the section. */}
       {legatus && view.shape !== "invitation" ? (
         <div data-mobile2-legatus-body="" className="flex basis-full flex-col gap-2 pb-1.5 pl-0.5 pr-2">
           {legatus.facts}
           {legatus.action}
+          {legatus.incident}
           {legatus.section}
         </div>
       ) : null}
