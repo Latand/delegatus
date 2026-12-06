@@ -20,17 +20,21 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { HistorySecurityError, MissingSourceAncestorError, sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import { headCwd } from "@/lib/agent/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 
 import { isRuntimeHostTransportFailure, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability, type RuntimeKillTarget, type RuntimeOperationCommand } from "./contracts";
 import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
-import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
+import { processLaunchedAt } from "./liveness";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { recoverDeadStructuredConversation, structuredHostProcessAlive } from "./structuredRecovery";
 
 export type StructuredControlResult =
   | { status: 200; body: { ok: true; structured: true; target: string; outcome: "delivered" } }
-  | { status: 200; body: { ok: true; structured: true; target: string; outcome: "resumed" | "held"; spawned: boolean } }
+  | { status: 200; body: { ok: true; structured: true; target: string; outcome: "resumed" | "held"; spawned: boolean; reason?: "claude-delivery-unresolved" } }
   /** Picking the account the conversation runs on while another pick waits (#1846): the waiting pick is
       withdrawn, nothing was ever moved, and no new operation was needed. */
   | { status: 200; body: { ok: true; structured: true; target: string; outcome: "withdrawn"; withdrawn: string | null } }
@@ -278,6 +282,7 @@ export async function dispatchStructuredControl(
     republish?: typeof republishStructuredDeliveryHost;
     onResumed?: (conversationId: string) => void | Promise<void>;
     hostProcessAlive?: (identity: ProcessIdentity | null) => boolean;
+    now?: () => number;
     preflightSource?: typeof import("@/lib/accounts/migration/provider").preflightCodexSource;
     /** A caller with durable custody can reconcile under its own deadline. */
     recoverTransportReceipt?: false;
@@ -360,19 +365,41 @@ export async function dispatchStructuredControl(
   if (!STRUCTURED_CONTROL_ACTIONS.has(request.action)) {
     if (request.action === "resume") {
       if (!entry || entry.status === "dead" || entry.status === "unhosted") return null;
+      const key = { engine: conversation.engine, sessionId: generation.id };
       const resumed = (spawned: boolean, held = false): StructuredControlResult => {
+        const host = conversation.engine === "claude" ? structuredDeliveryRegistration(registry, key)?.host : null;
+        const unresolved = host?.resumeDeliveryUnresolved === true;
+        held ||= unresolved;
         if (!held) void Promise.resolve().then(async () => {
           const notify = dependencies.onResumed ?? (await import("@/lib/monitor/resumedSeatTick")).requestResumedSeatTick;
           await notify(conversation.id);
         }).catch(error => console.warn("[structured resume] seat recheck deferred", error instanceof Error ? error.message : String(error)));
-        return { status: 200, body: { ok: true, structured: true, target: conversation.id, outcome: held ? "held" : "resumed", spawned } };
+        return { status: 200, body: { ok: true, structured: true, target: conversation.id, outcome: held ? "held" : "resumed", spawned,
+          ...(unresolved ? { reason: "claude-delivery-unresolved" as const } : {}) } };
       };
       try {
         if ((dependencies.hostProcessAlive ?? structuredHostProcessAlive)(entry.structuredHost?.process ?? null)) {
-          const republished = await (dependencies.republish ?? republishStructuredDeliveryHost)({
-            engine: conversation.engine,
-            sessionId: generation.id,
-          });
+          if (conversation.engine === "claude" && entry.structuredHost?.kind === "claude-broker") {
+            const evidence = await readLivenessTranscriptEvidence("claude", generation.path);
+            const open = evidence?.claudeApiRequest;
+            const now = dependencies.now ?? Date.now;
+            const launchedAt = processLaunchedAt(entry.structuredHost.process?.startIdentity ?? null);
+            if (open && evidence?.identity && (launchedAt === null || open.at >= launchedAt)
+              && !entry.structuredHost.pendingAttention.length && !hostProviderRetryAt(entry.structuredHost.providerRetry, now())
+              && now() - open.at >= DEFAULT_STALL_AFTER_MS) {
+              const recovered = await (dependencies.recover ?? recoverDeadStructuredConversation)({
+                path: generation.path, conversationId: conversation.id, operationId: request.operationId,
+                ...(request.actor?.kind === "agent" ? { origin: { kind: "agent", conversationId: request.actor.conversationId } } : {}),
+                stalledClaudeRequest: { id: open.id, at: open.at, transcriptIdentity: evidence.identity, claimEpoch: entry.claimEpoch },
+              }, { registry, now });
+              if (!recovered || recovered.conversationId !== conversation.id) {
+                return { status: 503, body: { error: "structured recovery ownership is unavailable" } };
+              }
+              (dependencies.kick ?? kickStructuredDeliveryQueue)();
+              return resumed(recovered.spawned, Boolean(recovered.hold));
+            }
+          }
+          const republished = await (dependencies.republish ?? republishStructuredDeliveryHost)(key);
           if (!republished) {
             // A native Codex process can survive its Viewer connection. Reclaim
             // that verified socket before reporting the conversation resumed.

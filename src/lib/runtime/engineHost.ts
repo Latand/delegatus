@@ -252,6 +252,8 @@ export interface EngineHost {
   /** The broker persists per-input native identity even with admission off.
       Queue attempts must keep observed turn fences out of payload identity. */
   readonly usesNativeInputIdentity?: boolean;
+  /** A resumed idle host is still holding delivery for unresolved native input. */
+  readonly resumeDeliveryUnresolved?: boolean;
   /** How a host without steer takes a message meant for its running turn.
       `interrupt`: the delivery queue interrupts that turn and sends the
       message as the next one (Copilot's ACP has no steer). Absent keeps the

@@ -14,6 +14,8 @@ import { SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { FeedItem } from "@/components/feed/FeedItem";
@@ -2778,6 +2780,54 @@ test("agent_activity reports the liveness snapshot and journals the stalls it fi
     lastRecordAt: "2026-07-26T02:27:33.000Z",
   });
   expect(journaled).toHaveLength(1);
+});
+
+test("agent_activity dates a Claude API stall from the request across bookkeeping", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-activity-claude-request-"));
+  sandboxes.push(directory);
+  process.env.LLV_STATE_DIR = directory;
+  const transcript = path.join(directory, "fixture.jsonl");
+  const requestAt = "2026-11-25T07:00:00.000Z";
+  const opened = Date.parse(requestAt);
+  const bookkeepingAt = new Date(opened + DEFAULT_STALL_AFTER_MS - 1).toISOString();
+  const request = { type: "api-request", id: "fixture-request", timestamp: requestAt };
+  const bookkeeping = { type: "session-owner", timestamp: bookkeepingAt };
+  const write = (...events: object[]) => fs.writeFileSync(transcript, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  write(request, bookkeeping);
+  let now = opened + DEFAULT_STALL_AFTER_MS - 1;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    livenessSources: () => ({
+      now: () => now,
+      probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
+      listFiles: async () => [{
+        path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
+        mtime: opened / 1000, conversationId: "conversation_request",
+      }],
+      registrySnapshot: () => ({ entries: {}, conversations: {} }),
+      pipelines: () => [],
+      describeTranscript: async () => null,
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    }),
+    refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  expect(await bindings.agent_activity({})).toMatchObject({ count: 1, stalledCount: 0 });
+  now++;
+  const stalled = { conversationId: "conversation_request", lifecycle: "stalled", turnState: "busy",
+    verified: true, reason: "claude_api_request_stalled", apiRequestAt: requestAt,
+    stalledForMs: DEFAULT_STALL_AFTER_MS, silentForMs: 1 };
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 1, conversations: [stalled] });
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1, conversations: [{ ...stalled, lastRecordAt: bookkeepingAt }],
+  });
+  const response = { type: "assistant", uuid: "fixture-answer", timestamp: new Date(now).toISOString(),
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Finished." }] } };
+  write(request, bookkeeping, response);
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  write(request, bookkeeping, { ...request, id: "fixture-retry", timestamp: response.timestamp });
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
+  fs.appendFileSync(transcript, '{"type":');
+  now += DEFAULT_STALL_AFTER_MS;
+  expect(await bindings.agent_activity({})).toMatchObject({ stalledCount: 0 });
 });
 
 test("agent_activity exposes a provider throttle retryAt without journaling a stall", async () => {

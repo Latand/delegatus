@@ -1,7 +1,7 @@
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { CLAUDE_NATIVE_INPUT_LIMIT, supportsClaudeNativeDelivery, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeUuids, sameNativeWriter,
+import { CLAUDE_NATIVE_INPUT_LIMIT, supportsClaudeNativeDelivery, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, nativeUuids, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -29,6 +29,10 @@ import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity"
 import { engineMemoryOff } from "@/lib/memory/source";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { procBackend } from "@/lib/proc";
+import { processIdentityStatus } from "@/lib/processIdentity";
+import { readStableTailRecords } from "@/lib/scanner/activity";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { openClaudeApiRequest } from "./claudeApiRequest";
 import { captureProcessTree, signalDetachedProcessGroup, type ProcessSignal, type ProcessTreeCapture } from "@/lib/processGroup";
 import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/process";
 import { hardenedRedact } from "@/lib/view/compactText";
@@ -863,6 +867,24 @@ function defaultTranscriptUsers(cwd: string, sessionId: string, projectsRoot?: s
   return readClaudeTranscriptUsers(claudeTranscriptPath(cwd, sessionId, projectsRoot));
 }
 
+function transcriptUser(value: JsonObject): ClaudeTranscriptUser | null {
+  if (value.type !== "user" || record(value.message)?.role !== "user") return null;
+  const content = messageContent(value);
+  const prompt = content !== null && !isClaudeTurnWindowMeta(value) && value.isSidechain !== true && value.parent_tool_use_id == null && value.agent_id == null && value.isCompactSummary !== true
+    && !(Array.isArray(record(value.message)?.content) && (record(value.message)!.content as unknown[]).some(block => record(block)?.type === "tool_result"));
+  return {
+    text: userText(value),
+    sessionId: stringField(value, "sessionId") ?? stringField(value, "session_id"),
+    prompt,
+    ...(value.mergedSendUuids !== undefined && (!nativeUuids(value.mergedSendUuids)
+      || (value.mergedSendUuids as unknown[]).includes(value.uuid)) ? { nativeIdentityInvalid: true } : {}),
+    ...(nativeUuids(value.mergedSendUuids) ? { mergedSendUuids: nativeUuids(value.mergedSendUuids)! } : {}),
+    ...(content ? { contentDigest: content.contentDigest, imageCount: content.content.images.length } : {}),
+    uuid: stringField(value, "uuid"),
+    timestamp: stringField(value, "timestamp"),
+  };
+}
+
 /** Canonical user records shared by adoption and delivery settlement. */
 export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUser[] {
   let contents: string;
@@ -881,22 +903,8 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
       const queued = claudeQueuedPromptUser(value);
       if (queued) value = { ...value, ...queued, uuid: queued.uuid };
     }
-    if (value?.type !== "user" || record(value.message)?.role !== "user") continue;
-    const content = messageContent(value);
-    const prompt = content !== null && !isClaudeTurnWindowMeta(value) && value.isSidechain !== true && value.parent_tool_use_id == null && value.agent_id == null && value.isCompactSummary !== true
-        && !(Array.isArray(record(value.message)?.content) && (record(value.message)!.content as unknown[]).some(block => record(block)?.type === "tool_result"));
-    const user: ClaudeTranscriptUser = {
-      text: userText(value),
-      sessionId: stringField(value, "sessionId") ?? stringField(value, "session_id"),
-      prompt,
-      ...(value.mergedSendUuids !== undefined && (!nativeUuids(value.mergedSendUuids)
-        || (value.mergedSendUuids as unknown[]).includes(value.uuid)) ? { nativeIdentityInvalid: true } : {}),
-      ...(nativeUuids(value.mergedSendUuids) ? { mergedSendUuids: nativeUuids(value.mergedSendUuids)! } : {}),
-      ...(content ? { contentDigest: content.contentDigest } : {}),
-      ...(content ? { imageCount: content.content.images.length } : {}),
-      uuid: stringField(value, "uuid"),
-      timestamp: stringField(value, "timestamp"),
-    };
+    const user = value && transcriptUser(value);
+    if (!user) continue;
     // One input can have both an attachment and a user record. Allocate its
     // engine UUID once, retaining the first observation. Content matching
     // already accepts equal text and image counts across image transcoding.
@@ -908,6 +916,34 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
   return users;
 }
 
+/** Recover arrival of an idle-origin input when its writer died before the
+ * stream echo was durable. The canonical prompt proves this input only.
+ * Neither an API request nor a queued echo proves batch membership. */
+async function recoverStalledClaudeInput(sessionId: string, states: ClaudeDeliveryState[],
+  options: ClaudeStreamBrokerHostOptions): Promise<boolean> {
+  const ledger = options.deliveryLedger;
+  if (!ledger?.recordNativeConsumed || states.some(state => state.nativeUnverified)
+    || !states.some(state => state.native && !state.delivered && !state.nativeNoWrite && state.disposition === "turn-started")) return false;
+  const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
+  const request = openClaudeApiRequest(tail);
+  if (!request || (options.turnSilence?.now ?? Date.now)() - request.at < DEFAULT_STALL_AFTER_MS) return false;
+  const users = tail.records.slice(0, request.index).map(transcriptUser);
+  const prompt = users.findLast(user => user?.prompt);
+  if (!prompt || prompt.mergedSendUuids || users.filter(user => user?.uuid === prompt.uuid).length !== 1) return false;
+  const [state] = nativeTranscriptMembers(states, prompt, sessionId) ?? [];
+  const promptAt = Date.parse(prompt.timestamp ?? "");
+  const queuedAt = Date.parse(state?.queuedAt ?? "");
+  if (!state?.native || state.delivered || state.disposition !== "turn-started"
+    || state.entry.contentDigest !== prompt.contentDigest
+    || !Number.isFinite(promptAt) || !(queuedAt <= promptAt && promptAt <= request.at)
+    || processIdentityStatus(state.native.process) !== "dead") return false;
+  options.assertCurrent?.();
+  return await ledger.recordNativeConsumed(sessionId, {
+    ...state.native, canonicalUuid: state.native.inputUuid,
+    entryId: state.entry.id, contentDigest: state.entry.contentDigest, turnId: state.entry.id,
+  }, options.assertCurrent) !== "refused";
+}
+
 const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
 
 /** One durable writer around a long-lived Claude stream-json process. */
@@ -915,6 +951,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   readonly supportsSteer = false;
   private readonly nativeAdmission: boolean;
   get supportsQueuedSend(): boolean { return this.nativeAdmission && !this.nativeUncertain; }
+  get resumeDeliveryUnresolved(): boolean { return this.activeTurnId === null && this.nativeUncertain && !this.nativeIdleSafe(); }
   get usesNativeInputIdentity(): boolean { return this.nativeWriter !== null; }
   readonly coalescesQueuedInput = true;
   // Claude Code answers an interrupt during a tool call by rejecting that tool
@@ -1322,9 +1359,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     let initialDeliveries: ClaudeDeliveryState[];
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };
     try {
-      initialDeliveries = options.deliveryLedger!.loadDurable
+      const loadDeliveries = async () => options.deliveryLedger!.loadDurable
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
+      initialDeliveries = await loadDeliveries();
+      if (resume && await recoverStalledClaudeInput(sessionId, initialDeliveries, options)) {
+        initialDeliveries = await loadDeliveries();
+      }
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
         cwd: options.cwd,

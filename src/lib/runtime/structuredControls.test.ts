@@ -11,6 +11,7 @@ import { createManagedCopilotAccount } from "@/lib/accounts/copilot";
 import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import { procBackend } from "@/lib/proc";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -61,6 +62,7 @@ afterAll(() => {
 function structuredConversation(
   options: {
     engine?: "claude" | "codex" | "copilot";
+    sessionId?: string;
     accountId?: string;
     parentConversationId?: `conversation_${string}`;
     registry?: AgentRegistry;
@@ -74,7 +76,7 @@ function structuredConversation(
   } = {},
 ): { registry: AgentRegistry; path: string; conversationId: string } {
   const engine = options.engine ?? "codex";
-  const id = crypto.randomUUID();
+  const id = options.sessionId ?? crypto.randomUUID();
   const pathname = path.join(sandbox, `${id}.jsonl`);
   if (engine === "codex") {
     fs.writeFileSync(pathname, JSON.stringify({ type: "session_meta", payload: { id } }) + "\n", { mode: 0o600 });
@@ -672,6 +674,48 @@ test("stale-live Codex resume recovers the production conversation identity", as
     },
   });
 });
+
+test.each(["expired", "young", "answered", "successor"] as const)(
+  "structured resume uses recovery only for the current expired Claude request (%s)", async control => {
+    const fixture = structuredConversation({ engine: "claude", sessionId: `fixture-resume-${control}` });
+    const id = fixture.conversationId as `conversation_${string}`;
+    const generation = fixture.registry.conversation(id)!.generations.at(-1)!;
+    const key = { engine: "claude" as const, sessionId: generation.id };
+    const entry = fixture.registry.snapshot().entries[`claude:${generation.id}`]!;
+    const at = Date.parse("2026-11-25T07:00:00.000Z");
+    const now = at + DEFAULT_STALL_AFTER_MS - (control === "young" ? 1 : 0);
+    const born = at + (control === "successor" ? 1_000 : -1_000);
+    fixture.registry.setStructuredHostClaimed(key, { ...entry.structuredHost!,
+      process: { pid: process.pid, startIdentity: `fixture:${born / 1000}:0` },
+    }, "live", entry.claimOwner!, entry.claimEpoch, true);
+    const records: object[] = [{ type: "api-request", id: "fixture-api-request", timestamp: new Date(at).toISOString() }];
+    if (control === "answered") records.push({ type: "assistant", timestamp: new Date(at + 1).toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text: "Fixture response." }] } });
+    fs.writeFileSync(fixture.path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    const recoveries: unknown[] = [];
+    let publications = 0;
+    let kicks = 0;
+    const result = await dispatchStructuredControl({
+      path: fixture.path, conversationId: id, operationId: "fixture-resume-command", action: "resume",
+    }, {
+      registry: fixture.registry, enabled: () => true, hostProcessAlive: () => true,
+      now: () => now, onResumed: () => {}, kick: () => { kicks++; },
+      republish: async () => { publications++; return true; },
+      recover: async request => {
+        recoveries.push(request);
+        return { target: null, path: fixture.path, conversationId: id, spawned: true };
+      },
+    });
+    const expired = control === "expired";
+    expect(result).toMatchObject({ status: 200, body: { target: id, outcome: "resumed", spawned: expired } });
+    expect(kicks).toBe(expired ? 1 : 0);
+    expect(publications).toBe(expired ? 0 : 1);
+    expect(recoveries).toEqual(expired ? [{
+      path: fixture.path, conversationId: id, operationId: "fixture-resume-command",
+      stalledClaudeRequest: { id: "fixture-api-request", at, claimEpoch: entry.claimEpoch, transcriptIdentity: expect.any(String) },
+    }] : []);
+  },
+);
 
 test("stale-live Claude resume recovers after a PID start-identity mismatch", async () => {
   const fixture = structuredConversation({ engine: "claude" });
