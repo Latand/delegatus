@@ -24,14 +24,14 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { resolveOwnerOutboundContext } from "./ownerOutboundContext";
 import { capacityWaiters, olderCapacityWaiter, enterRelayHold, leaveRelayHold, releasingRelayHolds, type RelayHoldCause } from "./hold";
 import { relayRequestDeadline, remainingMs } from "./deadline";
-import { ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayHandoffOutcome, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
+import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
 import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
-import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
+import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
 import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayRequest } from "./protocol";
@@ -53,6 +53,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -61,6 +62,7 @@ import {
   guestAnswerSchema,
   replyAnswerSchema,
   roundSchema,
+  type ExternalRelayAnswer,
   type ExternalRelayDecision,
   handoffAnswerSchema,
   INVALID_REQUESTER_DETAIL,
@@ -251,6 +253,7 @@ export async function runClaimedRequest(
 ): Promise<ExternalRelayCompletion | null> {
   const serviceDeadline = relayRequestDeadline(raw);
   const recovery = runtime?.ownerRecovery;
+  const priorHandoffStatus = ownerFailureHandoffStatus(recovery?.ownerTurn);
   // Recovery has a fresh local admission window, but never reopens the service request.
   const deadline = recovery ? relayRequestDeadline(null) : serviceDeadline;
   const claimId = raw && typeof raw === "object" ? (raw as Record<string, unknown>).request_id : null;
@@ -390,6 +393,12 @@ export async function runClaimedRequest(
   let rounds = 0;
   let ownerTools: ReturnType<typeof openOwnerServiceTools> | null = null;
   let localOwnerConversationId: string | null = null;
+  let ownerFailureBinding: RunRecord | undefined;
+  const failureHandoffStatus = () => {
+    if (!ownerFailureBinding || owner?.entry?.tier !== "owner") return undefined;
+    const evidence = ownerHandoffEvidence({ ...ownerFailureBinding, conversationId: localOwnerConversationId ?? ownerFailureBinding.conversationId });
+    return evidence ? evidence.handoffOutcome?.status ?? priorHandoffStatus : undefined;
+  };
   let loop: ReturnType<typeof createToolLoop> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let transport: RelayLeaseTransport | InlineRelayLeaseTransport | null = null;
@@ -426,7 +435,7 @@ export async function runClaimedRequest(
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
-    const actionAnswer = request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
+    const actionAnswer = !ownerStatusReply && request && actionOutcomeAnswer(request, loop?.results ?? ownerTools?.loop.results ?? []);
     if (actionAnswer) {
       stagedAttachments = [];
       body = { lease_id: leaseId, outcome: "answered", answer: actionAnswer, duration_ms: Date.now() - deadline.receivedAt };
@@ -453,12 +462,14 @@ export async function runClaimedRequest(
         recordDiagnostic(cause);
         failureReply = true;
         await changeRunAsync(requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic: cause } }), ownerRelayStoreDeadline());
-        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials);
+        const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials, priorHandoffStatus);
         if (answer) { body = { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt }; failureNotice = true; }
       }
       if (request?.delivery === "guest" && body.outcome === "answered") {
         const answer = checkedAnswer(body.answer, request, { handoff: false, ignore: false });
-        body = answer && answer.action !== "handoff" ? { ...body, answer } : failed(leaseId, "invalid_answer");
+        const { service } = body.answer;
+        body = answer && answer.action !== "handoff"
+          ? { ...body, answer: { ...answer, ...(service ? { service } : {}) } } : failed(leaseId, "invalid_answer");
       }
       // Persist the local decision before any delivery wait: a restart must
       // leave the generated answer and early declines inspectable.
@@ -701,9 +712,14 @@ export async function runClaimedRequest(
     }
     console.info("External relay owner execution cap reached", { request: requestId.slice(0, 8), elapsed_ms: Date.now() - deadline.receivedAt });
     callAbort.abort();
+    stagedAttachments = [];
     failureNotice = true;
+    const language = owner!.serviceLanguage;
+    const service: ExternalRelayAnswer["service"] = language === undefined ? undefined : { code: "no_answer", language };
     ownerStatusReply = { lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - startedAt,
-      answer: { action: "reply", text: ownerRequestTimeoutText(caps!.plainMax), reply_to: owner!.messageId,
+      answer: { action: "reply", text: ownerRequestTimeoutText(caps!.plainMax, language),
+        reply_to: request?.delivery === "guest" ? null : owner!.messageId,
+        ...(service ? { service } : {}),
         ...(caps!.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } };
     return await finish(ownerStatusReply);
   };
@@ -952,6 +968,11 @@ export async function runClaimedRequest(
         ? ownerRelayStatusReplyAuthorized(relay.id, target.id, requestId, ownerStatusReply, caps!.plainMax)
         : (failureReply ? ownerRelayFailureReplyAuthorized : ownerRelayAuthorized)(relay.id, target.id, requestId);
     };
+    const bindServiceLanguage = (instruction: OwnerInstruction) => {
+      if (instruction.entry?.tier !== "owner") return;
+      instruction.serviceLanguage = recovery ? recovery.ownerTurn?.context?.serviceLanguage : relayServiceLanguage(relay, request);
+    };
+    if (owner && !prototype) bindServiceLanguage(owner);
     if (!intentOwner) bindOwnerReply();
     if (owner && recovery?.ownerTurn?.context) {
       const { localContext, bridgeReport, forward } = recovery.ownerTurn.context;
@@ -1012,6 +1033,8 @@ export async function runClaimedRequest(
     const ownerTurn = (instruction: OwnerInstruction): NonNullable<RunRecord["ownerTurn"]> => ({
       clientAttemptId: `relay-owner-${requestId}${recovery ? "-retry" : ""}`,
       ...(recovery ? { restartRetries: 1 as const } : {}),
+      ...(!handoffOnly && instruction.entry?.tier === "owner" && priorHandoffStatus === "uncertain"
+        ? { priorHandoffUncertain: true as const } : {}),
       ...(handoffOnly ? { seatHandoff: true as const } : {}),
       ...(handoffOnly && request.delivery === "guest" ? {
         guestHandoffAttempted: recovery ? recovery.ownerTurn?.guestHandoffAttempted : false,
@@ -1193,6 +1216,7 @@ export async function runClaimedRequest(
       if (releaseRequested || Date.now() >= admissionCutoff()) return await finish(declined(leaseId, "busy"));
       handoffOnly = (ownerIntent === "explicit" || ownerIntent === "accepted") && canRouteOwner();
       if (guestOwner && handoffOnly) {
+        bindServiceLanguage(guestOwner);
         record.ownerTurn = ownerTurn(guestOwner);
         await changeRunAsync(requestId, current => ({ ...current, ownerTurn: record.ownerTurn }), ownerRelayStoreDeadline());
         if (leaseUnavailable || callAbort.signal.aborted) return null;
@@ -1399,13 +1423,14 @@ export async function runClaimedRequest(
             turn = preparedOwner;
           }
           const continuing = !!conversation?.conversationId;
+          if (owner && !prototype) ownerFailureBinding = record;
           return prototype ? runPrototypeAnswer(prototype, owner!.messageId, () => {
             if (leaseUnavailable || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked");
           }, { telegramUserId: relay.owner.namespace === "telegram" ? relay.owner.id : undefined }) : owner ? runOwnerAgent({
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            handoffOutcome: () => owner?.entry?.tier === "owner" ? ownerRelayHandoffOutcome(relay.id, target.id, requestId)?.status : undefined,
+            priorHandoffStatus,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
@@ -1610,6 +1635,7 @@ export async function runClaimedRequest(
       if (pendingBeat) await pendingBeat;
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
+      const service = authoredRelayServiceStatus(result.answer);
       const guest = request.delivery === "guest";
       if (guest && result.status === "done")
         result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
@@ -1642,7 +1668,10 @@ export async function runClaimedRequest(
           transport?.progress(newestProgress);
         }
       }
-      if (!decision || !("kind" in decision)) { completion = decision; break; }
+      if (!decision || !("kind" in decision)) {
+        completion = decision?.action === "reply" && service ? { ...decision, service } : decision;
+        break;
+      }
       const tools = loop!.runCalls(decision.calls, rounds);
       if (executionExpired && await Promise.race([tools, executionExpired]) === "expired") return await finishOwnerTimeout(started);
       await tools;
@@ -1669,7 +1698,7 @@ export async function runClaimedRequest(
           duration_ms: Date.now() - started,
         }
       : owner && diagnostic && failureNotice
-      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials)!, duration_ms: Date.now() - started }
+      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials, failureHandoffStatus())!, duration_ms: Date.now() - started }
       : failed(
           leaseId,
           result?.status === "violation"
@@ -1717,7 +1746,7 @@ export async function runClaimedRequest(
       // Durable custody keeps the reason and its reply even if host control
       // never confirms. Awaited before the stop: its synchronous cutoff write
       // must not contend with this write's file lock.
-      const kept = request ? ownerFailureCustody(request, owner, diagnostic, deadline.at, ownerCredentials) : { diagnostic };
+      const kept = request ? ownerFailureCustody(request, owner, diagnostic, deadline.at, ownerCredentials, failureHandoffStatus()) : { diagnostic };
       try { await changeRunAsync(requestId, current => current.ownerTurn && !current.ownerTurn.diagnostic
         ? { ...current, ownerTurn: { ...current.ownerTurn, ...kept } } : current, ownerRelayStoreDeadline()); }
       catch { console.error("Owner relay diagnostic persistence unavailable; the stop cutoff retries it"); }
@@ -1741,7 +1770,7 @@ export async function runClaimedRequest(
       if (allowOwnerReply?.()) {
         failureNotice = true;
         return await finish({ lease_id: leaseId, outcome: "answered",
-          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials)!, duration_ms: Date.now() - deadline.receivedAt });
+          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials, failureHandoffStatus())!, duration_ms: Date.now() - deadline.receivedAt });
       }
     }
     return await finish(failed(leaseId, "agent_error"));

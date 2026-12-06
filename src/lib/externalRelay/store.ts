@@ -133,6 +133,8 @@ export type RunRecord = {
     /** A guest handoff records admission before dispatch. Older turns have no negative proof. */
     guestHandoffAttempted?: boolean;
     handoffOutcome?: { status: "accepted" | "refused" | "uncertain"; project: string | null; code: string | null };
+    /** Prior ordinary attempt's uncertainty, retained for reply generation. */
+    priorHandoffUncertain?: true;
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
@@ -156,7 +158,7 @@ export type RunRecord = {
     released?: OwnerStopRelease;
     /** The scrubbed failure reply and the request deadline it may be sent before,
      * so recovery after a restart can still answer the requester. */
-    failureReply?: { answer: ExternalRelayAnswer; until: string } };
+    failureReply?: { answer: ExternalRelayAnswer; until: string; handoffUncertain?: true } };
   requestId: string;
   leaseId: string;
   relayId: string;
