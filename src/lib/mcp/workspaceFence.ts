@@ -452,7 +452,7 @@ export function withWorkspaceMcpFence(
               return projected ? [{ ...row, ...projected, alsoIn: undefined, duplicateCount: undefined }] : [];
             });
           return { ...result, projectScope: scope?.resolved && answerProject(scope.resolved) ? scope : undefined,
-            stats: undefined, interpretedAs: undefined, items, total: items.length, strongTotal: undefined, nextCursor: null };
+            stats: undefined, interpretedAs: undefined, items, total: items.length, strongTotal: items.length ? undefined : 0, nextCursor: null };
         }
         const answer = result.ok ? projectAnswer(result) : result;
         return answer === undefined ? refuse("response-project") : answer as typeof result;
