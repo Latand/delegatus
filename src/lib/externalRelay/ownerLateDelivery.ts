@@ -7,7 +7,7 @@ import type { RelayAnswerDelivery } from "./answers";
 import { relayRequestInFlight } from "./activity";
 import { readAnswerRecord, recordLateAnswerExpired } from "./answers";
 import { ownerBindingRefusal, ownerTierFor } from "./profile";
-import { ownerFailureAnswer } from "./ownerRun";
+import { ownerFailureAnswer, ownerFailureHandoffStatus } from "./ownerRun";
 import { isDeepStrictEqual } from "node:util";
 import { answerCapabilities } from "./answerV2";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
@@ -141,7 +141,8 @@ export async function deliverOwnerLateAnswer(relay: PairedRelay, requestId: stri
         if (!request.success || !owner || pending.body.outcome !== "answered") return row;
         const answer = isOwnerRequestTimeoutReply(pending.body, answerCapabilities(request.data, "").plainMax)
           ? pending.body.answer : ownerFailureAnswer(request.data, owner,
-            row.ownerTurn.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay.credential]);
+            row.ownerTurn.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay.credential],
+            ownerFailureHandoffStatus(row.ownerTurn));
         if (!answer) return row;
         const clean: LateAnswer = { body: { ...pending.body, answer }, files: [] };
         const payloads = payloadsFor(clean, relay.id, requestId, row.ownerTurn.delivery);

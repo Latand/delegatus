@@ -3,7 +3,7 @@ import { ownerTierFor } from "./profile";
 import { removeOwnerRunDirectory } from "./runDirectory";
 import { ownerTurnDiagnostic } from "./diagnostic";
 import { deliverOwnerLateAnswer, expireOwnerLateAnswer, ownerLateAnswerTerminal, ownerLateAnswerUndeliverable, ownerRecoveryRequest } from "./ownerLateDelivery";
-import { ownerFailureAnswer, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
+import { ownerFailureAnswer, ownerFailureHandoffStatus, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
 import { effectiveOwnerRunTier, ownerRelayFailureReplyAuthorized, ownerRunIsRequester } from "./ownerAuthority";
 import { changeRun, changeRunAsync, OWNER_RELEASED_CUSTODY_RETENTION_MS, ownerStopPending } from "./store";
 import { sweepConversationsAsync } from "./conversations";
@@ -267,7 +267,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
       const owner = held.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request);
       const diagnostic = { ...ownerTurnDiagnostic("exception", held.ownerTurn.continuation?.failureReason ?? "The owner retry was interrupted by another install restart. Resend the request.", [recoveryRelay.credential], held.ownerTurn.continuation?.primaryFailure),
         ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const } : {}) };
-      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential]);
+      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential], ownerFailureHandoffStatus(held.ownerTurn));
       if (answer) {
         changeRun(run.requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic,
           lateAnswer: { body: { lease_id: run.leaseId, outcome: "answered", answer, duration_ms: Math.max(0, Date.now() - Date.parse(run.startedAt)) }, files: [] } } }));
@@ -287,7 +287,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     const request = relay && saved && recoveryRequest ? requestSchema.parse(recoveryRequest) : null;
     const failureOwner = request && (held.ownerTurn?.context ?? ownerTierFor({ ownerTier: true }, request));
     const failureAnswer = request && failureOwner && saved
-      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay!.credential])
+      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"),
+        [relay!.credential], ownerFailureHandoffStatus(held.ownerTurn))
       : null;
     if (relay && saved && failureAnswer && canRecoverAsOwner && Date.now() >= Date.parse(saved.until)
       && ownerRelayFailureReplyAuthorized(run.relayId, run.targetId, run.requestId)) {

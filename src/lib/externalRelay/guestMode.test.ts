@@ -81,7 +81,7 @@ function paired(origin: string, ownerTier = true): PairedRelay {
 const missingOutcome = "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
 const missingReceipt = "The handoff attempt ended without a receipt from Delegatus.";
 const serviceCases: { id: string; guest: boolean; locale: string; code?: RelayServiceStatus["code"]; text: string;
-  attempted?: boolean; uncertain?: boolean; silent?: boolean }[] = [
+  attempted?: boolean; uncertain?: boolean; silent?: boolean; failed?: boolean }[] = [
   { id: "missing_receipt", guest: true, locale: "uk", attempted: true, code: "handoff_no_receipt", text: "Спроба передачі завершилася без квитанції від Delegatus." },
   { id: "detected_fallback", guest: true, locale: "detected", attempted: true, code: "handoff_no_receipt", text: missingReceipt },
   { id: "uncertain", guest: true, locale: "missing", attempted: true, uncertain: true, code: "handoff_uncertain", text: "Delivery to the project seat could not be confirmed." },
@@ -89,7 +89,9 @@ const serviceCases: { id: string; guest: boolean; locale: string; code?: RelaySe
   { id: "owner_uncertain", guest: false, locale: "uk", uncertain: true, silent: true, code: "handoff_uncertain",
     text: "Не вдалося підтвердити доставку запиту оркестратору." },
   { id: "missing_outcome", guest: false, locale: "unsupported", silent: true, code: "missing_outcome", text: missingOutcome },
-  { id: "failed_run", guest: false, locale: "uk", code: "no_answer", text: "Не вдалося завершити запит. Спробуйте ще раз." },
+  { id: "failed_run", guest: false, locale: "uk", failed: true, code: "no_answer", text: "Не вдалося завершити запит. Спробуйте ще раз." },
+  { id: "failed_run_after_uncertain_handoff", guest: false, locale: "uk", failed: true, uncertain: true, code: "handoff_uncertain",
+    text: "Не вдалося підтвердити доставку запиту оркестратору." },
   { id: "clarification", guest: true, locale: "uk", text: "Which project should receive this request?" },
   { id: "same_text", guest: false, locale: "uk", text: "Спроба передачі завершилася без квитанції від Delegatus." },
   { id: "legacy_claim", guest: true, locale: "uk", attempted: true, text: missingReceipt },
@@ -116,8 +118,12 @@ for (const scenario of serviceCases) test(`owner service status on ${scenario.id
       JSON.stringify({ schemaVersion: 1, locale: { value: "fr", source: "chosen", changedAt: at } }));
   }
   const sent: unknown[] = [];
+  const retainedFailures: (ExternalRelayAnswer | undefined)[] = [];
   const server = await startTestRelay((req, body) => {
-    if (req.url?.endsWith("/complete")) sent.push(body);
+    if (req.url?.endsWith("/complete")) {
+      sent.push(body);
+      if (scenario.failed) retainedFailures.push(readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.failureReply?.answer);
+    }
     return { body: { status: "ok" } };
   });
   const relay = paired(server.origin);
@@ -140,10 +146,10 @@ for (const scenario of serviceCases) test(`owner service status on ${scenario.id
           return { status: 202, body: { conversationId } };
         },
         observe: async () => {
-          if (scenario.id === "failed_run") return { state: "failed", failure: { kind: "host-died", detail: "Fixture observation failed" } };
           if (scenario.attempted) expect(await markGuestOwnerHandoffAttempt(conversationId)).toBe(true);
           if (scenario.uncertain) expect(await recordOwnerRelayHandoffOutcome(conversationId,
             { status: "uncertain", project: null, code: null })).toBe(true);
+          if (scenario.failed) return { state: "failed", failure: { kind: "host-died", detail: "Fixture observation failed" } };
           return { state: "ended", finalText: scenario.silent ? null : relayReply(scenario.text) };
         },
         stop: async () => {}, pollMs: 1,
@@ -151,6 +157,7 @@ for (const scenario of serviceCases) test(`owner service status on ${scenario.id
     });
     expect(completion).toMatchObject({ outcome: "answered", answer });
     expect(sent).toEqual([completion]);
+    if (scenario.failed) expect(retainedFailures).toEqual([answer]);
     const restored = readAnswerRecord(relay.id, request.target_id, request.request_id);
     expect(restored?.answer).toEqual(answer);
     if (!service && completion?.outcome === "answered") expect(completion.answer).not.toHaveProperty("service");

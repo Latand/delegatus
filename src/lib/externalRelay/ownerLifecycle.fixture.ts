@@ -4,9 +4,11 @@ import fs from "node:fs";
 import { runClaimedRequest, relayRequestInFlight } from "./runner";
 import { sweepExternalRelayOrphans } from "./poller";
 import { readRelayStore, readRunLedger } from "./store";
+import { recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { accountManager } from "@/lib/accounts/manager";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 
-const { relay, request, phase, epoch, clockFile, observedAt, finalText = relayReply("Restart answer"), controlFile, leaseWorker = false } =
+const { relay, request, phase, epoch, clockFile, observedAt, changeLocaleAtTimeout, finalText = relayReply("Restart answer"), controlFile, leaseWorker = false } =
   JSON.parse(fs.readFileSync(process.argv[2]!, "utf8"));
 let now = epoch;
 Date.now = () => clockFile ? Number(fs.readFileSync(clockFile, "utf8")) : now;
@@ -22,6 +24,19 @@ const ports = {
   },
   observe: async () => {
     console.log("fixture-observing");
+    if (phase === "complete-timeout") {
+      if (++observations === 1) {
+        if (changeLocaleAtTimeout && updateOperatorSettings({ locale: "en", source: "chosen" })?.locale?.value !== "en")
+          throw new Error("fixture locale change failed");
+        fs.writeFileSync(clockFile, String(observedAt));
+      }
+      return { state: "running" as const };
+    }
+    if (phase === "fail-handoff") {
+      if (!await recordOwnerRelayHandoffOutcome("conversation_restart_fixture", { status: "uncertain", project: null, code: null }))
+        throw new Error("fixture handoff receipt was refused");
+      return { state: "failed" as const, failure: { kind: "host-died" as const, detail: "Fixture observation failed" } };
+    }
     if (cap) {
       if (++observations === 1) {
         now += 3100; // Admit the queued progress change without a wall-clock wait.
@@ -39,12 +54,18 @@ const ports = {
     if (observedAt !== undefined) await fs.promises.writeFile(clockFile, String(observedAt));
     return { state: "ended" as const, finalText };
   },
-  stop: async (_id: string, action: string) => { console.log(`fixture-stop:${action}`); },
+  stop: async (_id: string, action: string) => {
+    console.log(`fixture-stop:${action}`);
+    if (phase === "fail-handoff") {
+      await fetch(new URL("/fixture-stop", relay.origin), { method: "POST" });
+      await new Promise<void>(() => {});
+    }
+  },
   pollMs: 10,
 };
 const keepAlive = setInterval(() => {}, 1000);
 try {
-if (phase === "start" || phase === "complete-now" || cap) {
+if (["start", "complete-now", "complete-timeout", "fail-handoff"].includes(phase) || cap) {
   const result = await runClaimedRequest(relay, request, undefined, { leaseWorker, ownerPorts: ports });
   console.log(`fixture-result:${JSON.stringify(result)}`);
 }

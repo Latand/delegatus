@@ -156,7 +156,7 @@ export type RunRecord = {
     released?: OwnerStopRelease;
     /** The scrubbed failure reply and the request deadline it may be sent before,
      * so recovery after a restart can still answer the requester. */
-    failureReply?: { answer: ExternalRelayAnswer; until: string } };
+    failureReply?: { answer: ExternalRelayAnswer; until: string; handoffUncertain?: true } };
   requestId: string;
   leaseId: string;
   relayId: string;

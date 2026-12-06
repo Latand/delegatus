@@ -503,7 +503,12 @@ function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boo
   return ukrainian ? "Не вдалося доставити продовження. Подробиці є в панелі чатів реле." : "Conversation continuation delivery failed. See the relay chats panel for details.";
 }
 
-export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, credentials: readonly string[] = []): ExternalRelayAnswer | null {
+export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic,
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): ExternalRelayAnswer | null {
+  if (handoffStatus === "uncertain") {
+    const handoff = unconfirmedHandoffAnswer(request, owner, handoffStatus);
+    if (handoff) return handoff;
+  }
   const ukrainian = (owner.serviceLanguage ?? (/[а-яіїєґ]/iu.test(owner.text) ? "uk" : "en")) === "uk";
   // Diagnostics stay in durable custody and the journal. They may contain
   // internal exception names and are never suitable as chat copy.
@@ -543,10 +548,17 @@ export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerIn
  * request admits one, the scrubbed reply that recovery after a restart may
  * still send before the request deadline. */
 export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, deadlineAt: number,
-  credentials: readonly string[] = []): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
   let answer: ExternalRelayAnswer | null = null;
-  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials); } catch { /* The diagnostic alone stays readable. */ }
-  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString() } } : {}) };
+  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials, handoffStatus); } catch { /* The diagnostic alone stays readable. */ }
+  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString(),
+    ...(handoffStatus === "uncertain" ? { handoffUncertain: true as const } : {}) } } : {}) };
+}
+
+/** Recovery can retain wording from the previous attempt without using its
+ * receipt to grant authority on the current attempt. */
+export function ownerFailureHandoffStatus(turn: RunRecord["ownerTurn"]): HandoffStatus | undefined {
+  return turn?.handoffOutcome?.status ?? (turn?.failureReply?.handoffUncertain ? "uncertain" : undefined);
 }
 
 export interface OwnerRunPorts {
@@ -1342,7 +1354,9 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     diagnostic = value;
     if (!journaled) console.error("Owner relay turn failed", JSON.stringify({ requestId: input.request.request_id, conversationId: turn.conversationId ?? null, diagnostic }));
     input.onDiagnostic?.(diagnostic);
-    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials);
+    const evidence = custody && input.owner.entry?.tier === "owner" ? ownerHandoffEvidence(custody) : undefined;
+    const handoffStatus = evidence ? evidence.handoffOutcome?.status ?? input.priorHandoffStatus : undefined;
+    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials, handoffStatus);
     if (custody?.ownerTurn && !custody.ownerTurn.diagnostic) custody = { ...custody, ownerTurn: { ...custody.ownerTurn, ...failureCustody } };
   };
   const diagnose = (source: OwnerTurnDiagnostic["source"], reason: unknown, details: Partial<Omit<OwnerTurnDiagnostic, "source" | "message">> = {}) =>
