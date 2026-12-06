@@ -365,9 +365,9 @@ export interface DurableQuotaObservation {
   /** Null with no confirmed authentication check. */
   authenticated: boolean | null;
   authCheckedAt: string | null;
-  /** A confirmed Codex sign-out, including one carried with fallback quota.
-      Older failed probes could write a false value without checking auth. */
-  confirmedSignOut?: true;
+  /** For negative Codex auth, false preserves an ambiguous legacy result.
+      An absent marker means the row predates explicit auth provenance. */
+  confirmedSignOut?: boolean;
   limits: EngineLimits | null;
   provenance: LimitsProvenance;
   observedAt: string;

@@ -5,6 +5,8 @@ import path from "node:path";
 
 import type { CodexAccount } from "./codex";
 import type { CodexQuotaProbe } from "./codexRuntime";
+import type { QuotaProbePort } from "./migration/quotaController";
+import type { QuotaObservation } from "./migration/quotaPolicy";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-quota-fallback-"));
 const previousState = process.env.LLV_STATE_DIR;
@@ -57,7 +59,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
   const read = () => {
     const reader = open();
     try {
-      const rows = reader.quotaObservations("codex");
+      const rows = reader.quotaObservations("codex").filter(row => row.accountId === account.id);
       expect(reader.readOnlySnapshot().quotaObservations.codex[account.id]).toEqual(rows[0]);
       return rows;
     } finally { reader.close(); }
@@ -117,11 +119,31 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
 
     const confirmedAt = now + 1_000;
     now = confirmedAt;
-    probeQuota.mockResolvedValueOnce(liveAnswer(true));
+    const exhausted = liveAnswer(true);
+    exhausted.rateLimits.primary!.usedPercent = 100;
+    exhausted.rateLimits.credits = { hasCredits: false, balance: "0", unlimited: false };
+    probeQuota.mockResolvedValueOnce(exhausted);
     await refreshQuota();
-    expect(read()[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(confirmedAt) });
+    const [liveHold] = read();
+    expect(liveHold).toMatchObject({
+      authenticated: true, authCheckedAt: iso(confirmedAt), observedAt: iso(confirmedAt),
+      limits: { session: { usedPercent: 100 }, credits: { balance: "0" } },
+      provenance: { source: "live" },
+    });
+    expect(select([liveHold!])).toEqual({ kind: "exhausted", resetsAt: confirmedAt / 1_000 + 3600 });
+    expect(() => voice([liveHold!])).toThrow("CODEX_LIMIT_REACHED");
 
-    capturedAt = now + 1_000;
+    now += 1_000;
+    const olderFallback = await refreshQuota();
+    if (refresh === "manual") expect(olderFallback).toMatchObject({
+      kind: "refreshed", probed: { authenticated: null, observedAt: capturedAt },
+    });
+    const held = read();
+    expect(held).toEqual([liveHold]);
+    expect(select(held)).toEqual({ kind: "exhausted", resetsAt: confirmedAt / 1_000 + 3600 });
+    expect(() => voice(held)).toThrow("CODEX_LIMIT_REACHED");
+
+    capturedAt = now;
     writeTranscript(capturedAt);
     for (const delay of [2_000, 4_000, 300_001]) {
       now = confirmedAt + delay;
@@ -169,9 +191,10 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     await refreshQuota();
     const signedOut = read()[0]!;
     expect(signedOut).toMatchObject({
-      authenticated: false, authCheckedAt: iso(signedOutAt), observedAt: iso(capturedAt),
+      authenticated: false, authCheckedAt: iso(signedOutAt), confirmedSignOut: true, observedAt: iso(capturedAt),
       provenance: { source: "transcript", reason: "transcript-fallback" },
     });
+    expect(accountProjection(signedOut, true, now).auth).toMatchObject({ state: "signed_out", checkedAt: iso(signedOutAt) });
     expect(select([signedOut])).toEqual(unavailable);
     expect(() => voice([signedOut])).toThrow("NO_CODEX_ACCOUNT");
 
@@ -189,12 +212,105 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
 
     // Recreate the old fallback record through the durable writer.
     const { confirmedSignOut: _confirmedSignOut, ...legacy } = signedOut;
-    registry.recordQuotaObservation({ ...legacy, observedAt: iso(now), authCheckedAt: iso(now) });
+    const oldFallback = { ...legacy, observedAt: iso(now), authCheckedAt: iso(now) };
+    registry.recordQuotaObservation({ ...oldFallback, limits: { ...legacy.limits!, capturedAt: 8.64e12 + 1 } });
+    expect(read()[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(now) });
+    registry.recordQuotaObservation(oldFallback);
     const legacyRows = read();
-    expect(legacyRows[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(now),
+    expect(legacyRows[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(capturedAt),
       limits: signedOut.limits, provenance: signedOut.provenance });
+    expect(accountProjection(legacyRows[0], true, now).limits.checkedAt).toBe(iso(capturedAt));
     expect(select(legacyRows)).toEqual(available);
     expect(voice(legacyRows)).toEqual(account);
+
+    const newerCapture = now - 1_000;
+    expect(newerCapture).toBeGreaterThan(capturedAt);
+    writeTranscript(newerCapture);
+    await refreshQuota();
+    expect(read()[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(newerCapture),
+      limits: { capturedAt: newerCapture / 1_000 }, provenance: { source: "transcript", reason: "transcript-fallback" } });
+
+    const ambiguousAt = now;
+    registry.recordQuotaObservation({
+      ...legacy, observedAt: iso(ambiguousAt), authCheckedAt: iso(ambiguousAt),
+      provenance: { source: "cache", reason: "quota-probe-failed", staleSince: iso(ambiguousAt) },
+    });
+    const ambiguousRows = read();
+    expect(ambiguousRows[0]).not.toHaveProperty("confirmedSignOut");
+    expect(accountProjection(ambiguousRows[0], true, now).auth).toMatchObject({ state: "error", checkedAt: iso(ambiguousAt) });
+    expect(select(ambiguousRows)).toEqual(unavailable);
+    expect(() => voice(ambiguousRows)).toThrow("NO_CODEX_ACCOUNT");
+
+    capturedAt = now + 1_000;
+    writeTranscript(capturedAt);
+    now += 2_000;
+    await refreshQuota();
+    const carriedAmbiguous = read();
+    expect(carriedAmbiguous[0]).toMatchObject({
+      authenticated: false, authCheckedAt: iso(ambiguousAt), confirmedSignOut: false, observedAt: iso(capturedAt),
+      provenance: { source: "transcript", reason: "transcript-fallback" },
+    });
+    expect(accountProjection(carriedAmbiguous[0], true, now).auth).toMatchObject({ state: "error", checkedAt: iso(ambiguousAt) });
+    expect(select(carriedAmbiguous)).toEqual(unavailable);
+    expect(() => voice(carriedAmbiguous)).toThrow("NO_CODEX_ACCOUNT");
+    expect(accountProjection(carriedAmbiguous[0], true, ambiguousAt + 300_001).auth.state).toBe("unknown");
+
+    // Let a completed sign-in wait to commit while the other refresh writes
+    // newer transcript quota carrying the previous sign-out.
+    now += 1_000;
+    probeQuota.mockResolvedValueOnce(liveAnswer(false));
+    await refreshQuota();
+    const raceSignOutAt = now;
+    const raceAuthAt = now + 1_000;
+    now = raceAuthAt;
+    const authRead = Promise.withResolvers<QuotaObservation>();
+    const finish = Promise.withResolvers<void>();
+    const peerHome = path.join(directory, "peer");
+    const peer = { ...account, id: "account-peer", home: peerHome, sessionsDir: path.join(peerHome, "sessions"), authPresent: false };
+    const delayedProbe: QuotaProbePort = {
+      ...probe,
+      list: () => refresh === "periodic" ? [account, peer] : [account],
+      async probe(engine, candidate, at, options) {
+        if (candidate.id === peer.id) {
+          await finish.promise;
+          return liveQuotaProbe.probe(engine, candidate, at, options);
+        }
+        const result = await liveQuotaProbe.probe(engine, candidate, at, options);
+        authRead.resolve(result);
+        if (refresh === "manual") await finish.promise;
+        return result;
+      },
+    };
+    probeQuota.mockResolvedValueOnce(liveAnswer(true));
+    const earlier = refresh === "periodic"
+      ? new QuotaController(registry, delayedProbe, "fixture-sweep", () => now).tick("codex")
+      : refreshAccountLimits("codex", account.id, { registry, probe: delayedProbe, now });
+    try {
+      const completed = await Promise.race([authRead.promise, earlier.then(() => {
+        throw new Error("refresh settled before observing auth");
+      })]);
+      expect(completed).toMatchObject({ authenticated: true, authCheckedAt: raceAuthAt, observedAt: raceAuthAt });
+      capturedAt = raceAuthAt + 1_000;
+      writeTranscript(capturedAt);
+      now = capturedAt + 1_000;
+      if (refresh === "periodic") await refreshAccountLimits("codex", account.id, { registry, probe, now });
+      else await controller.tick("codex");
+      const during = read();
+      expect(during[0]).toMatchObject({ authenticated: false, confirmedSignOut: true, authCheckedAt: iso(raceSignOutAt),
+        observedAt: iso(capturedAt), provenance: { source: "transcript", reason: "transcript-fallback" } });
+      expect(select(during)).toEqual(unavailable);
+      expect(() => voice(during)).toThrow("NO_CODEX_ACCOUNT");
+    } finally {
+      finish.resolve();
+      await earlier;
+    }
+    const restored = read();
+    expect(restored[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(raceAuthAt), observedAt: iso(capturedAt),
+      limits: { capturedAt: capturedAt / 1_000, session: { usedPercent: 31 }, weekly: null },
+      provenance: { source: "transcript", reason: "transcript-fallback" } });
+    expect(restored[0]).not.toHaveProperty("confirmedSignOut");
+    expect(select(restored)).toEqual(available);
+    expect(voice(restored)).toEqual(account);
 
     now += 1_000;
     const guarded = liveAnswer(true);

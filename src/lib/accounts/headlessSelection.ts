@@ -1,4 +1,4 @@
-import { AUTO_BALANCE_THRESHOLD, gatingWindows } from "./migration/quotaPolicy";
+import { AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, gatingWindows } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
 import { liveFreshObservation } from "./accountProjection";
@@ -29,7 +29,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
   const authAge = now - authCheckedAt;
   const authFresh = authAge >= 0 && authAge <= FRESH_QUOTA_MS;
-  if (observation.engine === "codex" && observation.authenticated === false && authFresh) return { kind: "unavailable" };
+  if (observation.engine === "codex" && authFresh && codexSignOutConfirmed(observation)) return { kind: "unavailable" };
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }

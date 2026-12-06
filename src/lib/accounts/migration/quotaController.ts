@@ -25,7 +25,7 @@ import { readAntigravityTranscriptLimits } from "@/lib/limits/antigravityTranscr
 import { recordLimitSamples } from "@/lib/limitsHistoryStore";
 
 import type { DurableQuotaObservation } from "./contracts";
-import type { QuotaEngine, QuotaObservation, QuotaResetCredits } from "./quotaPolicy";
+import { codexSignOutConfirmed, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./quotaPolicy";
 
 type QuotaAccount = ClaudeAccount | CodexAccount | CopilotAccount | AntigravityAccount;
 
@@ -102,8 +102,43 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
   };
 }
 
-/** Use the last confirmed check when a quota read supplies no auth evidence. */
-export function carriedQuotaAuth(previous: DurableQuotaObservation | undefined): Pick<QuotaObservation, "authenticated" | "authCheckedAt"> {
+/** Reconcile under writer admission, where both refresh paths can see the latest row. */
+export function reconcileCodexQuota(
+  observation: QuotaObservation,
+  previous: DurableQuotaObservation | undefined,
+  bootId: string,
+): DurableQuotaObservation {
+  const incoming = durableQuotaObservation(observation, bootId);
+  if (!previous) return incoming;
+
+  // An empty failed probe has no quota timestamp to compete with a reading.
+  const hasPreviousQuota = previous.limits || previous.provenance.source === "live" || previous.limitReached === true;
+  const previousQuotaAt = Date.parse(previous.observedAt);
+  const keepQuota = hasPreviousQuota && (observation.observedAt < previousQuotaAt
+    || (observation.observedAt === previousQuotaAt && observation.provenance.source === "transcript"
+      && observation.authenticated === null && previous.provenance.source === "live"));
+  const previousAuthAt = Date.parse(previous.authCheckedAt ?? "");
+  const keepAuth = Number.isFinite(previousAuthAt) && typeof previous.authenticated === "boolean"
+    && (incoming.authenticated === null || Date.parse(incoming.authCheckedAt ?? "") < previousAuthAt);
+  if (keepQuota && (keepAuth || incoming.authenticated === null)) return previous;
+
+  const auth = keepAuth ? previous : incoming;
+  const next = {
+    ...(keepQuota ? previous : incoming),
+    bootId,
+    authenticated: auth.authenticated,
+    authCheckedAt: auth.authCheckedAt,
+  };
+  if (auth.authenticated === false) next.confirmedSignOut = codexSignOutConfirmed(auth);
+  else delete next.confirmedSignOut;
+  if (!keepQuota) {
+    next.limits = retainCreditGuardEvidence(previous.limits, observation.limits,
+      observation.authenticated === true && observation.provenance.source === "live");
+  }
+  return next;
+}
+
+function carriedQuotaAuth(previous: DurableQuotaObservation | undefined): Pick<QuotaObservation, "authenticated" | "authCheckedAt"> {
   const checkedAt = Date.parse(previous?.authCheckedAt ?? "");
   return typeof previous?.authenticated === "boolean" && Number.isFinite(checkedAt)
     ? { authenticated: previous.authenticated, authCheckedAt: checkedAt }
@@ -319,7 +354,8 @@ export class QuotaController {
     return {
       engine,
       accountId,
-      ...(previous || engine === "codex" ? carriedQuotaAuth(previous) : { authenticated: false, authCheckedAt: now }),
+      ...(engine === "codex" ? { authenticated: null }
+        : previous ? carriedQuotaAuth(previous) : { authenticated: false, authCheckedAt: now }),
       limits: previous?.limits ?? null,
       provenance: {
         source: previous?.limits ? "cache" : "unavailable",
@@ -378,19 +414,27 @@ export class QuotaController {
       if (currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
         || snapshot.routing !== this.registry.engineRouting(engine).revision
         || snapshot.active !== active) return [];
-      const observations: QuotaObservation[] = [];
+      const readings: { probe: QuotaObservation; durable: DurableQuotaObservation }[] = [];
+      const record = (probe: QuotaObservation, durable = durableQuotaObservation({ ...probe, engine }, this.bootId)) => {
+        readings.push({ probe, durable });
+      };
       const previousByAccount = new Map(this.registry.quotaObservations(engine).map(row => [row.accountId, row]));
       for (const [index, result] of results.entries()) {
         const account = current.get(result.account.id);
         if (!credentialsUnchanged[index] || !account || snapshot.accounts[index]!.identity !== accountProbeIdentity(account)) continue;
         const previous = previousByAccount.get(account.id);
+        const observation = result.observation;
+        if (engine === "codex") {
+          // A sweep with no quota answer can mark its own prior reading stale.
+          // Leave a peer's later reading in place when the provider never answered.
+          if (!observation && (Date.parse(previous?.authCheckedAt ?? "") > now
+            || Date.parse(previous?.observedAt ?? "") > now)) continue;
+          const reading = observation ?? this.carryForward(engine, account.id, result.reason ?? "quota-probe-failed", now, previous);
+          record(reading, reconcileCodexQuota(reading, previous, this.bootId));
+          continue;
+        }
         // Another read may have committed while this one waited for its provider.
         if (Date.parse(previous?.authCheckedAt ?? "") > now) continue;
-        const observation = result.observation;
-        if (engine === "codex" && observation) {
-          observation.limits = retainCreditGuardEvidence(previous?.limits, observation.limits,
-            observation.authenticated === true && observation.provenance.source === "live");
-        }
         const providerWithUnknownLimits = engine === "claude" && "provider" in account && Boolean(account.provider);
         const previousObservedMs = previous ? Date.parse(previous.observedAt) : Number.NaN;
         const previousWatermarkSec = engine === "antigravity" ? antigravityObservationEventSec(previous) : null;
@@ -417,9 +461,9 @@ export class QuotaController {
         if (engine === "antigravity" && observation?.authenticated && observation.limits
           && previousWatermarkSec !== null && incomingEventSec !== null && previousWatermarkSec > incomingEventSec) {
           if (previousAntigravityActive) {
-            observations.push(this.carryForward(engine, account.id, "quota-probe-older", now, previous));
+            record(this.carryForward(engine, account.id, "quota-probe-older", now, previous));
           } else {
-            observations.push({
+            record({
               engine,
               accountId: account.id,
               authenticated: observation.authenticated,
@@ -437,30 +481,30 @@ export class QuotaController {
           || (observation.authenticated !== false && previous?.limits && engine !== "antigravity" && previousObservedMs > observation.observedAt)
           || (observation.authenticated && !observation.limits && (engine !== "copilot" && engine !== "antigravity" && !providerWithUnknownLimits
             || (engine === "antigravity" && previousAntigravityActive && !incomingNewerAntigravityReset)))) {
-          observations.push(this.carryForward(engine, account.id, result.reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now, previous));
+          record(this.carryForward(engine, account.id, result.reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now, previous));
         } else if (engine === "antigravity") {
           const nextWatermark = incomingEventSec !== null
             ? Math.max(previousWatermarkSec ?? 0, incomingEventSec)
             : previousWatermarkSec;
-          observations.push({
+          record({
             ...observation,
             ...(nextWatermark === null ? {} : { lastQuotaEventAt: nextWatermark }),
           });
         } else {
-          observations.push(observation.authenticated === null ? { ...observation, ...carriedQuotaAuth(previous) } : observation);
+          record(observation.authenticated === null ? { ...observation, ...carriedQuotaAuth(previous) } : observation);
         }
       }
-      if (observations.length) {
-        const durable = observations.map(observation => durableQuotaObservation({ ...observation, engine }, this.bootId));
+      if (readings.length) {
+        const durable = readings.map(reading => reading.durable);
         const changed = durable.filter(observation => !isDeepStrictEqual(previousByAccount.get(observation.accountId), observation));
         if (engine === "copilot" || engine === "antigravity") {
           this.registry.recordQuotaObservations(changed);
-          return observations;
+          return readings;
         }
         // A cached provider answer carries its original timestamps. Rewriting
         // it only advances the policy revision and invalidates every reader.
         // An active sustain window still needs its time-based evaluation.
-        if (!changed.length && !this.registry.autoBalancePolicy(engine).sustain) return observations;
+        if (!changed.length && !this.registry.autoBalancePolicy(engine).sustain) return readings;
         this.registry.recordQuotaEvaluation({
           engine,
           observations: durable,
@@ -468,18 +512,19 @@ export class QuotaController {
           now: new Date(now).toISOString(), minimumGapMs: 60_000,
         });
       }
-      return observations;
+      return readings;
     }));
     if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
-    const observations = accepted.value;
+    const readings = accepted.value;
     if (engine === "codex") {
-      recordLimitSamples("codex", observations.flatMap(observation => observation.authenticated && observation.limits
-        && observation.provenance.reason !== "transcript-fallback"
-        && (observation.provenance.source === "live" || observation.provenance.source === "transcript")
-        ? [{ accountId: observation.accountId, limits: observation.limits, source: observation.provenance.source }] : []), now);
+      recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && durable.limits
+        && probe.observedAt === Date.parse(durable.observedAt)
+        && probe.provenance.reason !== "transcript-fallback"
+        && (probe.provenance.source === "live" || probe.provenance.source === "transcript")
+        ? [{ accountId: probe.accountId, limits: durable.limits, source: probe.provenance.source }] : []), now);
     }
     const accounts = new Map(snapshot.accounts.map(({ account }) => [account.id, account]));
-    observations.forEach((observation) => {
+    readings.forEach(({ probe: observation }) => {
       const account = accounts.get(observation.accountId)!;
       if (engine === "copilot" || engine === "antigravity") return;
       logQuotaEvent({
@@ -496,7 +541,7 @@ export class QuotaController {
        snapshot `/api/limits` answers from; it lands only where it is newer, so
        the footer never shows an older reading than the accounts dialog. */
     if (engine === "claude") {
-      for (const observation of observations) {
+      for (const { probe: observation } of readings) {
         if (observation.limits) adoptClaudeLimitsSnapshot(observation.accountId, observation.limits, observation.observedAt, now);
       }
     }

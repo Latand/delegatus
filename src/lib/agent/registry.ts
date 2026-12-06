@@ -5581,12 +5581,17 @@ function normalizeQuotaObservations(value: Partial<RegistryFile["quotaObservatio
   // Older Codex failures could record sign-out in these two branches. A
   // legacy cache row can also come from a real sign-out, so keep that verdict.
   for (const [id, row] of Object.entries(observations.codex)) {
-    if (row?.authenticated !== false || row.confirmedSignOut || !row.provenance) continue;
+    if (row?.authenticated !== false || row.confirmedSignOut !== undefined || !row.provenance) continue;
     const { source, reason } = row.provenance;
     if (reason === "transcript-fallback" || (source === "unavailable" && !row.limits
       && (reason === "quota-probe-failed" || reason === "quota-probe-timeout"))) {
+      const capturedAt = row.limits?.capturedAt;
+      const observedAt = source === "transcript" && reason === "transcript-fallback" && typeof capturedAt === "number"
+        && capturedAt >= 0 && capturedAt <= 8.64e12
+        ? new Date(Math.round(capturedAt * 1_000)).toISOString()
+        : row.observedAt;
       if (observations.codex === value.codex) observations.codex = { ...observations.codex };
-      observations.codex[id] = { ...row, authenticated: null, authCheckedAt: null };
+      observations.codex[id] = { ...row, authenticated: null, authCheckedAt: null, observedAt };
     }
   }
   return observations;

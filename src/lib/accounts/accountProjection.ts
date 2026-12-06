@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -57,7 +57,9 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     const authAge = now - Date.parse(observation.authCheckedAt ?? "");
     if (!authPresent) authState = "signed_out";
     else if (authAge >= 0 && authAge <= AUTO_BALANCE_FRESH_MS && observation.authenticated !== null) {
-      authState = observation.authenticated ? "authenticated" : "signed_out";
+      if (observation.authenticated) authState = "authenticated";
+      else if (codexSignOutConfirmed(observation)) authState = "signed_out";
+      else if (authCurrent) authState = "error";
     }
   } else if (eligible) authState = "authenticated";
   else if (!authPresent || reauthenticationRequired) authState = "signed_out";

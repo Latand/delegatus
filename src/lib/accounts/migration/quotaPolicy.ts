@@ -1,7 +1,7 @@
 import { claudeSpawnTier } from "@/lib/agent/models";
 import { modelTierWindows, tierWindowKey, type EngineLimits, type LimitWindow, type LimitsProvenance, type QuotaWindowKey } from "@/lib/types";
 
-import type { AutoBalancePolicy, MigrationEvidence, MigrationEngine } from "./contracts";
+import type { AutoBalancePolicy, DurableQuotaObservation, MigrationEvidence, MigrationEngine } from "./contracts";
 
 export const AUTO_BALANCE_THRESHOLD = 25;
 export const AUTO_BALANCE_COOLDOWN_MS = 15 * 60 * 1000;
@@ -41,6 +41,12 @@ export interface QuotaObservation {
   /** Unix-second watermark of the newest actual quota exhaustion event ever
       recorded for this account (Antigravity). */
   lastQuotaEventAt?: number;
+}
+
+/** Legacy live results and the completed probe's sign-out code establish auth. */
+export function codexSignOutConfirmed(observation: DurableQuotaObservation): boolean {
+  return observation.authenticated === false && (observation.confirmedSignOut
+    ?? (observation.provenance.source === "live" || observation.provenance.reason === "unsupported-account-type"));
 }
 
 export interface EffectiveRemaining {

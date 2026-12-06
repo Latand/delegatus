@@ -1,12 +1,12 @@
 import crypto from "node:crypto";
-import { creditGuardUsedPercent, retainCreditGuardEvidence } from "./creditGuard";
+import { creditGuardUsedPercent } from "./creditGuard";
 import { accountCreditGuardBlock } from "./creditPolicy";
 
 import type { ClaudeAccount } from "@/lib/accounts/claude";
 import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { carriedQuotaAuth, durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
+import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
 import { gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
@@ -59,23 +59,13 @@ export function recordLiveObservation(
   deps: LiveLimitsDeps = {},
 ): DurableQuotaObservation {
   const registry = deps.registry ?? agentRegistry();
-  if (observation.engine === "codex") {
-    const previous = registry.quotaObservations?.("codex").find(item => item.accountId === observation.accountId);
-    if (previous) {
-      const confirmed = observation.authenticated !== null;
-      const olderQuota = observation.observedAt < Date.parse(previous.observedAt);
-      const olderAuth = (observation.authCheckedAt ?? observation.observedAt) < Date.parse(previous.authCheckedAt ?? "");
-      if ((olderQuota && observation.authenticated !== false && (confirmed || previous.limits))
-        || (confirmed && olderAuth)) return previous;
-    }
-    observation = {
-      ...observation,
-      ...(observation.authenticated === null ? carriedQuotaAuth(previous) : {}),
-      limits: retainCreditGuardEvidence(previous?.limits, observation.limits,
-        observation.authenticated === true && observation.provenance.source === "live"),
-    };
-  }
-  const durable = durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
+  const previous = observation.engine === "codex"
+    ? registry.quotaObservations?.("codex").find(item => item.accountId === observation.accountId)
+    : undefined;
+  const durable = observation.engine === "codex"
+    ? reconcileCodexQuota(observation, previous, LIVE_READ_BOOT_ID)
+    : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
+  if (durable === previous) return durable;
   registry.recordQuotaObservation(durable);
   if (observation.engine === "codex") void Promise.resolve(kickStructuredDeliveryQueue()).catch(error => {
     console.error("[account limits] paid-credit guard reconciliation deferred", error);
