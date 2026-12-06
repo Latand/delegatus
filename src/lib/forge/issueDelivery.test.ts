@@ -134,6 +134,28 @@ test("a successor's change to partial during credential acquisition prevents clo
   expect(f.issue.state).toBe("open");
   expect(p.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
 });
+test("a successor claim during credential acquisition supersedes the old lane's full intent", async () => {
+  const f = fixture();
+  const old = f.lanes[0]!;
+  old.workLinks = [{ ...link(), part: false }];
+  const successor = lane("successor");
+  successor.delivery!.target.branch = old.delivery!.target.branch;
+  successor.delivery!.epoch = 2;
+  const write = f.ports.write;
+  f.ports.write = async (args, repository, before) => {
+    await Promise.resolve();
+    if (!f.lanes.includes(successor)) f.lanes.push(successor);
+    return write(args, repository, before);
+  };
+  await f.sweep();
+  expect(f.writes).toEqual([]);
+  expect(successor.issueDelivery).toBeUndefined();
+  await f.sweep();
+  expect(f.writes).toHaveLength(1);
+  expect(f.comments.map(c => c.body)).toEqual(["Part of this issue landed in #3909: Deliver widget controls"]);
+  expect(f.issue.state).toBe("open");
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+});
 test.each(["open", "own-close", "other-close", "full-close"])("partial delivery handles %s and deduplicates the note", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks = [link(3900, true)];
   if (kind !== "open") { f.issue.state = "closed"; f.closer(kind === "other-close" ? 77 : 3909); }

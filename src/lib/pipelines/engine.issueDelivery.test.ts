@@ -1,11 +1,12 @@
 import "./engineEnvironment.fixture";
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import crypto from "node:crypto";
 import { boardTask, BUILD_ONLY, createPipelineFromRequest, harness, loadPipelines, ORIGIN_MAIN_SHA, rawPatchPipeline, savePipelines, saveTasks } from "./engine.fixture";
 import { buildPipeline, findPipelineRecord, withPipelineMutation } from "./store";
 import { emptyRepositoryEntry, forgeViewOf, type ForgeCacheFile } from "@/lib/forge/cache";
 import { sweepIssueDelivery, type IssueDeliveryPorts } from "@/lib/forge/issueDelivery";
 import { lanePullRequest, pipelineRepository } from "@/lib/forge/resolve";
-import { projectIdentityFromRemote } from "@/lib/scanner/describe";
+import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { loadTasksByIds } from "@/lib/tasks/store";
 
 const REPO = "acme/widgets";
@@ -16,12 +17,20 @@ const PR = 7102;
 const CREATED = "2026-11-24T11:42:02.000Z";
 const LANDED = "2026-11-24T12:52:28.000Z";
 
-afterEach(() => setSystemTime());
+let ids: ReturnType<typeof spyOn<typeof crypto, "randomUUID">>;
+beforeEach(() => {
+  let nextId = 0;
+  ids = spyOn(crypto, "randomUUID").mockImplementation(() => `${(++nextId).toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`);
+  setSystemTime(new Date(CREATED));
+});
+afterEach(() => {
+  ids.mockRestore();
+  setSystemTime();
+});
 
 test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"] as const)(
   "successor issue delivery uses %s intent through the store and merge sweep",
   async (scenario) => {
-    setSystemTime(new Date(CREATED));
     const { ports } = harness();
     const exec = ports.exec;
     ports.exec = (command, args, ...options) => command === "git" && args[0] === "remote" && args[1] === "get-url"
