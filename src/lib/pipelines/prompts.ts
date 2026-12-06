@@ -2,7 +2,7 @@ import { PUBLICATION_LANGUAGE } from "@/lib/forge/publicationLanguage";
 import { shortId } from "@/lib/shortIds";
 import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryState";
-import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineStage } from "./types";
+import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
 import { isReleasePublishStage } from "./releaseTagPolicy";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
@@ -13,6 +13,12 @@ export function isMergerBatchStage(stage: PipelineStage, role: EffectivePipeline
 }
 
 const RELAY_PLACEHOLDER = "{{prev.output}}";
+
+export function acceptedSkipInputHead(pipeline: Pipeline, activation: PipelineEdgeActivation | null | undefined): string | undefined {
+  if (activation?.edge !== "pass") return undefined;
+  return pipeline.runs.find(run => run.stageId === activation.stageId)?.attempts
+    .find(attempt => !attempt.historical && attempt.n === activation.attempt)?.acceptedSkipSha;
+}
 
 export function pipelineDeliveryGuidance(pipeline: Pipeline): string[] {
   if (pipeline.delivery?.publish !== "disabled") return [];
@@ -121,6 +127,7 @@ export function renderStagePrompt(
   const baseLine = pipeline.baseRef
     ? [`This pipeline's worktree started from commit ${shortId(pipeline.baseRef)}${pipeline.baseBranch ? ` on ${pipeline.baseBranch}` : ""}.`]
     : [];
+  const acceptedSkipHead = pipeline.cursor?.stageId === stage.id ? acceptedSkipInputHead(pipeline, pipeline.cursor.activatedBy) : undefined;
   const merger = isMergerBatchStage(stage, role);
   const branchContract = [
     `Pipeline branch: ${pipeline.branch}. ${merger
@@ -163,6 +170,7 @@ export function renderStagePrompt(
     access,
     hostAccess,
     ...baseLine,
+    ...(acceptedSkipHead ? [`Start from exactly commit ${acceptedSkipHead}, verified for the previous stage's skip. Report a failure if the checkout differs.`] : []),
     ...branchContract,
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",
