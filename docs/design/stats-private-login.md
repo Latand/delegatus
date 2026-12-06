@@ -247,7 +247,7 @@ kept server-side, 10-second timeout, `redirect: "manual"`, shape checks):
 
 ```sql
 SELECT blob1 AS id, blob2 AS v, blob3 AS os, blob4 AS arch, blob5 AS kind, blob6 AS country,
-  formatDateTime(timestamp, '%Y-%m-%d %H:%M:%S') AS at
+  toUnixTimestamp(timestamp) AS at
 FROM installs WHERE <the day's window> ORDER BY at LIMIT 10000
 SELECT blob1 AS event, blob2 AS agent, blob3 AS lang, blob4 AS country,
   sum(_sample_interval * double1) AS total
@@ -262,13 +262,26 @@ attempts on one day stop the import with `import_error` set to a fixed class (`h
 `network`, `shape`, `limit`), shown in the Access section. A new deployment, including a
 `wrangler secret put`, restarts the object, and its constructor resumes a stopped import once.
 The `STATS_VERSION` binding identifies the deployment so an eviction leaves the stop in place.
+
+The original installation query could return a month name in the minute field. The importer
+now reads Unix seconds and verifies that each timestamp falls within its requested UTC day.
+Each committed installation window has an `imported_install_days` row with accepted and skipped
+source row counts. Both counts are zero for an empty response. After the combined import,
+the alarm queries only installations for any `imported_days` window still missing this
+checkpoint. Live pings win timestamp ties. The `install_import_done` marker is written after
+the last outstanding window commits, and the backfill logs `stats-install-backfill complete`.
+The authorized snapshot exposes the original `importSkipped` count and `installImportSkipped`
+from successful installation windows. The original count includes skips before the repair.
+
 Logging: the auth and store paths log only `stats-import day=<day> ok`, `… stopped <class>`
-and `… complete days=<n>`. No token, cookie, assertion, key, challenge, credential id or
-metric value reaches a log, an error or any page except the signed-in stats page.
+and `… complete days=<n>`, with corresponding `stats-install-backfill` progress for the repair.
+No token, cookie, assertion, key, challenge, credential id or metric value reaches a log,
+an error or any page except the signed-in stats page.
 
 Budget: a bucketed read on 2026-11-25 (counts kept private) found the history unsampled and
-far below the per-day limits; the import, at most 558 AE queries with every retry, stays
-inside the free 10,000 AE queries and 100,000 written rows a day with a wide margin.
+far below the per-day limits. With three attempts per window, the combined import uses up to
+558 AE queries and the installations-only repair uses up to 279 per deployment. Both fit
+within the free 10,000 AE queries and 100,000 written rows a day at the observed volumes.
 
 **Carried over:** every retained AE point, today all history since 2026-10-01 (installs) and
 2026-09-30 (events), if the import finishes before about 2027-01-01. **Lost:** ping times other

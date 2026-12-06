@@ -10,7 +10,7 @@ const origin = "https://stats.example";
 const rp = "stats.example";
 const fixed = Date.parse("2026-10-11T12:30:00Z");
 const countTables = ["credentials", "sessions", "used_enrollments", "used_challenges", "install_days", "site_event_days",
-  "swarm_usage_days", "meta", "imported_days"];
+  "swarm_usage_days", "meta", "imported_days", "imported_install_days"];
 const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
@@ -664,6 +664,7 @@ describe("stats Worker and store", () => {
     h.db.run("INSERT INTO meta (key, value) VALUES ('import_error', 'network')");
     await htmlExport("import-stopped", await response());
     h.db.run("INSERT INTO meta (key, value) VALUES ('import_done', '1')");
+    h.db.run("INSERT INTO meta (key, value) VALUES ('install_import_done', '1')");
     await htmlExport("import-complete", await response());
     h.failSection("GROUP BY v");
     const failed = await response();
@@ -709,7 +710,7 @@ describe("stats Worker and store", () => {
 
 const historyEnv = { STATS_ACCOUNT_ID: "a".repeat(32), STATS_AE_TOKEN: "fixture history credential" };
 
-function stubHistory(serve: (sql: string) => Response) {
+function stubHistory(serve: (sql: string) => Response | Promise<Response>) {
   const stub = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     expect(String(input)).toMatch(/^https:\/\/api.cloudflare.com\/client\/v4\/accounts\/[a-f0-9]{32}\/analytics_engine\/sql$/);
     expect(init?.method).toBe("POST");
@@ -732,12 +733,12 @@ describe("stats history import", () => {
     await h.client.recordEvent(event, "UA", fixed);
     const outbound = stubHistory(sql => {
       if (!sql.includes(day + " 00:00:00")) return Response.json({ data: [], rows: 0 });
-      return sql.includes("FROM installs")
-        ? Response.json({ data: [
-          { ...ping, v: "1.0.0", at: day + " 11:00:00", country: "CA" },
-          { ...ping, id: "invalid", at: day + " 11:00:00", country: "CA" },
-        ], rows: 2 })
-        : Response.json({ data: [{ ...event, agent: "", country: "UA", total: 4 }], rows: 1 });
+      if (!sql.includes("FROM installs")) return Response.json({ data: [{ ...event, agent: "", country: "UA", total: 4 }], rows: 1 });
+      const at = Date.parse(day + "T11:00:00Z") / 1000;
+      return Response.json({ data: [
+        { ...ping, v: "1.0.0", at, country: "CA" },
+        { ...ping, id: "invalid", at, country: "CA" },
+      ], rows: 2 });
     });
     expect(h.alarm).toBe(fixed + 1000);
     for (let d = 0; d < 92; d++) await h.tick();
@@ -754,7 +755,157 @@ describe("stats history import", () => {
     expect(h.events()).toEqual([{ day, ...event, agent: "", country: "UA", total: 5 }]);
     expect(h.db.query("SELECT value FROM meta WHERE key = 'import_skipped'").get()).toEqual({ value: "1" });
     expect(h.db.query("SELECT count(*) AS n FROM imported_days").get()).toEqual({ n: 93 });
+    expect(h.db.query("SELECT count(*) AS n FROM imported_install_days").get()).toEqual({ n: 93 });
+    expect(h.db.query("SELECT value FROM meta WHERE key = 'install_import_done'").get()).toEqual({ value: "1" });
     expect(logs().at(-1)).toEqual(["stats-import complete days=93"]);
+  });
+
+  test("repairs completed install windows across restarts and preserves live pings and landing totals", async () => {
+    const h = await harness();
+    const logs = capturedLogs();
+    const [early, historical, rejected, empty, final] = [64, 6, 5, 4, 0].map(offset => utcDay(fixed - offset * DAY));
+    const days = [early, historical, rejected, empty, final];
+    for (const day of days) h.db.query("INSERT INTO imported_days VALUES (?, ?)").run(day, fixed - 120_000);
+    h.db.run("INSERT INTO meta VALUES ('import_done', '1'), ('import_skipped', '7')");
+    const marker = () => h.db.query("SELECT value FROM meta WHERE key = 'install_import_done'").get();
+    const checkpoints = () => h.db.query("SELECT * FROM imported_install_days ORDER BY day").all();
+    const restored = { ...ping, id: fixtureInstallId(2), kind: "checkout" } as const;
+    const tied = { ...ping, id: fixtureInstallId(3), kind: "checkout" } as const;
+    const live = { ...ping, v: "2.0.0", kind: "checkout" } as const;
+    const event = { event: "demo_start", lang: "en" } as const;
+    await h.client.recordEvent(event, "UA", Date.parse(historical), 4);
+    await h.client.recordEvent(event, "UA", fixed, 2);
+    const eventsBefore = h.events();
+    const daysBefore = h.db.query("SELECT * FROM imported_days ORDER BY day").all();
+    const { cookie } = await enrolled(h);
+    const token = cookie.split("=")[1];
+    const snap = async () => (await h.client.snapshot(token))!;
+    const requests: string[] = [];
+    let failFinal = true;
+    const earlyAt = Date.parse(early + "T00:19:01Z");
+    const historicalAt = Date.parse(historical + "T08:23:17Z");
+    stubHistory(async sql => {
+      const day = days.find(value => sql.includes(`${value} 00:00:00`))!;
+      expect(day).toBeDefined();
+      requests.push(day);
+      expect(sql).toContain("FROM installs WHERE timestamp >=");
+      expect(sql).toContain(`timestamp < toDateTime('${day} 00:00:00') + INTERVAL '1' DAY`);
+      expect(sql).toContain("ORDER BY at LIMIT 10000");
+      const numericProjection = sql.includes("toUnixTimestamp(timestamp) AS at");
+      // Reproduce the old projection's Analytics Engine response shape with fictional rows.
+      const oldShape = `${historical} 08:October:17`;
+      const data = day === early ? [{ ...ping, country: "CA", at: earlyAt / 1000 }]
+        : day === historical ? [
+          { ...restored, country: "CA", at: numericProjection ? String(historicalAt / 1000) : oldShape },
+          { ...restored, v: "1.0.0", country: "US", at: historicalAt / 1000 - 1 },
+        ] : day === rejected ? [
+          { ...restored, at: oldShape },
+          { ...restored, at: Date.parse(empty) / 1000 },
+          { ...restored, at: Date.parse(rejected) / 1000 + 0.5 },
+        ] : [];
+      if (day === final) {
+        if (failFinal) return new Response("fixture failure", { status: 503 });
+        await h.client.recordPing(live, "UA", fixed);
+        await h.client.recordPing(tied, "UA", fixed);
+        data.push({ ...live, v: "1.0.0", country: "CA", at: fixed / 1000 - 1 },
+          { ...tied, v: "1.0.0", country: "CA", at: fixed / 1000 });
+      }
+      return Response.json({ data, rows: data.length });
+    });
+
+    await h.tick();
+    expect(requests).toEqual([]);
+    expect((await snap()).access.importStatus).toBe("Installation history backfill unavailable.");
+    Object.assign(h.env, historyEnv, { STATS_VERSION: { id: "fixture-2" } });
+    await h.restart();
+    expect(h.alarm).toBe(fixed + 1000);
+    expect((await snap()).access.importStatus).toBe("Backfilling installation history…");
+    await h.tick();
+    h.failSection("INSERT INTO imported_install_days");
+    await expect(h.tick()).rejects.toThrow("fixture section unavailable");
+    expect(h.pings()).toEqual([{ day: early, ...ping, country: "CA", last_at: earlyAt }]);
+    expect(checkpoints()).toEqual([{ day: early, accepted: 1, skipped: 0 }]);
+    expect(marker()).toBeNull();
+    h.failSection("");
+    await h.restart();
+    for (let step = 0; step < 3; step++) await h.tick();
+    expect(checkpoints()).toEqual([
+      { day: early, accepted: 1, skipped: 0 }, { day: historical, accepted: 2, skipped: 0 },
+      { day: rejected, accepted: 0, skipped: 3 }, { day: empty, accepted: 0, skipped: 0 },
+    ]);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await h.tick();
+      expect(marker()).toBeNull();
+      if (attempt < 2) expect(h.alarm).toBe(fixed + 60_000);
+      await h.restart();
+    }
+    await h.tick();
+    expect(requests).toEqual([early, historical, historical, rejected, empty, final, final, final]);
+    expect((await snap()).access).toMatchObject({
+      importStatus: "Installation history backfill stopped (http).", importSkipped: 7, installImportSkipped: 3,
+    });
+    expect(await h.client.snapshot(forgedCookie.split("=")[1])).toBeNull();
+    failFinal = false;
+    h.env.STATS_VERSION = { id: "fixture-3" };
+    await h.restart();
+    await h.tick();
+    expect(marker()).toEqual({ value: "1" });
+    expect(checkpoints().at(-1)).toEqual({ day: final, accepted: 2, skipped: 0 });
+    expect(logs().at(-1)).toEqual(["stats-install-backfill complete"]);
+    await h.restart();
+    await h.tick();
+    expect(requests).toEqual([early, historical, historical, rejected, empty, final, final, final, final]);
+    expect(h.pings()).toEqual([
+      { day: early, ...ping, country: "CA", last_at: earlyAt },
+      { day: historical, ...restored, country: "CA", last_at: historicalAt },
+      { day: final, ...live, country: "UA", last_at: fixed },
+      { day: final, ...tied, country: "UA", last_at: fixed },
+    ]);
+    expect(h.events()).toEqual(eventsBefore);
+    expect(h.db.query("SELECT * FROM imported_days ORDER BY day").all()).toEqual(daysBefore);
+    const { results, access } = await snap();
+    expect(results.slice(0, 5).map(result => result.rows)).toEqual([
+      [{ total: 2 }], [{ total: 3 }], [{ total: 3 }],
+      [{ day: historical, total: 1 }, { day: final, total: 2 }],
+      [{ day: historical, total: 1 }, { day: final, total: 1 }],
+    ]);
+    expect(access).toMatchObject({ importStatus: "History import complete.", importSkipped: 7, installImportSkipped: 3 });
+  });
+
+  test("resumes a partial legacy import and backfills only the day already checkpointed by it", async () => {
+    const h = await harness(historyEnv);
+    const previous = utcDay(fixed - DAY);
+    const current = utcDay(fixed);
+    const event = { event: "demo_start", lang: "en" } as const;
+    h.db.query("INSERT INTO imported_days VALUES (?, ?)").run(previous, fixed);
+    await h.client.recordEvent(event, "UA", fixed - DAY, 4);
+    setSystemTime(fixed + 600_000);
+    const outbound = stubHistory(sql => {
+      if (sql.includes("FROM site_events")) {
+        expect(sql).toContain(`${current} 00:00:00`);
+        return Response.json({ data: [{ ...event, agent: "", country: "UA", total: 2 }], rows: 1 });
+      }
+      const at = sql.includes(`${current} 00:00:00`) ? fixed : fixed - DAY;
+      return Response.json({ data: [{ ...ping, at: at / 1000 }], rows: 1 });
+    });
+    const marker = () => h.db.query("SELECT value FROM meta WHERE key = 'install_import_done'").get();
+    await h.tick();
+    expect(marker()).toBeNull();
+    expect(h.pings()).toHaveLength(1);
+    expect(outbound.mock.calls).toHaveLength(2);
+    await h.restart();
+    await h.tick();
+    expect(outbound.mock.calls).toHaveLength(3);
+    expect(h.pings()).toEqual([
+      { day: previous, ...ping, country: "", last_at: fixed - DAY },
+      { day: current, ...ping, country: "", last_at: fixed },
+    ]);
+    expect(h.db.query("SELECT * FROM site_event_days ORDER BY day").all()).toEqual([
+      { day: previous, ...event, agent: "", country: "UA", total: 4 },
+      { day: current, ...event, agent: "", country: "UA", total: 2 },
+    ]);
+    expect(marker()).toEqual({ value: "1" });
   });
 
   const failureCases = [
