@@ -427,22 +427,31 @@ test("an oversized leading form lands its full review pointer and advances the p
   const options: Parameters<typeof harness>[0] = { seat, stateFile, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
     delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "long-first-wake" } };
   const rig = withAgenda(harness(options));
+  const landed = new Set<string>();
+  rig.deps.sources!.wakeState = async wake => wake.operationId && landed.has(wake.operationId) ? "landed" : "retained";
   await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
   const message = rig.sent[0]!.text;
-  expect(message).toContain(first.id);
-  expect(message).toContain("read_prototype_review");
+  expect(message.split("\n").find(line => line.includes(first.id))).toContain("read_prototype_review");
   expect(message).not.toContain(taskId);
   expect(message).not.toContain(second.id);
   expect(message.length).toBeLessThanOrEqual(4000);
   expect(readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown).toEqual([agendaVersionFor(entries[0]!)]);
-  options.wakeState = "landed";
+  expect(pendingSeatAgenda(project, 2).map(entry => entry.ref)).toEqual([first.id, second.id]);
+
+  landed.add("long-first-wake");
+  options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "short-second-wake" };
   await runSeatTickCheck(project, rig.deps);
   expect(pendingSeatAgenda(project, 2).map(entry => entry.ref)).toEqual([second.id]);
-  options.now! += 60 * MINUTE;
-  options.delivery = { ok: true, target: "structured", outcome: "delivered", structured: true };
+  expect(rig.sent).toHaveLength(2);
+  expect(rig.sent[1]!.text).toContain(second.id);
+  expect(rig.sent[1]!.text).not.toContain(first.id);
+  expect(readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown).toEqual([agendaVersionFor(entries[1]!)]);
+
+  landed.add("short-second-wake");
   await runSeatTickCheck(project, rig.deps);
-  expect(rig.sent.at(-1)!.text).toContain(second.id);
-  expect(rig.sent.at(-1)!.text).not.toContain(first.id);
+  expect(pendingSeatAgenda(project, 2)).toEqual([]);
+  expect(rig.sent).toHaveLength(2);
 }));
 
 test("a crowded Legatus wake credits and rechecks every form line it sends", () => isolated(async project => {
