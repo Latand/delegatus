@@ -4,6 +4,7 @@ import { autonomyMandate, type AutonomySetting } from "./autonomy";
 import { turboMandate, type TurboSetting } from "./turbo";
 import { createHash } from "node:crypto";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
+import { LEGATUS_SHORTENED_FORM } from "@/lib/prototypeReview/legatusFormPreview";
 
 import { ORCHESTRATOR_SEAT_TICK_CONTRACT, ORCHESTRATOR_VIEWER_CLOCK_HEADING } from "@/lib/orchestrator/prompt";
 
@@ -547,7 +548,7 @@ export function seatTickWakePayload(input: Parameters<typeof seatTickWakeMessage
     const lines = new Set(text.split("\n"));
     const count = input.items.findIndex(item => !lines.has(redactMonitorText(seatTickBullet(item))));
     if (count === 0 && input.items[0]?.kind === "agenda" && /^pr_[a-f0-9]{32}$/.test(input.items[0].id)) {
-      const first = { ...input.items[0], label: "Shortened form. Open read_prototype_review with this reviewId." };
+      const first = { ...input.items[0], label: LEGATUS_SHORTENED_FORM };
       const deferred = input.deferred + input.items.length - 1;
       const page = { ...input, items: [first], deferred };
       const candidate = seatTickWakeMessage(page);

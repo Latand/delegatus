@@ -36,6 +36,7 @@ import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
+import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
@@ -429,7 +430,7 @@ export interface McpToolCallContext {
   /** Trusted read projection; never accepted from serialized tool arguments. */
   redactText?: (text: string) => string;
   /** Resolve the actual history source before reading or clipping its text. */
-  workspaceTranscript?: (path: string) => { project: string; projectText?: (text: string, role?: "user" | "assistant" | "system" | "tool") => string };
+  workspaceTranscript?: (path: string) => { project: string; projectText?: LegatusHistoryProjection };
   signal?: AbortSignal;
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
