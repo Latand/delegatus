@@ -23,6 +23,8 @@ on:
       - src/lib/runtime/client.ts
       - src/lib/runtime/connectionPool.ts
       - src/lib/runtime/deadlines.ts
+      - src/lib/runtime/registry.ts
+      - src/lib/runtime/startup.ts
       - src/lib/state/registryRecords.ts
       - src/lib/viewerInstrumentation.ts
       - src/runtime-host/**
@@ -106,7 +108,8 @@ jobs:
           run_cases() (
             local mode="$1" private
             shift
-            private="$(mktemp -d "$RUNNER_TEMP/cpc.XXXXXX")"
+            # Leave room for the test preload and gate directories in Unix socket paths.
+            private="$(mktemp -d /tmp/cpc.XXXXXX)"
             trap 'rm -rf -- "$private"' EXIT
             export HOME="$private/home" XDG_CONFIG_HOME="$private/config" XDG_CACHE_HOME="$private/cache"
             export LLV_STATE_DIR="$private/state" TMPDIR="$private/tmp"
@@ -157,8 +160,13 @@ jobs:
           normal = observed("normal")
           assert len(normal) == 5 and all(case.find("failure") is None and case.find("error") is None for case in normal), \
               "expected five passing scale-0.1 cases"
+          assert any(case.attrib["name"] == "a runtime host that stops answering is refused through the adapter and the coordinator, and the serving release is kept"
+                     for case in normal), "expected the runtime stall and candidate retirement case to pass"
           clean_reports = reports("normal")
           assert len(clean_reports) == 5 and all(r["measurements"]["dataset"]["scale"] == 0.1 for r in clean_reports)
+          [runtime_stall] = [r for r in clean_reports if r.get("induced") == ["runtime-stall"]]
+          rpc = runtime_stall["measurements"]["runtimeRpc"]
+          assert rpc["timeouts"] > 0 and rpc["hostAlive"], "expected runtime RPC timeouts with the host alive"
           [browser] = [r for r in clean_reports if r.get("induced") == ["server-stall"]]
           assert browser["measurements"]["browser"]["views"] == 8
           [clean] = [r for r in clean_reports if r.get("inducedDelayMs") == 600]

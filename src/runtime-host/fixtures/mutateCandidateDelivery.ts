@@ -9,9 +9,11 @@ import { SEND_UNRECORDED_REASON } from "@/lib/runtime/sendSettlement";
 const args = process.argv.slice(2);
 const root = args[args.indexOf("--root") + 1];
 const registry = args[args.indexOf("--registry") + 1];
+// The test preload creates a repetition directory beneath the workflow's temp root.
+const ownedTemp = process.env.LLV_CANDIDATE_CASE_TMP;
 if (!args.includes("--root") || !args.includes("--registry") || !root || !registry
     || !path.basename(root).startsWith("llv-candidate-performance-")
-    || path.dirname(root) !== process.env.LLV_CANDIDATE_CASE_TMP
+    || !ownedTemp || !fs.realpathSync(root).startsWith(`${fs.realpathSync(ownedTemp)}${path.sep}`)
     || path.join(root, "state") !== process.env.LLV_STATE_DIR
     || fs.realpathSync(registry) !== path.join(root, "state", "agent-registry.sqlite")) {
   throw new Error("the mutation needs the isolated candidate gate registry");
@@ -19,7 +21,7 @@ if (!args.includes("--root") || !args.includes("--registry") || !root || !regist
 
 // The dead recipients have settled by the end of the handover. Impose the
 // same terminal write on one still-open synthetic reservation.
-const db = new Database(registry, { create: false });
+const db = new Database(registry, { readwrite: true, create: false });
 try {
   const row = db.query<{ row_key: string }, [string]>(`UPDATE registry_rows
     SET value_json=json_set(value_json,'$.state','failed','$.error',?)
