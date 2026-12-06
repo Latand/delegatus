@@ -138,7 +138,7 @@ import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalType
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { refreshFormReceiptMedia, seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
-import { legatusHistoryTailLine } from "@/lib/prototypeReview/legatusHistory";
+import { legatusHistoryTailLine, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import {
   CONVERSATION_PATH_EXAMPLE,
@@ -3817,7 +3817,7 @@ function boundedTailLines(lines: readonly string[], maxChars: number): { lines: 
 function conversationTailAnswer(
   tail: { lines: string[]; bytes: number; truncated: boolean },
   args: McpToolArgs,
-  project?: (text: string) => string,
+  project?: LegatusHistoryProjection,
 ) {
   if (project) {
     const lines = tail.lines.map(line => legatusHistoryTailLine(line, project)).filter(Boolean);
@@ -4144,7 +4144,10 @@ async function conversationMessages(
         engine,
       }, { kinds, roles, since, limit, maxChars, cursor,
       redactText: projectText
-        ? (value, record) => projectText(context.redactText ? context.redactText(value) : value, record.role)
+        ? (value, record) => {
+          const visible = projectText(value, record.role);
+          return context.redactText && visible ? context.redactText(visible) : visible;
+        }
         : context.redactText });
     } catch (error) {
       if (error instanceof StaleMessagesCursorError) {
