@@ -5497,7 +5497,10 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   }
   if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && operation.epoch === delivery.epoch) {
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
-    if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
+    if (!recheckSettled && operation.state === "settled" && operation.result
+      // An unchanged pass consumes a success only through the exact receipt
+      // above. A matching reservation cannot make a mismatched result valid.
+      && (!request.unchangedHead || !operation.result.ok || operation.result.remote !== "published")) return operation.result as import("./git").PipelinePublishResult;
   }
   delivery.operation = { id: crypto.randomUUID(), epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
     ...(request.app403Deadline ? { app403Deadline: request.app403Deadline } : {}) };
@@ -5885,6 +5888,13 @@ async function handlePullRequestRefusal(pipeline: Pipeline, attempt: PipelineSta
   await settleSummaryRewrite(pipeline, attempt, ports, persist);
 }
 
+function passedPublicationCheckoutError(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  head: Awaited<ReturnType<typeof currentPipelineBranchHead>>): string {
+  return afterCommitRepair(attempt, head.ok
+    ? `the worktree moved to ${shortId(head.sha)} after accepting ${shortId(pipeline.lastPassedCommit)}; commit and publish the current head before completing this stage`
+    : `the accepted head cannot be verified before completion: ${head.error}`);
+}
+
 async function retryTerminalStagePublication(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -5945,9 +5955,12 @@ async function retryTerminalStagePublication(
   const publishedAfterRejection = !!repair?.settledAt && repair.outcome?.status === "rejected"
     && !repair.committedSha && repair.sha !== pipeline.lastPassedCommit
     && (!repair.rollback || repair.rollback.phase === "done") && runningPassWithPublishedHead(pipeline);
-  if (repair && !publishedAfterRejection && !await settlePublicationRepair(pipeline, stage, attempt, ports, persist)) return;
+  const repairSettlement = repair && !publishedAfterRejection
+    ? await settlePublicationRepair(pipeline, stage, attempt, ports, persist) : true;
+  if (!repairSettlement) return;
   const current = (await currentPipelineBranchHead(pipeline, ports.exec));
-  if (!publishedAfterRejection && current.ok && current.sha !== pipeline.lastPassedCommit && stage.kind === "run" && attempt.effectiveRole.access === "read-write") {
+  if (!publishedAfterRejection && repairSettlement !== "verified-publication" && !repair?.satisfiedByPublication
+    && current.ok && current.sha !== pipeline.lastPassedCommit && stage.kind === "run" && attempt.effectiveRole.access === "read-write") {
     const repaired = await performanceSpans.wait("pipeline.attempt-push-proof", () => settleStageAttemptPush(pipeline, attempt, ports.exec, ports.now(), { acceptedHead: pipeline.lastPassedCommit }));
     if (repaired?.ok) {
       pipeline.lastPassedCommit = repaired.sha;
@@ -5959,12 +5972,9 @@ async function retryTerminalStagePublication(
     }
   }
   if (!current.ok || current.sha !== pipeline.lastPassedCommit) {
-    const detail = afterCommitRepair(attempt, current.ok
-      ? `the worktree moved to ${shortId(current.sha)} after accepting ${shortId(pipeline.lastPassedCommit)}; commit and publish the current head before completing this stage`
-      : `the accepted head cannot be verified before completion: ${current.error}`);
     // Head verification can be retried without discarding the accepted pass.
-    attempt.error = detail;
-    await park(pipeline, detail);
+    attempt.error = passedPublicationCheckoutError(pipeline, attempt, current);
+    await park(pipeline, attempt.error);
     return;
   }
   if (!publishesRemoteBranch(pipeline)) {
@@ -6003,6 +6013,10 @@ async function retryTerminalStagePublication(
   delete attempt.publicationRetry;
   pipeline.publishedCommit = published.sha;
   attempt.error = null;
+  if (repair && repairSettlement === "verified-publication") {
+    repair.satisfiedByPublication = { operationId: pipeline.delivery!.operation!.id, sha: published.sha };
+    repair.settledAt ??= ports.now();
+  }
   if (attempt.publicationRepair?.reviewRequired) {
     // Keep the original exact-head approval as history. The new gate attempt
     // carries the same activation, including a terminal budget re-check.
@@ -6597,7 +6611,7 @@ async function requestStagePublicationRepair(
 
 async function settlePublicationRepair(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, persist: () => void | Promise<void>,
-): Promise<boolean> {
+): Promise<boolean | "verified-publication"> {
   // Share the publisher's kernel fence, including across executor awaits.
   // A free lock alone does not reconcile an uncertain running operation.
   const lock = path.join(pipelineArtifactsDir(pipeline.id), "publication.lock");
@@ -6612,7 +6626,7 @@ async function settlePublicationRepair(
 
 async function settlePublicationRepairWithCustody(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, persist: () => void | Promise<void>,
-): Promise<boolean> {
+): Promise<boolean | "verified-publication"> {
   const repair = attempt.publicationRepair!;
   // An uncertain publisher retains running custody even after its child exits.
   // Reconcile it before changing the accepted head or restoring repair output.
@@ -6621,6 +6635,27 @@ async function settlePublicationRepairWithCustody(
     return false;
   }
   const worker = publicationRepairWorker(pipeline, attempt);
+  // The repair originally owned an unpublished checkout. Once the accepted
+  // checkout is clean and published, a quiescent producer owes no answer and
+  // an old rollback may no longer restore over that head. Keep the refusal
+  // and its snapshot as history, including across PR retries.
+  if (repair.satisfiedByPublication) return true;
+  if (!repair.committedSha && runningPassWithPublishedHead(pipeline)) {
+    const head = await currentPipelineBranchHead(pipeline, ports.exec);
+    if (head.ok && head.sha === pipeline.lastPassedCommit) {
+      const evidence = worker && await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      if (evidence?.conversationId && evidence.active === false && (evidence.hostGone === true || evidence.dead || evidence.idle)
+        && evidence.delivery?.state !== "in-flight" && !ports.conversationDeliveryOutstanding?.(evidence.conversationId)
+        && liveBackgroundTasks(evidence.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0) return "verified-publication";
+      ports.scheduleTick?.(1_000);
+      return false;
+    }
+    if (head.ok || repair.sha !== pipeline.lastPassedCommit || (repair.rollback && repair.rollback.phase !== "done")) {
+      attempt.error = passedPublicationCheckoutError(pipeline, attempt, head);
+      await park(pipeline, attempt.error);
+      return false;
+    }
+  }
   // A lost host cannot answer the repair prompt. Its output still belongs to
   // this attempt: settle it through the controller and send it to review.
   // Unknown activity and a live producer retain the ordinary repair protocol.

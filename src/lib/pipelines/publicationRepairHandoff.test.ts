@@ -7,8 +7,136 @@ import { RuntimeHost } from "@/runtime-host/host";
 import { serveRuntimeHost } from "@/runtime-host/socket";
 import { once } from "node:events";
 import { defaultPipelinePorts, settlePendingStageGit } from "./engine";
+import { publishPipelineBranch } from "./git";
 
 isolatePublicationGit();
+
+test.each(["unanswered", "rollback"] as const)(
+  "a verified publication advances a pass after the repair producer exits (%s)", async shape => {
+    const f = await fixture();
+    try {
+      const clock = "2026-11-26T18:47:00.000Z";
+      f.h.ports.now = () => clock;
+      let sends = 0;
+      f.h.ports.resumeSeveredTurn = async () => { sends++; return true; };
+      const refused = await f.commit("accepted implementation");
+      f.refuse();
+      await f.finish();
+      const lane = current(), attempt = lane.runs[0]!.attempts[0]!;
+      const repair = attempt.publicationRepair!;
+      expect(repair.sha).toBe(refused);
+      expect(repair.requestedAt).toBe(clock);
+      expect(sends).toBe(1);
+      const accepted = shape === "rollback" ? await f.commit("independently accepted repair") : refused;
+      if (shape === "rollback") {
+        const tree = await f.git(f.lane(), "rev-parse", "HEAD^{tree}");
+        repair.outcome = { status: "rejected", reason: "The repair turn timed out." };
+        repair.settledAt = clock;
+        const afterTree = await f.git(f.lane(), "rev-parse", `${refused}^{tree}`);
+        repair.rollback = { index: tree, tree, afterTree, tracked: ["file.txt"], untracked: [], head: accepted, phase: "restore" };
+      }
+      lane.lastPassedCommit = accepted;
+      savePipelines([lane]);
+      f.h.durableTurns.set(attempt.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(clock) });
+      f.h.ports.conversationTurnInterrupted = async () => "dead";
+      f.h.ports.publicationRepairProducerState = async () => "gone";
+      f.h.ports.stageRepairDelivery = async () => ({ state: "delivered", operationId: "refusal-delivery", safeToReplace: false });
+      let remoteReads = 0;
+      const target = lane.delivery!.target;
+      const exec = f.h.ports.exec;
+      f.h.ports.exec = async (command, args, ...rest) => {
+        if (command === "git" && args[0] === "ls-remote" && args.includes(target.branch)) {
+          remoteReads++;
+          return { code: 0, stdout: `${accepted}\t${target.branch}\n`, stderr: "" };
+        }
+        if (command === "git" && ["push", "restore", "clean", "update-ref", "commit"].includes(args[0]!)) {
+          throw new Error(`unexpected repair Git write: ${args[0]}`);
+        }
+        return exec(command, args, ...rest);
+      };
+      expect((await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).error).toBeUndefined();
+      expect(await publishPipelineBranch(current(), f.h.ports.exec, { acceptedSha: accepted, now: f.h.ports.now }))
+        .toMatchObject({ ok: true, remote: "published", sha: accepted });
+      const receipt = current().delivery!.operation!;
+      expect(receipt.state).toBe("settled");
+      expect(receipt.id).not.toBe(repair.operationId);
+      expect(remoteReads).toBe(1);
+
+      if (shape === "rollback") {
+        const resumed = await repairController(f, null, undefined, false, true);
+        expect(resumed.code, resumed.stderr).toBe(0);
+      } else await settlePendingStageGit(f.h.ports);
+      const result = current(), settled = result.runs[0]!.attempts[0]!;
+      expect(result).toMatchObject({ lastPassedCommit: accepted, publishedCommit: accepted, cursor: {
+        stageId: "review", state: "pending", activatedBy: { stageId: "build", attempt: 1, edge: "pass" },
+      } });
+      expect(settled.publicationRepair).toMatchObject({ sha: refused, operationId: repair.operationId, settledAt: clock });
+      expect(settled.publicationRepair?.satisfiedByPublication).toEqual({ operationId: receipt.id, sha: accepted });
+      expect(settled.publicationRepair?.outcome).toEqual(repair.outcome);
+      expect(settled.publicationRepair?.rollback).toEqual(repair.rollback);
+      expect(settled.report).toEqual(attempt.report);
+      expect(settled.verdict).toEqual(attempt.verdict);
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(accepted);
+      expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
+      expect(current().delivery!.operation!.id).toBe(receipt.id);
+      expect(await settlePendingStageGit(f.h.ports)).toBe(false);
+      await tickPipelines([], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      expect(current().runs.find(run => run.stageId === "review")?.attempts).toHaveLength(1);
+      expect(f.h.spawnInputs).toHaveLength(2);
+      expect(sends).toBe(1);
+      expect(remoteReads).toBe(1);
+    } finally { f.close(); }
+  });
+
+test.each(["policy-refusal", "unknown-transport", "wrong-sha", "moved-checkout", "active", "queued", "owner-changed"] as const)(
+  "publication repair does not adopt a pass from %s", async shape => {
+    const f = await fixture();
+    try {
+      const clock = "2026-11-26T18:47:00.000Z";
+      f.h.ports.now = () => clock;
+      f.h.ports.resumeSeveredTurn = async () => true;
+      const accepted = await f.commit("accepted implementation");
+      f.refuse();
+      await f.finish();
+      const lane = current(), attempt = lane.runs[0]!.attempts[0]!;
+      const repair = attempt.publicationRepair!;
+      expect(repair.requestedAt).toBe(clock);
+      repair.settledAt = clock;
+      repair.outcome = { status: "rejected", reason: "The repair turn timed out." };
+      const confirmed = { ok: true, sha: accepted, remote: "published" } as const;
+      const delivery = lane.delivery!;
+      delivery.operation = { id: "verified-test-operation", requestKey: "pass:build:1", state: "settled", passedStage: true,
+        epoch: delivery.epoch, sha: accepted,
+        result: shape === "policy-refusal" ? { ok: false, error: "fixture privacy gate refusal" }
+          : shape === "unknown-transport" ? { ok: true, sha: accepted, remote: "unreachable", detail: "fixture has no remote result" }
+          : shape === "wrong-sha" ? { ...confirmed, sha: lane.baseRef } : confirmed };
+      lane.publishedCommit = accepted;
+      savePipelines([lane]);
+      const local = shape === "moved-checkout" ? await f.commit("later producer work") : accepted;
+      f.h.ports.conversationAgentActive = async () => shape === "active";
+      f.h.ports.conversationTurnInterrupted = async () => shape === "active" ? null : "dead";
+      f.h.ports.publicationRepairProducerState = async () => {
+        if (shape === "owner-changed") {
+          const superseded = current();
+          superseded.delivery!.epoch++;
+          delete superseded.delivery!.operation;
+          savePipelines([superseded]);
+        }
+        return shape === "active" ? "active" : "gone";
+      };
+      f.h.ports.stageRepairDelivery = async () => ({ state: shape === "queued" ? "in-flight" : "delivered",
+        operationId: "refusal-delivery", safeToReplace: false });
+      await settlePendingStageGit(f.h.ports);
+      const result = current();
+      expect(result.cursor?.stageId).toBe("build");
+      expect(result.runs[0]!.attempts[0]!.publicationRepair?.satisfiedByPublication).toBeUndefined();
+      expect(result.lastPassedCommit).toBe(accepted);
+      if (shape === "owner-changed") expect(result.delivery?.epoch).toBe(delivery.epoch + 1);
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(local);
+      expect(f.h.spawnInputs).toHaveLength(1);
+    } finally { f.close(); }
+  });
 
 test.each(["clean", "staged", "staged-unstaged", "saved-intent"] as const)(
   "a dead repair retains accepted history after rollback (%s)", async shape => {
@@ -196,7 +324,7 @@ test.each(["dead", "unhosted", "scoped-unhosted", "conflict", "idle", "running",
     }
   });
 
-async function repairController(f: Awaited<ReturnType<typeof fixture>>, crash: "intent" | "commit" | "accepted" | null, race?: "index" | "worktree", hosted = false) {
+async function repairController(f: Awaited<ReturnType<typeof fixture>>, crash: "intent" | "commit" | "accepted" | null, race?: "index" | "worktree", hosted = false, verified = false) {
   return realExec("bun", ["-e", `
       const { spyOn } = await import("bun:test");
       const pullRequests = await import("./src/lib/pipelines/stagePullRequest.ts");
@@ -213,9 +341,16 @@ async function repairController(f: Awaited<ReturnType<typeof fixture>>, crash: "
       ports.scheduleTick = () => {};
       ports.conversationAgentActive = async () => false;
       ports.publicationRepairProducerGone = undefined;
+      if (${verified}) {
+        ports.publicationRepairProducerState = async () => "gone";
+        ports.stageRepairDelivery = async () => ({ state: "delivered", operationId: "refusal-delivery", safeToReplace: false });
+      }
       ports.conversationTurnInterrupted = async () => ${hosted} ? "idle" : "dead";
       ports.conversationDeliveryOutstanding = () => false;
-      ports.resumeSeveredTurn = async () => true;
+      ports.resumeSeveredTurn = async () => {
+        if (${verified}) throw new Error("unexpected repair turn");
+        return true;
+      };
       ports.durableTurnEvidence = async () => {
         const repair = loadPipelines()[0].runs[0].attempts[0].publicationRepair;
         const ts = Math.max(Date.parse(ports.now()), repair.messageTs ?? 0) + 1;
@@ -228,6 +363,9 @@ async function repairController(f: Awaited<ReturnType<typeof fixture>>, crash: "
         const repair = loadPipelines()[0].runs[0].attempts[0].publicationRepair;
         if (${JSON.stringify(crash)} === "accepted" && repair.committedSha
           || ${JSON.stringify(crash)} === "intent" && repair.commitStartedHead && !repair.committedSha) process.exit(0);
+        if (${verified} && args[0] === "git" && ["push", "restore", "clean", "update-ref", "commit"].includes(args[1][0])) {
+          throw new Error("unexpected repair Git write: " + args[1][0]);
+        }
         const result = await realExec(...args);
         if (args[0] === "git" && args[1].join(" ") === "diff --quiet --no-ext-diff --no-textconv" && result.code === 0) checkpointValidated = true;
         if (${JSON.stringify(race ?? null)} && checkpointValidated && !raced && repair.commitStartedHead && !repair.committedSha

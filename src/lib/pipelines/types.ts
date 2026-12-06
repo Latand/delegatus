@@ -782,6 +782,8 @@ export type PipelineStageAttempt = {
     commitCustody?: { branch: string; tree: string; paths: string[] };
     committedSha?: string;
     republishQueued?: true;
+    /** A verified publication ended the turn and retired any rollback. */
+    satisfiedByPublication?: { operationId: string; sha: string };
     reviewRequired?: boolean;
     /** The park the refusal would have caused (its cause and action on the
         first line). Every park after the repair starts with that line. */

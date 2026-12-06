@@ -233,6 +233,9 @@ function isPublicationRepairCheckpoint(value: unknown): boolean {
   return (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
       && typeof repair.cleanHead.branch === "string" && !!repair.cleanHead.branch
       && (repair.cleanHead.ignoredPaths === undefined || paths(repair.cleanHead.ignoredPaths)))
+    && (repair.satisfiedByPublication === undefined || !!repair.satisfiedByPublication
+      && typeof repair.satisfiedByPublication.operationId === "string" && !!repair.satisfiedByPublication.operationId
+      && sha(repair.satisfiedByPublication.sha) && typeof repair.settledAt === "string" && Number.isFinite(Date.parse(repair.settledAt)))
     && (repair.rollback === undefined || !!repair.rollback && [repair.rollback.index, repair.rollback.tree, repair.rollback.afterTree].every(sha)
       && (repair.rollback.head === undefined || sha(repair.rollback.head))
       && paths(repair.rollback.tracked) && paths(repair.rollback.untracked) && ["restore", "clean", "done"].includes(repair.rollback.phase));
