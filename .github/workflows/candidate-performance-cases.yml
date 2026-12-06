@@ -1,0 +1,184 @@
+name: Candidate performance cases
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/candidate-performance*.yml
+      - Dockerfile
+      - bin/**
+      - bun.lock
+      - bunfig.toml
+      - next.config.*
+      - package.json
+      - patches/**
+      - scripts/*candidate*
+      - scripts/build-*.ts
+      - scripts/verify-viewer-runtime.ts
+      - src/app/api/runtime/**
+      - src/lib/agent/*[Rr]egistry*
+      - src/lib/delivery*
+      - src/lib/runtime/*[Dd]elivery*
+      - src/lib/runtime/*[Ss]ettlement*
+      - src/lib/runtime/client.ts
+      - src/lib/runtime/connectionPool.ts
+      - src/lib/runtime/deadlines.ts
+      - src/lib/state/registryRecords.ts
+      - src/lib/viewerInstrumentation.ts
+      - src/runtime-host/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-performance-cases-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cases:
+    name: Candidate performance (scale 0.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Read the image pins and bind the evidence to the PR head
+        id: pins
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          EVIDENCE="$RUNNER_TEMP/candidate-case-evidence"
+          mkdir -p "$EVIDENCE"
+          printf 'EVIDENCE=%s\n' "$EVIDENCE" >> "$GITHUB_ENV"
+          git show -s --format='commit %H%ntree %T' | tee "$EVIDENCE/revision.txt"
+          mapfile -t pins < <(sed -nE 's/^RUN npm install -g bun@([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' Dockerfile | sort -u)
+          test "${#pins[@]}" -eq 1
+          printf 'bun=%s\n' "${pins[0]}" >> "$GITHUB_OUTPUT"
+          node_pin="$(sed -nE 's/^FROM node:([0-9]+\.[0-9]+\.[0-9]+)-.* AS build$/\1/p' Dockerfile)"
+          test -n "$node_pin"
+          printf 'node=%s\n' "$node_pin" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.pins.outputs.node }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pins.outputs.bun }}
+      - name: Install locked dependencies and verify the browser
+        env:
+          EXPECTED_BUN: ${{ steps.pins.outputs.bun }}
+        run: |
+          set -euo pipefail
+          test "$(bun --version)" = "$EXPECTED_BUN"
+          chrome="$(command -v google-chrome)"
+          test -x "$chrome"
+          printf 'CHROME_BIN=%s\n' "$chrome" >> "$GITHUB_ENV"
+          { bun --revision; node --version; "$chrome" --version; } | tee "$EVIDENCE/tools.txt"
+          bun install --frozen-lockfile
+      - name: Build the production Viewer
+        env:
+          HOME: ${{ runner.temp }}/candidate-build/home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/candidate-build/config
+          XDG_CACHE_HOME: ${{ runner.temp }}/candidate-build/cache
+          LLV_STATE_DIR: ${{ runner.temp }}/candidate-build/state
+          TMPDIR: ${{ runner.temp }}/candidate-build/tmp
+          NEXT_TELEMETRY_DISABLED: "1"
+          NEXT_PUBLIC_RUNTIME_UI: "1"
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          bun run build
+          test -s .next/BUILD_ID
+      - name: Run all five cases and verify the isolated delivery mutation
+        env:
+          LLV_CANDIDATE_PERFORMANCE_FULL: "0"
+          LLV_CANDIDATE_CASE_REPORTS: "1"
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+          DELEGATUS_AGENT_CPU: "off"
+        run: |
+          set -euo pipefail
+          test_file=./src/runtime-host/candidatePerformanceRun.test.ts
+          slow_case='an induced slow candidate is refused and keeps duration observations as warnings'
+          run_cases() (
+            local mode="$1" private
+            shift
+            private="$(mktemp -d "$RUNNER_TEMP/cpc.XXXXXX")"
+            trap 'rm -rf -- "$private"' EXIT
+            export HOME="$private/home" XDG_CONFIG_HOME="$private/config" XDG_CACHE_HOME="$private/cache"
+            export LLV_STATE_DIR="$private/state" TMPDIR="$private/tmp"
+            mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+            if [[ "$mode" == mutated ]]; then
+              export LLV_CANDIDATE_PERFORMANCE_BIN="$private/bun-shim"
+              {
+                printf '#!/usr/bin/env bash\nset -euo pipefail\nexport LLV_CANDIDATE_CASE_TMP=%q\n' "$TMPDIR"
+                cat <<'SH'
+          if [[ "${2:-}" == --viewer && "${5:-}" == --name && "${6:-}" == b ]]; then
+            bun "$@"
+            exec bun src/runtime-host/fixtures/mutateCandidateDelivery.ts "$@"
+          fi
+          exec bun "$@"
+          SH
+              } > "$LLV_CANDIDATE_PERFORMANCE_BIN"
+              chmod +x "$LLV_CANDIDATE_PERFORMANCE_BIN"
+            fi
+            setsid --wait timeout --kill-after=10s 25m bun test "$test_file" \
+              --reporter=junit --reporter-outfile "$EVIDENCE/$mode.xml" "$@" </dev/null
+          )
+          run_cases normal 2>&1 | tee "$EVIDENCE/normal.log"
+          status=0
+          run_cases mutated --test-name-pattern "^$slow_case$" 2>&1 | tee "$EVIDENCE/mutated.log" || status=$?
+          printf 'Mutation test exit %s\n' "$status" | tee -a "$EVIDENCE/mutated.log"
+          test "$status" -eq 1
+
+          python3 - "$EVIDENCE" "$slow_case" <<'PY'
+          import json
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          evidence = Path(sys.argv[1])
+          slow_case = sys.argv[2]
+          breach = "retained launch or delivery evidence changed"
+          prefix = "[candidate performance] report "
+
+          def observed(mode):
+              cases = ET.parse(evidence / f"{mode}.xml").findall(".//testcase")
+              return [case for case in cases if case.find("skipped") is None]
+
+          def reports(mode):
+              return [json.loads(line[len(prefix):]) for line in (evidence / f"{mode}.log").read_text().splitlines()
+                      if line.startswith(prefix)]
+
+          normal = observed("normal")
+          assert len(normal) == 5 and all(case.find("failure") is None and case.find("error") is None for case in normal), \
+              "expected five passing scale-0.1 cases"
+          clean_reports = reports("normal")
+          assert len(clean_reports) == 5 and all(r["measurements"]["dataset"]["scale"] == 0.1 for r in clean_reports)
+          [browser] = [r for r in clean_reports if r.get("induced") == ["server-stall"]]
+          assert browser["measurements"]["browser"]["views"] == 8
+          [clean] = [r for r in clean_reports if r.get("inducedDelayMs") == 600]
+          assert clean["measurements"]["deliveryEvidence"]["preserved"] and breach not in clean["breaches"]
+
+          [mutated] = observed("mutated")
+          assert mutated.attrib["name"] == slow_case
+          failure = mutated.find("failure")
+          assert failure is not None and breach in ET.tostring(failure, encoding="unicode"), "expected the delivery evidence assertion to fail"
+          [red] = reports("mutated")
+          assert red["measurements"]["dataset"]["scale"] == 0.1 and red["inducedDelayMs"] == 600
+          assert not red["ok"] and not red["measurements"]["deliveryEvidence"]["preserved"] and breach in red["breaches"]
+          assert any(re.fullmatch(r"delivery evidence: 20 of 20 .*changed 1: heldDeliveries/performance-delivery-\d+", line)
+                     for line in red["log"]), "expected exactly one changed row after all dead deliveries settled"
+          print(f"Five cases passed. The mutation failed the named assertion: {breach}")
+          PY
+      - name: Retain exact-head case evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-performance-cases-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-case-evidence/
+          if-no-files-found: error
