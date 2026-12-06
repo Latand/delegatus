@@ -10,6 +10,8 @@
  *   ?lang=uk|en           the interface language (uk by default)
  *   &seat=beside          the orchestrator seat open beside the board
  *   &overview=1           the Overview instead of the delegatus board
+ *   &longName=1           the rail's second project carries a name longer than the rail,
+ *                         so the group under Overview is read beside one
  *   &done=1               «Готово» pinned above the decisions and the report log (docs/design/done-section.md):
  *                         a visible change with its before/after, a deploy, a
  *                         publication, ten technical fixes, three without a PR,
@@ -75,6 +77,7 @@ const MIN = 60;
 
 const KEYS = { delegatus: "delegatus", shop: "shop-web", bot: "tg-bot" } as const;
 const NAMES: Record<string, string> = { [KEYS.delegatus]: "delegatus", [KEYS.shop]: "shop-web", [KEYS.bot]: "tg-bot" };
+if (params.has("longName")) NAMES[KEYS.shop] = "shop-web-storefront-checkout-and-fulfilment-service";
 
 let seq = 0;
 const idOf = (path: string) => `conversation_${(path.split("/").pop() ?? "").replace(".jsonl", "")}`;

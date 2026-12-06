@@ -49,7 +49,7 @@ brief and the pinned specification:
 | Sidebar group Overview → Legatus → New agent, desktop | on main since #4690 (2026-12-02) | See [Desktop rail group on main](#desktop-rail-group-on-main) |
 | The same group on the phone | on main since #4690 | `src/components/mobile/MobileProjectSheet.tsx:327-362`. Overview keeps `Layers` (`:328`). Rows are 44 px `MobileSheetRow`. A divider follows the group (`:364`). |
 | Legatus item | a real row with no placeholder: the seat, screen and tick shipped in #4535 and #4690 | `src/components/legatus/railSystem.ts:5-16` |
-| Thin line between the group and the projects | phone only | The desktop group at `ProjectRail.tsx:429-455` has no line. The phone uses `MobileSheetDivider` (`src/components/mobile/MobileSheet.tsx:340-342`). |
+| Thin line between the group and the projects | phone on main; desktop added by this lane (B1) | The desktop group at `ProjectRail.tsx:429-455` had no line on the base. B1 adds `data-rail-system-divider` after it. The phone uses `MobileSheetDivider` (`src/components/mobile/MobileSheet.tsx:340-342`). |
 | New agent press on main | interim: opens a draft on the project on screen, or on the first rail project when the press comes from Overview or Legatus | `src/components/Viewer.tsx:1177-1184`, `src/components/legatus/newAgentRequest.ts`, `src/components/ProjectDashboard.tsx:1356-1361` |
 | The window | PR #4777, open. Head `711f4aeb` was pushed 2026-12-03. Its lane, a19e8388 on another installation, holds commit `3e2c59c7` (2026-12-03 06:40 +02:00), which is not pushed. That checkout has no uncommitted changes. | On the PR head: `src/components/newAgent/` (`NewAgentHost`, `ProjectLine`, `newAgentDrafts`) and `docs/design/new-agent-window/README.md` |
 | Home folder default | in #4777 | The window sends `cwd: "~"`. `GET /api/spawn` gives the home project only to the owner. |
@@ -241,6 +241,21 @@ beside `route.test.ts:134`. Use isolated `HOME`, `XDG_CONFIG_HOME`, `TMPDIR` and
 - A direct operator launch with `cwd: "~"` and no parent reserves exactly one
   `operatorLaunchWake`, and it names the home directory project.
 - The same request with a parent reserves no wake.
+
+### What this lane landed
+
+| Item | Where |
+|---|---|
+| B1 | `src/components/ProjectRail.tsx`: a 1 px `bg-border` line after the system group, with 6 px above and below, as the phone's `MobileSheetDivider` draws it. The group's own bottom margin moved from 4 to 6 px for it. |
+| B1 test | `src/components/ProjectRail.system.dom.test.tsx`: order, one line outside the group, no `aria-current` on New agent, the numbers in the project rows' columns, filtering and pinning, uk and en, 1280 and 390 px. |
+| B2, desktop | `src/components/kanban/kanbanBoard.browser.test.tsx`, the block «the sidebar group under Overview». It adds the fixture option `longName` to `src/components/attention/needsYouPanel.fixture.tsx`. |
+| B2, phone | `src/components/mobile/issue1671Evidence.browser.test.tsx`, the block «the sidebar group under Overview on the phone». The phone rows are read here, beside the Legatus screen's own case, over the same fixture. |
+| B4 | `src/app/api/spawn/route.test.ts`, the two cases «a quick launch with no project…» and «the same quick launch under a parent…». |
+| B3 | Not done here. #4777 was open and unmerged when this lane built, and `NewAgentHost` is not on main, so its `VIEWS` list is not here to extend. The lane that merges second adds 768 and 600 px (§7). |
+
+The evidence cases run under the drivers' own gates (`LLV_KANBAN_BROWSER_TEST=1`
+and `LLV_SWIPE_BROWSER_TEST=1`, with `CHROME_BIN`), in the cloud and visual-review
+stages. This lane's build ran none of them.
 
 **Out of scope for this lane:**
 
