@@ -500,7 +500,7 @@ export interface PipelinePorts {
   conversationInterruption?(conversationId: string, options?: { fresh?: boolean }): StageInterruption | null | Promise<StageInterruption | null>;
   /** Keep the cut fence through the retry cursor's commit. */
   withRetryCut?<T>(conversationId: string, commit: (cut: StageInterruption | null) => Promise<T>): Promise<T>;
-  withRetryRegistryWriter?(commit: () => void): boolean;
+  withRetryRegistryWriter?(stateFilename: string, validate: () => void, commit: () => void): boolean;
   /** When a service restart last cut this conversation's turn: the release
       that handed its host over, or the boot that found the turn in flight,
       recorded it. Null for every conversation no restart cut. */
@@ -2817,7 +2817,19 @@ export function defaultPipelinePorts(
     conversationInterruption: async (conversationId, options) => cutView(await newestCut(conversationId, options?.fresh)),
     withRetryCut: async (conversationId, commit) => await withInterruptionObligationAdmission(interruptionObligationDirectory(registry.filename),
       store => commit(cutView(cutFor(store.list(), conversationId)))),
-    withRetryRegistryWriter: commit => registry.deliveryWriteNow({ label: "pipelines.suspended-retry" }, commit).acquired,
+    withRetryRegistryWriter: (stateFilename, validate, commit) => {
+      if (registry.deliveryWriterSharesDatabase(stateFilename)) {
+        // The admitted state writer already excludes delivery writes here.
+        validate();
+        if (!registry.deliveryWriterSharesDatabase(stateFilename)) return false;
+        commit();
+        return true;
+      }
+      return registry.deliveryWriteNow({ label: "pipelines.suspended-retry" }, () => {
+        validate();
+        commit();
+      }).acquired;
+    },
     /* A release records the cut as it hands a host over and a booting Viewer
        records the ones nobody released; either is the service restarting. */
     conversationRestartCut: async (conversationId) => {
@@ -18583,15 +18595,14 @@ async function applyPipelinePatch(
             const custodyChanged = new Error(custodyRefusal.error);
             const registryUnavailable = new Error("the suspended attempt's delivery custody could not be verified because the registry writer was unavailable. Retry once it settles");
             try {
-              await persist([pipeline], commit => {
-                // Admission to the state writer can wait. Take the registry writer
-                // without waiting and keep delivery fenced until the retry commits.
-                if (!ports.withRetryRegistryWriter?.(() => {
+              await persist([pipeline], (commit, stateFilename) => {
+                // State writer admission can wait. Check custody again with
+                // delivery fenced through the retry commit.
+                if (!ports.withRetryRegistryWriter?.(stateFilename, () => {
                   assertAuthority?.();
                   if (!exitStillCurrent()) throw exitChanged;
                   if (continuationHeld()) throw custodyChanged;
-                  commit();
-                })) throw registryUnavailable;
+                }, commit)) throw registryUnavailable;
               });
             } catch (error) {
               if (error === exitChanged) return exitRefusal;

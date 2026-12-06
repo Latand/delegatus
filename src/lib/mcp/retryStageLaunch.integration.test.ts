@@ -45,6 +45,7 @@ const { pipelineCorpus } = await import("@/lib/pipelines/fixtures/corpus");
 const { savePipelines, loadPipelines, pipelineIdentity } = await import("@/lib/pipelines/store");
 const { defaultPipelinePorts, getPipeline, patchPipeline, tickPipelines } = await import("@/lib/pipelines/engine");
 const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+const { publishRegistryBackendIdentity, REGISTRY_BACKEND_ENV } = await import("@/lib/agent/registryBackendIdentity");
 const { captureProcessIdentity } = await import("@/lib/processIdentity");
 const { observeHostExit, readHostExit } = await import("@/lib/runtime/hostExit");
 const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
@@ -192,7 +193,16 @@ test("retry-stage by stage retries a stage whose agent started and ended on a fa
   }
 });
 
-test.each(["confirmed exit", "missing exit", "new generation", "queued delivery", "delivery during writer admission", "registry writer busy"] as const)("retry-stage preserves a failed suspension with %s", async custody => {
+test.each([
+  ["split", "confirmed exit"],
+  ["split", "missing exit"],
+  ["split", "new generation"],
+  ["split", "queued delivery"],
+  ["split", "delivery during writer admission"],
+  ["split", "registry writer busy"],
+  ["shared", "confirmed exit"],
+  ["shared", "delivery during writer admission"],
+] as const)("retry-stage preserves a failed suspension with %s storage and %s", async (layout, custody) => {
   const root = fs.mkdtempSync(path.join(sandbox, "suspended-"));
   const pipeline = parkedPipeline();
   pipeline.repoDir = path.join(root, "repo");
@@ -224,8 +234,26 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
   fs.writeFileSync(notes, "Untracked notes\n");
   const changes = git("diff");
 
-  const registryFile = path.join(root, "registry.sqlite");
-  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: registryFile });
+  const stateDir = process.env.LLV_STATE_DIR!;
+  const stateFile = path.join(layout === "shared" ? root : stateDir, "state.sqlite");
+  const registryFile = layout === "shared" ? stateFile : path.join(root, "registry.sqlite");
+  const registryJson = path.join(root, "registry.json");
+  const openRegistry = () => {
+    if (layout === "split") {
+      return new AgentRegistry(registryJson, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: registryFile });
+    }
+    // Open the shared file named by the published descriptor.
+    new Database(registryFile, { create: true }).close();
+    publishRegistryBackendIdentity(registryJson, "sqlite", registryFile);
+    const registryMode = process.env[REGISTRY_BACKEND_ENV];
+    delete process.env[REGISTRY_BACKEND_ENV];
+    try {
+      return new AgentRegistry(registryJson, undefined, undefined, { resolveBackendIdentity: true });
+    } finally {
+      if (registryMode !== undefined) process.env[REGISTRY_BACKEND_ENV] = registryMode;
+    }
+  };
+  const registry = openRegistry();
   const receipts = new SqliteMcpReceiptStore(path.join(root, "mcp.sqlite"));
   const previousRegistry = agentRegistry();
   setAgentRegistryForTests(registry);
@@ -253,6 +281,7 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
   let writer: Database | undefined;
   let deliveryRace: Promise<{ waited: boolean; delivery: ReturnType<typeof registry.holdDelivery> }> | undefined;
   try {
+    if (layout === "shared") process.env.LLV_STATE_DIR = root;
     const identity = captureProcessIdentity(child.pid!);
     if (custody !== "missing exit") observeHostExit(child, identity);
     const original = reservation(2, "limited", "fixture-original-attempt");
@@ -308,19 +337,24 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
         if (writer || conversationId !== original.conversationId) return outstanding;
         if (custody === "delivery during writer admission") {
           expect(outstanding).toBe(false);
-          const stateWriter = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+          const stateWriter = new Database(stateFile);
           writer = stateWriter;
           stateWriter.exec("BEGIN IMMEDIATE");
           deliveryRace = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
             try {
               const waited = stateLockWaitsInFlight().some(wait => wait.callSite === "state.transaction.pipelines");
-              const delivery = await registry.holdDeliveryOffLoop(original.conversationId, "Continue the fixture", "fixture-race-delivery");
+              // With a shared file, release the blocking writer and give the
+              // delivery the next write before yielding to the waiting retry.
+              if (layout === "shared") stateWriter.exec("ROLLBACK");
+              const delivery = layout === "shared"
+                ? registry.holdDelivery(original.conversationId, "Continue the fixture", "fixture-race-delivery")
+                : await registry.holdDeliveryOffLoop(original.conversationId, "Continue the fixture", "fixture-race-delivery");
               if (!delivery) throw new Error("fixture delivery failed to acquire the registry writer");
               const stored = registry.heldDeliveryById(delivery.id);
               if (!stored) throw new Error("fixture delivery is missing from the registry");
               return { waited, delivery: stored };
             } finally {
-              stateWriter.exec("ROLLBACK");
+              if (stateWriter.inTransaction) stateWriter.exec("ROLLBACK");
             }
           });
         } else if (custody === "registry writer busy") {
@@ -415,6 +449,7 @@ test.each(["confirmed exit", "missing exit", "new generation", "queued delivery"
     await p?.close();
     stopTick();
     setAgentRegistryForTests(previousRegistry);
+    process.env.LLV_STATE_DIR = stateDir;
     registry.close();
     receipts.close();
   }

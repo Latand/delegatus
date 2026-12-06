@@ -1062,14 +1062,15 @@ function isBusyError(error: unknown): boolean {
   return /database is (?:locked|busy)|SQLITE_BUSY/i.test(message);
 }
 
+/** Runs with the state writer admitted. Commit synchronously or throw to roll back. */
+export type StateCommitFence = (commit: () => void, databaseFilename: string) => void;
+
 function withImmediateTransaction<T>(
   db: Database,
   busyMessage: string,
   operation: () => T,
   collection?: string,
-  // An external writer fence can span the commit. The callback must commit
-  // synchronously or throw so this transaction rolls back.
-  withCommit?: (commit: () => void) => void,
+  withCommit?: StateCommitFence,
 ): T {
   assertOperationLease();
   stateLockAttempt(`state.transaction.${collection ?? "import"}`, () => db.exec("BEGIN IMMEDIATE"), collection);
@@ -1092,7 +1093,7 @@ function withImmediateTransaction<T>(
       assertOperationLease();
       db.exec("COMMIT");
     };
-    if (withCommit) withCommit(commit);
+    if (withCommit) withCommit(commit, db.filename);
     else commit();
     if (after > before) noteStateCommit();
     return result;
@@ -1112,7 +1113,7 @@ export async function stateTransactionAsync<T>(
   collection: string,
   operation: (db: Database) => T,
   afterCommit?: (result: T) => void,
-  withCommit?: (commit: () => void) => void,
+  withCommit?: StateCommitFence,
 ): Promise<T> {
   return waitForStateLock(`state.transaction.${collection}`, () => withStateWriter(filename, (db) => {
     const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection, withCommit);
@@ -3755,7 +3756,7 @@ export class SqliteStateCollection<T> {
   }
 
   async mutate<R>(
-    operation: (records: T[], persist: (records?: readonly T[], withCommit?: (commit: () => void) => void) => Promise<void>) => Promise<R> | R,
+    operation: (records: T[], persist: (records?: readonly T[], withCommit?: StateCommitFence) => Promise<void>) => Promise<R> | R,
     beforePersist?: (context: StateMutationContext<T>) => void,
     controllerOnly = false,
     lockWaitMs?: number,
