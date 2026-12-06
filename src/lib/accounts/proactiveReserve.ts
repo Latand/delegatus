@@ -10,7 +10,7 @@ export function proactiveAccountReserveError(accountId: string | null | undefine
   if (!observation || observation.accountId !== accountId || !observation.authenticated
     || observation.provenance.source !== "live" || observation.provenance.reason !== null || observation.provenance.staleSince !== null) return "proactive capacity requires a successful live observation";
   if ([observation.observedAt, observation.authCheckedAt].some(at => {
-    const time = Date.parse(at);
+    const time = Date.parse(at ?? "");
     return !Number.isFinite(time) || now < time || now - time > AUTO_BALANCE_FRESH_MS;
   })) return "proactive capacity observation is stale";
   if (observation.limitReached || accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits)) return "proactive account capacity is exhausted";

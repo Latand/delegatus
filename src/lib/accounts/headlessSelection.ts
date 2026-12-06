@@ -26,7 +26,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const guarded = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits);
   if (guarded && !paidCredits) return { kind: "exhausted", ...guarded };
   const observedAt = Date.parse(observation.observedAt);
-  const authCheckedAt = Date.parse(observation.authCheckedAt);
+  const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
+  const authAge = now - authCheckedAt;
+  const authFresh = authAge >= 0 && authAge <= FRESH_QUOTA_MS;
+  if (observation.engine === "codex" && observation.authenticated === false && authFresh) return { kind: "unavailable" };
   if (!Number.isFinite(observedAt) || !Number.isFinite(authCheckedAt) || now < observedAt || now < authCheckedAt) {
     return { kind: "unknown" };
   }
@@ -42,12 +45,13 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       && window.resetsAt! > 0 && window.resetsAt! <= Math.floor(now / 1000))) return { kind: "unknown" };
   }
   const observationFresh = now - observedAt <= FRESH_QUOTA_MS;
-  const authFresh = now - authCheckedAt <= FRESH_QUOTA_MS;
   const copilotTranscript = observation.engine === "copilot" && observation.provenance.source === "transcript";
   /* Freshness is decided before auth: an old negative auth probe says unknown,
      preserving the account as a fallback while its next probe is pending. */
   if (!authFresh || (!observationFresh && !copilotTranscript)) return { kind: "unknown" };
-  if (!observation.authenticated) return observationFresh ? { kind: "unavailable" } : { kind: "unknown" };
+  if (observation.authenticated !== true) {
+    return observation.authenticated === false && observationFresh ? { kind: "unavailable" } : { kind: "unknown" };
+  }
   if (paidCredits) return { kind: "available", remaining: 0, resetsAt: null };
   /* The provider's own word that the limit is reached holds without a window
      to read beside it (a workspace member's reading can carry none); it names

@@ -88,7 +88,10 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
     engine: observation.engine,
     accountId: observation.accountId,
     authenticated: observation.authenticated,
-    authCheckedAt: new Date(observation.authCheckedAt ?? observation.observedAt).toISOString(),
+    authCheckedAt: observation.authenticated === null
+      ? null
+      : new Date(observation.authCheckedAt ?? observation.observedAt).toISOString(),
+    ...(observation.engine === "codex" && observation.authenticated === false ? { confirmedSignOut: true } : {}),
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: new Date(observation.observedAt).toISOString(),
@@ -97,6 +100,14 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
     ...(observation.limitReached === undefined ? {} : { limitReached: observation.limitReached }),
     ...(observation.lastQuotaEventAt === undefined ? {} : { lastQuotaEventAt: observation.lastQuotaEventAt }),
   };
+}
+
+/** Use the last confirmed check when a quota read supplies no auth evidence. */
+export function carriedQuotaAuth(previous: DurableQuotaObservation | undefined): Pick<QuotaObservation, "authenticated" | "authCheckedAt"> {
+  const checkedAt = Date.parse(previous?.authCheckedAt ?? "");
+  return typeof previous?.authenticated === "boolean" && Number.isFinite(checkedAt)
+    ? { authenticated: previous.authenticated, authCheckedAt: checkedAt }
+    : { authenticated: null };
 }
 
 /**
@@ -235,18 +246,17 @@ const productionProbe: QuotaProbePort = {
     } catch (error) {
       // The reader owns redacted server-local detail and returns a closed code
       // suitable for the durable quota registry.
-      const limits = await readCodexLimits({ account: candidate, liveReader: async () => Promise.reject(error) });
+      const limits = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
       /* An empty transcript fallback after a failed live probe observed
          nothing — rethrow so the controller keeps the last known reading. */
-      if (!limits.data) throw error;
+      if (!limits.data || limits.data.capturedAt === null) throw error;
       return {
         engine,
         accountId: candidate.id,
-        authenticated: false,
-        authCheckedAt: now,
+        authenticated: null,
         limits: limits.data,
         provenance: { source: limits.source, reason: limits.reason, staleSince: null },
-        observedAt: now,
+        observedAt: Math.round(limits.data.capturedAt * 1_000),
         envelope: null,
       };
     }
@@ -303,52 +313,24 @@ export class QuotaController {
      The carried observation keeps the previous limits and timestamps and is
      marked as cache provenance, which keeps it ineligible for auto-balance
      decisions (those require a fresh live observation). */
-  private carryForward(engine: QuotaEngine, accountId: string, reason: string, now: number): QuotaObservation {
-    const previous = this.registry.quotaObservations(engine).find(row => row.accountId === accountId);
+  private carryForward(engine: QuotaEngine, accountId: string, reason: string, now: number, previous: DurableQuotaObservation | undefined): QuotaObservation {
     const carriedWatermark = engine === "antigravity" ? antigravityObservationEventSec(previous) : null;
-    if (previous?.limits) {
-      return {
-        engine,
-        accountId,
-        authenticated: previous.authenticated,
-        authCheckedAt: Date.parse(previous.authCheckedAt) || now,
-        limits: previous.limits,
-        provenance: {
-          source: "cache",
-          reason,
-          staleSince: previous.provenance.staleSince ?? previous.observedAt,
-        },
-        observedAt: Date.parse(previous.observedAt) || now,
-        envelope: null,
-        resetCredits: previous.resetCredits ?? null,
-        ...(previous.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
-        ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
-      };
-    }
-    if (previous) {
-      return {
-        engine,
-        accountId,
-        authenticated: previous.authenticated,
-        authCheckedAt: Date.parse(previous.authCheckedAt) || now,
-        limits: null,
-        provenance: { source: "unavailable", reason, staleSince: previous.provenance.staleSince ?? null },
-        observedAt: Date.parse(previous.observedAt) || now,
-        envelope: null,
-        resetCredits: previous.resetCredits ?? null,
-        ...(previous.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
-        ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
-      };
-    }
+    const observedAt = Date.parse(previous?.observedAt ?? "");
     return {
       engine,
       accountId,
-      authenticated: false,
-      authCheckedAt: now,
-      limits: null,
-      provenance: { source: "unavailable", reason, staleSince: null },
-      observedAt: now,
+      ...(previous || engine === "codex" ? carriedQuotaAuth(previous) : { authenticated: false, authCheckedAt: now }),
+      limits: previous?.limits ?? null,
+      provenance: {
+        source: previous?.limits ? "cache" : "unavailable",
+        reason,
+        staleSince: previous?.provenance.staleSince ?? (previous?.limits ? previous.observedAt : null),
+      },
+      observedAt: Number.isFinite(observedAt) ? observedAt : now,
       envelope: null,
+      resetCredits: previous?.resetCredits ?? null,
+      ...(previous?.limitReached === undefined ? {} : { limitReached: previous.limitReached }),
+      ...(carriedWatermark === null ? {} : { lastQuotaEventAt: carriedWatermark }),
     };
   }
 
@@ -403,11 +385,11 @@ export class QuotaController {
         if (!credentialsUnchanged[index] || !account || snapshot.accounts[index]!.identity !== accountProbeIdentity(account)) continue;
         const previous = previousByAccount.get(account.id);
         // Another read may have committed while this one waited for its provider.
-        if (previous && Date.parse(previous.authCheckedAt) > now) continue;
+        if (Date.parse(previous?.authCheckedAt ?? "") > now) continue;
         const observation = result.observation;
         if (engine === "codex" && observation) {
           observation.limits = retainCreditGuardEvidence(previous?.limits, observation.limits,
-            observation.authenticated && observation.provenance.source === "live");
+            observation.authenticated === true && observation.provenance.source === "live");
         }
         const providerWithUnknownLimits = engine === "claude" && "provider" in account && Boolean(account.provider);
         const previousObservedMs = previous ? Date.parse(previous.observedAt) : Number.NaN;
@@ -435,7 +417,7 @@ export class QuotaController {
         if (engine === "antigravity" && observation?.authenticated && observation.limits
           && previousWatermarkSec !== null && incomingEventSec !== null && previousWatermarkSec > incomingEventSec) {
           if (previousAntigravityActive) {
-            observations.push(this.carryForward(engine, account.id, "quota-probe-older", now));
+            observations.push(this.carryForward(engine, account.id, "quota-probe-older", now, previous));
           } else {
             observations.push({
               engine,
@@ -451,10 +433,11 @@ export class QuotaController {
               lastQuotaEventAt: previousWatermarkSec,
             });
           }
-        } else if (!observation || (observation.authenticated && (!observation.limits && engine !== "copilot" && engine !== "antigravity" && !providerWithUnknownLimits
-          || (previous?.limits && engine !== "antigravity" && Date.parse(previous.observedAt) > observation.observedAt)
-          || (engine === "antigravity" && !observation.limits && previousAntigravityActive && !incomingNewerAntigravityReset)))) {
-          observations.push(this.carryForward(engine, account.id, result.reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now));
+        } else if (!observation
+          || (observation.authenticated !== false && previous?.limits && engine !== "antigravity" && previousObservedMs > observation.observedAt)
+          || (observation.authenticated && !observation.limits && (engine !== "copilot" && engine !== "antigravity" && !providerWithUnknownLimits
+            || (engine === "antigravity" && previousAntigravityActive && !incomingNewerAntigravityReset)))) {
+          observations.push(this.carryForward(engine, account.id, result.reason ?? observation?.provenance.reason ?? (observation?.limits ? "quota-probe-older" : "quota-probe-empty"), now, previous));
         } else if (engine === "antigravity") {
           const nextWatermark = incomingEventSec !== null
             ? Math.max(previousWatermarkSec ?? 0, incomingEventSec)
@@ -464,7 +447,7 @@ export class QuotaController {
             ...(nextWatermark === null ? {} : { lastQuotaEventAt: nextWatermark }),
           });
         } else {
-          observations.push(observation);
+          observations.push(observation.authenticated === null ? { ...observation, ...carriedQuotaAuth(previous) } : observation);
         }
       }
       if (observations.length) {
@@ -491,6 +474,7 @@ export class QuotaController {
     const observations = accepted.value;
     if (engine === "codex") {
       recordLimitSamples("codex", observations.flatMap(observation => observation.authenticated && observation.limits
+        && observation.provenance.reason !== "transcript-fallback"
         && (observation.provenance.source === "live" || observation.provenance.source === "transcript")
         ? [{ accountId: observation.accountId, limits: observation.limits, source: observation.provenance.source }] : []), now);
     }

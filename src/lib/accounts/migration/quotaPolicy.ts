@@ -24,7 +24,8 @@ export interface QuotaResetCredits {
 export interface QuotaObservation {
   engine: QuotaEngine;
   accountId: string;
-  authenticated: boolean;
+  /** Null when this reading carries no confirmed authentication check. */
+  authenticated: boolean | null;
   limits: EngineLimits | null;
   provenance: LimitsProvenance;
   observedAt: number;

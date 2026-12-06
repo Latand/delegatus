@@ -362,8 +362,12 @@ export interface TurnState {
 export interface DurableQuotaObservation {
   engine: QuotaEngine;
   accountId: string;
-  authenticated: boolean;
-  authCheckedAt: string;
+  /** Null with no confirmed authentication check. */
+  authenticated: boolean | null;
+  authCheckedAt: string | null;
+  /** A confirmed Codex sign-out, including one carried with fallback quota.
+      Older failed probes could write a false value without checking auth. */
+  confirmedSignOut?: true;
   limits: EngineLimits | null;
   provenance: LimitsProvenance;
   observedAt: string;

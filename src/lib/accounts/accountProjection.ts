@@ -13,7 +13,7 @@ import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migrat
 export function currentObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   if (!observation) return false;
   const observedAge = now - Date.parse(observation.observedAt);
-  const authAge = now - Date.parse(observation.authCheckedAt);
+  const authAge = now - Date.parse(observation.authCheckedAt ?? "");
   return Number.isFinite(observedAge) && Number.isFinite(authAge)
     && observedAge >= 0 && authAge >= 0
     && observedAge <= AUTO_BALANCE_FRESH_MS && authAge <= AUTO_BALANCE_FRESH_MS;
@@ -53,7 +53,13 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
   const authCurrent = currentObservation(observation, now);
   const reauthenticationRequired = authCurrent && observation?.provenance.reason === "oauth-reauthentication-required";
   let authState: AccountAuthState = "unknown";
-  if (eligible) authState = "authenticated";
+  if (observation?.engine === "codex") {
+    const authAge = now - Date.parse(observation.authCheckedAt ?? "");
+    if (!authPresent) authState = "signed_out";
+    else if (authAge >= 0 && authAge <= AUTO_BALANCE_FRESH_MS && observation.authenticated !== null) {
+      authState = observation.authenticated ? "authenticated" : "signed_out";
+    }
+  } else if (eligible) authState = "authenticated";
   else if (!authPresent || reauthenticationRequired) authState = "signed_out";
   else if (authCurrent && observation?.authenticated === false) {
     authState = observation.provenance.source === "live" ? "signed_out" : "error";
@@ -65,7 +71,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: Date.parse(observation.observedAt),
-    authCheckedAt: Date.parse(observation.authCheckedAt),
+    authCheckedAt: Date.parse(observation.authCheckedAt ?? ""),
   }, now) : null;
   const creditTime = observation?.limits?.credits?.observedAt;
   return {
