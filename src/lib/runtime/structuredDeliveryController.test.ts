@@ -28,6 +28,7 @@ import {
   publishStructuredHostProjection,
   publishStructuredDeliveryHost,
   terminateStructuredDeliveryHost,
+  settleKilledStructuredSpawnReceipts,
 } from "./structuredDeliveryController";
 
 test.each(["dead", "silent since launch", "working", "settled projection"] as const)(
@@ -214,6 +215,47 @@ test("unqualified termination still retires its captured host row", async () => 
       status: "dead", claimOwner: null, structuredHost: null,
     });
   } finally { await f.cleanup(); }
+});
+
+test("parked refusal cleanup preserves a successor launch staged after original-row retirement", async () => {
+  const conversationId = "conversation-resume-successor";
+  const key = { engine: "codex" as const, sessionId: "session-resumed" };
+  const original = { launchId: "original-launch", transport: "structured", conversationId, key,
+    state: "starting", error: null };
+  const successor = { launchId: "successor-launch", transport: "structured", conversationId, key,
+    state: "starting", error: null };
+  const snapshot = {
+    receipts: { "original-launch": original, "successor-launch": successor },
+    heldDeliveries: { "successor-delivery": { conversationId, state: "held", launchId: "successor-launch" } },
+    entries: { "codex:session-resumed": { key, status: "idle", structuredHostOperationId: "successor-launch" } },
+  };
+  const failed: string[] = [];
+  const transitioned: string[] = [];
+  const registry = {
+    readOnlySnapshot: () => snapshot,
+    failStructuredSpawnOffLoop: async (launchId: string, reason: string) => {
+      failed.push(launchId);
+      const receipt = snapshot.receipts[launchId as keyof typeof snapshot.receipts];
+      receipt.state = "failed";
+      receipt.error = reason;
+      return { receipt };
+    },
+  } as unknown as AgentRegistry;
+  const client = {
+    operationStatus: async (launchId: string) => ({ receipt: { status: "queued", operationId: launchId } }),
+    transitionOperation: async (launchId: string) => { transitioned.push(launchId); },
+  } as unknown as RuntimeHostClient;
+
+  // The original row has retired; the resume successor was admitted before
+  // receipt cleanup reached this conversation/session pair.
+  await settleKilledStructuredSpawnReceipts(registry, client, conversationId, key,
+    "structured launch host was intentionally terminated", "original-launch");
+
+  expect(failed).toEqual(["original-launch"]);
+  expect(transitioned).toEqual(["original-launch"]);
+  expect(successor).toMatchObject({ state: "starting", error: null });
+  expect(snapshot.heldDeliveries["successor-delivery"]).toMatchObject({ state: "held", launchId: "successor-launch" });
+  expect(snapshot.entries["codex:session-resumed"]).toMatchObject({ status: "idle", structuredHostOperationId: "successor-launch" });
 });
 
 test("accepted native release evidence survives a registry writer failure", async () => {

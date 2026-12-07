@@ -861,6 +861,34 @@ async function publishHostState(
    carries its timers and never answers the same request twice (#2215). */
 const permissionGuards = new WeakMap<AgentRegistry, PermissionRequestGuard>();
 
+/** Settle receipts owned by a stopped launch. Provider recovery carries a
+ * stronger launch fence because a resume successor can be staged on the same
+ * conversation/session key while retirement is yielding. */
+export async function settleKilledStructuredSpawnReceipts(
+  registry: AgentRegistry,
+  client: RuntimeHostClient,
+  conversationId: string,
+  expectedKey: SessionKey,
+  reason: string,
+  originalLaunchId?: string,
+): Promise<void> {
+  for (const receipt of registryRowsMatching(registry.readOnlySnapshot(), "receipts", "conversationId", conversationId)) {
+    if (receipt.transport !== "structured" || receipt.conversationId !== conversationId
+      || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(expectedKey)
+      || (originalLaunchId && receipt.launchId !== originalLaunchId)
+      || receipt.state === "completed" || receipt.state === "conflicted"
+      || (receipt.state === "failed" && receipt.error !== reason)) continue;
+    // The registry and runtime journal settle separately. A retry must finish
+    // the journal write even if the registry already recorded the kill.
+    const failure = await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
+    if (failure.receipt?.state !== "failed" || failure.receipt.error !== reason) continue;
+    const operation = await client.operationStatus(receipt.launchId);
+    if (operation?.receipt.status === "pending" || operation?.receipt.status === "queued" || operation?.receipt.status === "delivering") {
+      await client.transitionOperation(receipt.launchId, "failed", { reason });
+    }
+  }
+}
+
 function productionPermissionGuard(registry: AgentRegistry): PermissionRequestGuard {
   let guard = permissionGuards.get(registry);
   if (!guard) {
@@ -1568,24 +1596,7 @@ export async function bindStructuredDeliveryQueue(
       if (!await durableAuthority() || !idleAuthority()) return false;
       const settleKilledLaunches = async () => {
         const reason = "structured launch host was intentionally terminated";
-        for (const receipt of registryRowsMatching(registry.readOnlySnapshot(), "receipts", "conversationId", conversationId)) {
-          if (receipt.transport !== "structured" || receipt.conversationId !== conversationId
-            || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(expectedKey)
-            // A parked provider refusal owns only its original launch. A
-            // resume successor can already have a path-pending receipt on the
-            // same conversation/session key while this row is being retired.
-            || (providerRecovery?.launchId && receipt.launchId !== providerRecovery.launchId)
-            || receipt.state === "completed" || receipt.state === "conflicted"
-            || (receipt.state === "failed" && receipt.error !== reason)) continue;
-          // The registry and runtime journal settle separately. A retry must
-          // finish the journal write even if the registry already recorded kill.
-          const failure = await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
-          if (failure.receipt?.state !== "failed" || failure.receipt.error !== reason) continue;
-          const operation = await client.operationStatus(receipt.launchId);
-          if (operation?.receipt.status === "pending" || operation?.receipt.status === "queued" || operation?.receipt.status === "delivering") {
-            await client.transitionOperation(receipt.launchId, "failed", { reason });
-          }
-        }
+        await settleKilledStructuredSpawnReceipts(registry, client, conversationId, expectedKey, reason, providerRecovery?.launchId);
       };
       const readExplicitEntry = () => {
         const current = registry.conversation(killConversation);
