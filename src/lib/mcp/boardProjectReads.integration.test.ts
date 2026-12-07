@@ -737,7 +737,8 @@ test("a fresh production SDK reader resolves and reads an archive-only project b
     };
     const outcomes = {
       own: await read(own, { includeClosed: true }),
-      byId: await read(own, { ids: [laneId], includeClosed: true }),
+      byId: await read(own, { ids: [laneId] }),
+      byIdWithoutClosed: await read(own, { ids: [laneId], includeClosed: false }),
       active: await read(own),
     };
     manager = true; authorizedProject = own;
@@ -756,12 +757,33 @@ test("a fresh production SDK reader resolves and reads an archive-only project b
   if (run.exitCode !== 0) throw new Error(new TextDecoder().decode(run.stderr));
   const outcomes = JSON.parse(new TextDecoder().decode(run.stdout)) as Record<string, unknown>;
   expect(outcomes.byId).toMatchObject({ ok: true, total: 1, pipelines: [{ id: lane.id }] });
+  expect(outcomes.byIdWithoutClosed).toMatchObject({ ok: true, total: 0, pipelines: [] });
   expect(outcomes.active).toMatchObject({ ok: true, total: 0, count: 0, hasMore: false, nextCursor: null, pipelines: [] });
   expect(outcomes.own).toMatchObject({ ok: true, total: 1, count: 1, remainingCount: 0, hasMore: false, nextCursor: null,
     cursorReset: false, pipelines: [{ id: lane.id, project: OWN, state: "closed" }] });
   expect(outcomes.foreign).toMatchObject({ ok: false, code: "cross_project_refused", retryable: false });
   expect(outcomes.unknown).toMatchObject({ ok: false, code: "unknown_project", retryable: false });
   expect(outcomes.ambiguous).toMatchObject({ ok: false, code: "ambiguous_project", retryable: false });
+});
+
+test("workspace checks resolve archived pipeline IDs and retain project isolation", async () => {
+  const h = await harness(true);
+  h.indexed();
+  const lanes = [OWN, FOREIGN].map((project, index) => {
+    const lane = buildPipeline({ id: `workspace-archive-${index}`, project, task: "Retained lane",
+      repoDir: h.folder, stages: [], state: "draft", srcPath: null, srcConversationId: null, now: AT });
+    return { ...lane, state: "closed" as const, closedAt: AT };
+  });
+  const [own, foreign] = lanes;
+  savePipelines(lanes);
+  expect(await archiveSettledPipelines(Date.parse(AT) + 4 * 24 * 60 * 60_000)).toBe(2);
+  expect(await h.service().callTool("get_pipeline", { pipelineId: own!.id })).toMatchObject({ ok: true, pipelineId: own!.id, state: "closed" });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: own!.id, action: "close", clientRequestId: "workspace-own-close" }))
+    .toMatchObject({ ok: false, code: "PIPELINE_ARCHIVED", retryable: false });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: own!.id, action: "dismiss", clientRequestId: "workspace-own-dismiss" }))
+    .toMatchObject({ ok: true, dismissal: { alreadyClear: true } });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: foreign!.id, action: "close", clientRequestId: "workspace-foreign-close" }))
+    .toMatchObject({ ok: false, code: "workspace_forbidden", retryable: false });
 });
 
 test("list_pipelines pages through active and archived lanes with one order and byte budget", async () => {

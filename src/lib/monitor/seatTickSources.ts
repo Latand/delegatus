@@ -42,7 +42,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
-import { laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
+import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
@@ -82,6 +82,8 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
+import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
@@ -1077,6 +1079,10 @@ function isOpen(pipeline: Pipeline): boolean {
  */
 function isFinished(pipeline: Pipeline): boolean {
   return !pipeline.hiddenAt && (!!pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed");
+}
+
+function showsLocalFinishedWork(pipeline: Pipeline): boolean {
+  return isFinished(pipeline) && pipeline.state !== "closed" && !finishedLaneWorkDismissed(pipeline);
 }
 
 /** The projection `evidence.ts` correlates on, built in-process rather than
@@ -2119,7 +2125,7 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
   const canonicalProject = seatProjectResolver();
   const cache = forgeCacheView();
   const finished = [...new Map(pipelines
-    .filter((pipeline) => canonicalProject(pipeline.project) === project && !pipeline.hiddenAt && isFinished(pipeline)
+    .filter((pipeline) => canonicalProject(pipeline.project) === project && showsLocalFinishedWork(pipeline)
       && !(pipeline.merge && (PIPELINE_MERGE_LIVE_STATES.has(pipeline.merge.state) || pipeline.merge.state === "refreshing")))
     .map((pipeline) => [pipeline.id, pipeline] as const)).values()]
     .sort((left, right) => {
@@ -2151,19 +2157,42 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
       if (!pipeline.repoDir || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)
         || !base || !/^[A-Za-z0-9._/-]+$/.test(base) || base.includes("..") || base.startsWith("/")) return null;
       const deadline = performance.now() + LOCAL_GIT_TIMEOUT_MS;
-      const git = async (args: string[]) => {
+      const runGit = (args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>) => {
         const remaining = Math.ceil(deadline - performance.now());
         if (remaining <= 0) throw new Error("local Git deadline expired");
-        return (await execFileAsync("git", args, {
-          cwd: pipeline.repoDir, timeout: remaining, encoding: "utf8", maxBuffer: 256 * 1024,
-        })).stdout;
+        return execFileAsync("git", args, {
+          cwd, timeout: remaining, encoding: "utf8", maxBuffer: 256 * 1024,
+          ...(env ? { env: { ...process.env, ...env } } : {}),
+        });
+      };
+      const git = async (args: string[]) => (await runGit(args, pipeline.repoDir)).stdout;
+      const execute: ExecPort = async (_command, args, cwd, env) => {
+        try { return { ...await runGit(args, cwd, env), code: 0 }; }
+        catch (error) {
+          const result = error as NodeJS.ErrnoException & { stdout: string; stderr: string };
+          if (Number(result.code) !== 1) throw error;
+          return { code: 1, stdout: result.stdout, stderr: result.stderr };
+        }
       };
       const refs = [`refs/remotes/origin/${base}`, `refs/heads/${base}`];
       for (const ref of refs) {
         try {
-          const common = (await git(["merge-base", `${sha}^{commit}`, `${ref}^{commit}`])).trim();
+          const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).trim();
+          const common = (await git(["merge-base", `${sha}^{commit}`, tip])).trim();
           if (common === sha) return null;
-          try { return await localLaneContentMissing(common, sha, ref, git) ? { pipeline, sha } : null; }
+          try {
+            if (!await localLaneContentMissing(common, sha, tip, git)) return null;
+            // Replaying the final tree includes handwritten resolutions and
+            // preserves whitespace even when the base has other edits.
+            if (common !== tip) {
+              const present = await pipelineTreeContainsWork(pipeline.repoDir, tip, sha, execute).catch(() => {
+                noteLocalProbeFailure(`${pipeline.id}: tree comparison unavailable`);
+                return false;
+              });
+              if (present) return null;
+            }
+            return { pipeline, sha };
+          }
           catch { noteLocalProbeFailure(`${pipeline.id}: content unavailable`); return null; }
         } catch (error) {
           const code = String((error as NodeJS.ErrnoException).code);
@@ -3403,11 +3432,14 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
   const currentlyOwned = (ids: ReadonlySet<string>) => {
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
-    const currentLanes = [...sources.pipelines(), ...sources.archivedPipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project && !lane.hiddenAt);
-    return new Map(currentLanes.map(lane => [lane.id,
-      lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
-        ? "owned" : localLaneDelivery(lane, cache)] as const));
+    const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
+      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
+    return new Map(currentLanes.map(lane => {
+      const delivery = lane.hiddenAt ? "none"
+        : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
+          ? "owned" : localLaneDelivery(lane, cache);
+      return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
+    }));
   };
   const excludeCurrentlyOwned = (value: SeatTickCheckInput): SeatTickCheckInput => {
     if (!value.pullRequests.length && !value.signals.some(signal => signal.id.startsWith("local-unmerged-lane:"))) return value;
@@ -3416,10 +3448,12 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
       .map(signal => signal.id.slice("local-unmerged-lane:".length))]));
     return {
       ...value,
-      pullRequests: value.pullRequests.filter(pr => owners.get(pr.pipelineId) !== "owned" && owners.get(pr.pipelineId) !== "merged"),
+      pullRequests: value.pullRequests.filter(pr => {
+        const delivery = owners.get(pr.pipelineId)?.delivery;
+        return delivery !== "owned" && delivery !== "merged";
+      }),
       signals: value.signals.filter(signal => !signal.id.startsWith("local-unmerged-lane:")
-        || !owners.has(signal.id.slice("local-unmerged-lane:".length))
-        || owners.get(signal.id.slice("local-unmerged-lane:".length)) === "pending"),
+        || owners.get(signal.id.slice("local-unmerged-lane:".length))?.local !== false),
     };
   };
   if (key === input.pullRequestEvidenceKey) return excludeCurrentlyOwned(fresh);
