@@ -32,6 +32,8 @@ import { suggestTaskIcon } from "@/lib/tasks/taskIconSuggest";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { runtimeScope } from "@/lib/runtime/contracts";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
+import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { DEFAULT_ROLE_FRAME } from "@/lib/roleFrames";
 
 /*
  * The phone's browser evidence driver: the real Viewer at phone width, in
@@ -8387,6 +8389,272 @@ browserTest("task chip: the phone task screen's Ask button attaches the task and
   if (failures.length) throw new Error(failures.join("\n"));
 }, 180_000);
 
+describe("Legatus identity on the phone (slice 14a)", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 14a, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal` at
+   * 390 px, uk, light and dark: the switcher's Legatus row (its helmet at
+   * 18 px), the Legatus screen's seat card (26 px) and Legatus's own
+   * conversation opened from that card, whose bar says «Легат» and draws the
+   * helmet where a project seat draws the headset. Each frame is read first.
+   *
+   *     LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Legatus identity on the phone"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/phone/` with `readings-phone.json`.
+   */
+  browserTest("the switcher row, the seat card and Legatus's own conversation say «Легат» and wear the helmet", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity", "phone");
+    const bundle = path.resolve(".artifacts/legatus-identity-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const marks = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(`${scope} img[data-role-avatar]`)].map((image) => {
+      const box = image.getBoundingClientRect();
+      return { role: image.getAttribute("data-role-avatar"), size: Math.round(box.height), dark: getComputedStyle(image).content.startsWith("url(") };
+    }), scope);
+    try {
+      for (const theme of ["light", "dark"] as const) {
+        const base = `390-uk-${theme}`;
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: "uk-UA" });
+        try {
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", "uk"); } catch {}`);
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2`);
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+
+          /* The switcher's Legatus row: the helmet at the row icon's 18 px, the label whole. */
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          const row = { marks: await marks(page, "[data-mobile2-legatus]"), ...(await page.evaluate(() => {
+            const row = document.querySelector("[data-mobile2-legatus]") as HTMLElement;
+            return { text: row.textContent ?? "", height: Math.round(row.getBoundingClientRect().height), landmark: row.querySelectorAll("svg.lucide-landmark").length };
+          })) };
+          readings[`${base}-sheet`] = row;
+          if (row.marks.length !== 1 || row.marks[0]!.role !== "legatus" || row.marks[0]!.size !== 18) fail("sheet", `the row's mark ${JSON.stringify(row.marks)}`);
+          if (!row.text.includes("Легат") || row.height < 44 || row.landmark) fail("sheet", `the row ${JSON.stringify(row)}`);
+          await page.screenshot({ path: path.join(out, `${base}-sheet.png`) });
+
+          /* The Legatus screen: its seat card leads with the helmet at 26 px. */
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          const card = { marks: await marks(page, "[data-mobile2-seat-card] [data-legatus-mark]"), title: await page.evaluate(() => document.querySelector("[data-mobile2-seat-card]")?.textContent?.includes("Легат") ?? false) };
+          readings[`${base}-screen`] = card;
+          if (card.marks.length !== 1 || card.marks[0]!.role !== "legatus" || card.marks[0]!.size !== 26 || !card.title) fail("screen", `the seat card ${JSON.stringify(card)}`);
+          await page.screenshot({ path: path.join(out, `${base}-screen.png`) });
+
+          /* Legatus's own conversation, opened from its card. */
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction(() => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === "Легат", undefined, { timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(700);
+          const conversation = { marks: await marks(page, "[data-mobile2-bar]"), ...(await page.evaluate(() => {
+            const title = document.querySelector("[data-mobile2-title-text]");
+            const range = document.createRange();
+            if (title) range.selectNodeContents(title);
+            return {
+              title: title?.textContent?.trim() ?? null,
+              titleCut: title ? Math.round((range.getBoundingClientRect().width - title.getBoundingClientRect().width) * 10) / 10 : null,
+              host: document.querySelector('[data-role-host="phone"]')?.getAttribute("data-role") ?? null,
+              orchestratorWords: (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes("Оркестратор"),
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          })) };
+          readings[`${base}-conversation`] = { ...conversation, pageErrors };
+          if (conversation.title !== "Легат" || conversation.host !== "legatus" || conversation.orchestratorWords) fail("conversation", `the bar ${JSON.stringify(conversation)}`);
+          if (conversation.marks.length !== 1 || conversation.marks[0]!.role !== "legatus" || conversation.marks[0]!.size !== 26) fail("conversation", `the bar's mark ${JSON.stringify(conversation.marks)}`);
+          if ((conversation.titleCut ?? 0) > 0.5 || conversation.sideways > 0) fail("conversation", `cut or sideways ${JSON.stringify(conversation)}`);
+          const allMarks = [...row.marks, ...card.marks, ...conversation.marks];
+          if (allMarks.some((mark) => mark.dark !== (theme === "dark"))) fail("theme", `the ${theme} theme draws the wrong picture ${JSON.stringify(allMarks)}`);
+          if (pageErrors.length) fail("page", pageErrors.join("; "));
+          await page.screenshot({ path: path.join(out, `${base}-conversation.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+
+  /*
+   * The phone's surfaces that name a seat's holder, on Legatus's rotated,
+   * finished seat (`legatus=normal&legatusRotated=1`) and on a project's own, at
+   * 390 px, uk and en, light and dark: the seat card, the seat sheet, its tick
+   * sheet and its previous seats, the conversation's ⋯ menu and the sheet it opens, the
+   * report log. A Legatus surface says no «orchestrator»; the
+   * project's keeps its words and the bot glyph. The desktop's widths are the
+   * kanban driver's.
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/phone/` with `readings-phone-surfaces.json`.
+   */
+  browserTest("the phone's seat card, seat sheet, previous seats, ⋯ menu and reports name the seat's holder", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity", "phone");
+    const bundle = path.resolve(".artifacts/legatus-surfaces-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `390-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string) => {
+          const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-US" });
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
+          const page = await context.newPage();
+          const pageErrors: string[] = [];
+          page.on("pageerror", (error) => pageErrors.push(error.message));
+          await page.goto(`${server.base}?lang=${lang}&${query}`);
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          return { context, page, pageErrors };
+        };
+        /* What a person reads or hears under `scope`, the drawings in it, and what leaves the screen sideways. */
+        const read = async (page: Page, frame: string, scope: string) => {
+          const reading = await page.evaluate((scope) => {
+            const roots = [...document.querySelectorAll<HTMLElement>(scope)];
+            return {
+              text: roots.flatMap((root) => [root.innerText, ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""])]).filter(Boolean).join(" | "),
+              avatars: [...new Set(roots.flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))],
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          }, scope);
+          readings[`${base}-${frame}`] = { ...reading, text: reading.text.slice(0, 1200) };
+          if (!reading.text) fail(frame, `nothing drawn under ${scope}`);
+          if (reading.sideways > 0) fail(frame, `scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+          return reading;
+        };
+        const legatus = async (page: Page, frame: string, scope: string) => {
+          const reading = await read(page, frame, scope);
+          const found = reading.text.match(/.{0,60}(orchestrator|оркестр).{0,60}/i);
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (reading.avatars.includes("orchestrator")) fail(frame, `draws ${JSON.stringify(reading.avatars)}`);
+          return reading;
+        };
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2");
+        try {
+          const page = screen.page;
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-controls]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "rotated-card", "[data-legatus-screen] [data-mobile2-seat-card]");
+          await page.locator('[data-legatus-column] [data-decision-tab="reports"]').click();
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.locator("[data-legatus-column]").evaluate((column) => column.scrollIntoView({ block: "start" }));
+          await page.waitForTimeout(300);
+          await legatus(page, "rotated-reports", "[data-legatus-column] [data-report-log]");
+          await page.locator("[data-mobile2-seat-controls]").evaluate((control) => control.scrollIntoView({ block: "center" }));
+          await page.click("[data-mobile2-seat-controls]");
+          await page.waitForSelector('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]', { timeout: 10_000 });
+          await page.waitForTimeout(500);
+          const sheet = await legatus(page, "rotated-seat-sheet", '[data-mobile2-sheet="seat"]');
+          if (!sheet.text.includes(name)) fail("rotated-seat-sheet", `no «${name}»`);
+          await page.click('[data-mobile2-sheet="seat"] [data-mobile2-open="tick"]');
+          await page.waitForSelector('[data-mobile2-sheet="tick"] [data-seat-tick-status]', { timeout: 10_000 });
+          await page.waitForTimeout(500);
+          await legatus(page, "rotated-tick-sheet", '[data-mobile2-sheet="tick"]');
+          await page.click('[data-mobile2-sheet="tick"] [data-mobile2-close]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]', { timeout: 10_000 });
+          await page.click('[data-mobile2-sheet="seat"] [data-mobile-previous-seats]');
+          await page.waitForSelector("[data-mobile-previous-list]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "rotated-previous-seats", '[data-mobile2-sheet="seat"]');
+          if (screen.pageErrors.length) fail("screen", screen.pageErrors.join("; "));
+        } finally { await screen.context.close(); }
+
+        const chat = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2");
+        try {
+          const page = chat.page;
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-mobile2-seat-card]", { timeout: 20_000 });
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction((title) => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === title, name, { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="menu"]');
+          await page.waitForSelector('[data-testid="mobile-menu-seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          const heading = await page.locator('[data-mobile2-sheet="menu"] h2').textContent();
+          if (heading !== name) fail("menu", `the menu is headed «${heading}»`);
+          const row = await legatus(page, "menu", '[data-testid="mobile-menu-seat"]');
+          if (row.avatars.join() !== "legatus") fail("menu", `the row draws ${JSON.stringify(row.avatars)}`);
+          const box = await page.locator('[data-testid="mobile-menu-seat"]').boundingBox();
+          if (!box || box.height < 44) fail("menu", `the row is ${box?.height} px tall`);
+          await page.click('[data-testid="mobile-menu-seat"]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(600);
+          await legatus(page, "menu-seat-sheet", '[data-mobile2-sheet="seat"], [data-mobile2-bar]');
+          if (chat.pageErrors.length) fail("chat", chat.pageErrors.join("; "));
+        } finally { await chat.context.close(); }
+
+        const project = await open("scenario=forms&forms=2");
+        try {
+          const page = project.page;
+          await page.waitForSelector("[data-mobile2-seat-card] [data-mobile2-seat-open]", { timeout: 20_000 });
+          await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
+          await page.waitForFunction((title) => document.querySelector("[data-mobile2-title-text]")?.textContent?.trim() === title, translate(lang, "orchPanel.title"), { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          await page.click('[data-mobile2-open="menu"]');
+          await page.waitForSelector('[data-testid="mobile-menu-seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          const row = await read(page, "project-menu", '[data-testid="mobile-menu-seat"]');
+          if (!row.text.includes(translate(lang, "mobile2.chat.menuSeat")) || row.avatars.length) fail("project-menu", `the row ${JSON.stringify(row)}`);
+          await page.click('[data-testid="mobile-menu-seat"]');
+          await page.waitForSelector('[data-mobile2-sheet="seat"]', { timeout: 10_000 });
+          await page.waitForTimeout(600);
+          const sheet = await read(page, "project-seat-sheet", '[data-mobile2-sheet="seat"]');
+          if (!sheet.text.includes(translate(lang, "mobile2.seat.sheetTitle", { project: "delegatus" }))) fail("project-seat-sheet", `the sheet ${sheet.text.slice(0, 200)}`);
+          if (project.pageErrors.length) fail("project", project.pageErrors.join("; "));
+        } finally { await project.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
+describe("blocked seat recovery alarm on the phone", () => {
+  /*
+   * The phone twin of the desktop case in `kanbanBoard.browser.test.tsx`: the
+   * alarm on the delegatus seat's card, on Legatus's card and Legatus's alarm on
+   * the delegatus board and on the Overview, at 390 and 560 px, with the same readings, a click on
+   * its action read for its visible result, and a check that nothing is
+   * written. Frames go to `$LLV_EVIDENCE_DIR/seat-recovery-alarm/phone/`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its touch-size action on the project's seat card and on Legatus's card", async () => {
+    const { captureSeatRecoveryAlarms } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "phone");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-phone-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, true, [390, 560],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen on the phone", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over
@@ -8457,7 +8725,16 @@ describe("Legatus screen on the phone", () => {
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               /* The card's hierarchy (operator, 2026-12-01): facts, the action, the section, on one left edge. */
               body: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => child.hasAttribute("data-legatus-facts") ? "facts"
-                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-incident") ? "incident" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+              /* The incident: its texts inside its box, and a link a thumb can press. */
+              incident: (() => {
+                const section = document.querySelector<HTMLElement>("[data-legatus-incident]");
+                const link = section?.querySelector<HTMLElement>("[data-legatus-incident-form]");
+                return section ? { whole: section.scrollWidth <= section.clientWidth + 0.5, what: section.querySelector("[data-legatus-incident-what]")?.textContent ?? "", doing: section.querySelector("[data-legatus-incident-doing]")?.textContent ?? "",
+                  link: link?.textContent?.trim() ?? null, linkHeight: link ? link.getBoundingClientRect().height : 0 } : null;
+              })(),
+              tone: document.querySelector("[data-mobile2-seat-state-word]")?.getAttribute("data-mobile2-seat-badge") ?? null,
+              strayWithdraw: [...document.querySelectorAll("[data-decision-withdraw]")].filter((node) => !node.closest("[data-decision-card]")).length,
               lefts: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => Math.round(child.getBoundingClientRect().left)),
               /* The screen's own controls keep their fill and padding: the board's button reset never reaches them. */
               fills: [...document.querySelectorAll("[data-legatus-start], [data-legatus-needs-action]")].map((control) => ({
@@ -8498,7 +8775,8 @@ describe("Legatus screen on the phone", () => {
             };
           });
           readings[`${base}-screen`] = screen;
-          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
+          const bodyRows = state === "incident" ? "facts,action,incident,section" : "facts,action,section";
+          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== bodyRows) fail("screen", `the card's rows read ${screen.body.join(",")}`);
           if (new Set(screen.lefts).size > 1) fail("screen", `the card's rows start at ${screen.lefts.join(", ")}`);
           if (screen.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail("screen", `a meter is not a 4 px track ${JSON.stringify(screen.meters)}`);
           if (new Set(screen.meters.map((meter) => meter.right)).size > 1) fail("screen", `the meters' numbers do not line up ${JSON.stringify(screen.meters)}`);
@@ -8512,7 +8790,10 @@ describe("Legatus screen on the phone", () => {
           for (const name of screen.names) if (!name.whole && !name.named) fail("screen", `the card name «${name.text}» is cut with no full name`);
           if (screen.meters.some((meter) => !meter.order.startsWith("band,fill"))) fail("screen", `a meter's band is drawn over its fill ${JSON.stringify(screen.meters)}`);
           if (screen.innerScroll.length) fail("screen", `the column scrolls inside the screen ${JSON.stringify(screen.innerScroll)}`);
-          if (state !== "not-started" && state !== "member" && screen.word !== translate(lang, "orchPanel.badgeWorking")) fail("screen", `the card's word is «${screen.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
+          const word = translate(lang, state === "incident" ? "legatus.incident.word" : "orchPanel.badgeWorking");
+          if (state !== "not-started" && state !== "member" && (screen.word !== word || (state === "incident") !== (screen.tone === "danger"))) fail("screen", `the card's word is «${screen.word}» in ${screen.tone}, not «${word}»`);
+          if (screen.incident && (!screen.incident.whole || !screen.incident.what || !screen.incident.doing || !screen.incident.link || screen.incident.linkHeight < 44)) fail("screen", `the incident section ${JSON.stringify(screen.incident)}`);
+          if (screen.strayWithdraw) fail("screen", "«Withdraw form» is outside the open card");
           for (const head of screen.heads) if (!head.sameRow || head.rightGap > 16) fail("screen", `the controls of ${head.name} leave the name's row or its right edge ${JSON.stringify(head)}`);
           for (const top of new Set(screen.heads.map((head) => head.top))) {
             const row = screen.heads.filter((head) => head.top === top);
@@ -8535,6 +8816,20 @@ describe("Legatus screen on the phone", () => {
             readings[`${base}-answer`] = answer;
             if (answer.top < 0 || answer.bottom > answer.viewport || answer.listScroll !== 0) fail("answer", `the first form's Answer is not reached by the screen's scroll ${JSON.stringify(answer)}`);
             await page.screenshot({ path: path.join(out, `${base}-answer.png`) });
+          }
+          /* The incident's link brings its form into view, open. */
+          if (state === "incident") {
+            await page.locator("[data-legatus-column] [data-decision-row]").first().click();
+            await page.locator("[data-legatus-incident-form]").scrollIntoViewIfNeeded();
+            await page.click("[data-legatus-incident-form]");
+            const form = page.locator('[data-legatus-column] [data-decision-card="open"][data-decision-review="pr_legatus_1"]');
+            if (!await form.waitFor({ timeout: 5_000 }).then(() => true, () => false)) fail("form", "the incident's link does not open its form");
+            else {
+              await page.waitForTimeout(300);
+              const seen = await form.evaluate((node) => { const box = node.getBoundingClientRect(); return box.top < innerHeight && box.bottom > 0; });
+              if (!seen) fail("form", "the form the incident's link opened is off screen");
+            }
+            await page.screenshot({ path: path.join(out, `${base}-form.png`) });
           }
           /* The orchestrators, scrolled into view: the frame of their cards' rows. */
           const grid = page.locator("[data-legatus-screen] [data-legatus-grid]").first();
@@ -15166,6 +15461,26 @@ describe("the Settings window", () => {
   }, 3_000_000);
 });
 
+/* «Agent mapping» inside Settings on the phone (2026-12-02): each account state, the back row, at 390 × 844 and the
+   landscape sheet, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/phone`. */
+describe("Agent mapping in Settings", () => {
+  browserTest("every account state and the way back render whole on the phone", async () => {
+    const { captureAgentMappingFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "agent-mapping", "phone");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const tempFd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ...(tempFd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${tempFd}` } }),
+    }).catch(error => { if (tempFd !== null) fs.closeSync(tempFd); server.stop(); throw error; });
+    try {
+      const { readings, failures } = await captureAgentMappingFrames(browser, server.base, out, true);
+      expect(readings.length).toBeGreaterThan(0);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
+  }, 3_000_000);
+});
+
 describe("Telegram multiple bots", () => {
   browserTest("Telegram multiple bots settings and refused chats", async () => {
     const { captureTelegramMultiBot, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
@@ -16558,15 +16873,18 @@ describe("ChatGPT plan settings", () => {
 
 describe("secure secret input slice 2", () => {
   browserTest("renders and submits the secret request through the phone Decisions sheet", async () => {
-    const { captureSecretRequestCards, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const { captureSecretRequestCards, captureSecretRequestDrag, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
     try {
       const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-slice2");
       expect(await captureSecretRequestCards(browser, out, true)).toBe(12);
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, true);
+      /* Three readings per screen in both sheets: the row, the field and Save on the short ones; the row,
+         the summary and the last Details line on the tall ones. One more per Legatus screen: Answer. */
+      expect(await captureSecretRequestDrag(browser, `${out}-drag`)).toBe(156);
     } finally { await browser.close(); sockets.close(); }
-  }, 600_000);
+  }, 900_000);
 });
 
 describe("a closed conversation does not come back through Forward or a reload on the phone", () => {

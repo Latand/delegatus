@@ -26,7 +26,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts } from "./roleViewSource";
+import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -419,6 +419,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...recoverCuratorWording(tx, current), id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
+  prior.snapshotHash = ruleWordingHash(prior.rule);
   delete prior.versions;
   delete prior.mergedInto;
   tx.put(prior);
@@ -587,6 +588,30 @@ export function deleteRule(ruleId: string, now = new Date().toISOString()): Role
     tx.put(scopeRowWithEntry(held, { revision, active: held.active.filter((id) => id !== ruleId) }, { revision, revisionScope: held.revisionScope ?? held.scope, at: now, by: "operator" as const, added: [], merged: [], archived: [ruleId] }));
     return deleted;
   });
+}
+
+/** «It's mine» on a Legatus decision keeps the active rule it cited, as a
+    restored rule is kept: retention and curation leave it whole. A rule that
+    already left, a version or an unknown id stays as it is. */
+export function keepRuleForOperator(ruleId: string, now = new Date().toISOString()): RoleMemoryRule | null {
+  if (!rule(ruleId)) return null;
+  return roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
+    const held = tx.get(`r:${ruleId}`);
+    if (held?.kind !== "rule" || held.versionOf || held.state !== "active") return null;
+    if (held.keptByOperatorAt) return held;
+    const kept: RoleMemoryRule = { ...held, keptByOperatorAt: now };
+    tx.put(kept);
+    return kept;
+  });
+}
+
+/** The words and date of the rule a Legatus decision cited, for the operator's own log read. */
+export function citedRuleForOperator(ruleId: string, hash?: string): { id: string; text: string; at: string; state: RoleMemoryRule["state"] } | null {
+  const held = rule(ruleId);
+  if (!held) return null;
+  const text = hash === undefined ? held.rule : retainedRuleWording(held, hash);
+  if (text === undefined) return null;
+  return { id: held.id, text, at: held.createdAt, state: held.state };
 }
 
 /** Undo, and the way back for any rule that left: it returns to its scope using the same retention policy as an append. */

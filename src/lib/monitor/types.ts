@@ -231,6 +231,7 @@ export type SeatTickWakeReasonKind =
       threshold: once per pressure episode, without waiting for the interval. */
   | "disk-pressure"
   | "legatus-question"
+  | "capacity-critical"
   | "operator-launch"
   | "legatus-message";
 
@@ -255,6 +256,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "disk-cleaner",
   "disk-pressure",
   "legatus-question",
+  "capacity-critical",
   "operator-launch",
   "legatus-message",
 ];
@@ -578,6 +580,7 @@ export interface SeatTickPipelineInput {
  * host accepts it, and the gather joins the two.
  */
 export interface SeatTickDeployInput {
+  workNotice?: string;
   deploymentId: string;
   /** The terminal phase: succeeded, rolled-back or failed. */
   phase: string;
@@ -1220,6 +1223,7 @@ export interface SeatTickProjectState {
   /** Last confirmed wake bounding the backlog held for that host loss. */
   unreachableBacklogSince?: string | null;
   hostRecovery?: import("./seatHostRecovery").SeatHostRecovery;
+  hostRecoveryAlarm?: import("./seatHostRecovery").SeatHostRecoveryAlarm;
   autoRotation?: import("./seatAutoRotation").SeatAutoRotationState;
   authIncident?: SeatAuthIncident;
   /** Recovered credential scopes still owe their original operator notice. */

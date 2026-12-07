@@ -11,7 +11,8 @@ import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
 import type { ReportLogAsk } from "@/lib/asks/types";
 import type { ReportLogEntry, ReportLogPage, ReportLogQuestions } from "@/lib/bridge/reportLog";
 import type { BridgeReportClass } from "@/lib/bridge/types";
-import { useLocale, type TFunction } from "@/lib/i18n";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import type { TFunction } from "@/lib/i18n";
 
 import { BridgeReportsRow } from "../../BridgeReportsRow";
 import { useBridgeReportsSetting } from "./bridgeReportsSetting";
@@ -109,7 +110,7 @@ export function ReportLog({ project, active = true, variant, headless = false, i
   /** Test seam. */
   dismiss?: typeof sendDismissal;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useSeatLocale(project);
   const log = useReportLog(project, active, initial);
   const allDone = useDoneItems(active);
   const done = useMemo(() => allDone.filter((item) => item.project === null || item.project === project), [allDone, project]);
@@ -245,6 +246,7 @@ export function ReportLog({ project, active = true, variant, headless = false, i
         <ol ref={listRef} className="flex flex-col" data-report-log-entries="">
           {rows.filter((row) => !(hideResolved && row.kind === "report" && states.get(row.entry.seq) === "resolved")).map((row) => row.kind === "ask" ? <AskLine key={row.key} ask={row.ask} t={t} locale={locale} now={now} /> : (
             <ReportEntry
+              project={project}
               key={row.key}
               entry={row.entry}
               question={states.get(row.entry.seq) ?? null}
@@ -327,7 +329,9 @@ function openQuestionCount(questions: ReportLogQuestions, entries: readonly Repo
   return openQuestionSeqs(questions, entries, states).length;
 }
 
-function ReportEntry({ entry, question, current, touch, onResolve, refusal, github, locale, now, fresh, classLabel, newLabel }: {
+function ReportEntry({ project, entry, question, current, touch, onResolve, refusal, github, locale, now, fresh, classLabel, newLabel }: {
+  /** The log's project: its manager is that seat's holder. */
+  project: string;
   entry: ReportLogEntry;
   question: QuestionState;
   current: boolean;
@@ -341,7 +345,7 @@ function ReportEntry({ entry, question, current, touch, onResolve, refusal, gith
   classLabel: string;
   newLabel: string;
 }) {
-  const { t } = useLocale();
+  const { t } = useSeatLocale(project);
   const segments = useMemo(() => bodySegments(entry.body, github, entry.cards), [entry.body, github, entry.cards]);
   const resolved = question === "resolved";
   const author = entry.author;

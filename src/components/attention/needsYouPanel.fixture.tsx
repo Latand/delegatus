@@ -20,9 +20,31 @@
  *                         and a stage's own decision in a project with no seat
  *   &state=before         that scenario as it stood before Delegatus cleared
  *                         and routed it (after, by default)
+ *   &chat=long            Legatus's chat holds twenty earlier exchanges before
+ *                         its last ones, more than its seat shows at once
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
  *   &stopped=long         the parked lanes have stood for days, so a row's
  *                         stopped age reads in days
+ *   &alarm=               a blocked seat recovery on the delegatus seat and on Legatus's:
+ *                         `unfinished` (the previous session did not end), `failed`
+ *                         (no new session could start) or `recovered` (it answers
+ *                         again, messages still lack a confirmation). Every
+ *                         non-GET request the page makes is recorded in
+ *                         `window.__fixtureWrites`, so a click's effect is read.
+ *   &alarmSeat=           with `alarm=`: `project` or `legatus` keeps the alarm on
+ *                         that one seat (default: both)
+ *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
+ *                         (default 2 waiting, 3 unconfirmed). The review answers
+ *                         at most three of them, the rest as no longer kept.
+ *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
+ *                         are still kept and only beyond the list's bound
+ *                         (default 0: all of them are no longer kept)
+ *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
+ *                         has finished its run, asked a question in its report log
+ *                         and reported under its own signature (slice 14a)
+ *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
+ *                         `dock` the orchestrator dock, `feed` two messages another
+ *                         conversation received, from Legatus and from an orchestrator
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -35,6 +57,8 @@ import { ruleReports } from "@/lib/monitor/ruleReports";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 import { Viewer } from "@/components/Viewer";
+import { FeedItem } from "@/components/feed/FeedItem";
+import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
 import type { DoneItemV1 } from "@/lib/done/types";
@@ -473,8 +497,8 @@ if (FORMS !== null) {
    The Legatus screen over the same board: its seat (none before it is
    started, nor in `member`, a workspace member's read), its own forms beside the projects' (`scenario=forms&forms=N` adds
    theirs), every orchestrator on this machine and on two linked ones, and the
-   machine's load (above the 75–85 % band in `incident`, whose incident line
-   itself comes with slice 12a). Every route below answers only in this mode, so the other
+   machine's load (above the 75–85 % band in `incident`, which also carries one
+   open incident with the form that blocks it). Every route below answers only in this mode, so the other
    frames of this fixture stay as they were. */
 const LEGATUS_STATE = params.get("legatus");
 const LEGATUS_KEY = "legatus:fixture-install";
@@ -486,6 +510,26 @@ const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_
     ctx: { usedTokens: 310_000, windowTokens: 1_000_000, pct: 31, confidence: "exact" } })
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
+const LEGATUS_ROTATED = params.has("legatusRotated") && Boolean(legatusSeat);
+const LEGATUS_BEFORE = "conversation_legatus-before";
+if (LEGATUS_ROTATED) {
+  const entry = files.find((file) => file.path === legatusSeat)!;
+  const ask = { id: "report-legatus-hold", at: iso(5 * MIN), seq: 1_301, body: say("Тримати нічний деплой, доки пам’ять вище цілі?", "Hold the night deploy while memory is above the target?") };
+  Object.assign(entry, { activity: "idle", proc: "done", pid: null, mtime: now - 600, lastTurn: { startedAt: (now - 900) * 1_000, endedAt: (now - 600) * 1_000 }, bridgeAsks: [ask], bridgeAsk: ask });
+}
+/* Legatus's own report log, signed by its seat. */
+function legatusReportPage(): ReportLogPage {
+  const asks = files.find((file) => file.path === legatusSeat)?.bridgeAsks ?? [];
+  const author = { kind: "manager" as const, conversationId: idOf(legatusSeat!), role: "orchestrator" };
+  return {
+    ok: true, project: LEGATUS_KEY, bridgeReports: true, github: "example/delegatus", revision: "legatus:1",
+    entries: [
+      { seq: 1_301, at: iso(5 * MIN), class: "question", body: asks[0]?.body ?? "", author, cards: [] },
+      { seq: 1_300, at: iso(40 * MIN), class: "status", body: say("Чергу розподілено між трьома машинами.", "The queue is spread across three machines."), author, cards: [] },
+    ],
+    nextBefore: null, asks: [], nextAsksBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
+  };
+}
 if (legatusSeat && LEGATUS_STATE !== "empty") {
   const own = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [{ ago: 3 * MIN, uk: "Відкотити реліз на 1.41.3?", en: "Roll the release back to 1.41.3?" }, { ago: 48 * MIN, uk: "Перевести shop-web на запасний акаунт до ночі?", en: "Move shop-web to the backup account until tonight?" }]
@@ -531,8 +575,16 @@ function legatusRead() {
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
   /* A workspace member reads no seat and no machine count (`owner: false`). */
+  /* The owner's read carries Legatus's own recovery alarm, as `/api/legatus` does. */
+  const recoveryAlarm = legatusSeat && LEGATUS_STATE !== "member" ? recoveryAlarmFor(LEGATUS_KEY, idOf(legatusSeat), LEGATUS_ROTATED ? 2 : 1) : null;
   return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
-    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+    ...(LEGATUS_STATE === "incident" ? { incident: {
+      since: iso(34 * MIN),
+      what: say("Пам’ять Viewer на робочому сервері росте на 1,2 ГБ за годину після релізу 1.42.0.", "Viewer memory on the work server grows 1.2 GB an hour since release 1.42.0."),
+      doing: say("відклав два нові лейни на цьому сервері й чекає вашої відповіді про відкат.", "holds two new lanes on that server and waits for your answer about the rollback."),
+      form: { reviewId: "pr_legatus_1", title: say("Відкотити реліз на 1.41.3?", "Roll the release back to 1.41.3?") },
+    } } : {}),
+    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
@@ -571,7 +623,14 @@ function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
   const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
   const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  const earlier = params.get("chat") === "long" ? Array.from({ length: 20 }, (_, index) => [
+    asked((240 - index * 10) * MIN, say(`Як іде черга о ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`, `How is the queue at ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`)),
+    said((239 - index * 10) * MIN, say(
+      `Черга рухається: ${index + 3} лейни в роботі, ${index % 4} чекають на перевірку, жодна машина не вище цілі. Наступний пакет на злиття зберу, коли пройде перевірка.`,
+      `The queue moves: ${index + 3} lanes running, ${index % 4} waiting for review, no machine above the target. I will build the next merge batch once review passes.`)),
+  ]).flat() : [];
   return `${[
+    ...earlier,
     asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
     said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
       "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
@@ -701,9 +760,50 @@ let board = {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const serverFetch = window.fetch.bind(window);
+const ALARM = params.get("alarm");
+const ALARM_SEAT = params.get("alarmSeat");
+const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
+const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const fixtureWrites: Array<{ method: string; path: string }> = [];
+(window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
+/* The standing recovery alarm the seat read carries, as the server builds it. */
+function recoveryAlarmFor(project: string, conversationId: string, seatEpoch: number) {
+  if (!ALARM) return null;
+  const legatus = project === LEGATUS_KEY;
+  if (ALARM_SEAT && ALARM_SEAT !== (legatus ? "legatus" : "project")) return null;
+  if (!legatus && project !== D) return null;
+  return {
+    kind: ALARM === "recovered" ? "unconfirmed-messages" : ALARM === "failed" ? "replacement-failed" : "unfinished-session",
+    role: legatus ? "legatus" : "orchestrator", projectName: legatus ? "" : NAMES[project] ?? project, conversationId, seatEpoch,
+    since: iso(37 * MIN), lastUnresponsiveAt: ALARM === "recovered" ? iso(12 * MIN) : null, recovered: ALARM === "recovered",
+    unconfirmed: ALARM === "recovered" ? ALARM_COUNT ?? 3 : null, waiting: ALARM === "recovered" ? null : ALARM_COUNT ?? 2,
+    nextAttemptAt: ALARM === "failed" ? new Date((now + 4 * MIN) * 1_000).toISOString() : null,
+  };
+}
+/* The review behind `recovered`: the messages its count is kept from, with
+   fixed operation ids, so a frame can show the very rows the count names. */
+const UNCONFIRMED_SAMPLES = [
+  { ago: 31 * MIN, sender: { kind: "operator" }, settled: true, images: 0, uk: "Перевір, чи нічний деплой пройшов без відкату.", en: "Check that the night deploy went through without a rollback." },
+  { ago: 24 * MIN, sender: { kind: "agent", role: "reviewer", project: "delegatus" }, settled: true, images: 1, uk: "Рев’ю PR готове: дві правки в тестах, знімок екрана додано.", en: "The PR review is ready: two test fixes, a screenshot attached." },
+  { ago: 15 * MIN, sender: { kind: "operator" }, settled: false, images: 0, uk: "Постав shop-web на паузу до ранку.", en: "Pause shop-web until the morning." },
+];
+function unconfirmedFor(project: string) {
+  const path = seats[project];
+  const alarm = path ? recoveryAlarmFor(project, idOf(path), LEGATUS_ROTATED && project === LEGATUS_KEY ? 2 : 1) : null;
+  if (!alarm || alarm.kind !== "unconfirmed-messages") return null;
+  const total = alarm.unconfirmed ?? 0;
+  const tag = project === LEGATUS_KEY ? "legatus" : NAMES[project] ?? "seat";
+  const rows = UNCONFIRMED_SAMPLES.slice(0, Math.min(total, UNCONFIRMED_SAMPLES.length)).map((sample, index) => ({
+    operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
+    text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
+  }));
+  const notListed = Math.min(ALARM_BEYOND, total - rows.length);
+  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
+}
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
     return json({
@@ -722,6 +822,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return json({ ok: true, board });
   }
+  if (LEGATUS_ROTATED && url.pathname === "/api/orchestrator/reports" && url.searchParams.get("project") === LEGATUS_KEY) return json(legatusReportPage());
   if (url.pathname === "/api/orchestrator/reports") return json(url.searchParams.get("project") === D ? reportPage() : { ...reportPage(), project: url.searchParams.get("project"), entries: [], questions: { open: [], resolved: [] } });
   if (url.pathname === "/api/attention/dismissals" && method === "POST") {
     const body = JSON.parse(String(init?.body)) as { target: { kind: "subjects"; subjects: DismissalSubjectRequest[] } | DismissalSubjectRequest; undo?: boolean };
@@ -750,10 +851,23 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const project = url.searchParams.get("project") ?? D;
     const path = seats[project];
     if (!path) return json({ seat: null, pending: null, exists: true });
+    const rotated = LEGATUS_ROTATED && project === LEGATUS_KEY;
     return json({
-      seat: { project, seatEpoch: 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
+      seat: { project, seatEpoch: rotated ? 2 : 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), activatedAt: iso(86_000), predecessorConversationId: rotated ? LEGATUS_BEFORE : null, intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
       pending: null, exists: true,
+      recoveryAlarm: recoveryAlarmFor(project, idOf(path), rotated ? 2 : 1),
+      ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
+  }
+  if (url.pathname === "/api/orchestrator/seat/unconfirmed" && method === "GET") {
+    if (LEGATUS_STATE === "member") return json({ error: "only the owner reviews a seat's messages" }, 403);
+    const review = unconfirmedFor(url.searchParams.get("project") ?? D);
+    return review ? json(review) : json({ error: "no unconfirmed messages are recorded for this seat" }, 404);
+  }
+  /* Legatus's own seat as the status read answers it: what its settings name. */
+  if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {
+    return json({ project: LEGATUS_KEY, designated: true, conversationId: idOf(legatusSeat), predecessorConversationId: null, engine: "codex", model: "gpt-6.2-sol", effort: "low", accountId: "main", cwd: null,
+      context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
@@ -790,10 +904,29 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 try {
   localStorage.setItem("llv_lang", LANG);
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
-  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
-  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
+  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame.
+     A height dragged on this page is kept through a reload, as the Viewer keeps it. */
+  const dragged = (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "null") as { height?: unknown } | null)?.height;
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: typeof dragged === "number" ? dragged : null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
 } catch { /* private mode */ }
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
-createRoot(document.getElementById("root")!).render(<Viewer />);
+/* A message another conversation received, as its feed draws it. */
+const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), dir: "in" as const, peer, summary: "", text, internal: true });
+function LegatusSurface({ surface }: { surface: string }) {
+  if (surface === "feed") return (
+    <main className="mx-auto flex max-w-3xl flex-col p-3" data-legatus-surface="feed">
+      <div data-from="legatus"><FeedItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
+      <div data-from="orchestrator"><FeedItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
+    </main>
+  );
+  const project = surface === "dock-project" ? D : LEGATUS_KEY;
+  return (
+    <div className="flex h-dvh min-h-0 justify-start" data-legatus-surface={surface}>
+      <OrchestratorDock project={project} projectName={project === D ? "delegatus" : say("Легат", "Legatus")} files={files} onClose={() => undefined} />
+    </div>
+  );
+}
+const SURFACE = params.get("legatusSurface");
+createRoot(document.getElementById("root")!).render(SURFACE ? <LegatusSurface surface={SURFACE} /> : <Viewer />);
 document.body.setAttribute("data-needs-you-fixture-ready", "");

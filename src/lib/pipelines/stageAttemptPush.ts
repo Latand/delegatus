@@ -5,6 +5,7 @@ import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { BRANCH_RULES_PER_PAGE, readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
 import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
@@ -31,11 +32,12 @@ async function integrationOrigin(pipeline: Pipeline, main: string, deliveryUrl: 
 async function publishedIntegrationGreen(pipeline: Pipeline, target: string, main: string, deliveryUrl: string, exec: ExecPort): Promise<boolean> {
   const repository = await integrationOrigin(pipeline, main, deliveryUrl, exec);
   if (!repository) return false;
-  const read = async (args: string[]): Promise<unknown> => {
+  const readText = async (args: string[]): Promise<string> => {
     const result = await exec("gh", args, pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
     if (result.code !== 0) throw new StageIntegrationChecksPending("the published integration's checks are unavailable");
-    return JSON.parse(result.stdout);
+    return result.stdout;
   };
+  const read = async (args: string[]): Promise<unknown> => JSON.parse(await readText(args));
   const view = await read(["pr", "view", String(pipeline.delivery!.target.pr ?? pipeline.delivery!.target.branch.replace(/^refs\/heads\//, "")),
     "--repo", repository, "--json", "state,isDraft,headRefOid,baseRefName,statusCheckRollup"]) as Record<string, unknown>;
   if (!view || view.state !== "OPEN" || view.isDraft !== false || view.headRefOid !== target || view.baseRefName !== pipeline.baseBranch) return false;
@@ -103,23 +105,27 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
   }));
   if (!checks.length) throw new StageIntegrationChecksPending("the published integration is waiting for checks to register");
   if (checks.some(check => check.verdict === "red")) return false;
-  const protection = await read(["api", `repos/${repository}/branches/${encodeURIComponent(pipeline.baseBranch)}`]) as {
-    protected?: unknown; protection?: { required_status_checks?: { contexts?: unknown; checks?: unknown } };
-  };
-  if (!protection || typeof protection.protected !== "boolean"
-    || (protection.protected && (!protection.protection || typeof protection.protection !== "object" || Array.isArray(protection.protection)))) return false;
-  const required = protection.protection?.required_status_checks;
-  if (required != null && (typeof required !== "object" || Array.isArray(required))) return false;
-  const contexts = required?.contexts === undefined ? [] : required.contexts;
-  const configured = required?.checks === undefined ? [] : required.checks;
-  if (!Array.isArray(contexts) || !contexts.every(name => typeof name === "string")
-    || !Array.isArray(configured) || !configured.every(check => check && typeof check === "object" && typeof check.context === "string"
-      && (check.app_id === null || (typeof check.app_id === "number" && Number.isSafeInteger(check.app_id))))) return false;
-  const requiredSatisfied = (name: string, appId?: number | null) => checks.some(check => check.name === name && check.verdict === "green"
-    && (appId == null || (check.source === "check" && check.appId === appId)));
-  if (checks.some(check => check.verdict !== "green")
-    || contexts.some(name => !requiredSatisfied(name))
-    || configured.some(check => !requiredSatisfied(check.context, check.app_id === -1 ? null : check.app_id as number | null))) {
+  const required = await readBranchRequiredChecks(repository, pipeline.baseBranch,
+    path => read(["api", path]),
+    async path => {
+      const rules: unknown[] = [];
+      for (let page = 1; page <= 20; page++) {
+        const raw = await readText(["api", `${path}&page=${page}`, "--include"]);
+        const response = raw.replace(/\r\n/g, "\n");
+        const end = response.indexOf("\n\n");
+        if (end < 0 || !/^HTTP\/[\d.]+ 200(?: |\n)/.test(response)) {
+          throw new Error("GitHub returned an incomplete branch rules response");
+        }
+        const items: unknown = JSON.parse(response.slice(end + 2));
+        if (!Array.isArray(items) || items.length > BRANCH_RULES_PER_PAGE) throw new Error("GitHub returned an invalid branch rules page");
+        rules.push(...items);
+        if (items.length < BRANCH_RULES_PER_PAGE) return rules;
+      }
+      throw new Error("GitHub returned too many branch rules pages");
+    }).catch(() => { throw new StageIntegrationChecksPending("the published integration's required checks are unavailable"); });
+  const requiredSatisfied = required.every(({ name, appId }) => checks.some(check =>
+    check.name === name && check.verdict === "green" && (appId === null || (check.source === "check" && check.appId === appId))));
+  if (checks.some(check => check.verdict !== "green") || !requiredSatisfied) {
     throw new StageIntegrationChecksPending("the published integration is waiting for green checks");
   }
   return true;
