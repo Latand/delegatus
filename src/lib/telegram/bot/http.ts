@@ -33,7 +33,6 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
   document_too_large: 413,
   document_secret: 422,
   document_roots_invalid: 400,
-  confirmation_invalid: 409,
   format_invalid: 400,
   reaction_invalid: 400,
   reaction_not_allowed: 403,
@@ -73,8 +72,9 @@ export function telegramBotFailure(error: unknown): NextResponse {
       ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}),
       ...(error.extra.sentMessageIds ? { sentMessageIds: error.extra.sentMessageIds } : {}),
       ...(error.extra.refusals ? { refusals: error.extra.refusals } : {}),
-      ...(error.extra.confirmation ? { confirmation: error.extra.confirmation } : {}),
       ...(error.extra.secretClass ? { secretClass: error.extra.secretClass } : {}),
+      ...(error.extra.line !== undefined ? { line: error.extra.line } : {}),
+      ...(error.extra.location ? { location: error.extra.location } : {}),
     }, { status: STATUS[error.code] ?? 400 });
   }
   if (error instanceof UnsafeTelegramSessionError) {
