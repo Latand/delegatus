@@ -260,7 +260,6 @@ export const WORKSPACE_ROUTES = {
   "/api/telegram": "owner",
   "/api/telegram/bot": "owner",
   "/api/telegram/bot/agent": "owner",
-  "/api/telegram/bot/confirmation": "owner",
   "/api/telegram/reports": "owner",
   "/api/telemetry": "owner",
   "/api/timeline": "project",
