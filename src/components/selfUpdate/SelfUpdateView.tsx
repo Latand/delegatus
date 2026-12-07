@@ -337,11 +337,12 @@ function WorkLine({ s, t }: { s: Snapshot; t: TFunction }) {
 }
 
 const NOTE = "m-0 text-ui text-secondary";
+const ACTIONS = "flex flex-wrap justify-end gap-2";
 const MACHINE_NOTE = "m-0 font-mono text-label text-muted [overflow-wrap:anywhere]";
 
 /** What a managed install's last check found, where the heading names no
     verified revision: why Update is, or is not, offered. */
-function ManagedSelection({ s, t }: { s: Snapshot; t: TFunction }) {
+function ManagedSelection({ s, state, actions, t }: { s: Snapshot; state: ViewState; actions: ViewActions; t: TFunction }) {
   const selection = s.managedUpdate;
   const settled = s.check.state !== "checking" && s.check.state !== "failed" ? selection : undefined;
   if (!settled) {
@@ -353,11 +354,20 @@ function ManagedSelection({ s, t }: { s: Snapshot; t: TFunction }) {
   if (settled.state === "up-to-date") return <p data-selection="up-to-date" className={NOTE}>{t("selfUpdate.managed.upToDate")}</p>;
   /* The later of the schedule and GitHub's own reset: an earlier check cannot succeed. */
   const due = settled.state === "unavailable" ? [settled.nextAt, s.check.nextPollAt].filter((value): value is string => Boolean(value)).sort().at(-1) : undefined;
+  const reason: MessageKey = settled.state === "none" ? "selfUpdate.managed.none"
+    : settled.state === "unavailable" && settled.source === "github" ? "selfUpdate.managed.unavailableGithub" : "selfUpdate.managed.unavailable";
+  const open = state.openLogs.has("selection");
   return (
     <div data-selection={settled.state} className="flex flex-col gap-1">
-      <p className={settled.state === "none" ? "m-0 text-ui text-warning" : NOTE}>{t(settled.state === "none" ? "selfUpdate.managed.none" : "selfUpdate.managed.unavailable")}</p>
-      {settled.detail ? <p data-selection-detail="" className={MACHINE_NOTE}>{settled.detail}</p> : null}
+      <p className={settled.state === "none" ? "m-0 text-ui text-warning" : NOTE}>{t(reason)}</p>
       {due ? <p className={NOTE}>{t("selfUpdate.status.nextCheck", { time: clock(due) })}</p> : null}
+      {/* The server's own words are English machine output: they wait behind the log toggle. */}
+      {settled.detail ? (
+        <button type="button" data-action="toggle-log" aria-expanded={open} onClick={() => actions.toggleLog("selection")} className={`${LINK} self-start`}>
+          {t(open ? "selfUpdate.log.hide" : "selfUpdate.log.show")}
+        </button>
+      ) : null}
+      {settled.detail && open ? <p data-selection-detail="" className={MACHINE_NOTE}>{settled.detail}</p> : null}
     </div>
   );
 }
@@ -382,7 +392,7 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
           <section data-section="update" data-update="idle" className={`${CARD} ${s.managedUpdate.state === "none" ? EDGE.warning : ""}`}>
             {heading(t("selfUpdate.update.heading"))}
             <UpdateOutcome state={state} t={t} />
-            <ManagedSelection s={s} t={t} />
+            <ManagedSelection s={s} state={state} actions={actions} t={t} />
           </section>
         );
       }
@@ -465,15 +475,35 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
       </section>
     );
   }
+  const agent = s.updateAgent;
+  const liveAgent = agent?.live === true;
+  const blocked = s.busy !== null || state.pending.has("update") || state.pending.has("agent");
+  /* Managed Update takes the newest verified revision at the press, so it is
+     offered while one is selected, and before any check has said. */
+  const offersUpdate = managed && (!s.managedUpdate || s.managedUpdate.state === "ready");
+  /* While an agent works on this update, opening it is the one primary action. */
+  const lead = liveAgent ? "secondary" : "primary";
+  const agentNote = agent ? <p data-agent={liveAgent ? "live" : "offered"} className={NOTE}>{t(liveAgent ? "selfUpdate.agent.liveNote" : "selfUpdate.agent.note")}</p> : null;
+  const agentButton = agent ? <Button action="update-agent" tone={liveAgent ? "primary" : "secondary"} label={t(liveAgent ? "selfUpdate.agent.open" : "selfUpdate.agent.start")} onClick={actions.updateAgent} disabled={blocked} /> : null;
+  const updateButton = offersUpdate ? <Button action="update" tone={lead} label={t("selfUpdate.update.button")} onClick={actions.update} disabled={blocked || s.check.state === "checking"} /> : null;
+
+  /* A request the host stopped while its revision was still being checked is
+     history: no red, and nothing restarts it. The card names that revision
+     apart from the one Update installs. */
   if (managed && update.state === "failed" && update.retryReason === "artifact-evidence") {
-    const selectionReady = s.managedUpdate?.state === "ready";
     return (
-      <section data-section="update" data-update="measuring" className={`${CARD} ${EDGE.accent}`}>
-        {heading(t("selfUpdate.update.to", { target }))}
-        <p className="m-0 text-ui text-secondary">{t("selfUpdate.status.measuring", { time: clock(s.check.at) })}</p>
-        {selectionReady ? <div className="flex justify-end">
-          <Button action="update" tone="primary" label={t("selfUpdate.update.button")} onClick={actions.update} disabled={state.pending.has("update")} />
-        </div> : null}
+      <section data-section="update" data-update="held" className={CARD}>
+        {heading(t("selfUpdate.held.title"))}
+        <p data-held="" className={NOTE}>{t("selfUpdate.held.reason", { target })}</p>
+        <ManagedSelection s={s} state={state} actions={actions} t={t} />
+        {liveAgent ? agentNote : null}
+        {liveAgent || offersUpdate ? (
+          <div className={ACTIONS}>
+            {liveAgent ? agentButton : null}
+            {updateButton}
+          </div>
+        ) : null}
+        <UpdateOutcome state={state} t={t} />
       </section>
     );
   }
@@ -486,35 +516,31 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
     ? t(update.rollback === "running" ? "selfUpdate.update.rollbackPending" : update.rolledBack ? "selfUpdate.update.rolledBack" : "selfUpdate.update.failedManaged", { step: failedName, duration: duration(elapsed, t) })
     : t(failed.name === "switch" ? update.rolledBack ? "selfUpdate.update.rolledBackApply" : "selfUpdate.update.failedApply"
       : "selfUpdate.update.failed", { step: failedName, duration: duration(elapsed, t) });
-  const agent = s.updateAgent;
-  const blocked = s.busy !== null || state.pending.has("update") || state.pending.has("agent");
-  /* Managed Update takes the newest verified revision at the press, so it is
-     offered while one is selected, and before any check has said. */
-  const offersUpdate = managed && (!s.managedUpdate || s.managedUpdate.state === "ready");
+  /* The heading already names the failed revision: when Update would install
+     that same one, it is not named again. */
+  const sameRevision = s.check.state !== "checking" && s.check.state !== "failed"
+    && s.managedUpdate?.state === "ready" && s.managedUpdate.target.sha === update.target;
   return (
     <section data-section="update" data-update="failed" className={`${CARD} ${EDGE.danger}`}>
       {update.trigger === "auto" ? <p className="m-0 text-ui text-secondary">{t("selfUpdate.auto.started")}</p> : null}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-        {heading(t("selfUpdate.update.to", { target }))}
-        {!managed ? <div className="flex flex-wrap justify-end gap-2 max-sm:w-full">
-          {freshTarget ? <Button action="update-checked" tone="primary" label={t("selfUpdate.update.checkedTarget", { target: freshTarget.short })} onClick={actions.update} disabled={blocked} /> : null}
-          {remoteMoved && !freshTarget ? <Button action="check-failed" tone="primary" label={t("selfUpdate.update.checkAgain")} onClick={actions.check} disabled={s.busy !== null || s.check.state === "checking" || state.pending.has("check")} /> : null}
-          {!remoteMoved ? <Button action="retry" tone={freshTarget ? "secondary" : "primary"} label={t("selfUpdate.update.retryFrom", { step: failedName })} onClick={actions.retry} disabled={blocked} /> : null}
-        </div> : null}
-      </div>
+      {heading(t("selfUpdate.update.failedTitle", { target }))}
       <div data-outcome="failed" className="flex flex-col gap-1 rounded-[8px] bg-danger-soft px-2.5 py-2 text-ui text-danger">
         <p className="m-0">{copy}</p>
         {cause ? <p data-cause="" className="m-0 font-mono text-label [overflow-wrap:anywhere]">{cause}</p> : null}
         {retryGuidance ? <p data-retry-guidance="" className="m-0 text-label [overflow-wrap:anywhere]">{retryGuidance}</p> : null}
       </div>
-      {agent ? <p data-agent={agent.live ? "live" : "offered"} className={NOTE}>{t(agent.live ? "selfUpdate.agent.liveNote" : "selfUpdate.agent.note")}</p> : null}
-      {offersUpdate || agent ? (
-        <div data-failed-actions="" className="flex flex-wrap justify-end gap-2">
-          {offersUpdate ? <Button action="update" tone="primary" label={t("selfUpdate.update.button")} onClick={actions.update} disabled={blocked || s.check.state === "checking"} /> : null}
-          {agent ? <Button action="update-agent" label={t(agent.live ? "selfUpdate.agent.open" : "selfUpdate.agent.start")} onClick={actions.updateAgent} disabled={blocked} /> : null}
+      {managed && !sameRevision ? <ManagedSelection s={s} state={state} actions={actions} t={t} /> : null}
+      {agentNote}
+      {!managed || offersUpdate || agent ? (
+        <div data-failed-actions="" className={ACTIONS}>
+          {liveAgent ? agentButton : null}
+          {updateButton}
+          {!managed && freshTarget ? <Button action="update-checked" tone={lead} label={t("selfUpdate.update.checkedTarget", { target: freshTarget.short })} onClick={actions.update} disabled={blocked} /> : null}
+          {remoteMoved && !freshTarget ? <Button action="check-failed" tone={lead} label={t("selfUpdate.update.checkAgain")} onClick={actions.check} disabled={s.busy !== null || s.check.state === "checking" || state.pending.has("check")} /> : null}
+          {!managed && !remoteMoved ? <Button action="retry" tone={freshTarget ? "secondary" : lead} label={t("selfUpdate.update.retryFrom", { step: failedName })} onClick={actions.retry} disabled={blocked} /> : null}
+          {liveAgent ? null : agentButton}
         </div>
       ) : null}
-      {managed ? <ManagedSelection s={s} t={t} /> : null}
       <UpdateOutcome state={state} t={t} />
       {steps(short, update.steps)}
     </section>

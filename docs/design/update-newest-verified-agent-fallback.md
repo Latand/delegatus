@@ -96,9 +96,11 @@ coordinator answers busy to the next press while that deployment runs.
 **Old explicit requests.** On main the only such record is a failed
 `managed.json` for a chosen SHA. An example is a refusal for pending evidence
 with `retryReason: "artifact-evidence"`. The lane never shipped, so no waiting
-record exists. The card shows the reason, hides the retry time for
-`artifact-evidence`, and offers Update and the agent button. No code path
-deploys from this record. The auto path acts only on its own `managedPending`.
+record exists. The card is neutral: it says that the request for that revision
+stopped while it was being checked and will not start on its own, says which
+revision Update installs, and offers Update. It shows no retry time and offers
+no new agent; a live one can still be opened. No code path deploys from this
+record. The auto path acts only on its own `managedPending`.
 
 ## 4. Backend: "Let an agent update"
 
@@ -200,10 +202,16 @@ spawns, restart replay, prompt fields). Also `green.test.ts`, `git.test.ts`,
   - `ready`: "Update to X", with a neutral line about `newer`.
   - `measuring`: neutral text, no button.
   - `none`: warning tone.
-  - `unavailable`: the reason and the next check time.
-  - `up-to-date`: "You run the newest verified version".
-  - Failed card: the reason, Update, and "Let an agent update", which becomes
-    "Open the agent" when `updateAgent.live`.
+  - `unavailable`: the reason (GitHub or the local data, from
+    `source`) and the next check time.
+  - `up-to-date`: the header says the install is up to date; the card says
+    when the next version appears.
+  - The server's `detail` is English machine output and stays behind the log
+    toggle.
+  - Failed card: the reason, Update, and "Let an agent update", in one row for
+    managed and checkout installs. The card names the revision Update installs
+    only when it differs from the failed one. When `updateAgent.live`, "Open
+    the agent" is the primary action and comes first.
 - `SelfUpdateDialog.tsx`: `updateAgent()` posts the route, closes the dialog
   and calls `navigateToFragment('#c=<id>')`. The managed retry goes.
 - `selfUpdateCopy.ts`, `src/lib/i18n/en.ts` and `uk.ts`: every new string in
@@ -216,7 +224,8 @@ Rendered evidence comes from a `describe` beside "Updates dialog first state"
 in `kanbanBoard.browser.test.tsx` and a case in
 `issue1671Evidence.browser.test.tsx`. It covers phone and desktop, en and uk,
 light and dark, in the states ready with a newer revision measuring,
-measuring, failed with the agent button, and a live agent.
+measuring, nothing verified, unverifiable, up to date, an old explicit request,
+failed with the agent button, and a live agent.
 
 Checks for both parts: run only the touched test files, by path, through
 `scripts/gate-slot.sh`, one at a time, with the pinned Bun first on `PATH`.

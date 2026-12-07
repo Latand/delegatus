@@ -1578,8 +1578,8 @@ export class SelfUpdateService {
     return true;
   }
 
-  private managedUnavailable(detail: string, nextAt?: string): ManagedComparison {
-    return { selection: { state: "unavailable", detail, ...(nextAt ? { nextAt } : {}) }, delta: null, behind: 0 };
+  private managedUnavailable(detail: string, nextAt?: string, source?: "github"): ManagedComparison {
+    return { selection: { state: "unavailable", detail, ...(nextAt ? { nextAt } : {}), ...(source ? { source } : {}) }, delta: null, behind: 0 };
   }
 
   private async selectManagedUpdate(input: CheckInput | null, outcome: CheckOutcome): Promise<ManagedComparison> {
@@ -1618,7 +1618,7 @@ export class SelfUpdateService {
           ? await this.greenReader.read(this.deps.remote, this.deps.branch, revision, input.repo, undefined, true, "managed-update")
           : artifact;
         if (verdict.state === "unknown" || verdict.state === "unavailable") {
-          return this.managedUnavailable(verdict.detail ?? "GitHub verification is unavailable", verdict.nextAt);
+          return this.managedUnavailable(verdict.detail ?? "GitHub verification is unavailable", verdict.nextAt, "github");
         }
         if (verdict.state === "green") {
           const [target, range] = revision === tip.sha ? [tip, { delta: outcome.delta, behind: outcome.behind }] : await Promise.all([

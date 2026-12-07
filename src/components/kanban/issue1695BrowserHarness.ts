@@ -6046,6 +6046,8 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
     deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
     steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
   const offered = { updateId: "deploy_fixture", live: false };
+  /* The record earlier code left for a chosen revision still being measured. */
+  const held = { ...failure("candidate artifact evidence is still being measured", false), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3", retryReason: "artifact-evidence" };
   const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
     attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
       state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
@@ -6055,7 +6057,9 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
     { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
     { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
     { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
-      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), nextAt: "2026-12-07T10:20:00.000Z" } } },
+      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), source: "github", nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "legacy-explicit", defining: "[data-held] ~ [data-selection='ready']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready, update: held } },
+    { name: "legacy-explicit-measuring", defining: "[data-held] ~ [data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring"), update: held } },
     { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
       available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
       managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
@@ -6063,9 +6067,11 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
       serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
     { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
       update: failure("candidate health gate failed: GET / answered 500"), updateAgent: offered } },
+    { name: "failed-other-verified", defining: "[data-selection='ready']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: { ...failure("candidate health gate failed: GET / answered 500"), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3" }, updateAgent: offered } },
     { name: "failed-nothing-verified", defining: "[data-selection='measuring']", actions: ["update-agent"], snapshot: { ...compared, managedUpdate: nothing("measuring"),
-      update: failure("candidate artifact evidence is still being measured", false), updateAgent: offered } },
-    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500", false), updateAgent: offered } },
+    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update-agent", "update"], snapshot: { ...compared, managedUpdate: ready,
       update: failure("candidate health gate failed: GET / answered 500"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: agent } } },
   ];
   const readings: Record<string, unknown>[] = [];
@@ -6124,6 +6130,13 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
           return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
         });
         if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("legacy")) {
+          const reason = await card.locator("[data-held]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            return Math.max(...[...range.getClientRects()].map((rect) => rect.bottom));
+          });
+          if (reason > height) failures.push(`${tag}: the old request's reason is off the first screen`);
+        }
         if (state.name.startsWith("failed")) {
           const recovery = await card.locator("[data-agent]").evaluate((element) => {
             const range = document.createRange(); range.selectNodeContents(element);

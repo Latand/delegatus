@@ -224,7 +224,8 @@ export interface WorkEvidence {
 export type ManagedUpdateSelection =
   | { state: "ready"; target: Revision; newer: { revision: Revision; state: "measuring" | "failed" } | null }
   | { state: "measuring" | "none" | "up-to-date"; detail?: string }
-  | { state: "unavailable"; detail: string; nextAt?: string };
+  /** `source` names where reading failed, for the client to word the reason; `detail` is machine output. */
+  | { state: "unavailable"; detail: string; nextAt?: string; source?: "github" };
 
 export interface UpdateAgentView {
   updateId: string;

@@ -543,7 +543,7 @@ All copy is English. `HH:MM` is local time.
 | idle, available | heading `Update to a1b2c3d (1.2.3)` · primary button `Update` · `This builds the new version. Nothing restarts until you choose to.` |
 | running | button replaced by `Updating… step 4 of 5` · steps as below |
 | done | `Built a1b2c3d in 4 m 12 s.` then, counting a process only once it is `healthy` on the build: `The running processes still serve the previous release. Restart web, then the runtime host, to run it.` / `Web runs it; restart the runtime host to run it there too.` / `Web and the runtime host now run it.` · button `Update` hidden |
-| failed | `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · button `Retry from build` |
+| failed | heading `Update to a1b2c3d (1.2.3) failed` · `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · one action row: `Retry from build` and `Let an agent update` |
 
 Step rows, one per step, in order: `fetch` → `Fetch a1b2c3d`, `checkout` →
 `Check out a1b2c3d`, `install` → `Install dependencies`, `build` → `Build`,

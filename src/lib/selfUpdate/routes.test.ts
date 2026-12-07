@@ -543,7 +543,7 @@ describe("managed install: an update is one Viewer deployment", () => {
       const response = await postUpdate(post("/update", { key: "rate-limit" }));
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ code: "no-verified-update", snapshot: {
-        managedUpdate: { state: "unavailable", nextAt, detail: "GitHub HTTP 429" }, auto: { deferred: null },
+        managedUpdate: { state: "unavailable", nextAt, detail: "GitHub HTTP 429", source: "github" }, auto: { deferred: null },
       } });
       expect(requests).toEqual([]);
     } finally { service.stop(); }
