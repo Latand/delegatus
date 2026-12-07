@@ -551,6 +551,54 @@ test("HTML document captions refuse a credential present only in an entity-decod
   expect(transport.callsOf("sendDocument")).toHaveLength(documentCalls);
 });
 
+test("plain document, photo and album captions screen the compiled link destinations", async () => {
+  await allowedTeam();
+  const documentPath = documentFile(path.join(HANDOFF, "plain-link.txt"), "Clean attachment");
+  const photo = await validImage("plain-link.png", "png", 1, 1);
+  const word = "copper" + "sparrow";
+  const url = `https://example.org/report?${"pass" + "word"}=${word}`;
+  const caption = `[Reference](${url}) for the weekly report.`;
+  expect(documentSecret(caption)).toBeNull();
+  expect(documentSecret(url)).toMatchObject({ secretClass: "credential_assignment", line: 1 });
+  const common = { conversationId: null, chat: "team-reports", format: "plain" };
+  const attempts = [
+    ["document.caption", () => service.sendDocument({
+      ...common, clientRequestId: "plain-link-document", document: { path: documentPath, caption },
+    })],
+    ["images[0].caption", () => service.sendMedia({
+      ...common, clientRequestId: "plain-link-photo", images: [{ path: photo, caption }],
+    })],
+    ["images[1].caption", () => service.sendMedia({
+      ...common, clientRequestId: "plain-link-album", images: [{ path: photo, caption: "Clean" }, { path: photo, caption }],
+    })],
+  ] as const;
+  for (const [field, send] of attempts) {
+    const error = await refusal(send);
+    expect(error).toMatchObject({ code: "document_secret", extra: {
+      secretClass: "credential_assignment", line: 1, location: `${field} link destination 1`,
+    } });
+    expect(error.message).not.toContain(word);
+  }
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+  expect(transport.callsOf("sendPhoto")).toHaveLength(0);
+  expect(transport.callsOf("sendMediaGroup")).toHaveLength(0);
+});
+
+test.skipIf(process.platform === "win32")("a credential in the effective document filename refuses before upload", async () => {
+  await allowedTeam();
+  const filename = ["Cookie", ": ", "session", "=", "fixture".repeat(2), ".txt"].join("");
+  const file = documentFile(path.join(HANDOFF, filename), "Clean attachment");
+  expect(documentSecret(file)).toBeNull();
+  for (const document of [{ path: file }, { path: file, filename }]) {
+    const error = await refusal(() => sendDocument(document));
+    expect(error).toMatchObject({ code: "document_secret", extra: {
+      secretClass: "cookie_header", line: 1, location: "document.filename",
+    } });
+    expect(error.message).not.toContain(filename);
+  }
+  expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
 function sendDocument(document: unknown, extra: Record<string, unknown> = {}) {
   return service.sendDocument({ conversationId: "conversation_writer", clientRequestId: "doc", chat: "team-reports", document, ...extra });
 }

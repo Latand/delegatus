@@ -5,6 +5,8 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { NextRequest } from "next/server";
+import sharp from "sharp";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { commentHidingArchive, hiddenSeparators, officeParts, officeWordRun, officeZip } from "@/lib/telegram/bot/officeDocuments.fixture";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-office-"));
@@ -81,6 +83,34 @@ const formats = [
   ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
 ] as const;
 const content = (kind: typeof formats[number][0], text?: string) => officeZip(officeParts(kind, text));
+
+test("direct Viewer file sends refuse a credential in the normalized key before writing a send row", async () => {
+  const attachment = file("key-check.txt", Buffer.from("Clean attachment"));
+  const photoBytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: "white" } }).png().toBuffer();
+  const photo = file("key-check.png", photoBytes);
+  const requestId = ["\u00a0", "Cookie", ": ", "session", "=", "fixture".repeat(2)].join("");
+  const sendCount = () => bot["store"]().postingState(db => db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM sends").get()!.total);
+  const before = sendCount();
+  const transportCalls = transport.calls.length;
+  for (const payload of [
+    { op: "send_document", document: { path: attachment } },
+    { op: "send_media", images: [{ path: photo, caption: "Clean" }] },
+  ]) {
+    const response = await fetch(`http://127.0.0.1:${viewer.port}/api/telegram/bot/agent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: process.env[VIEWER_SPAWN_CAPABILITY_ENV]! },
+      body: JSON.stringify({ ...payload, chat: "reports", clientRequestId: requestId }),
+    });
+    expect(response.status).toBe(422);
+    const answer = await response.json();
+    expect(answer).toMatchObject({
+      code: "document_secret", retryable: false, location: "clientRequestId", secretClass: "cookie_header", line: 1,
+    });
+    expect(JSON.stringify(answer)).not.toContain(requestId.trim());
+    expect(sendCount()).toBe(before);
+  }
+  expect(transport.calls).toHaveLength(transportCalls);
+});
 
 test.each(formats)("%s reaches sendDocument with its MIME through SDK, tool service and real agent HTTP route", async (kind, mime) => {
   const bytes = content(kind), name = `report.${kind}`;
@@ -459,28 +489,91 @@ test.each([
   expect(transport.callsOf("sendDocument")).toHaveLength(before);
 });
 
-test("a credential in an embedded workbook identifies its safe nested Office part", async () => {
+test.each([false, true])("a worksheet credential identifies its Office part with compression set to %s", async compressed => {
   const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
-  const bytes = officeZip({ ...officeParts("docx"),
-    "word/embeddings/Microsoft_Excel_Worksheet.xlsx": officeZip(officeParts("xlsx", secret)) });
+  const workbook = officeZip(officeParts("xlsx", secret), compressed);
+  const embedding = "word/embeddings/Microsoft_Excel_Worksheet.xlsx";
+  const outer = officeZip({ ...officeParts("docx"), [embedding]: workbook }, compressed);
   const before = transport.callsOf("sendDocument").length;
-  const answer = await send(file("nested-location.docx", bytes));
+  for (const [name, bytes, prefix] of [
+    ["worksheet-location.xlsx", workbook, ""],
+    ["nested-location.docx", outer, `${embedding}/`],
+  ] as const) {
+    const answer = await send(file(name, bytes));
+    expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
+      secretClass: "api_token", location: `Office package member ${prefix}xl/worksheets/sheet1.xml`,
+    } });
+    expect(JSON.stringify(answer)).not.toContain(secret);
+    expect(transport.callsOf("sendDocument")).toHaveLength(before);
+  }
+});
+
+test("an Office refusal leaves credential-shaped components out of the reported member path", async () => {
+  const member = ["Cookie", ": ", "session", "=", "fixture".repeat(2), ".xml"].join("");
+  const token = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const parts = { ...officeParts("xlsx"), [`xl/worksheets/${member}`]: `<note>${token}</note>` };
+  const before = transport.callsOf("sendDocument").length;
+  const answer = await send(file("member-location.xlsx", officeZip(parts)));
   expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
-    secretClass: "api_token", location: "Office package member word/embeddings/Microsoft_Excel_Worksheet.xlsx/xl/worksheets/sheet1.xml",
+    secretClass: "api_token", location: "Office package member contents",
   } });
-  expect(JSON.stringify(answer)).not.toContain(secret);
+  expect(JSON.stringify(answer)).not.toContain(member);
+  expect(JSON.stringify(answer)).not.toContain(token);
   expect(transport.callsOf("sendDocument")).toHaveLength(before);
 });
 
-test("a raw Office archive match reports the package bytes separately from nested members", async () => {
+const commentedWorksheet = "xl/worksheets/sheet1.xml";
+
+function workbookWithZipComment(
+  kind: "entry" | "archive", comment: Buffer, worksheetText?: string,
+): Buffer {
+  const zip = officeZip(officeParts("xlsx", worksheetText));
+  const end = zip.length - 22;
+  if (kind === "archive") {
+    zip.writeUInt16LE(comment.length, end + 20);
+    return Buffer.concat([zip, comment]);
+  }
+  // The fixture's last central directory entry is the worksheet and has no extra data.
+  const entry = end - Buffer.byteLength(commentedWorksheet) - 46;
+  zip.writeUInt16LE(comment.length, entry + 32);
+  zip.writeUInt32LE(zip.readUInt32LE(end + 12) + comment.length, end + 12);
+  return Buffer.concat([zip.subarray(0, end), comment, zip.subarray(end)]);
+}
+
+test.each(["entry", "archive"] as const)("a credential in a ZIP %s comment identifies the comment", async kind => {
   const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const embedding = "word/embeddings/Sheet.xlsx";
   const before = transport.callsOf("sendDocument").length;
-  const answer = await send(file("raw-package-match.xlsx", officeZip(officeParts("xlsx", secret), false)));
-  expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
-    secretClass: "api_token", location: "raw Office package bytes",
-  } });
-  expect(JSON.stringify(answer)).not.toContain(secret);
-  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+  for (const [scenario, worksheetText] of [["clean", undefined], ["credential", secret]] as const) {
+    const workbook = workbookWithZipComment(kind, Buffer.from(secret), worksheetText);
+    const parent = officeZip({ ...officeParts("docx"), [embedding]: workbook });
+    const location = `Office ZIP ${kind} comment`;
+    const inWorksheet = kind === "entry" ? ` in ${commentedWorksheet}` : "";
+    const inEmbedding = kind === "entry" ? `${embedding}/${commentedWorksheet}` : embedding;
+    for (const [name, bytes, expectedLocation] of [
+      [`${kind}-${scenario}.xlsx`, workbook, location + inWorksheet],
+      [`${kind}-${scenario}.docx`, parent, `${location} in ${inEmbedding}`],
+    ] as const) {
+      const answer = await send(file(name, bytes));
+      expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
+        secretClass: "api_token", line: 1, location: expectedLocation,
+      } });
+      expect(JSON.stringify(answer)).not.toContain(secret);
+      expect(object(answer.details)).not.toHaveProperty("confirmation");
+      expect(transport.callsOf("sendDocument")).toHaveLength(before);
+    }
+  }
+});
+
+test("a clean ZIP entry comment sends while a clean archive comment remains unsupported", async () => {
+  const comment = Buffer.from("Neutral note");
+  const before = transport.callsOf("sendDocument").length;
+  expect(await send(file("clean-entry-comment.xlsx", workbookWithZipComment("entry", comment)))).toMatchObject({ ok: true });
+  expect(transport.callsOf("sendDocument")).toHaveLength(before + 1);
+  expect(await send(file("clean-archive-comment.xlsx", workbookWithZipComment("archive", comment)))).toMatchObject({
+    ok: false, code: "document_invalid",
+  });
+  expect(transport.callsOf("sendDocument")).toHaveLength(before + 1);
 });
 
 test("a clean embedded workbook still sends", async () => {

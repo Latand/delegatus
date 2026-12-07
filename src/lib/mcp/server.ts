@@ -2578,6 +2578,17 @@ function failure(
   return { ok: false, toolName, clientRequestId: requestId, replayed, error, code, retryable, ...(details ? { details } : {}) };
 }
 
+function telegramFileRequestIdRefusal(toolName: string, args: McpToolArgs): McpToolFailure | null {
+  if ((toolName !== "telegram_bot_send_document" && toolName !== "telegram_bot_send_media")
+    || typeof args.clientRequestId !== "string") return null;
+  const canonical = clientRequestId(args);
+  const hit = documentSecret(args.clientRequestId)
+    ?? (canonical && canonical !== args.clientRequestId ? documentSecret(canonical) : null);
+  return hit ? failure(toolName, null, "document_secret",
+    `The request ID contains a detected secret (${hit.secretClass}) at clientRequestId, line ${hit.line}. Remove it before sending.`,
+    false, false, { ...hit, location: "clientRequestId" }) : null;
+}
+
 function receiptConflict(toolName: string, requestId: string): McpToolFailure {
   return failure(toolName, requestId, "idempotency_conflict", "clientRequestId does not match the original call", false, true);
 }
@@ -3001,12 +3012,6 @@ export function createMcpToolService(
       }
       const typedTool = toolName as McpToolName;
       const fileSend = typedTool === "telegram_bot_send_document" || typedTool === "telegram_bot_send_media";
-      if (fileSend && typeof args.clientRequestId === "string") {
-        const hit = documentSecret(args.clientRequestId);
-        if (hit) return failure(typedTool, null, "document_secret",
-          `The request ID contains a detected secret (${hit.secretClass}) at clientRequestId, line ${hit.line}. Remove it before sending.`,
-          false, false, { ...hit, location: "clientRequestId" });
-      }
       if (args && typeof args === "object" && "nativeCallerProof" in args) {
         const { nativeCallerProof, ...logicalArgs } = args;
         if (nativeCallerProof !== undefined && (typeof nativeCallerProof !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nativeCallerProof))) {
@@ -4175,6 +4180,8 @@ export function createMcpToolService(
     } finally { finish(); }
   } });
   return { replayTool: (tool, args, context) => service.replayTool!(tool, args, context), callTool: async function callTool(tool: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
+    const fileRefusal = telegramFileRequestIdRefusal(tool, args);
+    if (fileRefusal) return fileRefusal;
     const board = BOARD_READ_TOOLS.has(tool);
     // Establish native proof and the canonical board before cursor filter matching.
     if (board && "nativeCallerProof" in args) {
@@ -5751,6 +5758,10 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
       description: TOOL_DESCRIPTIONS[toolName] + (MCP_PAGE_CURSOR_TOOLS.has(toolName) ? ` ${MCP_PAGE_CURSOR_DESCRIPTION}` : ""),
       inputSchema: shortenSchemaDescriptions(TOOL_TRANSPORT_SCHEMAS[toolName]).meta(TOOL_TRANSPORT_SCHEMAS[toolName].meta() ?? {}),
     }, async (args, extra) => {
+      // The stdio adapter can refuse before it forwards a call to the Viewer.
+      // Screen the key before either transport can track or echo it.
+      const fileRefusal = telegramFileRequestIdRefusal(toolName, args as McpToolArgs);
+      if (fileRefusal) return response(fileRefusal);
       if (taskMutation || toolName === "voice_tools") {
         const parsed = schema.safeParse(args);
         if (!parsed.success) {

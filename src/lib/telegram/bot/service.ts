@@ -237,12 +237,28 @@ function htmlCaptionDestinations(text: string): string[] {
   return destinations;
 }
 
-function assertSafeRenderedCaption(caption: string, format: "plain" | "html", location: string): void {
-  const rendered = format === "html" ? telegramHtmlText(caption) : telegramCaption(caption, false).caption;
+function checkedFileCaption(caption: string, format: "plain" | "html", location: string): ReturnType<typeof telegramCaption> {
+  const compiled = telegramCaption(caption, format === "html");
+  const rendered = format === "html" ? telegramHtmlText(caption) : compiled.caption;
+  type PlainCaption = Exclude<ReturnType<typeof telegramCaption>, { parse_mode: string }>;
+  // The plain branch matches the format flag passed to telegramCaption above.
+  const destinations = format === "html" ? htmlCaptionDestinations(caption)
+    : ((compiled as PlainCaption).caption_entities ?? []).flatMap(entity => entity.type === "text_link" ? [entity.url] : []);
   assertSafeDocumentMetadataAt([
     { location: `${location} rendered text`, value: rendered === caption ? null : rendered },
-    ...(format === "html" ? htmlCaptionDestinations(caption).map((value, index) => ({ location: `${location} link destination ${index + 1}`, value })) : []),
+    ...destinations.map((value, index) => ({ location: `${location} link destination ${index + 1}`, value })),
   ]);
+  return compiled;
+}
+
+function checkedFileSendRequestId(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const canonical = value.trim();
+  assertSafeDocumentMetadataAt([
+    { location: "clientRequestId", value },
+    { location: "clientRequestId", value: canonical === value ? null : canonical },
+  ]);
+  return canonical;
 }
 
 /**
@@ -1593,16 +1609,15 @@ export class TelegramBotService {
   async sendMedia(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     assertSafeDocumentMetadataAt([
       { location: "chat", value: input.chat }, { location: "conversationId", value: input.conversationId },
-      { location: "clientRequestId", value: input.clientRequestId },
     ]);
+    const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
     const store = await this.fileSendStore(input);
     const chat = this.resolveChat(store, input.chat);
     assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
     const refusal = postRefusal(chat);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
-    if (typeof input.clientRequestId !== "string" || !input.clientRequestId.trim()) throw new TelegramBotError("bad_request", "clientRequestId is required");
+    if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
     const callerKey = input.conversationId ?? "unidentified";
-    const clientRequestId = input.clientRequestId.trim();
     const legacyClientRequestId = `media:${clientRequestId}`;
     const legacyRow = store.sendRow(callerKey, legacyClientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, legacyClientRequestId) : null;
@@ -1619,7 +1634,7 @@ export class TelegramBotService {
     }
 
     const format = input.format === "html" ? "html" : "plain";
-    let images: Array<{ caption: string; blob: Blob }>;
+    let images: Array<{ caption: ReturnType<typeof telegramCaption>; blob: Blob }>;
     try {
       const roots = this.documentRoots(store).roots;
       const environment = this.deps.documentEnvironment();
@@ -1635,8 +1650,8 @@ export class TelegramBotService {
         assertSafeDocumentMetadataAt([
           { location: `images[${index}].path`, value: filename }, { location: captionLocation, value: caption },
         ]);
-        assertSafeRenderedCaption(caption, format, captionLocation);
-        images.push({ caption, blob: await photoBlob(filename, index, roots, environment) });
+        const checkedCaption = checkedFileCaption(caption, format, captionLocation);
+        images.push({ caption: checkedCaption, blob: await photoBlob(filename, index, roots, environment) });
       }
     } catch (error) {
       store.failSend(sendCallerKey, sendRequestId, error instanceof TelegramBotError ? error.code : "photo_invalid", []);
@@ -1653,7 +1668,7 @@ export class TelegramBotService {
       ...(topicId !== null ? { message_thread_id: topicId } : {}),
       ...(input.silent === true ? { disable_notification: true } : {}),
     };
-    const captions = images.map(image => telegramCaption(image.caption, format === "html"));
+    const captions = images.map(image => image.caption);
     const single = images.length === 1;
     const method = single ? "sendPhoto" : "sendMediaGroup";
     const params: Record<string, unknown> = single
@@ -1680,7 +1695,8 @@ export class TelegramBotService {
       if (confirmed.length) {
         for (const [index, message] of confirmed.entries()) {
           const original = confirmedOriginals[index]!;
-          const readable = (original.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : captions[index]!.caption)) || "[Photo]";
+          const caption = captions[index]!.caption;
+          const readable = (original.caption ?? (format === "html" ? telegramHtmlText(caption) : caption)) || "[Photo]";
           await this.publishConfirmed(selection.botId, original, chatId, topicId, readable, { ...publication, target: selection.target });
         }
         store.recordConfirmedPrefix({ callerKey: sendCallerKey, clientRequestId: sendRequestId,
@@ -1699,7 +1715,8 @@ export class TelegramBotService {
     }
     const sent = (received as TgSent[]).map((message, index) => ({ messageId: message.message_id, date: message.date, text: captions[index]!.caption, replyToMessageId: replyTo, topicId, kind: "photo" as const }));
     for (const [index, message] of (received as TgSent[]).entries()) {
-      const readable = (message.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : captions[index]!.caption)) || "[Photo]";
+      const caption = captions[index]!.caption;
+      const readable = (message.caption ?? (format === "html" ? telegramHtmlText(caption) : caption)) || "[Photo]";
       await this.publishConfirmed(selection.botId, message, chatId, topicId, readable, { ...publication, target: selection.target });
     }
     const now = this.deps.now();
@@ -1717,18 +1734,17 @@ export class TelegramBotService {
   async sendDocument(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     assertSafeDocumentMetadataAt([
       { location: "chat", value: input.chat }, { location: "conversationId", value: input.conversationId },
-      { location: "clientRequestId", value: input.clientRequestId },
     ]);
+    const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
     const store = await this.fileSendStore(input);
     const chat = this.resolveChat(store, input.chat);
     assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
     const refusal = postRefusal(chat);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
-    if (typeof input.clientRequestId !== "string" || !input.clientRequestId.trim()) throw new TelegramBotError("bad_request", "clientRequestId is required");
+    if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
     /* Documents have no legacy receipts, so they claim only in their own
        namespace, beside the `text:` and `media:` ones. */
     const callerKey = `document:${input.conversationId ?? "unidentified"}`;
-    const clientRequestId = input.clientRequestId.trim();
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
     const claim = store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now());
     if (!claim.claimed) {
@@ -1740,12 +1756,11 @@ export class TelegramBotService {
     }
 
     let document: ReturnType<typeof loadDocument>;
+    let caption: ReturnType<typeof telegramCaption> | null;
     const format = input.format === "html" ? "html" : "plain";
     try {
       document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment());
-      if (document.caption) {
-        assertSafeRenderedCaption(document.caption, format, "document.caption");
-      }
+      caption = document.caption === null ? null : checkedFileCaption(document.caption, format, "document.caption");
     } catch (error) {
       const refused = error instanceof TelegramBotError ? error : error instanceof DocumentRefusal
         ? new TelegramBotError(error.code, error.message, error.secretClass ? { secretClass: error.secretClass, line: error.line, location: error.location } : {})
@@ -1758,7 +1773,6 @@ export class TelegramBotService {
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
-    const caption = document.caption === null ? null : telegramCaption(document.caption, format === "html");
     const params: Record<string, unknown> = {
       chat_id: Number(chat.chatId),
       document: document.file,

@@ -535,11 +535,11 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (typeof caption === "string" && caption.length > DOCUMENT_CAPTION_MAX_CHARS) {
     throw new DocumentRefusal("text_too_long", `document caption exceeds ${DOCUMENT_CAPTION_MAX_CHARS} characters`);
   }
+  const filename = shown === undefined || shown === null ? path.basename(requested) : shown;
   assertSafeDocumentMetadataAt([
-    { location: "document.path", value: requested }, { location: "document.filename", value: shown },
+    { location: "document.path", value: requested }, { location: "document.filename", value: filename },
     { location: "document.caption", value: caption }, ...roots.map((value, index) => ({ location: `configured root ${index + 1}`, value })),
   ]);
-  const filename = shown === undefined || shown === null ? path.basename(requested) : shown;
   if (typeof filename !== "string" || filename.trim() === "" || filename.length > 255 || /[\\/\u0000-\u001f\u007f]/.test(filename) || filename.startsWith(".")) {
     throw new DocumentRefusal("document_invalid", "document.filename must be a plain file name without slashes or a leading dot");
   }
@@ -568,22 +568,43 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (!signature) throw new DocumentRefusal("document_type", `${requested} does not hold what its ${extension} extension says`);
 
   // Use the resolved file's type so a shown filename cannot skip inspection.
-  let hit = kind === "text" ? documentBytesSecret(bytes) : null;
-  let hitLocation = "raw document bytes";
+  type LocatedMatch = NonNullable<ReturnType<typeof documentSecret>> & { location: string };
+  const textHit = kind === "text" ? documentBytesSecret(bytes) : null;
+  let hit: LocatedMatch | null = textHit && { ...textHit, location: "raw document bytes" };
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
-      hit = documentBytesSecret(bytes);
-      if (hit) hitLocation = "raw Office package bytes";
-      const names = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text) => {
-        if (hit) return;
+      const matches: { comment?: LocatedMatch; member?: LocatedMatch; embedded?: LocatedMatch } = {};
+      // Check path components on their own for line-anchored matches before quoting a name.
+      const safeComponents = (name: string) => name.split(/[\\/]/).every(part => part === name || !documentSecret(part));
+      const { names, hasArchiveComment } = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, isPackage) => {
+        if (matches.member) return;
         const nameHit = documentSecret(name);
-        hit = nameHit ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
-        if (hit) {
-          hitLocation = nameHit ? "Office package member name" : `Office package member ${name}`;
+        if (nameHit) {
+          matches.member = { ...nameHit, location: "Office package member name" };
+          return;
         }
+        const contentHit = documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
+        if (!contentHit) return;
+        const located = { ...contentHit, location: safeComponents(name) ? `Office package member ${name}` : "Office package member contents" };
+        // Stored members can also match in their containing ZIP's raw bytes.
+        // Keep a container match in case none of its inspected parts matches.
+        if (isPackage) matches.embedded ??= located;
+        else matches.member = located;
+      }, (kind, name, comment) => {
+        const commentHit = documentBytesSecret(comment);
+        if (!commentHit || matches.comment) return;
+        const location = name && !documentSecret(name) && safeComponents(name)
+          ? `Office ZIP ${kind} comment in ${name}` : `Office ZIP ${kind} comment`;
+        matches.comment = { ...commentHit, location };
       });
       if (!names.has("[Content_Types].xml") || !names.has("_rels/.rels") || !names.has(OFFICE_MAIN_PART[kind])) {
         throw new Error("Missing Office package parts");
+      }
+      if (hasArchiveComment && !matches.comment) throw new Error("Office ZIP archive comments are unsupported");
+      hit = matches.comment ?? matches.member ?? matches.embedded ?? null;
+      if (!hit) {
+        const rawHit = documentBytesSecret(bytes);
+        if (rawHit) hit = { ...rawHit, location: "raw Office package bytes" };
       }
     } catch {
       throw new DocumentRefusal("document_invalid", "The Office package could not be fully inspected. Its ZIP or XML is damaged, unsupported, encrypted or exceeds inspection limits, or it embeds an object that cannot be inspected.");
@@ -591,7 +612,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   }
   if (hit) {
     throw new DocumentRefusal("document_secret",
-      `The file contains what looks like a secret (${hit.secretClass}) in ${hitLocation}, line ${hit.line}. Remove it before sending.`, hit.secretClass, hit.line, hitLocation);
+      `The file contains what looks like a secret (${hit.secretClass}) in ${hit.location}, line ${hit.line}. Remove it before sending.`, hit.secretClass, hit.line, hit.location);
   }
 
   const type = MIME[extension as keyof typeof MIME];

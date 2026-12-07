@@ -34,29 +34,67 @@ import {
 import { fixturePidAlive, ownFixtureChild, ownedFixturePids, reapFixtureChildren } from "./ownedFixtureChildren";
 
 const scratch: string[] = [];
+const paddedFileRequestId = ["\u00a0", "Cookie", ": ", "session", "=", "fixture".repeat(2)].join("");
 
 test("credential-shaped file-send IDs refuse before receipt admission and return no request ID", async () => {
   const store = new MemoryMcpReceiptStore();
+  const claim = spyOn(store, "claim");
   let dispatches = 0;
   const bindings = {
     telegram_bot_send_document: async () => { dispatches++; return {}; },
     telegram_bot_send_media: async () => { dispatches++; return {}; },
   } as unknown as McpToolBindings;
   const service = createMcpToolService(bindings, store);
-  const secretId = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const requestIds = [
+    { value: ["gh", "p_", "Ab9".repeat(12)].join(""), secretClass: "api_token" },
+    { value: paddedFileRequestId, secretClass: "cookie_header" },
+  ];
   const calls = [
     ["telegram_bot_send_document", { chat: "reports", document: { path: "/handoff/report.txt" } }],
     ["telegram_bot_send_media", { chat: "reports", images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
   ] as const;
   for (const [tool, payload] of calls) {
-    const args = { ...payload, clientRequestId: secretId };
-    const answer = await service.callTool(tool, args);
-    expect(answer).toMatchObject({ ok: false, code: "document_secret", clientRequestId: null,
-      details: { secretClass: "api_token", line: 1, location: "clientRequestId" } });
-    expect(JSON.stringify(answer)).not.toContain(secretId);
-    expect(store.lookup(`${tool}:${secretId}`)).toBeNull();
+    for (const { value, secretClass } of requestIds) {
+      const answer = await service.callTool(tool, { ...payload, clientRequestId: value });
+      expect(answer).toMatchObject({ ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass, line: 1, location: "clientRequestId" } });
+      expect(JSON.stringify(answer)).not.toContain(value.trim());
+      expect(store.lookup(`${tool}:${value.trim()}`)).toBeNull();
+    }
   }
+  expect(claim).not.toHaveBeenCalled();
   expect(dispatches).toBe(0);
+});
+
+test("the MCP SDK refuses credential-shaped file-send IDs before the adapter is called", async () => {
+  let dispatches = 0;
+  const server = createViewerMcpServer({
+    async callTool() {
+      dispatches++;
+      throw new Error("Unexpected adapter dispatch");
+    },
+  }, ["telegram_bot_send_document", "telegram_bot_send_media"]);
+  const client = new Client({ name: "file-key-test", version: "1" });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const common = { chat: "reports", clientRequestId: paddedFileRequestId };
+  try {
+    for (const [name, payload] of [
+      ["telegram_bot_send_document", { document: { path: "/handoff/report.txt" } }],
+      ["telegram_bot_send_media", { images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+    ] as const) {
+      const answer = await client.callTool({ name, arguments: { ...common, ...payload } });
+      expect(answer.structuredContent).toMatchObject({
+        ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass: "cookie_header", line: 1, location: "clientRequestId" },
+      });
+      expect(JSON.stringify(answer)).not.toContain(paddedFileRequestId.trim());
+    }
+    expect(dispatches).toBe(0);
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });
 
 test("legacy file-confirmation receipts replay as safe uncertain outcomes without dispatch", async () => {
