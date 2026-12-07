@@ -214,8 +214,14 @@ test("episode-linked Turbo follows a seat's autonomy stop or shortening, and an 
   expect(refused(simultaneous, { turbo: { hours: "episode", why: "stay accelerated" } }, seat)).toContain("only the operator");
   expect(refused(simultaneous, { turbo: { hours: "episode", why: "other project" } }, foreignSeat)).toContain("this project's seat");
   const rootAgent = { ...operator, conversationId: "conversation_root" };
-  expect(refused(simultaneous, { autonomy: { hours: 9 } }, rootAgent)).toContain("only the operator");
+  expect(change(simultaneous, { autonomy: { hours: 9 } }, rootAgent)).toMatchObject({
+    autonomy: { until: "2026-10-21T21:00:00.000Z" }, turbo: { until: "2026-10-21T20:00:00.000Z" },
+  });
   expect(refused(simultaneous, { turbo: { hours: "episode" } }, rootAgent)).toContain("only the operator");
+  const standalone = change(change(defaultSeatTickSettings(project), { autonomy: { enabled: true } }),
+    { turbo: { enabled: true } }, rootAgent);
+  expect(standalone.turbo).toMatchObject({ enabled: true, until: "2026-10-21T14:00:00.000Z" });
+  expect(standalone.turbo?.autonomyEpisode).toBeUndefined();
   const shortened = change(simultaneous, { autonomy: { hours: 1, why: "finish sooner" } }, seat, now + hour);
   expect(shortened.turbo?.until).toBe("2026-10-21T14:00:00.000Z");
   const stopped = change(simultaneous, { autonomy: { enabled: false, why: "finished" } }, seat, now + hour);
@@ -256,7 +262,11 @@ test("episode-linked Turbo keeps the default credit window finite and requires f
   expect(refused(defaultSeatTickSettings(project), { autonomy: { enabled: true, hours: 9 }, turbo: { ...turbo, hours: "episode" } })).toContain("finite Turbo");
 
   const unlimited = { enabled: true, hours: null };
-  expect(refused(defaultSeatTickSettings(project), { autonomy: unlimited, turbo })).toContain("finite Turbo");
+  const paidUnlimited = change(defaultSeatTickSettings(project), { autonomy: unlimited, turbo });
+  expect(paidUnlimited.turbo).toMatchObject({ enabled: true, until: null,
+    credits: { approved: true, until: "2026-10-21T14:00:00.000Z" } });
+  expect(turboCreditExempt(paidUnlimited.turbo, "acct-a", now + 2 * hour - 1)).toBe(true);
+  expect(turboCreditExempt(paidUnlimited.turbo, "acct-a", now + 2 * hour)).toBe(false);
   expect(refused(defaultSeatTickSettings(project), { autonomy: unlimited, turbo: { ...turbo, hours: "episode" } })).toContain("finite Turbo");
   const free = change(selected, { autonomy: unlimited }, operator, now + hour);
   expect(free.turbo).toMatchObject({ enabled: true, until: null, credits: { approved: false } });

@@ -70,7 +70,7 @@ export interface TurboSetting {
   /** Episode key: `turbo:<startedAt>`. */
   startedAt: string;
   until: string | null;
-  /** The bound deadline lets readers recognize an explicit duration saved during rollback. */
+  /** Pre-snapshot links stay attached when the seat shortens Turbo. */
   autonomyEpisode?: { project: string; startedAt: string; boundUntil?: string | null };
   endedAt: string | null;
   endReason: "expired" | "turned-off" | null;
@@ -146,7 +146,9 @@ function endCredits(credits: TurboCredits, at: string, by: SeatTickSettingsActor
 
 function turboPaidDeadline(setting: TurboSetting): string | null {
   const cap = setting.credits.until;
-  return cap && setting.until && Date.parse(cap) < Date.parse(setting.until) ? cap : setting.until;
+  if (cap === undefined) return setting.until;
+  if (!Number.isFinite(Date.parse(cap))) return null;
+  return setting.until === null || Date.parse(cap) < Date.parse(setting.until) ? cap : setting.until;
 }
 
 const NO_CREDITS: TurboCredits = { approved: false, accounts: [], approvedAt: null, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null };
@@ -164,10 +166,6 @@ export function turboBelongsToProject(turbo: TurboSetting, project: string): boo
   return link === undefined || (link?.project === project && Number.isFinite(Date.parse(link.startedAt)));
 }
 
-function withBoundDeadline(turbo: TurboSetting, until: string | null): TurboSetting {
-  return { ...turbo, until, autonomyEpisode: { ...turbo.autonomyEpisode!, boundUntil: until } };
-}
-
 /** Project the stored authority before using it or applying an edit to it. */
 export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project }:
   Pick<SeatTickSettings, "turbo" | "autonomy" | "autonomyHistory" | "project">, now: number): TurboSetting | null {
@@ -175,17 +173,6 @@ export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project
   const link = turbo.autonomyEpisode;
   if (!turbo.enabled || !link) return turbo;
   const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
-  // Only an operator's explicit duration can detach a snapshot-backed link.
-  // A seat's duration choice can detach while that episode is still active;
-  // after the stop, and for pre-snapshot rows, it remains parent-bound.
-  const seatChoiceDuringEpisode = turbo.setBy.kind === "manager" && link.boundUntil !== undefined
-    && !!parent && autonomyActive(parent, now);
-  if (link.boundUntil !== undefined && turbo.until !== link.boundUntil
-      && (turbo.setBy.kind === "gateway" || seatChoiceDuringEpisode)) {
-    const detached = { ...turbo };
-    delete detached.autonomyEpisode;
-    return detached;
-  }
   const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
   const replacementAt = !parent && autonomy && Date.parse(autonomy.startedAt) <= now ? autonomy.startedAt : undefined;
   return limitTurboToAutonomy(turbo, parent ?? previousParent ?? null, now, replacementAt);
@@ -194,13 +181,13 @@ export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project
 function limitTurboToAutonomy(turbo: TurboSetting, parent: AutonomySetting | null, now: number,
   replacementAt?: string, actor: SeatTickSettingsActor | null = null): TurboSetting {
   if (parent && autonomyActive(parent, now)) {
-    return laterTurboDeadline(turbo.until, parent.until) ? withBoundDeadline(turbo, parent.until) : turbo;
+    return laterTurboDeadline(turbo.until, parent.until) ? { ...turbo, until: parent.until } : turbo;
   }
   const expiry = parent?.enabled && parent.until && Date.parse(parent.until) <= now ? parent.until : null;
   const endedAt = expiry ?? parent?.endedAt ?? replacementAt ?? new Date(now).toISOString();
   const ended = endedTurbo(turbo, Date.parse(endedAt))!;
   if (!ended.enabled) return ended;
-  return { ...withBoundDeadline(ended, endedAt), enabled: false, endedAt,
+  return { ...ended, until: endedAt, enabled: false, endedAt,
     endReason: expiry ? "expired" : parent?.endReason ?? "turned-off", updatedAt: endedAt,
     credits: endCredits(ended.credits, endedAt, actor, null) };
 }
@@ -213,9 +200,10 @@ export function syncTurboAutonomy(turbo: TurboSetting | null, previousAutonomy: 
   if (!parent || !autonomyActive(parent, Date.parse(at))) return limitTurboToAutonomy(turbo, parent, Date.parse(at), at, actor);
   if (turbo.until === parent.until) return turbo;
   const extending = laterTurboDeadline(parent.until, turbo.until);
-  if (extending && (!previousAutonomy || !laterTurboDeadline(parent.until, previousAutonomy.until))) return turbo;
-  if (extending && !operatorMayBind(actor)) throw new Error("only the operator may extend episode-linked Turbo");
-  return { ...withBoundDeadline(turbo, parent.until), updatedAt: at,
+  if (extending && (!previousAutonomy || !operatorMayBind(actor)
+    || !laterTurboDeadline(parent.until, previousAutonomy.until)
+    || (turbo.autonomyEpisode.boundUntil === undefined && turbo.until !== previousAutonomy.until))) return turbo;
+  return { ...turbo, until: parent.until, updatedAt: at,
     credits: extending ? endCredits(turbo.credits, at, actor, "extended without paid-credit approval") : turbo.credits };
 }
 
@@ -242,21 +230,16 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
   const defaultUntil = new Date(now + TURBO_DEFAULT_HOURS * HOUR).toISOString();
   let until = previous?.enabled ? previous.until : defaultUntil;
   const timed = Object.hasOwn(raw, "hours");
-  const bind = raw.hours === "episode" || (!timed && starting && autonomyActive(autonomy, now));
+  const mayBind = operatorMayBind(actor) && operatorMayBind(context.instructionActor ?? actor);
+  const bind = raw.hours === "episode" || (!timed && starting && mayBind && autonomyActive(autonomy, now));
   let autonomyEpisode = starting ? undefined : previous?.autonomyEpisode;
   if (bind) {
-    if (!operatorMayBind(actor) || !operatorMayBind(context.instructionActor ?? actor)) throw new Error("only the operator may bind Turbo to an autonomy episode");
+    if (!mayBind) throw new Error("only the operator may bind Turbo to an autonomy episode");
     if (!enabled || !autonomy || !autonomyActive(autonomy, now)) throw new Error("turbo.hours 'episode' requires enabled Turbo and active full autonomy");
     until = autonomy.until;
     autonomyEpisode = { project, startedAt: autonomy.startedAt, boundUntil: until };
   } else if (timed) {
-    if (autonomyEpisode && !operator && (autonomyEpisode.boundUntil === undefined
-        || !autonomy || !autonomyActive(autonomy, now))) {
-      // Legacy rows and post-stop seat edits remain bound to the episode.
-      autonomyEpisode = { ...autonomyEpisode, boundUntil: until };
-    } else {
-      autonomyEpisode = undefined;
-    }
+    if (operator || autonomyEpisode?.boundUntil !== undefined) autonomyEpisode = undefined;
     if (raw.hours === null) until = null;
     else if (typeof raw.hours !== "number" || !(TURBO_HOURS as readonly number[]).includes(raw.hours)) throw new Error("turbo.hours must be 1, 2, 4 or 8, 'episode', or null for until turned off");
     else until = new Date(now + raw.hours * HOUR).toISOString();
@@ -266,7 +249,7 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
 
   if (Object.hasOwn(raw, "credits") && typeof raw.credits !== "boolean") throw new Error("turbo.credits must be a boolean");
   // Omitting hours still confirms only the default paid window.
-  const paidUntil = bind && !timed && until !== null && Date.parse(until) > Date.parse(defaultUntil) ? defaultUntil : until;
+  const paidUntil = bind && !timed && laterTurboDeadline(until, defaultUntil) ? defaultUntil : until;
   if (raw.credits === true) {
     if (!operator) throw new Error("only the operator may approve paid credits");
     if (!(starting || (enabled && timed))) throw new Error("paid credits are approved only when the operator enables or extends Turbo");
@@ -380,7 +363,7 @@ function tierSummary(plan: readonly TurboPlanAccount[], label: (id: string) => s
 /** The overlay every wake carries while Turbo is on (§2.4). `unchanged`: the seat already saw this revision. */
 export function turboMandate(setting: TurboSetting | null | undefined, now: number, unchanged = false, label?: (id: string) => string, compact = false): string[] {
   setting = endedTurbo(setting, now);
-  if (!setting?.enabled) return [];
+  if (!setting || !turboActive(setting, now)) return [];
   label ??= planLabel(setting.plan);
   const until = setting.until ?? "turned off";
   const approved = setting.credits.approved ? setting.credits.accounts.map(label) : [];
