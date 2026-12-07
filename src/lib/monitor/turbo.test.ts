@@ -153,6 +153,7 @@ test("episode-linked Turbo reloads an authorized extension and restores at its d
     import { TurboSweep } from "./src/lib/monitor/turboSweep";
     const [phase, at] = process.argv.slice(-2);
     const now = Date.parse(at);
+    Date.now = () => now;
     const project = "restart-fixture";
     const actor = { kind: "gateway", project: null, conversationId: null, seatEpoch: null };
     const apply = change => {
