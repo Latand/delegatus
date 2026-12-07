@@ -261,7 +261,9 @@ test("episode-linked Turbo keeps the default credit window finite and requires f
   const shortenedParent = change(paid, { autonomy: { hours: 1 } }, operator);
   const extendedAgain = change(shortenedParent, { autonomy: { hours: 8 } }, operator, now + hour / 2);
   expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + hour - 1)).toBe(true);
-  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + hour)).toBe(false);
+  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + hour)).toBe(true);
+  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + 2 * hour - 1)).toBe(true);
+  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + 2 * hour)).toBe(false);
 
   const selected = change(defaultSeatTickSettings(project), { autonomy, turbo: { ...turbo, hours: "episode" } });
   expect(turboCreditExempt(selected.turbo, "acct-a", now + 7 * hour)).toBe(true);

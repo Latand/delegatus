@@ -204,11 +204,9 @@ export function syncTurboAutonomy(turbo: TurboSetting | null, previousAutonomy: 
     || !laterTurboDeadline(parent.until, previousAutonomy.until)
     || (turbo.autonomyEpisode.boundUntil === undefined && turbo.until !== previousAutonomy.until))) return turbo;
   let credits = turbo.credits;
-  if (extending && credits.approved) {
-    // Keep a separate approval within the deadline that applied before this edit.
-    const paidUntil = credits.until === undefined ? null : turboPaidDeadline(turbo);
-    credits = paidUntil ? { ...credits, until: paidUntil }
-      : endCredits(credits, at, actor, "extended without paid-credit approval");
+  // A separate finite approval keeps its own cutoff when only autonomy changes.
+  if (extending && credits.approved && (credits.until === undefined || !Number.isFinite(Date.parse(credits.until)))) {
+    credits = endCredits(credits, at, actor, "extended without paid-credit approval");
   }
   return { ...turbo, until: parent.until, updatedAt: at, credits };
 }
