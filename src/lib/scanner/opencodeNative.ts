@@ -1,0 +1,238 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Database } from "bun:sqlite";
+
+// OpenCode v2.4.5, packages/core/src/session/{sql,store,history}.ts and
+// packages/schema/src/session-message.ts. The old v1 tables can coexist.
+export const OPENCODE_ROOT = path.resolve("/", ".delegatus-opencode-v2");
+const SESSION_ID = /^ses_[A-Za-z0-9_-]{1,96}$/u;
+const LOCATOR = /^(ses_[A-Za-z0-9_-]{1,96})\.([a-f0-9]{32})\.jsonl$/u;
+const MAX_WAL_BYTES = 64 * 1024 * 1024;
+const MAX_SESSIONS = 2_000;
+const MAX_MESSAGES = 256;
+const MAX_PARTS = 64;
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_FEED_BYTES = 384 * 1024;
+
+export interface OpenCodeSession {
+  id: string;
+  cwd: string;
+  title: string;
+  startedAt: string;
+  updatedAt: number;
+}
+
+let sessionInventory: { filename: string; stamp: string; sessions: OpenCodeSession[] } | undefined;
+
+export function openCodeDatabasePath(): string | null {
+  const data = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode");
+  const configured = process.env.OPENCODE_DB || "opencode.db";
+  return configured === ":memory:" ? null : path.resolve(data, configured);
+}
+
+export function openCodePath(session: Pick<OpenCodeSession, "id" | "cwd">, source: string, project: string): string {
+  const scope = createHash("sha256").update(JSON.stringify([source, session.cwd, project])).digest("hex").slice(0, 32);
+  return path.join(OPENCODE_ROOT, `${session.id}.${scope}.jsonl`);
+}
+
+export function openCodeSessionId(pathname: string): string | null {
+  if (pathname !== path.join(OPENCODE_ROOT, path.basename(pathname))) return null;
+  return LOCATOR.exec(path.basename(pathname))?.[1] ?? null;
+}
+
+export function isOpenCodeSourcePath(candidate: string): boolean {
+  const filename = openCodeDatabasePath();
+  if (!filename) return false;
+  const base = path.basename(filename);
+  if (![base, `${base}-wal`, `${base}-shm`, `${base}-journal`].includes(path.basename(candidate))) return false;
+  try {
+    return fs.realpathSync(path.dirname(candidate)) === fs.realpathSync(path.dirname(filename));
+  } catch {
+    return false;
+  }
+}
+
+function fileStamp(filename: string, maxBytes: number): string {
+  try {
+    const st = fs.lstatSync(filename, { bigint: true });
+    if (!st.isFile() || st.size > maxBytes) throw new Error("unsupported OpenCode source file");
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "-";
+    throw error;
+  }
+}
+
+export function openCodeSourceStamp(filename: string): string | null {
+  try {
+    const db = fileStamp(filename, Number.MAX_SAFE_INTEGER);
+    if (db === "-" || fileStamp(`${filename}-journal`, 0) !== "-") return null;
+    return `${db}/${fileStamp(`${filename}-wal`, MAX_WAL_BYTES)}`;
+  } catch {
+    return null;
+  }
+}
+
+function readDatabase<T>(filename: string, read: (db: Database) => T): { value: T; stamp: string } | null {
+  const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
+  const stamp = openCodeSourceStamp(filename);
+  if (!sqlite || !stamp) return null;
+  try {
+    // Immutable mode avoids WAL shared-memory writes and sidecar creation.
+    // A fresh connection and identity checks reject a read crossed by a
+    // commit, checkpoint or replacement. Never open a hot rollback journal.
+    const uri = pathToFileURL(filename);
+    uri.search = "mode=ro&immutable=1";
+    const flags = sqlite.constants.SQLITE_OPEN_READONLY | sqlite.constants.SQLITE_OPEN_URI | sqlite.constants.SQLITE_OPEN_NOFOLLOW;
+    let value: T;
+    {
+      using db = new sqlite.Database(uri.href, flags);
+      db.run("PRAGMA trusted_schema = OFF");
+      db.run("PRAGMA temp_store = MEMORY");
+      const schema = db.query<{ name: string }, []>(`
+        SELECT name FROM sqlite_schema WHERE type = 'table'
+          AND name IN ('session_v2', 'session_message', 'session_part')
+      `).all();
+      if (schema.length !== 3) return null;
+      value = read(db);
+    }
+    return openCodeSourceStamp(filename) === stamp ? { value, stamp } : null;
+  } catch {
+    return null;
+  }
+}
+
+interface SessionRow {
+  id: string;
+  directory: string;
+  title: string | null;
+  time_created: number;
+  time_updated: number;
+}
+
+const SESSION_COLUMNS = `substr(id, 1, 101) AS id, substr(directory, 1, 4097) AS directory,
+  substr(title, 1, 512) AS title, time_created, time_updated`;
+
+function timestamp(value: number): string | null {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15
+    ? new Date(value).toISOString() : null;
+}
+
+function sessionFromRow(row: SessionRow): OpenCodeSession | null {
+  const startedAt = timestamp(row.time_created);
+  if (typeof row.id !== "string" || !SESSION_ID.test(row.id) || typeof row.directory !== "string"
+    || row.directory.length > 4096 || row.directory.includes("\0") || !path.isAbsolute(row.directory)
+    || !startedAt || !timestamp(row.time_updated)) return null;
+  return {
+    id: row.id,
+    cwd: path.normalize(row.directory),
+    title: typeof row.title === "string" ? row.title : "",
+    startedAt,
+    updatedAt: row.time_updated,
+  };
+}
+
+export function listOpenCodeSessions(filename: string): OpenCodeSession[] {
+  const stamp = openCodeSourceStamp(filename);
+  if (stamp && sessionInventory?.filename === filename && sessionInventory.stamp === stamp) return sessionInventory.sessions;
+  sessionInventory = undefined;
+  const read = readDatabase(filename, db => db.query<SessionRow, [number]>(`
+    SELECT ${SESSION_COLUMNS}
+    FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1
+    ORDER BY session_v2.id ASC LIMIT ?
+  `).all(MAX_SESSIONS).flatMap(row => {
+    const session = sessionFromRow(row);
+    return session ? [session] : [];
+  }));
+  if (!read) return [];
+  sessionInventory = { filename, stamp: read.stamp, sessions: read.value };
+  return read.value;
+}
+
+interface MessageRow {
+  id: string;
+  type: string;
+  data: string | null;
+  time_created: number;
+}
+
+function objectJson(source: string | null): Record<string, unknown> | null {
+  if (typeof source !== "string") return null;
+  try {
+    const value: unknown = JSON.parse(source);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function visiblePart(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  const part = value as Record<string, unknown>;
+  return part.type === "text" && typeof part.text === "string" && part.text.trim() ? [part.text] : [];
+}
+
+function readMessages(db: Database, sessionId: string): Buffer {
+  const messages = db.query<MessageRow, [string, number]>(`
+    SELECT substr(id, 1, 129) AS id, substr(type, 1, 16) AS type, time_created,
+      CASE WHEN type IN ('user', 'assistant') AND length(CAST(data AS BLOB)) <= ${MAX_JSON_BYTES} THEN data END AS data
+    FROM session_message INDEXED BY session_message_session_seq_idx
+    WHERE session_id = ? ORDER BY seq DESC LIMIT ?
+  `).iterate(sessionId, MAX_MESSAGES);
+  const parts = db.query<{ type: string; data: string | null }, [string, string, number]>(`
+    SELECT substr(type, 1, 16) AS type,
+      CASE WHEN type = 'text' AND length(CAST(data AS BLOB)) <= ${MAX_JSON_BYTES} THEN data END AS data
+    FROM session_part INDEXED BY session_part_session_message_idx
+    WHERE session_id = ? AND message_id = ? ORDER BY ordinal LIMIT ?
+  `);
+  const lines: Buffer[] = [];
+  let bytes = 0;
+  for (const row of messages) {
+    if (row.type !== "user" && row.type !== "assistant") continue;
+    const id = row.id;
+    const ts = timestamp(row.time_created);
+    if (typeof id !== "string" || id.length > 128 || !id.startsWith("msg_") || !ts) continue;
+    const data = objectJson(row.data);
+    const text: string[] = [];
+    if (row.type === "user") {
+      if (typeof data?.text === "string" && data.text.trim()) text.push(data.text);
+    } else {
+      let chars = 0;
+      for (const part of parts.iterate(sessionId, id, MAX_PARTS)) {
+        if (part.type !== "text") continue;
+        const [value] = visiblePart(objectJson(part.data));
+        if (!value) continue;
+        text.push(value);
+        chars += value.length;
+        if (chars >= MAX_JSON_BYTES) break;
+      }
+      if (Array.isArray(data?.content)) text.push(...data.content.slice(0, MAX_PARTS).flatMap(visiblePart));
+    }
+    if (!text.length) continue;
+    // Text-only projection for the existing JSONL feed and message normalizer.
+    const line = Buffer.from(JSON.stringify({
+      id, role: row.type, timestamp: ts, text: text.join("\n").slice(0, MAX_JSON_BYTES),
+    }) + "\n");
+    if (bytes + line.length > MAX_FEED_BYTES) break;
+    lines.push(line);
+    bytes += line.length;
+  }
+  return Buffer.concat(lines.reverse(), bytes);
+}
+
+export function readOpenCodeNativeSession(
+  filename: string,
+  sessionId: string,
+  admits: (session: OpenCodeSession) => boolean,
+): { value: Buffer | null; stamp: string } | null {
+  return readDatabase(filename, db => {
+    const row = db.query<SessionRow, [string]>(`
+      SELECT ${SESSION_COLUMNS} FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1 WHERE session_v2.id = ?
+    `).get(sessionId);
+    const session = row && sessionFromRow(row);
+    return session && admits(session) ? readMessages(db, session.id) : null;
+  });
+}

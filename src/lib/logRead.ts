@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 
 import { MAX_CHUNK, pathAllowed } from "@/lib/scanner/roots";
+import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
+import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
 import type { LogChunk } from "@/lib/types";
 
 const NEWLINE = 0x0a;
@@ -18,6 +20,18 @@ export function historyReadBytes(requested: string | null): number {
   return Math.min(HISTORY_MAX_BYTES, Math.max(MAX_CHUNK, asked));
 }
 const SCAN_PIECE = 64 * 1024;
+
+function openCodeChunk(data: Buffer, from: number, to: number): LogChunk {
+  // Native projections contain well-formed UTF-8. The page that starts
+  // before a character's first byte owns it, as in the file-backed reader.
+  const boundary = (index: number) => {
+    while (index > 0 && (data[index] & 0xc0) === 0x80) index -= 1;
+    return index;
+  };
+  const start = boundary(from);
+  const end = boundary(to);
+  return { offset: end, start, size: data.length, data: data.toString("utf8", start, end) };
+}
 
 /* The absolute index of the first newline in [from, to), or null. Reads in
    small pieces so a bounded scan never allocates the whole span. */
@@ -102,7 +116,14 @@ async function readUtf8Slice(fh: fs.FileHandle, from: number, to: number): Promi
 /** Backward history uses the same byte boundaries as forward polls. `offset`
     and `start` both name the next `before` cursor, including any character
     excluded at this page's leading edge. */
-export async function readHistoryChunk(pathname: string, beforeInput: number, bytes = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed): Promise<LogChunk | null> {
+export async function readHistoryChunk(pathname: string, beforeInput: number, bytes = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
+  if (openCodeSessionId(pathname)) {
+    const snapshot = allowed(pathname) ? readOpenCodeSnapshot(pathname) : null;
+    if (!snapshot || (revision !== undefined && snapshot.revision !== revision)) return null;
+    const end = Math.min(snapshot.data.length, Number.isFinite(beforeInput) ? Math.max(0, Math.floor(beforeInput)) : 0);
+    const chunk = openCodeChunk(snapshot.data, Math.max(0, end - bytes), end);
+    return { ...chunk, offset: chunk.start, revision: snapshot.revision };
+  }
   let stat;
   try {
     stat = await fs.stat(pathname);
@@ -142,7 +163,16 @@ export async function readHistoryChunk(pathname: string, beforeInput: number, by
  * any jump; only a subscriber on a record boundary with ordinary records
  * behind it is jumped to the live window, as before.
  */
-export async function readTailChunk(pathname: string, offsetInput: number, budget = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed): Promise<LogChunk | null> {
+export async function readTailChunk(pathname: string, offsetInput: number, budget = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
+  if (openCodeSessionId(pathname)) {
+    const snapshot = allowed(pathname) ? readOpenCodeSnapshot(pathname) : null;
+    if (!snapshot) return null;
+    const size = snapshot.data.length;
+    const reset = revision !== snapshot.revision && (offsetInput > 0 || revision !== undefined);
+    const start = !reset && Number.isSafeInteger(offsetInput) && offsetInput >= 0 && offsetInput <= size ? offsetInput : 0;
+    const end = Math.min(size, start + Math.min(MAX_CHUNK, Math.max(0, budget)));
+    return { ...openCodeChunk(snapshot.data, start, end), revision: snapshot.revision, ...(reset ? { reset: true } : {}) };
+  }
   let stat;
   try {
     stat = await fs.stat(pathname);

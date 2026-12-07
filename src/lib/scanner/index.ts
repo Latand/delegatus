@@ -234,6 +234,7 @@ export async function listFilesWithProjectCatalog(selectedProject?: string, opti
     after its current header confirms the same catalog identity. A replacement
     with different metadata belongs to the next discovery generation. */
 function refreshEntryIdentity(entry: FileEntry): boolean {
+  if (entry.root === "opencode-sessions") return true;
   let stat: fs.Stats;
   try {
     stat = fs.statSync(entry.path);
@@ -362,6 +363,7 @@ async function listFilesInternal(
     entry.activity = verdict.state;
     entry.activityReason = verdict.reason;
     entry.derivationComplete = verdict.complete;
+    if (entry.engine === "opencode") return;
     if (entry.path.endsWith(".jsonl") && (entry.engine === "claude" || entry.engine === "codex" || entry.engine === "openclaw" || entry.engine === "copilot" || entry.engine === "antigravity")) {
       const authoritative = transcriptTurnResult(entry.path, entry.size, entry.mtime * 1000, entry.engine);
       entry.derivationComplete &&= authoritative.complete;

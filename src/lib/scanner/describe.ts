@@ -951,6 +951,23 @@ export function projectForCwd(cwd: string): string | null {
   return projectInfoFromCwd(cwd)?.project ?? null;
 }
 
+export function describeOpenCodeSession(cwd: string, title: string, sessionStartedAt: string): FileDescription {
+  const info = projectInfoFromCwd(cwd) ?? unresolvedProjectInfo();
+  return {
+    cwd,
+    project: info.project,
+    projectName: info.displayName,
+    projectUnresolved: info.unresolved,
+    projectRoot: projectRootForCwd(cwd) ?? null,
+    worktree: info.worktree,
+    sessionStartedAt,
+    title: cleanTitle(title, 120) || "OpenCode session",
+    engine: "opencode",
+    kind: "session",
+    fmt: "opencode",
+  };
+}
+
 /** Resolve a conversation cwd to the repository root shared by its worktrees. */
 export function projectRootForCwd(cwd: string): string | undefined {
   const scratchpad = projectInfoFromClaudeTaskCwd(cwd);
