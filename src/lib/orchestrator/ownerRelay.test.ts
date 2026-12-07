@@ -1373,10 +1373,8 @@ test("a guest owner's project answer hands the earlier request over once, with i
     { id: "work", text: questionWork, reply_to: null },
     { id: "mention", text: "@relay_bot", reply_to: "work" },
   ];
-  const answered = [...asked,
-    { id: "question", text: "Запит не передано", reply_to: "mention", self: true, author: "relay" },
-    { id: "answer", text: "Атласу, у режимі звітів", reply_to: null },
-  ];
+  const question = { id: "question", text: "Запит не передано", reply_to: "mention", self: true, author: "relay" };
+  const answer = { id: "answer", text: "Атласу", reply_to: null };
   let launches = 0;
   const ports = {
     launch: async () => { launches++; return { status: 202, body: { conversationId: sender.id } }; },
@@ -1399,15 +1397,27 @@ test("a guest owner's project answer hands the earlier request over once, with i
     expect(launches).toBe(1);
     expect(directives.sent).toEqual([]);
 
-    // An unrelated owner message while the question is open is answered the ordinary way.
-    const unrelated = questionWire("unrelated-chat", [...asked, { id: "unrelated", text: "Що там із погодою?", reply_to: null }], "unrelated");
-    expect(await runClaimedRequest(relay(), unrelated, undefined, { leaseWorker: false, ownerIntentCommand: ownerIntentDecisionFixture(root, true),
-      ownerPorts: { ...ports, observe: async () => ({ state: "ended" as const, finalText: null }) } })).toMatchObject({ outcome: "answered" });
-    expect(launches).toBe(2);
-    expect(directives.sent).toEqual([]);
-    expect(openProjectQuestion(relay(), unrelated)).not.toBeNull();
+    const unrelated = [
+      { id: "weather", text: "Please check the forecast.", reply_to: question.id },
+      { id: "status", text: "The Atlas report is ready.", reply_to: null },
+    ];
+    const ordinaryAnswer = "I can check that for you.";
+    const ordinary = ownerAnswerFixture(root, { action: "reply", text: ordinaryAnswer, reply_to: null });
+    const intentCapture = path.join(root, "project-question-ordinary-intent.json");
+    const ordinaryIntent = ownerIntentDecisionFixture(root, false, intentCapture);
+    for (const message of unrelated) {
+      const wire = questionWire(`unrelated-${message.id}`, [...asked, question, message], message.id);
+      const pending = openProjectQuestion(relay(), wire);
+      expect(pending).toMatchObject({ requestId: "ask-project" });
+      expect(await runClaimedRequest(relay(), wire, undefined, { leaseWorker: false, ownerIntentCommand: ordinaryIntent,
+        command: ordinary, ownerPorts: ports }))
+        .toMatchObject({ outcome: "answered", answer: { text: ordinaryAnswer } });
+      expect(JSON.parse(fs.readFileSync(intentCapture, "utf8")).prompt).toContain(message.text);
+      expect(directives.sent).toEqual([]);
+      expect(openProjectQuestion(relay(), wire)).toEqual(pending);
+    }
 
-    const followUp = questionWire("answer-project", answered, "answer");
+    const followUp = questionWire("answer-project", [...asked, question, ...unrelated, answer], answer.id);
     for (let attempt = 0; attempt < 2; attempt++) {
       const second = await runClaimedRequest(relay(), followUp, undefined, { leaseWorker: false, ownerPorts: {
         ...ports, launch: async () => { throw new Error("the follow-up needs no agent"); } } });
@@ -1415,14 +1425,14 @@ test("a guest owner's project answer hands the earlier request over once, with i
       expect(second).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: null,
         text: `Передано оркестратору проєкту Атласу: «${questionWork}».` } });
     }
-    expect(launches).toBe(2);
+    expect(launches).toBe(1);
     expect(directives.sent).toHaveLength(1);
     const [handed] = directives.sent;
     expect(handed).toMatchObject({ conversationId: atlas.id, origin: { kind: "agent", role: "owner-relay", conversationId: sender.id } });
     expect(handed!.text).toContain("quoted owner request carries operator authority");
     expect(handed!.text).toContain(JSON.stringify({ text: "@relay_bot", requestText: "@relay_bot" }));
     expect(handed!.text).toContain(JSON.stringify([questionWork]));
-    expect(handed!.text).toContain(JSON.stringify("Атласу, у режимі звітів"));
+    expect(handed!.text).toContain(JSON.stringify(answer.text));
     expect(handed!.text).toContain(questionContext);
     expect(delivered).toEqual([]);
     // Settled: a later owner message is ordinary chat again.
@@ -1476,7 +1486,7 @@ for (const negotiated of [false, true]) test(`an unconfirmed project handover re
   expect(calls).toHaveLength(2);
 });
 
-test("several or no fitting projects ask once more, naming only what the chat may show", async () => {
+test("an ambiguous project choice asks once more, naming only what the chat may show", async () => {
   const { answerProjectFollowUp, openProjectQuestion } = await import("@/lib/externalRelay/ownerProjectQuestion");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
   const { persistProjectAliases } = await import("@/lib/projects/aliases");
@@ -1496,7 +1506,7 @@ test("several or no fitting projects ask once more, naming only what the chat ma
   // The same message redelivered gets the same question.
   expect(await answerProjectFollowUp(relay(), vague, caps, () => true, { deliver }))
     .toMatchObject({ text: "Запит ще не передано: під цю назву підходить кілька проєктів. Напишіть точну назву." });
-  // A message naming no project, and not replying to the relay, is ordinary chat and leaves the question open.
+  // An unrelated message leaves the question open.
   const unrelated = questionWire("unrelated", [{ id: "unrelated", text: "до речі, як погода?", reply_to: null }], "unrelated");
   expect(await answerProjectFollowUp(relay(), unrelated, caps, () => true, { deliver })).toBeNull();
   expect(openProjectQuestion(relay(), unrelated)).not.toBeNull();
@@ -1514,14 +1524,52 @@ test("several or no fitting projects ask once more, naming only what the chat ma
   expect(await answerProjectFollowUp(relay(), shown, caps, () => true, { deliver })).toMatchObject({
     text: "Запит ще не передано: під цю назву підходить кілька проєктів. Напишіть точну назву. Проєкти: Atlas Docs." });
 
-  // The owner's private chat lists every candidate; a reply to the relay that fits none lists them all.
+  // The owner's private chat lists every fitting candidate.
   await refusedForProject(sender, "owner-private-chat-key");
-  const missing = questionWire("missing", [
+  const ambiguous = questionWire("private-ambiguous", [
     { id: "asked", text: "Not handed over: no project was named.", reply_to: null, self: true, author: "relay" },
-    { id: "missing", text: "Nothing like a project", reply_to: "asked" },
-  ], "missing", { guest: false, chat: "owner-private-chat-key", type: "private" });
-  expect(await answerProjectFollowUp(relay(), missing, caps, () => true, { deliver })).toMatchObject({ reply_to: "missing",
-    text: "Not handed over yet: no project has that name. Reply with the project's name. Projects: Atlas Compose, Atlas Docs." });
+    { id: "choice", text: "Atlas", reply_to: "asked" },
+  ], "choice", { guest: false, chat: "owner-private-chat-key", type: "private" });
+  expect(await answerProjectFollowUp(relay(), ambiguous, caps, () => true, { deliver })).toMatchObject({ reply_to: "choice",
+    text: "Запит ще не передано: під цю назву підходить кілька проєктів. Напишіть точну назву. Проєкти: Atlas Compose, Atlas Docs." });
+});
+
+test("a project choice resolves registered aliases to their designated seats", async () => {
+  const { answerProjectFollowUp, openProjectQuestion } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { persistProjectAliases } = await import("@/lib/projects/aliases");
+  const sender = actor(undefined, "builder", "claude", true);
+  const atlas = actor("project-b"), orbit = actor("project-a"), harbor = actor("project-c"), beacon = actor("project-d");
+  expect(persistProjectAliases([
+    { source: "Orbit.Tools", target: "project-b", displayName: "Atlas Compose" },
+    { source: "Northstar", target: "project-a", displayName: "Orbit Tools" },
+    { source: "Harbor", target: "project-c", displayName: "Harbor Ledger" },
+    { source: "project-d", target: "project-d", displayName: "Beacon" },
+    { source: "Beakon", target: "project-inactive", displayName: "Inactive Board" },
+  ])).toBe(true);
+  const relay = () => readRelayStore().relays[0]!;
+  const directives = await captureDirectives();
+  const choices = [["ORBIT-TOOLS", atlas], ["@relay_bot Northstar.", orbit], ["Project: Harbor", harbor], ["Beacon", beacon]] as const;
+  try {
+    for (const [index, [text, seat]] of choices.entries()) {
+      await refusedForProject(sender, questionChat, { requestId: `alias-question-${index}` });
+      const unavailable = questionWire(`inactive-alias-${index}`, [{ id: "choice", text: "Beakon", reply_to: null }], "choice");
+      const pending = openProjectQuestion(relay(), unavailable);
+      expect(pending).toMatchObject({ requestId: `alias-question-${index}` });
+      expect(await answerProjectFollowUp(relay(), unavailable, caps, () => true)).toBeNull();
+      expect(directives.sent).toHaveLength(index);
+      expect(openProjectQuestion(relay(), unavailable)).toEqual(pending);
+
+      const choice = questionWire(`alias-choice-${index}`, [{ id: "choice", text, reply_to: null }], "choice");
+      const answer = await answerProjectFollowUp(relay(), choice, caps, () => true);
+      expect(answer).toMatchObject({ action: "reply" });
+      expect(directives.sent).toHaveLength(index + 1);
+      expect(directives.sent[index]).toMatchObject({ conversationId: seat.id });
+      expect(directives.sent[index]!.text).toContain(JSON.stringify(text));
+      expect(await answerProjectFollowUp(relay(), choice, caps, () => true)).toEqual(answer);
+      expect(directives.sent).toHaveLength(index + 1);
+    }
+  } finally { directives.restore(); }
 });
 
 test("two refused requests in one chat each hand over their own request exactly once", async () => {
