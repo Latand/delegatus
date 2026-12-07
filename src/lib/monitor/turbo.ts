@@ -174,14 +174,18 @@ export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project
   if (!turbo || !turboBelongsToProject(turbo, project)) return null;
   const link = turbo.autonomyEpisode;
   if (!turbo.enabled || !link) return turbo;
-  // Older writers leave the snapshot intact when saving a duration. Parent
-  // edits and explanation edits also preserve the top-level deadline.
-  if (link.boundUntil !== undefined && turbo.until !== link.boundUntil) {
+  const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
+  // Only an operator's explicit duration can detach a snapshot-backed link.
+  // A seat's duration choice can detach while that episode is still active;
+  // after the stop, and for pre-snapshot rows, it remains parent-bound.
+  const seatChoiceDuringEpisode = turbo.setBy.kind === "manager" && link.boundUntil !== undefined
+    && !!parent && autonomyActive(parent, now);
+  if (link.boundUntil !== undefined && turbo.until !== link.boundUntil
+      && (turbo.setBy.kind === "gateway" || seatChoiceDuringEpisode)) {
     const detached = { ...turbo };
     delete detached.autonomyEpisode;
     return detached;
   }
-  const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
   const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
   const replacementAt = !parent && autonomy && Date.parse(autonomy.startedAt) <= now ? autonomy.startedAt : undefined;
   return limitTurboToAutonomy(turbo, parent ?? previousParent ?? null, now, replacementAt);
@@ -246,7 +250,13 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
     until = autonomy.until;
     autonomyEpisode = { project, startedAt: autonomy.startedAt, boundUntil: until };
   } else if (timed) {
-    autonomyEpisode = undefined;
+    if (autonomyEpisode && !operator && (autonomyEpisode.boundUntil === undefined
+        || !autonomy || !autonomyActive(autonomy, now))) {
+      // Legacy rows and post-stop seat edits remain bound to the episode.
+      autonomyEpisode = { ...autonomyEpisode, boundUntil: until };
+    } else {
+      autonomyEpisode = undefined;
+    }
     if (raw.hours === null) until = null;
     else if (typeof raw.hours !== "number" || !(TURBO_HOURS as readonly number[]).includes(raw.hours)) throw new Error("turbo.hours must be 1, 2, 4 or 8, 'episode', or null for until turned off");
     else until = new Date(now + raw.hours * HOUR).toISOString();

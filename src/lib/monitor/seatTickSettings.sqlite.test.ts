@@ -22,7 +22,8 @@ import {
   writeSeatTickSettings,
   type SeatTickSettings,
 } from "./seatTickSettings";
-import { turboCreditExempt, turboEpisodeKey, turboMandate } from "./turbo";
+import { changeTurbo, turboCreditExempt, turboEpisodeKey, turboMandate } from "./turbo";
+import type { TurboCredits, TurboSetting } from "./turbo";
 import { authorizeTurboTier } from "./turboRuntime";
 
 /* #1870 slice 5: per-project tick settings live in the `seat_tick_settings`
@@ -322,9 +323,11 @@ test.each([
   expect(readTurboSettings(TURBO_PROJECT).turbo?.credits).toMatchObject({ approved: true, approvedAt: TURBO_START, accounts: ["acct-a"] });
   const stoppedAt = "2026-10-23T11:15:00.000Z";
   const why = "Keep the queue moving.";
-  // A finite approval cutoff survives explanation and duration edits. The
-  // until-off Turbo choice does not itself revoke that separately bounded grant.
-  const credits = { ...turbo.credits, approved: false, until: FIXED_UNTIL };
+  // An until-off choice withdraws paid authority; a finite Turbo duration
+  // keeps the separately capped approval.
+  const credits = until === null
+    ? { ...turbo.credits, approved: false, until: FIXED_UNTIL, withdrawnAt: noteAt, withdrawnBy: OPERATOR, withdrawnWhy: "Until off withdraws paid authority." }
+    : { ...turbo.credits, until: FIXED_UNTIL };
   commitRollbackRow({ ...raw, autonomy: { ...raw.autonomy!, enabled: false, endedAt: stoppedAt,
     endReason: "turned-off", updatedAt: stoppedAt },
     turbo: { ...turbo, until, updatedAt: noteAt, why, credits } });
@@ -337,7 +340,7 @@ test.each([
   expect(turboEpisodeKey(current)).toBe(`turbo:${TURBO_START}`);
   expect(current.autonomyEpisode).toBeUndefined();
   expect(current.switches).toEqual(turbo.switches);
-  const paidApprovalStillValid = Date.parse(noteAt) < Date.parse(FIXED_UNTIL);
+  const paidApprovalStillValid = until !== null && Date.parse(noteAt) < Date.parse(FIXED_UNTIL);
   expect(current.credits).toMatchObject({ approved: paidApprovalStillValid, until: FIXED_UNTIL, accounts: ["acct-a"] });
   expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(paidApprovalStillValid);
   expect(turboCreditExempt(current, "acct-b", Date.now())).toBe(false);
@@ -350,9 +353,13 @@ test.each([
 test("an explanation-only rollback edit preserves a capped approval until its original cutoff", () => {
   const raw = seedLinkedTurbo();
   const turbo = raw.turbo!;
+  writeSeatTickSettings(TURBO_PROJECT, { ...raw, turbo: { ...turbo, credits: { ...turbo.credits, until: FIXED_UNTIL } } }, file);
+  const wire = (readStateCollectionRows(db(), "seat_tick_settings") as { key: string; value: SeatTickSettings & {
+    turbo?: TurboSetting & { credits: TurboCredits & { rollbackTurboUntil?: string | null } } } }[])
+    .find(row => row.key === `p:${TURBO_PROJECT}`)!.value;
+  expect(wire.turbo).toMatchObject({ until: FIXED_UNTIL, credits: { approved: true, rollbackTurboUntil: EPISODE_UNTIL } });
   const noteAt = "2026-10-23T10:45:00.000Z";
-  commitRollbackRow({ ...raw, turbo: { ...turbo, updatedAt: noteAt, why: "Keep the queue moving.",
-    credits: { ...turbo.credits, approved: false, until: FIXED_UNTIL } } });
+  commitRollbackRow({ ...wire, turbo: { ...wire.turbo!, updatedAt: noteAt, why: "Keep the queue moving." } });
 
   setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
   const current = readTurboSettings(TURBO_PROJECT).turbo!;
@@ -364,15 +371,15 @@ test("an explanation-only rollback edit preserves a capped approval until its or
 
   setSystemTime(new Date(FIXED_UNTIL));
   const expired = readTurboSettings(TURBO_PROJECT).turbo!;
-  expect(expired.credits).toMatchObject({ approved: false, until: FIXED_UNTIL, withdrawnAt: FIXED_UNTIL });
+  expect(expired).toMatchObject({ enabled: true, until: EPISODE_UNTIL });
+  expect(expired.credits).toMatchObject({ approved: true, until: FIXED_UNTIL });
   expect(turboCreditExempt(expired, "acct-a", Date.now())).toBe(false);
 });
 
-test.each(["a9d5ad59", "49ab4e03"])("rollback writer %s keeps linked paid authority hidden from its reader after a parent stop", writer => {
+test.each(["a9d5ad59", "49ab4e03"])("rollback writer %s preserves the capped grant and honors a parent stop", writer => {
   const raw = seedLinkedTurbo();
   const turbo = raw.turbo!;
-  expect(turbo.credits.approved).toBe(false);
-  expect(turbo.credits.cappedApprovalUpdatedAt).toBe(TURBO_START);
+  expect(turbo.credits.approved).toBe(true);
   const stoppedAt = "2026-10-23T11:00:00.000Z";
   const stopped = { ...raw.autonomy!, enabled: false, endedAt: stoppedAt, endReason: "turned-off" as const, updatedAt: stoppedAt };
   const rollbackRow = writer === "a9d5ad59" ? { ...raw, autonomy: stopped,
@@ -380,15 +387,45 @@ test.each(["a9d5ad59", "49ab4e03"])("rollback writer %s keeps linked paid author
   commitRollbackRow(rollbackRow);
 
   setSystemTime(new Date("2026-10-23T11:01:00.000Z"));
-  const stored = (readStateCollectionRows(db(), "seat_tick_settings") as { key: string; value: SeatTickSettings }[])
+  type StoredRow = { key: string; value: SeatTickSettings & { turbo?: TurboSetting & { credits: TurboCredits & { rollbackTurboUntil?: string | null } } } };
+  const stored = (readStateCollectionRows(db(), "seat_tick_settings") as StoredRow[])
     .find(row => row.key === `p:${TURBO_PROJECT}`)!.value;
-  // The rollback readers only inspect `credits.approved`; retaining false
-  // prevents their independent Turbo deadline from granting paid spend.
+  // The real approved flag remains visible so either rollback writer can
+  // durably withdraw it through its ordinary endCredits path.
   expect(stored.turbo?.until).toBe(EPISODE_UNTIL);
-  expect(stored.turbo?.credits.approved).toBe(false);
+  expect(stored.turbo?.credits.approved).toBe(true);
   expect(turboCreditExempt(stored.turbo, "acct-a", Date.now())).toBe(false);
   expect(readTurboSettings(TURBO_PROJECT).turbo).toMatchObject({ enabled: false, endedAt: stoppedAt,
     credits: { approved: false, accounts: ["acct-a"] }, switches: turbo.switches });
+});
+
+test.each(["a9d5ad59", "49ab4e03"])("rollback writer %s durably revokes an explicit withdrawal and an unapproved extension", writer => {
+  const raw = seedLinkedTurbo();
+  const turbo = raw.turbo!;
+  const capped = { ...turbo, credits: { ...turbo.credits, until: FIXED_UNTIL } };
+  writeSeatTickSettings(TURBO_PROJECT, { ...raw, turbo: capped }, file);
+  const wire = (readStateCollectionRows(db(), "seat_tick_settings") as { key: string; value: SeatTickSettings & {
+    turbo?: TurboSetting & { credits: TurboCredits & { rollbackTurboUntil?: string | null } } } }[])
+    .find(row => row.key === `p:${TURBO_PROJECT}`)!.value;
+  expect(wire.turbo).toMatchObject({ until: FIXED_UNTIL, credits: { approved: true, rollbackTurboUntil: EPISODE_UNTIL } });
+  const withdrawnAt = "2026-10-23T10:45:00.000Z";
+  const withdrawalWrite = changeTurbo(wire.turbo, { credits: false, why: "Withdraw paid spend." },
+    { at: withdrawnAt, actor: OPERATOR }, TURBO_PROJECT)!;
+  const withdrawn = { ...wire, turbo: withdrawalWrite };
+  commitRollbackRow(withdrawn);
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  const afterWithdrawal = readTurboSettings(TURBO_PROJECT).turbo!;
+  expect(afterWithdrawal).toMatchObject({ until: EPISODE_UNTIL, credits: { approved: false, withdrawnAt } });
+  expect(turboCreditExempt(afterWithdrawal, "acct-a", Date.now())).toBe(false);
+
+  const extendedAt = "2026-10-23T11:00:00.000Z";
+  const extensionWrite = changeTurbo(wire.turbo, { hours: 4, why: "Extended without paid-credit approval." },
+    { at: extendedAt, actor: OPERATOR }, TURBO_PROJECT)!;
+  const extended = { ...wire, turbo: extensionWrite };
+  commitRollbackRow(extended);
+  const afterExtension = readTurboSettings(TURBO_PROJECT).turbo!;
+  expect(afterExtension).toMatchObject({ until: "2026-10-23T15:00:00.000Z", credits: { approved: false, until: FIXED_UNTIL } });
+  expect(turboCreditExempt(afterExtension, "acct-a", Date.now())).toBe(false);
 });
 
 test("an explicit paid-approval withdrawal remains effective after rollback edits", () => {
@@ -396,9 +433,42 @@ test("an explicit paid-approval withdrawal remains effective after rollback edit
   const turbo = raw.turbo!;
   const withdrawnAt = "2026-10-23T10:45:00.000Z";
   commitRollbackRow({ ...raw, turbo: { ...turbo, updatedAt: withdrawnAt, why: "Stop paid spend.",
-    credits: { ...turbo.credits, withdrawnAt, withdrawnBy: OPERATOR, withdrawnWhy: "Stop paid spend." } } });
+    credits: { ...turbo.credits, approved: false, withdrawnAt, withdrawnBy: OPERATOR, withdrawnWhy: "Stop paid spend." } } });
   setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
   expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.now())).toBe(false);
+});
+
+test("a seat duration edit after the parent stop cannot detach Turbo or restore paid spend", () => {
+  const raw = seedLinkedTurbo();
+  const turbo = raw.turbo!;
+  const stoppedAt = "2026-10-23T11:15:00.000Z";
+  const noteAt = "2026-10-23T13:30:00.000Z";
+  const stopped = { ...raw.autonomy!, enabled: false, endedAt: stoppedAt, endReason: "turned-off" as const, updatedAt: stoppedAt };
+  const manager = { kind: "manager" as const, project: TURBO_PROJECT, conversationId: "seat_fixture" };
+  const rollbackRow = { ...raw, autonomy: stopped, turbo: { ...turbo, until: "2026-10-23T17:00:00.000Z",
+    updatedAt: noteAt, setBy: manager, why: "Seat duration edit followed the stop." } };
+  commitRollbackRow(rollbackRow);
+  setSystemTime(new Date(noteAt));
+  changeSeatTickSettings(TURBO_PROJECT, { monitorPrompt: "Check the queue." }, { at: noteAt, actor: OPERATOR }, file);
+  const current = readTurboSettings(TURBO_PROJECT).turbo!;
+  expect(current).toMatchObject({ enabled: false, endedAt: stoppedAt, credits: { approved: false, accounts: ["acct-a"] }, switches: turbo.switches });
+  expect(current.autonomyEpisode).toBeDefined();
+  expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(false);
+  expect(updateTurboEpisode(TURBO_PROJECT, TURBO_START, episode => ({ ...episode, revertedAt: noteAt }))?.revertedAt).toBe(noteAt);
+});
+
+test("a legacy seat shortening keeps the episode link and ends with its parent", () => {
+  const raw = seedLinkedTurbo("2026-10-23T09:59:00.000Z");
+  setSystemTime(new Date(TURBO_EDIT));
+  const manager = { kind: "manager" as const, project: TURBO_PROJECT, conversationId: "seat_fixture" };
+  const shortened = changeSeatTickSettings(TURBO_PROJECT, { turbo: { hours: 1, why: "Keep within the episode." } },
+    { at: TURBO_EDIT, actor: manager }, file);
+  expect(shortened).toMatchObject({ ok: true, settings: { turbo: { until: "2026-10-23T12:00:00.000Z",
+    autonomyEpisode: { startedAt: "2026-10-23T09:59:00.000Z", boundUntil: "2026-10-23T12:00:00.000Z" } } } });
+  const stoppedAt = "2026-10-23T11:15:00.000Z";
+  const stopped = changeSeatTickSettings(TURBO_PROJECT, { autonomy: { enabled: false } }, { at: stoppedAt, actor: OPERATOR }, file);
+  expect(stopped).toMatchObject({ ok: true, settings: { turbo: { enabled: false, endedAt: stoppedAt } } });
+  expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.parse(stoppedAt))).toBe(false);
 });
 
 test("a pre-snapshot deadline remains linked until an explicit operator duration", () => {

@@ -419,25 +419,24 @@ function readLegacySettingsFile(filePath: string): SeatTickSettingsFile {
 
 const projectKey = (project: string) => `p:${project}`;
 
-type StoredTurboSetting = TurboSetting & { credits: { cappedApprovalUpdatedAt?: string } };
+type StoredTurboSetting = TurboSetting & { credits: TurboSetting["credits"] & { rollbackTurboUntil?: string | null } };
 
-/** Rollback readers use only credits.approved and the episode deadline. */
+/** Older credit guards use Turbo's deadline as the approval cutoff. */
 function encodeTurboCreditApproval(turbo: TurboSetting): StoredTurboSetting {
-  // A linked grant must be invisible to rollback readers: they do not know
-  // that the autonomy episode can end before Turbo's stored deadline. Keep a
-  // durable marker so roll-forward can restore the original scoped approval.
-  if (!turbo.credits.approved || (!turbo.credits.until && !turbo.autonomyEpisode)) return turbo;
-  return { ...turbo, credits: { ...turbo.credits, approved: false, cappedApprovalUpdatedAt: turbo.updatedAt } };
+  if (!turbo.credits.approved) return turbo;
+  const creditUntil = turbo.credits.until ?? turbo.until;
+  if (!creditUntil || !turbo.until || Date.parse(creditUntil) >= Date.parse(turbo.until)) return turbo;
+  return { ...turbo, until: creditUntil,
+    credits: { ...turbo.credits, rollbackTurboUntil: turbo.until } };
 }
 
 function decodeTurboCreditApproval(turbo: StoredTurboSetting): TurboSetting {
-  if (!turbo.credits || !Object.hasOwn(turbo.credits, "cappedApprovalUpdatedAt")) return turbo;
-  const { cappedApprovalUpdatedAt, ...credits } = turbo.credits;
-  // Rollback writers preserve this marker through explanation and deadline
-  // edits. Withdrawal is recorded independently and remains authoritative.
-  const approved = turbo.enabled && !!isoOrNull(cappedApprovalUpdatedAt)
-    && credits.withdrawnAt === null && (!credits.until || !!isoOrNull(credits.until));
-  return { ...turbo, credits: { ...credits, approved } };
+  if (!turbo.credits || !Object.hasOwn(turbo.credits, "rollbackTurboUntil")) return turbo;
+  const { rollbackTurboUntil, ...credits } = turbo.credits;
+  // Explanation edits preserve the clamped deadline. A changed deadline is a
+  // real duration write by a rollback version and remains visible as such.
+  const until = turbo.until === (credits.until ?? turbo.until) ? rollbackTurboUntil : turbo.until;
+  return { ...turbo, until: until ?? null, credits };
 }
 
 function mapTurboEpisodes(row: SeatTickSettings, convert: (turbo: TurboSetting) => TurboSetting): SeatTickSettings {
