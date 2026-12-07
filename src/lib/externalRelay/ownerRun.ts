@@ -1,6 +1,6 @@
 import { boundedRelayPrompt, RelayMandatoryPromptTooLargeError, requiredRelayMessageIds, type RelayPromptCuts } from "./promptBudget";
 import { assertStructuredTextEnvelope, MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
-import { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure, selectOwnerQuotaAccount, switchOwnerQuotaAccount, type OwnerQuotaCut, type OwnerQuotaRetry } from "./ownerQuota";
+import { OWNER_QUOTA_SWITCH_PREFIX, privateOwnerQuotaRequest, readOwnerQuotaFailure, selectOwnerQuotaAccount, switchOwnerQuotaAccount, type OwnerQuotaCut, type OwnerQuotaRetry } from "./ownerQuota";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
 import { projectRootForCwd } from "@/lib/scanner/describe";
 import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
@@ -35,7 +35,7 @@ import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from ".
 import type { RelayLanguage } from "./spokenProjects";
 import { noteRelayOutcome } from "./activity";
 import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer, type RelayServiceStatus } from "./protocol";
-import { markRelayServiceReply } from "./serviceStatus";
+import { markRelayServiceNoticeWithheld, markRelayServiceReply } from "./serviceStatus";
 import type { OwnerInstruction } from "./profile";
 import type { RelayTargetSettings } from "./store";
 import { json, promptConversationMessage } from "./prompt";
@@ -72,7 +72,9 @@ export function cloudOwnerDirectory(project: string | null, selected?: string): 
 export class OwnerContinuationRefused extends Error {
   constructor() { super("The conversation project directory is unavailable"); }
 }
-export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
+export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean;
+  /** finalText is this turn's own final assistant message, read within the turn's transcript bounds. */
+  finalTextTurnBound?: true; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
 
 function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction): string[] {
   if (request.input.respond_to !== owner.messageId || !callableReads(request).some(tool => tool.name === "get_media")) return [];
@@ -303,6 +305,18 @@ export function ownerTranscriptReply(text: string | null | undefined, firstLineC
   return text.slice(opening.index + opening[0].length, closing.index).replace(/^\r?\n/u, "");
 }
 
+/** A turn that submitted no other outcome answers with its own final assistant
+ * message. Only a turn-bounded read qualifies, so narration, drafts, tool output
+ * and an earlier turn's text never become the reply. A malformed frame or a
+ * misplaced control keeps the turn unanswered. */
+export function ownerTurnFinalReply(observed: Pick<OwnerTurnObservation, "finalText" | "finalTextTurnBound">, firstLineControl = false): string | null {
+  const framed = ownerTranscriptReply(observed.finalText, firstLineControl);
+  const text = observed.finalText;
+  if (framed !== null || !observed.finalTextTurnBound || !text?.trim()) return framed;
+  if (/<\/?relay_reply>/u.test(text) || text.split(/\r?\n/u).some(line => ["[ignore]", "[handoff]"].includes(line.trim()))) return null;
+  return text;
+}
+
 function scrubObservedOwnerText(text: string): { text: string; changed: boolean } {
   const selected = ownerTranscriptReply(text);
   if (selected === null || selected === "[ignore]" || selected === "[handoff]") {
@@ -423,9 +437,26 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
   return { action: "reply", text: points.length > caps.plainMax ? points.slice(0, caps.plainMax - 1).join("") + "…" : answer, reply_to: request.delivery === "guest" ? null : owner.messageId };
 }
 
+/** The relay gives this install no private owner channel: owner_delivery and
+ * every completion address the triggering chat. A service notice is therefore
+ * posted only in the owner's direct chat, by the rule that keeps a quota result
+ * local everywhere else. */
+function ownerDirectChat(request: ExternalRelayRequest): boolean {
+  return request.delivery !== "guest" && privateOwnerQuotaRequest(request);
+}
+
+/** Elsewhere the notice is withheld with a journal record. A guest claim
+ * cannot complete silently (ignore is refused there), so it carries no answer. */
+function withheldOwnerNotice(request: ExternalRelayRequest, code: RelayServiceStatus["code"]): ExternalRelayAnswer | null {
+  console.info("External relay owner notice withheld", JSON.stringify({ event: "relay_owner_notice_withheld", requestId: request.request_id,
+    code, chatType: request.chat?.type ?? null, guest: request.delivery === "guest" }));
+  return request.delivery === "guest" ? null : markRelayServiceNoticeWithheld({ action: "ignore", text: "", reply_to: null });
+}
+
 function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, handoffAccepted: boolean) {
   const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
   if (handoffAccepted) return ownerAnswer(ukrainian ? "Передано оркестратору проєкту." : "Handed off to the project seat.", request, owner, [], false, null);
+  if (!ownerDirectChat(request)) return withheldOwnerNotice(request, "missing_outcome");
   const useUkrainian = (owner.serviceLanguage ?? (ukrainian ? "uk" : "en")) === "uk";
   const explanation = useUkrainian
     ? "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз."
@@ -820,7 +851,7 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
     observed = { ...observed, finalText: terminal.text };
     if (terminal.error) observed.turnError = terminal.error;
     const selected = terminal.text === null ? null : scrubObservedOwnerText(terminal.text);
-    if (selected) { observed.finalText = selected.text; finalTextChanged ||= selected.changed; }
+    if (selected) { observed.finalText = selected.text; observed.finalTextTurnBound = true; finalTextChanged ||= selected.changed; }
   }
   const receipt = sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
   if (receipt) observed.initialMessageOperationId = `spawn_message_${receipt.launchId}`;
@@ -1017,7 +1048,7 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   // Select a framed reply before scrubbing so credentials in narration cannot
   // erase a clean answer. Unframed text remains subject to the existing checks.
   const final = scrubObservedOwnerText(transcript.reply.text);
-  return { state: "ended", conversationId: id, finalText: final.text,
+  return { state: "ended", conversationId: id, finalText: final.text, finalTextTurnBound: true,
     ...(final.changed ? { finalTextChanged: true } : {}), firstMessagePending: false };
 }
 
@@ -1807,17 +1838,22 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           const evidence = custody && (guestSeatHandoff || input.owner.entry?.tier === "owner") ? ownerHandoffEvidence(custody) : undefined;
           if (guestSeatHandoff) {
             const clarification = !evidence?.handoffOutcome && evidence?.guestHandoffAttempted === false
-              ? ownerAnswer(ownerTranscriptReply(observed.finalText, true), input.request, input.owner, input.credentials, false, null)
+              ? ownerAnswer(ownerTurnFinalReply(observed, true), input.request, input.owner, input.credentials, false, null)
               : null;
             finish("done", clarification?.action === "reply" ? clarification
               : guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null));
             break;
           }
           const handoff = evidence?.handoffOutcome?.status;
-          const text = parts?.text ?? ownerTranscriptReply(observed.finalText, input.request.delivery === "guest" || handoff !== undefined);
+          const outcome = evidence ? handoff ?? input.priorHandoffStatus : undefined;
+          const firstLineControl = input.request.delivery === "guest" || handoff !== undefined;
+          // relay_answer parts or a handoff outcome own the reply; otherwise the
+          // turn's unframed final message is the answer.
+          const submitted = !!parts && (parts.text !== undefined || parts.attachments.length > 0 || parts.buttons.length > 0 || !!parts.mentions?.length);
+          const text = parts?.text ?? (outcome === undefined && !submitted
+            ? ownerTurnFinalReply(observed, firstLineControl) : ownerTranscriptReply(observed.finalText, firstLineControl));
           if (text !== null && parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
           const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoff !== undefined, parts ?? null);
-          const outcome = evidence ? handoff ?? input.priorHandoffStatus : undefined;
           const handoffAccepted = !answer && !text?.trim() && input.request.delivery !== "guest"
             && input.owner.entry?.tier === "owner" && outcome === "accepted";
           finish("done", !answer || answer.action === "ignore"
