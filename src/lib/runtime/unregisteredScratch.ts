@@ -11,7 +11,7 @@ import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { mountPointsUnder, type ProcessScan } from "@/lib/tempSweep";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
-import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
+import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, attemptUnixSocketReferenced, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
   readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type CheckoutLinkProgress, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempRootWindow, type AttemptTempStore } from "./attemptTempRetention";
@@ -357,6 +357,10 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (attributable(directory, identity)) return "attributable_owner";
       return recordedRootHeld(directory) ? "recorded_check_hold" : null;
     };
+    const evidenceHold = (directory: string) => {
+      try { return ledgerLinkedEvidence(directory).length ? "linked_evidence" : null; }
+      catch { return "evidence_unreadable"; }
+    };
     const remove = ports.remove ?? removeTreeWithinAttemptBudget;
     const keep = (entry: Pick<Entry, "name" | "directory">, code: string, reason: string, bytes: number, retryAt = started + retryAfter(code)) => {
       if (["walk_in_progress", "inventory_deferred", "activity_unproven"].includes(code)) report.deferredRoots++;
@@ -410,9 +414,32 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     // checkout that needs more than one tick is finished across ticks.
     let warmed: Promise<{ checkouts: number; incomplete: number }> | undefined;
 
-    const unreferenced = (directory: string, scan: ProcessScan, hold: { code: string }) => ports.references
-      ? ports.references(directory, directory, scan)
-      : attemptReferencesClear(directory, directory, scan, containers, inventory, code => { hold.code = code; });
+    const unreferenced = (original: string, current: string, scan: ProcessScan, hold: { code: string }) => ports.references
+      ? ports.references(original, current, scan)
+      : attemptReferencesClear(original, current, scan, containers, inventory, code => { hold.code = code; });
+
+    const finalHold = (original: string, target: string, identity: string, boundaryInventory: RepositoryLinkInventory) => {
+      const inUse = ports.lanes?.() ?? currentLane;
+      const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity) ?? evidenceHold(directory);
+      const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
+      if (hold) return hold;
+      const scan = refreshScan();
+      const live = processHold(original, target, scan);
+      if (live) return live;
+      if (attemptUnixSocketReferenced(original, target)) return "unix_socket_reference";
+      if (!boundaryInventory.unchangedAll(scan)) return "checkout_changed";
+      if (mountPointsUnder(target).length) return "mount_boundary";
+      // The leaf can keep its inode when scratch is moved and its old path
+      // becomes a symlink. Require the same physical parent and leaf together.
+      const currentParent = fs.lstatSync(scratch, { throwIfNoEntry: false });
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (!currentParent?.isDirectory() || currentParent.isSymbolicLink() || currentParent.dev !== parent.dev
+        || currentParent.ino !== parent.ino || currentParent.birthtimeMs !== parent.birthtimeMs || currentParent.uid !== parent.uid
+        || !stat?.isDirectory() || stat.isSymbolicLink() || `${stat.dev}:${stat.ino}` !== identity
+        || (process.getuid && stat.uid !== process.getuid()) || !admitted(target)) return "changed_before_removal";
+      if (fs.lstatSync(path.join(target, ".delegatus-keep"), { throwIfNoEntry: false })) return "keep_marker";
+      return null;
+    };
 
     /** Removal of a root already proven expired, or of a tombstone left by an
      * interrupted removal. Returns whether the tree is gone; otherwise it
@@ -420,41 +447,38 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     const retire = async (entry: Entry, original: string, identity: string, bytes: number, why: string) => {
       const window = Math.min(attemptTempRootWindow(bytes), Math.max(1, remainingMs()));
       const attempt = async (target: string) => {
-        const inUse = ports.lanes?.() ?? currentLane;
-        const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity);
-        const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
         // A cached negative inventory may have been valid when this root was
         // examined and stale by the time a different root reaches deletion.
         // Re-read every current process checkout at the destructive boundary,
         // including when replaying a tombstone left by an earlier helper.
+        const scan = refreshScan();
+        const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
         let referenceHold: string | null = null;
-        if (!hold) {
-          const scan = refreshScan();
-          const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
-          if (!attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
-          else {
-            try {
-              const warmed = await warmCheckoutInventory(scan, boundaryInventory);
-              if (warmed.incomplete) referenceHold = "checkout_unreadable";
-              else {
-                const why = { code: "process_reference" };
-                const clear = await attemptReferencesClear(original, target, scan, containers, boundaryInventory, code => { why.code = code; });
-                if (!clear || !boundaryInventory.unchangedAll()) referenceHold = why.code === "process_reference" ? "checkout_link_reference" : why.code;
-                const holdState = { code: "process_reference" };
-                if (!referenceHold && !await unreferenced(original, scan, holdState)) referenceHold = holdState.code;
-              }
-            } catch (error) {
-              if (error instanceof AttemptTempBudgetDeferred) throw error;
-              referenceHold = "checkout_unreadable";
+        if (!attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
+        else {
+          try {
+            const warmed = await warmCheckoutInventory(scan, boundaryInventory);
+            if (warmed.incomplete) referenceHold = "checkout_unreadable";
+            else {
+              const why = { code: "process_reference" };
+              const clear = await attemptReferencesClear(original, target, scan, containers, boundaryInventory, code => { why.code = code; });
+              if (!clear) referenceHold = why.code === "process_reference" ? "checkout_link_reference" : why.code;
+              const holdState = { code: "process_reference" };
+              if (!referenceHold && !await unreferenced(original, target, scan, holdState)) referenceHold = holdState.code;
             }
+          } catch (error) {
+            if (error instanceof AttemptTempBudgetDeferred) throw error;
+            referenceHold = "checkout_unreadable";
           }
         }
-        const dispatch = hold || referenceHold ? null : store.withUnattributedRoot(original, identity, () => ({
-          removal: withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
-            () => remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds)),
-        }));
-        if (!dispatch) {
-          const code = hold ?? referenceHold ?? "attributable_owner";
+        const dispatch = referenceHold ? null : store.withUnattributedRoot(original, identity, () =>
+          withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS, () => {
+            // The production remover claims synchronously, before its first await.
+            const hold = finalHold(original, target, identity, boundaryInventory);
+            return hold ? { hold } : { removal: remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds) };
+          }));
+        if (!dispatch?.removal) {
+          const code = referenceHold ?? dispatch?.hold ?? "attributable_owner";
           keep({ ...entry, name: path.basename(target), directory: target }, code, describeHold(code), bytes);
           if (target === original) ledger.endRemoval(identity);
           return false;
@@ -609,7 +633,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
           const warm = await (warmed ??= warmCheckoutInventory(scan, inventory));
           if (warm.incomplete) return { kind: "stop", reason: `checkout link inventory is incomplete (${warm.incomplete} of ${warm.checkouts} checkouts still unread); the reads that finished are kept for the next pass` };
         }
-        clear = await unreferenced(directory, scan, hold);
+        clear = await unreferenced(directory, directory, scan, hold);
       } catch (error) {
         // One checkout that changed while it was read defers this root only;
         // the pass goes on while its time lasts.
@@ -653,8 +677,8 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (verdict.kind === "stop") { report.deferredRoots++; report.deferred ??= verdict.reason; break; }
       if (verdict.kind === "keep") { keep(entry, verdict.code, verdict.reason, verdict.bytes, verdict.retryAt); continue; }
       if (dry) { report.wouldRemove++; report.wouldRemoveBytes += verdict.bytes; continue; }
-      // The last synchronous proofs before the first mutation: the same inode,
-      // the same admission, and a fresh process scan.
+      // Keep changes we already see out of the removal journal. The claim
+      // revalidates these and the other holds after its asynchronous reads.
       const recheck = restat(entry);
       if (recheck === null) continue;
       if (!recheck?.isDirectory() || recheck.isSymbolicLink() || `${recheck.dev}:${recheck.ino}` !== verdict.identity || !admitted(entry.directory)

@@ -441,8 +441,17 @@ export class RepositoryLinkInventory {
     return !!read && this.readUnchanged(read, true);
   }
   /** Last synchronous fence for every checkout observed during this sweep. */
-  unchangedAll() {
+  unchangedAll(scan?: ProcessScan) {
     checkAttemptTempDeadline();
+    if (scan) {
+      // A new working directory may name a checkout the async walk never read.
+      // Refresh holders so an exited process cannot excuse a change under a new one.
+      for (const [cwd, pids] of processWorkingDirectories(scan).holders) {
+        if (procCwd(cwd)) continue;
+        if (!this.repositoriesOf.has(cwd) && !allExited(pids)) return false;
+        this.holders.set(cwd, pids);
+      }
+    }
     for (const [repository, read] of this.reads) {
       if (this.released(repository)) continue;
       if (!this.readUnchanged(read, false) || !read.physicalTargets) return false;
@@ -722,18 +731,21 @@ export async function attemptReferencesClear(original: string, current: string, 
   return hold === null;
 }
 
+export function attemptUnixSocketReferenced(original: string, current: string): boolean {
+  if (process.platform !== "linux") return false;
+  const held = referencesRoot(attemptRoots(original, current));
+  for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
+    const socket = line.trim().split(/\s+/).slice(7).join(" ");
+    if (socket.startsWith(path.sep) && (held(socket) || held(resolvePhysicalPath(socket)))) return true;
+  }
+  return false;
+}
+
 async function attemptReferenceHold(original: string, current: string, scan: ProcessScan,
   containers?: (roots: readonly string[]) => Promise<boolean>,
   inventory = new RepositoryLinkInventory()) {
-  const roots = attemptRoots(original, current);
-  const referenced = (file: string) => [file, resolvePhysicalPath(file)].some(referencesRoot(roots));
   if (!attemptProcessReferencesClear(original, current, scan)) return "process_reference";
-  if (process.platform === "linux") {
-    for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
-      const socket = line.trim().split(/\s+/).slice(7).join(" ");
-      if (socket.startsWith(path.sep) && referenced(socket)) return "unix_socket_reference";
-    }
-  }
+  if (attemptUnixSocketReferenced(original, current)) return "unix_socket_reference";
   const repositories = new Set<string>();
   const consumers = new Map<string, Set<string>>();
   const { cwds: processCwds, holders } = processWorkingDirectories(scan);

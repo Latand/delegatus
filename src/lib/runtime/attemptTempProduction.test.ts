@@ -1877,6 +1877,7 @@ test.skipIf(process.platform !== "linux")("unregistered retirement refreshes che
       },
     });
     expect(injected).toBeTrue();
+    if (!report) throw new Error("unregistered scratch pass did not return a report");
     expect(report.removed).toBe(1);
     expect(fs.readFileSync(path.join(second, "payload"), "utf8")).toBe("fixture");
     expect(fs.lstatSync(link).isSymbolicLink()).toBeTrue();
