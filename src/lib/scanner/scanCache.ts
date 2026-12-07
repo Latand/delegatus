@@ -15,6 +15,7 @@ import { primePersistedLineageFacts } from "@/lib/scanner/links";
 import { QUESTION_CACHE_NAME } from "@/lib/scanner/questions";
 import { FileScanIncompleteError, isFileScanIncompleteError } from "@/lib/scanner/incompleteScan";
 import { coordinatedFileScan, resetFileScanCoordinatorForTests, runFileCatalogScan } from "@/lib/scanner/scanCoordinator";
+import { catalogMembershipMatchesOpenCode } from "@/lib/scanner/catalogMembership";
 import type { Engine, FileEntry, PendingQuestion, TranscriptEngine } from "@/lib/types";
 import type { TurnState } from "@/lib/accounts/migration/contracts";
 
@@ -626,7 +627,9 @@ function fileScanRefreshPromise(
        before the first membership probe. Only bless the membership version
        both sides observed; otherwise the next completed reader schedules the
        bounded trailing pass that captures the change. */
-    if (membership !== null && scanRunnerStarted && membershipAfterScan === membership) {
+    if (membership !== null && !catalogMembershipMatchesOpenCode(membership, snapshot.openCodeMembership)) {
+      slot.membership = undefined;
+    } else if (membership !== null && scanRunnerStarted && membershipAfterScan === membership) {
       slot.membership = membership;
     }
     if (fresh && slot.freshObservationGeneration !== undefined
@@ -730,7 +733,10 @@ function beginPinnedFileScanRefresh(
     slot.snapshotGeneration = Math.max(slot.snapshotGeneration, generation);
     slot.refreshedAt = Date.now();
     slot.completedAt = slot.refreshedAt;
-    if (membership !== null) slot.membership = membership;
+    if (membership !== null) {
+      slot.membership = catalogMembershipMatchesOpenCode(membership, pinnedSnapshot.openCodeMembership)
+        ? membership : undefined;
+    }
     if (fresh && slot.freshObservationGeneration !== undefined
       && generation >= slot.freshObservationGeneration) {
       slot.freshObservationGeneration = undefined;

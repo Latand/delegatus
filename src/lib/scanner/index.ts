@@ -114,6 +114,8 @@ export interface FileCatalogScan {
   /** Worker-only transport; the parent publishes and removes it on receipt. */
   conversationCatalog?: ConversationCatalogEntry[];
   pinOverlayPaths?: string[];
+  /** Native membership observed by this generation. Null means unavailable. */
+  openCodeMembership?: string | null;
   complete: boolean;
 }
 
@@ -450,6 +452,7 @@ async function listFilesInternal(
       ? { conversationCatalog: scan.conversationCatalog }
       : {}),
     ...(pinOverlayPaths?.length ? { pinOverlayPaths } : {}),
+    ...("openCodeMembership" in scan ? { openCodeMembership: scan.openCodeMembership } : {}),
     // A stable damaged transcript remains present with unknown turn evidence.
     // It cannot prevent unrelated conversations from reaching the inventory.
     // Changing identities and I/O failures still withhold this generation.

@@ -6,20 +6,36 @@ import path from "node:path";
 import { describeOpenCodeSession, projectForCwd } from "./describe";
 import {
   OPENCODE_ROOT, openCodeDatabasePath, openCodePath, openCodeSessionId,
-  openCodeSourceStamp, readOpenCodeInventory, readOpenCodeNativeSession,
+  lastOpenCodeSessions, openCodeSourceStamp, readOpenCodeInventory, readOpenCodeNativeSession,
+  type OpenCodeSession,
 } from "./opencodeNative";
+import { readProjectCatalog } from "./projectCatalogStore";
 
 function visibleCwd(cwd: string): boolean {
   return !cwd.split(path.sep).some(isRelayConversationDir);
 }
 
+function retainedOpenCodeSessions(filename: string): readonly OpenCodeSession[] {
+  const seen = lastOpenCodeSessions(filename);
+  if (seen) return seen;
+  // Scanner workers start fresh each pass. Recover the prior source's rows
+  // from the existing durable catalog and re-resolve their working directories.
+  const sessions: OpenCodeSession[] = [];
+  for (const [pathname, file] of readProjectCatalog().files) {
+    if (file.rootName !== "opencode-sessions" || !file.cwd || !file.sessionStartedAt) continue;
+    const id = openCodeSessionId(pathname);
+    if (!id || openCodePath({ id, cwd: file.cwd }, filename, file.project) !== pathname) continue;
+    sessions.push({ id, cwd: file.cwd, title: file.title ?? "", startedAt: file.sessionStartedAt, updatedAt: file.mtimeMs });
+  }
+  return sessions;
+}
+
 export async function discoverOpenCodeSessions() {
   const filename = openCodeDatabasePath();
-  if (!filename) return [];
+  if (!filename) return { entries: [], membership: "" };
   const inventory = readOpenCodeInventory(filename);
-  if (!inventory) return null;
-  const sessions = inventory.sessions.filter(session => visibleCwd(session.cwd));
-  return mapCooperatively(sessions, session => {
+  const sessions = inventory?.sessions ?? retainedOpenCodeSessions(filename);
+  const entries = await mapCooperatively(sessions.filter(session => visibleCwd(session.cwd)), session => {
     const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt);
     return {
       rootName: "opencode-sessions" as const,
@@ -30,6 +46,7 @@ export async function discoverOpenCodeSessions() {
       description,
     };
   });
+  return { entries, membership: inventory?.membership ?? null };
 }
 
 interface OpenCodeSnapshot {

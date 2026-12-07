@@ -49,13 +49,13 @@ type RawPath = {
   path: string;
 };
 
-type OpenCodeRawEntry = NonNullable<Awaited<ReturnType<typeof discoverOpenCodeSessions>>>[number];
+type OpenCodeRawEntry = Awaited<ReturnType<typeof discoverOpenCodeSessions>>["entries"][number];
 export type RawEntry = (RawPath & { st: fs.Stats }) | OpenCodeRawEntry;
 
 type Roots = Record<RootKey, string>;
 type RootEntries = [RootKey, string][];
 type Limit = <T>(work: () => Promise<T>) => Promise<T>;
-type Discovery = { raw: RawEntry[]; complete: boolean };
+type Discovery = { raw: RawEntry[]; complete: boolean; openCodeMembership?: string | null };
 type PathDiscovery = { paths: RawPath[]; complete: boolean };
 type ResourceScopeSnapshot = {
   files: FileEntry[];
@@ -252,13 +252,14 @@ async function discoverRaw(
   }
   const hydrated = await Promise.all(inventory.paths.map((entry) => hydrateRawPath(entry, staticRoots, limit)));
   const raw = hydrated.flatMap((result) => result.raw);
-  const native = includeOpenCode ? await discoverOpenCodeSessions() : [];
-  if (native) raw.push(...native);
+  const native = includeOpenCode ? await discoverOpenCodeSessions() : undefined;
+  if (native) raw.push(...native.entries);
   /* Codex account roots follow the legacy root in registry order. A copied
      rollout therefore resolves to its managed-account copy before ranking. */
   return {
     raw: deduplicateCodexRollouts(raw),
-    complete: native !== null && inventory.complete && hydrated.every((result) => result.complete),
+    complete: inventory.complete && hydrated.every((result) => result.complete),
+    openCodeMembership: native?.membership,
   };
 }
 
@@ -602,6 +603,7 @@ export async function discoverFilesWithProjectCatalog(
   projectCatalog: ProjectCatalogEntry[];
   conversationCatalog?: ConversationCatalogEntry[];
   pinOverlayPaths?: string[];
+  openCodeMembership?: string | null;
   complete: boolean;
 }> {
   const scanToken = beginProjectCatalogScan(options.persist !== false || options.persistIndex === true);
@@ -659,6 +661,7 @@ export async function discoverFilesWithProjectCatalog(
         }
       : {}),
     complete: snapshot.complete,
+    openCodeMembership: discovery.openCodeMembership,
   };
 }
 

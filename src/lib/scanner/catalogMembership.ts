@@ -103,11 +103,11 @@ export async function fileCatalogMembership(): Promise<string | null> {
   if (!complete) return null;
   for (const dir of directories.keys()) if (!visitedDirectories.has(dir)) directories.delete(dir);
   for (const file of populated) if (!visitedFiles.has(file)) populated.delete(file);
-  const native = readOpenCodeInventory();
-  if (!native) {
-    failed(new Error("OpenCode session inventory unavailable"));
-    return null;
-  }
-  if (native.membership) members.push(`opencode-sessions:${native.membership}`);
-  return JSON.stringify(members.sort());
+  // Null records a native outage independently of the file membership key.
+  // Its recovery changes the key even when the same native rows are readable.
+  return JSON.stringify([readOpenCodeInventory()?.membership ?? null, members.sort()]);
+}
+
+export function catalogMembershipMatchesOpenCode(key: string, openCodeMembership: string | null | undefined): boolean {
+  return openCodeMembership === undefined || key.startsWith(`[${JSON.stringify(openCodeMembership)},`);
 }

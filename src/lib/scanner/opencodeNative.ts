@@ -61,6 +61,22 @@ export function isOpenCodeSourcePath(candidate: string): boolean {
   }
 }
 
+export function directoryContainsOpenCodeSource(directory: string): boolean {
+  const filename = openCodeDatabasePath();
+  if (!filename) return false;
+  const parent = path.dirname(filename);
+  const contains = (root: string, target: string) => {
+    const relative = path.relative(root, target);
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  };
+  if (contains(directory, parent)) return true;
+  try {
+    return contains(fs.realpathSync(directory), fs.realpathSync(parent));
+  } catch {
+    return false;
+  }
+}
+
 function fileStamp(filename: string, maxBytes: number): string {
   try {
     const st = fs.lstatSync(filename, { bigint: true });
@@ -120,8 +136,13 @@ function readDatabase<T>(
           AND name IN ('session', 'session_v2', 'session_message', 'session_part')
       `).all();
       const native = schema.filter(row => row.name !== "session").length;
-      if (native === 3) value = read(db);
-      else if (native === 0 && schema.length === 1) value = legacy;
+      if (native === 3) {
+        // SQLite 3.43 added a byte-length check that reads column metadata.
+        // Older SQLite cannot safely measure unrestricted TEXT payloads.
+        const boundedLength = db.query("SELECT 1 FROM pragma_function_list WHERE name = 'octet_length' AND builtin = 1").get();
+        if (!boundedLength) return null;
+        value = read(db);
+      } else if (native === 0 && schema.length === 1) value = legacy;
       else return null;
     }
     // Catch replacement and checkpoint races, including sidecar changes
@@ -166,7 +187,10 @@ function sessionFromRow(row: SessionRow): OpenCodeSession | null {
 export function readOpenCodeInventory(filename = openCodeDatabasePath()): OpenCodeInventory | null {
   if (!filename) return EMPTY_INVENTORY;
   const source = inspectSource(filename);
-  if (source === "missing") return EMPTY_INVENTORY;
+  if (source === "missing") {
+    sessionInventory = { filename, stamp: "-", inventory: EMPTY_INVENTORY };
+    return EMPTY_INVENTORY;
+  }
   if (!source) return null;
   if (sessionInventory?.filename === filename && sessionInventory.stamp === source.stamp) return sessionInventory.inventory;
   const read = readDatabase(filename, source, db => {
@@ -186,6 +210,10 @@ export function readOpenCodeInventory(filename = openCodeDatabasePath()): OpenCo
   if (!read) return null;
   sessionInventory = { filename, stamp: read.stamp, inventory: read.value };
   return read.value;
+}
+
+export function lastOpenCodeSessions(filename: string): readonly OpenCodeSession[] | undefined {
+  return sessionInventory?.filename === filename ? sessionInventory.inventory.sessions : undefined;
 }
 
 interface MessageRow {
@@ -214,13 +242,13 @@ function visiblePart(value: unknown): string[] {
 function readMessages(db: Database, sessionId: string): Buffer {
   const messages = db.query<MessageRow, [string, number]>(`
     SELECT substr(id, 1, 129) AS id, substr(type, 1, 16) AS type, time_created,
-      CASE WHEN type IN ('user', 'assistant') AND length(CAST(data AS BLOB)) <= ${MAX_JSON_BYTES} THEN data END AS data
+      CASE WHEN type IN ('user', 'assistant') AND octet_length(data) <= ${MAX_JSON_BYTES} THEN data END AS data
     FROM session_message INDEXED BY session_message_session_seq_idx
     WHERE session_id = ? ORDER BY seq DESC LIMIT ?
   `).iterate(sessionId, MAX_MESSAGES);
   const parts = db.query<{ type: string; data: string | null }, [string, string, number]>(`
     SELECT substr(type, 1, 16) AS type,
-      CASE WHEN type = 'text' AND length(CAST(data AS BLOB)) <= ${MAX_JSON_BYTES} THEN data END AS data
+      CASE WHEN type = 'text' AND octet_length(data) <= ${MAX_JSON_BYTES} THEN data END AS data
     FROM session_part INDEXED BY session_part_session_message_idx
     WHERE session_id = ? AND message_id = ? ORDER BY ordinal LIMIT ?
   `);
