@@ -579,11 +579,11 @@ describe("managed install: an update is one Viewer deployment", () => {
       receipt: key => receipts.get(key) ?? null,
       hostState: () => "live",
       spawn: async (record, grant) => {
-        expect(grant).toMatchObject({ project, revision: tipSha, grantedBy: { kind: "update-panel", updateId } });
+        expect(grant).toMatchObject({ project, revision: tipSha, grantedBy: { kind: "update-panel", updateId: record.updateId } });
         expect(JSON.parse(readFileSync(join(dir, "agent-fallback.json"), "utf8"))).toEqual(record);
         launches.push(record);
         if (launches.length === 1) throw new Error("Launch reply was interrupted before the receipt");
-        const conversationId = record.generation === 1 ? "conversation_agent" : "conversation_replacement";
+        const conversationId = record.updateId === failed.deploymentId ? "conversation_agent" : "conversation_replacement";
         receipts.set(record.clientAttemptId, { conversationId, state: "completed", deployGrant: {
           ...grant!, issuedAt: at, expiresAt: "2026-12-07T21:01:00.000Z",
         } });
@@ -647,6 +647,7 @@ describe("managed install: an update is one Viewer deployment", () => {
       const replacement = await postAgent(post("/agent", { updateId: "successor-failure" }));
       expect(await replacement.json()).toEqual({ state: "launched", conversationId: "conversation_replacement" });
       expect(launches[2]?.clientAttemptId).toBe("update-agent-successor-failure-1");
+      expect(launches[2]?.updateId).toBe("successor-failure");
     } finally {
       if (previousToken === undefined) delete process.env.LLV_OPERATOR_TOKEN;
       else process.env.LLV_OPERATOR_TOKEN = previousToken;

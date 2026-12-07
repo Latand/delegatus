@@ -239,7 +239,7 @@ test("ancestry uses the fetched commit when the branch advances immediately afte
 });
 
 
-test("managed history follows first parents and stops after ten revisions", async () => {
+test("managed history follows first parents and honors an explicit page limit", async () => {
   const [tip, parent, side] = (await git(work, "rev-list", "--parents", "-n", "1", tipSha)).split(" ");
   expect(side).toBeDefined();
   const initial = await trackedUpdateHistory(work, firstSha, tip!);
@@ -251,7 +251,7 @@ test("managed history follows first parents and stops after ten revisions", asyn
     later.unshift(await git(work, "commit-tree", tree, "-p", later[0] ?? tip!, "-m", `Candidate ${index}`));
   }
   expect(await trackedUpdateHistory(work, firstSha, later[0]!, 10)).toEqual(later.slice(0, 10));
-  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual(later);
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual([...later, ...initial]);
   const range = await updateRange(work, firstSha, parent!);
   expect(range.behind).toBeGreaterThan(0);
   expect(range.delta.commits.map(commit => commit.short)).not.toContain(side!.slice(0, 7));

@@ -372,8 +372,6 @@ test("artifact measurement refusal does not start a candidate retry cooldown", a
   const service = h.service();
   try {
     await service.autoTick();
-    h.advance(15 * 60_000);
-    await service.autoTick();
     h.advance(60_000);
     await service.autoTick();
     expect(h.requests).toHaveLength(1);
@@ -381,7 +379,9 @@ test("artifact measurement refusal does not start a candidate retry cooldown", a
       retryReason: "artifact-evidence", retryAfter: new Date(h.deps.now() + 30 * 60_000).toISOString(),
     });
     await service.snapshot();
-    expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ managedPending: null, deferred: null, candidateRetries: null });
+    const saved = readAuto(join(h.dir, "auto.json"));
+    expect(saved).toMatchObject({ managedPending: null, deferred: null });
+    expect(saved.candidateRetries ?? null).toBeNull();
   } finally { service.stop(); }
 });
 
