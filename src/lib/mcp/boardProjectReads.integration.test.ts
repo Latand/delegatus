@@ -184,7 +184,7 @@ test("a large retained board returns an authorized page while projection rebuild
   } finally { rebuild.mockRestore(); }
 });
 
-for (const filter of ["open", "status", "statuses", "query", "updatedSince"] as const) {
+for (const filter of ["open", "status", "statuses", "fourStatuses", "query", "updatedSince"] as const) {
   test(`list_tasks walks a board with 40 aliases using the ${filter} filter`, async () => {
     const h = await harness();
     h.indexed();
@@ -211,10 +211,13 @@ for (const filter of ["open", "status", "statuses", "query", "updatedSince"] as 
       open: { args: { openOnly: true }, matches: (task: BoardTask) => task.status !== "done" },
       status: { args: { status: "blocked" }, matches: (task: BoardTask) => task.status === "blocked" },
       statuses: { args: { statuses: ["blocked", "assigned", "inbox"] }, matches: (task: BoardTask) => task.status !== "done" },
+      fourStatuses: { args: { statuses: ["blocked", "assigned", "inbox", "done"] }, matches: () => true },
       query: { args: { query: "FIELD NOTES" }, matches: (task: BoardTask) => task.text === "Collect field notes" },
       updatedSince: { args: { updatedSince: cutoff }, matches: (task: BoardTask) => task.updatedAt >= cutoff },
     };
-    const expected = tasks.filter(filters[filter].matches).reverse().map(task => task.id);
+    const expected = tasks.filter(filters[filter].matches)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))
+      .map(task => task.id);
     const limit = 13;
     const args = { project: OWN, limit, ...filters[filter].args };
     expect(expected.length).toBeGreaterThan(limit);
