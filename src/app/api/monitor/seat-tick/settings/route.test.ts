@@ -219,8 +219,8 @@ test("Turbo operator confirmation stores a separate finite paid approval and off
   process.env.DELEGATUS_CODEX_HOME = process.env.LLV_CODEX_HOME = process.env.CODEX_HOME = home;
   setSystemTime(new Date("2026-10-23T10:00:00.000Z"));
   try {
-    const { legacyCodexHome } = await import("@/lib/accounts/codex");
-    expect(legacyCodexHome()).toBe(home);
+    const { listCodexAccounts } = await import("@/lib/accounts/codex");
+    expect(listCodexAccounts(new Set(["default"])).map(account => account.home)).toEqual([home]);
     fs.writeFileSync(path.join(home, "auth.json"), "{}");
     fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.1-sol", service_tiers: [{ id: "priority" }] }] }));
     const response = await put({ project: PROJECT, turbo: { enabled: true, hours: 2, credits: true, creditAccounts: ["default"] } });
