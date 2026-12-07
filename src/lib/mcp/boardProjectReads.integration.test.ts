@@ -184,19 +184,20 @@ test("a large retained board returns an authorized page while projection rebuild
   } finally { rebuild.mockRestore(); }
 });
 
-for (const filter of ["open", "status", "query"] as const) {
+for (const filter of ["open", "status", "statuses", "query", "updatedSince"] as const) {
   test(`list_tasks walks a board with 40 aliases using the ${filter} filter`, async () => {
     const h = await harness();
     h.indexed();
     const aliases = Array.from({ length: 39 }, (_, index) => `prior-board-${index}`);
     const keys = [OWN, "legacy-board", ...aliases];
     const earlier = "2026-11-06T11:00:00.000Z";
-    const statuses = ["inbox", "blocked", "done"] as const;
+    const cutoff = "2026-11-06T11:30:00.000Z";
+    const statuses = ["inbox", "assigned", "blocked", "done"] as const;
     const tasks = Array.from({ length: keys.length * 2 }, (_, index): BoardTask => ({
       id: `task_${String(index).padStart(3, "0")}`, project: keys[index % keys.length]!,
       text: index % 2 ? "Collect field notes" : "Check fixture",
       status: statuses[index % statuses.length]!, placement: "unplaced", assignments: [],
-      createdAt: earlier, updatedAt: index < keys.length ? earlier : AT,
+      createdAt: earlier, updatedAt: index < keys.length ? earlier : index < keys.length + 20 ? cutoff : AT,
     }));
     const noise = filter === "query" ? Array.from({ length: 250 }, (_, index): BoardTask => ({
       ...tasks[0]!, id: `z_noise_${String(index).padStart(3, "0")}`, project: keys[index % 2 ? 2 : 0]!, updatedAt: AT,
@@ -206,11 +207,17 @@ for (const filter of ["open", "status", "query"] as const) {
     saveTasks([...tasks, ...noise, foreign]);
     expect(persistProjectAliases(aliases.map(source => ({ source, target: OWN, displayName: "Example Board" })))).toBe(true);
 
-    const expected = tasks.filter(task => filter === "open" ? task.status !== "done"
-      : filter === "status" ? task.status === "blocked" : task.text === "Collect field notes").reverse().map(task => task.id);
+    const filters = {
+      open: { args: { openOnly: true }, matches: (task: BoardTask) => task.status !== "done" },
+      status: { args: { status: "blocked" }, matches: (task: BoardTask) => task.status === "blocked" },
+      statuses: { args: { statuses: ["blocked", "assigned", "inbox"] }, matches: (task: BoardTask) => task.status !== "done" },
+      query: { args: { query: "FIELD NOTES" }, matches: (task: BoardTask) => task.text === "Collect field notes" },
+      updatedSince: { args: { updatedSince: cutoff }, matches: (task: BoardTask) => task.updatedAt >= cutoff },
+    };
+    const expected = tasks.filter(filters[filter].matches).reverse().map(task => task.id);
     const limit = 13;
-    const args = { project: OWN, limit, ...(filter === "open" ? { openOnly: true }
-      : filter === "status" ? { status: "blocked" } : { query: "FIELD NOTES" }) };
+    const args = { project: OWN, limit, ...filters[filter].args };
+    expect(expected.length).toBeGreaterThan(limit);
     const seen: string[] = [];
     const cursors = new Set<string>();
     let cursor: string | undefined;
@@ -238,27 +245,31 @@ for (const filter of ["open", "status", "query"] as const) {
   });
 }
 
-test("task page deadline during index scan refuses safely and names the time budget", async () => {
+test("task page deadline returns a retryable refusal and the same cursor can be retried", async () => {
   const h = await harness(); h.indexed();
   saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
     id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
     assignments: [], createdAt: AT, updatedAt: AT,
   })));
-  const source = h.domain.taskSelectionSource!()!;
-  const result = await indexedTaskPage(source, { project: "", ids: [], query: "", updatedSince: "" }, null, 3, task => task,
-    { checkpoint() {}, deadline: 5, now: (() => { let tick = 0; return () => ++tick; })() });
-  expect(result).toMatchObject({ rows: [], count: 0, hasMore: null, nextCursor: null, partial: true,
-    omissions: ["taskPage", "total", "remainingCount", "omittedCount"], retryHint: expect.stringContaining("time budget") });
-
-  const scope = { project: OWN, ids: [], query: "", updatedSince: "", statuses: ["inbox"] };
-  const first = await indexedTaskPage(source, scope, null, 1, task => task, { checkpoint() {}, deadline: 100, now: () => 0 });
-  const cursor = first.nextCursor;
-  const resumedDeadline = await indexedTaskPage(source, scope, cursor, 1, task => task,
-    { checkpoint() {}, deadline: 3, now: (() => { let tick = 0; return () => ++tick; })() });
-  expect(resumedDeadline).toMatchObject({ rows: [], hasMore: true, nextCursor: cursor, retryHint: expect.stringContaining("time budget") });
+  let shortBudget = false;
+  h.replaceService(service => ({ ...service, callTool: (tool, args, context) => service.callTool(tool, args,
+    shortBudget ? { ...context, deadlineAt: Date.now() + 500 } : context) }));
+  const args = { project: OWN, status: "inbox", limit: 1 };
+  const first = await h.call("list_tasks", args);
+  if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+  shortBudget = true;
+  for (const cursor of [undefined, first.nextCursor]) {
+    const result = await h.call("list_tasks", { ...args, cursor });
+    expect(result).toMatchObject({ ok: false, code: "task_page_budget_exhausted", retryable: true,
+      error: expect.stringContaining("time budget") });
+    expect(result).not.toHaveProperty("tasks");
+  }
+  shortBudget = false;
+  expect(await h.call("list_tasks", { ...args, cursor: first.nextCursor })).toMatchObject({ ok: true,
+    cursorReset: false, tasks: [{ id: "deadline_10" }] });
 });
 
-test("task page deadline before the first candidate preserves the cursor and unique omissions", async () => {
+test("task page deadline before the first candidate refuses even after reading all partition heads", async () => {
   const h = await harness(); h.indexed();
   saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
     id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
@@ -274,20 +285,39 @@ test("task page deadline before the first candidate preserves the cursor and uni
     let tick = 0;
     return () => ++tick >= 5 ? 100 : 0;
   };
-  const assertDeferred = (result: Awaited<ReturnType<typeof indexedTaskPage>>, expectedCursor: string | null) => {
-    expect(result).toMatchObject({ rows: [], count: 0, hasMore: true, nextCursor: expectedCursor,
-      partial: true, omissions: ["taskPage", "total", "remainingCount", "omittedCount"],
-      retryHint: expect.stringContaining("time budget") });
-    const omissions = result.omissions ?? [];
-    expect(new Set(omissions).size).toBe(omissions.length);
-  };
+  for (const after of [null, cursor]) {
+    await expect(indexedTaskPage(source, scope, after, 1, task => task,
+      { checkpoint() {}, deadline: 50, now: expireAfterScan() })).rejects.toMatchObject({
+      details: { code: "task_page_budget_exhausted", retryable: true },
+    });
+  }
+});
 
-  const withoutCursor = await indexedTaskPage(source, scope, null, 1, task => task,
-    { checkpoint() {}, deadline: 50, now: expireAfterScan() });
-  assertDeferred(withoutCursor, null);
-  const withCursor = await indexedTaskPage(source, scope, cursor, 1, task => task,
-    { checkpoint() {}, deadline: 50, now: expireAfterScan() });
-  assertDeferred(withCursor, cursor as string);
+test("task page keeps rows and safe cursor progress when the first alias refill hits the deadline", async () => {
+  const h = await harness(); h.indexed();
+  const ids = Array.from({ length: 9 }, (_, index) => `refill_0${index}`);
+  saveTasks(ids.map((id, index): BoardTask => ({ id, project: OWN,
+    text: index === 0 || index === 8 ? "target" : "noise", status: "blocked", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT })));
+  expect(persistProjectAliases(Array.from({ length: 39 }, (_, index) => ({ source: `refill-board-${index}`, target: OWN,
+    displayName: "Example Board" })))).toBe(true);
+  const source = h.domain.taskSelectionSource!()!;
+  for (const query of ["", "target"]) {
+    const scope = { project: OWN, statuses: ["blocked"], ids: [], query, updatedSince: "" };
+    const limit = query ? 1 : ids.length;
+    // The deadline follows 41 initial seeks and eight inspected candidates.
+    let tick = 0;
+    const first = await indexedTaskPage(source, scope, null, limit, task => task,
+      { checkpoint() {}, deadline: 1, now: () => ++tick >= 2 + 41 * 3 + 8 * 2 ? 1 : 0 });
+    const cursor = first.nextCursor;
+    if (typeof cursor !== "string") throw Error("expected a continuation cursor");
+    expect(first).toMatchObject({ partial: true, hasMore: true, retryHint: expect.stringContaining("time budget") });
+    expect(first.rows.map(row => row.id)).toEqual(query ? [ids[8]!] : ids.slice(1).reverse());
+    expect(JSON.parse(Buffer.from(cursor, "base64url").toString()).id).toBe(ids[1]!);
+    const second = await indexedTaskPage(source, scope, cursor, limit, task => task,
+      { checkpoint() {}, deadline: 1, now: () => 0 });
+    expect(second).toMatchObject({ rows: [{ id: ids[0] }], cursorReset: false, hasMore: false, nextCursor: null });
+  }
 });
 
 test("task page deadline during keyed IDs names the time budget separately from a missing index", async () => {
@@ -343,6 +373,44 @@ test("task page deadline during count preserves its page cursor and names deferr
   expect(result).toMatchObject({ count: 2, partial: true, omissions: ["total", "remainingCount", "omittedCount"],
     hasMore: true, nextCursor: expect.any(String), retryHint: expect.stringContaining("time budget") });
 });
+
+test("task page preserves exact counts when one partition spills into a second batch", async () => {
+  const h = await harness(); h.indexed();
+  const ids = Array.from({ length: 44 }, (_, index) => `task_${String(index).padStart(2, "0")}`);
+  saveTasks(ids.map((id): BoardTask => ({ id, project: OWN, text: "Inbox task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT })));
+  const args = { project: OWN, openOnly: true, limit: 10 };
+  const first = await h.call("list_tasks", args);
+  if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+  expect(first).toMatchObject({ total: 44, count: 10, remainingCount: 34, omittedCount: 34,
+    tasks: ids.slice(34).reverse().map(id => ({ id })) });
+  const second = await h.call("list_tasks", { ...args, cursor: first.nextCursor });
+  expect(second).toMatchObject({ ok: true, total: 44, count: 10, remainingCount: 24, omittedCount: 34,
+    tasks: ids.slice(24, 34).reverse().map(id => ({ id })) });
+});
+
+for (const laterMatch of [false, true]) {
+  test(`a 40-alias text query reaches the end of a scan-capped tail ${laterMatch ? "with a later match" : "of confirmed misses"}`, async () => {
+    const h = await harness(); h.indexed();
+    const aliases = Array.from({ length: 39 }, (_, index) => `filter-board-${index}`);
+    saveTasks(Array.from({ length: 257 }, (_, index): BoardTask => ({
+      id: `tail_${String(index).padStart(3, "0")}`, project: index < aliases.length ? aliases[index]! : OWN,
+      text: index === 256 || index === 0 && laterMatch ? "target" : "noise", status: "blocked", placement: "unplaced",
+      assignments: [], createdAt: AT, updatedAt: AT,
+    })));
+    expect(persistProjectAliases(aliases.map(source => ({ source, target: OWN, displayName: "Example Board" })))).toBe(true);
+
+    const args = { project: OWN, query: "target", status: "blocked", limit: 1 };
+    const first = await h.call("list_tasks", args);
+    if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+    expect(first).toMatchObject({ count: 1, tasks: [{ id: "tail_256" }], hasMore: true });
+    const second = await h.call("list_tasks", { ...args, cursor: first.nextCursor });
+    expect(second).toMatchObject({ ok: true, cursorReset: false, remainingCount: 0, hasMore: false, nextCursor: null,
+      tasks: laterMatch ? [{ id: "tail_000" }] : [], omissions: ["total", "omittedCount"] });
+    if (!laterMatch) expect(second).not.toHaveProperty("partial");
+    expect(second).not.toHaveProperty("total");
+  });
+}
 
 test("sparse filters advance across tied timestamps and skip terminal and foreign history", async () => {
   const h = await harness();

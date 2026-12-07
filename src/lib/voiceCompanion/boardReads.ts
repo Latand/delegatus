@@ -55,7 +55,7 @@ const pipelineRow = (row: Record<string, unknown>) => ({ handle: row.id ?? row.p
   ...(row.stateDetail ? { detail: short(row.stateDetail,80) } : {}), ...(row.cursor ? { stage: short(object(row.cursor).stageId,32),
     verdict: object(rows(row.stages).find(stage => stage.id === object(row.cursor).stageId)?.latestAttempt).verdict ?? null } : {}) });
 function page(source: Record<string, unknown>, items: Record<string, unknown>[], label: string): SpeechReadResult {
-  const omissions = source.partial === true && Array.isArray(source.omissions)
+  const omissions = Array.isArray(source.omissions)
     ? source.omissions.filter((value): value is string => typeof value === "string") : [];
   const total = typeof source.total === "number" ? source.total : typeof source.count === "number" ? source.count : items.length;
   const more = typeof source.remainingCount === "number" ? source.remainingCount
@@ -65,7 +65,7 @@ function page(source: Record<string, unknown>, items: Record<string, unknown>[],
   const heading = omissions.includes("taskPage") && !items.length ? "Task page deferred."
     : omissions.includes("total") ? `Showing ${items.length} ${shownLabel}. Total deferred.` : `${total} ${label}.`;
   const result: SpeechReadResult = { ...(!omissions.includes("total") ? { total } : {}), shown:items.length, ...(more === undefined ? {} : { more }),
-    ...(omissions.length ? { partial: true, omissions } : {}),
+    ...(omissions.length ? { omissions } : {}), ...(source.partial === true && omissions.length ? { partial: true } : {}),
     nextCursor: typeof source.nextCursor === "string" ? source.nextCursor : typeof source.cursor === "string" ? source.cursor : null,
     rows:items, speech:short(`${heading} ${items.slice(0,5).map(row => `${row.title ?? row.excerpt ?? "Message"}: ${row.state ?? row.speaker ?? ""}`).join(". ")}`,600),
     truncated: Boolean(more) || source.hasMore === true || omissions.includes("taskPage") };
