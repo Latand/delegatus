@@ -145,6 +145,17 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "deliv
       return evidence;
     };
     f.h.ports.conversationDeliveryOutstanding = () => queued;
+    let admissionActivityReads: number | null = null;
+    if (state === "delivery during admission") {
+      const readActivity = f.h.ports.conversationAgentActive;
+      f.h.ports.conversationAgentActive = async conversationId => {
+        if (admissionActivityReads === null) return readActivity(conversationId);
+        const read = ++admissionActivityReads;
+        await Promise.resolve();
+        if (read === 2) queued = true;
+        return false;
+      };
+    }
     f.h.ports.stopStageAgent = async (target, options) => {
       const saved = loadPipelines()[0]!;
       expect(target).toMatchObject({ stageId, attempt: attempt.n, launchId: attempt.launchId,
@@ -153,21 +164,14 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "deliv
         expectedSessionId: attempt.sessionId, operationId: expect.stringMatching(/^pipeline-idle-stop-/),
         providerRecovery: { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs, launchId: attempt.launchId } });
       if (state === "delivery during admission") {
-        const readActivity = f.h.ports.conversationAgentActive;
-        let activityReads = 0;
-        f.h.ports.conversationAgentActive = async () => {
-          const read = ++activityReads;
-          await Promise.resolve();
-          if (read === 2) queued = true;
-          return false;
-        };
+        admissionActivityReads = 0;
         try {
           const admitted = await options!.admissionGuard!();
-          expect(activityReads).toBe(2);
+          expect(admissionActivityReads).toBe(2);
           expect(admitted).toBe(false);
           return { outcome: "deferred", detail: "provider recovery turn or delivery proof changed before command dispatch" };
         } finally {
-          f.h.ports.conversationAgentActive = readActivity;
+          admissionActivityReads = null;
           queued = false;
         }
       }
