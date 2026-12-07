@@ -93,7 +93,7 @@ describe("team install", () => {
       const read = get("/api/chatgpt-plan", headers);
       expect(proxy(read).headers.get("x-middleware-next")).toBe("1");
       const response = await chatgptPlanGET(read);
-      expect(await response.json()).toEqual({ state: "off_unconfigured" });
+      expect(await response.json()).toEqual({ state: "not_connected" });
 
       const write = (method: "POST" | "DELETE") => new NextRequest("https://dev.example.net/api/chatgpt-plan", {
         method, headers: { host: "dev.example.net", origin: "https://dev.example.net", ...headers,

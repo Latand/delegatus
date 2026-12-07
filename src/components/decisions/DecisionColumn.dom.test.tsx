@@ -806,6 +806,31 @@ test("the pointer's Retry draws the message on its way at once, sends once, and 
 });
 
 
+test("a form whose one question is its title says it once: the options stand under the header, and the group keeps the question as its name", async () => {
+  const one = seatDecision({ title: "Deploy tonight?", questions: [{ id: "deploy", text: " Deploy  tonight? ", options: [{ label: "Yes", recommended: true }, { label: "No" }] }] });
+  const host = await render(<DecisionList project="project-a" initial={[one]} />);
+  const card = host.querySelector('[data-decision-card="open"]')!;
+  expect(card.querySelector("[data-prototype-question-number]")).toBeNull();
+  expect([...card.querySelectorAll("p, span")].filter((node) => !node.children.length && node.textContent?.replace(/\s+/g, " ").trim() === "Deploy tonight?")).toHaveLength(1);
+  expect(card.querySelector('[role="radiogroup"]')!.getAttribute("aria-label")).toBe(" Deploy  tonight? ");
+  expect(card.querySelectorAll('[data-prototype-option^="deploy:"]')).toHaveLength(2);
+  /* Another question, or a second one, is drawn with its number. */
+  await act(async () => { root!.render(<DecisionList key="two" project="project-a" initial={[seatDecision()]} />); });
+  expect(host.querySelectorAll("[data-prototype-question-number]")).toHaveLength(seatDecision().questions!.length);
+});
+
+test("«Withdraw form» is the last line of the open card's own footer, for a form, a saved record and a round with no questions", async () => {
+  for (const decision of [seatDecision(), failedRecord(), { ...taskDecision(), questions: undefined }]) {
+    const host = await render(<DecisionList project="project-a" initial={[decision]} />);
+    const withdraw = host.querySelector("[data-decision-withdraw]")!;
+    const footer = withdraw.closest("footer")!;
+    expect(footer.closest("[data-decision-card]")).not.toBeNull();
+    expect(footer.lastElementChild!.contains(withdraw)).toBe(true);
+    await act(async () => { root?.unmount(); });
+    root = null;
+  }
+});
+
 for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
   test(`withdraws a ${decided ? "saved answer" : "taskless form"} with local errors and retry (${lang})`, async () => {
     setLocale(lang);
@@ -876,6 +901,10 @@ test("the cross-project list reads every project's forms, names each one's autho
   expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
   expect(origin(legatusForm.id).textContent).toBe("Legatus");
   expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
   expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
   expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
   expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");

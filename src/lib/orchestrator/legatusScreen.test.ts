@@ -41,6 +41,7 @@ function sources(over: Partial<LegatusScreenSources> = {}): LegatusScreenSources
       ? [peerRow("repo-shared", "install-pc", "PC"), peerRow("repo-shared", "install-staging", "staging", { st: "waiting", stale: true })]
       : [peerRow("repo-private", "install-pc", "PC")],
     peerUrls: () => new Map([["install-pc", "https://pc.example.test/"]]),
+    capacityGauge: () => null,
     machineWorkers: () => ({ running: 14, limit: 30 }),
     ticks: () => () => null,
     ...over,
@@ -158,4 +159,33 @@ test("an unreadable settings store leaves the cards without a tick and the scree
   const summaries = seatTickSummaries(() => { throw new Error("store busy"); }, ports);
   const read = legatusScreenRead(() => true, true, sources({ ticks: () => summaries }));
   expect(read.orchestrators.filter((card) => !card.remote).every((card) => card.tick === undefined)).toBe(true);
+});
+
+test("the owner sees the last capacity sample and a member never opens the machine gauge", () => {
+  const gauge = { at: NOW, targetPercent: { min: 75, max: 80 }, cpuPercent: 79, memoryPercent: 75, availableBytes: 4 * 1024 ** 3,
+    swapPercent: 5, userPercent: 10, psi: 30, temperatureC: 70, decision: "hold" as const,
+    reason: "In target band", criticalSince: null, limitHold: null };
+  let reads = 0;
+  const local = sources({ capacityGauge: () => { reads++; return gauge; } });
+  expect(legatusScreenRead(() => true, false, local).capacity).toBeNull();
+  expect(reads).toBe(0);
+  expect(legatusScreenRead(() => true, true, local).capacity).toEqual(gauge);
+  expect(reads).toBe(1);
+});
+
+test("Legatus's own recovery alarm rides the owner's read for that very seat, and a member's read carries none", () => {
+  const alarm = {
+    kind: "replacement-failed" as const, role: "legatus" as const, projectName: "", conversationId: `conversation_${LEGATUS}`, seatEpoch: 1,
+    since: "2026-12-05T09:23:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  };
+  const asked: Array<[string, string | null]> = [];
+  const withAlarm = sources({ recoveryAlarm: (project, held) => { asked.push([project, held.conversationId]); return alarm; } });
+  expect(legatusScreenRead(() => true, true, withAlarm).recoveryAlarm).toEqual(alarm);
+  expect(asked).toEqual([[LEGATUS, `conversation_${LEGATUS}`]]);
+  /* A member never sees Legatus's seat, so the alarm's source is not even read for them. */
+  expect("recoveryAlarm" in legatusScreenRead(() => true, false, withAlarm)).toBe(false);
+  expect(asked).toHaveLength(1);
+  /* No seat, no alarm; an unreadable alarm leaves the read answering without one. */
+  expect("recoveryAlarm" in legatusScreenRead(() => true, true, sources({ ...withAlarm, seatFor: () => ({ active: null, pending: null }) }))).toBe(false);
+  expect(legatusScreenRead(() => true, true, sources({ recoveryAlarm: () => { throw new Error("tick state unreadable"); } })).recoveryAlarm).toBeNull();
 });

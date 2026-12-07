@@ -672,6 +672,9 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (log && existsSync(log)) {
           const output = readFileSync(log, "utf8").trimEnd();
           if (output) say(output);
+          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked && output === "privacy publication slot unavailable") {
+            throw new AdmittedGateFailed(75, "pre-push: no verdict from privacy admission");
+          }
         }
         if (outcome.cancelled) {
           if (outcome.leaked) throw new ContainmentFailed(`"${step.name}"`, outcome.leaked, true);
@@ -752,7 +755,10 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
     }
     if (deferred.length) say(`${mode}: passed; left to the hosted job: ${deferred.join(", ")}`);
     return deferred;
-  } finally { budget.close(); }
+  } finally {
+    if (deadline) deadline.cpuWaitMs = (deadline.cpuWaitMs ?? 0) + budget.elapsed();
+    budget.close();
+  }
 }
 
 /** The hook's last line and exit code for what stopped it: a missing verdict
@@ -1139,6 +1145,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
           privacyEnv[name] = copy;
         }
       }
+      // A publisher that reserved machine admission before opening Git holds it
+      // until Git exits. The fresh scan takes its nested lock in private scratch.
+      if (process.env.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED === "1") privacyEnv.LLV_GATE_LOCK_DIR = sandbox;
       const privacy = publicationPrivacyFiles(privacyEnv);
       await runSteps(mode, steps.filter(step => step.name === "privacy"), options);
       assertPublicationInputs("privacy checks", privacy);
@@ -1175,7 +1184,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
           throw new AdmittedGateFailed(1, cloudRefusalLine({ category: "environment", reason }));
         }
         let cloudRefusal: string | undefined;
-        const cloudDeadline = deadline?.at ?? Date.now() + 15 * 60_000;
+        const cloudDeadline = deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000;
         const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
           cappedComparator: workerSteps.some(name => name === "touched tests" || name === "Linux tests"),
           timeoutMs: Math.max(1, cloudDeadline - Date.now()) },

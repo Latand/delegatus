@@ -3348,6 +3348,45 @@ test("a seat's settled deploy is gathered, and one requested past the backlog bo
   expect(ledgerReads).toEqual(["deploy-fresh"]);
 });
 
+test("the requesting seat receives one deploy wake with the separate protected-work decision", async () => {
+  const { gatherSeatTickDeployInput } = await import("./seatTickSources");
+  const { seatTickWakeMessage } = await import("./report");
+  const id = "checkout-seat-work";
+  const revision = "c".repeat(40);
+  const at = new Date(NOW).toISOString();
+  const deadline = NOW + 5 * MINUTE_MS;
+  let now = NOW;
+  const work: import("@/lib/runtime/contracts").DeploymentWorkVerdict = {
+    state: "observing", cutAt: at, deadlineAt: new Date(deadline).toISOString(), settledAt: null, owed: 2, recovered: 1, givenUp: 0,
+    items: [], inventory: `self-update/protected-work/${id}.json`,
+  };
+  const ports = sources({ pipelines: [], seatDeployments: caller => caller === CONVERSATION
+    ? [{ deploymentId: id, project: PROJECT, conversationId: caller, requestedAt: at, revision }] : [],
+    deployment: () => ({ state: "ok", value: { deploymentId: id, phase: "succeeded", terminal: true,
+      protectedWork: work, error: null, revision, updatedAt: at } as import("@/lib/runtime/contracts").ViewerDeploymentStatus }),
+  });
+  ports.now = () => now;
+  const state = withCursor(0, { lastWakeAt: at, seatEpoch: 7 });
+  const check = (current: SeatTickProjectState) => gatherSeatTickDeployInput(PROJECT, current, DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(await check(state)).toBeNull();
+  now = deadline;
+  work.state = "needs_decision";
+  work.settledAt = work.deadlineAt;
+  const input = await check(state);
+  if (!input) throw new Error("Missing settled deployment for the requesting seat");
+  expect(input.settledDeploys).toHaveLength(1);
+  const decision = seatTickDecision(input);
+  if (decision.verdict.kind !== "wake") throw new Error(`Expected deployment wake, received ${decision.verdict.kind}`);
+  const item = decision.verdict.items.find(item => item.kind === "deploy" && item.id === id);
+  expect(item?.deploy).toMatchObject({ deploymentId: id, phase: "succeeded", error: null });
+  const text = seatTickWakeMessage({ project: PROJECT, ...decision.verdict, signals: input.signals, now });
+  expect(text).toContain("2 still owed");
+  expect(text).toContain(`Read deployment_status for ${id}`);
+  const plan = seatTickWakeCommitPlan(decision.verdict, { fingerprint: input.changeFingerprint, eventsThrough: 0, frozenText: text })!;
+  expect(plan.announcedDeploys).toEqual([id]);
+  expect(await check(seatTickWakeCommit(decision.state, plan, now))).toBeNull();
+});
+
 test("a child this seat launched with notices on is marked, one launched by someone else or opted out is not (spawn-completion-notice §6)", async () => {
   const fixture = childRegistry("launcher-notice");
   const launch = (title: string, launcher: { conversationId: string; notify: boolean } | null, transport: "structured" | "tmux" = "structured") => {

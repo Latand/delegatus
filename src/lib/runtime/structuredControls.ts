@@ -279,6 +279,8 @@ export async function dispatchStructuredControl(
     onResumed?: (conversationId: string) => void | Promise<void>;
     hostProcessAlive?: (identity: ProcessIdentity | null) => boolean;
     preflightSource?: typeof import("@/lib/accounts/migration/provider").preflightCodexSource;
+    /** Automatic switches recheck their durable authority before admission. */
+    authorizeReconfigure?: () => void;
     /** A caller with durable custody can reconcile under its own deadline. */
     recoverTransportReceipt?: false;
   } = {},
@@ -304,8 +306,9 @@ export async function dispatchStructuredControl(
      keeps those controls on the structured channel throughout that gap. */
   const structuredKill = request.action === "kill";
   const explicitKill = structuredKill && !request.onlyIfIdle;
-  const snapshot = explicitKill
-    ? registry.livenessConversationSnapshot(selectedConversation.id) : registry.readOnlySnapshot();
+  const snapshot = explicitKill ? registry.livenessConversationSnapshot(selectedConversation.id)
+    : dependencies.authorizeReconfigure ? registry.conversationDeliverySnapshot({ conversationId: selectedConversation.id })
+    : registry.readOnlySnapshot();
   // Use one snapshot for the generation, custody and send cohort.
   const conversation = snapshot.conversations[selectedConversation.id];
   const generation = conversation?.generations.at(-1);
@@ -489,6 +492,10 @@ export async function dispatchStructuredControl(
         return { status: 409, body: { error: "an Antigravity session uses the host's signed-in account; account changes are not supported", code: "unsupported-capability" } };
       }
       const unsettled = await waitingSwitch(client, registry, conversation.id);
+      dependencies.authorizeReconfigure?.();
+      if (dependencies.authorizeReconfigure && unsettled && unsettled.operationId !== operationId) {
+        return { status: 409, body: { error: "an earlier account switch still owns the conversation" } };
+      }
       const waiting = unsettled?.phase === "waiting" ? unsettled : null;
       /* A message already engaged the pick and the conversation is moving: taking it back here would answer
          success while the move carries on. Too late for this route; a claimed switch is cancelled through
@@ -559,6 +566,7 @@ export async function dispatchStructuredControl(
         const assertSource = captureCodexSourceAuthority(registry, conversation.id, generation);
         const intent = JSON.stringify([conversation.reconfigure, conversation.migration]);
         assertSwitchCurrent = () => {
+          dependencies.authorizeReconfigure?.();
           assertSource();
           const current = registry.conversation(conversation.id);
           const owner = registry.conversationDeliverySnapshot({ conversationId: conversation.id }).entries[sessionKeyId({ engine: "codex", sessionId: generation.id })];
@@ -586,7 +594,7 @@ export async function dispatchStructuredControl(
          re-states the account it is already on moves nothing, and the two
          paths answering the same gesture differently is the shape of the
          defect this seam is fixing. */
-      if (reconfiguration.value.accountId !== generation.accountId) {
+      if (reconfiguration.value.accountId !== generation.accountId && !dependencies.authorizeReconfigure) {
         const accountId = reconfiguration.value.accountId;
         attributeSwitch = () => (dependencies.attributeAccountChoice ?? attributeNamedAccountChoice)({
           engine: reconfigurableEngine as "claude" | "codex",
@@ -640,6 +648,7 @@ export async function dispatchStructuredControl(
               conversationId: conversation.id,
               turnId: checkpointControlFacts(entry?.structuredHost).turnId,
             };
+    dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();
     const result = await client.command(command);
     if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")

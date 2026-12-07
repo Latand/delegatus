@@ -8,6 +8,9 @@ import { commitAndAdoptStageBranch } from "./stageBranch";
 import type { PipelineStageAttempt } from "./types";
 import { NOW, fixture } from "./stageAttemptPush.fixture";
 
+const rulesEndpoint = "repos/example/project/rules/branches/main?per_page=100&page=";
+const fullRulesPage = Array.from({ length: 100 }, () => ({ type: "deletion" }));
+
 // A refresh starts from reviewed lane work; the remote merge has no stage receipt.
 async function foreignIntegration(local: boolean) {
   const f = await fixture();
@@ -37,6 +40,7 @@ async function foreignIntegration(local: boolean) {
     statusCheckRollup: Array<Record<string, unknown>> } = { headRefOid: head, baseRefName: "main", state: "OPEN", isDraft: false,
     statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }] };
   let required: unknown = { protected: true, protection: { required_status_checks: { contexts: ["ci"] } } };
+  let rulePages: unknown[] = [[]];
   let checkPages: { nodes: unknown[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } }[] = [
     { nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" }],
       pageInfo: { hasNextPage: false, endCursor: null } },
@@ -59,6 +63,12 @@ async function foreignIntegration(local: boolean) {
         const page = checkPages[index];
         return { code: checksCode, stdout: JSON.stringify(page ?? { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } }) + "\n", stderr: "" };
       }
+      if (args[0] === "api" && args[1]?.startsWith(rulesEndpoint)) {
+        const page = Number(args[1].slice(rulesEndpoint.length));
+        const body = rulePages[page - 1];
+        if (body === undefined) return { code: 1, stdout: "", stderr: "unexpected rules page" };
+        return { code: checksCode, stdout: `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify(body)}`, stderr: "" };
+      }
       return { code: checksCode, stdout: JSON.stringify(args[0] === "api" ? required : checks), stderr: "" };
     }
     if (command === "git" && args[0] === "ls-remote" && args[2] === "https://github.com/example/project.git") {
@@ -70,6 +80,7 @@ async function foreignIntegration(local: boolean) {
     return realExec(command, args, cwd, env, options);
   };
   return { ...f, head, reviewed, checks, exec, commands,
+    setRulePages(pages: unknown[]) { rulePages = pages; },
     setRequired(value: unknown) { required = value; },
     setCheckRuns(value: unknown[]) { checkPages = [{ nodes: value, pageInfo: { hasNextPage: false, endCursor: null } }]; },
     setCheckPages(value: typeof checkPages) { checkPages = value; }, setChecksCode(code: number) { checksCode = code; } };
@@ -102,6 +113,7 @@ test.each([false, true])("published clean main integration is adopted without cr
             && args[2] === "https://github.com/example/project.git") {
             return realExec(command, [args[0], args[1], pipeline.delivery.target.remote, ...args.slice(3)], cwd, env, options);
           }
+          if (command === "gh" && args[1]?.includes("/rules/branches/")) return { code: 0, stdout: "HTTP/2.0 200 OK\\n\\r\\n[]", stderr: "" };
           if (command === "gh") return { code: 0, stdout: JSON.stringify(args[0] === "api"
             ? args.includes("graphql") ? { nodes: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" }], pageInfo: { hasNextPage: false, endCursor: null } }
               : { protected: true, protection: { required_status_checks: { contexts: ["ci"] } } } : checks), stderr: "" };
@@ -170,6 +182,120 @@ test.each(["pending", "red", "empty", "malformed rollup", "stale head", "wrong b
       f.setChecksCode(0);
       expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toEqual({ ok: true, sha: f.head });
     }
+  } finally { await f.close(); }
+});
+
+test("a ruleset-only branch waits for the required app's check before adopting the integration", async () => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRequired({ protected: true, protection: {} });
+    f.setRulePages([fullRulesPage, [{ type: "required_status_checks",
+      parameters: { required_status_checks: [{ context: "ruleset-ci", integration_id: 123 }] } }]]);
+    const settle = () => settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW);
+    expect(await settle()).toMatchObject({ ok: false, deferred: true, error: "the published integration is waiting for green checks" });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    const run = { __typename: "CheckRun", name: "ruleset-ci", status: "COMPLETED", conclusion: "SUCCESS",
+      startedAt: "2026-10-16T10:01:00Z" };
+    f.setCheckRuns([{ ...run, checkSuite: { app: { databaseId: 456 } } }]);
+    expect(await settle()).toMatchObject({ ok: false, deferred: true });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    f.setCheckRuns([{ ...run, checkSuite: { app: { databaseId: 123 } } }]);
+    expect(await settle()).toEqual({ ok: true, sha: f.head });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.head);
+  } finally { await f.close(); }
+});
+
+test("classic and ruleset requirements must both pass on the integration head", async () => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRulePages([[{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "ruleset-ci" }] } }]]);
+    const settle = () => settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW);
+    const green = (context: string) => ({ __typename: "StatusContext", context, state: "SUCCESS", createdAt: "2026-10-16T10:01:00Z" });
+    for (const context of ["ci", "ruleset-ci"]) {
+      f.setCheckRuns([green(context)]);
+      expect(await settle()).toMatchObject({ ok: false, deferred: true });
+      expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    }
+    f.setCheckRuns([green("ci"), green("ruleset-ci")]);
+    expect(await settle()).toEqual({ ok: true, sha: f.head });
+  } finally { await f.close(); }
+});
+
+test.each(["branches/main", "rules/branches/main?per_page=100&page=1"])("a failed read of %s defers integration adoption", async endpoint => {
+  const f = await foreignIntegration(false);
+  try {
+    const exec: typeof realExec = (command, args, ...rest) =>
+      command === "gh" && args[0] === "api" && args[1] === `repos/example/project/${endpoint}`
+        ? { code: 1, stdout: "", stderr: "unavailable" }
+        : f.exec(command, args, ...rest);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject({ ok: false, deferred: true });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toEqual({ ok: true, sha: f.head });
+  } finally { await f.close(); }
+});
+
+test("a full first rules page needs an empty second page to finish the read", async () => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRulePages([fullRulesPage, []]);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toEqual({ ok: true, sha: f.head });
+    expect(f.commands.filter(args => args[2]?.startsWith(rulesEndpoint))).toEqual([
+      ["gh", "api", `${rulesEndpoint}1`, "--include"],
+      ["gh", "api", `${rulesEndpoint}2`, "--include"],
+    ]);
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.head);
+  } finally { await f.close(); }
+});
+
+test.each<[string, number, string]>([
+  ["request failure", 1, "HTTP/2.0 200 OK\r\n\r\n[]"],
+  ["non-200 status", 0, "HTTP/2.0 206 Partial Content\r\n\r\n[]"],
+  ["invalid JSON", 0, "HTTP/2.0 200 OK\r\n\r\n["],
+  ["non-array body", 0, "HTTP/2.0 200 OK\r\n\r\n{}"],
+  ["oversized page", 0, `HTTP/2.0 200 OK\r\n\r\n${JSON.stringify([...fullRulesPage, { type: "deletion" }])}`],
+])("a second rules page with %s leaves the required checks unknown", async (_reason, code, stdout) => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRulePages([fullRulesPage, []]);
+    let secondPageReads = 0;
+    const exec: typeof realExec = (command, args, ...rest) => {
+      if (command === "gh" && args[1] === `${rulesEndpoint}2`) {
+        secondPageReads++;
+        return { code, stdout, stderr: "" };
+      }
+      return f.exec(command, args, ...rest);
+    };
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, exec, NOW)).toMatchObject({
+      ok: false, deferred: true, error: "the published integration's required checks are unavailable",
+    });
+    expect(secondPageReads).toBe(1);
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+  } finally { await f.close(); }
+});
+
+test("twenty full rules pages leave adoption pending at the page cap", async () => {
+  const f = await foreignIntegration(false);
+  try {
+    const pages = Array.from({ length: 20 }, () => fullRulesPage);
+    f.setRulePages([...pages, []]);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toMatchObject({
+      ok: false, deferred: true, error: "the published integration's required checks are unavailable",
+    });
+    expect(f.commands.filter(args => args[2]?.startsWith(rulesEndpoint)).map(args => args[2]))
+      .toEqual(pages.map((_, index) => `${rulesEndpoint}${index + 1}`));
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
+  } finally { await f.close(); }
+});
+
+test.each(["", " \t "])("a blank ruleset type (%j) keeps the reviewed head in place", async type => {
+  const f = await foreignIntegration(false);
+  try {
+    f.setRequired({ protected: true, protection: {} });
+    f.setRulePages([[{ type, parameters: { required_status_checks: [{ context: "ruleset-ci" }] } }]]);
+    expect(await settleStageAttemptPush(f.pipeline, f.attempt, f.exec, NOW)).toMatchObject({
+      ok: false, deferred: true, error: "the published integration's required checks are unavailable",
+    });
+    expect(await f.own("rev-parse", "HEAD")).toBe(f.reviewed);
   } finally { await f.close(); }
 });
 

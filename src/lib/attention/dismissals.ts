@@ -246,7 +246,11 @@ const prototypeIndex = dismissalsStore.existingIndex(file => {
 
 /** Decisions look up prototype keys, including aliases contributed by other subjects. */
 export function readExistingPrototypeDismissals(filePath = attentionDismissalsFile()): Map<string, AttentionDismissalV1> {
-  return prototypeIndex(filePath);
+  return prototypeIndex.snapshot(filePath);
+}
+
+export function existingPrototypeDismissal(reviewId: string, filePath = attentionDismissalsFile()) {
+  return prototypeIndex.get(filePath, `prototype:${reviewId}`);
 }
 
 /** Each conversation's dismissal, by durable id and by transcript path, for

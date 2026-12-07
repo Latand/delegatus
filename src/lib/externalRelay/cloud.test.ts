@@ -389,6 +389,51 @@ test.each(["structured reply", "confirmed failure", "narration only", "standalon
   } finally { select.mockRestore(); repository.close(); await server.close(); }
 });
 
+const cloudSecret = ["fixture", "cloud", "owner", "value"].join("-"), cloudPin = ["4815", "1623"].join("");
+test.each([
+  ["truncated", `{"password":"${cloudSecret}`],
+  ["prose quote", `error: "request failed {"password":"${cloudSecret}"}`],
+  ["digit-only", `error: "request failed {"password":"${cloudPin}"}`],
+  ["nested truncated", JSON.stringify({ detail: `{"password":"${cloudSecret}` })],
+  ["button label", "buttons"],
+] as const)("owner Cloud reply with a credential the scrub cannot prove gone posts no answer (%s)", async (name, text) => {
+  const completions: unknown[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: "ok" } };
+  });
+  const slug = name.replaceAll(" ", "_").replaceAll("-", "_");
+  const relay: PairedRelay = { id: `owner_cloud_withheld_${slug}`, origin: server.origin, api_base: server.origin + "/v1", name: "Relay", description: "Relay", credential: "fixture",
+    owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: new Date().toISOString(), paused: false,
+    limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
+    targets: [{ id: "target_1", name: "Target", answered_by: "install", fallback: "service", enabled: true, ownerTier: true, engine: "codex-cloud", model: "gpt-6.1-sol", effort: null,
+      project: "repository", cloudEnvironmentId: "repo-env", concurrency: 1, hardCapMinutes: 1 }] };
+  const repository = seedRepository(); relay.targets[0]!.project = repository.project;
+  updateRelayStore(store => ({ ...store, relays: [relay] }));
+  const select = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { ...process.env },
+  } });
+  const raw = { ...contextRequest, request_id: `owner_cloud_withheld_${slug}`, chat: { key: `owner_cloud_withheld_chat_${slug}` },
+    input: { ...contextRequest.input, tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
+  const reply = text === "buttons"
+    ? { action: "reply", text: "See the link.", reply_to: "m1", buttons: [[{ text: `error: "request failed {"password":"${cloudSecret}`, url: "https://example.com/" }]] }
+    : { action: "reply", text, reply_to: "m1" };
+  let localCalls = 0;
+  try {
+    const result = await runClaimedRequest(relay, raw, undefined, { leaseWorker: false,
+      cloudTransport: async () => JSON.stringify(reply),
+      ownerPorts: { launch: async () => { localCalls++; return { status: 202, body: {} }; }, observe: async () => ({ state: "ended", finalText: relayReply("Local owner answer") }), stop: async () => {}, pollMs: 1 },
+    });
+    // The undecodable reply ends the run with the service failure notice only.
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Please try again." } });
+    expect(localCalls).toBe(0);
+    for (const value of [result, completions]) {
+      expect(JSON.stringify(value)).not.toContain(cloudSecret.slice(0, 12));
+      expect(JSON.stringify(value)).not.toContain(cloudPin);
+    }
+  } finally { select.mockRestore(); repository.close(); await server.close(); }
+});
+
 test("owner Cloud execution completes after heartbeat lease loss and delivers once", async () => {
   let lost!: () => void;
   const leaseLost = new Promise<void>(resolve => { lost = resolve; });
