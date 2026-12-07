@@ -59,7 +59,7 @@ const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { appendSeatTickRecord } = await import("@/lib/monitor/journalStore");
 const { readSeatTickSettings, readSeatTickSettingsFile, writeSeatTickSettings, SEAT_TICK_PROMPT_LIMIT, SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES } = await import("@/lib/monitor/seatTickSettings");
-const { readStateCollectionRevision } = await import("@/lib/state/sqliteStateStore");
+const { readStateCollectionRevision, readStateCollectionRows } = await import("@/lib/state/sqliteStateStore");
 const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
 const { emptySeatTickState } = await import("@/lib/monitor/types");
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -187,6 +187,44 @@ test("episode-linked Turbo requires explicit selection to replace a running fixe
   expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { enabled: false, endReason: "turned-off" } });
 });
 
+test("a combined autonomy stop and fixed Turbo edit keeps the running Turbo episode", async () => {
+  const start = "2026-10-23T10:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+  const edit = { project: PROJECT, autonomy: { enabled: false }, turbo: { hours: 1 } };
+  expect((await put(edit, { host: browser.host, "content-type": "application/json" })).status).toBe(403);
+  expect(readSeatTickSettings(PROJECT)).toMatchObject({ autonomy: { enabled: true }, turbo: { until: "2026-10-23T18:00:00.000Z" } });
+  expect((await put(edit)).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved).toMatchObject({ autonomy: { enabled: false }, turbo: { enabled: true, startedAt: start, until: "2026-10-23T12:00:00.000Z" } });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  expect(saved.turboHistory).toBeUndefined();
+});
+
+test.each(["expired", "turned-off"])("standalone Turbo starts fresh after linked Turbo %s", async reason => {
+  const start = "2026-10-23T10:00:00.000Z";
+  const restart = "2026-10-23T18:00:00.000Z";
+  setSystemTime(new Date(start));
+  expect((await put({ project: PROJECT, autonomy: { enabled: true }, turbo: { enabled: true } })).status).toBe(200);
+  if (reason === "turned-off") {
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    expect((await put({ project: PROJECT, autonomy: { enabled: false } })).status).toBe(200);
+  }
+  setSystemTime(new Date(restart));
+  expect((await put({ project: PROJECT, turbo: { enabled: true } })).status).toBe(200);
+  expect((await put({ project: PROJECT, reason: "Update the wake instructions" })).status).toBe(200);
+  const saved = readSeatTickSettings(PROJECT);
+  expect(saved.turboHistory).toMatchObject([{ startedAt: start, endReason: reason }]);
+  expect(saved.turbo).toMatchObject({ enabled: true, startedAt: restart, until: "2026-10-23T20:00:00.000Z" });
+  expect(saved.turbo?.autonomyEpisode).toBeUndefined();
+  const summary = async () => (await get(`?project=${PROJECT}&view=summary`)).json();
+  setSystemTime(new Date("2026-10-23T19:59:59.999Z"));
+  expect((await summary()).switchState.turbo.active).toBe(true);
+  setSystemTime(new Date("2026-10-23T20:00:00.000Z"));
+  expect((await summary()).switchState.turbo.active).toBe(false);
+});
+
 test.each([{ change: { enabled: false }, active: false }, { change: { credits: false }, active: true }])("Turbo revocation ignores unreadable account bindings: %j", async ({ change, active }) => {
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "turbo-revocation-"));
@@ -237,6 +275,15 @@ test("Turbo operator confirmation stores a separate finite paid approval and off
     expect((await bound.json()).turbo).toMatchObject({ active: true, episode: {
       until: "2026-10-23T18:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
     } });
+    // Rollback readers use the stored approval flag with the top-level deadline.
+    expect(readStateCollectionRows(path.join(path.dirname(settingsFile), "state.sqlite"), "seat_tick_settings"))
+      .toMatchObject([{ value: { turbo: { until: "2026-10-23T18:00:00.000Z", credits: { approved: false } } } }]);
+    const { turboCreditExempt } = await import("@/lib/monitor/turbo");
+    const { readTurboSettings } = await import("@/lib/monitor/seatTickSettings");
+    const capped = readTurboSettings(PROJECT).turbo;
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(true);
+    expect(turboCreditExempt(capped, "other", Date.parse("2026-10-23T11:59:59.999Z"))).toBe(false);
+    expect(turboCreditExempt(capped, "default", Date.parse("2026-10-23T12:00:00.000Z"))).toBe(false);
     setSystemTime(new Date("2026-10-23T12:00:00.000Z"));
     const summary = await (await get(`?project=${PROJECT}&view=summary`)).json();
     expect(summary.switchState.turbo).toMatchObject({ active: true, paid: false });

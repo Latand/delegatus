@@ -200,7 +200,7 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
   let until = previous?.enabled ? previous.until : defaultUntil;
   const timed = Object.hasOwn(raw, "hours");
   const bind = raw.hours === "episode" || (!timed && starting && autonomyActive(autonomy, now));
-  let autonomyEpisode = previous?.autonomyEpisode;
+  let autonomyEpisode = starting ? undefined : previous?.autonomyEpisode;
   if (bind) {
     if (!operatorMayBind(actor) || !operatorMayBind(context.instructionActor ?? actor)) throw new Error("only the operator may bind Turbo to an autonomy episode");
     if (!enabled || !autonomy || !autonomyActive(autonomy, now)) throw new Error("turbo.hours 'episode' requires enabled Turbo and active full autonomy");

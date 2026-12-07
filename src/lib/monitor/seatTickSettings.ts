@@ -311,7 +311,7 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
   if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
   const raw = value as Record<string, unknown>;
   const turbo = normalizeTurbo(raw.turbo, project);
-  return withInstructionLines({
+  return withInstructionLines(mapTurboEpisodes({
     project,
     ...(Array.isArray(raw.legatusScheduleHistory) ? { legatusScheduleHistory: raw.legatusScheduleHistory.slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT).flatMap(entry => {
       const by = normalizeActor(entry?.by);
@@ -341,7 +341,7 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
     updatedAt: isoOrNull(raw.updatedAt),
     setBy: normalizeActor(raw.setBy),
     ...(Array.isArray(raw.instructionLines) ? { instructionLines: raw.instructionLines as SeatTickInstructionLine[] } : {}),
-  });
+  }, decodeTurboCreditApproval));
 }
 
 function withInstructionLines(settings: SeatTickSettings): SeatTickSettings {
@@ -423,10 +423,32 @@ function readLegacySettingsFile(filePath: string): SeatTickSettingsFile {
 
 const projectKey = (project: string) => `p:${project}`;
 
+type StoredTurboSetting = TurboSetting & { credits: { cappedApprovalUpdatedAt?: string } };
+
+/** Rollback readers use only credits.approved and the episode deadline. */
+function encodeTurboCreditApproval(turbo: TurboSetting): StoredTurboSetting {
+  if (!turbo.credits.approved || !turbo.credits.until) return turbo;
+  return { ...turbo, credits: { ...turbo.credits, approved: false, cappedApprovalUpdatedAt: turbo.updatedAt } };
+}
+
+function decodeTurboCreditApproval(turbo: StoredTurboSetting): TurboSetting {
+  if (!turbo.credits || !Object.hasOwn(turbo.credits, "cappedApprovalUpdatedAt")) return turbo;
+  const { cappedApprovalUpdatedAt, ...credits } = turbo.credits;
+  // A rollback edit can retain the marker when it withdraws approval or changes hours.
+  const approved = turbo.enabled && cappedApprovalUpdatedAt === turbo.updatedAt
+    && credits.withdrawnAt === null && !!isoOrNull(credits.until);
+  return { ...turbo, credits: { ...credits, approved } };
+}
+
+function mapTurboEpisodes(row: SeatTickSettings, convert: (turbo: TurboSetting) => TurboSetting): SeatTickSettings {
+  if (!row.turbo && !row.turboHistory?.length) return row;
+  return { ...row, ...(row.turbo ? { turbo: convert(row.turbo) } : {}),
+    ...(row.turboHistory?.length ? { turboHistory: row.turboHistory.map(convert) } : {}) };
+}
+
 /**
  * The settings in `state.sqlite` (#1870 slice 5): one `p:<project>` row per
- * configured project. `seat_tick_settings` answers a revision derived from the
- * row itself, so the row is stored exactly as it was normalized from the file.
+ * configured project. File and SQLite reads project the same settings revision.
  */
 // Account selection can reach this module while the state-store graph loads.
 // Construct only on first access, after that graph has finished initializing.
@@ -437,15 +459,16 @@ function settingsStore(): LegacyDocumentStore<SeatTickSettingsFile> {
     migrationId: "seat-tick-settings-json-v1",
     busyMessage: "seat tick settings are busy",
     parse: parseSettingsBody,
-    toRows: (file) => Object.entries(file.projects).map(([project, row]) => ({ key: projectKey(project), value: row })),
+    toRows: (file) => Object.entries(file.projects).map(([project, row]) => ({ key: projectKey(project), value: mapTurboEpisodes(row, encodeTurboCreditApproval) })),
     fromRows: (rows) => ({
       version: SEAT_TICK_SETTINGS_SCHEMA_VERSION,
       projects: Object.fromEntries(rows.map((row) => {
         const settings = row.value as SeatTickSettings;
-        return [settings.project, settings] as const;
+        return [settings.project, mapTurboEpisodes(settings, decodeTurboCreditApproval)] as const;
       })),
     }),
-    toFile: (file) => ({ ...file, projects: Object.fromEntries(Object.entries(file.projects).map(([project, row]) => [project, withInstructionLines(row)])) }),
+    toFile: (file) => ({ ...file, projects: Object.fromEntries(Object.entries(file.projects)
+      .map(([project, row]) => [project, withInstructionLines(mapTurboEpisodes(row, encodeTurboCreditApproval))])) }),
     readLegacy: readLegacySettingsFile,
     error: (message, cause) => new Error(message, { cause }),
   });
@@ -480,7 +503,7 @@ function withValidatedMaintenanceWindow(settings: SeatTickSettings): SeatTickSet
 
 export function readSeatTickSettings(project: string, filePath = seatTickSettingsPath()): SeatTickSettings {
   const row = settingsStore().readRow(filePath, projectKey(project))?.value as SeatTickSettings | undefined;
-  return withInstructionLines(withValidatedMaintenanceWindow(row ?? defaultSeatTickSettings(project)));
+  return withInstructionLines(withValidatedMaintenanceWindow(row ? mapTurboEpisodes(row, decodeTurboCreditApproval) : defaultSeatTickSettings(project)));
 }
 
 export function readSeatTickSettingsFile(filePath = seatTickSettingsPath()): Record<string, SeatTickSettings> {
@@ -845,7 +868,8 @@ export function applySeatTickSettingsChange(
     try { release = changeRelease(release, change.release!, context, current.project); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : "invalid release change" }; }
   }
-  let autonomy = endedAutonomy(current.autonomy, Date.parse(context.at));
+  const previousAutonomy = endedAutonomy(current.autonomy, Date.parse(context.at));
+  let autonomy = previousAutonomy;
   const autonomyContext = autonomy?.proactive?.enabled || change.autonomy?.proactive !== undefined
     ? { ...context, actor: context.instructionActor ?? context.actor } : context;
   const autonomyHistory = [...(current.autonomyHistory ?? [])];
@@ -860,22 +884,23 @@ export function applySeatTickSettingsChange(
     try { autonomy = changeAutonomy(autonomy, { enabled: false, why: change.reason ?? current.reason ?? "Wakes turned off" }, autonomyContext, current.project, false); }
     catch (error) { return { ok: false, error: (error as Error).message }; }
   }
+  const turboChange = change.turbo;
+  const fixedDuration = turboChange && Object.hasOwn(turboChange, "hours") && turboChange.hours !== "episode";
   let turbo: TurboSetting | null;
-  try {
-    turbo = syncTurboAutonomy(endedTurbo(current.turbo, Date.parse(context.at)), autonomy,
-      current.project, context.at, context.instructionActor ?? context.actor);
-  } catch (error) { return { ok: false, error: (error as Error).message }; }
   const turboHistory = [...(current.turboHistory ?? [])];
-  if (Object.hasOwn(change, "turbo")) {
-    try {
-      const next = changeTurbo(turbo, change.turbo!, context, current.project, autonomy);
+  try {
+    // An explicit duration detaches the running Turbo before a simultaneous autonomy edit takes effect.
+    turbo = syncTurboAutonomy(endedTurbo(current.turbo, Date.parse(context.at)), fixedDuration ? previousAutonomy : autonomy,
+      current.project, context.at, context.instructionActor ?? context.actor);
+    if (Object.hasOwn(change, "turbo")) {
+      const next = changeTurbo(turbo, turboChange!, context, current.project, autonomy);
       if (turbo && next?.startedAt !== turbo.startedAt) turboHistory.push(turbo);
       if (turboHistory.slice(0, -TURBO_HISTORY_LIMIT).some(episode => episode.switches.some(row => ["applying", "switched", "armed", "reverting"].includes(row.state) || row.state === "failed" && row.startedAt))) {
         return { ok: false, error: "a previous Turbo run is still returning conversations; wait for it before starting another run" };
       }
       turbo = next;
-    } catch (error) { return { ok: false, error: (error as Error).message }; }
-  }
+    }
+  } catch (error) { return { ok: false, error: (error as Error).message }; }
   if (change.autonomyDecision !== undefined) {
     const d = change.autonomyDecision;
     if (context.actor.kind !== "manager" || context.actor.project !== current.project) return { ok: false, error: "only this project's seat records autonomous decisions" };
@@ -1016,21 +1041,23 @@ export function updateTurboEpisode(project: string, startedAt: string, update: (
     if (!held) return null;
     const current = held.value as SeatTickSettings;
     if (current.turbo?.startedAt === startedAt) {
-      const turbo = update(current.turbo);
-      tx.put({ key, value: { ...current, turbo } });
+      const turbo = update(decodeTurboCreditApproval(current.turbo));
+      tx.put({ key, value: { ...current, turbo: encodeTurboCreditApproval(turbo) } });
       return turbo;
     }
     const index = current.turboHistory?.findIndex(episode => episode.startedAt === startedAt) ?? -1;
     if (index < 0) return null;
     const turboHistory = [...current.turboHistory!];
-    turboHistory[index] = update(turboHistory[index]!);
+    const turbo = update(decodeTurboCreditApproval(turboHistory[index]!));
+    turboHistory[index] = encodeTurboCreditApproval(turbo);
     tx.put({ key, value: { ...current, turboHistory } });
-    return turboHistory[index]!;
+    return turbo;
   });
 }
 
 /** The sweep and credit guard read just their project's row on recurring passes. */
 export function readTurboSettings(project: string, filePath = seatTickSettingsPath()): Pick<SeatTickSettings, "turbo" | "turboHistory"> {
   const row = settingsStore().readRow(filePath, projectKey(project))?.value as SeatTickSettings | undefined;
-  return { turbo: row?.turbo, turboHistory: row?.turboHistory };
+  const decoded = row && mapTurboEpisodes(row, decodeTurboCreditApproval);
+  return { turbo: decoded?.turbo, turboHistory: decoded?.turboHistory };
 }
