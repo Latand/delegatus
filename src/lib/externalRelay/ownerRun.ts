@@ -28,7 +28,7 @@ import { resolveConversationAlias, type AgentRegistry, type RegistryFile } from 
 import { captureProcessIdentity, processIdentityMayOwn } from "@/lib/processIdentity";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { spawnNoticeFinalMessage, transcriptErrorFromRecords } from "@/lib/spawnNotice/production";
-import { scrubOwnerOutput } from "./ownerOutput";
+import { assertOwnerAnswerSafe, scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
 import { ownerHandoffEvidence, ownerRelayAuthorized } from "./ownerAuthority";
 import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from "./ownerProjectQuestion";
@@ -387,7 +387,13 @@ export function ownerInitialCursor(request: ExternalRelayRequest, owner: OwnerIn
 export function ownerAnswer(text: string | null, request: ExternalRelayRequest, owner: OwnerInstruction, credentials: readonly string[] = [], handoffControl = false,
   parts: OwnerAnswerParts | null = sealOwnerAnswer(request.request_id) ?? null): ExternalRelayDecision | null {
   const original = parts?.mentions?.length ? text ?? "" : text?.trim() ?? "";
-  const scrub = (value: string) => scrubOwnerOutput(value, credentials);
+  // Every scrub on this path also refuses a credential it cannot prove gone:
+  // the answer is posted to the group, so the run fails with no answer.
+  const scrub = (value: string) => {
+    const clean = scrubOwnerOutput(value, credentials);
+    assertOwnerAnswerSafe(value, clean);
+    return clean;
+  };
   const scrubbed = scrub(original);
   const caps = answerCapabilities(request, "");
   const singleLine = request.delivery === "guest";

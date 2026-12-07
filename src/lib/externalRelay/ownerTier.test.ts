@@ -9,6 +9,7 @@ import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { relayReply, contextRequest } from "./request.fixture";
+import { OwnerAnswerWithheld } from "./ownerOutput";
 import { ownerTierFor } from "./profile";
 import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
 import { reserveRun, readRunLedger, externalRelayFile, dropRun, updateRelayStore, type PairedRelay } from "./store";
@@ -122,12 +123,37 @@ test("owner final answers scrub quoted credential fields and encoded JSON", () =
 
 test("owner final answers refuse truncated JSON credentials", async () => {
   const secret = ["fixture", "host", "credential", "value"].join("-");
-  for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`,
-    JSON.stringify({ detail: `{"password":"${secret}` })]) {
-    expect(() => ownerAnswer(text, request(), instruction())).toThrow();
+  const truncated = [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`, JSON.stringify({ detail: `{"password":"${secret}` }),
+    JSON.stringify(JSON.stringify({ detail: `{"password":"${secret}` })), `{'password': '${secret}`, JSON.stringify({ detail: '{"password":' })];
+  // A quotation opened in prose before the JSON makes the scrubber read the
+  // credential key as prose, so the value is left readable unless refused.
+  const proseQuote = [`error: "request failed {"password":"${secret}`, `He said "hi. {"password":"${secret}"}`,
+    JSON.stringify({ detail: `error: "request failed {"password":"${secret}` }), JSON.stringify({ detail: `He said "hi. {"password":"${secret}"}` })];
+  for (const text of [...truncated, ...proseQuote]) {
+    // Group replies, private guest replies and a short answer.max_chars all
+    // refuse: the limit cuts only after the scrub and must not hide the value.
+    for (const shape of ["group", "private", "max_chars"] as const) {
+      const r = request();
+      if (shape === "private") (r as unknown as { delivery: string }).delivery = "guest";
+      if (shape === "max_chars") r.answer.max_chars = 20;
+      expect(() => ownerAnswer(text, r, instruction())).toThrow(OwnerAnswerWithheld);
+    }
     const run = start({ launch, observe: async () => ({ state: "ended", finalText: relayReply(text) }),
       stop: async () => {}, pollMs: 1 });
-    expect(await run.done).toMatchObject({ status: "failed", answer: null });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "failed", answer: null });
+    expect(JSON.stringify(result)).not.toContain(secret.slice(0, 12));
+  }
+});
+
+test("owner final answers cut by max_chars after the scrub keep no credential part", () => {
+  const secret = ["fixture", "host", "credential", "value"].join("-");
+  const text = JSON.stringify({ password: secret, status: "Done" });
+  for (const limit of [12, 14, 16, 20, 32000]) {
+    const r = request(); r.answer.max_chars = limit;
+    const answer = ownerAnswer(text, r, instruction())!.text;
+    expect(answer).not.toContain(secret.slice(0, 4));
+    if (limit === 32000) expect(JSON.parse(answer)).toEqual({ password: "[redacted]", status: "Done" });
   }
 });
 
