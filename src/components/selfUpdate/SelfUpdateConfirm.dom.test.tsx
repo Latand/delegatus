@@ -152,6 +152,7 @@ afterEach(() => {
   root = null;
   host = null;
   publishBlockerNames({ projects: {}, conversations: {} });
+  dom.window.localStorage.removeItem("delegatus.self-update.intent.v1");
   setLocale("en");
 });
 
@@ -340,6 +341,20 @@ describe("a failed managed update", () => {
     await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); });
     expect(posts.map((post) => post.path)).toEqual(["/api/self-update/update"]);
     expect(Object.keys(posts[0]!.body as object)).toEqual(["key"]);
+  });
+
+  test("an uncertain Update keeps its browser intent across a dialog restart", async () => {
+    const first = await open(async () => { throw new TypeError("connection lost after admission"); });
+    await press("update");
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); await wait(5); });
+    const firstKey = (first.posts[0]!.body as { key: string }).key;
+    act(() => { root!.unmount(); }); root = null; host?.remove(); host = null;
+
+    const second = await open(() => json(202, failed()));
+    await press("update");
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); await wait(5); });
+    expect((second.posts[0]!.body as { key: string }).key).toBe(firstKey);
+    expect(dom.window.localStorage.getItem("delegatus.self-update.intent.v1")).toBeNull();
   });
 
   for (const [name, status, live] of [["starts", 202, false], ["opens the live one", 200, true]] as const) {

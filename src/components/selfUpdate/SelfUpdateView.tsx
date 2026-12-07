@@ -465,6 +465,18 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
       </section>
     );
   }
+  if (managed && update.state === "failed" && update.retryReason === "artifact-evidence") {
+    const selectionReady = s.managedUpdate?.state === "ready";
+    return (
+      <section data-section="update" data-update="measuring" className={`${CARD} ${EDGE.accent}`}>
+        {heading(t("selfUpdate.update.to", { target }))}
+        <p className="m-0 text-ui text-secondary">{t("selfUpdate.status.measuring", { time: clock(s.check.at) })}</p>
+        {selectionReady ? <div className="flex justify-end">
+          <Button action="update" tone="primary" label={t("selfUpdate.update.button")} onClick={actions.update} disabled={state.pending.has("update")} />
+        </div> : null}
+      </section>
+    );
+  }
   const failed = update.steps.find((step) => step.state === "failed") ?? update.steps[0]!;
   const remoteMoved = !managed && failed.failure?.kind === "remote-moved";
   const failedName = stepName(failed.name, t);

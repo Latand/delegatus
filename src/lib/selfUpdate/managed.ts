@@ -202,6 +202,7 @@ export function managedUpdateState(record: ManagedRecord, now: number): UpdateSt
     targetShort: record.targetShort,
     targetVersion: record.targetVersion,
     trigger: record.trigger,
+    retryReason: record.retryReason ?? null,
     deploymentId: record.deploymentId,
     rolledBack: record.phase === "rolled-back",
     ...(record.phase === "rolling-back" ? { rollback: "running" as const } : record.phase === "rolled-back" ? { rollback: "done" as const } : {}),

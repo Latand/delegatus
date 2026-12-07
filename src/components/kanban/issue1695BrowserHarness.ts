@@ -6057,6 +6057,7 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
     { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
       managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), nextAt: "2026-12-07T10:20:00.000Z" } } },
     { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
       managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
     { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
       serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },

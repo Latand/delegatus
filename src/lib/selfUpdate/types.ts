@@ -119,6 +119,8 @@ export interface UpdateState {
   finishedAt: string | null;
   /** Who initiated this checkout build. Older records default to operator. */
   trigger?: "operator" | "seat" | "auto" | null;
+  /** Managed host refusal cause used to keep a measurement-only failure neutral. */
+  retryReason?: "artifact-evidence" | "candidate-rehearsal" | null;
 }
 
 export type ProcessStateName = "stopped" | "stopping" | "starting" | "healthy" | "failed";

@@ -1159,6 +1159,15 @@ describe("managed install: the newest verified revision", () => {
     expect(text(section(el, "update")!.querySelector("[data-selection='measuring']"))).toBe(words.en.measuring);
   });
 
+  test.each(["en", "uk"] as const)("an artifact measurement refusal stays neutral in %s", locale => {
+    setLocale(locale);
+    const el = render(compared({ managedUpdate: selection(), update: { ...failedUpdate("measurement still running"), retryReason: "artifact-evidence" } }));
+    expect(section(el, "update")?.getAttribute("data-update")).toBe("measuring");
+    expect(section(el, "update")?.querySelector("[data-outcome='failed']")).toBeNull();
+    expect(button(el, "update-agent")).toBeNull();
+    expect(text(section(el, "update"))).toContain(locale === "en" ? "being checked" : "перевіряється");
+  });
+
   test("a checkout failure keeps its retry and gains the agent button; no failure has none", () => {
     const failed = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: NEW, targetShort: NEW.slice(0, 7), attemptId: "attempt-1", steps: steps(["done", "done", "done", "failed"]) };
     let el = render(snapshot({ ...available(), update: failed, updateAgent: { updateId: "attempt-1", live: false } }));

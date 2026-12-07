@@ -31,6 +31,25 @@ function newKey(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const UPDATE_INTENT_KEY = "delegatus.self-update.intent.v1";
+
+function savedUpdateKey(): string {
+  try {
+    const saved = localStorage.getItem(UPDATE_INTENT_KEY);
+    if (saved && /^[A-Za-z0-9-]{1,64}$/.test(saved)) return saved;
+    const key = newKey();
+    localStorage.setItem(UPDATE_INTENT_KEY, key);
+    return key;
+  } catch {
+    return newKey();
+  }
+}
+
+function clearUpdateKey(key: string): void {
+  try { if (localStorage.getItem(UPDATE_INTENT_KEY) === key) localStorage.removeItem(UPDATE_INTENT_KEY); }
+  catch { /* Storage may be unavailable in a restricted browser context. */ }
+}
+
 function useClock(serverTime?: string): number {
   const [now, setNow] = useState(() => Date.now());
   const [calibration, setCalibration] = useState({ serverTime, offset: 0 });
@@ -109,6 +128,10 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const payload = await response.json().catch(() => null) as ActionResponse | null;
+      if (path === "/api/self-update/update" && body && typeof body === "object" && "key" in body
+        && typeof body.key === "string" && (response.ok || payload?.code === "no-verified-update" || payload?.code === "busy-update")) {
+        clearUpdateKey(body.key);
+      }
       const latest = payload?.snapshot ?? payload;
       const measuringOnly = key === "update" && payload?.code === "no-verified-update"
         && latest?.managedUpdate?.state === "measuring";
@@ -162,7 +185,10 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
       if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
     });
     if (action === "install-action") void act("install-action", "/api/self-update/action");
-    else if (action === "update") void act("update", "/api/self-update/update", { key: newKey() });
+    else if (action === "update") {
+      const key = savedUpdateKey();
+      void act("update", "/api/self-update/update", { key });
+    }
     else if (action === "retry") void act("update", "/api/self-update/update", { key: newKey(), retry: true });
   };
 

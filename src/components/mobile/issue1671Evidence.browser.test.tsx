@@ -1018,7 +1018,7 @@ describe("self-update verified version and agent recovery", () => {
     try {
       const result = await captureUpdateRecoveryFrames(browser, served.base, out, [390, 360], "conversation_running");
       expect(result.failures).toEqual([]);
-      expect(result.frames).toBe(2 * 2 * 2 * 8);
+      expect(result.frames).toBe(2 * 2 * 2 * 9);
     } finally { await browser.close(); sockets.close(); served.stop(); }
   }, 600_000);
 });

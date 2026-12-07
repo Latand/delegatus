@@ -6410,7 +6410,7 @@ describe("Updates dialog verified version and agent recovery", () => {
     try {
       const result = await captureUpdateRecoveryFrames(browser, server.base, out, [1440, 800], "conversation_upload-api");
       expect(result.failures).toEqual([]);
-      expect(result.frames).toBe(2 * 2 * 2 * 8);
+      expect(result.frames).toBe(2 * 2 * 2 * 9);
     } finally { await browser.close(); sockets.close(); server.stop(); }
   }, 600_000);
 });

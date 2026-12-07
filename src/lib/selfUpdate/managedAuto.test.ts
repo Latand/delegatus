@@ -367,6 +367,24 @@ test("retryable candidate failure defers three times across service reconstructi
   } finally { service.stop(); }
 });
 
+test("artifact measurement refusal does not start a candidate retry cooldown", async () => {
+  const h = scenario();
+  const service = h.service();
+  try {
+    await service.autoTick();
+    h.advance(15 * 60_000);
+    await service.autoTick();
+    h.advance(60_000);
+    await service.autoTick();
+    expect(h.requests).toHaveLength(1);
+    h.finish("failed", "artifact evidence is still being measured", {
+      retryReason: "artifact-evidence", retryAfter: new Date(h.deps.now() + 30 * 60_000).toISOString(),
+    });
+    await service.snapshot();
+    expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ managedPending: null, deferred: null, candidateRetries: null });
+  } finally { service.stop(); }
+});
+
 test.each(["succeeded", "rolled-back", "failed"] as const)("accepted receipt persistence failure retains custody through reconstruction and healthy %s", async (phase) => {
   const h = scenario();
   let service = h.service();

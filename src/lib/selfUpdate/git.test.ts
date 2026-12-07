@@ -250,7 +250,8 @@ test("managed history follows first parents and stops after ten revisions", asyn
   for (let index = 0; index < 11; index++) {
     later.unshift(await git(work, "commit-tree", tree, "-p", later[0] ?? tip!, "-m", `Candidate ${index}`));
   }
-  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual(later.slice(0, 10));
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!, 10)).toEqual(later.slice(0, 10));
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual(later);
   const range = await updateRange(work, firstSha, parent!);
   expect(range.behind).toBeGreaterThan(0);
   expect(range.delta.commits.map(commit => commit.short)).not.toContain(side!.slice(0, 7));

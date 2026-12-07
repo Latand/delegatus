@@ -48,7 +48,9 @@ The selection is computed in `check()` (`service.ts:1487`), in managed mode,
 and stored as `slice.managed = {selection, delta, behind}`.
 
 1. Candidates are `rev-list --first-parent <serving web>..<tip>`, newest first,
-   at most 10 (reuse `trackedUpdateHistory`).
+   in persisted pages of 25 (reuse `trackedUpdateHistory`). A limited scan keeps
+   its offset across checks; a ready candidate keeps its page so the next press
+   can confirm that revision instead of restarting at the branch tip.
 2. For each candidate:
    - The serving web, runtime host and release pointer must be ancestors
      (reuse `managedForward`); otherwise the scan stops.
@@ -67,17 +69,24 @@ and stored as `slice.managed = {selection, delta, behind}`.
 4. `delta` comes from `updateRange(serving, target)` (reuse).
 5. Green verdicts stay cached in `GreenReader`; raise its bound from 8 to 32
    (`green.ts:139`). Pending verdicts are read on each check. A rate limit ends
-   the scan, and the next check starts again at the tip.
+   the current page, and the next check resumes at that page's first candidate.
 
-**One intent.** Managed `startUpdate` is single-flight: concurrent presses join
-one admission and receive its answer.
+**One intent.** The browser keeps one local key until it receives a definitive
+answer. Managed `startUpdate` joins concurrent requests with that same key;
+different keys cannot share an acknowledgment.
 
-1. It awaits a fresh check.
+1. It awaits a fresh check. A saved key with a host receipt replays that
+   receipt; an intent without a host receipt reruns eligibility and serving
+   identity checks before first admission.
 2. It requires `ready`. Otherwise it answers 409 `no-verified-update` with the
    plain reason and sends nothing.
 3. It rechecks the serving identities.
 4. It calls `deploy(target)` with `trackedRevision`, so the host resolves the
    target only inside the tracked branch (adapter `resolveRevision`, `:292-295`).
+
+For a grant-controlled managed deployment, the runtime route reads the
+idempotency receipt first. An existing receipt is replayed; a first admission
+requires a fresh newest-verified selection and matching serving identities.
 
 The busy check, the idempotency key, the host's serialized coordinator, the
 adapter's re-read of artifact evidence, rehearsal and ownership stay. If the Viewer
@@ -103,15 +112,17 @@ a token without a cookie. The route is registered as `owner` in
 attempt id equals `updateId`; otherwise the answer is 409 `stale-update`.
 Nothing is running. The target depends on the install:
 
-- Managed: the `ready` target; otherwise 409 `no-verified-update`.
+- Managed: the `ready` target receives a deploy grant; without one, the agent
+  may investigate the failed target with no deploy authority.
 - Checkout: the failed target, which stays gated by the exact-deploy CI policy.
 - Package installs get no button.
 
 **One live agent.** Before spawning, the route writes
 `self-update/agent-fallback.json` atomically:
 `{updateId, generation, clientAttemptId: "update-agent-<updateId>-<generation>", target, conversationId?}`.
-The agent is live when its receipt (`registry.spawnReceiptForClientAttempt`)
-is neither failed nor rejected and has no `hostExit`. A live agent gets the
+The agent is live when its receipt and structured-host process identity show
+that setup completion has not ended the agent; an unknown exit stays fenced,
+and a dead host permits a new generation. A live agent gets the
 answer `{state:"live", conversationId}` and nothing is spawned. Otherwise
 `generation` advances and a new launch starts. Repeated clicks and restarts
 replay the same id.
@@ -135,7 +146,9 @@ of `grantedBy`: `seatDeployments.ts:35,74`, `bindings.ts:4279,4324,4361`. An
 older Viewer drops the unknown kind and refuses as `absent`. The server limits
 the agent to the granted SHA of this Viewer for 6 hours, until its host exits.
 The restart and Update routes refuse agent callers, and no MCP tool
-forwards to them. The deployer role fence
+forwards to them. Before a granted managed request reaches first host
+admission, the runtime route verifies that the SHA is still newest and eligible.
+The deployer role fence
 supplies the ask before each mutating step, as acceptance D accepts.
 
 **Prompt.** Written in English. The agent answers in the UI language.

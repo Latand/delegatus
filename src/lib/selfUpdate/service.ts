@@ -225,7 +225,7 @@ export class SelfUpdateService {
   private readonly apply: ApplyController;
   private readonly disabledByAdmin: boolean;
   private recoverReadyApply: boolean;
-  private managedAdmission: Promise<ActionResult> | null = null;
+  private managedAdmission: { clientKey: string; result: Promise<ActionResult> } | null = null;
   private deploying: Promise<unknown> | null = null;
   private slice: CheckSlice = initialCheck();
   private savedUpdate: UpdateState | null = null;
@@ -983,7 +983,8 @@ export class SelfUpdateService {
       || record.idempotencyKey !== managedIdempotencyKey(pending.target.sha, pending.clientKey))) return;
     const failed = !manualSuccess && !unaccepted && record!.phase !== "succeeded";
     const previousRetries = this.auto.candidateRetries?.target === record?.target ? this.auto.candidateRetries?.count ?? 0 : 0;
-    const canRetry = failed && record?.phase === "failed" && !!record.retryReason && Number.isFinite(Date.parse(record.retryAfter ?? ""))
+    const canRetry = failed && record?.phase === "failed" && !!record.retryReason && record.retryReason !== "artifact-evidence"
+      && Number.isFinite(Date.parse(record.retryAfter ?? ""))
       && this.autoEnabled && previousRetries < 3;
     if (failed && !canRetry) {
       // A terminal failure can follow web promotion or a failed rollback.
@@ -1604,7 +1605,7 @@ export class SelfUpdateService {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return this.managedUnavailable("The saved main history scan is unreadable");
       }
       const offset = savedScan?.nextOffset ?? 0;
-      const pageSize = 1000;
+      const pageSize = 25;
       const history = await trackedUpdateHistory(input.repo, serving.viewer, tip.sha, pageSize, offset);
       let newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"] = savedScan?.newer ?? null;
       let measuring: GreenVerdict | undefined = savedScan?.measuringDetail ? { state: "pending", detail: savedScan.measuringDetail } : undefined;
@@ -1623,7 +1624,9 @@ export class SelfUpdateService {
           const [target, range] = revision === tip.sha ? [tip, { delta: outcome.delta, behind: outcome.behind }] : await Promise.all([
             this.deps.describe(input.repo, revision), updateRange(input.repo, serving.viewer, revision),
           ]);
-          rmSync(scanFile, { force: true });
+          if (offset === 0) rmSync(scanFile, { force: true });
+          else writeJsonDurably(scanFile, { version: 1, serving: serving.viewer, tip: tip.sha, nextOffset: offset, newer,
+            ...(measuring?.detail ? { measuringDetail: measuring.detail } : {}) });
           return { selection: { state: "ready", target, newer }, ...range, serving };
         }
         const pending = verdict.state === "pending";
@@ -1655,6 +1658,22 @@ export class SelfUpdateService {
     const selected = comparison.serving;
     return !!current && !!selected && current.viewer === selected.viewer && current.host === selected.host
       && current.pointer === selected.pointer && this.slice.managed === comparison && !this.recheckPending && !this.checking;
+  }
+
+  /** Revalidates the verified target at the grant-controlled deployment door. */
+  async updateGrantStillVerified(revision: string): Promise<boolean> {
+    if (!/^[a-f0-9]{40}$/.test(revision)) return false;
+    await this.refreshManaged(true);
+    await this.check();
+    const comparison = this.slice.managed;
+    if (comparison?.selection.state !== "ready" || comparison.selection.target.sha !== revision) return false;
+    await this.refreshManaged(true);
+    return this.managedSelectionStillCurrent(comparison);
+  }
+
+  async updateGrantMayReplayOrAdmit(revision: string, idempotencyKey: string): Promise<boolean> {
+    if (await this.deps.findDeploymentByIdempotencyKey(idempotencyKey)) return true;
+    return this.updateGrantStillVerified(revision);
   }
 
   private schedulePoll(): void {
@@ -1746,8 +1765,14 @@ export class SelfUpdateService {
     if (this.retaining) return busy("update");
     const decision = await this.decide();
     if (decision.mode === "managed") {
-      this.managedAdmission ??= this.startManagedUpdate(clientKey).finally(() => { this.managedAdmission = null; });
-      return this.managedAdmission;
+      if (this.managedAdmission) {
+        return this.managedAdmission.clientKey === clientKey ? this.managedAdmission.result : busy("update");
+      }
+      const result = this.startManagedUpdate(clientKey).finally(() => {
+        if (this.managedAdmission?.clientKey === clientKey) this.managedAdmission = null;
+      });
+      this.managedAdmission = { clientKey, result };
+      return result;
     }
     const snapshot = await this.snapshot();
     if (snapshot.busy) return busy(snapshot.busy);
@@ -1790,12 +1815,20 @@ export class SelfUpdateService {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse(409, "cannot-update", "The saved update intent is unreadable; check for updates before retrying");
     }
-    // A browser key is permanently bound before host dispatch. Replays after
-    // a lost response ask the host about the same target and idempotency key.
-    if (bound) return this.deploy(bound, clientKey);
+    // A durable binding can be left behind before the host admits anything.
+    // Replay it directly only when the host proves that the key already owns
+    // a receipt; otherwise recheck current eligibility before first admission.
+    if (bound) {
+      const idempotencyKey = managedIdempotencyKey(bound.sha, clientKey);
+      const admitted = await this.deps.findDeploymentByIdempotencyKey(idempotencyKey).catch(() => null);
+      if (admitted) return this.deploy(bound, clientKey);
+    }
     await this.check();
     const comparison = this.slice.managed;
     if (!comparison || comparison.selection.state !== "ready") return this.noVerifiedUpdate();
+    if (bound && comparison.selection.target.sha !== bound.sha) {
+      return refuse(409, "no-verified-update", "The saved update target is no longer the newest verified revision. Check for updates again.");
+    }
     await this.refreshManaged(true);
     if (!await this.managedSelectionStillCurrent(comparison)) {
       return refuse(409, "no-verified-update", "The serving revisions changed. Check for updates again.");
@@ -1815,19 +1848,21 @@ export class SelfUpdateService {
     if (snapshot.updateAgent?.conversationId) return { ok: true, state: "live", conversationId: snapshot.updateAgent.conversationId };
 
     let target: string;
+    let grantTarget: string | null = null;
     let comparison: ManagedComparison | undefined;
     if (snapshot.mode === "managed") {
       await this.check();
       comparison = this.slice.managed;
-      target = comparison?.selection.state === "ready"
-        ? comparison.selection.target.sha
-        : snapshot.update.target ?? "";
+      const verified = comparison?.selection.state === "ready" ? comparison.selection.target.sha : null;
+      target = verified ?? snapshot.update.target ?? "";
       if (!/^[a-f0-9]{40}$/.test(target)) return stale();
-      if (comparison?.selection.state !== "ready") comparison = undefined;
+      if (verified) grantTarget = verified;
+      else comparison = undefined;
     } else {
       const decision = await this.decide();
       if (!decision.record?.checkout || !snapshot.update.target || !/^[a-f0-9]{40}$/.test(snapshot.update.target)) return stale();
       target = snapshot.update.target;
+      grantTarget = target;
       const green = await this.installRevisionGreen(decision.record, target, "exact-deploy");
       if (green.state !== "green") return revisionRefusal(green);
     }
@@ -1840,7 +1875,7 @@ export class SelfUpdateService {
       const eligible = !comparison || await this.managedSelectionStillCurrent(comparison);
       return eligible && authorize() && failedUpdateId(current) === updateId && !this.managedAdmission
         && !managedActive(this.displayedManaged());
-    });
+    }, grantTarget);
     if (result.ok) this.changes.emit();
     return result;
   }

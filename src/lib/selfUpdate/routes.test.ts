@@ -399,15 +399,64 @@ describe("managed install: an update is one Viewer deployment", () => {
     } finally { service.stop(); }
   });
 
-  test("concurrent presses share one tracked deployment request", async () => {
+  test("replays of one browser intent share one tracked deployment request", async () => {
     const service = managedService();
     setSelfUpdateServiceForTests(service);
     try {
-      const results = await Promise.all(["first", "second"].map(key => postUpdate(post("/update", { key }))));
+      const results = await Promise.all(["same-intent", "same-intent"].map(key => postUpdate(post("/update", { key }))));
       expect(results.map(response => response.status)).toEqual([202, 202]);
       expect(requests).toHaveLength(1);
       expect(requests[0]).toMatchObject({ trackedRevision: tipSha });
       expect(requests[0]?.revision).toBeUndefined();
+    } finally { service.stop(); }
+  });
+
+  test("different simultaneous browser intents cannot share one acknowledgment", async () => {
+    const service = managedService();
+    setSelfUpdateServiceForTests(service);
+    try {
+      const results = await Promise.all(["intent-a", "intent-b"].map(key => postUpdate(post("/update", { key }))));
+      expect(results.map(response => response.status).sort()).toEqual([202, 409]);
+      expect(requests).toHaveLength(1);
+    } finally { service.stop(); }
+  });
+
+  test("a persisted intent without a host receipt is reverified before its first admission", async () => {
+    const dir = mkdtempSync(join(root, "managed-unadmitted-intent-"));
+    writeFileSync(join(dir, "managed-intent-saved-click.json"), JSON.stringify({
+      version: 1, clientKey: "saved-click", target: { sha: tipSha, short: tipSha.slice(0, 7), version: null, date: "2026-12-07" },
+    }));
+    const requests: ViewerDeploymentRequest[] = [];
+    const service = new SelfUpdateService(baseDeps(dir, {
+      mode: async () => ({ mode: "managed", reason: null, record: null }),
+      releaseTarget: () => ({ revision: firstSha }),
+      prepareCheckRepo: () => prepareManagedCheckRepo(join(dir, "check.git"), join(dir, "no-mirror", "objects")),
+      hostHealth: async () => ({ pid: 4242, startIdentity: "fixture", hostEpoch: 1, generation: { revision: firstSha } }),
+      green: { read: async () => ({ state: "red", detail: "required CI failed" }), readArtifact: async () => ({ state: "green" }) },
+      requestDeployment: async request => {
+        requests.push(request);
+        return { state: "accepted", deploymentId: "unexpected-admission", revision: tipSha, replayed: false };
+      },
+    }));
+    setSelfUpdateServiceForTests(service);
+    try {
+      const response = await postUpdate(post("/update", { key: "saved-click" }));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "no-verified-update" });
+      expect(requests).toEqual([]);
+    } finally { service.stop(); }
+  });
+
+  test("a grant-controlled managed deployment rereads current CI before first admission", async () => {
+    const service = managedService({ green: { read: async () => ({ state: "red", detail: "required CI failed" }), readArtifact: async () => ({ state: "green" }) } });
+    setSelfUpdateServiceForTests(service);
+    try {
+      const response = await deployPost(post("/runtime/deployments", {
+        trackedRevision: tipSha, approvedRevision: tipSha, idempotencyKey: "agent-grant-red-ci",
+      }));
+      expect(response.status).toBe(422);
+      expect(await response.json()).toMatchObject({ code: "deploy_revision_refused", evidence: "not-admitted" });
+      expect(requests).toEqual([]);
     } finally { service.stop(); }
   });
 
@@ -443,6 +492,46 @@ describe("managed install: an update is one Viewer deployment", () => {
       } });
       expect(reads).toEqual([`artifact:${newer}`, `artifact:${tipSha}`, `ci:${tipSha}`]);
       expect(requests).toMatchObject([{ trackedRevision: tipSha }]);
+    } finally { service.stop(); }
+  });
+
+  test("the managed scan resumes beyond its bounded page and observes a newly green verdict", async () => {
+    const main = mkdtempSync(join(root, "managed-paged-main-"));
+    await git(root, "clone", remote, main);
+    const candidates: string[] = [];
+    for (let index = 0; index < 35; index++) {
+      await git(main, "commit", "--allow-empty", "-m", `Candidate ${index}`);
+      candidates.unshift(await git(main, "rev-parse", "HEAD"));
+    }
+    const target = candidates[29]!;
+    const dir = mkdtempSync(join(root, "managed-paged-service-"));
+    let targetGreen = false;
+    const sent: ViewerDeploymentRequest[] = [];
+    const service = new SelfUpdateService(baseDeps(dir, {
+      mode: async () => ({ mode: "managed", reason: null, record: null }),
+      remote: main,
+      releaseTarget: () => ({ revision: firstSha }),
+      prepareCheckRepo: () => prepareManagedCheckRepo(join(dir, "check.git"), join(dir, "no-mirror", "objects")),
+      hostHealth: async () => ({ pid: 4242, startIdentity: "fixture", hostEpoch: 1, generation: { revision: firstSha } }),
+      green: {
+        readArtifact: async (_remote, revision) => revision === target && targetGreen
+          ? { state: "green" } : { state: "red", detail: "candidate has no passing artifact" },
+        read: async () => ({ state: "green" }),
+      },
+      requestDeployment: async request => {
+        sent.push(request);
+        return { state: "accepted", deploymentId: "paged-deployment", revision: target, replayed: false };
+      },
+    }));
+    try {
+      await service.check();
+      expect((await service.snapshot()).managedUpdate?.state).toBe("measuring");
+      expect(JSON.parse(readFileSync(join(dir, "managed-history-scan.json"), "utf8"))).toMatchObject({ nextOffset: 25 });
+      targetGreen = true;
+      await service.check();
+      expect((await service.snapshot()).managedUpdate).toMatchObject({ state: "ready", target: { sha: target } });
+      expect((await service.startUpdate("paged-click")).ok).toBe(true);
+      expect(sent).toMatchObject([{ trackedRevision: target }]);
     } finally { service.stop(); }
   });
 
@@ -488,14 +577,15 @@ describe("managed install: an update is one Viewer deployment", () => {
     const agent: UpdateAgentPorts = {
       directory: () => ({ cwd: checkout, project }),
       receipt: key => receipts.get(key) ?? null,
+      hostState: () => "live",
       spawn: async (record, grant) => {
         expect(grant).toMatchObject({ project, revision: tipSha, grantedBy: { kind: "update-panel", updateId } });
         expect(JSON.parse(readFileSync(join(dir, "agent-fallback.json"), "utf8"))).toEqual(record);
         launches.push(record);
         if (launches.length === 1) throw new Error("Launch reply was interrupted before the receipt");
         const conversationId = record.generation === 1 ? "conversation_agent" : "conversation_replacement";
-        receipts.set(record.clientAttemptId, { conversationId, state: "starting", deployGrant: {
-          ...grant, issuedAt: at, expiresAt: "2026-12-07T21:01:00.000Z",
+        receipts.set(record.clientAttemptId, { conversationId, state: "completed", deployGrant: {
+          ...grant!, issuedAt: at, expiresAt: "2026-12-07T21:01:00.000Z",
         } });
       },
     };
@@ -523,6 +613,11 @@ describe("managed install: an update is one Viewer deployment", () => {
       }
       expect((await postAgent(post("/agent", { updateId: "previous-update" }))).status).toBe(409);
       expect(launches).toEqual([]);
+      const findDirectory = agent.directory;
+      agent.directory = () => null;
+      const unavailable = await postAgent(post("/agent", { updateId }, { ...browser, cookie: ownedCookie, "accept-language": "uk" }));
+      expect(await unavailable.json()).toMatchObject({ code: "agent-unavailable", error: "Не знайдено локальної теки Delegatus для агента оновлення." });
+      agent.directory = findDirectory;
       expect((await postAgent(post("/agent", { updateId }, { ...browser, cookie: ownedCookie, "accept-language": "uk" }))).status).toBe(409);
       expect(launches[0]).toMatchObject({ clientAttemptId: "update-agent-failed-update-1", target: tipSha, title: "Відновити оновлення Delegatus" });
       setSelfUpdateServiceForTests(new SelfUpdateService(deps));
@@ -573,10 +668,9 @@ describe("managed install: an update is one Viewer deployment", () => {
       directory: () => ({ cwd: checkout, project: "repo-update-agent" }),
       receipt: () => receipt,
       spawn: async (record, grant) => {
+        expect(grant).toBeNull();
         launches.push(record);
-        receipt = { state: "starting", conversationId: "conversation_investigator", deployGrant: {
-          ...grant, issuedAt: at, expiresAt: "2026-12-07T21:01:00.000Z",
-        } };
+        receipt = { state: "starting", conversationId: "conversation_investigator", deployGrant: null };
       },
     };
     const deployments: ViewerDeploymentRequest[] = [];
@@ -965,6 +1059,10 @@ describe("managed install: an update is one Viewer deployment", () => {
       releaseTarget: () => ({ revision: firstSha }),
       prepareCheckRepo: () => prepareManagedCheckRepo(join(dir, "check.git"), join(dir, "no-mirror", "objects")),
       readDeployment: async (id) => status(id),
+      findDeploymentByIdempotencyKey: async key => {
+        const receipt = hostReceipts.get(key);
+        return receipt ? status(receipt.deploymentId) : null;
+      },
       hostHealth: async () => ({ pid: 4242, startIdentity: "1", hostEpoch: 3, generation: { revision: firstSha } }),
     });
     const first = new SelfUpdateService(deps);
@@ -2172,7 +2270,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       spawn: async (record, grant) => {
         launched.push(record);
         receipt = { state: "starting", conversationId: "conversation_checkout_recovery", deployGrant: {
-          ...grant, issuedAt: "2026-12-07T15:01:00.000Z", expiresAt: "2026-12-07T21:01:00.000Z",
+          ...grant!, issuedAt: "2026-12-07T15:01:00.000Z", expiresAt: "2026-12-07T21:01:00.000Z",
         } };
       },
     };

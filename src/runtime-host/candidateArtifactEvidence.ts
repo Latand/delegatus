@@ -354,9 +354,11 @@ export async function readCandidateArtifactEvidence(
       .filter(run => run.name === CANDIDATE_ARTIFACT_CHECK && fields(run.app).id === ACTIONS_APP_ID);
     runs.sort((a, b) => Number(b.id) - Number(a.id));
     const check = runs[0];
-    const runResponse = fields(await request(`/actions/workflows/candidate-performance.yml/runs?head_sha=${revision}&per_page=20`));
+    const runResponse = options.pendingLookup === false ? {} : fields(await request("/actions/workflows/candidate-performance.yml/runs?per_page=100"));
     const workflowRuns = Array.isArray(runResponse.workflow_runs) ? runResponse.workflow_runs.map(fields)
-      .filter(run => run.head_sha === revision && ["push", "workflow_dispatch"].includes(String(run.event))
+      .filter(run => (run.event === "push" && run.head_sha === revision
+          || run.event === "workflow_dispatch" && run.display_title === `Candidate performance ${revision}`)
+        && ["push", "workflow_dispatch"].includes(String(run.event))
         && run.head_branch === "main" && positive(run.id)) : [];
     workflowRuns.sort((a, b) => Number(b.id) - Number(a.id) || Number(b.run_attempt ?? 0) - Number(a.run_attempt ?? 0));
     const latestRun = workflowRuns[0];

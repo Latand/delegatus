@@ -206,6 +206,20 @@ test("pending evidence and GitHub rate limits retain distinct causes", async () 
   });
 });
 
+test("a dispatch is attributed to its measured SHA rather than the main head that launched it", async () => {
+  const measured = "b".repeat(40);
+  const mainHead = "a".repeat(40);
+  const activeDispatch = { id: 64, head_sha: mainHead, head_branch: "main", display_title: `Candidate performance ${measured}`,
+    status: "in_progress", event: "workflow_dispatch" };
+  const fetcher = (async (url: string) => url.includes("check-runs?")
+    ? Response.json({ check_runs: [] })
+    : Response.json({ workflow_runs: [activeDispatch] })) as typeof fetch;
+  expect(await readCandidateArtifactEvidence("example/repo", { revision: measured, tree: "c".repeat(40) }, fetcher))
+    .toMatchObject({ state: "pending", detail: expect.stringContaining("run 64") });
+  expect(await readCandidateArtifactEvidence("example/repo", { revision: mainHead, tree: "d".repeat(40) }, fetcher))
+    .toMatchObject({ state: "pending", detail: expect.stringContaining("dispatch the candidate-performance workflow") });
+});
+
 test("a failed workflow without a published evidence check is terminal", async () => {
   const failed = { ...successfulRun, id: 32, status: "completed", conclusion: "failure" };
   const fetcher = (async (url: string) => url.includes("check-runs?")
