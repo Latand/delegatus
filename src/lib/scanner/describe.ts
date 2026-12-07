@@ -952,11 +952,20 @@ export function projectForCwd(cwd: string): string | null {
   return projectInfoFromCwd(cwd)?.project ?? null;
 }
 
-/** Resolve a native checkout hint only when canonical cwd evidence leaves it
-    unclaimed and the checkout itself is gone. Verify the claimed Git root. */
-export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: string; repository: string }): ProjectInfo {
+/** A native checkout hint can recover a deleted worktree. Conflicting Git
+    evidence makes the session unavailable until its attribution agrees. */
+export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: string; repository: string }): ProjectInfo | null {
   const info = projectInfoFromCwd(cwd, undefined, true) ?? unresolvedProjectInfo();
-  if (!hint || info.repo || info.worktree || info.project !== directoryProjectId(cwd)) return info;
+  if (!hint) return info;
+  if (info.repo) {
+    if (info.repo === hint.repository) return info;
+    try {
+      return fs.realpathSync.native(info.repo) === fs.realpathSync.native(hint.repository) ? info : null;
+    } catch {
+      return null;
+    }
+  }
+  if (info.worktree || info.project !== directoryProjectId(cwd)) return info;
   try {
     fs.lstatSync(hint.checkout);
     return info;

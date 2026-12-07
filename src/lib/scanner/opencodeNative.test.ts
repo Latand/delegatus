@@ -34,7 +34,7 @@ import { discoverFilesWithProjectCatalog, refreshConversationCatalog } from "./d
 import { openCodeDataDirectory, openCodePath, openCodeSessionId, readOpenCodeInventory } from "./opencodeNative";
 import { discoverOpenCodeSessions } from "./opencodeSessions";
 import { pathAllowedWithRoots } from "./roots";
-import { completedFileScan, resetFilesRouteCacheForTests, setFileScanRunnerForTests } from "./scanCache";
+import { completedFileScan, currentFileScan, resetFilesRouteCacheForTests, setFileScanRunnerForTests } from "./scanCache";
 import { runFileCatalogScan } from "./scanCoordinator";
 
 const fixtureSql = fs.readFileSync(new URL("fixtures/opencode-v2.4.5.sql", import.meta.url), "utf8");
@@ -171,27 +171,31 @@ test("v2.4.5 discovery, canonical grouping and normalized text reach the feed re
 test("a cold native worktree needs unique Git project evidence", async () => {
   const native = deletedNativeCheckout();
   const describeClay = async () => (await discoverOpenCodeSessions()).entries
-    .find(entry => openCodeSessionId(entry.path) === "ses_clay")!;
+    .find(entry => openCodeSessionId(entry.path) === "ses_clay");
   const parent = projectForCwd(repoA)!;
-  const grouped = await describeClay();
+  const grouped = (await describeClay())!;
   expect(grouped.description).toMatchObject({ project: parent, worktree: "kiln-notes", projectRoot: repoA });
   expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
 
   db.query("INSERT INTO project VALUES (?, ?, 'git')").run("cccccc" + "d".repeat(34), repoB);
-  const ambiguous = await describeClay();
+  const ambiguous = (await describeClay())!;
   expect(ambiguous.description.project).toStartWith("dir-");
   expect(readOpenCodeSession(grouped.path)).toBeNull();
   expect(readOpenCodeSession(ambiguous.path)?.messages).toHaveLength(2);
   db.query("DELETE FROM project WHERE worktree = ?").run(repoB);
-  expect((await describeClay()).path).toBe(grouped.path);
+  expect((await describeClay())?.path).toBe(grouped.path);
   expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
 
   const foreign = repo(path.relative(root, native));
-  expect((await describeClay()).description.project).toBe(projectForCwd(foreign)!);
+  const replacement = openCodePath({ id: "ses_clay", cwd: path.join(native, "notes") }, database, projectForCwd(foreign)!);
+  expect(await describeClay()).toBeUndefined();
   expect(readOpenCodeSession(grouped.path)).toBeNull();
+  expect(readOpenCodeSession(replacement)).toBeNull();
   fs.rmSync(native, { recursive: true });
+  expect((await describeClay())?.path).toBe(grouped.path);
+  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
   db.query("UPDATE project SET worktree = ? WHERE id = ?").run(path.join(repoA, "unverified-subdirectory"), gitProjectId);
-  expect((await describeClay()).description.project).toStartWith("dir-");
+  expect((await describeClay())?.description.project).toStartWith("dir-");
   expect(readOpenCodeSession(grouped.path)).toBeNull();
 });
 
@@ -554,7 +558,7 @@ test("project delete submits and removes only the ordinary transcript in a mixed
     const headers = new Headers(init.headers);
     headers.set("host", "localhost");
     headers.set("origin", "http://localhost");
-    return deleteProject(new NextRequest(url, { ...init, headers }));
+    return deleteProject(new NextRequest(url, { ...init, headers, signal: init.signal ?? undefined }));
   };
   const proposal = await loadProjectConversations(project, fetcher);
   expect(proposal.map(entry => entry.path)).toEqual([file]);
@@ -562,6 +566,86 @@ test("project delete submits and removes only the ordinary transcript in a mixed
   expect(fs.existsSync(file)).toBe(false);
   expect(fs.readFileSync(database)).toEqual(bytes);
   expect((await conversationPage({ project })).items.map(row => row.path)).toEqual([native.path]);
+});
+
+function workspaceRequests(project: string) {
+  const store = teamStore();
+  const now = Date.now();
+  const person = (id: string, role: Member["role"]): Member => {
+    const row: Member = { id, name: id, role, status: "active", color: "teal", telegram: null,
+      createdAt: new Date(start).toISOString(), createdBy: "claim", revokedAt: null };
+    store.insertMember(row);
+    return row;
+  };
+  const owner = person("m_owner", "owner");
+  const member = person("m_reader", "member");
+  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture Lab", projects: [project] });
+  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, new Date(start).toISOString());
+  const device = { surface: "desktop", browser: "chrome" } as const;
+  const cookie = mintSession(store, member.id, "claim", device, now).value;
+  const ownerCookie = mintSession(store, owner.id, "claim", device, now).value;
+  const request = (url: string, body?: object, method = body ? "POST" : "GET", value = cookie) => new NextRequest(`http://localhost${url}`, {
+    method,
+    headers: { host: "localhost", origin: "http://localhost", cookie: `${MEMBER_COOKIE}=${value}`, "content-type": "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  return { request, ownerCookie };
+}
+
+test("a replacement checkout cannot inherit OpenCode history through the catalog, session, log or focused snapshot", async () => {
+  const native = deletedNativeCheckout();
+  const original = (await completedFileScan({ revalidate: false })).snapshot.files.find(file => file.title === "Kiln notebook")!;
+  expect(original).toMatchObject({ project: projectForCwd(repoA), worktree: "kiln-notes" });
+  const focus = (project: string, pathname: string, sequence: number) => upsertPresence({
+    schemaVersion: 1, viewSessionId: "reuse-view", deviceId: "reuse-desktop",
+    device: { kind: "desktop", browser: "chrome" }, visibility: "visible", sequence, inputSequence: sequence,
+    project, mode: "scheme", viewport: { width: 100, height: 100, dpr: 1 }, camera: null,
+    focusedPath: pathname, selectedPaths: [], visiblePaths: [pathname],
+    board: { renderedRevision: null, durableRevision: null, sync: "unavailable" },
+  });
+  focus(original.project, original.path, 1);
+  const before = await postSnapshot(new NextRequest("http://localhost/api/agent/snapshot", {
+    method: "POST", headers: { host: "localhost" }, body: JSON.stringify({ schemaVersion: 1 }),
+  }));
+  expect(before.status).toBe(200);
+  expect(await before.text()).toContain("Write a kiln checklist");
+
+  const replacement = repo(path.relative(root, native));
+  const project = projectForCwd(replacement)!;
+  expect(project).not.toBe(original.project);
+  const replacementPath = openCodePath({ id: "ses_clay", cwd: path.join(native, "notes") }, database, project);
+  const { request, ownerCookie } = workspaceRequests(project);
+  const scan = await currentFileScan({ fresh: true });
+  const paths = [original.path, replacementPath];
+  const reads = [];
+  for (const [index, pathname] of paths.entries()) {
+    const query = new URLSearchParams({ path: pathname, project });
+    const session = await getSession(request(`/api/session?${query}`));
+    const log = await getLog(request(`/api/log?${query}`));
+    // The focused snapshot endpoint is owner-only. Exercise each locator
+    // against a view focused on the replacement project.
+    focus(project, pathname, index + 2);
+    const focused = await postSnapshot(request("/api/agent/snapshot", { schemaVersion: 1 }, "POST", ownerCookie));
+    const payload = await focused.json();
+    reads.push({
+      session: session.status,
+      sessionHasHistory: (await session.text()).includes("Write a kiln checklist"),
+      log: log.status,
+      logHasHistory: (await log.text()).includes("Write a kiln checklist"),
+      snapshot: focused.status,
+      returnedPaths: payload.scope?.returnedPaths,
+      snapshotHasHistory: JSON.stringify(payload).includes("Write a kiln checklist"),
+    });
+  }
+  const refused = {
+    session: 403, sessionHasHistory: false, log: 403, logHasHistory: false,
+    snapshot: 200, returnedPaths: [], snapshotHasHistory: false,
+  };
+  expect({
+    fileRows: scan.snapshot.files.filter(file => openCodeSessionId(file.path) === "ses_clay").map(file => file.project),
+    catalogRows: conversationCatalogSnapshot().filter(row => openCodeSessionId(row.path) === "ses_clay").map(row => row.project),
+    reads,
+  }).toEqual({ fileRows: [], catalogRows: [], reads: [refused, refused] });
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {
@@ -576,26 +660,7 @@ test("all Viewer read routes enforce the native session's catalog project", asyn
   const page = await conversationPage({ project: main.project });
   expect(page.items.map(entry => entry.path).sort()).toEqual([visible.path, main.path].sort());
 
-  const store = teamStore();
-  const now = Date.now();
-  const person = (id: string, role: Member["role"]): Member => {
-    const row: Member = { id, name: id, role, status: "active", color: "teal", telegram: null,
-      createdAt: new Date(start).toISOString(), createdBy: "claim", revokedAt: null };
-    store.insertMember(row);
-    return row;
-  };
-  const owner = person("m_owner", "owner");
-  const member = person("m_reader", "member");
-  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Clay Lab", projects: [visible.project] });
-  store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, new Date(start).toISOString());
-  const device = { surface: "desktop", browser: "chrome" } as const;
-  const cookie = mintSession(store, member.id, "claim", device, now).value;
-  const ownerCookie = mintSession(store, owner.id, "claim", device, now).value;
-  const request = (url: string, body?: unknown, method = body ? "POST" : "GET", value = cookie) => new NextRequest(`http://localhost${url}`, {
-    method,
-    headers: { host: "localhost", origin: "http://localhost", cookie: `${MEMBER_COOKIE}=${value}`, "content-type": "application/json" },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
+  const { request, ownerCookie } = workspaceRequests(visible.project);
   const reads = (pathname: string) => {
     const query = new URLSearchParams({ path: pathname, project: visible.project });
     const subs = [{ id: "pane", path: pathname, offset: 0 }];

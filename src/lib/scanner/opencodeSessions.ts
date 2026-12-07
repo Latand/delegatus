@@ -79,7 +79,9 @@ export async function discoverOpenCodeSessions() {
   if (!sessions) return { entries: retainedOpenCodeEntries(filename), membership: null };
   const dataRoots = openCodeDataRoots();
   const entries = await mapCooperatively(sessions.filter(session => visibleCwd(session.cwd)), session => {
-    const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt, projectForSession(session, dataRoots));
+    const project = projectForSession(session, dataRoots);
+    if (!project) return null;
+    const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt, project);
     return {
       rootName: "opencode-sessions" as const,
       root: OPENCODE_ROOT,
@@ -89,7 +91,7 @@ export async function discoverOpenCodeSessions() {
       description,
     };
   });
-  return { entries, membership: inventory?.membership ?? null };
+  return { entries: entries.filter(entry => entry !== null), membership: inventory?.membership ?? null };
 }
 
 interface OpenCodeSnapshot {
@@ -112,8 +114,11 @@ export function readOpenCodeSnapshot(pathname: string): OpenCodeSnapshot | null 
   snapshots.delete(pathname);
   // Check attribution even while the database is unchanged. Git/worktree
   // resolution can change independently of the native message rows.
-  const admits = (session: OpenCodeSession) => visibleCwd(session.cwd)
-    && openCodePath(session, filename, projectForSession(session, openCodeDataRoots()).project) === pathname;
+  const admits = (session: OpenCodeSession) => {
+    if (!visibleCwd(session.cwd)) return false;
+    const project = projectForSession(session, openCodeDataRoots());
+    return project !== null && openCodePath(session, filename, project.project) === pathname;
+  };
   if (cached?.stamp === stamp) {
     if (!admits(cached.session)) return null;
     snapshots.set(pathname, cached);
