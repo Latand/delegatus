@@ -4,7 +4,7 @@ import { fencePendingSends } from "./sendSettlement";
 import { ownsItsSettlement, registryReceiptsForConversation } from "@/lib/agent/registry";
 import { cancelSeatQuotaOnControl } from "@/lib/monitor/seatQuotaRecovery";
 import { structuredHostsEnabled } from "./flags";
-import { agentRegistry, type AgentRegistry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
 import { reconfigurationFromBody, type AgentReconfiguration } from "@/lib/agent/reconfigure";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -66,6 +66,14 @@ export const RUNTIME_HOST_UNAVAILABLE_CODE = "runtime-host-unavailable";
 
 const STRUCTURED_CONTROL_ACTIONS = new Set(["interrupt", "kill", "reconfigure", "compact"]);
 
+function entryForProviderLaunch(entries: Record<string, AgentRegistryEntry>, engine: AgentRegistryEntry["key"]["engine"],
+  generationId: string, launchId?: string, sessionId?: string, transcriptPath?: string): boolean {
+  if (!launchId && !sessionId && !transcriptPath) return true;
+  const entry = entries[sessionKeyId({ engine, sessionId: generationId })];
+  return Boolean(entry && (!launchId || entry.structuredHostOperationId === launchId)
+    && (!sessionId || generationId === sessionId) && (!transcriptPath || entry.artifactPath === transcriptPath));
+}
+
 export interface StructuredControlRequest {
   path: string;
   conversationId: string;
@@ -73,6 +81,8 @@ export interface StructuredControlRequest {
   operationId?: string;
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
   providerRecovery?: import("./contracts").RuntimeProviderRecoveryRef;
+  /** Rechecks caller-owned native turn and delivery proof at command admission. */
+  admissionGuard?: () => Promise<boolean>;
   reconfiguration?: Partial<AgentReconfiguration>;
   /** The caller compared a full fenced profile, including fields outside the legacy shape. */
   profileChanged?: boolean;
@@ -312,10 +322,14 @@ export async function dispatchStructuredControl(
   // Use one snapshot for the generation, custody and send cohort.
   const conversation = snapshot.conversations[selectedConversation.id];
   const generation = conversation?.generations.at(-1);
+  const providerLaunchCurrent = () => !request.providerRecovery
+    || Boolean(generation && entryForProviderLaunch(snapshot.entries, conversation?.engine, generation.id,
+      request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath));
   if (!explicitKill && generation?.id !== selectedConversation.generations.at(-1)?.id) {
     return { status: 409, body: { error: "conversation generation changed before control admission" } };
   }
   if (!conversation || !generation) return null;
+  if (!providerLaunchCurrent()) return { status: 409, body: { error: "provider recovery launch changed before command admission" } };
   let targets: RuntimeKillTarget[] | undefined;
   if (explicitKill) {
     targets = [];
@@ -648,6 +662,20 @@ export async function dispatchStructuredControl(
               conversationId: conversation.id,
               turnId: checkpointControlFacts(entry?.structuredHost).turnId,
             };
+    if (request.providerRecovery) {
+      if (request.admissionGuard && !(await request.admissionGuard())) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery turn or delivery proof changed before command admission" } };
+      }
+      const latest = registry.readOnlySnapshot();
+      const latestConversation = latest.conversations[conversation.id];
+      const latestGeneration = latestConversation?.generations.at(-1);
+      if (!latestGeneration || !entryForProviderLaunch(latest.entries, conversation.engine, latestGeneration.id,
+        request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath)) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery launch changed before command dispatch" } };
+      }
+    }
     dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();
     const result = await client.command(command);

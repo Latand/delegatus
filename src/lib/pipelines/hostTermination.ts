@@ -75,7 +75,8 @@ function launchExitEvidence(registry: ReturnType<typeof agentRegistry>, key: Lau
   const entry = row?.structuredHostOperationId === key.launchId && row.artifactPath === key.path ? row : null;
   // A replacement in the same session can still hold waiters tagged with
   // the original launch ID. Its own processes and scope belong to it.
-  const waiters = entry ? [] : row?.pendingHostExits?.filter(exit => exit.launchId === key.launchId).map(exit => exit.process) ?? [];
+  const waiters = entry ? [] : row?.pendingHostExits?.filter(exit => exit.launchId === null || exit.launchId === key.launchId)
+    .map(exit => exit.process) ?? [];
   const revision = crypto.createHash("sha256").update(JSON.stringify([
     entry && [entry.status, entry.pendingAction, hostExitIdentities(entry), recordedAgentScope(entry.structuredHost),
       entry.pendingHostExits, entry.structuredTerminationSurvivors], waiters,
@@ -139,8 +140,10 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       if (!recorded.length && !["dead", "unhosted"].includes(entry.status)) return unknown;
       if (recorded.length) registryIdentitySources.push(recorded);
       if (entry.pendingHostExits?.length) {
-        const exits = entry.pendingHostExits;
-        registryIdentitySources.push(new Proxy([] as ProcessIdentity[], { get: (_target, key) => {
+        const exits = launchKey
+          ? entry.pendingHostExits.filter(exit => exit.launchId === null || exit.launchId === launchKey.launchId)
+          : entry.pendingHostExits;
+        if (exits.length) registryIdentitySources.push(new Proxy([] as ProcessIdentity[], { get: (_target, key) => {
           if (key === "length") return exits.length;
           if (typeof key === "string" && /^(0|[1-9]\d*)$/.test(key)) return exits[Number(key)]?.process;
           return undefined;

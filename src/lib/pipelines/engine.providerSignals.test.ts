@@ -209,7 +209,7 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "unver
   },
 );
 
-test.each(["original", "replacement generation", "changed launch", "missing entry", "late no-effect receipt"] as const)(
+test.each(["original", "replacement generation", "foreign waiter", "changed launch", "missing entry", "late no-effect receipt", "late native output"] as const)(
   "a restarted controller observes the admitted refusal stop before consulting the %s row", async changed => {
     const { lane, stageId, attempt, turnTs, detail, at, refusal } = await parkedRefusalFixture();
     lane.publication = "internal";
@@ -262,7 +262,7 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
     const entryKey = `codex:${key.sessionId}`;
     if (changed === "changed launch") modified.entries[entryKey]!.structuredHostOperationId = "replacement-launch";
     if (changed === "missing entry") delete modified.entries[entryKey];
-    if (changed === "replacement generation") {
+    if (changed === "replacement generation" || changed === "foreign waiter") {
       const generations = modified.conversations[conversationId]!.generations;
       const id = "00000000-0000-0000-0000-000000009002";
       const replacement = { ...generations.at(-1)!, id, path: path.join(directory, `${id}.jsonl`) };
@@ -281,6 +281,7 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       import { procBackend } from "@/lib/proc";
       import { captureProcessIdentity } from "@/lib/processIdentity";
       import { defaultPipelinePorts, retirePipelineStageAgent } from "@/lib/pipelines/engine";
+      import { readIdleStop, terminalIdleStopKey } from "@/lib/pipelines/stageControlCustody";
       import { tickPipelinesController } from "@/lib/pipelines/controllerPass";
       import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
       import { loadPipelines } from "@/lib/pipelines/store";
@@ -291,6 +292,7 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       for (const entry of Object.values(snapshot.entries)) {
         if (entry.structuredHostOperationId === "replacement-launch") entry.structuredHost.process = replacementProcess;
       }
+      if (changed === "foreign waiter") snapshot.entries[entryKey].pendingHostExits = [{ process: replacementProcess, launchId: "replacement-launch" }];
       fs.writeFileSync(registryFile, JSON.stringify(snapshot));
       setAgentRegistryForTests(new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" }));
       const before = fs.readFileSync(registryFile, "utf8");
@@ -298,7 +300,7 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       let receipt = changed === "changed launch"
         ? { status: "failed", reason: "idle-retirement-deferred", originAuthenticated: false }
         : { status: "queued", originAuthenticated: true };
-      let freshOperation, ownerChanged = false, active = false, delivery = false;
+      let freshOperation, ownerChanged = false, active = false, delivery = false, injectedOutput = false;
       let now = Date.parse("2030-01-02T00:00:00Z");
       const tickController = async () => { now += 31_000; await tickPipelinesController([], ports); };
       const readReceipt = operationId => {
@@ -318,11 +320,21 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
           assert.equal(onlyIfIdle, true);
           let stopNow = 0;
           return retirePipelineStageAgent(target, { ...options, budgetMs: 10, now: () => stopNow,
-            client: { readSession: async () => ownerChanged ? { ...idle, sessionKey: { ...idle.sessionKey, sessionId: "replacement" } } : idle,
+            client: { readSession: async () => {
+              if (changed === "late native output" && !injectedOutput) {
+                injectedOutput = true;
+                fs.appendFileSync(target.agentPath, JSON.stringify({ type: "event_msg",
+                  timestamp: new Date(Date.parse(at) + 10_000).toISOString(),
+                  payload: { type: "agent_message", message: "Synthetic output after refusal" } }) + "\\n");
+              }
+              return ownerChanged ? { ...idle, sessionKey: { ...idle.sessionKey, sessionId: "replacement" } } : idle;
+            },
               operationStatus: async id => readReceipt(id) },
             action: async request => {
+              if (request.admissionGuard && !(await request.admissionGuard())) return { status: 409, body: { ok: false,
+                code: "provider_recovery_admission_refused", error: "admission proof changed" } };
               effects++;
-              assert.equal(changed, "late no-effect receipt");
+              assert.ok(changed === "late no-effect receipt" || changed === "late native output");
               assert.equal(freshOperation, undefined);
               assert.notEqual(request.operationId, dispatched);
               assert.equal(request.conversationId, target.conversationId);
@@ -349,7 +361,7 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       assert.equal(controlCalls, 0);
       assert.equal(effects, 0);
       const tickThree = async () => { for (let tick = 0; tick < 3; tick++) await tickController(); };
-      if (changed === "late no-effect receipt") {
+      if (changed === "late no-effect receipt" || changed === "late native output") {
         receipt = { status: "failed", reason: "idle-retirement-deferred", originAuthenticated: false };
         await tickThree();
         assert.equal(lane().unconfirmedHosts?.[0]?.operationId, dispatched);
@@ -368,8 +380,17 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
         assert.equal(effects, 0);
         delivery = false;
         await tickThree();
-        assert.equal(effects, 1);
-        assert.equal(lane().unconfirmedHosts?.[0]?.operationId, freshOperation);
+        if (changed === "late native output") {
+          assert.equal(effects, 0);
+          assert.equal(freshOperation, undefined);
+          const retryable = await readIdleStop(terminalIdleStopKey(target));
+          assert.equal(retryable?.dispatchSkipped, true);
+          assert.ok(retryable?.operationId);
+          assert.notEqual(retryable?.operationId, dispatched);
+        } else {
+          assert.equal(effects, 1);
+          assert.equal(lane().unconfirmedHosts?.[0]?.operationId, freshOperation);
+        }
       } else {
         receipt = { status: "delivered", originAuthenticated: true };
       }
@@ -404,7 +425,8 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       assert.equal(lane().runs[0].attempts[0].error, detail);
       assert.ok(receiptReads >= 1);
       assert.equal(fs.readFileSync(registryFile, "utf8"), exitSnapshot);
-      if (changed !== "late no-effect receipt") assert.equal(controlCalls, 0);
+      if (changed !== "late no-effect receipt" && changed !== "late native output") assert.equal(controlCalls, 0);
+      if (changed === "late native output") assert.equal(effects, 0);
       assert.equal(effects, changed === "late no-effect receipt" ? 1 : 0);
     `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
       LLV_PARKED_REFUSAL_RESTART_FIXTURE: JSON.stringify({ registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed }) },

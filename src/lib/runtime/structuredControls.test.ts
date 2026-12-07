@@ -1670,7 +1670,12 @@ test("structured reconfigure captures an exact ultrafast rollback profile before
 
 test("provider recovery authority reaches the structured kill command", async () => {
   const fixture = structuredConversation();
-  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null };
+  const original = fixture.registry.readOnlySnapshot();
+  const conversation = original.conversations[fixture.conversationId]!;
+  const generation = conversation.generations.at(-1)!;
+  const entry = original.entries[`codex:${generation.id}`]!;
+  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null,
+    launchId: entry.structuredHostOperationId!, sessionId: generation.id, transcriptPath: generation.path };
   const onlyIfIdle = { revision: 1, writerClaim: "fixture:1" };
   const commands: unknown[] = [];
   const client = { command: async (command: unknown) => {
@@ -1683,6 +1688,39 @@ test("provider recovery authority reaches the structured kill command", async ()
   });
   expect(result?.status).toBe(202);
   expect(commands).toEqual([expect.objectContaining({ kind: "kill", onlyIfIdle, providerRecovery })]);
+});
+
+test("provider recovery rechecks its launch after the final caller proof and before command dispatch", async () => {
+  const fixture = structuredConversation();
+  const snapshot = fixture.registry.readOnlySnapshot();
+  const conversation = snapshot.conversations[fixture.conversationId]!;
+  const original = conversation.generations.at(-1)!;
+  const entry = snapshot.entries[`codex:${original.id}`]!;
+  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null,
+    launchId: entry.structuredHostOperationId!, sessionId: original.id, transcriptPath: original.path };
+  const commands: unknown[] = [];
+  const client = { command: async (command: unknown) => {
+    commands.push(command);
+    return { operationId: "provider-retire", receipt: { operationId: "provider-retire", status: "queued" }, replayed: false };
+  } } as unknown as RuntimeHostClient;
+  const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
+    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery,
+    admissionGuard: async () => {
+      const changed = structuredClone(fixture.registry.readOnlySnapshot());
+      const latest = changed.conversations[fixture.conversationId]!;
+      const replacement = { ...latest.generations.at(-1)!, id: "replacement-session", path: `${fixture.path}.replacement` };
+      latest.generations.push(replacement);
+      changed.entries[`codex:${replacement.id}`] = { ...changed.entries[`codex:${original.id}`]!,
+        key: { engine: "codex", sessionId: replacement.id }, artifactPath: replacement.path,
+        structuredHostOperationId: "replacement-launch" };
+      fs.writeFileSync(fixture.registry.filename, JSON.stringify(changed));
+      fixture.registry.readOnlySnapshot();
+      return true;
+    } }, {
+    registry: fixture.registry, client, operationId: () => "provider-retire", enabled: () => true, kick: () => {},
+  });
+  expect(result).toMatchObject({ status: 409, body: { error: "provider recovery launch changed before command dispatch" } });
+  expect(commands).toEqual([]);
 });
 
 
