@@ -64,10 +64,12 @@ function page(source: Record<string, unknown>, items: Record<string, unknown>[],
   const shownLabel = items.length === 1 && label === "tasks" ? "task" : label;
   const heading = omissions.includes("taskPage") && !items.length ? "Task page deferred."
     : omissions.includes("total") ? `Showing ${items.length} ${shownLabel}. Total deferred.` : `${total} ${label}.`;
+  const rowSummaries = items.slice(0,5)
+    .map(row => `${row.title ?? row.excerpt ?? "Message"}: ${row.state ?? row.speaker ?? ""}`).join(". ");
   const result: SpeechReadResult = { ...(!omissions.includes("total") ? { total } : {}), shown:items.length, ...(more === undefined ? {} : { more }),
     ...(omissions.length ? { omissions } : {}), ...(source.partial === true && omissions.length ? { partial: true } : {}),
     nextCursor: typeof source.nextCursor === "string" ? source.nextCursor : typeof source.cursor === "string" ? source.cursor : null,
-    rows:items, speech:short(`${heading} ${items.slice(0,5).map(row => `${row.title ?? row.excerpt ?? "Message"}: ${row.state ?? row.speaker ?? ""}`).join(". ")}`,600),
+    rows:items, speech:short([heading, rowSummaries].filter(Boolean).join(" "),600),
     truncated: Boolean(more) || source.hasMore === true || omissions.includes("taskPage") };
   // Upstream cursors are opaque and must survive the speech budget intact.
   if (Buffer.byteLength(JSON.stringify(result)) > 4000) {
