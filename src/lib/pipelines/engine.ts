@@ -115,6 +115,7 @@ import { OPERATOR_PAUSE_RESUME_ACTOR, pauseResumeDetail, type PauseResumeActor }
 import { isVisualCriticStage, visualCriticSkipRefusal } from "@/lib/prototypeReview/criticGate";
 import { latestOperationalStageAttempt } from "./attemptSelection";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, withRuntimeRecoveryReads, type RuntimeHostClient } from "@/lib/runtime/client";
+import type { RuntimeOperationResult } from "@/lib/runtime/contracts";
 import { runtimeHostSocket, structuredHostsEnabled, supervisedRuntimeHostUnavailableReason } from "@/lib/runtime/flags";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
@@ -438,6 +439,8 @@ export interface PipelinePorts {
     expectedSessionId?: string;
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
     recordedSurvivors?: readonly ProcessIdentity[] }): Promise<PipelineStageStopResult>;
+  /** Read the journal for an admitted idle stop without consulting host eligibility. */
+  stageStopReceipt?(operationId: string): Promise<RuntimeOperationResult | null>;
   /** Null means newer working-host evidence withdrew the automatic stop. */
   stopInterruptedStageAgent?(target: PipelineStageHostRef, options?: { allowIdle?: boolean }): Promise<PipelineStageStopResult | null>;
   /** Teardown of a pane an attempt stored by an older release names. No
@@ -1167,6 +1170,11 @@ const KILL_DELIVERED_STATES = new Set(["delivered"]);
 const KILL_REFUSED_STATES = new Set(["failed", "rejected"]);
 const IDLE_STOP_NO_EFFECT_REASONS = new Set(["idle-retirement-deferred", "structured host termination is unavailable"]);
 
+function idleStopHadNoEffect(receipt: RuntimeOperationResult | null | undefined, binding: IdleStopBinding): boolean {
+  return Boolean(receipt && idleStopReceiptMatches(receipt, binding) && KILL_REFUSED_STATES.has(receipt.receipt.status)
+    && IDLE_STOP_NO_EFFECT_REASONS.has(receipt.receipt.reason ?? ""));
+}
+
 export type StageStopProbes = {
   operationId?: string;
   automatic?: true;
@@ -1457,7 +1465,7 @@ async function confirmStageStop(probe: StageHostProbe, operationId: string | nul
         if (status && binding) observedStatus = status;
         if (status && KILL_DELIVERED_STATES.has(status) && await gone()) return { outcome: "stopped" };
         if (status && KILL_REFUSED_STATES.has(status)) {
-          if (binding && !IDLE_STOP_NO_EFFECT_REASONS.has(durable?.receipt.reason ?? "")) return {
+          if (binding && !idleStopHadNoEffect(durable, binding)) return {
             outcome: "unconfirmed", operationId, detail: durable?.receipt.reason ?? `kill ${status} without termination proof`,
           };
           if (probes.onlyIfIdle || binding) return { outcome: "deferred",
@@ -1546,8 +1554,7 @@ export async function stopPipelineStageAgent(
         if (now() >= receiptDeadline || !receipt || !idleStopReceiptMatches(receipt, previous)) return {
           outcome: "unconfirmed", operationId: previous.operationId, detail: "the earlier stage stop has no verified receipt",
         };
-        if (!KILL_REFUSED_STATES.has(receipt.receipt.status)
-          || !IDLE_STOP_NO_EFFECT_REASONS.has(receipt.receipt.reason ?? "")) {
+        if (!idleStopHadNoEffect(receipt, previous)) {
           if (probes.onlyIfIdle.revision <= previous.revision) {
             return await confirmStageStop(probe, previous.operationId, receipt.receipt.status, probes, previous, receiptDeadline);
           }
@@ -2580,6 +2587,10 @@ export function defaultPipelinePorts(
        still carries a pane id. No release hosts a pane, so such an agent is
        reported as not running and there is nothing to stop. */
     paneAgentAlive: async () => false,
+    stageStopReceipt: operationId => awaitLeasedOperation("pipelines.stop-recovery-receipt", async () =>
+      await runtimeHostClient()?.operationStatus(operationId, {
+        timeoutMs: KILL_CONFIRMATION_BUDGET_MS, signal: currentOperationLease()?.abort.signal,
+      }).catch(() => null) ?? null),
     stopStageAgent: async (target, options) => options?.recordedIdentity
       ? withViewerOperation("pipelines.evidence", async () => {
         const receipt = target.launchId ? registry.spawnReceipt(target.launchId) : null;
@@ -13660,7 +13671,7 @@ async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePort
   let gone: PipelineUnconfirmedHost[] = [];
   for (const host of outstanding) {
     const target: PipelineStageHostRef = { stageId: host.stageId, attempt: host.attempt,
-      conversationId: host.conversationId, agentPath: host.agentPath, paneId: host.paneId ?? null };
+      conversationId: host.conversationId, agentPath: host.agentPath, paneId: host.paneId ?? null, launchId: host.launchId };
     if (!controllerAttemptSelected(pipeline.id, host.stageId, host.attempt)) { remaining.push(host); continue; }
     // A virtual reference waits for its real attempt's fair window.
     const attempt = attemptFor(host);
@@ -13770,8 +13781,30 @@ async function retireParkedRefusalHost(pipeline: Pipeline, attempt: PipelineStag
   const defer = (detail: string): PipelineStageStopResult => ({ outcome: "deferred", detail });
   const { conversationId, agentPath } = target;
   const { sessionId, providerWait } = attempt;
-  if (!conversationId || !agentPath || !sessionId || !target.launchId || target.paneId || !providerWait
-    || !ports.sourcePathAllowed(agentPath) || ports.conversationRegistered?.(conversationId) === false) {
+  if (!conversationId || !agentPath || !sessionId || !target.launchId || target.paneId || !providerWait) {
+    return defer("recorded host identity could not be verified");
+  }
+  const operationId = terminalIdleStopKey(target);
+  // Dispatch commits this binding before the lane can record its outcome. A
+  // restart must surface the original operation even if the registry or the
+  // native evidence now forbids a fresh stop. Only a proven no-effect receipt
+  // lets the operation proceed to the ordinary admission checks below.
+  const previous = await readIdleStop(operationId).catch(() => undefined);
+  if (previous === undefined) return defer("recorded host stop custody could not be read");
+  if (previous) {
+    if (previous.conversationId !== conversationId || previous.transcriptPath !== agentPath
+      || previous.sessionKey.engine !== attempt.effectiveRole.engine || previous.sessionKey.sessionId !== sessionId) {
+      return defer("recorded host stop custody does not match the parked refusal");
+    }
+    const receipt = await ports.stageStopReceipt?.(previous.operationId);
+    if (!idleStopHadNoEffect(receipt, previous)) return {
+      outcome: "unconfirmed", operationId: previous.operationId,
+      detail: receipt && idleStopReceiptMatches(receipt, previous) && KILL_REFUSED_STATES.has(receipt.receipt.status)
+        ? receipt.receipt.reason ?? "recorded host process exit could not be verified"
+        : "recorded host process exit could not be verified",
+    };
+  }
+  if (!ports.sourcePathAllowed(agentPath) || ports.conversationRegistered?.(conversationId) === false) {
     return defer("recorded host identity could not be verified");
   }
   if (pipeline.cursor?.stageId !== target.stageId || pipeline.cursor.state !== "running"
@@ -13800,7 +13833,7 @@ async function retireParkedRefusalHost(pipeline: Pipeline, attempt: PipelineStag
     return { outcome: "unconfirmed", operationId: null, detail: "the earlier stage stop has no verified receipt or exit evidence" };
   }
   return await ports.stopStageAgent(target, { onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: sessionId,
-    operationId: terminalIdleStopKey(target), providerRecovery: { pipelineId: pipeline.id, stageId: target.stageId,
+    operationId, providerRecovery: { pipelineId: pipeline.id, stageId: target.stageId,
       attempt: target.attempt, turnTs: providerWait.turnTs, controlGeneration: pipeline.controlGeneration ?? null, launchId: target.launchId } });
 }
 

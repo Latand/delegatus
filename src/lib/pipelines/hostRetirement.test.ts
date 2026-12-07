@@ -312,7 +312,8 @@ test.each(["human", "human-before-new-cut", "control", "report", "verdict", "new
   expect(f.signals).toEqual([]);
 });
 
-test.each(["idle", "earlier output", "newer output", "same timestamp output", "undated output", "changed control", "different terminal",
+test.each(["idle", "earlier output", "newer output", "same timestamp output", "undated output", "same timestamp output and replay",
+  "undated output and replay", "changed control", "different terminal",
   "missing launch", "changed attempt launch", "changed receipt conversation", "changed receipt session", "changed receipt path",
   "queued after proof", "output after proof", "changed writer after proof", "changed launch after proof", "changed launch after first signal"] as const)(
   "a parked typed refusal requires current authority at actuation (%s)", async state => {
@@ -326,13 +327,15 @@ test.each(["idle", "earlier output", "newer output", "same timestamp output", "u
     f.attempt.completedAt = at;
     Object.assign(f.attempt.providerWait!, { condition, text });
     f.attempt.providerRecoveries = [{ action: "park", condition, at, summary: detail }];
-    fs.writeFileSync(f.transcript, JSON.stringify({ type: "event_msg", timestamp: new Date(cut).toISOString(),
-      payload: { type: "task_complete", error: { message: text, codex_error_info: state === "different terminal" ? "other" : "cyber_policy" } } }) + "\n");
+    const refusal = JSON.stringify({ type: "event_msg", timestamp: new Date(cut).toISOString(),
+      payload: { type: "task_complete", error: { message: text, codex_error_info: state === "different terminal" ? "other" : "cyber_policy" } } }) + "\n";
+    fs.writeFileSync(f.transcript, refusal);
     const output = { type: "agent_message", message: "Synthetic output" };
     if (state === "earlier output") fs.writeFileSync(f.transcript, JSON.stringify({ type: "event_msg", timestamp: new Date(cut - 1).toISOString(),
       payload: output }) + "\n" + fs.readFileSync(f.transcript, "utf8"));
-    if (state === "newer output" || state === "same timestamp output") f.append(output, state === "newer output" ? cut + 1 : cut);
-    if (state === "undated output") fs.appendFileSync(f.transcript, JSON.stringify({ type: "event_msg", payload: output }) + "\n");
+    if (state === "newer output" || state.startsWith("same timestamp output")) f.append(output, state === "newer output" ? cut + 1 : cut);
+    if (state.startsWith("undated output")) fs.appendFileSync(f.transcript, JSON.stringify({ type: "event_msg", payload: output }) + "\n");
+    if (state.endsWith("and replay")) fs.appendFileSync(f.transcript, refusal);
     if (state === "changed control") f.pipeline.controlGeneration = "replacement-control";
     if (state === "changed attempt launch") f.attempt.launchId = "replacement-launch";
     if (state === "changed receipt conversation") f.launch.conversationId = "conversation_replacement";
