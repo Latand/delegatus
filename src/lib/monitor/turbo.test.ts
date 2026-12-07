@@ -423,7 +423,7 @@ test("the seat notices: one on, one off, each with a stable idempotency key and 
 test("a wake with both full overlays and a full agenda stays within 4,000 characters, agenda cut first", () => {
   const autonomyRow = applySeatTickSettingsChange(defaultSeatTickSettings(project), { autonomy: { enabled: true } }, { actor: operator, at }).ok;
   expect(autonomyRow).toBe(true);
-  const row = change(change(defaultSeatTickSettings(project), { autonomy: { enabled: true } }), { turbo: { enabled: true, credits: true, creditAccounts: ["acct-a", "acct-b"] } });
+  const row = change(change(defaultSeatTickSettings(project), { autonomy: { enabled: true } }), { turbo: { enabled: true, hours: 2, credits: true, creditAccounts: ["acct-a", "acct-b"] } });
   const base = { project, reasons: [{ kind: "interval" as const, detail: "work" }], signals: [], deferred: 0, mandateCarriesContract: true, now };
   const quiet = seatTickWakeMessage({ ...base, items: [], autonomy: row.autonomy, turbo: row.turbo });
   expect(quiet).toContain("Full autonomy until");
