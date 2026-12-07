@@ -53,7 +53,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
-import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
+import { authoredRelayServiceStatus, relayServiceLanguage, relayServiceNoticeWithheld } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -366,6 +366,9 @@ export async function runClaimedRequest(
   // True while the body to deliver is a failure or timeout notice composed by
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
+  // The owner turn withheld its service notice outside the owner's direct chat.
+  // Its ignore settles quietly and is never queued for late delivery.
+  let ownerNoticeWithheld = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
   let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
@@ -484,8 +487,9 @@ export async function runClaimedRequest(
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
-      const finishQuietly = quotaResultStaysLocal && !failureReply
-        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff");
+      const finishQuietly = (quotaResultStaysLocal && !failureReply
+        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff"))
+        || (ownerNoticeWithheld && body.outcome === "answered" && body.answer.action === "ignore");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -1637,6 +1641,7 @@ export async function runClaimedRequest(
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
       const service = authoredRelayServiceStatus(result.answer);
+      ownerNoticeWithheld = !!owner && result.status === "done" && relayServiceNoticeWithheld(result.answer);
       const guest = request.delivery === "guest";
       if (guest && result.status === "done") {
         // A private reply refuses like a group answer: the run fails with no answer.

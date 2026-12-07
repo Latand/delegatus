@@ -11,7 +11,7 @@ import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { relayReply, contextRequest } from "./request.fixture";
 import { OwnerAnswerWithheld } from "./ownerOutput";
 import { ownerTierFor } from "./profile";
-import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
+import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, ownerTurnFinalReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
 import { reserveRun, readRunLedger, externalRelayFile, dropRun, updateRelayStore, type PairedRelay } from "./store";
 import { sweepExternalRelayOrphans } from "./poller";
 import { appDirIn } from "../../../bin/appDir.mjs";
@@ -449,6 +449,75 @@ test("first-turn owner answers use only the terminal record for Codex and Claude
     delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an owner turn that ends with an unframed final message answers with it for Codex and Claude", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-unframed-final-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_unframed_final_fixture";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const value = "q".repeat(27) + ["", "sk", "r".repeat(12)].join("-");
+  const original = process.env.LLV_SPAWN_CAPABILITY;
+  process.env.LLV_SPAWN_CAPABILITY = value;
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation");
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_unframed_final_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-unframed-final-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  const draft = "Checking the FreeCAD documentation first.";
+  const answer = "FreeCAD 1.0 opens STEP assemblies directly.\nSources: the FreeCAD 1.0 release notes and the Assembly workbench guide.";
+  try {
+    for (const engine of ["codex", "claude"] as const) {
+      conversation.mockReturnValue({ id, engine, generations: [{ id: `generation-${engine}`, path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+      const final = `${answer}\nSession key ${value}`;
+      const rows = engine === "codex" ? [
+        { timestamp: startedAt, payload: { type: "task_started", turn_id: "turn-current" } },
+        { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+        { timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", turn_id: "turn-current", message: draft } },
+        { timestamp: completedAt, payload: { type: "task_complete", turn_id: "turn-current", last_agent_message: final } },
+      ] : [
+        { type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } },
+        { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "tool_use", content: [{ type: "text", text: draft }, { type: "tool_use", name: "lookup" }] } },
+        { type: "user", timestamp: "2026-10-17T12:00:01.500Z", message: { content: [{ type: "tool_result", content: "lookup output" }] } },
+        { type: "assistant", timestamp: completedAt, message: { stop_reason: "end_turn", content: [{ type: "text", text: final }] } },
+      ];
+      fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalTextTurnBound: true });
+      const relayRequest = request();
+      relayRequest.request_id = `unframed_final_${engine}`;
+      relayRequest.answer.max_chars = 4000;
+      const owner = instruction();
+      const result = await runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+        ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+          stop: async () => {}, pollMs: 1 } }).done;
+      expect(result).toMatchObject({ status: "done", answer: { action: "reply", reply_to: owner.messageId } });
+      const text = (result.answer as { text: string }).text;
+      expect(text.startsWith(answer)).toBe(true);
+      expect(text).toContain("[redacted]");
+      expect(text).not.toContain(value);
+      expect(text).not.toContain(draft);
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    if (original === undefined) delete process.env.LLV_SPAWN_CAPABILITY; else process.env.LLV_SPAWN_CAPABILITY = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("only a turn-bound final message without a frame attempt or misplaced control answers by itself", () => {
+  const finalText = "FreeCAD 1.0 opens STEP assemblies directly.";
+  expect(ownerTurnFinalReply({ finalText, finalTextTurnBound: true })).toBe(finalText);
+  expect(ownerTurnFinalReply({ finalText })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: " \n ", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: null, finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: "<relay_reply>\nAn unfinished reply.", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: relayReply("First draft.") + "\n" + relayReply("Second draft."), finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: "Status update.\n[handoff]", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: `Narration.\n${relayReply("Framed reply.")}`, finalTextTurnBound: true })).toBe("Framed reply.");
+  expect(ownerTurnFinalReply({ finalText: "[ignore]", finalTextTurnBound: true })).toBe("[ignore]");
 });
 
 test("fresh owner observation waits for a prompt-bound terminal record before settling without text", async () => {
