@@ -1340,12 +1340,16 @@ async function compareStageTrees(pipeline: Pick<Pipeline, "worktreeDir">, head: 
   }
 }
 
-/** Paths decided by the recorded merge, including conflicts where the
- * recorded blob is the same as Git's provisional choice. */
-export async function pipelineMergeResolutionPaths(repoDir: string, commit: string, first: string, second: string, remaining: string[], exec: ExecPort): Promise<string[]> {
-  const result = await compareStageTrees({ worktreeDir: repoDir }, first, second, exec, { parents: remaining, resolvedTree: commit });
-  if (!result.resolutionPaths) throw new Error("local Git merge content unavailable");
-  return result.resolutionPaths;
+/** The lane's final content is present when merging it into the base tip
+ * succeeds and leaves the base tip's tree unchanged. */
+export async function pipelineTreeContainsWork(repoDir: string, tip: string, laneHead: string, exec: ExecPort): Promise<boolean> {
+  const literalExec = withLiteralGitObjects(exec);
+  const result = await compareStageTrees({ worktreeDir: repoDir }, tip, laneHead, literalExec);
+  if (result.code === 1) return false;
+  if (result.code !== 0) throw new Error("local Git tree comparison unavailable");
+  const tree = await literalExec("git", ["rev-parse", `${tip}^{tree}`], repoDir);
+  if (tree.code !== 0) throw new Error("local Git base tree unavailable");
+  return result.stdout.split("\0")[0].trim() === tree.stdout.trim();
 }
 
 /** Transfer a pass only across clean main integrations. Ancestry alone also

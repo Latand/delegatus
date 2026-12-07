@@ -125,6 +125,20 @@ test("a lane whose work landed by squash or merge is closed with evidence, and o
   expect(fs.existsSync(squashed.worktree)).toBe(true);
 });
 
+test("board maintenance requires a historical postimage before closing a replayed lane", async () => {
+  const context = "unchanged context\n".repeat(8);
+  const repo = repository({ "feature.txt": `before\n${context}` });
+  const replayed = repo.branch("replayed", { "feature.txt": `after\n${context}` });
+  repo.commit("main-only suffix", { "feature.txt": `before\n${context}main-only edit\n` }, repo.repo, 10);
+  repo.git(["cherry-pick", replayed.head], repo.repo, 5);
+  expect(repo.git(["rev-parse", "HEAD:feature.txt"])).not.toBe(repo.git(["rev-parse", `${replayed.head}:feature.txt`]));
+
+  const h = ports([lane(repo, replayed)]);
+  const triage = await triageStuckLanes(PROJECT, h.value);
+  expect(h.closed).toEqual([]);
+  expect(reasonFor(triage, "replayed")).toContain("its work is not proven on the base branch");
+});
+
 test("a stale lane is closed after the documented bound, and a younger or recently moved one is not", async () => {
   const repo = repository();
   const stale = repo.branch("stale", { "a.txt": "a\n" }, 30);

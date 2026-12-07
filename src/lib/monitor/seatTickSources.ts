@@ -82,7 +82,7 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
-import { pipelineMergeResolutionPaths } from "@/lib/pipelines/git";
+import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
@@ -2108,35 +2108,13 @@ export function gitPostimages(raw: string): Array<[string, string]> {
 /** Squash and batch merges change commit identity. Main's bounded raw history
  * proves delivery of each changed path even after later edits replace it.
  * Failure to complete the read is unknown, never evidence of missing work. */
-async function localLaneContentMissing(base: string, sha: string, ref: string, repoDir: string,
-  git: (args: string[]) => Promise<string>, execute: ExecPort): Promise<boolean> {
+export async function localLaneContentMissing(base: string, sha: string, ref: string, git: (args: string[]) => Promise<string>): Promise<boolean> {
   const images = new Map(gitPostimages(await git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, sha, "--"])));
   if (!images.size) return false;
   const history = await git(["--literal-pathspecs", "log", "--format=", "--raw", "-z", "--no-abbrev", "--no-renames", "-m", `${base}..${ref}`, "--", ...images.keys()]);
   // A file can be changed repeatedly; keep every observed postimage.
   for (const [file, image] of gitPostimages(history)) if (images.get(file) === image) images.delete(file);
-  if (!images.size) return false;
-
-  // Cherry-picks can preserve a patch even when the file's full postimage
-  // changes. Inspect a returned merge separately: it has no patch ID.
-  const revision = `${ref}...${sha}`;
-  const cherry = ["-c", "diff.ignoreSubmodules=none", "rev-list", "--cherry-pick", "--right-only", "--max-count=1"];
-  const unmatched = (await git([...cherry, "--parents", revision, "--"])).trim();
-  if (!unmatched) return false;
-  if (unmatched.split(" ").length < 3) return true;
-  if ((await git([...cherry, "--no-merges", revision, "--"])).trim()) return true;
-
-  // Once the ordinary patches match, only surviving merge resolutions with
-  // a missing postimage can leave work. Reconstruct merges in private Git
-  // storage so repository-specific merge drivers cannot run in the monitor.
-  const merges = await git(["rev-list", "--right-only", "--merges", "--parents", revision, "--"]);
-  for (const row of merges.trim().split("\n").filter(Boolean)) {
-    const [commit, first, second, ...rest] = row.split(" ");
-    if (!commit || !first || !second) throw new Error("local Git merge parents unavailable");
-    const paths = await pipelineMergeResolutionPaths(repoDir, commit, first, second, rest, execute);
-    if (paths.some(file => images.has(file))) return true;
-  }
-  return false;
+  return images.size > 0;
 }
 
 /** A local lane tip outside its recorded local base is actionable without any
@@ -2203,7 +2181,17 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
           const common = (await git(["merge-base", `${sha}^{commit}`, tip])).trim();
           if (common === sha) return null;
           try {
-            return await localLaneContentMissing(common, sha, tip, pipeline.repoDir, git, execute) ? { pipeline, sha } : null;
+            if (!await localLaneContentMissing(common, sha, tip, git)) return null;
+            // Replaying the final tree includes handwritten resolutions and
+            // preserves whitespace even when the base has other edits.
+            if (common !== tip) {
+              const present = await pipelineTreeContainsWork(pipeline.repoDir, tip, sha, execute).catch(() => {
+                noteLocalProbeFailure(`${pipeline.id}: tree comparison unavailable`);
+                return false;
+              });
+              if (present) return null;
+            }
+            return { pipeline, sha };
           }
           catch { noteLocalProbeFailure(`${pipeline.id}: content unavailable`); return null; }
         } catch (error) {

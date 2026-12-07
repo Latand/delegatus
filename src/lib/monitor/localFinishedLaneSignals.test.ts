@@ -19,12 +19,12 @@ function repository(name: string) {
   const write = (file: string, text: string) => fs.writeFileSync(path.join(cwd, file), text);
   const context = name === "patch-equivalent" || name.startsWith("lane-merge-") ? "unchanged context\n".repeat(8) : "";
   git("init", "-b", "main");
-  write("work.txt", `base\n${context}`);
+  write("work.txt", name === "patch-whitespace" ? 'message = "old"\n' : `base\n${context}`);
   write("removed.txt", "remove this\n");
   git("add", "."); git("commit", "-m", "base");
   const base = git("rev-parse", "HEAD");
   git("switch", "-c", "finished-lane");
-  write("work.txt", `delivered\n${context}`);
+  write("work.txt", name === "patch-whitespace" ? 'message = "ready now"\n' : `delivered\n${context}`);
   git("commit", "-am", "first change");
   write(process.platform === "win32" ? "added file.txt" : ":(exclude)added file\nwith newline.txt", "new file\n");
   git("rm", "removed.txt");
@@ -35,8 +35,8 @@ function repository(name: string) {
   return { cwd, git, write, base, tip, context };
 }
 
-const scenarios = ["unlanded", "ancestor", "squash", "batch", "later-edit", "patch-equivalent", "partial", "merged-record", "cached-merged",
-  "lane-merge-clean", "lane-merge-resolution", "dismissed-decision-then-completed",
+const scenarios = ["unlanded", "ancestor", "squash", "batch", "later-edit", "patch-equivalent", "patch-whitespace", "partial", "merged-record", "cached-merged",
+  "lane-merge-clean", "lane-merge-resolution", "lane-merge-resolution-delivered", "dismissed-decision-then-completed",
   "cached-open", "cached-closed", "dismissed-closed-pr", "explicitly-closed", "unrelated-merged", "reused-branch", "internal-research", "internal-prototype", "comparison",
   "local-base", "missing-base", "no-common-base", "refresh-merged", "refresh-internal", "internal-with-pr", "readonly-no-pr",
   "remote-readonly", "wrong-path", "empty-diff", "cached-fork", "refresh-cache", "cached-branch", "archived-merged",
@@ -55,8 +55,14 @@ test.each([...scenarios])("finished lane delivery: %s", async scenario => {
     git("commit", "-am", "edit below patch context");
     git("cherry-pick", `${base}..${tip}`);
     expect(git("rev-parse", "HEAD:work.txt")).not.toBe(git("rev-parse", `${tip}:work.txt`));
-  } else if (scenario === "lane-merge-clean" || scenario === "lane-merge-resolution") {
-    const conflict = scenario === "lane-merge-resolution";
+  } else if (scenario === "patch-whitespace") {
+    write("work.txt", 'message = "readynow"\n');
+    git("commit", "-am", "set a different message");
+    git("cherry-pick", tip);
+    expect(git("rev-list", "--cherry-pick", "--right-only", `main...${tip}`)).toBe("");
+    expect(git("rev-parse", "HEAD:work.txt")).not.toBe(git("rev-parse", `${tip}:work.txt`));
+  } else if (scenario === "lane-merge-clean" || scenario === "lane-merge-resolution" || scenario === "lane-merge-resolution-delivered") {
+    const conflict = scenario !== "lane-merge-clean";
     const first = git("rev-parse", `${tip}^`);
     git("branch", "-f", "finished-lane", first);
     git("switch", "-c", "merge-side", base);
@@ -83,6 +89,10 @@ test.each([...scenarios])("finished lane delivery: %s", async scenario => {
       git("commit", "-am", "restore base line before applying the other side");
     }
     git("cherry-pick", `${base}..${side}`);
+    if (scenario === "lane-merge-resolution-delivered") {
+      write("work.txt", `handwritten resolution\n${repo.context}main-only edit\n`);
+      git("commit", "-am", "apply the merge resolution on main");
+    }
     expect(git("rev-list", "--cherry-pick", "--right-only", "--no-merges", `main...${tip}`)).toBe("");
     expect(git("rev-parse", "HEAD:work.txt")).not.toBe(git("rev-parse", `${tip}:work.txt`));
   } else if (scenario === "ancestor") git("merge", "--ff-only", "finished-lane");
@@ -192,7 +202,7 @@ test.each([...scenarios])("finished lane delivery: %s", async scenario => {
     observation = await refreshSeatTickEvidence(observation!, rig.deps.sources!);
   }
   const pending = observation!.signals.filter(signal => signal.id.startsWith("local-unmerged-lane:"));
-  const expected = ["unlanded", "partial", "lane-merge-resolution", "cached-open", "cached-closed", "unrelated-merged", "reused-branch", "local-base",
+  const expected = ["unlanded", "partial", "patch-whitespace", "lane-merge-resolution", "cached-open", "cached-closed", "unrelated-merged", "reused-branch", "local-base",
     "internal-with-pr", "remote-readonly", "wrong-path", "unlanded-no-pr", "cached-branch", "foreign-same-number"].includes(scenario);
   expect(pending.map(signal => signal.id)).toEqual(expected ? [`local-unmerged-lane:${lane.id}`] : []);
 });
