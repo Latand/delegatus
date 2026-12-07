@@ -39,7 +39,7 @@ test("report scrub uses the same compatibility normalization for team names", ()
   const findings = scrubIssueReport({ title: "A failure", body: "Ｐｅｒｓｏｎ Bee observed it." },
     { accounts: [], people: [], teamNames: ["Person Bee"], local: [], projects: [] });
   expect(findings).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person", where: "body" })]));
-});
+}, 5_000);
 
 test("a clean result carries no privacy verdict", () => {
   // A reader must still judge this identifying attribution themselves.

@@ -185,7 +185,8 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   }
   const canonicalText = normalized.join("");
   const scanCanonicalName = (name: string) => {
-    const matcher = wholeWord(name.normalize("NFKC"));
+    const pattern = wholeWord(name.normalize("NFKC"));
+    const matcher = new RegExp(pattern.source, pattern.flags + "g");
     matcher.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = matcher.exec(canonicalText))) {

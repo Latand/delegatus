@@ -101,10 +101,10 @@ test("team directory names match reports with canonically equivalent Unicode spe
   const match = privateMatches(report, { ...DENY, teamNames: [storedName] }).find(row => row.class === "person");
   expect(match).toBeDefined();
   expect(report.slice(match!.start, match!.end)).toBe(reportName);
-});
+}, 5_000);
 
 test("team directory name and report match compatibility-equivalent Unicode spelling", () => {
   const storedName = "Person Bee";
   const report = "Ｐｅｒｓｏｎ Bee approved this change.";
   expect(privateMatches(report, { ...DENY, teamNames: [storedName] }).some(row => row.class === "person")).toBe(true);
-});
+}, 5_000);
