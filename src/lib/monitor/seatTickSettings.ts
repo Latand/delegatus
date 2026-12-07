@@ -423,16 +423,20 @@ type StoredTurboSetting = TurboSetting & { credits: { cappedApprovalUpdatedAt?: 
 
 /** Rollback readers use only credits.approved and the episode deadline. */
 function encodeTurboCreditApproval(turbo: TurboSetting): StoredTurboSetting {
-  if (!turbo.credits.approved || !turbo.credits.until) return turbo;
+  // A linked grant must be invisible to rollback readers: they do not know
+  // that the autonomy episode can end before Turbo's stored deadline. Keep a
+  // durable marker so roll-forward can restore the original scoped approval.
+  if (!turbo.credits.approved || (!turbo.credits.until && !turbo.autonomyEpisode)) return turbo;
   return { ...turbo, credits: { ...turbo.credits, approved: false, cappedApprovalUpdatedAt: turbo.updatedAt } };
 }
 
 function decodeTurboCreditApproval(turbo: StoredTurboSetting): TurboSetting {
   if (!turbo.credits || !Object.hasOwn(turbo.credits, "cappedApprovalUpdatedAt")) return turbo;
   const { cappedApprovalUpdatedAt, ...credits } = turbo.credits;
-  // A rollback edit can retain the marker when it withdraws approval or changes hours.
-  const approved = turbo.enabled && cappedApprovalUpdatedAt === turbo.updatedAt
-    && credits.withdrawnAt === null && !!isoOrNull(credits.until);
+  // Rollback writers preserve this marker through explanation and deadline
+  // edits. Withdrawal is recorded independently and remains authoritative.
+  const approved = turbo.enabled && !!isoOrNull(cappedApprovalUpdatedAt)
+    && credits.withdrawnAt === null && (!credits.until || !!isoOrNull(credits.until));
   return { ...turbo, credits: { ...credits, approved } };
 }
 
