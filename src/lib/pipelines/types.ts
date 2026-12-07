@@ -782,6 +782,8 @@ export type PipelineStageAttempt = {
     commitCustody?: { branch: string; tree: string; paths: string[] };
     committedSha?: string;
     republishQueued?: true;
+    /** An environmental refusal grants a retry of the accepted tree only. */
+    preserveTree?: true;
     reviewRequired?: boolean;
     /** The park the refusal would have caused (its cause and action on the
         first line). Every park after the repair starts with that line. */
