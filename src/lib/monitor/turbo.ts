@@ -203,8 +203,14 @@ export function syncTurboAutonomy(turbo: TurboSetting | null, previousAutonomy: 
   if (extending && (!previousAutonomy || !operatorMayBind(actor)
     || !laterTurboDeadline(parent.until, previousAutonomy.until)
     || (turbo.autonomyEpisode.boundUntil === undefined && turbo.until !== previousAutonomy.until))) return turbo;
-  return { ...turbo, until: parent.until, updatedAt: at,
-    credits: extending ? endCredits(turbo.credits, at, actor, "extended without paid-credit approval") : turbo.credits };
+  let credits = turbo.credits;
+  if (extending && credits.approved) {
+    // Keep a separate approval within the deadline that applied before this edit.
+    const paidUntil = credits.until === undefined ? null : turboPaidDeadline(turbo);
+    credits = paidUntil ? { ...credits, until: paidUntil }
+      : endCredits(credits, at, actor, "extended without paid-credit approval");
+  }
+  return { ...turbo, until: parent.until, updatedAt: at, credits };
 }
 
 /**
@@ -249,7 +255,8 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
 
   if (Object.hasOwn(raw, "credits") && typeof raw.credits !== "boolean") throw new Error("turbo.credits must be a boolean");
   // Omitting hours still confirms only the default paid window.
-  const paidUntil = bind && !timed && laterTurboDeadline(until, defaultUntil) ? defaultUntil : until;
+  const separatePaidWindow = bind && !timed;
+  const paidUntil = separatePaidWindow && laterTurboDeadline(until, defaultUntil) ? defaultUntil : until;
   if (raw.credits === true) {
     if (!operator) throw new Error("only the operator may approve paid credits");
     if (!(starting || (enabled && timed))) throw new Error("paid credits are approved only when the operator enables or extends Turbo");
@@ -275,7 +282,7 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
   let credits = starting ? NO_CREDITS : previous!.credits;
   if (raw.credits === true) {
     credits = { approved: true, accounts: [...new Set(raw.creditAccounts!.map(id => id.trim()))], approvedAt: at, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null,
-      ...(paidUntil && paidUntil !== until ? { until: paidUntil } : {}) };
+      ...(separatePaidWindow && paidUntil ? { until: paidUntil } : {}) };
   } else if (raw.credits === false) {
     credits = endCredits(credits, at, actor, why);
   } else if (extending || (timed && until === null)) {

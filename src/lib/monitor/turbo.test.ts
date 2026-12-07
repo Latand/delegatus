@@ -252,6 +252,17 @@ test("episode-linked Turbo keeps the default credit window finite and requires f
   expect(effectiveSeatTickSettings(paid, now + 2 * hour, hour).turbo).toMatchObject({ enabled: true, credits: { approved: false } });
   expect(turboMandate(paid.turbo, now).join("\n")).toContain("on this project until 2026-10-21T14:00:00.000Z");
 
+  const equalDeadlines = change(defaultSeatTickSettings(project), { autonomy: { ...autonomy, hours: 2 }, turbo });
+  const extended = change(equalDeadlines, { autonomy: { hours: 8 } }, operator, now + hour);
+  expect(extended.turbo).toMatchObject({ until: "2026-10-21T21:00:00.000Z", credits: { approved: true, until: "2026-10-21T14:00:00.000Z" } });
+  expect(turboCreditExempt(extended.turbo, "acct-a", now + 2 * hour - 1)).toBe(true);
+  expect(turboCreditExempt(extended.turbo, "acct-a", now + 2 * hour)).toBe(false);
+
+  const shortenedParent = change(paid, { autonomy: { hours: 1 } }, operator);
+  const extendedAgain = change(shortenedParent, { autonomy: { hours: 8 } }, operator, now + hour / 2);
+  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + hour - 1)).toBe(true);
+  expect(turboCreditExempt(extendedAgain.turbo, "acct-a", now + hour)).toBe(false);
+
   const selected = change(defaultSeatTickSettings(project), { autonomy, turbo: { ...turbo, hours: "episode" } });
   expect(turboCreditExempt(selected.turbo, "acct-a", now + 7 * hour)).toBe(true);
   const noRenewal = change(selected, { autonomy: { hours: 8 } }, operator, now + hour);

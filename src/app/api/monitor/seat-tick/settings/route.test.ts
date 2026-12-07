@@ -278,9 +278,15 @@ test("Turbo operator confirmation stores a separate finite paid approval and off
     expect((await bound.json()).turbo).toMatchObject({ active: true, episode: {
       until: "2026-10-23T18:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
     } });
+    setSystemTime(new Date("2026-10-23T11:00:00.000Z"));
+    const extended = await put({ project: PROJECT, autonomy: { hours: 8 } });
+    expect(extended.status).toBe(200);
+    expect((await extended.json()).turbo).toMatchObject({ active: true, episode: {
+      until: "2026-10-23T19:00:00.000Z", credits: { approved: true, until: "2026-10-23T12:00:00.000Z" },
+    } });
     // Both rollback readers use the stored enable and approval flags.
     expect(readStateCollectionRows(path.join(path.dirname(settingsFile), "state.sqlite"), "seat_tick_settings"))
-      .toMatchObject([{ value: { turbo: { enabled: false, until: "2026-10-23T18:00:00.000Z", credits: { approved: false } } } }]);
+      .toMatchObject([{ value: { turbo: { enabled: false, until: "2026-10-23T19:00:00.000Z", credits: { approved: false } } } }]);
     const { turboCreditExempt } = await import("@/lib/monitor/turbo");
     const { readTurboSettings } = await import("@/lib/monitor/seatTickSettings");
     const capped = readTurboSettings(PROJECT).turbo;
