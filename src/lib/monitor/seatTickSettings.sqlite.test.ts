@@ -22,7 +22,7 @@ import {
   writeSeatTickSettings,
   type SeatTickSettings,
 } from "./seatTickSettings";
-import { turboCreditExempt, turboMandate } from "./turbo";
+import { turboCreditExempt, turboEpisodeKey, turboMandate } from "./turbo";
 import { authorizeTurboTier } from "./turboRuntime";
 
 /* #1870 slice 5: per-project tick settings live in the `seat_tick_settings`
@@ -296,12 +296,10 @@ test("roll-forward refuses a successor's copied Turbo and credit grant", () => {
     autonomyEpisode: { project: successor }, credits: { approved: false }, switches: [] } } });
 });
 
-test.each([true, false])("rollback fixed shortening keeps its deadline through later saves (snapshot present: %s)", snapshot => {
-  const raw = seedLinkedTurbo(snapshot ? TURBO_START : "2026-10-23T09:59:00.000Z");
+test("rollback fixed shortening with a snapshot keeps its deadline through later saves", () => {
+  const raw = seedLinkedTurbo();
   const turbo = raw.turbo!;
-  const link = turbo.autonomyEpisode!;
-  commitRollbackRow({ ...raw, turbo: { ...turbo, until: FIXED_UNTIL, updatedAt: TURBO_EDIT,
-    autonomyEpisode: snapshot ? link : { project: link.project, startedAt: link.startedAt } } });
+  commitRollbackRow({ ...raw, turbo: { ...turbo, until: FIXED_UNTIL, updatedAt: TURBO_EDIT } });
 
   expect(readTurboSettings(TURBO_PROJECT).turbo?.autonomyEpisode).toBeUndefined();
   for (const change of [{ monitorPrompt: "Check the queue." }, { autonomy: { hours: 9 } }]) {
@@ -315,11 +313,65 @@ test.each([true, false])("rollback fixed shortening keeps its deadline through l
 });
 
 test.each([
-  { order: "before", stopAt: "11:15", noteAt: "11:30", until: "12:00", active: true },
-  { order: "after", stopAt: "10:45", noteAt: "11:30", until: "12:00", active: false },
-  { order: "at", stopAt: "11:00", noteAt: "11:30", until: "12:00", active: false },
-  { order: "possibly after", stopAt: "11:15", noteAt: "12:30", until: "13:00", active: false },
-])("rollback fixed edit $order the parent stop after a later explanation edit", ({ stopAt, noteAt, until, active }) => {
+  { choice: "two hours", until: "2026-10-23T13:00:00.000Z", noteAt: "2026-10-23T12:30:00.000Z" },
+  { choice: "until off", until: null, noteAt: "2026-10-23T11:30:00.000Z" },
+])("rollback preserves an explicit $choice duration through an explanation edit", ({ until, noteAt }) => {
+  const raw = seedLinkedTurbo();
+  const turbo = raw.turbo!;
+  expect(turbo.autonomyEpisode?.boundUntil).toBe(EPISODE_UNTIL);
+  expect(turbo.credits).toMatchObject({ approved: true, approvedAt: TURBO_START, accounts: ["acct-a"] });
+  const stoppedAt = "2026-10-23T11:15:00.000Z";
+  const why = "Keep the queue moving.";
+  // Both older writers preserve the snapshot. Choosing null withdraws paid
+  // approval, while shortening the deadline preserves the original approval.
+  const credits = until === null ? { ...turbo.credits, approved: false, withdrawnAt: TURBO_EDIT,
+    withdrawnBy: OPERATOR, withdrawnWhy: "extended without paid-credit approval" } : turbo.credits;
+  commitRollbackRow({ ...raw, autonomy: { ...raw.autonomy!, enabled: false, endedAt: stoppedAt,
+    endReason: "turned-off", updatedAt: stoppedAt },
+    turbo: { ...turbo, until, updatedAt: noteAt, why, credits } });
+
+  setSystemTime(new Date(noteAt));
+  const saved = changeSeatTickSettings(TURBO_PROJECT, { monitorPrompt: "Check the queue." }, { at: noteAt, actor: OPERATOR }, file);
+  expect(saved).toMatchObject({ ok: true, settings: { turbo: { enabled: true, startedAt: TURBO_START, until, why } } });
+  resetLegacyDocumentStoresForTests();
+  const current = readTurboSettings(TURBO_PROJECT, file).turbo!;
+  expect(turboEpisodeKey(current)).toBe(`turbo:${TURBO_START}`);
+  expect(current.autonomyEpisode).toBeUndefined();
+  expect(current.switches).toEqual(turbo.switches);
+  expect(current.credits).toEqual(credits);
+  expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(until !== null);
+  expect(turboCreditExempt(current, "acct-b", Date.now())).toBe(false);
+
+  const boundary = until ?? EPISODE_UNTIL;
+  const later = effectiveSeatTickSettings(readSeatTickSettings(TURBO_PROJECT, file), Date.parse(boundary), 3_600_000).turbo;
+  expect(later?.enabled).toBe(until === null);
+  expect(turboCreditExempt(later, "acct-a", Date.parse(boundary))).toBe(false);
+});
+
+test("a pre-snapshot deadline remains linked until an explicit operator duration", () => {
+  const parentStart = "2026-10-23T09:59:00.000Z";
+  const raw = seedLinkedTurbo(parentStart);
+  const turbo = raw.turbo!;
+  // The older row records a different deadline without recording why it changed.
+  commitRollbackRow({ ...raw, turbo: { ...turbo, until: FIXED_UNTIL, updatedAt: TURBO_EDIT,
+    autonomyEpisode: { project: TURBO_PROJECT, startedAt: parentStart } } });
+
+  expect(readTurboSettings(TURBO_PROJECT, file).turbo).toMatchObject({ enabled: true, until: FIXED_UNTIL,
+    autonomyEpisode: { project: TURBO_PROJECT, startedAt: parentStart } });
+  const stop = { autonomy: { enabled: false } };
+  const context = { at: TURBO_EDIT, actor: OPERATOR };
+  const detached = changeSeatTickSettings(TURBO_PROJECT, { ...stop, turbo: { hours: 2 } }, context, file);
+  expect(detached).toMatchObject({ ok: true, settings: { autonomy: { enabled: false },
+    turbo: { enabled: true, startedAt: TURBO_START, until: "2026-10-23T13:00:00.000Z" } } });
+  expect(readTurboSettings(TURBO_PROJECT, file).turbo?.autonomyEpisode).toBeUndefined();
+});
+
+test.each([
+  { stopAt: "11:15", noteAt: "11:30", until: "12:00" },
+  { stopAt: "10:45", noteAt: "11:30", until: "12:00" },
+  { stopAt: "11:00", noteAt: "11:30", until: "12:00" },
+  { stopAt: "11:15", noteAt: "12:30", until: "13:00" },
+])("rollback keeps the fixed duration set at 11:00 with a $stopAt parent stop and $noteAt explanation edit", ({ stopAt, noteAt, until }) => {
   const raw = seedLinkedTurbo();
   const stoppedAt = `2026-10-23T${stopAt}:00.000Z`;
   const fixedUntil = `2026-10-23T${until}:00.000Z`;
@@ -329,17 +381,13 @@ test.each([
     turbo: { ...raw.turbo!, until: fixedUntil, updatedAt: notedAt, why: "Keep the queue moving." } });
   setSystemTime(new Date(notedAt));
   const saved = changeSeatTickSettings(TURBO_PROJECT, { monitorPrompt: "Check the queue." }, { at: notedAt, actor: OPERATOR }, file);
-  expect(saved).toMatchObject({ ok: true, settings: { turbo: { enabled: active, startedAt: TURBO_START } } });
+  expect(saved).toMatchObject({ ok: true, settings: { turbo: { enabled: true, startedAt: TURBO_START } } });
   const current = readTurboSettings(TURBO_PROJECT, file).turbo;
-  if (active) {
-    expect(current).toMatchObject({ until: fixedUntil, why: "Keep the queue moving." });
-    expect(current?.autonomyEpisode).toBeUndefined();
-    expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(true);
-    setSystemTime(new Date(fixedUntil));
-    expect(effectiveSeatTickSettings(readSeatTickSettings(TURBO_PROJECT), Date.now(), 3_600_000).turbo?.enabled).toBe(false);
-  } else {
-    expect(current).toMatchObject({ endedAt: stoppedAt, credits: { approved: false } });
-  }
+  expect(current).toMatchObject({ until: fixedUntil, why: "Keep the queue moving." });
+  expect(current?.autonomyEpisode).toBeUndefined();
+  expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(true);
+  setSystemTime(new Date(fixedUntil));
+  expect(effectiveSeatTickSettings(readSeatTickSettings(TURBO_PROJECT), Date.now(), 3_600_000).turbo?.enabled).toBe(false);
   expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.now())).toBe(false);
   expect(() => authorizeTurboTier(TURBO_PROJECT, `turbo:${TURBO_START}`, "conversation_fixture")).toThrow("Turbo episode ended");
 });

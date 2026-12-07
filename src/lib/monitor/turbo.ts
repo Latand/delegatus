@@ -70,7 +70,7 @@ export interface TurboSetting {
   /** Episode key: `turbo:<startedAt>`. */
   startedAt: string;
   until: string | null;
-  /** The bound deadline lets readers recognize a fixed-hours edit made during rollback. */
+  /** The bound deadline lets readers recognize an explicit duration saved during rollback. */
   autonomyEpisode?: { project: string; startedAt: string; boundUntil?: string | null };
   endedAt: string | null;
   endReason: "expired" | "turned-off" | null;
@@ -168,42 +168,21 @@ function withBoundDeadline(turbo: TurboSetting, until: string | null): TurboSett
   return { ...turbo, until, autonomyEpisode: { ...turbo.autonomyEpisode!, boundUntil: until } };
 }
 
-function rollbackFixedDuration(turbo: TurboSetting, parent: AutonomySetting, boundUntil: string | null | undefined): boolean {
-  // Without a snapshot, the parent's deadline must predate the Turbo grant.
-  const startedAt = Date.parse(turbo.startedAt);
-  if (boundUntil === undefined && !(Date.parse(parent.updatedAt) < startedAt)) return false;
-  if (turbo.until === (boundUntil === undefined ? parent.until : boundUntil)) return false;
-
-  const editedAt = Date.parse(turbo.updatedAt);
-  const parentEnd = Math.min(parent.until === null ? Infinity : Date.parse(parent.until),
-    parent.enabled ? Infinity : Date.parse(parent.endedAt ?? ""));
-  if (!Number.isFinite(editedAt) || Number.isNaN(parentEnd)) return false;
-  if (editedAt < parentEnd) return true;
-  if (turbo.until === null) return false;
-
-  // Editing an explanation overwrites updatedAt. Recover a fixed deadline only
-  // if every supported duration that could have produced it predates the end.
-  const earliest = Math.max(startedAt, Date.parse(parent.startedAt));
-  const deadline = Date.parse(turbo.until);
-  const possibleEdits = TURBO_HOURS.map(hours => deadline - hours * HOUR)
-    .filter(at => at >= earliest && at <= editedAt);
-  return possibleEdits.length > 0 && possibleEdits.every(at => at < parentEnd);
-}
-
 /** Project the stored authority before using it or applying an edit to it. */
 export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project }:
   Pick<SeatTickSettings, "turbo" | "autonomy" | "autonomyHistory" | "project">, now: number): TurboSetting | null {
   if (!turbo || !turboBelongsToProject(turbo, project)) return null;
   const link = turbo.autonomyEpisode;
   if (!turbo.enabled || !link) return turbo;
-  const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
-  const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
-  const linked = parent ?? previousParent;
-  if (linked && rollbackFixedDuration(turbo, linked, link.boundUntil)) {
+  // Older writers leave the snapshot intact when saving a duration. Parent
+  // edits and explanation edits also preserve the top-level deadline.
+  if (link.boundUntil !== undefined && turbo.until !== link.boundUntil) {
     const detached = { ...turbo };
     delete detached.autonomyEpisode;
     return detached;
   }
+  const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
+  const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
   const replacementAt = !parent && autonomy && Date.parse(autonomy.startedAt) <= now ? autonomy.startedAt : undefined;
   return limitTurboToAutonomy(turbo, parent ?? previousParent ?? null, now, replacementAt);
 }
