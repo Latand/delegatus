@@ -123,8 +123,10 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const rounds = task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? [];
     const index = rounds.findIndex(r => r.id === entry.notice.reviewId);
     const round = rounds[index];
-    const later = rounds.slice(index + 1).find(r => r.decision);
-    if (index >= 0 && later?.decision) add("later-round-decided", true, "A later round was decided", "tasks", later.decision.at);
+    if (round && !entry.notice.undelivered) {
+      const later = rounds.slice(index + 1).find(r => r.decision);
+      if (later?.decision) add("later-round-decided", true, "A later round was decided", "tasks", later.decision.at);
+    }
     const source = round?.source ?? entry.notice.source;
     const lane = source?.pipelineId ? ports.pipelines.find(p => p.id === source.pipelineId) : undefined;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");

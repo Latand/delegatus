@@ -997,17 +997,34 @@ test("task form currency survives the real board summary and notice builders", a
     const decisionAt = "2026-10-10T12:00:00.010Z";
     const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat",
       text: "Use the compact layout", failingSince: decisionAt };
-    round.decision = { chosen: [1], comment: "Use the compact layout", at: decisionAt, decidedBy: { kind: "operator" }, delivery };
-    const failed = await readRound();
-    expect(failed.forms).toMatchObject({ count: 1, rows: [{
-      id: `prototype-delivery:${round.id}`, stale: false, subject: { reviewId: round.id },
-      evidence: [{ code: "undelivered", stale: false }],
-    }] });
-    expect(wakeLine(failed.forms)).toContain("| answered; delivery pending |");
+    round.decision = {
+      chosen: [1], answers: round.questions!.map(question => ({ questionId: question.id, options: [0] })),
+      comment: "Use the compact layout", at: decisionAt, decidedBy: { kind: "operator" }, delivery,
+    };
+    const expectDeliveryPending = async () => {
+      const failed = await readRound();
+      expect(failed.forms).toMatchObject({ count: 1, rows: [{
+        id: `prototype-delivery:${round.id}`, stale: false, subject: { reviewId: round.id },
+        evidence: [{ code: "undelivered", stale: false }],
+      }] });
+      expect(wakeLine(failed.forms)).toContain("| answered; delivery pending |");
+    };
+    await expectDeliveryPending();
+    task.prototypeReviews!.push({
+      ...round, id: "round-b", createdAt: "2026-10-10T12:00:00.090Z", source: { ...round.source, attempt: 3 },
+      publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+      decision: {
+        chosen: [2], answers: round.questions!.map(question => ({ questionId: question.id, options: [1] })),
+        comment: "Use the spacious layout", at: "2026-10-10T12:00:00.100Z", decidedBy: { kind: "operator" },
+        delivery: { state: "sent", clientMessageId: "next-answer", conversationId: "seat", text: "Use the spacious layout" },
+      },
+    });
+    await expectDeliveryPending();
     for (const state of ["sent", "acknowledged"] as const) {
       round.decision.delivery = { ...delivery, state };
       expect((await readRound()).forms).toMatchObject({ count: 0, rows: [] });
     }
+    task.prototypeReviews!.pop();
     delete round.decision;
 
     const { loadTasks, saveTasks } = await import("@/lib/tasks/store");

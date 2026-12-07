@@ -365,12 +365,12 @@ test.each([
   }] });
 });
 
-test("the scoped read and board report keep the saved answer's delivery attention after a publisher retry", async () => {
+test("the scoped read and board report keep delivery attention through a retry and a later delivered answer", async () => {
   const { task, publishing, round, body } = terminalPrototype();
   const decisionAt = prototypeTime(310);
   const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat", text: "Keep the compact layout",
     failingSince: decisionAt };
-  round.decision = { chosen: [], answers: [{ questionId: "layout", options: [1] }], comment: "Keep the compact layout", at: decisionAt,
+  round.decision = { chosen: [], answers: [{ questionId: "layout", options: [0] }], comment: "Keep the compact layout", at: decisionAt,
     decidedBy: { kind: "operator" }, delivery };
   publishing.runs.find(run => run.stageId === "proto-publish")!.attempts.push(stageAttempt(2, 390));
   const readAt = (now + 300) * 1000;
@@ -384,14 +384,27 @@ test("the scoped read and board report keep the saved answer's delivery attentio
   try {
     const panel = () => readNeedsYou(task.project, { kinds: ["prototype"] }, "panel", input.readers);
     const report = () => readNeedsYou(task.project, {}, "stale-first", input.readers);
-    const scoped = await panel();
-    const boardReport = await report();
-    expect(scoped).toMatchObject({ count: 1, staleCount: 0, rows: [{
-      id: "prototype-delivery:round-a", since: decisionAt, stale: false, subject: { reviewId: round.id },
-      target: { kind: "prototype", taskId: task.id, reviewId: round.id },
-      evidence: [expect.stringMatching(/^undelivered:/)],
-    }] });
-    expect(boardReport.rows).toEqual(scoped.rows);
+    const expectDeliveryAttention = async () => {
+      const scoped = await panel();
+      const boardReport = await report();
+      expect(scoped).toMatchObject({ count: 1, staleCount: 0, rows: [{
+        id: "prototype-delivery:round-a", since: decisionAt, stale: false, subject: { reviewId: round.id },
+        target: { kind: "prototype", taskId: task.id, reviewId: round.id },
+        evidence: [expect.stringMatching(/^undelivered:/)],
+      }] });
+      expect(boardReport).toMatchObject({ count: 1, staleCount: 0, rows: scoped.rows });
+    };
+    await expectDeliveryAttention();
+    task.prototypeReviews!.push({
+      ...round, id: "round-b", createdAt: prototypeTime(391), source: { ...round.source, attempt: 2 },
+      publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+      decision: {
+        chosen: [], answers: [{ questionId: "layout", options: [1] }], comment: "Use the spacious layout",
+        at: prototypeTime(395), decidedBy: { kind: "operator" },
+        delivery: { state: "sent", clientMessageId: "next-answer", conversationId: "seat", text: "Use the spacious layout" },
+      },
+    });
+    await expectDeliveryAttention();
     for (const state of ["sent", "acknowledged"] as const) {
       round.decision.delivery = { ...delivery, state };
       expect(await panel()).toMatchObject({ count: 0, rows: [] });
@@ -401,8 +414,12 @@ test("the scoped read and board report keep the saved answer's delivery attentio
 });
 
 test("a newer prototype retires the earlier pending round from the open rows", () => {
-  const { task, round, body } = terminalPrototype();
-  task.prototypeReviews!.push({ ...round, id: "round-b", publicationKey: "fixture-publication-next" });
+  const { task, publishing, round, body } = terminalPrototype();
+  publishing.runs.find(run => run.stageId === "proto-publish")!.attempts.push(stageAttempt(2, 400));
+  task.prototypeReviews!.push({
+    ...round, id: "round-b", createdAt: prototypeTime(400), source: { ...round.source, attempt: 2 },
+    publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+  });
   const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
   expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{ subject: { reviewId: "round-b" }, stale: false }] });
 });
