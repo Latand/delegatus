@@ -168,8 +168,7 @@ below still holds there.
 | M2 | A caller is `root` (the operator's own conversation) or `worker`. The manager attribution names a designated seat, or a deputy of one, as its project's manager. | `src/lib/attention/callerAuthority.ts:58`, `:60`; `bindings.ts:1159-1175`, `:1182-1184`; `src/lib/orchestrator/authority.ts:87` |
 | M3 | One tool call gets at most 30 s. | `src/lib/mcp/server.ts:5156-5158` |
 | M4 | Mutating tools keep durable receipts per `clientRequestId`. A receipt holds a SHA-256 digest of the tool name and arguments, and the answer. | `server.ts:149-234`; record `:696-703`; digest `:2382` |
-| M5 | The established "agent asks, a person confirms once" pattern: a file send refused by a detector answers `confirmation {id, url, expiresAt}`; the paired owner opens the URL and approves once; the approval binds a digest. | `docs/design/telegram-file-confirmation.md`; `src/app/api/telegram/bot/confirmation/route.ts:18-45` |
-| M6 | The browser perimeter for such a confirmation refuses any request that carries an agent's spawn capability and admits only the operator's browser (a live member session in team mode). | `src/lib/voiceCompanion/http.ts:26-36` |
+| M6 | The browser perimeter for companion approvals refuses any request that carries an agent's spawn capability and admits only the operator's browser (a live member session in team mode). | `src/lib/voiceCompanion/http.ts:26-36` |
 | M7 | The relay's owner service tools run only inside a live owner request, so a seat outside such a request cannot call them. | `src/lib/externalRelay/ownerServiceTools.ts:29-32` |
 | M8 | An agent's picture file is admitted only from under the operator's document roots, by the rule `telegram_bot_send_media` already follows. | `src/lib/telegram/bot/service.ts:128-145`; `documents.ts:397` |
 

@@ -1496,7 +1496,7 @@ describe("seat authentication recovery through production seams", () => {
       now: () => clock, origin: clone.pairing.origin });
     const telegram = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => transport,
       clones: { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat),
-        valid: (route, chat) => directory.valid(route, chat), confirmationSender: chat => directory.confirmationSender(chat),
+        valid: (route, chat) => directory.valid(route, chat),
         invalidate: (route, kind) => directory.invalidate(route, kind), hasPairing: () => directory.hasPairing(),
         refreshAuthority: async () => { beforeCloneAuthorityRefresh?.(); await directory.refreshAuthoritySnapshot(); },
         send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
