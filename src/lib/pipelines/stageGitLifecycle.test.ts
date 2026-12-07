@@ -56,6 +56,8 @@ test.each(["failed launch", "pass", "fail", "park", "close"] as const)("hand-set
       expect(f.h.ports.spawnReceipt(f.attempt().launchId!)).toMatchObject({ state: "failed", transcript: null });
       expect(f.attempt().agentPath).toBeNull();
       expect(f.current().state).toBe("needs_decision");
+      f.h.ports.originalLaunchOperations = async () => "rejected";
+      await tickPipelines([], f.h.ports);
     }
     const before = await f.head();
     const receipts = f.markers();
@@ -69,10 +71,37 @@ test.each(["failed launch", "pass", "fail", "park", "close"] as const)("hand-set
   } finally { f.cleanup(); }
 });
 
+test("controller startup retires a retained failed receipt from an older installed guard", async () => {
+  const f = await lane("fixture launch rejected before dispatch");
+  try {
+    const gitDir = await f.git(f.worktree, "rev-parse", "--absolute-git-dir");
+    const ownerFile = path.join(gitDir, "delegatus-stage-owner");
+    fs.writeFileSync(path.join(f.receipt, "owner"), ownerFile);
+    fs.writeFileSync(ownerFile, f.receipt);
+    f.h.ports.originalLaunchOperations = async () => "rejected";
+    expect(fs.readFileSync(path.join(f.receipt, "owner"), "utf8")).toBe(ownerFile);
+    const restarted = await import("./engine?stage-git-rollout-retirement") as typeof import("./engine");
+    await restarted.tickPipelines([], f.h.ports);
+    expect(fs.readFileSync(path.join(f.receipt, "owner"), "utf8")).toBe("/dev/null");
+    const before = await f.head();
+    const result = await f.agentGit(commit, { LLV_STAGE_GIT_RECEIPT: f.receipt, LLV_STAGE_GIT_WORKTREE: f.worktree });
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("binding is retired");
+    expect(await f.head()).toBe(before);
+    expect(f.markers()).toEqual([]);
+  } finally { f.cleanup(); }
+});
+
 test("the legacy /dev/null owner marker reports retirement with the lane recovery route", async () => {
   const f = await lane();
   try {
-    fs.writeFileSync(path.join(f.receipt, "owner"), "/dev/null");
+    const installedHooks = await f.git(f.worktree, "config", "--path", "--get", "core.hooksPath");
+    const installedHook = path.join(path.isAbsolute(installedHooks) ? installedHooks : path.resolve(f.worktree, installedHooks), "reference-transaction");
+    expect(fs.existsSync(installedHook)).toBe(true);
+    const installedContents = fs.readFileSync(installedHook);
+    expect((await closeAndDrain(f.id, { action: "close" }, f.h.ports)).error).toBeUndefined();
+    expect(fs.readFileSync(path.join(f.receipt, "owner"), "utf8")).toBe("/dev/null");
+    expect(fs.readFileSync(installedHook)).toEqual(installedContents);
     const result = await f.agentGit(commit, { LLV_STAGE_GIT_RECEIPT: f.receipt, LLV_STAGE_GIT_WORKTREE: f.worktree });
     expect(result.code).not.toBe(0);
     expect(await f.head()).toBe(f.base);
@@ -90,7 +119,8 @@ test.each(["seat", "operator", "agent"] as const)("skip-stage attributes the res
   try {
     await tickPipelines([f.h.finish(f.attempt().agentPath!, "needs_decision", "Choose the next step")], f.h.ports);
     const actor = role === "operator" ? { kind: "operator" as const } : {
-      kind: "agent" as const, role: role === "seat" ? "orchestrator" : null, conversationId: "conversation_fixture_actor",
+      kind: "agent" as const, role: role === "seat" || role === "agent" ? "orchestrator" : null, conversationId: "conversation_fixture_actor",
+      ...(role === "seat" ? { designatedSeat: true as const } : {}),
     };
     const skipped = await patchPipeline(f.id, { action: "skip-stage" }, f.h.ports, actor);
     expect(skipped.error).toBeUndefined();
@@ -101,13 +131,13 @@ test.each(["seat", "operator", "agent"] as const)("skip-stage attributes the res
 
 test("an aborted commit after close leaves no marker from its prepared transaction", async () => {
   const f = await lane();
-  const gitDir = await f.git(f.worktree, "rev-parse", "--absolute-git-dir");
-  const hooks = path.join(gitDir, "hooks");
+  const commonGitDir = await f.git(f.worktree, "rev-parse", "--git-common-dir");
+  const hooks = path.join(path.isAbsolute(commonGitDir) ? commonGitDir : path.resolve(f.worktree, commonGitDir), "hooks");
   const prepared = path.join(f.root, "transaction-prepared");
   const release = path.join(f.root, "release-transaction");
   let committing: ReturnType<typeof f.agentGit> | undefined;
   fs.writeFileSync(path.join(hooks, "reference-transaction"), `#!/bin/sh
-if [ "$1" = prepared ]; then
+if [ "$1" = prepared ] && [ -n "\${LLV_FIXTURE_PREPARED:-}" ] && [ -n "\${LLV_FIXTURE_RELEASE:-}" ]; then
   cat >/dev/null
   : > "$LLV_FIXTURE_PREPARED"
   while [ ! -e "$LLV_FIXTURE_RELEASE" ]; do sleep 0.01; done

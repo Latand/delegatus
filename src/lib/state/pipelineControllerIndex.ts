@@ -22,6 +22,12 @@ const predicates = (value: string) => {
     "pending-publication": `${at("delivery.active")} = 1 AND ${at("delivery.operation.state")} = 'pending'`,
     "closed-launch": `${at("state")} = 'closed' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
       AND json_extract(attempt.value, '$.state') != 'failed' AND json_extract(attempt.value, '$.verdict') IS NULL`)}`,
+    "stage-git-retirement": attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND (json_extract(attempt.value, '$.state') IN ('passed','failed','skipped')
+        OR json_extract(${value}, '$.state') IN ('closed','completed'))`),
+    "stage-git-failed-launch": `${at("state")} = 'needs_decision' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND json_extract(attempt.value, '$.state') = 'needs_decision'
+      AND json_extract(attempt.value, '$.report') IS NULL AND json_extract(attempt.value, '$.completedAt') IS NULL`)}`,
     activation: attempt(`json_extract(attempt.value, '$.activation') IS NOT NULL`),
     "activation-close": `${at("activationCloseRequested")} = 1`,
     close: `${at("closeTeardown")} IS NOT NULL AND (${at("closeTeardown.phase")} != 'settled'

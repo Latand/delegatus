@@ -1665,7 +1665,7 @@ async function stagedRecoveryHarness(
   const stages = spyOn(registry, "stageStructuredSpawn");
   const attempt = () => loadPipelines()[0]!.runs[0]!.attempts[0]!;
   const wake = async () => { clock += 61_000; await tickPipelines([], { ...h.ports }); };
-  return { h, registry, client, stages, attempt, wake, recover,
+  return { h, registry, client, stages, attempt, wake, recover, root,
     launchId: () => launchId, starts: () => starts, messages: () => messages, lookups,
     advance: (ms: number) => { clock += ms; }, failStatus: (n: number) => { statusFailures = n; } };
 }

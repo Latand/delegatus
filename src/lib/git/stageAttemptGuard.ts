@@ -35,6 +35,11 @@ export async function retireStageGitGuard(launchId: string | null | undefined): 
   } finally { await fs.rm(pending, { force: true }); }
 }
 
+export async function stageGitGuardIsRetired(launchId: string): Promise<boolean> {
+  try { return await fs.readFile(path.join(stageGitReceiptDirectory(launchId), "owner"), "utf8") === RETIRED_STAGE_OWNER; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+
 /** Rehost the original attempt without claiming or refreshing its start head.
  * The launch id selects the receipt; a worktree's newest owner alone must
  * never grant an older conversation the successor's binding. */
@@ -224,6 +229,9 @@ stage_owner_check() {
         [ -z "$release_owner" ] || stage_tag_refuse 'release worktree ownership proof unavailable'
         owner=
       }
+      # The receipt points at the worktree owner file; retirement is written
+      # inside that file, so diagnose its contents before successor handling.
+      [ "$owner" != '${RETIRED_STAGE_OWNER}' ] || stage_binding_refuse 'binding is retired' "$lane"
       if [ "$owner" != "$receipt" ]; then
         stage_binding_refuse 'a successor owns this worktree' "$lane"
       fi

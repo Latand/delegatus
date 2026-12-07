@@ -353,6 +353,15 @@ function isAttempt(value: unknown, index: number): boolean {
       && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationRepairFrom as Record<string, unknown>)[key])
         && Number((attempt.publicationRepairFrom as Record<string, unknown>)[key]) > 0)
     )) &&
+    (attempt.publicationMetadataRewrite === undefined || (
+      attempt.publicationMetadataRewrite !== null && typeof attempt.publicationMetadataRewrite === "object"
+      && !Array.isArray(attempt.publicationMetadataRewrite)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).stageId === "string"
+      && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationMetadataRewrite as Record<string, unknown>)[key])
+        && Number((attempt.publicationMetadataRewrite as Record<string, unknown>)[key]) > 0)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).publishedSha === "string"
+      && /^[0-9a-f]{40}$/i.test((attempt.publicationMetadataRewrite as Record<string, string>).publishedSha)
+    )) &&
     (attempt.publicationRetry === undefined || (
       attempt.publicationRetry !== null && typeof attempt.publicationRetry === "object"
       && !Array.isArray(attempt.publicationRetry)
