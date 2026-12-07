@@ -1117,8 +1117,13 @@ type ProvisioningRehearsal =
   | { ok: false; detail: string };
 
 function provisioningExcerpt(text: string): string {
-  const withoutUrls = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\\]+/gi, "[redacted-url]");
-  return probeExcerpt(redactMonitorText(withoutUrls), PROVISIONING_OUTPUT_CHARS);
+  const redacted = text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\\]+/gi, "[redacted-url]")
+    .replace(/(["'])\/(?:[^\r\n]*?)\1/g, "[redacted-path]")
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi, "[redacted-host]");
+  const safe = redactMonitorText(redacted);
+  return safe.length <= PROVISIONING_OUTPUT_CHARS
+    ? safe : `${safe.slice(0, PROVISIONING_OUTPUT_CHARS - 1)}…`;
 }
 
 function provisioningFailure(reason: string): Extract<ProvisioningRehearsal, { ok: false }> {
@@ -1130,12 +1135,13 @@ function provisioningOutputTail(output: string): string {
     .map(provisioningExcerpt).join(" | ") || "(empty)";
 }
 
-function provisioningMismatch(field: string, expected: string, actual: unknown): Extract<ProvisioningRehearsal, { ok: false }> {
-  let observed: string;
-  if (typeof actual === "string") observed = provisioningExcerpt(JSON.stringify(actual));
-  else if (actual !== null && typeof actual === "object") observed = Array.isArray(actual) ? "array" : "object";
-  else observed = String(actual);
-  return provisioningFailure(`${field} expected ${expected}, got ${observed}`);
+function provisioningMismatch(field: string, expected: string, actual: unknown, timedOut = false): Extract<ProvisioningRehearsal, { ok: false }> {
+  let serialized: string;
+  try { serialized = JSON.stringify(actual) ?? String(actual); }
+  catch { serialized = String(actual); }
+  const observed = provisioningExcerpt(serialized);
+  const timeout = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s | ` : "";
+  return provisioningFailure(`${timeout}${field} expected ${expected}, got ${observed}`);
 }
 
 async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): Promise<ProvisioningRehearsal> {
@@ -1147,24 +1153,25 @@ async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): 
     const reason = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s` : `exited with code ${code}`;
     return provisioningFailure(`${reason} | ${output()}`);
   }
+  const timeout = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s | ` : "";
   const prefix = "provisioning-release ";
   const line = stdout.split("\n").findLast(line => line.startsWith(prefix));
-  if (!line) return provisioningFailure(`missing the provisioning-release report line | ${output()}`);
+  if (!line) return provisioningFailure(`${timeout}missing the provisioning-release report line | ${output()}`);
   let report: Record<string, unknown> | null;
   try {
     report = JSON.parse(line.slice(prefix.length));
   } catch (error) {
-    return provisioningFailure(`invalid provisioning-release report JSON: ${provisioningExcerpt(String(error))}`);
+    return provisioningFailure(`${timeout}invalid provisioning-release report JSON: ${provisioningExcerpt(String(error))}`);
   }
-  if (report === null) return provisioningFailure("invalid provisioning-release report: got null");
+  if (report === null) return provisioningFailure(`${timeout}invalid provisioning-release report: got null`);
   const { workerEntry, runtime, readyFrame, graph } = report;
   const expectedEntry = ".next/server/provision-toolchain-worker.js";
   const expectedRuntime = "bun-container";
-  if (workerEntry !== expectedEntry) return provisioningMismatch("workerEntry", JSON.stringify(expectedEntry), workerEntry);
-  if (runtime !== expectedRuntime) return provisioningMismatch("runtime", JSON.stringify(expectedRuntime), runtime);
-  if (readyFrame !== true) return provisioningMismatch("readyFrame", "true", readyFrame);
+  if (workerEntry !== expectedEntry) return provisioningMismatch("workerEntry", JSON.stringify(expectedEntry), workerEntry, timedOut);
+  if (runtime !== expectedRuntime) return provisioningMismatch("runtime", JSON.stringify(expectedRuntime), runtime, timedOut);
+  if (readyFrame !== true) return provisioningMismatch("readyFrame", "true", readyFrame, timedOut);
   if (typeof graph !== "string" || !/^[a-f0-9]{64}$/.test(graph))
-    return provisioningMismatch("graph", "64 lowercase hexadecimal characters", graph);
+    return provisioningMismatch("graph", "64 lowercase hexadecimal characters", graph, timedOut);
   return { ok: true, workerEntry, runtime, readyFrame };
 }
 

@@ -313,6 +313,38 @@ test("an unhealthy candidate leaves the serving release unchanged", async () => 
   store.close();
 });
 
+test("a refused candidate keeps its diagnosis and health evidence when retirement throws", async () => {
+  const filename = journalFile("candidate-retirement-refused");
+  let store = new RuntimeJournal(filename, { now: () => 1_000 });
+  const adapter = new FakeDeploymentAdapter();
+  const refusal = "candidate provisioning rehearsal timed out after 100s";
+  adapter.candidateHealth = { ...healthy("http://127.0.0.1/candidate"), ok: false, detail: refusal };
+  adapter.retire = async (candidate) => {
+    adapter.calls.push(`retire:${candidate.container}`);
+    throw new Error("injected candidate cleanup failure");
+  };
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "candidate-retirement-refused" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  await coordinator.waitForDeployment(receipt.deploymentId);
+  store.close();
+
+  store = new RuntimeJournal(filename, { now: () => 1_000 });
+  try {
+    const record = store.viewerDeployment(receipt.deploymentId);
+    expect(record).toMatchObject({
+      phase: "failed",
+      terminal: true,
+      error: `${refusal}; candidate cleanup failed: injected candidate cleanup failure`,
+      health: [{ ok: false, detail: refusal }],
+    });
+    expect(record?.error).toContain(refusal);
+    expect(adapter.calls.filter(call => call.startsWith("retire:"))).toHaveLength(1);
+  } finally {
+    store.close();
+  }
+});
+
 test("deployment status exposes exact MCP runtime staging and atomic publication evidence", async () => {
   const store = journal("mcp-publication-status");
   const adapter = new FakeDeploymentAdapter();

@@ -2269,22 +2269,27 @@ const provisioningCases = [
   { name: "nonzero exit", code: 23,
     stdout: ["discarded stdout", ...Array(10).fill("earlier line"), provisioningLine(), `long stdout ${"x".repeat(2000)}`, "last stdout"].join("\n"),
     stderr: ["discarded stderr", ...Array(10).fill("earlier line"), `long stderr ${"y".repeat(2000)}`,
-      `last stderr https://${["private-registry", "invalid"].join(".")}/packages /${["home", "fixture-owner", "cache"].join("/")}`].join("\n"),
+      `last stderr ${["registry-fixture", "invalid"].join(".")} \"/${["fixture owner", "cache"].join("/")}\"`].join("\n"),
     expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr"] },
   { name: "timeout", stdout: "started receiving receipt", stderr: "still waiting",
     expected: ["timed out after 100s", "stdout:", "started receiving receipt", "stderr:", "still waiting"] },
+  { name: "timeout exit zero without receipt", stdout: "descendant holds the output pipe", code: 0,
+    expected: ["timed out after 100s", "missing the provisioning-release report line"] },
+  { name: "timeout exit zero with valid receipt", stdout: provisioningLine(), code: 0, expected: [] },
   { name: "missing report", stdout: "stdout without a receipt", stderr: provisioningLine(),
     expected: ["missing the provisioning-release report line", "stdout without a receipt"] },
   { name: "workerEntry mismatch", stdout: provisioningLine({ workerEntry: "wrong-worker.js" }),
     expected: ['workerEntry expected ".next/server/provision-toolchain-worker.js", got "wrong-worker.js"'] },
   { name: "runtime mismatch", stdout: `${provisioningLine()}\n${provisioningLine({ runtime: "bun-container " })}`,
     expected: ['runtime expected "bun-container", got "bun-container "'] },
+  { name: "runtime mismatch preserves significant spaces", stdout: provisioningLine({ runtime: "bun  container" }),
+    expected: ['runtime expected "bun-container", got "bun  container"'] },
   { name: "readyFrame mismatch", stdout: provisioningLine({ readyFrame: false }),
     expected: ["readyFrame expected true, got false"] },
   { name: "graph mismatch", stdout: provisioningLine({ graph: `bad digest ${"z".repeat(2000)}` }),
     expected: ['graph expected 64 lowercase hexadecimal characters, got "bad digest'] },
-  { name: "non-string graph", stdout: provisioningLine({ graph: {} }),
-    expected: ["graph expected 64 lowercase hexadecimal characters, got object"] },
+  { name: "structured graph mismatch", stdout: provisioningLine({ graph: { actual: "bad digest", nested: [1, true] } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"actual":"bad digest","nested":[1,true]}'] },
   { name: "invalid JSON", stdout: 'provisioning-release {"workerEntry":',
     expected: ["invalid provisioning-release report", "JSON"] },
   { name: "null report", stdout: "provisioning-release null",
@@ -2326,7 +2331,7 @@ test.each(provisioningCases)("candidate provisioning reports $name", async ({ na
           return spawn(argv, options);
         };
       }
-      if (fault === "timeout") {
+      if (fault.startsWith("timeout")) {
         const schedule = setTimeout;
         globalThis.setTimeout = (expire, delay) => {
           if (delay !== 100_000) return schedule(expire, delay);
@@ -2369,7 +2374,8 @@ case "$*" in
   *verify-provisioning-release.mjs)
     printf '%s\\n' "$FIXTURE_STDOUT"
     printf '%s\\n' "$FIXTURE_STDERR" >&2
-    ${name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
+    ${name === "timeout exit zero without receipt" || name === "timeout exit zero with valid receipt"
+    ? ': > "$FIXTURE_READY"; sleep 10 & exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
   *) exit 1 ;;
 esac
 `,
@@ -2410,8 +2416,10 @@ esac
         health: [{ ok: false, detail, localChecks: { readiness: { ok: false, detail } } }] });
       for (const fragment of expected) expect(detail).toContain(fragment);
       expect(detail.length).toBeLessThan(1000);
-      for (const privateText of ["discarded stdout", "discarded stderr", "private-registry", "fixture-owner"])
+      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner"])
         expect(detail).not.toContain(privateText);
+      for (const privateText of ["registry-fixture.invalid", "fixture owner"])
+        expect(result.stdout).not.toContain(privateText);
     } finally { reader.close(); }
   } finally {
     await server.stop(true);

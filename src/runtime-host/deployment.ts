@@ -490,13 +490,22 @@ export class ViewerDeploymentCoordinator {
           const evidence = await this.adapter.verifyCandidate(status.candidate);
           const health = [...status.health, evidence];
           if (!evidence.ok) {
-            await this.adapter.retire(status.candidate);
+            const refusal = evidence.detail ?? "candidate health gate failed";
+            /* Keep the diagnosis and its evidence durable before retirement:
+               image cleanup can fail, and must never replace the reason the
+               candidate was refused. */
             status = this.journal.updateViewerDeployment(status.deploymentId, {
               health,
+              error: refusal,
+              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
+            });
+            let error = refusal;
+            try { await this.adapter.retire(status.candidate!); }
+            catch (cleanupError) { error += `; candidate cleanup failed: ${safeError(cleanupError)}`; }
+            status = this.journal.updateViewerDeployment(status.deploymentId, {
               phase: "failed",
               terminal: true,
-              error: evidence.detail ?? "candidate health gate failed",
-              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
+              error,
             });
             continue;
           }
