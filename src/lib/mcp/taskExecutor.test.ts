@@ -706,7 +706,7 @@ test.each(["fits", "overflows"] as const)("an interrupted append that %s replays
   }
 
   const other = await runAsMcpHttpCaller({ capability: capabilities[1]! }, () => executor.callTool("update_task", args, {}));
-  expect(other).toMatchObject({ ok: false, code: "outcome_unknown" });
+  expect(other).toMatchObject({ ok: false, code: "idempotency_conflict" });
   const later = { details: "x", note: "Later edit" };
   expect(await call(executor, "update_task", { taskId, ...later, clientRequestId: `edit-${clientRequestId}` })).toMatchObject({ ok: true });
 
