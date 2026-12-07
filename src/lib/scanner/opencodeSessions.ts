@@ -3,6 +3,7 @@ import { mapCooperatively } from "@/lib/cooperative";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { projectIdentityFromRepositoryRoot, repositoryRootForPath } from "@/lib/projects/identity";
 
 import { describeOpenCodeSession, projectInfoForOpenCodeSession, type FileDescription } from "./describe";
 import {
@@ -28,20 +29,37 @@ function openCodeDataRoots(): string[] {
 
 function projectForSession({ cwd, gitProject }: OpenCodeSession, dataRoots: readonly string[]) {
   if (gitProject) {
+    const liveRepository = repositoryRootForPath(cwd);
+    if (liveRepository) {
+      const identity = projectIdentityFromRepositoryRoot(liveRepository);
+      // OpenCode v2.4.5 derives a Git project ID from its normalized origin.
+      // This check detects a replaced recorded repository even when its old
+      // worktree has disappeared and the repository path itself was reused.
+      if (identity?.canonicalRemote && !identity.canonicalRemote.startsWith("local:")
+        && createHash("sha1").update(`git-remote:${identity.canonicalRemote}`).digest("hex") !== gitProject.id) return null;
+    }
     for (const data of dataRoots) {
       const container = path.join(data, "worktree", gitProject.id.slice(0, 6));
       const relative = path.relative(container, cwd);
       const name = relative.split(path.sep)[0];
       if (name && name !== ".." && !path.isAbsolute(relative)) {
-        return projectInfoForOpenCodeSession(cwd, { checkout: path.join(container, name), repository: gitProject.repository });
+        const info = projectInfoForOpenCodeSession(cwd, { checkout: path.join(container, name), repository: gitProject.repository });
+        return info && nativeRepositoryMatches(gitProject.id, gitProject.repository) ? info : null;
       }
     }
     // OpenCode can record sessions from arbitrary Git worktrees too. Apply
     // the saved repository relation even when the cwd is outside its managed
     // <data>/worktree container.
-    return projectInfoForOpenCodeSession(cwd, { checkout: cwd, repository: gitProject.repository });
+    const info = projectInfoForOpenCodeSession(cwd, { checkout: cwd, repository: gitProject.repository });
+    return info && nativeRepositoryMatches(gitProject.id, gitProject.repository) ? info : null;
   }
   return projectInfoForOpenCodeSession(cwd);
+}
+
+function nativeRepositoryMatches(id: string, repository: string): boolean {
+  const identity = projectIdentityFromRepositoryRoot(repositoryRootForPath(repository) ?? repository);
+  if (!identity?.canonicalRemote || identity.canonicalRemote.startsWith("local:")) return true;
+  return createHash("sha1").update(`git-remote:${identity.canonicalRemote}`).digest("hex") === id;
 }
 
 export interface OpenCodeRawEntry {

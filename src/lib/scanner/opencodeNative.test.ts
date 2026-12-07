@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -54,7 +55,7 @@ function session(id: string, cwd: string, title: string, projectId = "global") {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, projectId, id, cwd, title, version, start, start + 1000);
 }
 
-const gitProjectId = "c".repeat(40);
+const gitProjectId = createHash("sha1").update("git-remote:fictional.example/clay-lab").digest("hex");
 function deletedNativeCheckout() {
   db.query("INSERT INTO project VALUES (?, ?, 'git')").run(gitProjectId, repoA);
   const native = path.join(openCodeDataDirectory(), "worktree", gitProjectId.slice(0, 6), "kiln-notes");
@@ -70,11 +71,11 @@ function part(sessionId: string, id: string, ordinal: number, data: { type: stri
   db.query("INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, ?, ?, ?)").run(sessionId, id, ordinal, data.type, start, start, JSON.stringify(data));
 }
 
-function repo(name: string): string {
+function repo(name: string, remoteName = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")): string {
   const cwd = path.join(root, name);
   fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
   fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
-  fs.writeFileSync(path.join(cwd, ".git", "config"), "[core]\nrepositoryformatversion = 0\n");
+  fs.writeFileSync(path.join(cwd, ".git", "config"), `[core]\nrepositoryformatversion = 0\n[remote \"origin\"]\nurl = https://fictional.example/${remoteName}.git\n`);
   return cwd;
 }
 
@@ -177,7 +178,8 @@ test("a cold native worktree needs unique Git project evidence", async () => {
   expect(grouped.description).toMatchObject({ project: parent, worktree: "kiln-notes", projectRoot: repoA });
   expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
 
-  db.query("INSERT INTO project VALUES (?, ?, 'git')").run("cccccc" + "d".repeat(34), repoB);
+  const collidingProjectId = gitProjectId.slice(0, 6) + (gitProjectId[6] === "d" ? "e" : "d") + "e".repeat(33);
+  db.query("INSERT INTO project VALUES (?, ?, 'git')").run(collidingProjectId, repoB);
   const ambiguous = (await describeClay())!;
   expect(ambiguous.description.project).toStartWith("dir-");
   expect(readOpenCodeSession(grouped.path)).toBeNull();
@@ -713,6 +715,27 @@ test("native Git attribution rejects reused sibling worktree paths and plain dir
   expect(directoryProject).not.toBe(original.description.project);
   const directoryLocator = openCodePath({ id: "ses_clay", cwd: sibling }, database, directoryProject);
   await assertUnavailable(directoryProject, [original.path, directoryLocator], "c".repeat(32));
+});
+
+test("OpenCode sessions in a second clone and its linked worktree keep the shared repository project", async () => {
+  deletedNativeCheckout();
+  const clone = repo("Clay Lab clone", "clay-lab");
+  db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(clone);
+
+  const describeClay = async () => (await discoverOpenCodeSessions()).entries
+    .find(entry => openCodeSessionId(entry.path) === "ses_clay");
+  const parent = projectForCwd(repoA)!;
+  const cloned = (await describeClay())!;
+  expect(cloned.description).toMatchObject({ project: parent, projectRoot: clone });
+  expect(readOpenCodeSession(cloned.path)?.messages).toHaveLength(2);
+
+  const sibling = path.join(root, "clay-linked-worktree");
+  fs.mkdirSync(sibling, { recursive: true });
+  fs.writeFileSync(path.join(sibling, ".git"), `gitdir: ${path.join(clone, ".git", "worktrees", "clay-linked-worktree")}\n`);
+  db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(sibling);
+  const linked = (await describeClay())!;
+  expect(linked.description).toMatchObject({ project: parent, worktree: "clay-linked-worktree" });
+  expect(readOpenCodeSession(linked.path)?.messages).toHaveLength(2);
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {

@@ -969,7 +969,9 @@ export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: st
       const liveRepository = worktreeFromGitFile(cwd)?.repo || repositoryRootForPath(cwd);
       if (!liveRepository) return null;
       try {
-        if (fs.realpathSync.native(liveRepository) !== fs.realpathSync.native(hint.repository)) return null;
+        const liveIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(liveRepository));
+        const recordedIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(hint.repository));
+        if (!liveIdentity || !recordedIdentity || liveIdentity.project !== recordedIdentity.project) return null;
       } catch {
         return null;
       }
@@ -978,9 +980,10 @@ export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: st
   const info = projectInfoFromCwd(cwd, undefined, true) ?? unresolvedProjectInfo();
   if (!hint) return info;
   if (info.repo) {
-    if (info.repo === hint.repository) return info;
     try {
-      return fs.realpathSync.native(info.repo) === fs.realpathSync.native(hint.repository) ? info : null;
+      const liveIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(info.repo));
+      const recordedIdentity = projectIdentityFromRepositoryRoot(fs.realpathSync.native(hint.repository));
+      return liveIdentity && recordedIdentity && liveIdentity.project === recordedIdentity.project ? info : null;
     } catch {
       return null;
     }
