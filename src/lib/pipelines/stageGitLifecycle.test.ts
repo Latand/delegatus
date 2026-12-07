@@ -114,20 +114,23 @@ if [ "$1" = prepared ]; then
 fi
 `, { mode: 0o700 });
   try {
+    const first = await f.agentGit(commit);
+    expect(first.code, first.stderr).toBe(0);
     const beforeHead = await f.head();
     const beforeMarkers = f.markers();
+    expect(beforeMarkers).toEqual([beforeHead]);
     committing = f.agentGit(commit, { LLV_FIXTURE_PREPARED: prepared, LLV_FIXTURE_RELEASE: release });
     const deadline = Date.now() + 5_000;
     while (!fs.existsSync(prepared) && Date.now() < deadline) await Bun.sleep(10);
     expect(fs.existsSync(prepared)).toBe(true);
-    expect(fs.readdirSync(path.join(f.receipt, "commits")).some(name => name.startsWith(".pending-"))).toBe(true);
+    expect(f.markers()).toEqual(beforeMarkers);
     expect((await closeAndDrain(f.id, { action: "close" }, f.h.ports)).error).toBeUndefined();
     fs.writeFileSync(release, "continue");
     const result = await committing;
     expect(result.code).not.toBe(0);
     expect(await f.head()).toBe(beforeHead);
     expect(f.markers()).toEqual(beforeMarkers);
-    expect(fs.readdirSync(path.join(f.receipt, "commits")).some(name => name.startsWith(".pending-"))).toBe(false);
+    expect(f.markers().some(name => name.startsWith(".pending-"))).toBe(false);
   } finally {
     fs.writeFileSync(release, "continue");
     if (committing) await committing.catch(() => undefined);
