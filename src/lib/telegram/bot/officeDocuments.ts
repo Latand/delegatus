@@ -339,43 +339,23 @@ function rejectWordImports(members: Array<[string, Buffer, string]>): void {
   }
 }
 
-const LITERAL_SPREADSHEET_PARTS = new Set([
-  "[Content_Types].xml", "_rels/.rels",
-  "docProps/app.xml", "docProps/core.xml",
-  "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/sharedStrings.xml", "xl/styles.xml",
-]);
-const NUMBERED_SPREADSHEET_PART = /^xl\/(?:worksheets\/sheet|theme\/theme)[0-9]+\.xml$/;
-const SHEET_COMPUTATION_TAGS = new Set(["f", "definedName", "formula", "formula1", "formula2", "numFmt", "extLst"]);
-
 /** Inspect a package with {@link inspectOfficeZip} and hand every member, with
  * the text {@link officeXmlText} reads from it, to `visit`. Text is read once
  * the whole package has been checked, so the Word styles of each package
  * (the file itself or an embedded one) apply to all of its parts. */
-export function inspectOfficePackage(bytes: Buffer, maxBytes: number, visit: (name: string, bytes: Buffer, text: string | null, fullCalcOnLoad: boolean) => void): { names: Set<string>; requiresConsent: boolean } {
+export function inspectOfficePackage(bytes: Buffer, maxBytes: number, visit: (name: string, bytes: Buffer, text: string | null) => void): Set<string> {
   const members: Array<[string, Buffer, string]> = [];
   const names = inspectOfficeZip(bytes, maxBytes, (name, content, prefix) => { members.push([name, content, prefix]); });
   rejectWordImports(members);
   const styles = new Map<string, WordStyles | undefined>();
-  let workbookFullCalcOnLoad = false, otherFullCalcOnLoad = false;
-  let literalSpreadsheet = true;
   for (const [name, content, prefix] of members) {
     if (!styles.has(prefix)) {
       const own = members.filter(member => member[2] === prefix).map(([member, data]) => [member.slice(prefix.length).toLowerCase(), data] as const);
       styles.set(prefix, packageWordStyles(new Map(own)));
     }
-    const inspection = officeXmlTextInspection(name, content, styles.get(prefix));
-    if (inspection.fullCalcOnLoad) {
-      if (name === "xl/workbook.xml") workbookFullCalcOnLoad = true;
-      else otherFullCalcOnLoad = true;
-    }
-    // Writers such as openpyxl set fullCalcOnLoad even on literal-cell books.
-    // Waive that warning only for a basic workbook whose every part has been
-    // inspected, including worksheets that follow workbook.xml in the ZIP.
-    literalSpreadsheet &&= !inspection.calculatedContent
-      && (LITERAL_SPREADSHEET_PARTS.has(name) || NUMBERED_SPREADSHEET_PART.test(name));
-    visit(name, content, inspection.text, inspection.fullCalcOnLoad);
+    visit(name, content, officeXmlText(name, content, styles.get(prefix)));
   }
-  return { names, requiresConsent: otherFullCalcOnLoad || (workbookFullCalcOnLoad && !literalSpreadsheet) };
+  return names;
 }
 
 /* The displayed reading. Word, Excel and PowerPoint lay out only part of the
@@ -594,11 +574,9 @@ function displayedText(styles: WordStyles | undefined) {
  * display cannot split a token it does. Those trim only a leaf that does not
  * itself preserve its spaces. Fatal decoding and parsing apply to XML parts
  * even after a secret is found. */
-function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyles): {
-  text: string | null; fullCalcOnLoad: boolean; calculatedContent: boolean;
-} {
+export function officeXmlText(name: string, bytes: Buffer, styles?: WordStyles): string | null {
   if (!/\.(?:xml|rels|vml|svg)$/i.test(name) && !startsWithXml(bytes, xmlEncoding(bytes))) {
-    return { text: null, fullCalcOnLoad: false, calculatedContent: false };
+    return null;
   }
   const pieces: string[] = [];
   const compact: string[] = [];
@@ -607,7 +585,6 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
   const formulaLiterals: string[] = [];
   let formulaDepth = 0;
   let formulaText = "";
-  let fullCalcOnLoad = false, calculatedContent = false;
   const open: SaxesTagNS[] = [];
   const hasChild: boolean[] = [];
   const preserve: boolean[] = [];
@@ -642,13 +619,7 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
       preserve.push(preserved);
       ownPreserve.push(own);
       shown.open(tag, resolve);
-      if (SHEET.has(tag.uri)) {
-        if (tag.local === "calcPr" && /^(?:1|true|on)$/i.test(plainValue(tag, "fullCalcOnLoad") ?? "")) fullCalcOnLoad = true;
-        if (tag.local === "f") { formulaDepth++; formulaText = ""; }
-        calculatedContent ||= SHEET_COMPUTATION_TAGS.has(tag.local);
-      }
-      calculatedContent ||= (tag.uri === COMPATIBILITY && tag.local === "AlternateContent")
-        || (tag.local === "Relationship" && plainValue(tag, "TargetMode")?.toLowerCase() === "external");
+      if (SHEET.has(tag.uri) && tag.local === "f") { formulaDepth++; formulaText = ""; }
       if (tag.local === "numFmt") {
         const format = Object.values(tag.attributes).find(value => value.uri === "" && value.local === "formatCode")?.value;
         if (format) {
@@ -681,12 +652,5 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
     },
   });
   // Attribute values are separate from the displayed text and from each other.
-  return {
-    text: [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n"),
-    fullCalcOnLoad, calculatedContent,
-  };
-}
-
-export function officeXmlText(name: string, bytes: Buffer, styles?: WordStyles): string | null {
-  return officeXmlTextInspection(name, bytes, styles).text;
+  return [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n");
 }

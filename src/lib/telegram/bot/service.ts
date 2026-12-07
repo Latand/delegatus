@@ -46,9 +46,7 @@ import {
   type TelegramBotSendAnswer,
   type TelegramBotStatusPayload,
 } from "./contracts";
-import { assertSafeDocumentMetadata, checkPhotoBytes, defaultDocumentRoots, documentLocationWarnings, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment, type DocumentWarning } from "./documents";
-import { FileSendConfirmations, fileSendDigest, warningFingerprints, type FileSendApproval } from "./fileConfirmations";
-import type { FileConfirmationView, FileSendOptions } from "./fileConfirmationContract";
+import { assertSafeDocumentMetadata, checkPhotoBytes, defaultDocumentRoots, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment } from "./documents";
 import { TelegramBotStore, type BotRow, type ChatRow, type TgChat, type TgUpdate, type TgUser } from "./store";
 import { admitReportReplies, drainReportReplies, productionReportReplyPorts, type ReportReplyPorts } from "./reportReplies";
 import { outboundPostingAllowed, recordOutbound, outboundState, type OutboundMessage, type PublicationTarget } from "./outbound";
@@ -102,7 +100,6 @@ export interface TelegramBotDependencies {
   removeSendingToken?(botId: string): void;
   removeSendingTokens?(): void;
   now(): Date;
-  fileConfirmationId?(): string;
   sleep(ms: number, signal: AbortSignal): Promise<void>;
   conversationTitle(conversationId: string): string | null;
   /** The Viewer host's home (for the default document root) and the state
@@ -142,13 +139,13 @@ const PHOTO_CAPTION_MAX_CHARS = 1024;
  * in the state directory, a cached QR code in a dot-directory) would be one
  * call from a chat.
  */
-async function photoBlob(filename: string, index: number, roots: readonly string[], environment: DocumentEnvironment, warnings?: DocumentWarning[]): Promise<{ blob: Blob; sha256: string; resolvedPath: string }> {
+async function photoBlob(filename: string, index: number, roots: readonly string[], environment: DocumentEnvironment): Promise<Blob> {
   if (!path.isAbsolute(filename)) throw new TelegramBotError("photo_invalid", `photo ${index + 1} needs an absolute local path`);
   let bytes: Buffer;
-  let resolvedPath: string;
   try {
-    ({ bytes, real: resolvedPath } = readUnderRoots(filename, roots, environment, PHOTO_MAX_BYTES, undefined, warnings));
+    ({ bytes } = readUnderRoots(filename, roots, environment, PHOTO_MAX_BYTES, undefined, assertSafeDocumentMetadata));
   } catch (error) {
+    if (error instanceof TelegramBotError) throw error;
     if (error instanceof DocumentRefusal && (error.code === "document_outside_roots" || error.code === "document_forbidden_path")) {
       throw new TelegramBotError(error.code, `photo ${index + 1}: ${error.message}`);
     }
@@ -158,7 +155,7 @@ async function photoBlob(filename: string, index: number, roots: readonly string
     // The existing dimension rule admits at most 25M pixels (5000²).
     // Relay uploads apply their narrower 20M cap at their own call site.
     const type = await checkPhotoBytes(bytes, 25_000_000);
-    return { resolvedPath, blob: new Blob([Uint8Array.from(bytes)], { type }), sha256: createHash("sha256").update(bytes).digest("hex") };
+    return new Blob([Uint8Array.from(bytes)], { type });
   } catch {
     throw new TelegramBotError("photo_invalid", `photo ${index + 1} must be a decodable JPEG or PNG within Telegram's photo dimensions`);
   }
@@ -330,91 +327,8 @@ export class TelegramBotService {
   private offset: number | null = null;
   private backoffMs = NETWORK_BACKOFF_MIN_MS;
 
-  private readonly fileConfirmations: FileSendConfirmations;
-  constructor(private readonly deps: TelegramBotDependencies) {
-    this.fileConfirmations = new FileSendConfirmations(() => this.store(), () => deps.now(), deps.fileConfirmationId);
-  }
-  fileConfirmation(id: string): FileConfirmationView { return this.fileConfirmations.read(id); }
-  /** Only the owner route calls this, with a live authorization recheck. No send input accepts a grant. */
-  decideFileConfirmation(id: string, digest: string, approve: boolean, authorize: () => string | void) {
-    return this.fileConfirmations.decide(id, digest, approve, authorize, (kind, input, approval) =>
-      kind === "document" ? this.sendDocumentChecked(input, approval) : this.sendMediaChecked(input, approval));
-  }
-  private fileOptions(input: TelegramFileSendInput, chat: ChatRow): FileSendOptions {
-    const positive = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
-    return { conversationId: input.conversationId, clientRequestId: String(input.clientRequestId).trim(), chat: chat.chatId,
-      topicId: positive(input.topicId), replyToMessageId: positive(input.replyToMessageId), format: input.format === "html" ? "html" : "plain", silent: input.silent === true };
-  }
-  private fileApprovalCheck(chat: ChatRow, botId: string, authorize: (dispatch: boolean) => void) {
-    return (selected?: PostingBot, dispatch = false) => {
-      const current = this.store().chat(chat.chatId);
-      if (this.fileSenderIdentity(chat) !== botId
-        || (selected && (selected.clone ? cloneSenderIdentity(selected.clone) : selected.id) !== botId))
-        throw new TelegramBotError("confirmation_invalid", "The connected bot changed after this confirmation was requested.");
-      const refusal = current ? postRefusal(current) : null;
-      if (!current || refusal) throw new TelegramBotError(refusal?.code ?? "chat_not_allowed", refusal?.reason ?? "The destination is no longer available.");
-      authorize(dispatch);
-    };
-  }
-  private async admitFileSend(kind: "document" | "media", chat: ChatRow, options: FileSendOptions, files: FileConfirmationView["files"], reasons: DocumentWarning[], approval?: FileSendApproval) {
-    if (!approval && !reasons.length) return;
-    const clones = this.deps.clones;
-    if (clones && chat.type === "private") await clones.route(chat.chatId);
-    else await clones?.refreshAuthority?.();
-    const botId = this.fileSenderIdentity(chat);
-    const snapshot = { kind, chatId: chat.chatId, chatTitle: chat.title, topicId: options.topicId, options, files, reasons };
-    const warnings = warningFingerprints(reasons);
-    const check = (sender: string, authorize: (dispatch: boolean, currentWarnings: string[]) => void) =>
-      this.fileApprovalCheck(chat, sender, dispatch => {
-        if (dispatch && kind === "document") {
-          const roots = this.documentRoots(this.store()).roots;
-          let location: DocumentWarning[];
-          try { location = documentLocationWarnings(files[0]!, roots, this.deps.documentEnvironment()); }
-          catch (error) {
-            if (!(error instanceof DocumentRefusal)) throw error;
-            throw new TelegramBotError("confirmation_invalid", "The document location is no longer allowed.");
-          }
-          authorize(dispatch, [...warnings, ...warningFingerprints(location)]);
-        } else {
-          authorize(dispatch, warnings);
-        }
-      });
-    if (approval) {
-      if (!botId || fileSendDigest({ ...snapshot, botId }) !== approval.digest)
-        throw new TelegramBotError("confirmation_invalid", "The file, warnings, destination or sender changed after this confirmation was requested.");
-      const file = check(botId, (dispatch, currentWarnings) => {
-        if (!currentWarnings.every(warning => approval.warnings.includes(warning)))
-          throw new TelegramBotError("confirmation_invalid", "The document now needs a new review.");
-        approval.authorize(dispatch);
-      });
-      file();
-      return { file, senderId: botId };
-    }
-    const first = reasons[0]!, secretClass = reasons.find(reason => reason.secretClass)?.secretClass;
-    if (!botId) throw new TelegramBotError(first.code, `${first.reason} Refresh the chat's sender in Delegatus before requesting confirmation.`, { secretClass });
-    const operation = { ...snapshot, botId };
-    if (kind === "document") {
-      const digest = fileSendDigest(operation);
-      if (this.fileConfirmations.isOwnerApproved(digest, warnings)) {
-        const file = check(botId, (_dispatch, currentWarnings) => {
-          if (!this.fileConfirmations.isOwnerApproved(digest, currentWarnings))
-            throw new TelegramBotError("confirmation_invalid", "This file approval is no longer available.");
-        });
-        return { file, senderId: botId };
-      }
-    }
-    const confirmation = this.fileConfirmations.request(operation);
-    throw new TelegramBotError(first.code, `${first.reason} The owner can confirm this exact send in Delegatus: ${confirmation.url}`, { secretClass, confirmation });
-  }
+  constructor(private readonly deps: TelegramBotDependencies) {}
 
-  private fileSenderIdentity(chat: ChatRow): string | null {
-    const cloneId = this.deps.clones?.confirmationSender(chat.chatId);
-    // When a Celestia pairing exists, an approval must name a clone. A cold or
-    // ambiguous clone directory waits for discovery instead of binding to a bot.
-    if (cloneId) return cloneId;
-    if (this.deps.clones?.privateRefusal?.()) return null;
-    return (chat.type !== "private" && this.store().assignedBot(chat.chatId)) || this.storedBotId();
-  }
   private async fileSendStore(input: TelegramFileSendInput): Promise<TelegramBotStore> {
     if (this.storedBotId()) return this.connectedStore();
     const store = this.store();
@@ -945,7 +859,6 @@ export class TelegramBotService {
   async remove(): Promise<TelegramBotStatusPayload> {
     await this.stopPoller();
     await this.stopPublications();
-    this.fileConfirmations.clear();
     this.storeCache?.close();
     this.storeCache = null;
     this.selectorCache = null;
@@ -1659,8 +1572,7 @@ export class TelegramBotService {
 
   /** One photo or one atomic Telegram album, using the text send's claim and
       outgoing-message journal. Every image is loaded before transport starts. */
-  sendMedia(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> { return this.sendMediaChecked(input); }
-  private async sendMediaChecked(input: TelegramFileSendInput, approval?: FileSendApproval): Promise<TelegramBotSendAnswer> {
+  async sendMedia(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     const store = await this.fileSendStore(input);
     const chat = this.resolveChat(store, input.chat);
     const refusal = postRefusal(chat);
@@ -1671,12 +1583,11 @@ export class TelegramBotService {
     const legacyClientRequestId = `media:${clientRequestId}`;
     const legacyRow = store.sendRow(callerKey, legacyClientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, legacyClientRequestId) : null;
-    const sendCallerKey = approval ? `confirmed-media:${callerKey}` : legacyRow && legacyKind !== "text" ? callerKey : `media:${callerKey}`;
+    const sendCallerKey = legacyRow && legacyKind !== "text" ? callerKey : `media:${callerKey}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
     const claim = store.claimSend(sendCallerKey, sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId, chat.chatId, this.deps.now());
     const sendRequestId = sendCallerKey === callerKey ? legacyClientRequestId : clientRequestId;
     if (!claim.claimed) {
-      if (approval) throw new TelegramBotError("confirmation_invalid", "This confirmation already has a send claim; it cannot be replayed.");
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
         return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true };
@@ -1684,9 +1595,7 @@ export class TelegramBotService {
       throw new TelegramBotError("send_uncertain", "an earlier media send under this clientRequestId never finished, so it may already be posted; keep the same clientRequestId", { refusals: publicRefusals(claim.row.attempts) });
     }
 
-    let images: Array<TelegramBotMediaInput & { blob: Blob; sha256: string; resolvedPath: string }>;
-    let fileAuthority: PostingAuthority | undefined;
-    const reasons: DocumentWarning[] = [];
+    let images: Array<{ caption: string; blob: Blob }>;
     try {
       const roots = this.documentRoots(store).roots;
       const environment = this.deps.documentEnvironment();
@@ -1698,16 +1607,14 @@ export class TelegramBotService {
         }
         const { path: filename, caption } = image as TelegramBotMediaInput;
         if (caption.length > PHOTO_CAPTION_MAX_CHARS) throw new TelegramBotError("text_too_long", `photo ${index + 1} caption exceeds 1024 characters`);
-        images.push({ path: filename, caption, ...await photoBlob(filename, index, roots, environment, reasons) });
+        images.push({ caption, blob: await photoBlob(filename, index, roots, environment) });
       }
-      fileAuthority = await this.admitFileSend("media", chat, { ...this.fileOptions(input, chat), images: images.map(image => ({ path: image.path, caption: image.caption })) },
-        images.map(image => ({ path: image.path, resolvedPath: image.resolvedPath, filename: path.basename(image.path), sha256: image.sha256, bytes: image.blob.size })), reasons, approval);
     } catch (error) {
       store.failSend(sendCallerKey, sendRequestId, error instanceof TelegramBotError ? error.code : "photo_invalid", []);
       throw error;
     }
 
-    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos", fileAuthority);
+    const selection = this.selection(chat, sendCallerKey, sendRequestId, "canSendPhotos");
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
@@ -1732,10 +1639,6 @@ export class TelegramBotService {
     const publication = this.publicationMetadata(null, "agent", `${sendCallerKey}:${sendRequestId}`, input.conversationId, replyTo);
     let result = await transport.call<TgSent | TgSent[]>(method, params);
     if (!result.ok && result.migrateToChatId) {
-      if (fileAuthority) {
-        store.failSend(sendCallerKey, sendRequestId, "confirmation_invalid", []);
-        throw new TelegramBotError("confirmation_invalid", "Telegram changed the destination; request confirmation for the new chat.");
-      }
       store.migrateChat(chatId, result.migrateToChatId);
       chatId = result.migrateToChatId;
       selection.migrate(chatId);
@@ -1783,8 +1686,7 @@ export class TelegramBotService {
       document roots, its type, its size and the secret scan, and loaded,
       before Telegram is called; any refusal settles the claim as failed with
       nothing posted, so a corrected retry under the same key may send. */
-  sendDocument(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> { return this.sendDocumentChecked(input); }
-  private async sendDocumentChecked(input: TelegramFileSendInput, approval?: FileSendApproval): Promise<TelegramBotSendAnswer> {
+  async sendDocument(input: TelegramFileSendInput): Promise<TelegramBotSendAnswer> {
     assertSafeDocumentMetadata(input.chat, input.conversationId, input.clientRequestId);
     const store = await this.fileSendStore(input);
     const chat = this.resolveChat(store, input.chat);
@@ -1794,12 +1696,11 @@ export class TelegramBotService {
     if (typeof input.clientRequestId !== "string" || !input.clientRequestId.trim()) throw new TelegramBotError("bad_request", "clientRequestId is required");
     /* Documents have no legacy receipts, so they claim only in their own
        namespace, beside the `text:` and `media:` ones. */
-    const callerKey = `${approval ? "confirmed-document" : "document"}:${input.conversationId ?? "unidentified"}`;
+    const callerKey = `document:${input.conversationId ?? "unidentified"}`;
     const clientRequestId = input.clientRequestId.trim();
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
     const claim = store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now());
     if (!claim.claimed) {
-      if (approval) throw new TelegramBotError("confirmation_invalid", "This confirmation already has a send claim; it cannot be replayed.");
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);
         return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true };
@@ -1808,26 +1709,21 @@ export class TelegramBotService {
     }
 
     let document: ReturnType<typeof loadDocument>;
-    let fileAuthority: PostingAuthority | undefined;
-    const reasons: DocumentWarning[] = [];
     try {
-      document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment(), reasons);
+      document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment());
       if (document.caption) {
         const rendered = input.format === "html" ? telegramHtmlText(document.caption) : telegramCaption(document.caption, false).caption;
         if (rendered !== document.caption) assertSafeDocumentMetadata(rendered);
       }
-      const filename = (input.document as { path: string }).path;
-      fileAuthority = await this.admitFileSend("document", chat, { ...this.fileOptions(input, chat), document: { path: filename, filename: document.filename, caption: document.caption } },
-        [{ path: filename, resolvedPath: document.real, filename: document.filename, sha256: document.sha256, bytes: document.bytes }], reasons, approval);
     } catch (error) {
       const refused = error instanceof TelegramBotError ? error : error instanceof DocumentRefusal
-        ? new TelegramBotError(error.code, error.message, error.secretClass ? { secretClass: error.secretClass } : {})
+        ? new TelegramBotError(error.code, error.message, error.secretClass ? { secretClass: error.secretClass, line: error.line } : {})
         : new TelegramBotError("document_invalid", "the document could not be checked on the Viewer host");
       store.failSend(callerKey, clientRequestId, refused.code, []);
       throw refused;
     }
 
-    const selection = this.selection(chat, callerKey, clientRequestId, "canSendDocuments", fileAuthority);
+    const selection = this.selection(chat, callerKey, clientRequestId, "canSendDocuments");
     const transport = selection.transport;
     const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
     const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
@@ -1844,10 +1740,6 @@ export class TelegramBotService {
     const publication = this.publicationMetadata(null, "agent", `${callerKey}:${clientRequestId}`, input.conversationId, replyTo);
     let result = await transport.call<TgSent>("sendDocument", params);
     if (!result.ok && result.migrateToChatId) {
-      if (fileAuthority) {
-        store.failSend(callerKey, clientRequestId, "confirmation_invalid", []);
-        throw new TelegramBotError("confirmation_invalid", "Telegram changed the destination; request confirmation for the new chat.");
-      }
       store.migrateChat(chatId, result.migrateToChatId);
       chatId = result.migrateToChatId;
       selection.migrate(chatId);
