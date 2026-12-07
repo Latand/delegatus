@@ -530,6 +530,8 @@ export type PipelineStageAttempt = {
     failedAccounts?: string[];
     capacityProbes?: number;
     retryCancelled?: boolean;
+    /** Current custody obstacle for the parked refusal's exact host. */
+    hostRetirementBlockedBy?: string;
     /** A parked quota cut owes a fresh retry-stage after resumeAt. An operator
         control change or a different park cancels this obligation. */
     stageRetry?: { controlGeneration: string | null; detail: string; fallback?: boolean };
@@ -1026,6 +1028,8 @@ export type PipelineUnconfirmedHost = {
   conversationId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  launchId?: string | null;
+  parkedRefusal?: true;
   operationId: string | null;
   detail: string;
   at: string;
