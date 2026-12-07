@@ -297,21 +297,15 @@ export class StatsCore {
     ];
     const passkeys = this.#rows<Access["passkeys"][number]>(`SELECT id, created_at, last_used_at FROM credentials
       WHERE revoked_at IS NULL ORDER BY created_at, id`);
+    const error = this.#meta("import_error");
+    const importStatus = this.#meta("import_done") ? "History import complete."
+      : error && importErrors.includes(error) ? `History import stopped (${error}).`
+        : historyConfigured(this.env) ? "Importing history…" : "History import unavailable.";
     const importSkipped = Number(this.#meta("import_skipped") ?? "0");
     const installImportSkipped = this.#rows<{ total: number }>("SELECT coalesce(sum(skipped), 0) AS total FROM imported_install_days")[0].total;
     return { now, days, results, access: {
-      currentCredentialId: currentCredential.id, passkeys, importStatus: this.#importStatus(), importSkipped, installImportSkipped,
+      currentCredentialId: currentCredential.id, passkeys, importStatus, importSkipped, installImportSkipped,
     } };
-  }
-
-  #importStatus() {
-    const historyDone = this.#meta("import_done");
-    if (historyDone && this.#meta("install_import_done")) return "History import complete.";
-    const label = historyDone ? "Installation history backfill" : "History import";
-    const error = this.#meta("import_error");
-    if (error && importErrors.includes(error)) return `${label} stopped (${error}).`;
-    if (!historyConfigured(this.env)) return `${label} unavailable.`;
-    return historyDone ? "Backfilling installation history…" : "Importing history…";
   }
 
   #pendingImport() {

@@ -664,7 +664,6 @@ describe("stats Worker and store", () => {
     h.db.run("INSERT INTO meta (key, value) VALUES ('import_error', 'network')");
     await htmlExport("import-stopped", await response());
     h.db.run("INSERT INTO meta (key, value) VALUES ('import_done', '1')");
-    h.db.run("INSERT INTO meta (key, value) VALUES ('install_import_done', '1')");
     await htmlExport("import-complete", await response());
     h.failSection("GROUP BY v");
     const failed = await response();
@@ -780,6 +779,11 @@ describe("stats history import", () => {
     const { cookie } = await enrolled(h);
     const token = cookie.split("=")[1];
     const snap = async () => (await h.client.snapshot(token))!;
+    const expectCompletedAccess = async () => {
+      const response = await worker.fetch(request("/stats", { headers: { Cookie: cookie } }), h.env);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('<h2>Access</h2><p class="muted">History import complete.</p>');
+    };
     const requests: string[] = [];
     let failFinal = true;
     const earlyAt = Date.parse(early + "T00:19:01Z");
@@ -815,12 +819,15 @@ describe("stats history import", () => {
 
     await h.tick();
     expect(requests).toEqual([]);
-    expect((await snap()).access.importStatus).toBe("Installation history backfill unavailable.");
+    expect(marker()).toBeNull();
+    await expectCompletedAccess();
     Object.assign(h.env, historyEnv, { STATS_VERSION: { id: "fixture-2" } });
     await h.restart();
     expect(h.alarm).toBe(fixed + 1000);
-    expect((await snap()).access.importStatus).toBe("Backfilling installation history…");
     await h.tick();
+    expect(requests).toEqual([early]);
+    expect(marker()).toBeNull();
+    await expectCompletedAccess();
     h.failSection("INSERT INTO imported_install_days");
     await expect(h.tick()).rejects.toThrow("fixture section unavailable");
     expect(h.pings()).toEqual([{ day: early, ...ping, country: "CA", last_at: earlyAt }]);
@@ -842,8 +849,10 @@ describe("stats history import", () => {
     }
     await h.tick();
     expect(requests).toEqual([early, historical, historical, rejected, empty, final, final, final]);
+    expect(h.db.query("SELECT value FROM meta WHERE key = 'import_error'").get()).toEqual({ value: "http" });
+    await expectCompletedAccess();
     expect((await snap()).access).toMatchObject({
-      importStatus: "Installation history backfill stopped (http).", importSkipped: 7, installImportSkipped: 3,
+      importStatus: "History import complete.", importSkipped: 7, installImportSkipped: 3,
     });
     expect(await h.client.snapshot(forgedCookie.split("=")[1])).toBeNull();
     failFinal = false;

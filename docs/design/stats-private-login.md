@@ -270,6 +270,7 @@ source row counts. Both counts are zero for an empty response. After the combine
 the alarm queries only installations for any `imported_days` window still missing this
 checkpoint. Live pings win timestamp ties. The `install_import_done` marker is written after
 the last outstanding window commits, and the backfill logs `stats-install-backfill complete`.
+Access continues to show “History import complete.” once the combined import has completed.
 The authorized snapshot exposes the original `importSkipped` count and `installImportSkipped`
 from successful installation windows. The original count includes skips before the repair.
 
