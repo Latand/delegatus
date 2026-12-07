@@ -109,7 +109,12 @@ function validRequestedRevision(revision: string): boolean {
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "viewer deployment failed";
-  return message.replace(/[\r\n]+/g, " ").slice(0, 500);
+  return message
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\/(?:home|Users|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
+    .replace(/\b(?:getaddrinfo\s+)?ENOTFOUND\s+[^\s,;]+/gi, "ENOTFOUND [redacted-host]")
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]")
+    .slice(0, 500);
 }
 
 /** Journal rows written before a field existed replay through here, so every
@@ -487,10 +492,16 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "candidate-health") {
           if (!status.candidate) throw new Error("candidate identity is missing");
-          const evidence = await this.adapter.verifyCandidate(status.candidate);
-          const health = [...status.health, evidence];
+          // A crash after persisting a refusal and before retirement must
+          // resume cleanup from that durable decision, never verify again.
+          const priorRefusal = status.error && status.health.at(-1)?.ok === false
+            ? status.health.at(-1) : undefined;
+          const evidence = priorRefusal ?? await this.adapter.verifyCandidate(status.candidate);
+          const health = priorRefusal ? status.health : [...status.health, evidence];
           if (!evidence.ok) {
-            const refusal = evidence.detail ?? "candidate health gate failed";
+            const refusal = priorRefusal
+              ? status.error!
+              : evidence.detail ?? "candidate health gate failed";
             /* Keep the diagnosis and its evidence durable before retirement:
                image cleanup can fail, and must never replace the reason the
                candidate was refused. */

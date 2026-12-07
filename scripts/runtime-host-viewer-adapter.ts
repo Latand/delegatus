@@ -1119,8 +1119,16 @@ type ProvisioningRehearsal =
 function provisioningExcerpt(text: string): string {
   const redacted = text
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\\]+/gi, "[redacted-url]")
-    .replace(/(["'])\/(?:[^\r\n]*?)\1/g, "[redacted-path]")
-    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi, "[redacted-host]");
+    // Replace complete JSON quoted path values, including escaped quotes,
+    // without consuming the surrounding JSON delimiters.
+    .replace(/"((?:\\.|[^"\\])*)"/g, (quoted, value: string) =>
+      /^\/(?:home|Users|tmp|var|private|opt)\//.test(value.replace(/\\(["\\])/g, "$1"))
+        ? '"[redacted-path]"' : quoted)
+    // Log paths commonly contain spaces and are not quoted. Consume the
+    // remainder of that path token before clipping the diagnostic.
+    .replace(/\/(?:home|Users|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
+    .replace(/\b(?:getaddrinfo\s+)?ENOTFOUND\s+[^\s,;]+/gi, "ENOTFOUND [redacted-host]")
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]");
   const safe = redactMonitorText(redacted);
   return safe.length <= PROVISIONING_OUTPUT_CHARS
     ? safe : `${safe.slice(0, PROVISIONING_OUTPUT_CHARS - 1)}…`;
@@ -1137,7 +1145,15 @@ function provisioningOutputTail(output: string): string {
 
 function provisioningMismatch(field: string, expected: string, actual: unknown, timedOut = false): Extract<ProvisioningRehearsal, { ok: false }> {
   let serialized: string;
-  try { serialized = JSON.stringify(actual) ?? String(actual); }
+  try {
+    const clean = (value: unknown): unknown => {
+      if (typeof value === "string") return provisioningExcerpt(value);
+      if (Array.isArray(value)) return value.map(clean);
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clean(item)]));
+      return value;
+    };
+    serialized = JSON.stringify(clean(actual)) ?? String(actual);
+  }
   catch { serialized = String(actual); }
   const observed = provisioningExcerpt(serialized);
   const timeout = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s | ` : "";

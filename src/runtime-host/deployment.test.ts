@@ -319,9 +319,10 @@ test("a refused candidate keeps its diagnosis and health evidence when retiremen
   const adapter = new FakeDeploymentAdapter();
   const refusal = "candidate provisioning rehearsal timed out after 100s";
   adapter.candidateHealth = { ...healthy("http://127.0.0.1/candidate"), ok: false, detail: refusal };
+  let throwOnRetirement = true;
   adapter.retire = async (candidate) => {
     adapter.calls.push(`retire:${candidate.container}`);
-    throw new Error("injected candidate cleanup failure");
+    if (throwOnRetirement) throw new Error("cleanup failed ENOTFOUND cachebox at /home/fixture owner/candidate");
   };
   const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
   const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "candidate-retirement-refused" });
@@ -335,11 +336,29 @@ test("a refused candidate keeps its diagnosis and health evidence when retiremen
     expect(record).toMatchObject({
       phase: "failed",
       terminal: true,
-      error: `${refusal}; candidate cleanup failed: injected candidate cleanup failure`,
+      error: `${refusal}; candidate cleanup failed: cleanup failed ENOTFOUND [redacted-host] at [redacted-path]`,
       health: [{ ok: false, detail: refusal }],
     });
     expect(record?.error).toContain(refusal);
+    expect(record?.error).not.toContain("/home/fixture owner");
+    expect(record?.error).not.toContain("cachebox");
     expect(adapter.calls.filter(call => call.startsWith("retire:"))).toHaveLength(1);
+
+    // Recreate the durable interruption window after refusal persistence but
+    // before terminal retirement. The recovered adapter would report healthy.
+    store.updateViewerDeployment(receipt.deploymentId, { phase: "candidate-health", terminal: false });
+    throwOnRetirement = false;
+    adapter.candidateHealth = healthy("http://127.0.0.1/candidate");
+    const verificationCount = adapter.calls.filter(call => call.startsWith("verify-candidate:")).length;
+    const successor = new ViewerDeploymentCoordinator(store, adapter, { pid: 11, startIdentity: "11:2" }, {
+      ownerAlive: () => false,
+    });
+    await successor.recover();
+    const recovered = await successor.waitForDeployment(receipt.deploymentId);
+    expect(recovered).toMatchObject({ phase: "failed", terminal: true, error: expect.stringContaining(refusal) });
+    expect(adapter.calls.filter(call => call.startsWith("verify-candidate:"))).toHaveLength(verificationCount);
+    expect(adapter.calls.some(call => call.startsWith("promote:"))).toBe(false);
+    expect(adapter.calls.filter(call => call.startsWith("retire:"))).toHaveLength(2);
   } finally {
     store.close();
   }

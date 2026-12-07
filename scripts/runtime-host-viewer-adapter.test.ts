@@ -2269,8 +2269,8 @@ const provisioningCases = [
   { name: "nonzero exit", code: 23,
     stdout: ["discarded stdout", ...Array(10).fill("earlier line"), provisioningLine(), `long stdout ${"x".repeat(2000)}`, "last stdout"].join("\n"),
     stderr: ["discarded stderr", ...Array(10).fill("earlier line"), `long stderr ${"y".repeat(2000)}`,
-      `last stderr ${["registry-fixture", "invalid"].join(".")} \"/${["fixture owner", "cache"].join("/")}\"`].join("\n"),
-    expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr"] },
+      `last stderr ${["registry-fixture", "invalid"].join(".")} ENOTFOUND cachebox /home/fixture owner/private cache`].join("\n"),
+    expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr", "ENOTFOUND [redacted-host]"] },
   { name: "timeout", stdout: "started receiving receipt", stderr: "still waiting",
     expected: ["timed out after 100s", "stdout:", "started receiving receipt", "stderr:", "still waiting"] },
   { name: "timeout exit zero without receipt", stdout: "descendant holds the output pipe", code: 0,
@@ -2290,6 +2290,8 @@ const provisioningCases = [
     expected: ['graph expected 64 lowercase hexadecimal characters, got "bad digest'] },
   { name: "structured graph mismatch", stdout: provisioningLine({ graph: { actual: "bad digest", nested: [1, true] } }),
     expected: ['graph expected 64 lowercase hexadecimal characters, got {"actual":"bad digest","nested":[1,true]}'] },
+  { name: "structured graph mismatch redacts path and preserves JSON", stdout: provisioningLine({ graph: { path: '/home/fixture owner/cache/quoted\\"name', extra: "  keep spaces  " } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"path":"[redacted-path]","extra":"  keep spaces  "}'] },
   { name: "invalid JSON", stdout: 'provisioning-release {"workerEntry":',
     expected: ["invalid provisioning-release report", "JSON"] },
   { name: "null report", stdout: "provisioning-release null",
@@ -2317,6 +2319,8 @@ test.each(provisioningCases)("candidate provisioning reports $name", async ({ na
     }
   `);
   const ready = path.join(sandbox, "timeout-ready");
+  const exited = path.join(sandbox, "timeout-exited");
+  const timeoutFired = path.join(sandbox, "timeout-fired");
   const preload = path.join(sandbox, "provisioning-preload.ts");
   fs.writeFileSync(preload, `
     import fs from "node:fs";
@@ -2336,8 +2340,9 @@ test.each(provisioningCases)("candidate provisioning reports $name", async ({ na
         globalThis.setTimeout = (expire, delay) => {
           if (delay !== 100_000) return schedule(expire, delay);
           const timer = setInterval(() => {
-            if (!fs.existsSync(${JSON.stringify(ready)})) return;
+            if (!fs.existsSync(${JSON.stringify(exited)})) return;
             clearInterval(timer);
+            fs.writeFileSync(${JSON.stringify(timeoutFired)}, "fired");
             expire();
           }, 5);
           return timer;
@@ -2364,7 +2369,8 @@ test.each(provisioningCases)("candidate provisioning reports $name", async ({ na
     const result = await runAction({
       action: "verify-candidate", input, sandbox, preserveSandbox: true, snapshots: [candidate.container],
       environment: { BUN_OPTIONS: `--preload=${preload}`, LLV_MCP_RUNTIME_ROOT: mcp,
-        FIXTURE_STDOUT: stdout, FIXTURE_STDERR: stderr, FIXTURE_READY: ready },
+        FIXTURE_STDOUT: stdout, FIXTURE_STDERR: stderr, FIXTURE_READY: ready,
+        FIXTURE_EXITED: exited },
       dockerScript: `#!/bin/sh
 set -eu
 if [ "$1 $2" = "container inspect" ]; then exit 0; fi
@@ -2375,12 +2381,15 @@ case "$*" in
     printf '%s\\n' "$FIXTURE_STDOUT"
     printf '%s\\n' "$FIXTURE_STDERR" >&2
     ${name === "timeout exit zero without receipt" || name === "timeout exit zero with valid receipt"
-    ? ': > "$FIXTURE_READY"; sleep 10 & exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
+    ? 'parent=$$; (while kill -0 "$parent" 2>/dev/null; do sleep 0.01; done; : > "$FIXTURE_EXITED") & sleep 10 & : > "$FIXTURE_READY"; exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
   *) exit 1 ;;
 esac
 `,
     });
     expectAdapterSuccess(result);
+    expect(result.stdout).not.toContain("cachebox");
+    expect(result.stdout).not.toContain("/home/fixture owner/private cache");
+    if (name.startsWith("timeout exit zero")) expect(fs.existsSync(timeoutFired)).toBe(true);
     return JSON.parse(result.stdout);
   };
   try {
@@ -2416,10 +2425,8 @@ esac
         health: [{ ok: false, detail, localChecks: { readiness: { ok: false, detail } } }] });
       for (const fragment of expected) expect(detail).toContain(fragment);
       expect(detail.length).toBeLessThan(1000);
-      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner"])
+      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner", "cachebox", "/home/fixture owner"])
         expect(detail).not.toContain(privateText);
-      for (const privateText of ["registry-fixture.invalid", "fixture owner"])
-        expect(result.stdout).not.toContain(privateText);
     } finally { reader.close(); }
   } finally {
     await server.stop(true);
