@@ -6,7 +6,7 @@ import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
 import { actionOutcomeAnswer } from "./actionOutcome";
 import { CloudFailure, CloudLeaseUnsupported, cloudEnvironment, cloudTransport, runCloudRelay, type CloudTransport } from "./cloud";
-import { scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
+import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerReply } from "./ownerOutput";
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
 import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
@@ -1525,7 +1525,8 @@ export async function runClaimedRequest(
           ...(owner ? { decode: (text: string) => {
             const control = text.trim();
             if (control === "[ignore]" || control === "[handoff]") return ownerAnswer(control, request, owner!, ownerCredentials);
-            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich);
+            // A withheld reply fails decoding, so the run ends with no answer.
+            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich, true);
           } } : {}),
           onFallback: () => { cloudFailed = true; console.info("External relay Cloud failure confirmed; trying local execution once"); },
           local: async () => {
@@ -1642,9 +1643,16 @@ export async function runClaimedRequest(
       const service = authoredRelayServiceStatus(result.answer);
       ownerNoticeWithheld = !!owner && result.status === "done" && relayServiceNoticeWithheld(result.answer);
       const guest = request.delivery === "guest";
-      if (guest && result.status === "done")
-        result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
-      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerOutput(text, ownerCredentials) }
+      if (guest && result.status === "done") {
+        // A private reply refuses like a group answer: the run fails with no answer.
+        const done = result;
+        try { result = { ...done, answer: scrubOwnerReply(done.answer, ownerCredentials, true, true) }; }
+        catch (error) {
+          if (!(error instanceof OwnerAnswerWithheld)) throw error;
+          result = { ...done, status: "failed", answer: null };
+        }
+      }
+      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerAnswerText(text, ownerCredentials) }
         : { renderLegacyPlain: true };
       const decision = result?.status === "done"
         ? loop && !final ? checkedRoundV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop.actionSent, ignore: !loop.sawUnknown }, answerDrops) : checkedAnswerV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop?.actionSent && !ownerTools?.actionSent, ignore: !loop?.sawUnknown && !ownerTools?.sawUnknown, stagedAttachments: owner ? stagedAttachments.length : 0 }, answerDrops)
