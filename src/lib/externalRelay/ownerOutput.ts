@@ -128,17 +128,19 @@ const NUMBER = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const COUNT_KEY = /(?:tokens|count)$/i;
 
 /** An unquoted JSON literal, a count or a number of fewer than four digits is
- * data. A longer bare number under any other credential key is a value. */
-function masked(value: string, assignment: CredentialAssignment): boolean {
+ * data. A longer bare number under any other credential key is a value, and
+ * so is every other unquoted word. */
+function masked(value: string, key: string, bare: boolean): boolean {
   if (MASK_RUN.test(value)) return true;
-  if (!assignment.bareScalar) return false;
+  if (!bare) return false;
   if (/^(?:true|false|null)$/.test(value)) return true;
-  return NUMBER.test(value) && (COUNT_KEY.test(assignment.key.trim()) || value.replace(/\D/g, "").length < 4);
+  return NUMBER.test(value) && (COUNT_KEY.test(key.trim()) || value.replace(/\D/g, "").length < 4);
 }
 
 // Credential names the shared archive classifier leaves as data. A key with
-// surrounding whitespace or separators names the same field.
-const OWNER_CREDENTIAL_FIELD = /(?:^|_)(?:pass_?phrases?|(?:secret_?)?access_?keys?|passwords?_(?:confirmation|confirm|again|repeat|new|old|current|plain(?:text)?|raw|input|text))(?:_?(?:value|hash))?$/i;
+// surrounding whitespace or separators names the same field. `pin: true` and
+// `otp: 3` stay data through masked(), as for every other credential key.
+const OWNER_CREDENTIAL_FIELD = /(?:^|_)(?:pass(?:_?phrases?|codes?)?|pins?|otps?|mnemonics?|seed_?phrases?|(?:signing|encryption|master)_?keys?|(?:secret_?)?access_?keys?|passwords?_(?:confirmation|confirm|again|repeat|new|old|current|plain(?:text)?|raw|input|text))(?:_?(?:value|hash))?$/i;
 function credentialKey(key: string): boolean {
   const trimmed = key.replace(/^[\s_.:=-]+|[\s_.:=-]+$/g, "");
   if (sensitiveKey(key) || sensitiveKey(trimmed)) return true;
@@ -189,9 +191,17 @@ const PY_PREFIX = /(?:^|[^\w])[uUbBrR]$/;
 const opensString = (text: string, i: number) => text[i] === '"'
   || (text[i] === "'" && (!/\w/.test(text[i - 1] ?? "") || PY_PREFIX.test(text.slice(Math.max(0, i - 2), i))));
 
-/** The end of a compound whose own strings sit at `depth`, or -1. Its string
- * values, other than object keys, are collected into `strings`. */
-function compoundEnd(text: string, start: number, depth: number, strings: string[]): number {
+type CredentialValue = { text: string; bare: boolean };
+const KEY_SEPARATOR = /\s*:/y;
+// An unquoted word inside a compound: a number, a literal or anything else
+// that is neither structure nor a quoted string.
+const BARE_WORD = /[^\s,:{}[\]"'\\]+/y;
+const isKey = (text: string, from: number) => { KEY_SEPARATOR.lastIndex = from; return KEY_SEPARATOR.test(text); };
+
+/** The end of a compound whose own strings sit at `depth`, or -1. Every value
+ * in it other than an object key, quoted or not, is collected into `values`:
+ * a compound under a credential key holds only masks and structure. */
+function compoundEnd(text: string, start: number, depth: number, values: CredentialValue[]): number {
   const stack: string[] = [];
   for (let i = start; i < text.length; i++) {
     const char = text[i];
@@ -199,31 +209,50 @@ function compoundEnd(text: string, start: number, depth: number, strings: string
       if (char === '"' && quoteDepth(text, i) < depth) return -1;
       const end = stringEnd(text, i);
       if (end < 0) return -1;
-      if (!/^\s*:/.test(text.slice(end, end + 32))) strings.push(text.slice(i + 1, end - 1 - closingEscapes(text, end)));
+      if (!isKey(text, end)) values.push({ text: text.slice(i + 1, end - 1 - closingEscapes(text, end)), bare: false });
       i = end - 1;
     } else if ((char === "\r" || char === "\n") && depth > 1) return -1;
     else if (char === "{" || char === "[") stack.push(char === "{" ? "}" : "]");
     else if (char === "}" || char === "]") {
       if (stack.pop() !== char) return -1;
       if (!stack.length) return i + 1;
+    } else if (char === "\\") {
+      // Inside an encoded string, \n, \t and \uXXXX are the compound's
+      // whitespace; an escaped quote is read on the next step.
+      let next = i;
+      while (text[next] === "\\") next++;
+      if (/[nrtbf/]/.test(text[next] ?? "")) i = next;
+      else if (text[next] === "u" && /^[\da-f]{4}$/i.test(text.slice(next + 1, next + 5))) i = next + 4;
+      else i = next - 1;
+    } else {
+      BARE_WORD.lastIndex = i;
+      const word = BARE_WORD.exec(text)?.[0];
+      if (!word) continue;
+      const after = i + word.length;
+      i = after - 1;
+      // A Python string prefix (u'…', b"…") belongs to the string after it.
+      if (/^[uUbBrRfF]{1,2}$/.test(word) && (text[after] === "'" || text[after] === '"')) continue;
+      if (!isKey(text, after)) values.push({ text: word, bare: true });
     }
   }
   return -1;
 }
 
-type CredentialAssignment = { key: string; quotedKey: boolean; bounded: boolean; values: string[]; bareScalar: boolean };
+type CredentialAssignment = { key: string; quotedKey: boolean; bounded: boolean; values: CredentialValue[] };
 
 function plainView(text: string): string {
   const decoded = decodeSensitiveText(text, false, undefined, true);
   return decoded.error ? text : decoded.text;
 }
 
+const MAX_KEY_CHARS = 256;
+
 /** Every value assigned to a credential-named key, at any JSON encoding depth,
  * with whether the text proves where that value ends. */
 function credentialAssignments(text: string): CredentialAssignment[] {
   const found: CredentialAssignment[] = [];
   const valueAt = (from: number, depth: number, key: string, quotedKey: boolean): CredentialAssignment | null => {
-    const unbounded: CredentialAssignment = { key, quotedKey, bounded: false, values: [], bareScalar: false };
+    const unbounded: CredentialAssignment = { key, quotedKey, bounded: false, values: [] };
     // An encoded string value starts after the backslashes that escape its quote.
     let start = from;
     while (text[start] === "\\") start++;
@@ -233,24 +262,30 @@ function credentialAssignments(text: string): CredentialAssignment[] {
     if (char === '"' || char === "'") {
       if (char === '"' && quoteDepth(text, start) < depth) return unbounded;
       const end = stringEnd(text, start);
-      return { key, quotedKey, bounded: end >= 0, values: end < 0 ? [] : [text.slice(start + 1, end - 1 - closingEscapes(text, end))], bareScalar: false };
+      return { key, quotedKey, bounded: end >= 0, values: end < 0 ? [] : [{ text: text.slice(start + 1, end - 1 - closingEscapes(text, end)), bare: false }] };
     }
     if (char === "{" || char === "[") {
-      const values: string[] = [];
-      return { key, quotedKey, bounded: compoundEnd(text, start, depth, values) >= 0, values, bareScalar: false };
+      const values: CredentialValue[] = [];
+      return { key, quotedKey, bounded: compoundEnd(text, start, depth, values) >= 0, values };
     }
     const scalar = /^[^\s,;}\])"'\\&<>`*]+/.exec(text.slice(start, start + 4096))?.[0] ?? "";
     // A quoted key with no value at all was cut right after its separator.
     if (!scalar) return quotedKey ? unbounded : null;
-    return { key, quotedKey, bounded: true, values: [scalar], bareScalar: true };
+    return { key, quotedKey, bounded: true, values: [{ text: scalar, bare: true }] };
   };
+  const separators = /\s*[:=]\s*/y;
   for (let i = 0; i < text.length; i++) {
     if (!opensString(text, i)) continue;
-    const end = stringEnd(text, i, i + 257);
+    const end = stringEnd(text, i);
     if (end < 0) continue;
-    const separator = /^\s*[:=]\s*/.exec(text.slice(end, end + 64));
+    separators.lastIndex = end;
+    const separator = separators.exec(text);
     if (!separator) continue;
-    const key = plainView(text.slice(i + 1, end - 1 - closingEscapes(text, end)));
+    const raw = text.slice(i + 1, end - 1 - closingEscapes(text, end));
+    // No real field name is this long, so it is not classified: its value is
+    // treated as unbounded and the answer is refused.
+    if (raw.length > MAX_KEY_CHARS) { found.push({ key: raw, quotedKey: true, bounded: false, values: [] }); continue; }
+    const key = plainView(raw);
     if (!credentialKey(key)) continue;
     const value = valueAt(end + separator[0].length, text[i] === '"' ? quoteDepth(text, i) : 1, key, true);
     if (value) found.push(value);
@@ -277,16 +312,16 @@ export function assertOwnerAnswerSafe(input: string, output: string): void {
   for (const view of views(input)) for (const assignment of credentialAssignments(view)) {
     if (!assignment.bounded) throw new OwnerAnswerWithheld();
     for (const value of assignment.values) {
-      const plain = plainView(value).trim();
-      if (plain.length < 8 || masked(plain, assignment)) continue;
+      const plain = plainView(value.text).trim();
+      if (plain.length < 8 || masked(plain, assignment.key, value.bare)) continue;
       // Unquoted prose words need a digit and a letter: "API key: configured"
       // must not refuse an answer that says "configured" again elsewhere.
-      if (assignment.bareScalar && !NUMBER.test(plain) && !(/\d/.test(plain) && /[A-Za-z]/.test(plain))) continue;
+      if (value.bare && !NUMBER.test(plain) && !(/\d/.test(plain) && /[A-Za-z]/.test(plain))) continue;
       if (outputs.some(text => text.includes(plain))) throw new OwnerAnswerWithheld();
     }
   }
   for (const view of outputs) for (const assignment of credentialAssignments(view)) {
     if (!assignment.quotedKey) continue;
-    if (!assignment.bounded || assignment.values.some(value => !masked(plainView(value).trim(), assignment))) throw new OwnerAnswerWithheld();
+    if (!assignment.bounded || assignment.values.some(value => !masked(plainView(value.text).trim(), assignment.key, value.bare))) throw new OwnerAnswerWithheld();
   }
 }

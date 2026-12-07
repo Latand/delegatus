@@ -196,6 +196,53 @@ test("owner final answers refuse values under credential keys the shared classif
   }
 });
 
+test("owner final answers refuse unquoted values inside a credential compound", () => {
+  const word = ["fixture", "bare", "word", "7731"].join("_");
+  for (const value of [["481", "516"].join(""), ["4815", "1623"].join(""), word]) {
+    for (const body of [`{"api_key":{"value":${value}}}`, `{"password":[${value}]}`, `{"password":{"a":[1,{"b":${value}}]}}`]) {
+      const prose = `error: "request failed ${body}`;
+      for (const text of [prose, JSON.stringify({ detail: prose }), JSON.stringify({ detail: prose.replace("{", "{\n  ") }, null, 2)])
+        for (const shape of answerShapes) expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+    }
+  }
+  // Literals and short numbers in a credential compound stay data.
+  const r = request(); r.answer.max_chars = 32000;
+  const flags = `error: "request failed {"password":{"set":true,"tries":3,"hint":null}}`;
+  expect(ownerAnswer(flags, r, instruction())!.text).toContain(`{"password":{"set":true,"tries":3,"hint":null}}`);
+});
+
+test("owner final answers find a credential key past any whitespace and refuse an over-long key", () => {
+  const value = ["fixture", "window", "credential", "value"].join("-");
+  const bodies = [`{"password"${" ".repeat(70)}:"${value}"}`, `{"${"x".repeat(300)}_password":"${value}"}`, `{"${" ".repeat(300)}password":"${value}"}`];
+  for (const body of bodies) {
+    const prose = `error: "request failed ${body}`;
+    for (const text of [prose, JSON.stringify({ detail: prose })]) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+  // A key over 256 characters is refused even when the scrub would mask it.
+  for (const shape of answerShapes) expect(() => ownerAnswer(bodies[1]!, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  // Whitespace before a complete value no longer hides where it ends.
+  const r = request(); r.answer.max_chars = 32000;
+  const spaced = ownerAnswer(`{"password":${" ".repeat(70)}"${value}"}`, r, instruction())!.text;
+  expect(spaced).toContain("[redacted]");
+  expect(spaced).not.toContain(value.slice(0, 12));
+});
+
+test("owner final answers refuse values under common credential names", () => {
+  const value = ["fixture", "key", "name", "value"].join("-"), pin = ["4815", "1623"].join("");
+  for (const key of ["pass", "passcode", "pin", "otp", "mnemonic", "seed_phrase", "seedPhrase", "signing_key", "encryption_key", "master_key", "masterKey"]) {
+    const texts = [`{"${key}":"${value}"}`, `{"${key}":"${pin}"}`, `{"${key}":${pin}}`, `{"${key}":"${value}`,
+      `error: "request failed {"${key}":"${value}"}`, JSON.stringify({ detail: `{"${key}":"${value}` })];
+    for (const text of texts) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+  // Booleans and numbers under four digits stay data under these names.
+  const r = request(); r.answer.max_chars = 32000;
+  const flags = { pin: true, otp: 3, pass: false, status: "Done" };
+  expect(JSON.parse(ownerAnswer(JSON.stringify(flags), r, instruction())!.text)).toEqual(flags);
+  expect(ownerAnswer("pin: true", r, instruction())!.text).toBe("pin: true");
+});
+
 test("production owner observation refuses a framed reply whose credential the scrub would mask", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-withheld-"));
   const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_withheld";

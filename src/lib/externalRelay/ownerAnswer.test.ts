@@ -104,8 +104,12 @@ test("relay_answer refuses text, captions and button labels whose credential val
   try {
     // A prose quotation before the JSON, a truncated value and a digit-only
     // value under a quoted key all leave the credential readable after a scrub.
-    for (const value of [`e: "x {"password":"${secret}"}`, `{"password":"${secret}`, `e: "x {"password":"${pin}"}`, JSON.stringify({ d: `{"password":"${secret}` })]) {
-      await expect(relayAnswerOp("conversation_owner_withheld_parts", { buttons: [[{ text: value, url: "https://example.com/" }]] })).rejects.toMatchObject({ code: "answer_withheld" });
+    // An unquoted value in a credential compound, a separator after a run of
+    // spaces and a common credential name the shared classifier leaves as data.
+    for (const value of [`e: "x {"password":"${secret}"}`, `{"password":"${secret}`, `e: "x {"password":"${pin}"}`, JSON.stringify({ d: `{"password":"${secret}` }),
+      `e: "x {"api_key":{"value":${pin}}}`, `e: "x {"password":[${pin}]}`, `e: "x {"password"${" ".repeat(70)}:"${secret}"}`, `{"pin":"${secret}"}`, `{"master_key":"${secret}`]) {
+      // A button label longer than 64 characters is refused by the schema first.
+      if (value.length <= 64) await expect(relayAnswerOp("conversation_owner_withheld_parts", { buttons: [[{ text: value, url: "https://example.com/" }]] })).rejects.toMatchObject({ code: "answer_withheld" });
       await expect(relayAnswerOp("conversation_owner_withheld_parts", { attachments: [{ path: file, kind: "document", caption: value }] })).rejects.toMatchObject({ code: "answer_withheld" });
       await expect(relayAnswerOp("conversation_owner_withheld_parts", { text: value })).rejects.toMatchObject({ code: "answer_withheld" });
     }
