@@ -154,10 +154,11 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
     const nativeTurnId = started.params!.turn!.id;
     expect(nativeTurnId).toBeTruthy();
     expect(turnReplies).toMatchObject([{ turn: { id: nativeTurnId } }]);
-    const transcript = fs.readFileSync(response.path!, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    const userMessages = transcript.filter(row => row.type === "event_msg" && row.payload?.type === "user_message");
-    expect(userMessages).toHaveLength(1);
-    expect(userMessages[0].payload.message).toContain(prompt);
+    expect(requests.filter(frame => frame.method === "turn/start")).toMatchObject([{
+      params: { threadId: receipt.key!.sessionId, input: [{ type: "text", text: expect.stringContaining(prompt) }] },
+    }]);
+    const rolloutHeader = fs.readFileSync(response.path!, "utf8").split("\n", 1)[0]!;
+    expect(JSON.parse(rolloutHeader)).toMatchObject({ type: "session_meta", payload: { id: receipt.key!.sessionId } });
     expect(journal.operationResult(`spawn_message_${launchId}`)?.receipt).toMatchObject({ conversationId, status: "delivered" });
     expect(journal.launchDispatchEvidence(conversationId, launchId, `spawn_message_${launchId}`)).toMatchObject({
       messageSeen: true, nativeTurnSeen: true,
