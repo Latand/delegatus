@@ -13637,9 +13637,8 @@ function stageActivationIsWaiting(pipeline: Pipeline, nowMs: number): boolean {
 /**
  * Retires the unconfirmed-host records a close left behind, once each host is
  * demonstrably gone (#670). Without this a lane that has actually finished would
- * sit on the board forever claiming a survivor it no longer has. The probe has
- * no side effects — nothing is re-killed here; a host that is still resident
- * keeps its record and the lane stays visible.
+ * sit on the board forever claiming a survivor it no longer has. A verified
+ * no-effect receipt can also return a parked refusal to conditional admission.
  */
 async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePorts): Promise<boolean> {
   const outstanding: PipelineUnconfirmedHost[] | undefined = pipeline.unconfirmedHosts?.length ? pipeline.unconfirmedHosts
@@ -13667,6 +13666,7 @@ async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePort
   let progressChanged = false;
   const proofs = { ...pipeline.hostTerminationProofs };
   const positive = new Map<PipelineUnconfirmedHost, () => boolean>();
+  const retryable = new Set<PipelineUnconfirmedHost>();
   let remaining: PipelineUnconfirmedHost[] = [];
   let gone: PipelineUnconfirmedHost[] = [];
   for (const host of outstanding) {
@@ -13679,19 +13679,31 @@ async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePort
       && pipeline.runs.find(run => run.stageId === host.stageId)?.attempts.length) { remaining.push(host); continue; }
     const sources = extraIdentitySources(host);
     if (attempt?.activation || sources === null) { remaining.push(host); continue; }
-    // The stop binding was written before dispatch. Include its original
-    // processes even when the current host row no longer records them.
+    let parkedRefusalStop: HostTerminationInput["parkedRefusalStop"];
+    if (host.parkedRefusal && host.operationId && (ports.stageHostTermination || ports.stageStopReceipt)) {
+      const binding = host.launchId ? await readIdleStop(terminalIdleStopKey(host)).catch(() => null) : null;
+      if (!binding || binding.operationId !== host.operationId || !idleStopMatchesAttempt(binding, host, attempt)) {
+        remaining.push(host);
+        continue;
+      }
+      const receipt = await ports.stageStopReceipt?.(binding.operationId);
+      if (!pipeline.closeTeardown && pipeline.state === "needs_decision" && attempt && parkedCodexRefusal(attempt)
+        && idleStopHadNoEffect(receipt, binding)) {
+        // Persist the release of this custody record before the ordinary reap
+        // checks admission again. The binding stays available for receipt
+        // verification and the compare-and-swap claim of a fresh operation.
+        retryable.add(host);
+        continue;
+      }
+      if (binding.stopIdentities) parkedRefusalStop = { binding,
+        delivered: Boolean(receipt && idleStopReceiptMatches(receipt, binding) && KILL_DELIVERED_STATES.has(receipt.receipt.status)) };
+    }
     let terminated: boolean;
     if (ports.stageHostTermination) {
-      let identities = sources.arrays;
-      if (host.parkedRefusal && host.operationId) {
-        const binding = host.launchId ? await readIdleStop(terminalIdleStopKey(host)).catch(() => null) : null;
-        if (!binding || binding.operationId !== host.operationId) { remaining.push(host); continue; }
-        if (binding.stopIdentities) identities = [...identities, binding.stopIdentities];
-      }
       const key = hostTerminationKey(host);
-      const result = await ports.stageHostTermination(target, { owner: owner(host), identities: [], identitySources: identities,
-        identitySourceRevision: sources.revision, progress: proofs[key] });
+      const result = await ports.stageHostTermination(target, { owner: owner(host),
+        identities: parkedRefusalStop?.binding.stopIdentities ?? [], identitySources: sources.arrays,
+        identitySourceRevision: sources.revision, progress: proofs[key], parkedRefusalStop });
       if (result.progress && JSON.stringify(result.progress) !== JSON.stringify(proofs[key])) {
         proofs[key] = result.progress;
         progressChanged = true;
@@ -13708,7 +13720,7 @@ async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePort
     } else {
       // Injected legacy ports retain their own observation contract. Production
       // always requires the positive identity proof above.
-      terminated = sources.arrays.every(source => source.length === 0) && !await ports.stageHostResident(target);
+      terminated = !parkedRefusalStop && sources.arrays.every(source => source.length === 0) && !await ports.stageHostResident(target);
     }
     const paneAlive = terminated && target.paneId ? await ports.paneAgentAlive(target.paneId) : false;
     if (!terminated || paneAlive) remaining.push(host); else gone.push(host);
@@ -13717,8 +13729,8 @@ async function reconcileUnconfirmedHosts(pipeline: Pipeline, ports: PipelinePort
   // renew them again inside the actual write transaction after admission.
   gone = gone.filter(host => positive.get(host)?.() ?? true);
   const confirmed = new Set(gone);
-  remaining = outstanding.filter(host => !confirmed.has(host));
-  if (!gone.length && !progressChanged) return false;
+  remaining = outstanding.filter(host => !confirmed.has(host) && !retryable.has(host));
+  if (!gone.length && !retryable.size && !progressChanged) return false;
   pipeline.unconfirmedHosts = remaining.length > 0 ? remaining : undefined;
   const retained = new Set(remaining.map(hostTerminationKey));
   pipeline.hostTerminationProofs = Object.fromEntries(Object.entries(proofs).filter(([key]) => retained.has(key)));
@@ -13773,6 +13785,11 @@ const TERMINAL_REAP_BUDGET_MS = 5_000;
 /** Sweeps one finished-attempt batch may spend before surfacing survivors. */
 const TERMINAL_REAP_MAX_ROUNDS = 5;
 
+function idleStopMatchesAttempt(binding: IdleStopBinding, target: PipelineStageHostRef, attempt: PipelineStageAttempt | undefined): boolean {
+  return Boolean(attempt && binding.conversationId === target.conversationId && binding.transcriptPath === target.agentPath
+    && binding.sessionKey.engine === attempt.effectiveRole.engine && binding.sessionKey.sessionId === attempt.sessionId);
+}
+
 /** A parked refusal only authorizes retirement of the host that ended on
  * this cut. The runtime rechecks the owner, transcript and idle revision at
  * actuation. This path never advances the stage. */
@@ -13792,8 +13809,7 @@ async function retireParkedRefusalHost(pipeline: Pipeline, attempt: PipelineStag
   const previous = await readIdleStop(operationId).catch(() => undefined);
   if (previous === undefined) return defer("recorded host stop custody could not be read");
   if (previous) {
-    if (previous.conversationId !== conversationId || previous.transcriptPath !== agentPath
-      || previous.sessionKey.engine !== attempt.effectiveRole.engine || previous.sessionKey.sessionId !== sessionId) {
+    if (!idleStopMatchesAttempt(previous, target, attempt)) {
       return defer("recorded host stop custody does not match the parked refusal");
     }
     const receipt = await ports.stageStopReceipt?.(previous.operationId);
@@ -13932,7 +13948,7 @@ async function reconcileTerminalStageHosts(pipeline: Pipeline, ports: PipelinePo
       } else {
         if (result.outcome === "unresolved") rememberUnresolvedTermination(attempt, result, ports.now());
         // Retain the specific custody refusal separately from the provider
-        // decision. Later sweeps only reconcile the recorded host's exit.
+        // decision. Later sweeps reconcile the receipt and the host's exit.
         (pipeline.unconfirmedHosts ??= []).push({ ...target, parkedRefusal: true,
           operationId: result.outcome === "unconfirmed" ? result.operationId : null,
           detail: redactBounded("error" in result ? result.error : result.detail, 300),

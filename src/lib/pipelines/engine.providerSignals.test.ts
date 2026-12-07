@@ -209,7 +209,7 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "unver
   },
 );
 
-test.each(["original", "replacement generation", "changed launch", "missing entry"] as const)(
+test.each(["original", "replacement generation", "changed launch", "missing entry", "late no-effect receipt"] as const)(
   "a restarted controller observes the admitted refusal stop before consulting the %s row", async changed => {
     const { lane, stageId, attempt, turnTs, detail, at, refusal } = await parkedRefusalFixture();
     lane.publication = "internal";
@@ -271,11 +271,6 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
         key: { engine: "codex", sessionId: replacement.id }, artifactPath: replacement.path, structuredHostOperationId: "replacement-launch" };
     }
     fs.writeFileSync(registryFile, JSON.stringify(modified));
-    const exited = structuredClone(original);
-    Object.assign(exited.entries[entryKey]!, { status: "dead", structuredHost: null });
-    delete exited.entries[entryKey]!.hostExitProcess;
-    const exitFile = `${registryFile}.exited`;
-    fs.writeFileSync(exitFile, JSON.stringify(exited));
 
     // The sender saved the binding and dispatched. The lane's outcome is still
     // missing when a fresh process loads the registry and ticks the controller.
@@ -284,36 +279,60 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
       import assert from "node:assert/strict";
       import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
       import { procBackend } from "@/lib/proc";
+      import { captureProcessIdentity } from "@/lib/processIdentity";
       import { defaultPipelinePorts, retirePipelineStageAgent } from "@/lib/pipelines/engine";
       import { tickPipelinesController } from "@/lib/pipelines/controllerPass";
       import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
       import { loadPipelines } from "@/lib/pipelines/store";
-      const { registryFile, exitFile, target, idle, dispatched, processIdentity, detail, at, changed } = JSON.parse(process.env.LLV_PARKED_REFUSAL_RESTART_FIXTURE);
+      const { registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed } = JSON.parse(process.env.LLV_PARKED_REFUSAL_RESTART_FIXTURE);
       registerPipelineTick(async () => {});
+      const snapshot = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+      const replacementProcess = captureProcessIdentity(process.pid);
+      for (const entry of Object.values(snapshot.entries)) {
+        if (entry.structuredHostOperationId === "replacement-launch") entry.structuredHost.process = replacementProcess;
+      }
+      fs.writeFileSync(registryFile, JSON.stringify(snapshot));
       setAgentRegistryForTests(new AgentRegistry(registryFile, undefined, undefined, { sqliteMode: "off" }));
       const before = fs.readFileSync(registryFile, "utf8");
       let receiptReads = 0, controlCalls = 0, effects = 0;
+      let receipt = changed === "changed launch"
+        ? { status: "failed", reason: "idle-retirement-deferred", originAuthenticated: false }
+        : { status: "queued", originAuthenticated: true };
+      let freshOperation, ownerChanged = false, active = false, delivery = false;
       let now = Date.parse("2030-01-02T00:00:00Z");
       const tickController = async () => { now += 31_000; await tickPipelinesController([], ports); };
-      const queued = operationId => {
+      const readReceipt = operationId => {
         receiptReads++;
-        assert.equal(operationId, dispatched);
-        const status = changed === "changed launch"
-          ? { status: "failed", reason: "idle-retirement-deferred", originAuthenticated: false }
-          : { status: "queued", originAuthenticated: true };
+        assert.ok(operationId === dispatched || operationId === freshOperation);
+        const status = operationId === dispatched ? receipt : { status: "delivered", originAuthenticated: true };
         return { operationId, receipt: { operationId, idempotencyKey: operationId, conversationId: target.conversationId,
           kind: "kill", origin: "system", ...status, at } };
       };
       const ports = { ...defaultPipelinePorts(), now: () => new Date(now).toISOString(), monotonicNow: () => 0,
         worktreePresent: () => true, sourcePathAllowed: () => true,
-        conversationAgentActive: async () => false, conversationOperatorStopped: async () => false,
-        conversationDeliveryOutstanding: () => false,
-        stageStopReceipt: async id => queued(id),
+        conversationAgentActive: async () => active, conversationOperatorStopped: async () => false,
+        conversationDeliveryOutstanding: () => delivery,
+        stageStopReceipt: async id => readReceipt(id),
         stopStageAgent: (target, { onlyIfIdle, ...options }) => {
           controlCalls++;
-          return retirePipelineStageAgent(target, { ...options, budgetMs: 10,
-            client: { readSession: async () => idle, operationStatus: async id => queued(id) },
-            action: async () => { effects++; return { status: 500, body: {} }; } });
+          assert.equal(onlyIfIdle, true);
+          let stopNow = 0;
+          return retirePipelineStageAgent(target, { ...options, budgetMs: 10, now: () => stopNow,
+            client: { readSession: async () => ownerChanged ? { ...idle, sessionKey: { ...idle.sessionKey, sessionId: "replacement" } } : idle,
+              operationStatus: async id => readReceipt(id) },
+            action: async request => {
+              effects++;
+              assert.equal(changed, "late no-effect receipt");
+              assert.equal(freshOperation, undefined);
+              assert.notEqual(request.operationId, dispatched);
+              assert.equal(request.conversationId, target.conversationId);
+              assert.equal(request.transcriptPath, target.agentPath);
+              assert.equal(request.providerRecovery.launchId, target.launchId);
+              assert.deepEqual(request.onlyIfIdle, { revision: idle.revision, writerClaim: idle.writerClaim });
+              freshOperation = request.operationId;
+              stopNow = 10;
+              return { status: 202, body: { ok: true, operationId: freshOperation, receipt: { status: "queued" } } };
+            } });
         },
         spawnAgent: async () => { effects++; throw new Error("unexpected spawn"); } };
       const lane = () => loadPipelines()[0];
@@ -327,25 +346,68 @@ test.each(["original", "replacement generation", "changed launch", "missing entr
         assert.deepEqual(record, { ...target, parkedRefusal: true, operationId: dispatched });
       }
       assert.equal(fs.readFileSync(registryFile, "utf8"), before);
-      // A terminal row alone cannot settle a still-live or unreadable identity.
-      fs.copyFileSync(exitFile, registryFile);
+      assert.equal(controlCalls, 0);
+      assert.equal(effects, 0);
+      const tickThree = async () => { for (let tick = 0; tick < 3; tick++) await tickController(); };
+      if (changed === "late no-effect receipt") {
+        receipt = { status: "failed", reason: "idle-retirement-deferred", originAuthenticated: false };
+        await tickThree();
+        assert.equal(lane().unconfirmedHosts?.[0]?.operationId, dispatched);
+        assert.equal(effects, 0);
+        receipt.originAuthenticated = true;
+        ownerChanged = true;
+        await tickThree();
+        assert.equal(effects, 0);
+        active = true;
+        ownerChanged = false;
+        await tickThree();
+        assert.equal(effects, 0);
+        delivery = true;
+        active = false;
+        await tickThree();
+        assert.equal(effects, 0);
+        delivery = false;
+        await tickThree();
+        assert.equal(effects, 1);
+        assert.equal(lane().unconfirmedHosts?.[0]?.operationId, freshOperation);
+      } else {
+        receipt = { status: "delivered", originAuthenticated: true };
+      }
+      // Keep the replacement and the absent original row in place through
+      // the last observation. Only the original generation can gain exit evidence.
+      const original = snapshot.entries[entryKey];
+      if (original?.structuredHostOperationId === target.launchId) {
+        Object.assign(original, { status: "dead", structuredHost: null });
+        delete original.hostExitProcess;
+        if (changed === "original") original.structuredTerminationSurvivors = [replacementProcess];
+        fs.writeFileSync(registryFile, JSON.stringify(snapshot));
+      }
+      const exitSnapshot = fs.readFileSync(registryFile, "utf8");
       const readIdentity = procBackend.processIdentity.bind(procBackend);
-      let observedIdentity = null;
-      procBackend.processIdentity = pid => pid === processIdentity.pid ? observedIdentity : readIdentity(pid);
+      let observedIdentity = null, survivorIdentity = replacementProcess.startIdentity;
+      procBackend.processIdentity = pid => pid === processIdentity.pid ? observedIdentity
+        : changed === "original" && pid === replacementProcess.pid ? survivorIdentity : readIdentity(pid);
+      const pendingOperation = freshOperation ?? dispatched;
       await tickController();
-      assert.equal(lane().unconfirmedHosts[0].operationId, dispatched);
+      assert.equal(lane().unconfirmedHosts[0].operationId, pendingOperation);
       observedIdentity = "fixture-reused-pid";
-      await tickController();
+      if (changed === "original") {
+        await tickController();
+        assert.equal(lane().unconfirmedHosts[0].operationId, pendingOperation);
+        survivorIdentity = "fixture-reused-survivor-pid";
+      }
+      await tickThree();
       assert.equal(lane().unconfirmedHosts, undefined);
       assert.ok(lane().terminalReap.settledAttempts.includes(target.stageId + ":" + target.attempt));
       assert.equal(lane().state, "needs_decision");
       assert.equal(lane().stateDetail, detail);
       assert.equal(lane().runs[0].attempts[0].error, detail);
-      assert.equal(receiptReads, 1);
-      assert.equal(controlCalls, 0);
-      assert.equal(effects, 0);
+      assert.ok(receiptReads >= 1);
+      assert.equal(fs.readFileSync(registryFile, "utf8"), exitSnapshot);
+      if (changed !== "late no-effect receipt") assert.equal(controlCalls, 0);
+      assert.equal(effects, changed === "late no-effect receipt" ? 1 : 0);
     `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
-      LLV_PARKED_REFUSAL_RESTART_FIXTURE: JSON.stringify({ registryFile, exitFile, target, idle, dispatched, processIdentity, detail, at, changed }) },
+      LLV_PARKED_REFUSAL_RESTART_FIXTURE: JSON.stringify({ registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed }) },
     { timeoutMs: 20_000 });
     expect(restarted.code, restarted.stderr).toBe(0);
   }, 30_000,

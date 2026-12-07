@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { differentKernelBoot } from "@/lib/runtime/agentScope";
 import { agentScopeCommand, recordedAgentScope } from "@/lib/runtime/agentScope";
 import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
+import type { IdleStopBinding } from "./stageControlCustody";
 
 export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
@@ -43,12 +44,12 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
   } catch { return false; }
 }
 
-/** Read only the addressed conversation. A missing registry row, unreadable
- * kernel evidence or an incomplete live identity cannot prove termination.
- * Retained native waiters and captured descendants belong to the same proof. */
+/** Retained native waiters and captured descendants belong to the exit proof.
+ * Unreadable kernel evidence and incomplete live identities keep it open. */
 export type HostTerminationProbe = { terminated: boolean; progress?: HostTerminationProgress; checked: number; sourceRevision?: string };
 export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
+  parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
   scopeState?: (unit: string) => Promise<string> };
 // The checkpoint token holds bounded dependency evidence, never a registry-wide
 // revision. Weak ownership makes replacing the registry object a refusal too.
@@ -58,6 +59,30 @@ function registryOwner(registry: ReturnType<typeof agentRegistry>): string {
   if (!owner) { owner = crypto.randomUUID(); registryOwners.set(registry, owner); }
   return owner;
 }
+
+type LaunchEvidenceKey = { launchId: string; sessionKey: IdleStopBinding["sessionKey"]; path: string };
+
+function hostExitIdentities(entry: AgentRegistryEntry): ProcessIdentity[] {
+  const domain = entry.structuredHost?.signalDomain;
+  // The writer claim belongs to the Viewer and can outlive this host.
+  return [entry.structuredHost?.process, entry.structuredHost?.exitProcess, entry.paneAgent, entry.hostExitProcess,
+    domain?.monitor, domain?.bubblewrap, domain?.init, domain?.native]
+    .filter((identity): identity is ProcessIdentity => Boolean(identity));
+}
+
+function launchExitEvidence(registry: ReturnType<typeof agentRegistry>, key: LaunchEvidenceKey) {
+  const row = registry.hostEntry(key.sessionKey);
+  const entry = row?.structuredHostOperationId === key.launchId && row.artifactPath === key.path ? row : null;
+  // A replacement in the same session can still hold waiters tagged with
+  // the original launch ID. Its own processes and scope belong to it.
+  const waiters = entry ? [] : row?.pendingHostExits?.filter(exit => exit.launchId === key.launchId).map(exit => exit.process) ?? [];
+  const revision = crypto.createHash("sha256").update(JSON.stringify([
+    entry && [entry.status, entry.pendingAction, hostExitIdentities(entry), recordedAgentScope(entry.structuredHost),
+      entry.pendingHostExits, entry.structuredTerminationSurvivors], waiters,
+  ])).digest("hex");
+  return { entry, waiters, revision };
+}
+
 export async function probePipelineStageHostTermination(target: PipelineStageHostRef, input: HostTerminationInput): Promise<HostTerminationProbe> {
   const unknown: HostTerminationProbe = { terminated: false, checked: 0 };
 
@@ -69,17 +94,28 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     const registry = agentRegistry();
     const owner = input.owner, identitySourceRevision = input.identitySourceRevision;
     const identities = input.identities, externalSources = input.identitySources;
+    const stop = input.parkedRefusalStop;
     const inputCurrent = () => input.owner === owner && input.identitySourceRevision === identitySourceRevision
-      && input.identities === identities && input.identitySources === externalSources;
+      && input.identities === identities && input.identitySources === externalSources && input.parkedRefusalStop === stop;
     const selectedTarget = { conversationId: target.conversationId?.startsWith("conversation_") ? target.conversationId : null,
       path: target.agentPath };
-    const conversation = registry.livenessConversationIdentity(selectedTarget);
-    if (!conversation) return unknown;
-    const sourceRevision = JSON.stringify([registryOwner(registry), selectedTarget, conversation]);
+    if (stop && (!target.launchId || target.conversationId !== stop.binding.conversationId
+      || target.agentPath !== stop.binding.transcriptPath || !identities.length)) return unknown;
+    const launchKey = stop && { launchId: target.launchId!, sessionKey: stop.binding.sessionKey, path: stop.binding.transcriptPath };
+    const launch = launchKey && launchExitEvidence(registry, launchKey);
+    const conversation = launch ? null : registry.livenessConversationIdentity(selectedTarget);
+    if (!conversation && !launch) return unknown;
+    // Only delivered confirms runtime settlement of the captured tree and
+    // scope when the launch row and its teardown evidence are unavailable.
+    if (launch && !launch.entry && !stop?.delivered) return unknown;
+    const sourceRevision = launch
+      ? JSON.stringify(["launch", registryOwner(registry), launchKey, launch.revision])
+      : JSON.stringify([registryOwner(registry), selectedTarget, conversation]);
     const sourceCurrent = () => pipelineStageHostTerminationSourceCurrent(sourceRevision);
-    const sequence = crypto.createHash("sha256").update(JSON.stringify(["termination-sequence-v3", owner,
-      registry.filename, identitySourceRevision ?? null, conversation.id, conversation.version,
-      conversation.aliases, target.agentPath, systemBootEpoch()])).digest("hex");
+    const sequence = crypto.createHash("sha256").update(JSON.stringify(conversation
+      ? ["termination-sequence-v3", owner, registry.filename, identitySourceRevision ?? null, conversation.id,
+        conversation.version, conversation.aliases, target.agentPath, systemBootEpoch()]
+      : ["launch-termination", owner, identitySourceRevision ?? null, sourceRevision, identities, systemBootEpoch()])).digest("hex");
     // The caller's revision attests to large external arrays without reading
     // all their elements on every tick. Unversioned inputs get a fresh proof.
     const resumable = identitySourceRevision !== undefined || identities.length === 0 && !externalSources?.length;
@@ -88,24 +124,18 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     // and external identity sources. Never read the old offset first.
     const generationOffset = sameSequence ? input.progress?.generationNext ?? 0 : 0;
     const generationPageLimit = Math.max(1, Math.min(8, Math.floor(limit / 8)));
-    const page = registry.livenessConversationPage(conversation.id, generationOffset, generationPageLimit);
-    const snapshot = page.snapshot;
-    if (!sourceCurrent() || page.currentEvidence !== conversation.version) return unknown;
-    const current = snapshot.conversations[conversation.id];
-    if (!current || page.totalGenerations === 0 || current.generations.some(generation => !snapshot.entries[`${current.engine}:${generation.id}`])) return unknown;
-    const registryIdentitySources: ProcessIdentity[][] = [];
-    const entries = Object.values(snapshot.entries);
+    const page = conversation && registry.livenessConversationPage(conversation.id, generationOffset, generationPageLimit);
+    const current = page && conversation && page.snapshot.conversations[conversation.id];
+    if (page && (!sourceCurrent() || page.currentEvidence !== conversation?.version || !current || page.totalGenerations === 0
+      || current.generations.some(generation => !page.snapshot.entries[`${current.engine}:${generation.id}`]))) return unknown;
+    const registryIdentitySources: ProcessIdentity[][] = launch?.waiters.length ? [launch.waiters] : [];
+    const entries = page ? Object.values(page.snapshot.entries) : launch?.entry ? [launch.entry] : [];
     const scopes = new Map<string, ReturnType<typeof recordedAgentScope>>();
     for (const entry of entries) {
       if (entry.pendingAction) return unknown;
       const scope = recordedAgentScope(entry.structuredHost);
       if (scope) scopes.set(`${scope.unit}\u0000${scope.bootEpoch ?? ""}`, scope);
-      const domain = entry.structuredHost?.signalDomain;
-      // claimOwner is the Viewer writer, shared by many native hosts. Its
-      // identity fences the source above; its life does not keep this host alive.
-      const recorded = [entry.structuredHost?.process, entry.structuredHost?.exitProcess, entry.paneAgent, entry.hostExitProcess,
-        domain?.monitor, domain?.bubblewrap, domain?.init, domain?.native]
-        .filter((identity): identity is ProcessIdentity => Boolean(identity));
+      const recorded = hostExitIdentities(entry);
       if (!recorded.length && !["dead", "unhosted"].includes(entry.status)) return unknown;
       if (recorded.length) registryIdentitySources.push(recorded);
       if (entry.pendingHostExits?.length) {
@@ -137,7 +167,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         if (loadState !== "not-found") return unknown;
       } catch { return unknown; }
     }
-    const preparationCost = current.generations.length + entries.length + scopes.size;
+    const preparationCost = (current?.generations.length ?? 0) + entries.length + scopes.size;
     if (preparationCost >= limit) return unknown;
     const firstPage = generationOffset === 0;
     const identitySources = [...(firstPage && identities.length ? [identities] : []),
@@ -146,13 +176,13 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     // The owner and registry row custody fence the source. Keep the identity
     // list in its recorded order and resume by index: sorting and deduplicating
     // the full retained tree made even a zero-probe checkpoint O(tree size).
-    const pageEvidence = current.generations.map(generation => {
-      const entry = snapshot.entries[`${current.engine}:${generation.id}`];
+    const pageEvidence = page && current ? current.generations.map(generation => {
+      const entry = page.snapshot.entries[`${current.engine}:${generation.id}`];
       return [generation.id, generation.path, entry?.updatedAt ?? null, entry?.structuredHost?.process ?? null,
         entry?.structuredHost?.exitProcess ?? null, entry?.structuredTerminationCaptureId ?? null];
-    });
+    }) : [];
     const source = crypto.createHash("sha256").update(JSON.stringify(["termination-page-v2", sequence,
-      page.offset, page.nextOffset, pageEvidence, firstPage ? identityCount : null])).digest("hex");
+      page?.offset, page?.nextOffset, pageEvidence, firstPage ? identityCount : null])).digest("hex");
     const samePage = sameSequence && input.progress?.source === source
       && input.progress.generationNext === generationOffset && input.progress.next <= identityCount;
     let next = samePage ? input.progress!.next : 0;
@@ -175,11 +205,11 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     const identitySeen = Boolean(sameSequence && input.progress?.identitySeen) || identityCount > 0;
     if (next !== identityCount) return { terminated: false,
       progress: { source, next, generationNext: generationOffset, sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
-    if (!page.complete) {
+    if (page && !page.complete) {
       return { terminated: false, progress: { source, next: 0, generationNext: page.nextOffset,
         sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
     }
-    if (!identitySeen || target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
+    if (!identitySeen || current && target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
     return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence }, checked, sourceRevision };
   } catch { return unknown; }
 }
@@ -188,9 +218,14 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
  * evidence and all bounded process pages have completed. */
 export function pipelineStageHostTerminationSourceCurrent(sourceRevision: string): boolean {
   try {
-    const [owner, target, evidence] = JSON.parse(sourceRevision) as [string,
-      { conversationId: string | null; path: string | null }, ReturnType<ReturnType<typeof agentRegistry>["livenessConversationIdentity"]>];
     const registry = agentRegistry();
+    const source = JSON.parse(sourceRevision);
+    if (source[0] === "launch") {
+      const [, owner, key, revision] = source as [string, string, LaunchEvidenceKey, string];
+      return registryOwners.get(registry) === owner && launchExitEvidence(registry, key).revision === revision;
+    }
+    const [owner, target, evidence] = source as [string,
+      { conversationId: string | null; path: string | null }, ReturnType<typeof registry.livenessConversationIdentity>];
     return registryOwners.get(registry) === owner
       && JSON.stringify(registry.livenessConversationIdentity(target)) === JSON.stringify(evidence);
   } catch { return false; }
