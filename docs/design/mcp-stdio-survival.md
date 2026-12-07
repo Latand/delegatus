@@ -75,9 +75,8 @@ and Codex host tests, and `src/lib/runtime/structuredSpawn.integration.test.ts`.
 The opt-in test in `src/lib/runtime/structuredSpawn.coldInitialize.native.test.ts`
 runs the Codex executable selected by `LLV_NATIVE_CODEX_BINARY` with one
 synthetic reset between stdio and the Viewer control handler. It verifies the
-launch receipt, same-key replay, and the first native turn and rollout. The
-test uses a closed model endpoint and expects the native turn to end in a
-provider failure.
+launch receipt, same-key replay, native first-turn admission and the rollout.
+The fixture uses a closed model endpoint.
 The native Claude discovery case in
 `src/lib/runtime/claudeStreamBrokerHost.integration.test.ts` runs with
 `LLV_CLAUDE_MCP_STARTUP_TEST=1`; it uses an isolated account home, a local MCP

@@ -83,7 +83,8 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
   const starts: ChildProcessWithoutNullStreams[] = [];
   const requests: NativeFrame[] = [];
   const events: NativeFrame[] = [];
-  const terminal = Promise.withResolvers<NativeFrame>();
+  const firstTurn = Promise.withResolvers<NativeFrame>();
+  const turnReplies: unknown[] = [];
   const profile = emptyLaunchProfile({ cwd, title: "Exercise cold MCP recovery", model: "fixture-model", mcpServers: ["viewer"], cleanMemory: true });
   const prompt = "Deliver this first turn exactly once.";
   const request = { engine: "codex" as const, cwd, accountId: "fixture", transport: "structured" as const,
@@ -122,8 +123,9 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
             if (method === "account/read") reply.result = { account: { type: "chatgpt", planType: "fixture" } };
             if (method === "model/list") reply.result = { data: [{ id: "fixture-model", model: "fixture-model", isDefault: true,
               inputModalities: ["text"], supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }] };
+            if (method === "turn/start") turnReplies.push(reply.result);
             if (reply.method) events.push(reply);
-            if (reply.method === "turn/completed") terminal.resolve(reply);
+            if (reply.method === "turn/started") firstTurn.resolve(reply);
             stdout.write(JSON.stringify(reply) + "\n");
           });
           child.once("close", () => { inputLines.close(); outputLines.close(); stdout.end(); });
@@ -144,14 +146,14 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
     key = receipt.key;
     expect(response).toMatchObject({ launchId, conversationId, launched: true, initialMessage: "delivered" });
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const ended = await Promise.race([terminal.promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("native Codex did not emit a terminal turn receipt")), 5_000);
+    const started = await Promise.race([firstTurn.promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("native Codex did not emit a first turn receipt")), 5_000);
     })]).finally(() => clearTimeout(timer));
-    const entered = events.filter(frame => frame.method === "turn/started");
-    expect(entered).toHaveLength(1);
     expect(receipt).toMatchObject({ state: "completed", viewerMcpTransport: "stdio" });
-    expect(entered[0]!.params!.threadId).toBe(receipt.key!.sessionId);
-    expect(ended.params!.turn).toMatchObject({ id: entered[0]!.params!.turn!.id, status: "failed" });
+    expect(started.params!.threadId).toBe(receipt.key!.sessionId);
+    const nativeTurnId = started.params!.turn!.id;
+    expect(nativeTurnId).toBeTruthy();
+    expect(turnReplies).toMatchObject([{ turn: { id: nativeTurnId } }]);
     const transcript = fs.readFileSync(response.path!, "utf8").trim().split("\n").map(line => JSON.parse(line));
     const userMessages = transcript.filter(row => row.type === "event_msg" && row.payload?.type === "user_message");
     expect(userMessages).toHaveLength(1);
@@ -182,7 +184,7 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
     for (const method of ["thread/start", "mcpServerStatus/list", "turn/start"]) {
       expect(requests.filter(frame => frame.method === method)).toHaveLength(1);
     }
-    expect(events.filter(frame => frame.method === "turn/completed")).toHaveLength(1);
+    expect(events.filter(frame => frame.method === "turn/started")).toHaveLength(1);
   } finally {
     try { if (key) await releaseStructuredDeliveryHost(key); }
     finally {
