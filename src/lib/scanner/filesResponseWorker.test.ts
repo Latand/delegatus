@@ -947,7 +947,7 @@ test("task form currency survives the real board summary and notice builders", a
   const lane = { id: "finished-lane", task: "Published design", state: "completed", cursor: null, project: "project-a",
     stages: [{ id: "design", kind: "run", next: null }], runs: [{ stageId: "design", attempts: [attempt] }],
     taskIds: [task.id], createdAt: attempt.startedAt, closedAt: attempt.completedAt };
-  const now = Date.parse("2026-10-10T12:05:00.000Z");
+  const now = Date.parse("2026-10-10T12:05:01.000Z");
   const body = { files: [], ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]),
     tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now) };
   expect(body.tasks[0]).not.toHaveProperty("prototypeReviews");
@@ -974,6 +974,41 @@ test("task form currency survives the real board summary and notice builders", a
     expect(moved.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: round.id },
       evidence: [{ code: "lane-moved-past", stale: true }] });
     expect(wakeLine(moved.forms)).toContain("| STALE: lane-moved-past");
+
+    round.source.attempt = 1;
+    lane.runs[0]!.attempts[2] = { ...later, n: 3, startedAt: round.createdAt };
+    const readRound = (publishing = lane) => seatAgendaInWorker(JSON.stringify({
+      ...body, ...filesReadSummary([], [publishing as import("@/lib/pipelines/types").Pipeline]),
+      tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now),
+    }), task.project, now / 1000, runtimeFor(state));
+    const tied = await readRound();
+    expect(wakeLine(tied.forms)).toContain("| STALE: lane-moved-past");
+
+    const repair = { ...lane,
+      stages: [{ ...lane.stages[0]!, onFail: { to: "design-fix", maxRounds: 2, onExhausted: "park" } },
+        { id: "design-fix", kind: "run", next: null }],
+      runs: [{ stageId: "design", attempts: [{ ...attempt, state: "failed", verdict: { status: "fail" }, completedAt: round.createdAt }] },
+        { stageId: "design-fix", attempts: [{ ...later, n: 1, startedAt: round.createdAt,
+          activatedBy: { stageId: "design", attempt: 1, edge: "fail" } }] }],
+    };
+    expect(wakeLine((await readRound(repair)).forms)).toContain("| STALE: lane-moved-past");
+
+    lane.runs[0]!.attempts[2]!.startedAt = "2026-10-10T12:00:00.090Z";
+    const decisionAt = "2026-10-10T12:00:00.010Z";
+    const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat",
+      text: "Use the compact layout", failingSince: decisionAt };
+    round.decision = { chosen: [1], comment: "Use the compact layout", at: decisionAt, decidedBy: { kind: "operator" }, delivery };
+    const failed = await readRound();
+    expect(failed.forms).toMatchObject({ count: 1, rows: [{
+      id: `prototype-delivery:${round.id}`, stale: false, subject: { reviewId: round.id },
+      evidence: [{ code: "undelivered", stale: false }],
+    }] });
+    expect(wakeLine(failed.forms)).toContain("| answered; delivery pending |");
+    for (const state of ["sent", "acknowledged"] as const) {
+      round.decision.delivery = { ...delivery, state };
+      expect((await readRound()).forms).toMatchObject({ count: 0, rows: [] });
+    }
+    delete round.decision;
 
     const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
     const { dismissAttention } = await import("@/lib/attention/dismissals");

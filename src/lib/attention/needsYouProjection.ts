@@ -128,12 +128,22 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const source = round?.source ?? entry.notice.source;
     const lane = source?.pipelineId ? ports.pipelines.find(p => p.id === source.pipelineId) : undefined;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");
-    // Completion and merge leave the published question open. A later launch
-    // can come from a retry or a fail edge, regardless of stage order.
-    const laterWork = lane?.runs.some(run => run.attempts.some(attempt =>
-      !attempt.historical && after(attempt.startedAt, since)
-      && (run.stageId !== source?.stageId || source?.attempt === undefined || attempt.n > source.attempt)));
-    if (lane && (lane.state === "closed" || laterWork)) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    // Completion and merge leave the question open. A saved answer's delivery
+    // remains owed independently of what the publishing lane does next.
+    if (lane && !entry.notice.undelivered) {
+      const publishedAt = Date.parse(entry.notice.createdAt);
+      const sourceAttempt = source?.attempt;
+      const laterWork = lane.runs.some(run => run.attempts.some(attempt => {
+        if (attempt.historical || !attempt.startedAt) return false;
+        const startedAt = Date.parse(attempt.startedAt);
+        if (run.stageId === source?.stageId && sourceAttempt !== undefined) {
+          return attempt.n > sourceAttempt && startedAt >= publishedAt;
+        }
+        return startedAt > publishedAt || (startedAt === publishedAt && sourceAttempt !== undefined
+          && attempt.activatedBy?.stageId === source?.stageId && attempt.activatedBy?.attempt === sourceAttempt);
+      }));
+      if (lane.state === "closed" || laterWork) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    }
     if (task?.prototypeReviewReplica) add("elsewhere", false, "This review belongs to another installation", "tasks");
     if (entry.notice.undelivered) add("undelivered", false, "The round is decided and its message keeps failing to reach the seat; Delegatus retries it", "tasks",
       task?.prototypeReviews?.find(r => r.id === entry.notice.reviewId)?.decision?.delivery.failingSince ?? null);

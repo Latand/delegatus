@@ -266,14 +266,14 @@ function terminalPrototype(firstStage: "visual" | "audit" = "audit") {
       stageAttempt(2, -4),
     ] },
     { stageId: "proto-fix", attempts: [stageAttempt(1, -6)] },
-    { stageId: "proto-publish", attempts: [stageAttempt(1, -1)] },
+    { stageId: "proto-publish", attempts: [stageAttempt(1, 299)] },
   ];
   publishing.cursor = null;
-  publishing.closedAt = prototypeTime(2);
+  publishing.closedAt = prototypeTime(302);
   const task = fixture().tasks[0]!;
   delete task.prototypeReview;
   const round: PrototypeReviewRound = {
-    id: "round-a", taskId: task.id, project: task.project, title: "Choose a layout", createdAt: at,
+    id: "round-a", taskId: task.id, project: task.project, title: "Choose a layout", createdAt: prototypeTime(300),
     source: { conversationId: "publisher", pipelineId: publishing.id, stageId: "proto-publish", attempt: 1 },
     publicationKey: "fixture-publication", inputDigest: "fixture-digest", variants: [],
     questions: [{ id: "layout", text: "Which layout?", options: [{ label: "Compact" }, { label: "Spacious" }] }],
@@ -309,7 +309,7 @@ test.each(["visual", "audit"] as const)("a terminal prototype with a %s stage st
     publishing.cursor = null;
     publishing.closedAt = closedAt;
     await expectCurrent();
-    publishing.merge = { state: "merged", updatedAt: prototypeTime(3) } as Pipeline["merge"];
+    publishing.merge = { state: "merged", updatedAt: prototypeTime(303) } as Pipeline["merge"];
     await expectCurrent();
   } finally { setSystemTime(); }
 });
@@ -325,16 +325,84 @@ test.each(["proto-fix", "proto-publish", "follow-up"] as const)("work started in
     publishing.runs.push({ stageId, attempts: [] });
   }
   const run = publishing.runs.find(run => run.stageId === stageId)!;
-  run.attempts.push(stageAttempt(run.attempts.length + 1, 3));
+  run.attempts.push(stageAttempt(run.attempts.length + 1, 400));
   const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
   expect(answer).toMatchObject({ count: 1, staleCount: 1, rows: [{
     subject: { reviewId: "round-a" }, stale: true, evidence: [{ code: "lane-moved-past", stale: true }],
   }] });
 });
 
+test.each([
+  { name: "a retry of the publisher", stageId: "proto-publish", stale: true },
+  { name: "a fix activated by the publisher", stageId: "proto-fix", activation: "proto-publish", stale: true },
+  { name: "a fix activated by an unrelated attempt", stageId: "proto-fix", activation: "proto-critic", stale: false },
+  { name: "a historical retry", stageId: "proto-publish", historical: true, stale: false },
+  { name: "an unstarted fix reservation", stageId: "proto-fix", activation: "proto-publish", reserved: true, stale: false },
+  { name: "a retry tied with a legacy source", stageId: "proto-publish", legacy: true, stale: false },
+] as const)("a tied start uses durable ordering for $name", testCase => {
+  const { publishing, round, body } = terminalPrototype();
+  publishing.state = "running";
+  publishing.closedAt = null;
+  if ("legacy" in testCase) delete round.source.attempt;
+  if ("activation" in testCase && testCase.activation === "proto-publish") {
+    const publisher = publishing.runs.find(run => run.stageId === "proto-publish")!.attempts[0]!;
+    publisher.state = "failed";
+    publisher.verdict = { status: "fail" };
+    publisher.completedAt = round.createdAt;
+    publishing.stages.find(stage => stage.id === "proto-publish")!.onFail = { to: "proto-fix", maxRounds: 2, onExhausted: "park" };
+  }
+  const run = publishing.runs.find(run => run.stageId === testCase.stageId)!;
+  run.attempts.push({
+    ...stageAttempt(2, 300),
+    activatedBy: "activation" in testCase ? { stageId: testCase.activation, attempt: 1, edge: "fail" } : null,
+    ...("historical" in testCase ? { historical: true } : {}),
+    ...("reserved" in testCase ? { state: "pending" as const, startedAt: null, completedAt: null, verdict: null } : {}),
+  });
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: Number(testCase.stale), rows: [{
+    subject: { reviewId: round.id }, stale: testCase.stale,
+    evidence: testCase.stale ? [{ code: "lane-moved-past", stale: true }] : [],
+  }] });
+});
+
+test("the scoped read and board report keep the saved answer's delivery attention after a publisher retry", async () => {
+  const { task, publishing, round, body } = terminalPrototype();
+  const decisionAt = prototypeTime(310);
+  const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat", text: "Keep the compact layout",
+    failingSince: decisionAt };
+  round.decision = { chosen: [], answers: [{ questionId: "layout", options: [1] }], comment: "Keep the compact layout", at: decisionAt,
+    decidedBy: { kind: "operator" }, delivery };
+  publishing.runs.find(run => run.stageId === "proto-publish")!.attempts.push(stageAttempt(2, 390));
+  const readAt = (now + 300) * 1000;
+  const input = sources({
+    board: async () => ({ ...body, tasks: withPrototypeReviewSummaries([task], new Map(), readAt),
+      prototypeReviewNotices: prototypeReviewNotices([task], readAt) }),
+    tasks: async () => [task],
+    pipelines: async () => [publishing],
+  });
+  setSystemTime(new Date(readAt));
+  try {
+    const panel = () => readNeedsYou(task.project, { kinds: ["prototype"] }, "panel", input.readers);
+    const report = () => readNeedsYou(task.project, {}, "stale-first", input.readers);
+    const scoped = await panel();
+    const boardReport = await report();
+    expect(scoped).toMatchObject({ count: 1, staleCount: 0, rows: [{
+      id: "prototype-delivery:round-a", since: decisionAt, stale: false, subject: { reviewId: round.id },
+      target: { kind: "prototype", taskId: task.id, reviewId: round.id },
+      evidence: [expect.stringMatching(/^undelivered:/)],
+    }] });
+    expect(boardReport.rows).toEqual(scoped.rows);
+    for (const state of ["sent", "acknowledged"] as const) {
+      round.decision.delivery = { ...delivery, state };
+      expect(await panel()).toMatchObject({ count: 0, rows: [] });
+      expect(await report()).toMatchObject({ count: 0, rows: [] });
+    }
+  } finally { setSystemTime(); }
+});
+
 test("a newer prototype retires the earlier pending round from the open rows", () => {
   const { task, round, body } = terminalPrototype();
-  task.prototypeReviews!.push({ ...round, id: "round-b", publicationKey: "fixture-publication-next", createdAt: prototypeTime(1) });
+  task.prototypeReviews!.push({ ...round, id: "round-b", publicationKey: "fixture-publication-next" });
   const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
   expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{ subject: { reviewId: "round-b" }, stale: false }] });
 });
