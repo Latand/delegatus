@@ -45,6 +45,7 @@ import { procBackend } from "@/lib/proc";
 import { signalDetachedProcessGroup, signalProcessGroup, type ProcessSignal } from "@/lib/processGroup";
 import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/process";
 import { viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
 import { codexSubagentConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "@/lib/agent/processCleanupPolicy";
@@ -1784,6 +1785,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         features,
         options.cleanMemory === true,
         options.omitSkillsInstructions === true,
+        options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true

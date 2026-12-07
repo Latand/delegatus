@@ -20,6 +20,7 @@ import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnv
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
@@ -2080,7 +2081,7 @@ async function releaseAdoptionClaim(
 }
 
 export interface StructuredSpawnDependencies {
-  startHost?(input: StructuredSpawnInput, capability: string): Promise<SpawnedStructuredHost>;
+  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number): Promise<SpawnedStructuredHost>;
   bindHost?(
     registry: AgentRegistry,
     key: SessionKey,
@@ -2776,6 +2777,7 @@ export async function defaultStartHost(
     antigravity?: Partial<Pick<AntigravityAcpHostOptions, "spawnProcess">>;
   } = {},
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
+  mcpInitializeDeadline?: number,
 ): Promise<SpawnedStructuredHost> {
   input = admittedStructuredLaunchInput(input);
   const memoryCell = structuredHostCell(input.registry, input.engine, input.receipt.launchId, input.receipt.conversationId, input.receipt);
@@ -2803,6 +2805,7 @@ export async function defaultStartHost(
   }
   const access = await materializeAttemptAccess(input, capability);
   const env = access.env;
+  if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
     const options: CodexAppServerHostOptions = {
@@ -3887,9 +3890,10 @@ export async function spawnStructuredConversation(
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
-      ? dependencies.startHost(input, capability)
-      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }));
+      ? dependencies.startHost(input, capability, mcpInitializeDeadline)
+      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {

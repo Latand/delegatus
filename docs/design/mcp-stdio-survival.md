@@ -31,14 +31,20 @@ malformed and rotated capabilities produce protocol errors. Legacy clients
 without a launch capability keep native attribution, and the admitted runtime
 health probe keeps its existing probe contract.
 
+During a structured launch over stdio, the first initialize keeps the original
+request pending after a transient Viewer control failure. The setup owner passes
+the earlier of its durable setup deadline and any queued admission deadline to
+the MCP child. Each control attempt and backoff uses the time remaining.
+The engine and launcher retain their own startup limits.
+
 After successful admission, discovery retries connection failures and HTTP
 502/503/504 through a Viewer or runtime-host relaunch for up to 55 seconds.
 Attempts retain their ten-second bound; spacing starts at 200 milliseconds and
 caps at one second under that single recovery deadline. Closing stdio cancels
 the recovery. Authorization refusals and malformed successful responses still
 fail immediately. Each retry asks the Viewer again, including after capability
-rotation; discovery stores no authority. Initial admission keeps its original
-ten-second check and refusal diagnostics. Calls in flight report retryable read
+rotation. Discovery stores no authority. Each cold attempt retains the same
+refusal diagnostics. Calls in flight report retryable read
 failure or unknown mutation outcome through the existing forwarding service.
 
 `src/lib/mcp/relaunch.integration.test.ts` restarts a real process serving the
@@ -66,6 +72,12 @@ visible during capability discovery. They claim no throughput improvement.
 Regressions live in `bin/mcp-server.test.ts`,
 `src/lib/agent/spawnPolicy.test.ts`, `src/lib/mcp/startup.test.ts`, the Claude
 and Codex host tests, and `src/lib/runtime/structuredSpawn.integration.test.ts`.
+The opt-in test in `src/lib/runtime/structuredSpawn.coldInitialize.native.test.ts`
+runs the Codex executable selected by `LLV_NATIVE_CODEX_BINARY` with one
+synthetic reset between stdio and the Viewer control handler. It verifies the
+launch receipt, same-key replay, and the first native turn and rollout. The
+test uses a closed model endpoint and expects the native turn to end in a
+provider failure.
 The native Claude discovery case in
 `src/lib/runtime/claudeStreamBrokerHost.integration.test.ts` runs with
 `LLV_CLAUDE_MCP_STARTUP_TEST=1`; it uses an isolated account home, a local MCP

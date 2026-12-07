@@ -25,6 +25,7 @@ import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import type { ProcessIdentity } from "@/lib/agent/registry";
 import { applyClaudeSpawnPolicy, NATIVE_MULTI_AGENT_TOOLS, viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
@@ -544,6 +545,7 @@ const CHILD_ENV_ALLOWLIST = [
   /* Explicit opt-in for Claude's bypass-permissions mode under container root. */
   "IS_SANDBOX",
   "LLV_SPAWN_CAPABILITY",
+  MCP_INITIALIZE_DEADLINE_ENV,
   "LLV_EVIDENCE_DIR",
   "LLV_GATE_CPU_PRIORITY_SOURCE",
   /* Where Claude Code writes background-task output. A pipeline stage runs
