@@ -7,7 +7,7 @@ import { normalizeMaintenanceWindow, type MaintenanceWindow } from "@/lib/boardM
 import { changeRelease, normalizeRelease, type ReleaseSetting, type ReleaseSettingChange } from "@/lib/release/settings";
 import fs from "node:fs";
 import { autonomyActive, changeAutonomy, endedAutonomy, type AutonomySetting, type AutonomyChange, type AutonomyDecisionInput } from "./autonomy";
-import { changeTurbo, endedTurbo, upsertTurboSwitches, TURBO_HISTORY_LIMIT, type TurboChange, type TurboChangeContext, type TurboSetting } from "./turbo";
+import { changeTurbo, endedTurbo, syncTurboAutonomy, upsertTurboSwitches, TURBO_HISTORY_LIMIT, type TurboChange, type TurboChangeContext, type TurboSetting } from "./turbo";
 
 import { statePath } from "@/lib/configDir";
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
@@ -139,7 +139,7 @@ export interface SeatTickSettings {
   legatusScheduleHistory?: LegatusScheduleChange[];
   autonomy?: AutonomySetting | null;
   autonomyHistory?: AutonomySetting[];
-  /** Turbo mode (docs/design/turbo-mode.md), independent of autonomy and of the wakes. */
+  /** Turbo mode (docs/design/turbo-mode.md), optionally timed by a full-autonomy episode. */
   turbo?: TurboSetting | null;
   turboHistory?: TurboSetting[];
   release?: ReleaseSetting | null;
@@ -310,6 +310,7 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
   const empty = defaultSeatTickSettings(project);
   if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
   const raw = value as Record<string, unknown>;
+  const turbo = normalizeTurbo(raw.turbo, project);
   return withInstructionLines({
     project,
     ...(Array.isArray(raw.legatusScheduleHistory) ? { legatusScheduleHistory: raw.legatusScheduleHistory.slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT).flatMap(entry => {
@@ -321,8 +322,8 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
     }) } : {}),
     ...(normalizeAutonomy(raw.autonomy) ? { autonomy: normalizeAutonomy(raw.autonomy) } : {}),
     ...(Array.isArray(raw.autonomyHistory) ? { autonomyHistory: raw.autonomyHistory.map(normalizeAutonomy).filter((entry): entry is AutonomySetting => entry !== null) } : {}),
-    ...(normalizeTurbo(raw.turbo) ? { turbo: normalizeTurbo(raw.turbo) } : {}),
-    ...(Array.isArray(raw.turboHistory) ? { turboHistory: raw.turboHistory.map(normalizeTurbo).filter((entry): entry is TurboSetting => entry !== null).slice(-TURBO_HISTORY_LIMIT) } : {}),
+    ...(turbo ? { turbo } : {}),
+    ...(Array.isArray(raw.turboHistory) ? { turboHistory: raw.turboHistory.map(entry => normalizeTurbo(entry, project)).filter((entry): entry is TurboSetting => entry !== null).slice(-TURBO_HISTORY_LIMIT) } : {}),
     ...(normalizeRelease(raw.release) ? { release: normalizeRelease(raw.release) } : {}),
     ...(normalizeAutoRotate(raw.autoRotate) ? { autoRotate: normalizeAutoRotate(raw.autoRotate) } : {}),
     ...(normalizeMaintenance(raw.curation) ? { curation: normalizeMaintenance(raw.curation) } : {}),
@@ -358,13 +359,17 @@ function normalizeAutonomy(value: unknown): AutonomySetting | null {
   return { ...raw, proactive: { enabled: false }, setBy: actor, decisions: Array.isArray(raw.decisions) ? raw.decisions : [] };
 }
 
+function turboBelongsToProject(turbo: TurboSetting, project: string): boolean {
+  return turbo.autonomyEpisode === undefined || (turbo.autonomyEpisode?.project === project && !!isoOrNull(turbo.autonomyEpisode.startedAt));
+}
+
 /** A row written by a newer or older release still loads; a malformed one reads as off. */
-function normalizeTurbo(value: unknown): TurboSetting | null {
+function normalizeTurbo(value: unknown, project: string): TurboSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as TurboSetting;
   const actor = normalizeActor(raw.setBy);
   if (!actor || typeof raw.enabled !== "boolean" || !isoOrNull(raw.startedAt) || !isoOrNull(raw.updatedAt)
-    || (raw.until !== null && !isoOrNull(raw.until))) return null;
+    || (raw.until !== null && !isoOrNull(raw.until)) || !turboBelongsToProject(raw, project)) return null;
   const credits = raw.credits && typeof raw.credits === "object" && typeof raw.credits.approved === "boolean" && Array.isArray(raw.credits.accounts)
     ? { ...raw.credits, accounts: raw.credits.accounts.filter((id): id is string => typeof id === "string"), withdrawnBy: raw.credits.withdrawnBy ? normalizeActor(raw.credits.withdrawnBy) : null }
     : { approved: false, accounts: [], approvedAt: null, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null };
@@ -485,8 +490,12 @@ export function readSeatTickSettingsFile(filePath = seatTickSettingsPath()): Rec
 /** Serialized read-modify-write of one project's row. Only that row is
     written, so two writers of different projects cannot clobber each other. */
 export function writeSeatTickSettings(project: string, settings: SeatTickSettings, filePath = seatTickSettingsPath()): void {
+  // Project succession copies a row. Episode-linked authorization stays with its original project.
+  const next = { ...settings, project };
+  if (next.turbo && !turboBelongsToProject(next.turbo, project)) delete next.turbo;
+  if (next.turboHistory) next.turboHistory = next.turboHistory.filter(entry => turboBelongsToProject(entry, project));
   settingsStore().mutate(filePath, (file) => ({
-    next: { ...file, projects: { ...file.projects, [project]: withInstructionLines({ ...settings, project }) } },
+    next: { ...file, projects: { ...file.projects, [project]: withInstructionLines(next) } },
     result: undefined,
   }));
 }
@@ -851,11 +860,15 @@ export function applySeatTickSettingsChange(
     try { autonomy = changeAutonomy(autonomy, { enabled: false, why: change.reason ?? current.reason ?? "Wakes turned off" }, autonomyContext, current.project, false); }
     catch (error) { return { ok: false, error: (error as Error).message }; }
   }
-  let turbo = endedTurbo(current.turbo, Date.parse(context.at));
+  let turbo: TurboSetting | null;
+  try {
+    turbo = syncTurboAutonomy(endedTurbo(current.turbo, Date.parse(context.at)), autonomy,
+      current.project, context.at, context.instructionActor ?? context.actor);
+  } catch (error) { return { ok: false, error: (error as Error).message }; }
   const turboHistory = [...(current.turboHistory ?? [])];
   if (Object.hasOwn(change, "turbo")) {
     try {
-      const next = changeTurbo(turbo, change.turbo!, context, current.project);
+      const next = changeTurbo(turbo, change.turbo!, context, current.project, autonomy);
       if (turbo && next?.startedAt !== turbo.startedAt) turboHistory.push(turbo);
       if (turboHistory.slice(0, -TURBO_HISTORY_LIMIT).some(episode => episode.switches.some(row => ["applying", "switched", "armed", "reverting"].includes(row.state) || row.state === "failed" && row.startedAt))) {
         return { ok: false, error: "a previous Turbo run is still returning conversations; wait for it before starting another run" };
@@ -964,7 +977,8 @@ export function expireSeatAutonomy(project: string, now: number, filePath = seat
   settingsStore().mutate(filePath, file => {
     const current = file.projects[project];
     if (!current?.autonomy?.enabled || autonomyActive(current.autonomy, now)) return { next: file, result: undefined };
-    return { next: { ...file, projects: { ...file.projects, [project]: { ...current, autonomy: endedAutonomy(current.autonomy, now) } } }, result: undefined };
+    const turbo = current.turbo?.autonomyEpisode ? endedTurbo(current.turbo, now) : current.turbo;
+    return { next: { ...file, projects: { ...file.projects, [project]: { ...current, autonomy: endedAutonomy(current.autonomy, now), ...(turbo ? { turbo } : {}) } } }, result: undefined };
   });
 }
 

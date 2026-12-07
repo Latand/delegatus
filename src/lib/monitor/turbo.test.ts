@@ -40,7 +40,7 @@ test("fresh processes retain the original tier, reconcile expiry and preserve th
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-restart-"));
   try {
     const script = `
-      const { readSeatTickSettings, readSeatTickSettingsFile, writeSeatTickSettings, updateTurboEpisode } = await import("./src/lib/monitor/seatTickSettings");
+      const { changeSeatTickSettings, readSeatTickSettings, readSeatTickSettingsFile, writeSeatTickSettings, updateTurboEpisode } = await import("./src/lib/monitor/seatTickSettings");
       const { endedTurbo } = await import("./src/lib/monitor/turbo");
       const { TurboSweep } = await import("./src/lib/monitor/turboSweep");
       const project = "turbo-restart-fixture";
@@ -53,6 +53,12 @@ test("fresh processes retain the original tier, reconcile expiry and preserve th
         fs.writeFileSync(process.env.LLV_SEAT_TICK_SETTINGS_FILE, JSON.stringify({ version: 1, projects: { [project]: { ...row, project } } }));
       } else if (process.argv.at(-1) === "inspect") {
         console.log(JSON.stringify(readSeatTickSettingsFile()[project].turbo.switches));
+      } else if (process.argv.at(-1) === "legacy-autonomy") {
+        const at = "2026-10-21T13:00:00.000Z";
+        const actor = { kind: "gateway", project: null, conversationId: null, seatEpoch: null };
+        const result = changeSeatTickSettings(project, { autonomy: { enabled: true } }, { at, actor });
+        if (!result.ok) throw new Error(result.error);
+        console.log(JSON.stringify(readSeatTickSettings(project)));
       } else {
         const now = Date.parse(["recover-active", "recover-cut"].includes(process.argv.at(-1)) ? "2026-10-21T12:03:00.000Z" : "2026-10-21T15:00:00.000Z");
         const calls = [];
@@ -120,7 +126,144 @@ test("fresh processes retain the original tier, reconcile expiry and preserve th
     fs.mkdirSync(path.dirname(environment.LLV_SEAT_TICK_SETTINGS_FILE), { recursive: true });
     await run("seed-legacy");
     expect(JSON.parse(await run("inspect"))).toEqual(active.turbo!.switches);
+    const legacy = JSON.parse(await run("legacy-autonomy"));
+    expect(legacy.autonomy.until).toBe("2026-10-21T21:00:00.000Z");
+    expect(legacy.turbo).toMatchObject({ startedAt: at, until: "2026-10-21T14:00:00.000Z" });
+    expect(legacy.turbo.autonomyEpisode).toBeUndefined();
+    expect(turboActive(legacy.turbo, now + 2 * hour)).toBe(false);
+
+    environment.LLV_SEAT_TICK_SETTINGS_FILE = path.join(root, "legacy-unlimited", "seat-tick-settings.json");
+    fs.mkdirSync(path.dirname(environment.LLV_SEAT_TICK_SETTINGS_FILE), { recursive: true });
+    environment.TURBO_RESTART_ROW = JSON.stringify(on({ hours: null }));
+    await run("seed-legacy");
+    const unlimited = JSON.parse(await run("legacy-autonomy"));
+    expect(unlimited.turbo).toMatchObject({ startedAt: at, until: null });
+    expect(unlimited.turbo.autonomyEpisode).toBeUndefined();
+    expect(turboActive(unlimited.turbo, now + 20 * hour)).toBe(true);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("episode-linked Turbo reloads an authorized extension and restores at its deadline in fresh processes", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-episode-restart-"));
+  const environment = { ...process.env, HOME: path.join(root, "home"), XDG_CONFIG_HOME: path.join(root, "xdg"), TMPDIR: path.join(root, "tmp"),
+    LLV_STATE_DIR: path.join(root, "state"), LLV_SEAT_TICK_SETTINGS_FILE: path.join(root, "state", "seat-tick-settings.json") };
+  const script = `
+    import { readSeatTickSettings, readTurboSettings, changeSeatTickSettings, updateTurboEpisode, writeSeatTickSettings } from "./src/lib/monitor/seatTickSettings";
+    import { endedTurbo } from "./src/lib/monitor/turbo";
+    import { TurboSweep } from "./src/lib/monitor/turboSweep";
+    const [phase, at] = process.argv.slice(-2);
+    const now = Date.parse(at);
+    const project = "restart-fixture";
+    const actor = { kind: "gateway", project: null, conversationId: null, seatEpoch: null };
+    const apply = change => {
+      const result = changeSeatTickSettings(project, change, { at, actor });
+      if (!result.ok) throw new Error(result.error);
+    };
+    const calls = [];
+    if (phase === "enable") {
+      apply({ autonomy: { enabled: true }, turbo: { enabled: true } });
+      updateTurboEpisode(project, at, row => ({ ...row, switches: [
+        { conversationId: "conversation_fixture", accountId: "acct-a", model: "fixture", from: "default", to: "priority", state: "switched", at },
+      ] }));
+      writeSeatTickSettings("other-fixture", readSeatTickSettings(project));
+    } else if (phase === "extend") {
+      apply({ autonomy: { hours: 8 } });
+    } else if (phase === "restore") {
+      await new TurboSweep({ now: () => now, sleep: () => new Promise(() => {}),
+        read: project => ({ turbo: endedTurbo(readTurboSettings(project).turbo, now) }),
+        update: (project, startedAt, update) => updateTurboEpisode(project, startedAt, update),
+        candidates: async () => { calls.push("unexpected discovery"); return []; },
+        liveTier: async () => ({ live: true, tier: "priority" }),
+        setTier: async (_id, _key, tier, cut) => { calls.push({ tier, cut }); return { cut: "none" }; },
+      }).kick(project);
+    }
+    console.log(JSON.stringify({ turbo: readTurboSettings(project).turbo, other: readTurboSettings("other-fixture"), calls }));
+  `;
+  try {
+    for (const directory of [environment.HOME, environment.XDG_CONFIG_HOME, environment.TMPDIR, environment.LLV_STATE_DIR]) fs.mkdirSync(directory, { recursive: true });
+    const run = async (phase: string, hours: number) => {
+      const child = Bun.spawn([process.execPath, "--eval", script, phase, new Date(now + hours * hour).toISOString()], {
+        env: environment, stdout: "pipe", stderr: "pipe",
+      });
+      const watchdog = setTimeout(() => child.kill(), 10_000);
+      try {
+        const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+        expect(code, stderr).toBe(0);
+        return JSON.parse(stdout) as { turbo: NonNullable<SeatTickSettings["turbo"]>; other: object; calls: unknown[] };
+      } finally {
+        clearTimeout(watchdog);
+        if (child.exitCode === null) { child.kill(); await child.exited; }
+      }
+    };
+    expect((await run("enable", 0)).other).toEqual({});
+    await run("extend", 3);
+    const before = await run("read", 8);
+    expect(before.turbo).toMatchObject({ startedAt: at, autonomyEpisode: { startedAt: at }, until: "2026-10-21T23:00:00.000Z" });
+    expect(turboActive(before.turbo, now + 8 * hour)).toBe(true);
+    const ended = await run("restore", 11);
+    expect(ended.calls).toEqual([{ tier: "default", cut: "none" }]);
+    expect(ended.turbo).toMatchObject({ enabled: false, endReason: "expired", revertedAt: "2026-10-21T23:00:00.000Z",
+      switches: [{ state: "reverted" }] });
+    expect((await run("restore", 11)).calls).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 20_000);
+
+test("episode-linked Turbo follows a seat's autonomy stop or shortening, and an explicit Turbo duration detaches", () => {
+  const simultaneous = change(defaultSeatTickSettings(project), { autonomy: { enabled: true }, turbo: { enabled: true } });
+  expect(refused(simultaneous, { turbo: { hours: "episode", why: "stay accelerated" } }, seat)).toContain("only the operator");
+  expect(refused(simultaneous, { turbo: { hours: "episode", why: "other project" } }, foreignSeat)).toContain("this project's seat");
+  const rootAgent = { ...operator, conversationId: "conversation_root" };
+  expect(refused(simultaneous, { autonomy: { hours: 9 } }, rootAgent)).toContain("only the operator");
+  expect(refused(simultaneous, { turbo: { hours: "episode" } }, rootAgent)).toContain("only the operator");
+  const shortened = change(simultaneous, { autonomy: { hours: 1, why: "finish sooner" } }, seat, now + hour);
+  expect(shortened.turbo?.until).toBe("2026-10-21T14:00:00.000Z");
+  const stopped = change(simultaneous, { autonomy: { enabled: false, why: "finished" } }, seat, now + hour);
+  expect(stopped.turbo).toMatchObject({ enabled: false, endedAt: "2026-10-21T13:00:00.000Z", endReason: "turned-off" });
+  const wakesOff = change(simultaneous, { enabled: false, reason: "pause wakes" }, operator, now + hour);
+  expect(wakesOff.turbo).toMatchObject({ enabled: false, endReason: "turned-off" });
+  const restarted = change(stopped, { autonomy: { enabled: true } }, operator, now + hour);
+  expect(restarted.autonomy?.startedAt).toBe("2026-10-21T13:00:00.000Z");
+  expect(restarted.turbo?.enabled).toBe(false);
+  const reauthorized = change(restarted, { turbo: { enabled: true, hours: "episode" } }, operator, now + hour);
+  expect(reauthorized.turbo).toMatchObject({ startedAt: restarted.autonomy?.startedAt, autonomyEpisode: { startedAt: restarted.autonomy?.startedAt } });
+  const fixed = change(simultaneous, { turbo: { hours: 1, why: "shorter Turbo" } }, seat);
+  expect(fixed.turbo?.autonomyEpisode).toBeUndefined();
+  expect(change(fixed, { autonomy: { hours: 10 } }).turbo?.until).toBe("2026-10-21T13:00:00.000Z");
+  const untilOff = change(simultaneous, { turbo: { hours: null } });
+  expect(untilOff.turbo?.autonomyEpisode).toBeUndefined();
+  expect(change(untilOff, { autonomy: { enabled: false } }).turbo).toMatchObject({ enabled: true, until: null });
+});
+
+test("episode-linked Turbo keeps the default credit window finite and requires fresh approval on extension", () => {
+  const autonomy = { enabled: true };
+  const turbo = { enabled: true, credits: true, creditAccounts: ["acct-a"] };
+  const paid = change(defaultSeatTickSettings(project), { autonomy, turbo });
+  expect(paid.turbo).toMatchObject({ until: "2026-10-21T20:00:00.000Z", credits: { approved: true, until: "2026-10-21T14:00:00.000Z" } });
+  expect(turboCreditExempt(paid.turbo, "acct-b", now)).toBe(false);
+  expect(turboCreditExempt(paid.turbo, "acct-a", now + 2 * hour - 1)).toBe(true);
+  expect(turboCreditExempt(paid.turbo, "acct-a", now + 2 * hour)).toBe(false);
+  expect(effectiveSeatTickSettings(paid, now + 2 * hour, hour).turbo).toMatchObject({ enabled: true, credits: { approved: false } });
+  expect(turboMandate(paid.turbo, now).join("\n")).toContain("on this project until 2026-10-21T14:00:00.000Z");
+
+  const selected = change(defaultSeatTickSettings(project), { autonomy, turbo: { ...turbo, hours: "episode" } });
+  expect(turboCreditExempt(selected.turbo, "acct-a", now + 7 * hour)).toBe(true);
+  const noRenewal = change(selected, { autonomy: { hours: 8 } }, operator, now + hour);
+  expect(noRenewal.turbo).toMatchObject({ until: "2026-10-21T21:00:00.000Z", credits: { approved: false } });
+  const renewed = change(selected, { autonomy: { hours: 8 }, turbo: { ...turbo, hours: "episode" } }, operator, now + hour);
+  expect(turboCreditExempt(renewed.turbo, "acct-a", now + 9 * hour - 1)).toBe(true);
+  expect(turboCreditExempt(renewed.turbo, "acct-a", now + 9 * hour)).toBe(false);
+  expect(refused(defaultSeatTickSettings(project), { autonomy: { enabled: true, hours: 9 }, turbo: { ...turbo, hours: "episode" } })).toContain("finite Turbo");
+
+  const unlimited = { enabled: true, hours: null };
+  expect(refused(defaultSeatTickSettings(project), { autonomy: unlimited, turbo })).toContain("finite Turbo");
+  expect(refused(defaultSeatTickSettings(project), { autonomy: unlimited, turbo: { ...turbo, hours: "episode" } })).toContain("finite Turbo");
+  const free = change(selected, { autonomy: unlimited }, operator, now + hour);
+  expect(free.turbo).toMatchObject({ enabled: true, until: null, credits: { approved: false } });
+  expect(turboCreditExempt(free.turbo, "acct-a", now + 100 * hour)).toBe(false);
+  expect(turboAccountVerdict(free.turbo, "acct-a", null, now + 100 * hour, true).verdict).toBe("hold");
+  const shortened = change(free, { autonomy: { hours: 1 } }, operator, now + 100 * hour);
+  expect(shortened.turbo?.credits.approved).toBe(false);
+  expect(turboActive(shortened.turbo, now + 101 * hour)).toBe(false);
 });
 
 test("Turbo is off by default; the operator turns it on for 2 h, 1/2/4/8 h or until off; expiry is read on every read", () => {
