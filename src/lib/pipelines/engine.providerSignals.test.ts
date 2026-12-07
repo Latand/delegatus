@@ -394,6 +394,20 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
       } else {
         receipt = { status: "delivered", originAuthenticated: true };
       }
+      if (changed === "late native output") {
+        const parked = lane();
+        assert.equal(parked.state, "needs_decision");
+        assert.equal(parked.stateDetail, detail);
+        assert.equal(parked.runs[0].attempts[0].error, detail);
+        assert.equal(parked.unconfirmedHosts, undefined);
+        assert.equal(effects, 0);
+        assert.equal(freshOperation, undefined);
+        const retryable = await readIdleStop(terminalIdleStopKey(target));
+        assert.equal(retryable?.dispatchSkipped, true);
+        assert.ok(retryable?.operationId);
+        assert.notEqual(retryable?.operationId, dispatched);
+        assert.ok(receiptReads >= 1);
+      } else {
       // Keep the replacement and the absent original row in place through
       // the last observation. Only the original generation can gain exit evidence.
       const original = snapshot.entries[entryKey];
@@ -425,8 +439,8 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
       assert.equal(lane().runs[0].attempts[0].error, detail);
       assert.ok(receiptReads >= 1);
       assert.equal(fs.readFileSync(registryFile, "utf8"), exitSnapshot);
+      }
       if (changed !== "late no-effect receipt" && changed !== "late native output") assert.equal(controlCalls, 0);
-      if (changed === "late native output") assert.equal(effects, 0);
       assert.equal(effects, changed === "late no-effect receipt" ? 1 : 0);
     `], process.cwd(), { LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_STRUCTURED_HOSTS: "0",
       LLV_PARKED_REFUSAL_RESTART_FIXTURE: JSON.stringify({ registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed }) },

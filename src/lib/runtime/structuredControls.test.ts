@@ -1703,9 +1703,12 @@ test("provider recovery rechecks its launch after the final caller proof and bef
     commands.push(command);
     return { operationId: "provider-retire", receipt: { operationId: "provider-retire", status: "queued" }, replayed: false };
   } } as unknown as RuntimeHostClient;
+  let admissionReads = 0;
   const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
     action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery,
     admissionGuard: async () => {
+      admissionReads++;
+      if (admissionReads > 1) return false;
       const changed = structuredClone(fixture.registry.readOnlySnapshot());
       const latest = changed.conversations[fixture.conversationId]!;
       const replacement = { ...latest.generations.at(-1)!, id: "replacement-session", path: `${fixture.path}.replacement` };
@@ -1719,7 +1722,34 @@ test("provider recovery rechecks its launch after the final caller proof and bef
     } }, {
     registry: fixture.registry, client, operationId: () => "provider-retire", enabled: () => true, kick: () => {},
   });
-  expect(result).toMatchObject({ status: 409, body: { error: "provider recovery launch changed before command dispatch" } });
+  expect(result).toMatchObject({ status: 409, body: { ok: false, outcome: "failed",
+    code: "provider_recovery_admission_refused", error: "provider recovery turn or delivery proof changed before command dispatch" } });
+  expect(admissionReads).toBe(1);
+  expect(commands).toEqual([]);
+});
+
+test("provider recovery rechecks idle turn, writer, native cut and delivery at the command sink", async () => {
+  const fixture = structuredConversation();
+  const snapshot = fixture.registry.readOnlySnapshot();
+  const conversation = snapshot.conversations[fixture.conversationId]!;
+  const generation = conversation.generations.at(-1)!;
+  const entry = snapshot.entries[`codex:${generation.id}`]!;
+  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null,
+    launchId: entry.structuredHostOperationId!, sessionId: generation.id, transcriptPath: generation.path };
+  const commands: unknown[] = [];
+  let admissionReads = 0;
+  const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
+    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery,
+    admissionGuard: async () => ++admissionReads === 1 }, {
+    registry: fixture.registry,
+    client: { command: async (command: unknown) => {
+      commands.push(command);
+      return { operationId: "provider-retire", receipt: { operationId: "provider-retire", status: "queued" }, replayed: false };
+    } } as unknown as RuntimeHostClient,
+    operationId: () => "provider-retire", enabled: () => true, kick: () => {},
+  });
+  expect(result).toMatchObject({ status: 409, body: { code: "provider_recovery_admission_refused" } });
+  expect(admissionReads).toBe(2);
   expect(commands).toEqual([]);
 });
 

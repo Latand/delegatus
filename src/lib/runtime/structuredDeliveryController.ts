@@ -1571,6 +1571,10 @@ export async function bindStructuredDeliveryQueue(
         for (const receipt of registryRowsMatching(registry.readOnlySnapshot(), "receipts", "conversationId", conversationId)) {
           if (receipt.transport !== "structured" || receipt.conversationId !== conversationId
             || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(expectedKey)
+            // A parked provider refusal owns only its original launch. A
+            // resume successor can already have a path-pending receipt on the
+            // same conversation/session key while this row is being retired.
+            || (providerRecovery?.launchId && receipt.launchId !== providerRecovery.launchId)
             || receipt.state === "completed" || receipt.state === "conflicted"
             || (receipt.state === "failed" && receipt.error !== reason)) continue;
           // The registry and runtime journal settle separately. A retry must

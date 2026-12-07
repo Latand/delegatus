@@ -51,6 +51,9 @@ export type StructuredControlResult =
       caller can tell "this engine cannot" from "this attempt failed", and no
       prompt-based fallback is ever offered in its place. */
   | { status: 409; body: { error: string; code: "unsupported-capability"; capability: RuntimeControlCapability } }
+  /** Provider recovery proved that admission changed before the command reached
+      the runtime journal. The caller may refresh custody and retry safely. */
+  | { status: 409; body: { ok: false; outcome: "failed"; code: "provider_recovery_admission_refused"; error: string } }
   /** Picking the account it runs on once a message engaged the pick (#1846): too late to take back here. */
   | { status: 409; body: { error: string; code: "switch-applying"; applying: string } }
   /** The calling process has no structured control channel at all (no
@@ -329,7 +332,10 @@ export async function dispatchStructuredControl(
     return { status: 409, body: { error: "conversation generation changed before control admission" } };
   }
   if (!conversation || !generation) return null;
-  if (!providerLaunchCurrent()) return { status: 409, body: { error: "provider recovery launch changed before command admission" } };
+  if (!providerLaunchCurrent()) return request.providerRecovery
+    ? { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+      error: "provider recovery launch changed before command admission" } }
+    : { status: 409, body: { error: "provider recovery launch changed before command admission" } };
   let targets: RuntimeKillTarget[] | undefined;
   if (explicitKill) {
     targets = [];
@@ -678,6 +684,12 @@ export async function dispatchStructuredControl(
     }
     dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();
+    // All reads and preflight work above can yield. Recheck the complete
+    // provider-cut authority at the command sink, after those awaits.
+    if (request.providerRecovery && request.admissionGuard && !(await request.admissionGuard())) {
+      return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+        error: "provider recovery turn or delivery proof changed before command dispatch" } };
+    }
     const result = await client.command(command);
     if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")
       && ["pending", "queued", "delivering", "applying", "delivered"].includes(result.receipt.status)) {

@@ -366,10 +366,13 @@ test("provider recovery refuses when the action admission sees a replacement gen
     action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery }, {
     registry: () => ({ conversation: () => owner, conversationForPath: () => owner } as never),
     structuredEnabled: () => true,
-    dispatchStructuredControl: async request => { controls.push(request); return { status: 202, body: {} }; },
+    dispatchStructuredControl: async request => { controls.push(request); return { status: 202,
+      body: { ok: true, structured: true, target: owner.id, operationId: "provider-retire",
+        receipt: { operationId: "provider-retire", status: "queued" } } }; },
     resumeConversation: async () => { throw new Error("unexpected resume"); },
   });
-  expect(result).toMatchObject({ status: 409, body: { error: "provider recovery launch changed before action admission" } });
+  expect(result).toMatchObject({ status: 409, body: { ok: false, outcome: "failed",
+    code: "provider_recovery_admission_refused", error: "provider recovery launch changed before command admission" } });
   expect(controls).toEqual([]);
 });
 
