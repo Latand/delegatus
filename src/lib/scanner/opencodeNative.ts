@@ -16,6 +16,12 @@ const MAX_MESSAGES = 256;
 const MAX_PARTS = 64;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_FEED_BYTES = 384 * 1024;
+const MAX_PATH_BYTES = 4 * 4096;
+
+interface OpenCodeGitProject {
+  id: string;
+  repository: string;
+}
 
 export interface OpenCodeSession {
   id: string;
@@ -23,6 +29,7 @@ export interface OpenCodeSession {
   title: string;
   startedAt: string;
   updatedAt: number;
+  gitProject?: OpenCodeGitProject;
 }
 
 interface OpenCodeInventory {
@@ -33,10 +40,13 @@ interface OpenCodeInventory {
 const EMPTY_INVENTORY: OpenCodeInventory = { sessions: [], membership: "" };
 let sessionInventory: { filename: string; stamp: string; inventory: OpenCodeInventory } | undefined;
 
+export function openCodeDataDirectory(): string {
+  return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode");
+}
+
 export function openCodeDatabasePath(): string | null {
-  const data = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode");
   const configured = process.env.OPENCODE_DB || "opencode.db";
-  return configured === ":memory:" ? null : path.resolve(data, configured);
+  return configured === ":memory:" ? null : path.resolve(openCodeDataDirectory(), configured);
 }
 
 export function openCodePath(session: Pick<OpenCodeSession, "id" | "cwd">, source: string, project: string): string {
@@ -154,32 +164,65 @@ function readDatabase<T>(
 }
 
 interface SessionRow {
-  id: string;
-  directory: string;
+  id: string | null;
+  directory: string | null;
   title: string | null;
-  time_created: number;
-  time_updated: number;
+  time_created: number | null;
+  time_updated: number | null;
+  project_id: string | null;
+  repository: string | null;
 }
 
-const SESSION_COLUMNS = `substr(id, 1, 101) AS id, substr(directory, 1, 4097) AS directory,
-  substr(title, 1, 512) AS title, time_created, time_updated`;
+// Column lengths come from the record header. Check both fields before
+// loading later columns: even a timestamp can sit beyond megabytes of text.
+const SESSION_METADATA_FITS = `octet_length(s.directory) <= ${MAX_PATH_BYTES}
+  AND coalesce(octet_length(s.title), 0) <= 2048`;
+// Check for a second ID in the prefix's index range. A six-character
+// directory cannot identify either project when that prefix collides.
+const PROJECT_PREFIX = "substr(project.id, 1, 6)";
+const SESSION_COLUMNS = `
+  CASE WHEN octet_length(s.id) <= 100 THEN s.id END AS id,
+  CASE WHEN ${SESSION_METADATA_FITS} THEN s.directory END AS directory,
+  CASE WHEN ${SESSION_METADATA_FITS} THEN substr(s.title, 1, 512) END AS title,
+  CASE WHEN ${SESSION_METADATA_FITS} THEN s.time_created END AS time_created,
+  CASE WHEN ${SESSION_METADATA_FITS} THEN s.time_updated END AS time_updated,
+  CASE WHEN octet_length(project.id) BETWEEN 6 AND 64 THEN project.id END AS project_id,
+  CASE WHEN octet_length(project.worktree) <= ${MAX_PATH_BYTES}
+    AND octet_length(project.vcs) = 3 AND project.vcs = 'git'
+    AND octet_length(project.id) BETWEEN 6 AND 64
+    AND NOT EXISTS (
+      SELECT 1 FROM project AS candidate
+      WHERE candidate.id >= ${PROJECT_PREFIX}
+        AND candidate.id < substr(project.id, 1, 5) || char(unicode(substr(project.id, 6, 1)) + 1)
+      LIMIT 1 OFFSET 1
+    ) THEN project.worktree END AS repository
+`;
+const SESSION_FROM = `session_v2 AS s INDEXED BY sqlite_autoindex_session_v2_1
+  LEFT JOIN project ON project.id = CASE WHEN octet_length(s.project_id) BETWEEN 6 AND 64 THEN s.project_id END`;
 
-function timestamp(value: number): string | null {
-  return Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15
+function absoluteDirectory(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 4096 && !value.includes("\0") && path.isAbsolute(value);
+}
+
+function timestamp(value: number | null): string | null {
+  return value !== null && Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15
     ? new Date(value).toISOString() : null;
 }
 
 function sessionFromRow(row: SessionRow): OpenCodeSession | null {
   const startedAt = timestamp(row.time_created);
-  if (typeof row.id !== "string" || !SESSION_ID.test(row.id) || typeof row.directory !== "string"
-    || row.directory.length > 4096 || row.directory.includes("\0") || !path.isAbsolute(row.directory)
-    || !startedAt || !timestamp(row.time_updated)) return null;
+  if (typeof row.id !== "string" || !SESSION_ID.test(row.id) || !absoluteDirectory(row.directory)
+    || !startedAt || row.time_updated === null || !timestamp(row.time_updated)) return null;
+  const gitProject = row.project_id && /^[a-f0-9]{6,64}$/.test(row.project_id) && absoluteDirectory(row.repository)
+    ? { id: row.project_id, repository: path.normalize(row.repository) }
+    : undefined;
   return {
     id: row.id,
     cwd: path.normalize(row.directory),
     title: typeof row.title === "string" ? row.title : "",
     startedAt,
     updatedAt: row.time_updated,
+    gitProject,
   };
 }
 
@@ -196,15 +239,15 @@ export function readOpenCodeInventory(filename = openCodeDatabasePath()): OpenCo
   const read = readDatabase(filename, source, db => {
     const sessions = db.query<SessionRow, [number]>(`
       SELECT ${SESSION_COLUMNS}
-      FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1
-      ORDER BY session_v2.id ASC LIMIT ?
+      FROM ${SESSION_FROM}
+      ORDER BY s.id ASC LIMIT ?
     `).all(MAX_SESSIONS).flatMap(row => {
       const session = sessionFromRow(row);
       return session ? [session] : [];
     });
     if (sessions.length === 0) return EMPTY_INVENTORY;
     const hash = createHash("sha256").update(JSON.stringify(filename));
-    for (const { id, cwd } of sessions) hash.update(JSON.stringify([id, cwd]));
+    for (const { id, cwd, gitProject } of sessions) hash.update(JSON.stringify([id, cwd, gitProject]));
     return { sessions, membership: hash.digest("hex") };
   }, EMPTY_INVENTORY);
   if (!read) return null;
@@ -296,7 +339,7 @@ export function readOpenCodeNativeSession(
   if (!source || source === "missing") return null;
   return readDatabase(filename, source, db => {
     const row = db.query<SessionRow, [string]>(`
-      SELECT ${SESSION_COLUMNS} FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1 WHERE session_v2.id = ?
+      SELECT ${SESSION_COLUMNS} FROM ${SESSION_FROM} WHERE s.id = ?
     `).get(sessionId);
     const session = row && sessionFromRow(row);
     return session && admits(session) ? readMessages(db, session.id) : null;

@@ -1,11 +1,12 @@
 import { isRelayConversationDir } from "@/lib/externalRelay/conversationPrivacy";
 import { mapCooperatively } from "@/lib/cooperative";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 
-import { describeOpenCodeSession, projectForCwd } from "./describe";
+import { describeOpenCodeSession, projectInfoForOpenCodeSession, type FileDescription } from "./describe";
 import {
-  OPENCODE_ROOT, openCodeDatabasePath, openCodePath, openCodeSessionId,
+  OPENCODE_ROOT, openCodeDataDirectory, openCodeDatabasePath, openCodePath, openCodeSessionId,
   lastOpenCodeSessions, openCodeSourceStamp, readOpenCodeInventory, readOpenCodeNativeSession,
   type OpenCodeSession,
 } from "./opencodeNative";
@@ -15,28 +16,70 @@ function visibleCwd(cwd: string): boolean {
   return !cwd.split(path.sep).some(isRelayConversationDir);
 }
 
-function retainedOpenCodeSessions(filename: string): readonly OpenCodeSession[] {
-  const seen = lastOpenCodeSessions(filename);
-  if (seen) return seen;
-  // Scanner workers start fresh each pass. Recover the prior source's rows
-  // from the existing durable catalog and re-resolve their working directories.
-  const sessions: OpenCodeSession[] = [];
+function openCodeDataRoots(): string[] {
+  const data = path.resolve(openCodeDataDirectory());
+  // OpenCode records canonical directories even when its data root is linked.
+  try {
+    const physical = fs.realpathSync.native(data);
+    if (physical !== data) return [data, physical];
+  } catch { /* Data root unavailable. */ }
+  return [data];
+}
+
+function projectForSession({ cwd, gitProject }: OpenCodeSession, dataRoots: readonly string[]) {
+  if (gitProject) for (const data of dataRoots) {
+    const container = path.join(data, "worktree", gitProject.id.slice(0, 6));
+    const relative = path.relative(container, cwd);
+    const name = relative.split(path.sep)[0];
+    if (name && name !== ".." && !path.isAbsolute(relative)) {
+      return projectInfoForOpenCodeSession(cwd, { checkout: path.join(container, name), repository: gitProject.repository });
+    }
+  }
+  return projectInfoForOpenCodeSession(cwd);
+}
+
+export interface OpenCodeRawEntry {
+  rootName: "opencode-sessions";
+  root: string;
+  path: string;
+  st: { size: number; mtimeMs: number };
+  description: FileDescription;
+}
+
+function retainedOpenCodeEntries(filename: string): OpenCodeRawEntry[] {
+  // A fresh worker can retain the last complete attribution when the native
+  // relation is temporarily unreadable. Feeds still require a fresh source.
+  const entries: OpenCodeRawEntry[] = [];
   for (const [pathname, file] of readProjectCatalog().files) {
-    if (file.rootName !== "opencode-sessions" || !file.cwd || !file.sessionStartedAt) continue;
+    if (file.rootName !== "opencode-sessions" || !file.cwd || !file.sessionStartedAt || !visibleCwd(file.cwd)) continue;
     const id = openCodeSessionId(pathname);
     if (!id || openCodePath({ id, cwd: file.cwd }, filename, file.project) !== pathname) continue;
-    sessions.push({ id, cwd: file.cwd, title: file.title ?? "", startedAt: file.sessionStartedAt, updatedAt: file.mtimeMs });
+    entries.push({
+      rootName: "opencode-sessions",
+      root: OPENCODE_ROOT,
+      path: pathname,
+      st: { size: 0, mtimeMs: file.mtimeMs },
+      description: describeOpenCodeSession(file.cwd, file.title ?? "", file.sessionStartedAt, {
+        project: file.project,
+        displayName: file.projectName ?? file.project,
+        unresolved: file.projectUnresolved,
+        repo: file.projectRoot ?? undefined,
+        worktree: file.worktree,
+      }),
+    });
   }
-  return sessions;
+  return entries;
 }
 
 export async function discoverOpenCodeSessions() {
   const filename = openCodeDatabasePath();
   if (!filename) return { entries: [], membership: "" };
   const inventory = readOpenCodeInventory(filename);
-  const sessions = inventory?.sessions ?? retainedOpenCodeSessions(filename);
+  const sessions = inventory?.sessions ?? lastOpenCodeSessions(filename);
+  if (!sessions) return { entries: retainedOpenCodeEntries(filename), membership: null };
+  const dataRoots = openCodeDataRoots();
   const entries = await mapCooperatively(sessions.filter(session => visibleCwd(session.cwd)), session => {
-    const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt);
+    const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt, projectForSession(session, dataRoots));
     return {
       rootName: "opencode-sessions" as const,
       root: OPENCODE_ROOT,
@@ -56,7 +99,7 @@ interface OpenCodeSnapshot {
   cwd: string;
 }
 
-const snapshots = new Map<string, OpenCodeSnapshot>();
+const snapshots = new Map<string, OpenCodeSnapshot & { session: OpenCodeSession }>();
 const MAX_SNAPSHOTS = 8;
 
 export function readOpenCodeSnapshot(pathname: string): OpenCodeSnapshot | null {
@@ -69,23 +112,23 @@ export function readOpenCodeSnapshot(pathname: string): OpenCodeSnapshot | null 
   snapshots.delete(pathname);
   // Check attribution even while the database is unchanged. Git/worktree
   // resolution can change independently of the native message rows.
+  const admits = (session: OpenCodeSession) => visibleCwd(session.cwd)
+    && openCodePath(session, filename, projectForSession(session, openCodeDataRoots()).project) === pathname;
   if (cached?.stamp === stamp) {
-    const project = projectForCwd(cached.cwd);
-    if (!project || openCodePath({ id: sessionId, cwd: cached.cwd }, filename, project) !== pathname) return null;
+    if (!admits(cached.session)) return null;
     snapshots.set(pathname, cached);
     return cached;
   }
-  let cwd = "";
+  let admitted: OpenCodeSession | undefined;
   const read = readOpenCodeNativeSession(filename, sessionId, session => {
-    cwd = session.cwd;
-    if (!visibleCwd(cwd)) return false;
-    const project = projectForCwd(cwd);
-    return project !== null && openCodePath(session, filename, project) === pathname;
+    if (!admits(session)) return false;
+    admitted = session;
+    return true;
   });
-  if (!read?.value) return null;
+  if (!read?.value || !admitted) return null;
   if (snapshots.size >= MAX_SNAPSHOTS) snapshots.delete(snapshots.keys().next().value!);
   const snapshot = {
-    data: read.value, stamp: read.stamp, cwd,
+    data: read.value, stamp: read.stamp, cwd: admitted.cwd, session: admitted,
     revision: createHash("sha256").update(read.value).digest("hex"),
   };
   snapshots.set(pathname, snapshot);

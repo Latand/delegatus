@@ -15,7 +15,7 @@ import { isOpenclawTranscript } from "./openclawNative";
 import { isAntigravityTranscriptPath } from "./antigravityNative";
 import { isCopilotTranscriptPath } from "./copilotNative";
 import { describe } from "./describe";
-import { discoverOpenCodeSessions } from "./opencodeSessions";
+import { discoverOpenCodeSessions, type OpenCodeRawEntry } from "./opencodeSessions";
 import { isOpenCodeSourcePath, openCodeSessionId } from "./opencodeNative";
 import type { ConversationCatalogEntry } from "./conversationCatalog";
 import {
@@ -49,7 +49,6 @@ type RawPath = {
   path: string;
 };
 
-type OpenCodeRawEntry = Awaited<ReturnType<typeof discoverOpenCodeSessions>>["entries"][number];
 export type RawEntry = (RawPath & { st: fs.Stats }) | OpenCodeRawEntry;
 
 type Roots = Record<RootKey, string>;

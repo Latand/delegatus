@@ -21,6 +21,7 @@ import {
   parseWorktreeGitdir,
   persistWorktreeMap,
   projectForCwd,
+  projectInfoForOpenCodeSession,
   projectInfoFromCwd,
   projectFromSlug,
   projectRootForCwd,
@@ -282,6 +283,22 @@ test("a Claude worktree keeps its parent project after the checkout is removed",
   expect(fs.existsSync(worktree)).toBe(false);
   expect(projectInfoFromCwd(worktree)).toEqual(live);
   expect(projectForCwd(worktree)).toBe(projectForCwd(repo));
+});
+
+test("a deleted OpenCode checkout uses its verified parent repository", () => {
+  useStateDirectory("deleted-opencode-state");
+  const repository = path.join(SANDBOX, "kiln-ledger");
+  const parent = createRepository(repository);
+  const checkout = path.join(SANDBOX, "opencode", "worktree", "cccccc", "kiln-notes");
+  const cwd = path.join(checkout, "notes");
+  const hint = { checkout, repository };
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject({
+    project: parent.project, repo: fs.realpathSync.native(repository), worktree: "kiln-notes",
+  });
+  fs.mkdirSync(cwd, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)?.project).toBe(directoryProjectId(fs.realpathSync.native(cwd)));
+  fs.rmSync(checkout, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)?.project).toBe(parent.project);
 });
 
 test.each(["native", "Windows"])("a deleted nested checkout inside a Codex worktree groups under the main repo (%s directory flush)", flushMode => {

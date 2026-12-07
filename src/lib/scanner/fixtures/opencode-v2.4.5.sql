@@ -1,7 +1,12 @@
 -- Synthetic fixture for OpenCode v2.4.5. This subset of the vendor schema
 -- keeps the session and message keys, timestamps and indexes the reader uses.
--- Source: packages/core/src/session/sql.ts and 20261029002625_session_part.ts.
-CREATE TABLE project (id TEXT PRIMARY KEY);
+-- Sources: packages/core/src/project/sql.ts, packages/core/src/session/sql.ts
+-- and 20261029002625_session_part.ts.
+CREATE TABLE project (
+  id TEXT PRIMARY KEY,
+  worktree TEXT NOT NULL,
+  vcs TEXT
+);
 CREATE TABLE session_v2 (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES project(id),

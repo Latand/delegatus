@@ -12,6 +12,7 @@ import { POST as deleteProject } from "@/app/api/log/project-delete/route";
 import { POST as getLogs } from "@/app/api/logs/route";
 import { GET as getLogStream } from "@/app/api/logs/stream/route";
 import { GET as getSession } from "@/app/api/session/route";
+import { POST as postSnapshot } from "@/app/api/agent/snapshot/route";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { readHistoryChunk, readTailChunk } from "@/lib/logRead";
 import { LogTailStreamSession, type LogTailStreamEvent } from "@/lib/logTailStream";
@@ -23,12 +24,14 @@ import { createWorkspace } from "@/lib/team/workspaces";
 import { buildFeed } from "@/components/feed/parse";
 import { capabilitiesFor } from "@/components/agentCapabilities";
 import { deleteProjectFiles, loadProjectConversations } from "@/components/ProjectTrash";
+import { resetPresenceForTest, upsertPresence } from "@/lib/view/presenceStore";
+import { composeSnapshot } from "@/lib/view/snapshot";
 
 import { fileCatalogMembership } from "./catalogMembership";
 import { conversationCatalogSnapshot, loadConversationCatalogPage, replaceConversationCatalog, type ConversationCatalogPage } from "./conversationCatalog";
 import { projectForCwd } from "./describe";
 import { discoverFilesWithProjectCatalog, refreshConversationCatalog } from "./discover";
-import { openCodePath, openCodeSessionId, readOpenCodeInventory } from "./opencodeNative";
+import { openCodeDataDirectory, openCodePath, openCodeSessionId, readOpenCodeInventory } from "./opencodeNative";
 import { discoverOpenCodeSessions } from "./opencodeSessions";
 import { pathAllowedWithRoots } from "./roots";
 import { completedFileScan, resetFilesRouteCacheForTests, setFileScanRunnerForTests } from "./scanCache";
@@ -43,12 +46,20 @@ let repoA: string;
 let repoB: string;
 let checkout: string;
 let db: Database;
-let env: { source: string | undefined; state: string | undefined; claude: string | undefined };
+let env: Record<"OPENCODE_DB" | "XDG_DATA_HOME" | "LLV_STATE_DIR" | "LLV_CLAUDE_HOME", string | undefined>;
 let priorCatalog: ReturnType<typeof conversationCatalogSnapshot>;
 
-function session(id: string, cwd: string, title: string) {
+function session(id: string, cwd: string, title: string, projectId = "global") {
   db.query(`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
-    VALUES (?, 'fictional-lab', ?, ?, ?, ?, ?, ?)`).run(id, id, cwd, title, version, start, start + 1000);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, projectId, id, cwd, title, version, start, start + 1000);
+}
+
+const gitProjectId = "c".repeat(40);
+function deletedNativeCheckout() {
+  db.query("INSERT INTO project VALUES (?, ?, 'git')").run(gitProjectId, repoA);
+  const native = path.join(openCodeDataDirectory(), "worktree", gitProjectId.slice(0, 6), "kiln-notes");
+  db.query("UPDATE session_v2 SET project_id = ?, directory = ? WHERE id = 'ses_clay'").run(gitProjectId, path.join(native, "notes"));
+  return native;
 }
 
 function message(id: string, sessionId: string, role: string, seq: number, data: unknown) {
@@ -83,10 +94,14 @@ function claudeTranscript(id: string): string {
 beforeEach(() => {
   setSystemTime(new Date(start + 2000));
   priorCatalog = conversationCatalogSnapshot();
-  env = { source: process.env.OPENCODE_DB, state: process.env.LLV_STATE_DIR, claude: process.env.LLV_CLAUDE_HOME };
+  env = {
+    OPENCODE_DB: process.env.OPENCODE_DB, XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME,
+  };
   root = fs.mkdtempSync(path.join(os.tmpdir(), "open-code-fixture-"));
   database = path.join(root, "synthetic-v2.4.5.db");
   process.env.OPENCODE_DB = database;
+  process.env.XDG_DATA_HOME = path.join(root, "data");
   process.env.LLV_STATE_DIR = path.join(root, "state");
   process.env.LLV_CLAUDE_HOME = path.join(root, "claude");
   fs.mkdirSync(process.env.LLV_STATE_DIR);
@@ -96,7 +111,7 @@ beforeEach(() => {
   fs.mkdirSync(checkout, { recursive: true });
   db = new Database(database);
   db.exec(fixtureSql);
-  db.exec("INSERT INTO project VALUES ('fictional-lab')");
+  db.query("INSERT INTO project VALUES ('global', ?, NULL)").run(root);
   session("ses_clay", checkout, "Kiln notebook");
   session("ses_glaze", repoB, "Glaze recipes");
   // Identical timestamps and deliberately scrambled inserts exercise native seq/ordinal order.
@@ -117,15 +132,14 @@ afterEach(() => {
   db.close();
   setFileScanRunnerForTests(null);
   resetFilesRouteCacheForTests();
+  resetPresenceForTest();
   closeAgentRegistryForTests();
   resetTeamStoreForTests();
   replaceConversationCatalog([...priorCatalog]);
-  if (env.source === undefined) delete process.env.OPENCODE_DB;
-  else process.env.OPENCODE_DB = env.source;
-  if (env.state === undefined) delete process.env.LLV_STATE_DIR;
-  else process.env.LLV_STATE_DIR = env.state;
-  if (env.claude === undefined) delete process.env.LLV_CLAUDE_HOME;
-  else process.env.LLV_CLAUDE_HOME = env.claude;
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -152,6 +166,33 @@ test("v2.4.5 discovery, canonical grouping and normalized text reach the feed re
   expect(chunk?.data).not.toContain("Mismatched session part");
   const feed = buildFeed(file, chunk!.data.trimEnd().split("\n"), false, "");
   expect(feed.items.filter(item => item.kind === "user" || item.kind === "prose").map(item => item.kind)).toEqual(["user", "prose"]);
+});
+
+test("a cold native worktree needs unique Git project evidence", async () => {
+  const native = deletedNativeCheckout();
+  const describeClay = async () => (await discoverOpenCodeSessions()).entries
+    .find(entry => openCodeSessionId(entry.path) === "ses_clay")!;
+  const parent = projectForCwd(repoA)!;
+  const grouped = await describeClay();
+  expect(grouped.description).toMatchObject({ project: parent, worktree: "kiln-notes", projectRoot: repoA });
+  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
+
+  db.query("INSERT INTO project VALUES (?, ?, 'git')").run("cccccc" + "d".repeat(34), repoB);
+  const ambiguous = await describeClay();
+  expect(ambiguous.description.project).toStartWith("dir-");
+  expect(readOpenCodeSession(grouped.path)).toBeNull();
+  expect(readOpenCodeSession(ambiguous.path)?.messages).toHaveLength(2);
+  db.query("DELETE FROM project WHERE worktree = ?").run(repoB);
+  expect((await describeClay()).path).toBe(grouped.path);
+  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
+
+  const foreign = repo(path.relative(root, native));
+  expect((await describeClay()).description.project).toBe(projectForCwd(foreign)!);
+  expect(readOpenCodeSession(grouped.path)).toBeNull();
+  fs.rmSync(native, { recursive: true });
+  db.query("UPDATE project SET worktree = ? WHERE id = ?").run(path.join(repoA, "unverified-subdirectory"), gitProjectId);
+  expect((await describeClay()).description.project).toStartWith("dir-");
+  expect(readOpenCodeSession(grouped.path)).toBeNull();
 });
 
 test("active WAL reads expose committed rows without modifying the source or its sidecars", async () => {
@@ -296,6 +337,64 @@ test("oversized messages and parts leave ordinary rows readable within a source 
   }
 });
 
+test("inventory and feed metadata reads skip overflow pages for oversized titles and directories", () => {
+  session("ses_oversized_directory", repoA, "A path to discard");
+  session("ses_oversized_title", repoA, "A title to discard");
+  db.close();
+  const nativeReader = fileURLToPath(new URL("opencodeNative.ts", import.meta.url));
+  const measure = () => {
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      import fs from "node:fs";
+      const { readOpenCodeInventory, readOpenCodeNativeSession } = await import(process.argv[1]);
+      const rchar = () => process.platform === "linux"
+        ? Number(/^rchar:\\s+(\\d+)/m.exec(fs.readFileSync("/proc/self/io", "utf8"))?.[1])
+        : null;
+      const filename = process.argv[2];
+      const before = rchar();
+      const inventory = readOpenCodeInventory(filename);
+      const split = rchar();
+      const feed = readOpenCodeNativeSession(filename, "ses_clay", () => true);
+      const title = readOpenCodeNativeSession(filename, "ses_oversized_title", () => true);
+      const directory = readOpenCodeNativeSession(filename, "ses_oversized_directory", () => true);
+      const after = rchar();
+      console.log(JSON.stringify({
+        sessions: inventory?.sessions.map(({ id, title }) => [id, title]),
+        data: feed?.value?.toString(),
+        oversized: [title?.value?.length ?? null, directory?.value?.length ?? null],
+        inventoryBytes: before === null ? null : split - before,
+        feedBytes: split === null ? null : after - split,
+      }));
+    `, nativeReader, database]);
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    return JSON.parse(child.stdout.toString()) as {
+      sessions: string[][]; data: string; oversized: (number | null)[]; inventoryBytes: number | null; feedBytes: number | null;
+    };
+  };
+  const ordinary = measure();
+  db = new Database(database);
+  const large = "🏺".repeat(262_144);
+  db.query("UPDATE session_v2 SET title = ? WHERE id = 'ses_oversized_title'").run(large);
+  db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_oversized_directory'").run(path.sep + large);
+  db.close();
+  const mixed = measure();
+  expect(ordinary.sessions).toEqual([
+    ["ses_clay", "Kiln notebook"], ["ses_glaze", "Glaze recipes"],
+    ["ses_oversized_directory", "A path to discard"], ["ses_oversized_title", "A title to discard"],
+  ]);
+  expect(mixed.sessions).toEqual(ordinary.sessions.slice(0, 2));
+  expect(ordinary.oversized).toEqual([0, 0]);
+  expect(mixed.oversized).toEqual([null, null]);
+  expect(ordinary.data).toContain("Write a kiln checklist");
+  expect(mixed.data).toBe(ordinary.data);
+  if (process.platform === "linux") {
+    for (const key of ["inventoryBytes", "feedBytes"] as const) {
+      expect(mixed[key]).toBeNumber();
+      expect(mixed[key]!).toBeLessThan(128 * 1024);
+      expect(mixed[key]! - ordinary[key]!).toBeLessThan(64 * 1024);
+    }
+  }
+});
+
 async function conversationPage(query: Record<string, string> = {}): Promise<ConversationCatalogPage> {
   const response = await getConversations(new Request(`http://localhost/api/conversations?${new URLSearchParams(query)}`));
   expect(response.status).toBe(200);
@@ -337,6 +436,7 @@ test("a cold mixed catalog publishes file membership beside an unsupported nativ
 });
 
 test("a warm mixed catalog keeps native rows while files change and drops confirmed deletions", async () => {
+  deletedNativeCheckout();
   const firstFile = claudeTranscript("first");
   await completedFileScan({ revalidate: false });
   const before = (await conversationPage()).items.map(row => row.path).sort();
@@ -465,10 +565,16 @@ test("project delete submits and removes only the ordinary transcript in a mixed
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {
+  deletedNativeCheckout();
+  session("ses_main", repoA, "Main kiln log", gitProjectId);
   const scan = await discoverFilesWithProjectCatalog(undefined, undefined, { persist: false, transportConversationCatalog: true });
   const visible = scan.conversationCatalog!.find(entry => entry.title === "Kiln notebook")!;
   const foreign = scan.conversationCatalog!.find(entry => entry.title === "Glaze recipes")!;
+  const main = scan.conversationCatalog!.find(entry => entry.title === "Main kiln log")!;
   expect(visible.project).not.toBe(foreign.project);
+  expect(visible).toMatchObject({ project: main.project, worktree: "kiln-notes" });
+  const page = await conversationPage({ project: main.project });
+  expect(page.items.map(entry => entry.path).sort()).toEqual([visible.path, main.path].sort());
 
   const store = teamStore();
   const now = Date.now();
@@ -521,4 +627,49 @@ test("all Viewer read routes enforce the native session's catalog project", asyn
   db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(repoB);
   expect((await getSession(request(`/api/session?path=${encodeURIComponent(visible.path)}`))).status).toBe(404);
   expect((await getLog(request(`/api/log?path=${encodeURIComponent(visible.path)}`))).status).toBe(403);
+});
+
+test("focused OpenCode snapshot uses the scoped locator, redaction and text budget", async () => {
+  deletedNativeCheckout();
+  const privateValue = "fictional" + "-unpublished-cookie";
+  message("msg_followup", "ses_clay", "user", 3, { text: "Cookie: " + privateValue });
+  const scan = await completedFileScan({ revalidate: false });
+  const file = scan.snapshot.files.find(entry => entry.title === "Kiln notebook")!;
+  const foreign = scan.snapshot.files.find(entry => entry.title === "Glaze recipes")!;
+  upsertPresence({
+    schemaVersion: 1, viewSessionId: "kiln-view", deviceId: "kiln-desktop",
+    device: { kind: "desktop", browser: "chrome" }, visibility: "visible", sequence: 1, inputSequence: 1,
+    project: file.project, mode: "scheme", viewport: { width: 100, height: 100, dpr: 1 }, camera: null,
+    focusedPath: file.path, selectedPaths: [], visiblePaths: [file.path],
+    board: { renderedRevision: null, durableRevision: null, sync: "unavailable" },
+  });
+  const snapshot = (body: object = {}) => postSnapshot(new NextRequest("http://localhost/api/agent/snapshot", {
+    method: "POST", headers: { host: "localhost" }, body: JSON.stringify({ schemaVersion: 1, ...body }),
+  }));
+  const response = await snapshot();
+  expect(response.status).toBe(200);
+  const payload = await response.json();
+  expect(payload.scope).toMatchObject({ returnedPaths: [file.path], omittedCount: 0, truncated: false });
+  expect(payload.conversations).toHaveLength(1);
+  expect(payload.conversations[0]).toMatchObject({
+    project: file.project, title: "Kiln notebook", engine: "opencode",
+    text: {
+      truncated: false,
+      messages: [
+        { role: "user", at: new Date(start).toISOString(), text: "Write a kiln checklist 🏺" },
+        { role: "assistant", at: new Date(start).toISOString(), text: "Wait for the kiln to cool. Check the temperature. Then record the color." },
+        { role: "user", at: new Date(start).toISOString(), text: "Cookie: [redacted]" },
+      ],
+    },
+  });
+  expect(payload.conversations[0].text.scannedBytes).toBeGreaterThan(0);
+  expect(JSON.stringify(payload)).not.toContain(privateValue);
+  const bounded = await (await snapshot({ text: { lastMessages: 1, maxCharsPerConversation: 12 } })).json();
+  expect(bounded.conversations[0].text).toMatchObject({ messages: [{ role: "user", text: "Cookie: [red" }], truncated: true });
+  expect((await snapshot({ scope: { kind: "paths", paths: [foreign.path] } })).status).toBe(422);
+
+  db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(repoB);
+  const stale = await composeSnapshot({ request: { schemaVersion: 1 }, files: [file], scannerDurationMs: 0 });
+  expect(stale.conversations[0]?.text).toEqual({ messages: [], truncated: true, scannedBytes: 0, error: "unavailable" });
+  expect((await (await snapshot()).json()).scope).toMatchObject({ returnedPaths: [], omittedCount: 1, truncated: true });
 });

@@ -859,7 +859,7 @@ function projectInfoFromHandoffDigest(cwd: string): ProjectInfo | null {
 /** Project identity for a real cwd, shared by every engine: resolve a
     worktree checkout to its main repository, then derive the stable key and
     human label from that repository's canonical remote. */
-export function projectInfoFromCwd(cwd: string, requestedState?: string): ProjectInfo | null {
+export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyLiveRepository = false): ProjectInfo | null {
   if (!cwd.trim()) return null;
   /* Observation records facts before any early return. Grouping still uses
      the canonical pure recognizers first, followed by the live pointer. */
@@ -869,6 +869,7 @@ export function projectInfoFromCwd(cwd: string, requestedState?: string): Projec
   const cached = projectInfoCwdCache.get(cwd);
   if (cached && cached[0] > Date.now() && cached[1] === resolutionState
     && (!liveRepositoryRoot || cached[2]?.repo === liveRepositoryRoot)
+    && (!verifyLiveRepository || liveRepositoryRoot || !cached[2]?.repo || cached[2].worktree)
     && (cached[2]?.worktree || !liveWorktree)) return cached[2];
   const scratchpad = projectInfoFromClaudeTaskCwd(cwd) ?? projectInfoFromHandoffDigest(cwd);
   if (scratchpad) {
@@ -951,14 +952,35 @@ export function projectForCwd(cwd: string): string | null {
   return projectInfoFromCwd(cwd)?.project ?? null;
 }
 
-export function describeOpenCodeSession(cwd: string, title: string, sessionStartedAt: string): FileDescription {
-  const info = projectInfoFromCwd(cwd) ?? unresolvedProjectInfo();
+/** Resolve a native checkout hint only when canonical cwd evidence leaves it
+    unclaimed and the checkout itself is gone. Verify the claimed Git root. */
+export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: string; repository: string }): ProjectInfo {
+  const info = projectInfoFromCwd(cwd, undefined, true) ?? unresolvedProjectInfo();
+  if (!hint || info.repo || info.worktree || info.project !== directoryProjectId(cwd)) return info;
+  try {
+    fs.lstatSync(hint.checkout);
+    return info;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return info;
+  }
+  try {
+    const repository = fs.realpathSync.native(hint.repository);
+    if (repositoryRootForPath(repository) !== repository) return info;
+    const parent = projectInfoFromCwd(repository);
+    if (parent?.repo === repository && parent.project.startsWith("repo-")) {
+      return { ...parent, worktree: path.basename(hint.checkout) };
+    }
+  } catch { /* Missing or inaccessible repository. */ }
+  return info;
+}
+
+export function describeOpenCodeSession(cwd: string, title: string, sessionStartedAt: string, info: ProjectInfo): FileDescription {
   return {
     cwd,
     project: info.project,
     projectName: info.displayName,
     projectUnresolved: info.unresolved,
-    projectRoot: projectRootForCwd(cwd) ?? null,
+    projectRoot: info.repo ?? projectRootForCwd(cwd) ?? null,
     worktree: info.worktree,
     sessionStartedAt,
     title: cleanTitle(title, 120) || "OpenCode session",
