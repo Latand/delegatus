@@ -114,6 +114,8 @@ export interface FileCatalogScan {
   /** Worker-only transport; the parent publishes and removes it on receipt. */
   conversationCatalog?: ConversationCatalogEntry[];
   pinOverlayPaths?: string[];
+  /** Native membership observed by this generation. Null means unavailable. */
+  openCodeMembership?: string | null;
   complete: boolean;
 }
 
@@ -234,6 +236,7 @@ export async function listFilesWithProjectCatalog(selectedProject?: string, opti
     after its current header confirms the same catalog identity. A replacement
     with different metadata belongs to the next discovery generation. */
 function refreshEntryIdentity(entry: FileEntry): boolean {
+  if (entry.root === "opencode-sessions") return true;
   let stat: fs.Stats;
   try {
     stat = fs.statSync(entry.path);
@@ -362,6 +365,7 @@ async function listFilesInternal(
     entry.activity = verdict.state;
     entry.activityReason = verdict.reason;
     entry.derivationComplete = verdict.complete;
+    if (entry.engine === "opencode") return;
     if (entry.path.endsWith(".jsonl") && (entry.engine === "claude" || entry.engine === "codex" || entry.engine === "openclaw" || entry.engine === "copilot" || entry.engine === "antigravity")) {
       const authoritative = transcriptTurnResult(entry.path, entry.size, entry.mtime * 1000, entry.engine);
       entry.derivationComplete &&= authoritative.complete;
@@ -448,6 +452,7 @@ async function listFilesInternal(
       ? { conversationCatalog: scan.conversationCatalog }
       : {}),
     ...(pinOverlayPaths?.length ? { pinOverlayPaths } : {}),
+    ...("openCodeMembership" in scan ? { openCodeMembership: scan.openCodeMembership } : {}),
     // A stable damaged transcript remains present with unknown turn evidence.
     // It cannot prevent unrelated conversations from reaching the inventory.
     // Changing identities and I/O failures still withhold this generation.

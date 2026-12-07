@@ -34,12 +34,14 @@ export function conversationSearchMatchSql(count: number): string {
 }
 
 async function readText(entry: Entry): Promise<ConversationSearchText> {
+  if (entry.engine === "opencode") return { title: null, firstPrompt: null };
+  const engine = entry.engine;
   let file;
   try {
     file = await fs.open(entry.path, "r");
     const buffer = Buffer.alloc(Math.min(entry.size, HEAD_READ_CHUNK_BYTES));
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    return withViewerOperation("catalog.search", () => conversationSearchText(buffer.toString("utf8", 0, bytesRead), entry.engine));
+    return withViewerOperation("catalog.search", () => conversationSearchText(buffer.toString("utf8", 0, bytesRead), engine));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { title: null, firstPrompt: null };
     throw error;
