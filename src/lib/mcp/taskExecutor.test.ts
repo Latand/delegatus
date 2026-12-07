@@ -585,17 +585,23 @@ test("isolated HTTP dispatch preserves the SDK envelope and direct-service recei
 });
 
 test.each([
-  ["object", "fits"],
-  ["object", "overflows"],
-  ["array", "fits"],
-  ["array", "overflows"],
-  ["object", "full"],
-] as const)("a long keyed HTTP append (%s, %s) settles even if the worker stops mid-reply", async (shape, mode) => {
-  const clientRequestId = `interrupted-append-${shape}-${mode}`;
+  ["object", "fits", "mid-reply"],
+  ["object", "overflows", "mid-reply"],
+  ["array", "fits", "mid-reply"],
+  ["array", "overflows", "mid-reply"],
+  ["object", "full", "mid-reply"],
+  ["object", "fits", "before-write"],
+  ["array", "overflows", "before-write"],
+] as const)("a long keyed HTTP append (%s, %s) settles when the worker stops %s", async (shape, mode, phase) => {
+  const clientRequestId = `interrupted-append-${shape}-${mode}-${phase}`;
   const marker = path.join(root, `${clientRequestId}.marker`);
   const executor = new McpTaskExecutor({
     launch: { executable: process.execPath, workerPath: path.join(import.meta.dir, "writerConcurrencyChild.ts") },
-    env: { LLV_TASK_EXECUTOR_INTERRUPT_REPLY: clientRequestId, LLV_WRITER_READY: marker },
+    env: {
+      LLV_WRITER_READY: marker,
+      ...(phase === "mid-reply" ? { LLV_TASK_EXECUTOR_INTERRUPT_REPLY: clientRequestId }
+        : { LLV_TASK_EXECUTOR_INTERRUPT_APPEND: clientRequestId, LLV_TASK_EXECUTOR_INTERRUPT_PHASE: phase }),
+    },
   });
   executors.push(executor);
   const key = Symbol.for("llv.mcp.taskExecutor");
@@ -613,7 +619,7 @@ test.each([
     const padding = full ? "\u0001" : "界";
     const text = full ? "Append receipt fixture ".padEnd(2_000, padding) : "Append receipt fixture";
     const created = await call(executor, "create_task", withTaskDue({
-      project: "fixture", text, details, board: "hidden", clientRequestId: `create-append-fixture-${shape}-${mode}`,
+      project: "fixture", text, details, board: "hidden", clientRequestId: `create-${clientRequestId}`,
     }));
     if (!created.ok || typeof created.taskId !== "string") throw new Error("fixture task creation failed");
     const taskId = created.taskId;
@@ -642,7 +648,7 @@ test.each([
 
     const firstReply = await post(1);
     const first = firstReply.structuredContent;
-    expect(fs.existsSync(marker)).toBe(true);
+    expect(fs.readFileSync(marker, "utf8")).toBe(phase === "mid-reply" ? "interrupted" : phase);
     if (mode === "overflows") {
       expect(firstReply.isError).toBe(true);
       expect(first).toMatchObject({ ok: false, replayed: true, retryable: false, code: "TASK_INVALID_FIELD",
@@ -665,6 +671,57 @@ test.each([
     listener.stop(true);
     if (previous) holder[key] = previous; else delete holder[key];
   }
+}, 30_000);
+
+test.each(["fits", "overflows"] as const)("an interrupted append that %s replays its committed answer after later edits", async mode => {
+  const clientRequestId = `append-before-outer-receipt-${mode}`;
+  const marker = path.join(root, `${clientRequestId}.marker`);
+  const executor = new McpTaskExecutor({
+    launch: { executable: process.execPath, workerPath: path.join(import.meta.dir, "writerConcurrencyChild.ts") },
+    env: { LLV_TASK_EXECUTOR_INTERRUPT_APPEND: clientRequestId, LLV_TASK_EXECUTOR_INTERRUPT_PHASE: "after-write", LLV_WRITER_READY: marker },
+  });
+  executors.push(executor);
+  const details = "Original details";
+  const created = await call(executor, "create_task", withTaskDue({
+    project: "fixture", text: "Atomic append fixture", details, board: "hidden", clientRequestId: `create-${clientRequestId}`,
+  }));
+  if (!created.ok || typeof created.taskId !== "string") throw new Error("fixture task creation failed");
+  const taskId = created.taskId;
+  const overflows = mode === "overflows";
+  const appendLine = "😀".padEnd(TASK_DETAILS_LIMIT - details.length - 1 + Number(overflows), "界");
+  const args = { taskId, clientRequestId, appendLine, note: "Atomic append note", full: true };
+  await expect(call(executor, "update_task", args)).rejects.toThrow("before its reply");
+  expect(fs.readFileSync(marker, "utf8")).toBe("after-write");
+
+  const { loadTasksByIds } = await import("@/lib/tasks/store");
+  const [afterCrash] = loadTasksByIds(new Set([taskId]));
+  if (!afterCrash) throw new Error("fixture task is missing after interruption");
+  expect(afterCrash.details).toBe(overflows ? details : `${details}\n${appendLine}`);
+  if (overflows) {
+    if (typeof created.revision !== "string") throw new Error("fixture task creation omitted the revision");
+    expect(shortId(taskRevision(afterCrash))).toBe(created.revision);
+    expect(afterCrash).not.toHaveProperty("note");
+  } else {
+    expect(afterCrash.note?.text).toBe(args.note);
+  }
+
+  const other = await runAsMcpHttpCaller({ capability: capabilities[1]! }, () => executor.callTool("update_task", args, {}));
+  expect(other).toMatchObject({ ok: false, code: "outcome_unknown" });
+  const later = { details: "x", note: "Later edit" };
+  expect(await call(executor, "update_task", { taskId, ...later, clientRequestId: `edit-${clientRequestId}` })).toMatchObject({ ok: true });
+
+  const recovered = await call(executor, "update_task", args);
+  if (overflows) {
+    expect(recovered).toMatchObject({ ok: false, replayed: true, retryable: false, code: "TASK_INVALID_FIELD",
+      details: { field: "details" }, error: expect.stringContaining(`${TASK_DETAILS_LIMIT} UTF-16 code units`) });
+  } else {
+    expect(recovered).toMatchObject({ ok: true, replayed: true, revision: taskRevision(afterCrash), detailsLength: TASK_DETAILS_LIMIT,
+      task: { details: afterCrash.details, note: afterCrash.note } });
+  }
+  expect(await call(executor, "update_task", args)).toEqual(recovered);
+  expect(await call(executor, "update_task", { ...args, note: "Changed request" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+  const [afterReplay] = loadTasksByIds(new Set([taskId]));
+  expect(afterReplay).toMatchObject({ details: later.details, note: { text: later.note } });
 }, 30_000);
 
 test("task HTTP calls authenticate unknown and rotated capabilities before receipt replay", async () => {

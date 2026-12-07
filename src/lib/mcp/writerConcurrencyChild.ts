@@ -1,4 +1,5 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -13,6 +14,39 @@ if (process.env.MCP_BENCH_CHILD) {
 }
 
 const { waitForFixtureFile } = await import("./fixtureBarrier");
+
+const interruptedAppendKey = process.env.LLV_TASK_EXECUTOR_INTERRUPT_APPEND;
+if (interruptedAppendKey) {
+  (globalThis as typeof globalThis & { AsyncLocalStorage?: typeof AsyncLocalStorage }).AsyncLocalStorage ??= AsyncLocalStorage;
+  const { SqliteMcpReceiptStore } = await import("./server");
+  const receipts = SqliteMcpReceiptStore.prototype;
+  const marker = process.env.LLV_WRITER_READY!;
+  const phase = process.env.LLV_TASK_EXECUTOR_INTERRUPT_PHASE;
+  const matches = (key: string) => key === `update_task:${interruptedAppendKey}` && !fs.existsSync(marker);
+  const stop = () => {
+    fs.writeFileSync(marker, phase!);
+    process.exit(0);
+  };
+  const mark = receipts.markDispatching;
+  receipts.markDispatching = function (...args) {
+    const marked = mark.apply(this, args);
+    if (marked && phase === "before-write" && matches(args[0])) stop();
+    return marked;
+  };
+  const complete = receipts.complete;
+  receipts.complete = function (...args) {
+    if (phase === "after-write" && matches(args[0])) stop();
+    return complete.apply(this, args);
+  };
+  const settle = receipts.settle;
+  receipts.settle = function (...args) {
+    if (phase === "after-write" && matches(args[0])) stop();
+    return settle.apply(this, args);
+  };
+  // The source worker shares these receipt store methods with the fixture.
+  await import("../mcpTask.worker");
+  await new Promise(() => {});
+}
 
 const interruptedReplyKey = process.env.LLV_TASK_EXECUTOR_INTERRUPT_REPLY;
 if (interruptedReplyKey) {

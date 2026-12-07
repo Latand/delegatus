@@ -428,6 +428,8 @@ export interface McpToolCallContext {
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
   priorAttemptUncertain?: boolean;
+  /** Server-issued generation for the task transaction's append receipt. */
+  taskAppendGeneration?: string;
   /** Durable MCP receipt proving a prior attempt was accepted. */
   priorAcceptedDeployment?: { deploymentId: string; revision: string };
   /** Numeric transport subphases, supplied by the service, never tool arguments. */
@@ -548,6 +550,8 @@ export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) 
   /** Fresh admission checks, after authority and existing-receipt lookup,
       before any claim. Mutable names must not conceal a recorded result. */
   prepareAdmission?: (args: McpToolArgs) => void | Promise<void>;
+  /** Identity whose attribution the atomic task append uses. */
+  taskAppendCaller?: () => string;
   /** Who the receipt belongs to, as the Viewer decides it for this call (the
       caller and the target it is allowed to reach). Asked before every receipt
       read, claim or in-process join, and part of the receipt's key, so one
@@ -736,6 +740,9 @@ export class McpToolRefusal extends Error {
   }
 }
 
+/** A task command refusal read from, or committed with, the append receipt. */
+export class McpTaskAppendRefusal extends McpToolRefusal {}
+
 /**
  * A refusal that happened BEFORE the operation was admitted (#1766).
  *
@@ -850,6 +857,8 @@ export interface McpRequestBinding extends McpRequestBindingInput {
   /** Local bindings use only process custody; this grants no caller authority. */
   localDispatch?: true;
   claimGeneration?: string;
+  /** Caller digest on dispatches backed by an atomic task append receipt. */
+  taskAppendCaller?: string;
   /** Original arguments beneath a seat retry's nonce-bound storage digest. */
   seatMessageDigest?: string;
   claimedAt: string;
@@ -1207,6 +1216,8 @@ export function validRequestBinding(value: unknown, toolName?: McpToolName, requ
   if (!isRecord(owner) || typeof owner.pid !== "number" || !nullableString(owner.startIdentity)
     || (owner.bootEpoch !== undefined && !nullableString(owner.bootEpoch))) return false;
   if (value.localDispatch !== undefined && value.localDispatch !== true) return false;
+  if (value.taskAppendCaller !== undefined && (typeof value.taskAppendCaller !== "string" || !/^[0-9a-f]{64}$/.test(value.taskAppendCaller)
+    || value.toolName !== "update_task" || value.localDispatch !== true || !value.claimGeneration)) return false;
   if (value.seatMessageFence !== undefined && (typeof value.seatMessageFence !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value.seatMessageFence)
     || value.toolName !== "send_message_to_orchestrator" || !target.identity?.startsWith("machine:"))) return false;
   if (value.seatMessageDigest !== undefined && (typeof value.seatMessageDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.seatMessageDigest)
@@ -3750,9 +3761,13 @@ export function createMcpToolService(
           }
         }
         const localStore = retention === "durable" && supportsMcpRecovery(receipts) && !interruptedCallIsRecoverable(typedTool, effectiveArgs) ? receipts : null;
+        const appendCaller = localStore && typedTool === "update_task" && binding.taskAppendCaller
+          && typeof effectiveArgs.appendLine === "string" && effectiveArgs.refine === undefined
+          ? crypto.createHash("sha256").update(binding.taskAppendCaller()).digest("hex") : undefined;
         const localBinding: McpRequestBinding | undefined = localStore ? {
           version: 1, toolName: typedTool, clientRequestId: requestId, localDispatch: true,
           claimGeneration: crypto.randomUUID(),
+          ...(appendCaller ? { taskAppendCaller: appendCaller } : {}),
           caller: { kind: "unidentified", conversationId: null, project: null },
           target: { project: null, identity: null }, downstreamKey: key,
           owner: captureProcessIdentity(process.pid), claimedAt: new Date().toISOString(),
@@ -3831,7 +3846,12 @@ export function createMcpToolService(
           if (claim.record?.digest === argumentDigest && !claim.record.result) return interruptedAnswer();
           return receiptConflict(toolName, requestId);
         }
-        if (claim.kind === "pending" && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
+        // An older worker may already have written an unmarked append. Only
+        // dispatches that promised an atomic task receipt can re-enter safely.
+        const appendBinding = claim.kind === "fresh" ? localBinding
+          : claim.kind === "pending" && claim.record?.stage === "dispatching" ? claim.record.binding : undefined;
+        const appendGeneration = appendCaller && appendBinding?.taskAppendCaller === appendCaller ? appendBinding.claimGeneration : undefined;
+        if (claim.kind === "pending" && !appendGeneration && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
           unfinishedAgeMs = claim.unfinishedAgeMs;
           return interruptedAnswer();
@@ -3873,7 +3893,7 @@ export function createMcpToolService(
           return replayed;
         }
         // A settled row asked again holds no claim to mark; completion replaces it.
-        if (localStore && claim.kind !== "replay") {
+        if (localStore && claim.kind === "fresh") {
           let dispatchMarked: boolean;
           try {
             dispatchMarked = await localStore.markDispatching(key, digest);
@@ -3883,9 +3903,17 @@ export function createMcpToolService(
                Release only its owner-bound claim; an unreadable or retained
                row remains uncertain and cannot invite a retry. */
             let released = false;
-            try { released = await localStore.release?.(key, digest, localBinding) ?? false; }
-            catch { /* Confirm below before offering a retry. */ }
-            if (!released && localBinding) pendingLocalReleases.set(key, { digest, binding: localBinding, store: localStore });
+            let canRelease = !appendGeneration;
+            try {
+              // A competing retry can enter the task transaction as soon as an
+              // atomic append's marker commits, even if its await rejected.
+              if (appendGeneration) {
+                const current = await localStore.lookup(key);
+                canRelease = current?.stage === "claimed" && current.binding?.claimGeneration === appendGeneration;
+              }
+              if (canRelease) released = await localStore.release?.(key, digest, localBinding) ?? false;
+            } catch { /* Confirm below before offering a retry. */ }
+            if (canRelease && !released && localBinding) pendingLocalReleases.set(key, { digest, binding: localBinding, store: localStore });
             if (released) {
               return failure(typedTool, requestId, "not_executed",
                 "The local dispatch marker could not be recorded; no binding ran. Retry with the same clientRequestId.",
@@ -3940,7 +3968,7 @@ export function createMcpToolService(
           catch (error) {
             // Only a fresh claim belongs to this invocation. Existing claims
             // may describe work already performed by the original caller.
-            if (claim.kind === "fresh") {
+            if (claim.kind === "fresh" && !appendGeneration) {
               let released = false;
               try { released = await receipts.release?.(key, digest, localBinding) ?? false; }
               catch { /* Retain the pre-dispatch proof for the original caller. */ }
@@ -3953,7 +3981,7 @@ export function createMcpToolService(
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
                 && typeof claim.result.deploymentId === "string" && typeof claim.result.revision === "string"
                 ? { priorAcceptedDeployment: { deploymentId: claim.result.deploymentId, revision: claim.result.revision } } : {}) }
-            : context);
+            : appendGeneration ? { ...context, taskAppendGeneration: appendGeneration } : context);
           unadmitted = typedTool === "deploy_exact_sha" && payload.state === "busy" && payload.outcome === "not-executed";
           settled = {
             ...payload,
@@ -3976,6 +4004,14 @@ export function createMcpToolService(
             : context.signal?.aborted
               ? "cancelled"
               : "failure";
+          if (appendGeneration && !(error instanceof McpTaskAppendRefusal)) {
+            // A timeout or store error can arrive after the task commit.
+            // Leave the dispatch open for the original key to read or finish.
+            if (error instanceof McpToolRefusal) return boardReadFailure(typedTool, effectiveArgs, error);
+            return recoveryAnswer(typedTool, requestId, {
+              outcome: "unknown", evidence: "task-append-receipt", reason: "the task transaction did not return its receipt; retry with the same clientRequestId", ids: {},
+            }, claim.kind === "pending");
+          }
           if (typedTool === "publish_prototype_review" && error instanceof McpPrototypePublicationPendingError) {
             return failure(typedTool, requestId, "publication_in_progress",
               `${error.message}; publication may still be running. Retry with the same clientRequestId to obtain its reviewId`,
@@ -4083,7 +4119,21 @@ export function createMcpToolService(
         curatorApply?.assertCurrent();
         context.boardRead?.assert();
         settled = bindMcpPageCursorResult(typedTool, settled, pageCaller);
-        await measure("completion", () => receipts.complete(key, digest, settled, retention));
+        if (appendGeneration && localStore) {
+          const answer = settled;
+          try {
+            settled = await measure("completion", () => localStore.settle(key, digest, answer, answer.ok ? "settled" : "not-executed", false, appendBinding ?? undefined));
+          } catch {
+            // The task transaction already saved this answer. The next caller
+            // can recover it even if the outer MCP receipt is still pending.
+          }
+          if (claim.kind === "pending" || settled !== answer) {
+            outcome = "replay";
+            settled = { ...settled, replayed: true };
+          }
+        } else {
+          await measure("completion", () => receipts.complete(key, digest, settled, retention));
+        }
         context.boardRead?.assert();
         curatorApply?.assertCurrent();
         try {
