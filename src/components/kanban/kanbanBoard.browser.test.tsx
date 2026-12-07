@@ -3522,6 +3522,7 @@ describe("managed MCP catalog failure", () => {
             const snapshot = {
               mode: "managed", unsupportedReason: null, installed: rev(OLD), available: rev(TARGET), serving: { web: rev(OLD), runtimeHost: rev(OLD) },
               check: idleCheck(), busy: null, processes: { web: processView(1001), runtimeHost: processView(1002) },
+              managedUpdate: { state: "ready", target: rev(TARGET), newer: null, delta: null, behind: 1 },
               meta: { branch: "main", remote: "", checkout: null, pollMinutes: 60, serverTime: at },
               update: { ...idleUpdate(MANAGED_STEPS), state: "failed", target: TARGET, targetShort: TARGET.slice(0, 7), targetVersion: "1.13.0", startedAt: at, finishedAt: "2026-10-16T08:00:39.900Z",
                 steps: MANAGED_STEPS.map((name, index) => ({ name, state: index < 3 ? "done" : index === 3 ? "failed" : "pending", startedAt: at, durationMs: index === 3 ? 11900 : index === 1 ? 28000 : 0, tail: index === 3 ? [reason] : [], exitCode: null,
@@ -3536,7 +3537,8 @@ describe("managed MCP catalog failure", () => {
             else {
               expect(cause).toBe(key ? translate(lang, key, { tools }) : reason);
               expect(guidance).toBe(translate(lang, state === "temporary" ? "selfUpdate.mcp.retryTemporary" : state === "legacy" ? "selfUpdate.mcp.retryLegacy" : "selfUpdate.mcp.retryCandidate"));
-              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='retry']"]) {
+              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='update']"]) {
+                await panel.locator(selector).scrollIntoViewIfNeeded();
                 const box = await panel.locator(selector).boundingBox();
                 expect(box).not.toBeNull(); expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
                 expect(box!.y).toBeGreaterThanOrEqual(0); expect(box!.y + box!.height).toBeLessThanOrEqual(width === 390 ? 844 : 900);
@@ -6398,6 +6400,21 @@ describe("administrator self-update policy", () => {
   }, 180_000);
 });
 
+describe("Updates dialog verified version and agent recovery", () => {
+  browserTest("each selection, a failure and a live agent at desktop and middle widths in en and uk, light and dark", async () => {
+    const { captureUpdateRecoveryFrames, ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "update-recovery-desktop");
+    const server = await serveEvidenceFixture(out);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const result = await captureUpdateRecoveryFrames(browser, server.base, out, [1440, 800], "conversation_upload-api");
+      expect(result.failures).toEqual([]);
+      expect(result.frames).toBe(2 * 2 * 2 * 8);
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 600_000);
+});
+
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
@@ -6419,6 +6436,9 @@ describe("Updates dialog first state", () => {
         : { ...idleCheck(), state: "update-available", at, nextPollAt: "2026-10-07T10:00:00.000Z", relation: "behind", behind: 17,
           delta: { commits: [{ short: TARGET.slice(0, 7), subject: "Production gets CPU priority over tests and pipeline work (#2574)" }], summary: { commitCount: 17, entryCount: 0, counts: [], groups: [] } } },
       update: idleUpdate(MANAGED_STEPS), busy: null,
+      managedUpdate: installed === TARGET
+        ? { state: "up-to-date", delta: null, behind: 0 }
+        : { state: "ready", target: rev(TARGET, "1.9.2"), newer: null, delta: null, behind: 17 },
       processes: { web: { ...proc(4141, installed.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, installed.slice(0, 7)) },
       meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
       ...(work ? { workEvidence: work === "pending"

@@ -68,11 +68,14 @@ prototype's check against a bare repository the Viewer keeps at
 `<state>/self-update/check.git`, whose object store borrows the deploy
 adapter's canonical mirror through git alternates (read-only; nothing is
 written into the mirror). The installed revision is the release target
-(`viewer-release.json`). "Update" makes the request
-`POST /api/runtime/deployments` makes, with the exact revision the check
-showed (`{revision, idempotencyKey: "self-update-<sha12>-<press id>"}`), so
-what ships is what the changelog described; a remote that moved since is not
-deployed silently. The request id is written to
+(`viewer-release.json`). The check selects the newest tracked-main revision
+that passed every check, and "Update" makes the request
+`POST /api/runtime/deployments` makes for it (`{trackedRevision,
+idempotencyKey: "self-update-<sha12>-<press id>"}`), so what ships is what the
+changelog described. A newer revision still being measured is named as such
+and blocks nothing; no version can be chosen by hand
+([newest verified version](update-newest-verified-agent-fallback.md)). The
+request id is written to
 `<state>/self-update/managed.json`, because the web process that asked is
 replaced during the deployment and the next one carries on reading the same
 deployment. Progress is the deployment record, read the way
@@ -85,7 +88,8 @@ hand over runtime host). The web block shows "switching" while web is
 promoted and the host block shows "handing over" during the fence handoff.
 Neither block has a restart button: in this install a restart is what a
 deployment does, never a signal. A failed deployment says whether it was
-rolled back, and "Deploy again" makes a new deployment of the same revision.
+rolled back and offers the same "Update" and "Let an agent update", which
+starts a deployer for that failure or opens the one already working on it.
 
 **Checkout install** (`src/lib/selfUpdate/steps.ts`, `release.ts`,
 `launcher.ts`, `bin/self-update-supervisor.mjs`). The step runner is the
@@ -125,7 +129,9 @@ answers, and offers to reload once a different web process is healthy.
 
 **Routes.** `GET /api/self-update` (Snapshot), `GET /api/self-update/events`
 (SSE, polling fallback in the client), `POST /api/self-update/check`,
-`POST /api/self-update/update` (`{key, retry?}`), `POST
+`POST /api/self-update/update` (`{key, retry?}`; a managed install answers
+`retry` with `use-update`), `POST /api/self-update/agent` (`{updateId}`, a
+signed-in owner browser only), `POST
 /api/self-update/restart` (`{role, confirm}`, `confirm:true` required for the
 runtime host), `GET /api/self-update/steps/:step/log`. Every POST passes the
 operator gate above: only the operator may update or restart.

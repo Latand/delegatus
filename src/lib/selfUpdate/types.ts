@@ -176,6 +176,7 @@ export type RefusalCode =
 
 export const REFUSAL_CODES: readonly RefusalCode[] = [
   "busy-update", "busy-restart-web", "busy-restart-runtime-host", "no-update", "not-failed", "cannot-check",
+  "no-verified-update", "use-update", "stale-update", "agent-unavailable",
   "updates-disabled", "cannot-update", "cannot-restart", "managed-restart", "deployment-busy", "deployment-refused", "bad-key", "bad-role", "confirm-required", "auto-unavailable",
 ];
 
