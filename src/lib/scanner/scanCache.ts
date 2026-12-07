@@ -971,11 +971,17 @@ async function waitForCatalogMembership(
  * source; a null probe leaves it alone. */
 export async function refreshFileCatalogMembership(): Promise<void> {
   const slot = globalFileScanSlot();
-  if (!slot.snapshot) {
-    if (await probeFileCatalogMembership(slot) !== null) await completedFileScan();
-    return;
+  try {
+    if (!slot.snapshot) {
+      if (await probeFileCatalogMembership(slot) !== null) await completedFileScan();
+      return;
+    }
+    await waitForCatalogMembership(slot);
+  } catch (error) {
+    // A source can become unavailable between the membership probe and the
+    // scan. The HTTP list may still serve its last completed catalog.
+    if (!isFileScanIncompleteError(error)) throw error;
   }
-  await waitForCatalogMembership(slot);
 }
 
 /** Returns an owned snapshot by default. A read-only projection may borrow the

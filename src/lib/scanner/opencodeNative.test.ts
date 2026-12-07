@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
+import { GET as getConversations } from "@/app/api/conversations/route";
 import { GET as getLog, DELETE as deleteLog } from "@/app/api/log/route";
 import { POST as getLogs } from "@/app/api/logs/route";
 import { GET as getLogStream } from "@/app/api/logs/stream/route";
 import { GET as getSession } from "@/app/api/session/route";
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { readHistoryChunk, readTailChunk } from "@/lib/logRead";
 import { readOpenCodeSession } from "@/lib/session/reader";
 import type { Member } from "@/lib/team/contract";
@@ -18,12 +20,15 @@ import { createWorkspace } from "@/lib/team/workspaces";
 import { buildFeed } from "@/components/feed/parse";
 import { capabilitiesFor } from "@/components/agentCapabilities";
 
-import { conversationCatalogSnapshot, loadConversationCatalogPage, replaceConversationCatalog } from "./conversationCatalog";
+import { fileCatalogMembership } from "./catalogMembership";
+import { conversationCatalogSnapshot, loadConversationCatalogPage, replaceConversationCatalog, type ConversationCatalogPage } from "./conversationCatalog";
 import { projectForCwd } from "./describe";
-import { discoverFilesWithProjectCatalog } from "./discover";
-import { listOpenCodeSessions, openCodePath } from "./opencodeNative";
+import { discoverFilesWithProjectCatalog, refreshConversationCatalog } from "./discover";
+import { openCodePath, openCodeSessionId, readOpenCodeInventory } from "./opencodeNative";
 import { discoverOpenCodeSessions } from "./opencodeSessions";
 import { pathAllowedWithRoots } from "./roots";
+import { completedFileScan, resetFilesRouteCacheForTests, setFileScanRunnerForTests } from "./scanCache";
+import { runFileCatalogScan } from "./scanCoordinator";
 
 const fixtureSql = fs.readFileSync(new URL("fixtures/opencode-v2.4.5.sql", import.meta.url), "utf8");
 const start = Date.parse("2026-02-01T12:00:00.000Z");
@@ -66,6 +71,7 @@ beforeEach(() => {
   database = path.join(root, "synthetic-v2.4.5.db");
   process.env.OPENCODE_DB = database;
   process.env.LLV_STATE_DIR = path.join(root, "state");
+  fs.mkdirSync(process.env.LLV_STATE_DIR);
   repoA = repo("Clay Lab");
   repoB = repo("Glaze Lab");
   checkout = path.join(repoA, ".worktrees", "glaze-notes");
@@ -91,6 +97,9 @@ beforeEach(() => {
 afterEach(() => {
   setSystemTime();
   db.close();
+  setFileScanRunnerForTests(null);
+  resetFilesRouteCacheForTests();
+  closeAgentRegistryForTests();
   resetTeamStoreForTests();
   replaceConversationCatalog([...priorCatalog]);
   if (env.source === undefined) delete process.env.OPENCODE_DB;
@@ -126,30 +135,91 @@ test("v2.4.5 discovery, canonical grouping and normalized text reach the feed re
 });
 
 test("active WAL reads expose committed rows without modifying the source or its sidecars", async () => {
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
-  const file = (await discoverOpenCodeSessions()).find(entry => entry.description.title === "Kiln notebook")!;
-  const first = await readTailChunk(file.path, 0, undefined, () => true);
-  expect(first?.data).toContain("Write a kiln checklist");
-  db.exec("BEGIN");
-  message("msg_pending", "ses_clay", "user", 3, { text: "After commit." });
-  expect(readOpenCodeSession(file.path)?.messages.every(row => row.text !== "After commit.")).toBe(true);
-  db.exec("COMMIT");
-  const bytes = [database, `${database}-wal`, `${database}-shm`].map(filename => fs.readFileSync(filename));
-  const update = await readTailChunk(file.path, first!.offset, undefined, () => true, first!.revision);
-  expect(update).toMatchObject({ reset: true, start: 0 });
-  expect(update?.data).toContain("After commit.");
-  expect(await readHistoryChunk(file.path, first!.offset, undefined, () => true, first!.revision)).toBeNull();
-  for (const [index, filename] of [database, `${database}-wal`, `${database}-shm`].entries()) {
-    expect(fs.readFileSync(filename).equals(bytes[index]!)).toBe(true);
+  db.close();
+  // A separate process matches OpenCode's ownership of the WAL. SQLite
+  // shares one SHM mapping when connections coexist in the same process.
+  let acknowledgement = Promise.withResolvers<void>();
+  const writer = Bun.spawn([process.execPath, "-e", `
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv[1]);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = 8");
+    db.query("SELECT id FROM session_v2 LIMIT 1").get();
+    process.on("message", sql => {
+      db.exec(sql);
+      process.send(true);
+    });
+    process.send(true);
+  `, database], { ipc: () => acknowledgement.resolve(), stderr: "inherit" });
+  const done = writer.exited.then(code => { throw new Error(`WAL writer exited during fixture work (${code})`); });
+  void done.catch(() => {});
+  async function write(sql: string) {
+    acknowledgement = Promise.withResolvers<void>();
+    writer.send(sql);
+    await Promise.race([acknowledgement.promise, done]);
+  }
+  const files = [database, `${database}-wal`, `${database}-shm`];
+  const sourceBytes = () => files.map(filename => fs.readFileSync(filename));
+  try {
+    await Promise.race([acknowledgement.promise, done]);
+    const initialBytes = sourceBytes();
+    const before = await fileCatalogMembership();
+    const file = (await discoverOpenCodeSessions())!.find(entry => entry.description.title === "Kiln notebook")!;
+    const first = await readTailChunk(file.path, 0, undefined, () => true);
+    expect(first?.data).toContain("Write a kiln checklist");
+    expect(sourceBytes()).toEqual(initialBytes);
+    await write(`
+      BEGIN;
+      INSERT INTO session_v2
+        SELECT 'ses_new', project_id, slug, directory, path, 'New session', version, time_created, time_updated
+        FROM session_v2 WHERE id = 'ses_clay';
+      INSERT INTO session_message VALUES ('msg_committed', 'ses_clay', 'user', 3, ${start}, ${start}, '{"text":"After commit."}');
+      COMMIT;
+    `);
+    const committedWalSize = fs.statSync(files[1]!).size;
+    await write(`
+      BEGIN;
+      INSERT INTO session_v2
+        SELECT 'ses_pending', project_id, slug, directory, path, 'Pending', version, time_created, time_updated
+        FROM session_v2 WHERE id = 'ses_clay';
+      INSERT INTO session_message VALUES ('msg_pending', 'ses_clay', 'user', 4, ${start}, ${start}, '{"text":"Still uncommitted."}');
+      WITH RECURSIVE seq(n) AS (VALUES(5) UNION ALL SELECT n+1 FROM seq WHERE n<32)
+        INSERT INTO session_message SELECT 'msg_spill_' || n, 'ses_clay', 'user', n, ${start}, ${start},
+          json_object('text', 'Pending spill ' || hex(zeroblob(8192))) FROM seq;
+    `);
+    const bytes = sourceBytes();
+    expect(bytes[1]!.length).toBeGreaterThan(committedWalSize);
+    const after = await fileCatalogMembership();
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    expect(after).not.toBe(before);
+    const discovered = await discoverOpenCodeSessions();
+    expect(discovered?.map(entry => openCodeSessionId(entry.path))).toEqual(["ses_clay", "ses_glaze", "ses_new"]);
+    const update = await readTailChunk(file.path, first!.offset, undefined, () => true, first!.revision);
+    expect(update).toMatchObject({ reset: true, start: 0 });
+    expect(update?.data).toContain("After commit.");
+    expect(update?.data).not.toContain("Still uncommitted.");
+    expect(update?.data).not.toContain("Pending spill");
+    expect(await readHistoryChunk(file.path, first!.offset, undefined, () => true, first!.revision)).toBeNull();
+    expect(sourceBytes()).toEqual(bytes);
+    await write(`
+      ROLLBACK;
+      INSERT INTO session_message VALUES ('msg_append', 'ses_clay', 'user', 4, ${start}, ${start}, '{"text":"Another message."}');
+    `);
+    expect(await fileCatalogMembership()).toBe(after);
+  } finally {
+    writer.kill();
+    await writer.exited;
   }
 });
 
 test("missing, unsupported, incomplete and oversized native data stay isolated", async () => {
-  const file = (await discoverOpenCodeSessions()).find(entry => entry.description.title === "Kiln notebook")!;
-  expect(listOpenCodeSessions(path.join(root, "missing.db"))).toEqual([]);
+  const file = (await discoverOpenCodeSessions())!.find(entry => entry.description.title === "Kiln notebook")!;
+  expect(readOpenCodeInventory(path.join(root, "missing.db"))?.sessions).toEqual([]);
   using legacy = new Database(path.join(root, "legacy.db"));
   legacy.exec("CREATE TABLE session (id TEXT PRIMARY KEY)");
-  expect(listOpenCodeSessions(legacy.filename)).toEqual([]);
+  expect(readOpenCodeInventory(legacy.filename)?.sessions).toEqual([]);
+  legacy.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)");
+  expect(readOpenCodeInventory(legacy.filename)).toBeNull();
   db.exec("INSERT INTO session_message VALUES ('msg_corrupt', 'ses_clay', 'user', 3, 0, 0, '{')");
   message("msg_large", "ses_clay", "user", 4, { text: "x".repeat(200_000) });
   message("msg_empty", "ses_clay", "assistant", 5, { content: [] });
@@ -159,6 +229,71 @@ test("missing, unsupported, incomplete and oversized native data stay isolated",
   db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(repoB);
   expect(readOpenCodeSession(file.path)).toBeNull();
   expect(pathAllowedWithRoots(database, [["claude-projects", root]])).toBe(false);
+});
+
+async function conversationPage(query: Record<string, string> = {}): Promise<ConversationCatalogPage> {
+  const response = await getConversations(new Request(`http://localhost/api/conversations?${new URLSearchParams(query)}`));
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
+test("warm first pages reconcile native membership while cursor pages keep their ordering", async () => {
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
+  await completedFileScan({ revalidate: false });
+  const initial = await conversationPage({ limit: "10" });
+  expect(initial.items.map(row => row.title).sort()).toEqual(["Glaze recipes", "Kiln notebook"]);
+  const first = await conversationPage({ limit: "1" });
+  expect(first.items.map(row => row.path)).toEqual([initial.items[0]!.path]);
+  expect(first.nextCursor).toBeString();
+
+  session("ses_new", repoA, "A new notebook");
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  setSystemTime(new Date(start + 30_000));
+  expect((await conversationPage()).items.map(row => row.title).sort())
+    .toEqual(["A new notebook", "Glaze recipes", "Kiln notebook"]);
+
+  const last = initial.items[1]!;
+  db.query("DELETE FROM session_v2 WHERE id = ?").run(openCodeSessionId(last.path));
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  setSystemTime(new Date(start + 60_000));
+  expect((await conversationPage()).items.map(row => row.title).sort()).toEqual(["A new notebook", first.items[0]!.title].sort());
+  const continued = await conversationPage({ limit: "1", cursor: first.nextCursor! });
+  expect(continued.total).toBe(2);
+  expect(continued.items.map(row => row.path)).toEqual([last.path]);
+});
+
+test("an incomplete native scan retains the completed catalog until deletion is confirmed", async () => {
+  await completedFileScan({ revalidate: false });
+  const before = conversationCatalogSnapshot();
+  expect(before.map(row => row.title).sort()).toEqual(["Glaze recipes", "Kiln notebook"]);
+  db.exec("BEGIN IMMEDIATE; DELETE FROM session_v2");
+  try {
+    expect(await discoverOpenCodeSessions()).toBeNull();
+    await refreshConversationCatalog();
+    expect(conversationCatalogSnapshot()).toBe(before);
+    expect((await conversationPage()).total).toBe(2);
+  } finally {
+    db.exec("ROLLBACK");
+  }
+
+  session("ses_new", repoA, "A new notebook");
+  // Interrupt a refresh after its successful membership probe.
+  setFileScanRunnerForTests(async (...args) => {
+    db.exec("BEGIN IMMEDIATE; DELETE FROM session_v2");
+    try { return await runFileCatalogScan(...args); }
+    finally { db.exec("ROLLBACK"); }
+  });
+  expect((await conversationPage()).total).toBe(2);
+  expect(conversationCatalogSnapshot()).toBe(before);
+  setFileScanRunnerForTests(null);
+  setSystemTime(new Date(start + 30_000));
+  expect((await conversationPage()).total).toBe(3);
+
+  db.exec("DELETE FROM session_v2");
+  setSystemTime(new Date(start + 60_000));
+  expect(await discoverOpenCodeSessions()).toEqual([]);
+  expect((await conversationPage()).total).toBe(0);
+  expect(conversationCatalogSnapshot()).toEqual([]);
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {

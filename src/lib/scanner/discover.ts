@@ -49,7 +49,7 @@ type RawPath = {
   path: string;
 };
 
-type OpenCodeRawEntry = Awaited<ReturnType<typeof discoverOpenCodeSessions>>[number];
+type OpenCodeRawEntry = NonNullable<Awaited<ReturnType<typeof discoverOpenCodeSessions>>>[number];
 export type RawEntry = (RawPath & { st: fs.Stats }) | OpenCodeRawEntry;
 
 type Roots = Record<RootKey, string>;
@@ -252,12 +252,13 @@ async function discoverRaw(
   }
   const hydrated = await Promise.all(inventory.paths.map((entry) => hydrateRawPath(entry, staticRoots, limit)));
   const raw = hydrated.flatMap((result) => result.raw);
-  if (includeOpenCode) raw.push(...await discoverOpenCodeSessions());
+  const native = includeOpenCode ? await discoverOpenCodeSessions() : [];
+  if (native) raw.push(...native);
   /* Codex account roots follow the legacy root in registry order. A copied
      rollout therefore resolves to its managed-account copy before ranking. */
   return {
     raw: deduplicateCodexRollouts(raw),
-    complete: inventory.complete && hydrated.every((result) => result.complete),
+    complete: native !== null && inventory.complete && hydrated.every((result) => result.complete),
   };
 }
 

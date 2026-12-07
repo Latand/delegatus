@@ -5,8 +5,8 @@ import path from "node:path";
 
 import { describeOpenCodeSession, projectForCwd } from "./describe";
 import {
-  listOpenCodeSessions, OPENCODE_ROOT, openCodeDatabasePath, openCodePath,
-  openCodeSessionId, openCodeSourceStamp, readOpenCodeNativeSession,
+  OPENCODE_ROOT, openCodeDatabasePath, openCodePath, openCodeSessionId,
+  openCodeSourceStamp, readOpenCodeInventory, readOpenCodeNativeSession,
 } from "./opencodeNative";
 
 function visibleCwd(cwd: string): boolean {
@@ -16,7 +16,9 @@ function visibleCwd(cwd: string): boolean {
 export async function discoverOpenCodeSessions() {
   const filename = openCodeDatabasePath();
   if (!filename) return [];
-  const sessions = listOpenCodeSessions(filename).filter(session => visibleCwd(session.cwd));
+  const inventory = readOpenCodeInventory(filename);
+  if (!inventory) return null;
+  const sessions = inventory.sessions.filter(session => visibleCwd(session.cwd));
   return mapCooperatively(sessions, session => {
     const description = describeOpenCodeSession(session.cwd, session.title, session.startedAt);
     return {

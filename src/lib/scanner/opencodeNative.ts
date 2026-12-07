@@ -25,7 +25,13 @@ export interface OpenCodeSession {
   updatedAt: number;
 }
 
-let sessionInventory: { filename: string; stamp: string; sessions: OpenCodeSession[] } | undefined;
+interface OpenCodeInventory {
+  sessions: readonly OpenCodeSession[];
+  membership: string;
+}
+
+const EMPTY_INVENTORY: OpenCodeInventory = { sessions: [], membership: "" };
+let sessionInventory: { filename: string; stamp: string; inventory: OpenCodeInventory } | undefined;
 
 export function openCodeDatabasePath(): string | null {
   const data = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode");
@@ -66,40 +72,61 @@ function fileStamp(filename: string, maxBytes: number): string {
   }
 }
 
-export function openCodeSourceStamp(filename: string): string | null {
+type Source = { stamp: string; wal: boolean };
+
+function inspectSource(filename: string): Source | "missing" | null {
   try {
     const db = fileStamp(filename, Number.MAX_SAFE_INTEGER);
-    if (db === "-" || fileStamp(`${filename}-journal`, 0) !== "-") return null;
-    return `${db}/${fileStamp(`${filename}-wal`, MAX_WAL_BYTES)}`;
+    const wal = fileStamp(`${filename}-wal`, MAX_WAL_BYTES);
+    if (fileStamp(`${filename}-journal`, 0) !== "-") return null;
+    if (db === "-") return wal === "-" ? "missing" : null;
+    // SQLite needs an existing SHM file to open a live WAL without creating
+    // sidecars. Its read marks do not participate in the content revision.
+    if (wal !== "-" && fileStamp(`${filename}-shm`, Number.MAX_SAFE_INTEGER) === "-") return null;
+    return { stamp: `${db}/${wal}`, wal: wal !== "-" };
   } catch {
     return null;
   }
 }
 
-function readDatabase<T>(filename: string, read: (db: Database) => T): { value: T; stamp: string } | null {
+export function openCodeSourceStamp(filename: string): string | null {
+  const source = inspectSource(filename);
+  return source && source !== "missing" ? source.stamp : null;
+}
+
+function readDatabase<T>(
+  filename: string,
+  source: Source,
+  read: (db: Database) => T,
+  legacy: T,
+): { value: T; stamp: string } | null {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
-  const stamp = openCodeSourceStamp(filename);
-  if (!sqlite || !stamp) return null;
+  if (!sqlite) return null;
   try {
-    // Immutable mode avoids WAL shared-memory writes and sidecar creation.
-    // A fresh connection and identity checks reject a read crossed by a
-    // commit, checkpoint or replacement. Never open a hot rollback journal.
+    // The OpenCode writer is in a different process. Read its WAL using
+    // SQLite's shared locks with a read-only SHM mapping. A checkpointed
+    // database with no WAL can use immutable mode without creating sidecars.
     const uri = pathToFileURL(filename);
-    uri.search = "mode=ro&immutable=1";
+    uri.search = source.wal ? "mode=ro&readonly_shm=1" : "mode=ro&immutable=1";
     const flags = sqlite.constants.SQLITE_OPEN_READONLY | sqlite.constants.SQLITE_OPEN_URI | sqlite.constants.SQLITE_OPEN_NOFOLLOW;
     let value: T;
     {
       using db = new sqlite.Database(uri.href, flags);
       db.run("PRAGMA trusted_schema = OFF");
       db.run("PRAGMA temp_store = MEMORY");
+      db.run("BEGIN");
       const schema = db.query<{ name: string }, []>(`
         SELECT name FROM sqlite_schema WHERE type = 'table'
-          AND name IN ('session_v2', 'session_message', 'session_part')
+          AND name IN ('session', 'session_v2', 'session_message', 'session_part')
       `).all();
-      if (schema.length !== 3) return null;
-      value = read(db);
+      const native = schema.filter(row => row.name !== "session").length;
+      if (native === 3) value = read(db);
+      else if (native === 0 && schema.length === 1) value = legacy;
+      else return null;
     }
-    return openCodeSourceStamp(filename) === stamp ? { value, stamp } : null;
+    // Catch replacement and checkpoint races, including sidecar changes
+    // while an immutable connection was open.
+    return openCodeSourceStamp(filename) === source.stamp ? { value, stamp: source.stamp } : null;
   } catch {
     return null;
   }
@@ -135,20 +162,29 @@ function sessionFromRow(row: SessionRow): OpenCodeSession | null {
   };
 }
 
-export function listOpenCodeSessions(filename: string): OpenCodeSession[] {
-  const stamp = openCodeSourceStamp(filename);
-  if (stamp && sessionInventory?.filename === filename && sessionInventory.stamp === stamp) return sessionInventory.sessions;
-  sessionInventory = undefined;
-  const read = readDatabase(filename, db => db.query<SessionRow, [number]>(`
-    SELECT ${SESSION_COLUMNS}
-    FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1
-    ORDER BY session_v2.id ASC LIMIT ?
-  `).all(MAX_SESSIONS).flatMap(row => {
-    const session = sessionFromRow(row);
-    return session ? [session] : [];
-  }));
-  if (!read) return [];
-  sessionInventory = { filename, stamp: read.stamp, sessions: read.value };
+/** An empty inventory confirms absence. Null leaves completed scan data valid. */
+export function readOpenCodeInventory(filename = openCodeDatabasePath()): OpenCodeInventory | null {
+  if (!filename) return EMPTY_INVENTORY;
+  const source = inspectSource(filename);
+  if (source === "missing") return EMPTY_INVENTORY;
+  if (!source) return null;
+  if (sessionInventory?.filename === filename && sessionInventory.stamp === source.stamp) return sessionInventory.inventory;
+  const read = readDatabase(filename, source, db => {
+    const sessions = db.query<SessionRow, [number]>(`
+      SELECT ${SESSION_COLUMNS}
+      FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1
+      ORDER BY session_v2.id ASC LIMIT ?
+    `).all(MAX_SESSIONS).flatMap(row => {
+      const session = sessionFromRow(row);
+      return session ? [session] : [];
+    });
+    if (sessions.length === 0) return EMPTY_INVENTORY;
+    const hash = createHash("sha256").update(JSON.stringify(filename));
+    for (const { id, cwd } of sessions) hash.update(JSON.stringify([id, cwd]));
+    return { sessions, membership: hash.digest("hex") };
+  }, EMPTY_INVENTORY);
+  if (!read) return null;
+  sessionInventory = { filename, stamp: read.stamp, inventory: read.value };
   return read.value;
 }
 
@@ -228,11 +264,13 @@ export function readOpenCodeNativeSession(
   sessionId: string,
   admits: (session: OpenCodeSession) => boolean,
 ): { value: Buffer | null; stamp: string } | null {
-  return readDatabase(filename, db => {
+  const source = inspectSource(filename);
+  if (!source || source === "missing") return null;
+  return readDatabase(filename, source, db => {
     const row = db.query<SessionRow, [string]>(`
       SELECT ${SESSION_COLUMNS} FROM session_v2 INDEXED BY sqlite_autoindex_session_v2_1 WHERE session_v2.id = ?
     `).get(sessionId);
     const session = row && sessionFromRow(row);
     return session && admits(session) ? readMessages(db, session.id) : null;
-  });
+  }, null);
 }
