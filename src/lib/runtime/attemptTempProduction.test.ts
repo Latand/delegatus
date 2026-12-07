@@ -1895,7 +1895,7 @@ test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechec
   const old = new Date(Date.now() - 48 * 60 * 60_000);
   fs.utimesSync(path.join(directory, "payload"), old, old); fs.utimesSync(directory, old, old);
   const stat = fs.lstatSync(directory), identity = `${stat.dev}:${stat.ino}`;
-  const claimSuffix = ["11111111", "1111", "4111", "8111", "111111111111"].join("-");
+  const claimSuffix = ["1".repeat(8), "1".repeat(4), "4" + "1".repeat(3), "8" + "1".repeat(3), "1".repeat(12)].join("-");
   const tombstone = path.join(scratch, `.delegatus-trash-claim-${identity.replace(":", "-")}-${claimSuffix}`);
   const link = path.join(checkout, "late-quarantine");
   const store = new AttemptTempStore(); let now = Date.now(), calls = 0;
