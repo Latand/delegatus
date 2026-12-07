@@ -204,6 +204,7 @@ import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
 import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { mergeOnReviewEnabled } from "@/lib/projects/settings";
@@ -17368,7 +17369,7 @@ function discardDraft(pipeline: Pipeline, ports: PipelinePorts): void {
 
 /** A patch's answer: a mutation result, or the refusal of a stated guard (`STAGE_CHANGED`, or a malformed guard field). */
 export type PipelinePatchResult = Omit<PipelineMutationResult, "code" | "field"> & {
-  code?: PipelineMutationResult["code"] | PipelineGuardErrorCode | WorkLinkErrorCode | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE";
+  code?: PipelineMutationResult["code"] | PipelineGuardErrorCode | WorkLinkErrorCode | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | "PIPELINE_ARCHIVED";
   runtimeSwitch?: PipelineRuntimeSwitch | null;
   appliedNow?: "already-current";
   field?: PipelineMutationResult["field"] | PipelineGuardField;
@@ -17980,7 +17981,7 @@ async function applyPipelinePatch(
   // A retained definition can be read/previewed/converted, never restarted or copied back into execution.
   const legacyAction = (pipeline: Pipeline | null) => hasRetiredStage(pipeline?.stages)
     && !["preview-legacy-review", "convert-legacy-review", "revert-legacy-review", "remove-stage", "attach-link", "detach-link"].includes(req.action);
-  if (legacyAction(await withViewerOperation("pipelines.revalidate", () => waitForStateLock("pipelines.retired-definition", () => findPipelineRecord(id))))) return STAGE_RETIREMENT;
+  if (req.action !== "close" && legacyAction(await withViewerOperation("pipelines.revalidate", () => waitForStateLock("pipelines.retired-definition", () => findPipelineRecord(id))))) return STAGE_RETIREMENT;
   let draftRepository: string | undefined;
   if (req.action === "update-draft" && typeof req.repoDir === "string" && req.repoDir.trim()) {
     const remote = (await ports.exec("git", ["remote", "get-url", "origin"], req.repoDir.trim()));
@@ -18324,6 +18325,9 @@ async function applyPipelinePatch(
     }, 2) : await scopedMutation<PipelinePatchResult>(async (pipelines, persist) => {
     const pipeline = pipelines.find((item) => item.id === id);
     if (!pipeline) {
+      if (req.action === "close" && findPipelineRecord(id)) {
+        return { error: "pipeline is already archived", code: "PIPELINE_ARCHIVED", status: 409 };
+      }
       if ((req.action === "convert-legacy-review" || req.action === "revert-legacy-review") && findPipelineRecord(id)) {
         return { error: "archived records are read-only; restore the pipeline before converting it", status: 409 };
       }
@@ -20126,14 +20130,15 @@ export async function setPipelineDismissal(
   ports: PipelinePorts = defaultPipelinePorts(),
   drawnMovedAt?: number | null,
   note?: string,
+  assertCurrent?: (pipeline: Pipeline) => void,
 ): Promise<PipelinePatchResult> {
-  return withPipelineMutation<PipelinePatchResult>(async (pipelines, persist) => {
-    const pipeline = pipelines.find((item) => item.id === id);
+  return withPipelineRecordMutation<PipelinePatchResult>(id, (pipeline, persist) => {
     if (!pipeline) return { error: "pipeline not found", status: 404 };
+    assertCurrent?.(pipeline);
     if (dismiss && laneMovedSince(pipeline, drawnMovedAt)) return { pipeline, moved: true };
     const refused = applyPipelineDismissal(pipeline, dismiss, by, ports.now(), note);
     if (refused) return refused;
-    await persist();
+    persist();
     return { pipeline };
   });
 }
