@@ -650,6 +650,8 @@ function isUnconfirmedHost(value: unknown): value is PipelineUnconfirmedHost {
     && isNullableString(host.conversationId)
     && isNullableString(host.agentPath)
     && (host.paneId === undefined || isNullableString(host.paneId))
+    && (host.launchId === undefined || isNullableString(host.launchId))
+    && (host.parkedRefusal === undefined || host.parkedRefusal === true)
     && isNullableString(host.operationId)
     && typeof host.detail === "string"
     && typeof host.at === "string";

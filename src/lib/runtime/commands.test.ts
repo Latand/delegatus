@@ -233,11 +233,14 @@ test("provider recovery authority requires a valid idle-only kill", () => {
   const command = { conversationId: "conversation_fixture", idempotencyKey: "retire-fixture", sessionKey: { engine: "codex", sessionId: "fixture" },
     onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery };
   expect(parseRuntimeCommand("kill", command)).toMatchObject({ providerRecovery });
+  expect(parseRuntimeCommand("kill", { ...command, providerRecovery: { ...providerRecovery, launchId: "launch-fixture" } }))
+    .toMatchObject({ providerRecovery: { ...providerRecovery, launchId: "launch-fixture" } });
   expect(() => parseRuntimeCommand("kill", { ...command, onlyIfIdle: undefined })).toThrow();
   for (const invalid of [null, {}, { ...providerRecovery, attempt: 0 }, { ...providerRecovery, attempt: 1.5 },
     { ...providerRecovery, turnTs: 0 }, { ...providerRecovery, turnTs: Infinity },
     { ...providerRecovery, pipelineId: "" }, { ...providerRecovery, stageId: "bad id" },
-    { ...providerRecovery, controlGeneration: undefined }, { ...providerRecovery, controlGeneration: "" }]) {
+    { ...providerRecovery, controlGeneration: undefined }, { ...providerRecovery, controlGeneration: "" },
+    { ...providerRecovery, launchId: null }, { ...providerRecovery, launchId: "bad id" }]) {
     expect(() => parseRuntimeCommand("kill", { ...command, providerRecovery: invalid })).toThrow();
   }
 });

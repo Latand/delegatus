@@ -35,7 +35,7 @@ import { cancelRecordedHost } from "@/lib/recordedChecks/service";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
 import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { wakeRecordedChecks } from "@/lib/recordedChecks/signal";
-import { providerRecoveryAttempt, readProviderRecoveryTurnProof } from "@/lib/pipelines/hostRetirement";
+import { providerRecoveryAttempt, readProviderRecoveryTurnProof, stageLaunchMatches } from "@/lib/pipelines/hostRetirement";
 import { handoffQueue } from "./handoffQueueStore";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
@@ -1462,8 +1462,18 @@ export async function bindStructuredDeliveryQueue(
       let recoveryStartedAt: string | null = null;
       let recoveryTurnCurrent: (() => boolean) | null = null;
       let pipelineReader: Awaited<ReturnType<typeof pipelineRetirementReader>> | null = null;
-      const recoveryTarget = () => ({ conversationId, sessionId: expectedKey.sessionId, engine: expectedKey.engine,
-        agentPath: registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)]?.artifactPath ?? null });
+      const recoveryTarget = (snapshot: ReturnType<typeof registry.readOnlySnapshot>) => {
+        const entry = snapshot.entries[sessionKeyId(expectedKey)];
+        const target = { conversationId, sessionId: expectedKey.sessionId, engine: expectedKey.engine,
+          agentPath: entry?.artifactPath ?? null };
+        const launchId = providerRecovery?.launchId;
+        if (!launchId) return target;
+        const conversation = registry.conversation(killConversation);
+        const generation = conversation?.generations.at(-1);
+        return conversation?.id === conversationId && conversation.engine === expectedKey.engine
+          && generation?.id === expectedKey.sessionId && generation.path === target.agentPath
+          && stageLaunchMatches(target, launchId, entry, snapshot.receipts[launchId]) ? { ...target, launchId } : target;
+      };
       const durableAuthority = async (): Promise<boolean> => {
         if (!onlyIfIdle) return true;
         if (!authority || stopped || state.activeQueue !== queue) return false;
@@ -1475,7 +1485,7 @@ export async function bindStructuredDeliveryQueue(
           try {
             const snapshot = registry.readOnlySnapshot();
             const pipeline = findPipelineRecord(providerRecovery.pipelineId);
-            const attempt = providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(),
+            const attempt = providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(snapshot),
               id => resolveConversationAlias(snapshot, id as ViewerConversationId));
             if (!attempt) return false;
             recoveryTurnCurrent = await readProviderRecoveryTurnProof(attempt, providerRecovery);
@@ -1510,7 +1520,7 @@ export async function bindStructuredDeliveryQueue(
           const resolve = (id: string) => resolveConversationAlias(snapshot, id as ViewerConversationId);
           const pipeline = providerRecovery ? findPipelineRecord(providerRecovery.pipelineId) : null;
           const recoveryAttempt = providerRecovery
-            ? providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(), resolve) : null;
+            ? providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(snapshot), resolve) : null;
           if (providerRecovery && (!recoveryAttempt || !recoveryStartedAt || recoveryAttempt.startedAt !== recoveryStartedAt
             || recoveryTurnCurrent?.() !== true)) return false;
           const target: RetirementTarget = {
@@ -1605,6 +1615,7 @@ export async function bindStructuredDeliveryQueue(
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
+          if (providerRecovery?.launchId && !idleAuthority()) return false;
           return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
         })
         : false;

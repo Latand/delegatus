@@ -81,6 +81,7 @@ export function parseRuntimeProviderRecoveryRef(value: unknown): import("./contr
     attempt: ref.attempt as number,
     turnTs: ref.turnTs as number,
     controlGeneration: ref.controlGeneration === null ? null : requiredId(ref.controlGeneration, "controlGeneration"),
+    ...(ref.launchId === undefined ? {} : { launchId: requiredId(ref.launchId, "launchId") }),
   };
 }
 

@@ -1026,6 +1026,8 @@ export type PipelineUnconfirmedHost = {
   conversationId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  launchId?: string | null;
+  parkedRefusal?: true;
   operationId: string | null;
   detail: string;
   at: string;

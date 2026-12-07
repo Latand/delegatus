@@ -492,6 +492,8 @@ export interface RuntimeProviderRecoveryRef {
   attempt: number;
   turnTs: number;
   controlGeneration: string | null;
+  /** Required for a parked refusal's original structured launch. */
+  launchId?: string;
 }
 
 export function runtimeIdleKillMatches(

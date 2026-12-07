@@ -12,6 +12,10 @@ const idleStopBinding = z.object({
   transcriptPath: z.string().min(1),
   revision: z.number().int().nonnegative(),
   writerClaim: z.string().min(1),
+  // Parked refusals must prove these processes exited even if the host row
+  // is cleared or replaced after dispatch. Older bindings use registry proof.
+  stopIdentities: z.array(z.object({ pid: z.number().int().positive(), startIdentity: z.string().nullable(),
+    bootEpoch: z.string().nullable().optional() }).strict()).min(1).max(7).optional(),
 }).strict();
 export type IdleStopBinding = z.infer<typeof idleStopBinding>;
 type IdleStopIdentity = Omit<IdleStopBinding, "kind" | "operationId">;

@@ -73,7 +73,7 @@ function refusalHosts(f: RefusalHarness) {
 
 const latest = () => loadPipelines()[0]!.runs[0]!.attempts.at(-1)!;
 
-test.each(["idle", "active", "changed owner", "queued", "unverified", "unconfirmed stop", "legacy unconfirmed stop"] as const)(
+test.each(["idle", "active", "changed owner", "changed launch", "queued", "unverified", "newer output", "unconfirmed stop", "legacy unconfirmed stop"] as const)(
   "a retained terminal provider refusal retires only its verified idle host (%s)", async state => {
     const message = "Synthetic provider refusal";
     const f = await providerRecoveryHarness("codex", "cyber_policy", message);
@@ -89,6 +89,8 @@ test.each(["idle", "active", "changed owner", "queued", "unverified", "unconfirm
     const transcript = stageTranscript("terminal-stage-refusal", state === "unverified" ? [] : [
       { type: "event_msg", timestamp: new Date(turnTs).toISOString(),
         payload: { type: "task_complete", error: { codex_error_info: "cyber_policy", message } } },
+      ...(state === "newer output" ? [{ type: "event_msg", timestamp: new Date(turnTs + 1).toISOString(),
+        payload: { type: "agent_message", message: "Synthetic output" } }] : []),
     ]);
     readFixtures(f.h, { [attempt.agentPath!]: transcript });
     lane.state = "needs_decision";
@@ -118,8 +120,9 @@ test.each(["idle", "active", "changed owner", "queued", "unverified", "unconfirm
         conversationId: attempt.conversationId, agentPath: attempt.agentPath });
       expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true,
         expectedSessionId: attempt.sessionId, operationId: expect.stringMatching(/^pipeline-idle-stop-/),
-        providerRecovery: { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs } });
+        providerRecovery: { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs, launchId: attempt.launchId } });
       const owner = providerRecoveryAttempt([saved], options!.providerRecovery!, { engine: "codex",
+        launchId: state === "changed launch" ? "replacement-launch" : attempt.launchId!,
         conversationId: attempt.conversationId!, agentPath: attempt.agentPath, sessionId: state === "changed owner" ? "replacement" : attempt.sessionId! });
       if (!owner) return { outcome: "deferred", detail: "recorded host ownership changed" };
       stops++;
@@ -143,12 +146,20 @@ test.each(["idle", "active", "changed owner", "queued", "unverified", "unconfirm
       expect(saved.unconfirmedHosts).toBeUndefined();
     } else if (state === "unconfirmed stop" || state === "legacy unconfirmed stop") {
       expect(saved.unconfirmedHosts).toEqual([expect.objectContaining({ stageId, attempt: attempt.n,
-        conversationId: attempt.conversationId, agentPath: attempt.agentPath,
+        conversationId: attempt.conversationId, agentPath: attempt.agentPath, launchId: attempt.launchId, parkedRefusal: true,
         detail: state === "unconfirmed stop" ? "kill accepted as queued but termination was not confirmed"
           : "the earlier stage stop has no verified receipt or exit evidence",
         operationId: state === "unconfirmed stop" ? "fixture-stop" : null })]);
+      expect(saved.terminalReap?.settledAttempts ?? []).not.toContain(`${stageId}:${attempt.n}`);
+      resident = false;
+      await tickPipelines([], f.h.ports);
+      const settled = loadPipelines()[0]!;
+      expect(settled.unconfirmedHosts).toBeUndefined();
+      expect(settled.terminalReap?.settledAttempts).toContain(`${stageId}:${attempt.n}`);
+      expect(stops).toBe(state === "unconfirmed stop" ? 1 : 0);
     } else {
       const reason = { active: "recorded host has an active turn", "changed owner": "recorded host ownership changed",
+        "changed launch": "recorded host ownership changed", "newer output": "native agent output followed the recorded provider refusal",
         queued: "recorded host has queued delivery or recorded work", unverified: "terminal provider refusal could not be verified" }[state];
       expect(pipelineStageRead(saved, stageId, attempt.n).attempt?.providerWait?.hostRetirementBlockedBy).toBe(reason);
     }
