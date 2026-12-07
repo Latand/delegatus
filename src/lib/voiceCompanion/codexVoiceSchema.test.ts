@@ -15,22 +15,22 @@ function check(value: unknown, schema: Schema, root: Schema, at = "params"): voi
   if (typeof schema === "boolean") { if (!schema) throw new Error(at); return; }
   if (schema.$ref) return check(value, (root as Exclude<Schema, boolean>).definitions![schema.$ref.split("/").at(-1)!]!, root, at);
   for (const part of schema.allOf ?? []) check(value, part, root, at);
-  const alternatives = schema.oneOf ?? schema.anyOf;
-  if (alternatives) {
-    if (!alternatives.some(part => { try { check(value, part, root, at); return true; } catch { return false; } })) throw new Error(`${at}: no schema variant`);
-    return;
-  }
+  const matches = (part: Schema) => { try { check(value, part, root, at); return true; } catch { return false; } };
+  if (schema.anyOf && !schema.anyOf.some(matches)) throw new Error(`${at}: no schema variant`);
+  if (schema.oneOf && schema.oneOf.filter(matches).length !== 1) throw new Error(`${at}: expected one schema variant`);
   if (schema.enum && !schema.enum.includes(value)) throw new Error(`${at}: enum`);
   const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
   const types = typeof schema.type === "string" ? [schema.type] : schema.type;
   if (types && !types.includes(actual) && !(actual === "number" && types.includes("integer") && Number.isSafeInteger(value))) throw new Error(`${at}: type`);
   if (Array.isArray(value) && schema.items) for (const item of value) check(item, schema.items, root, `${at}[]`);
-  if (value && typeof value === "object" && !Array.isArray(value) && schema.properties) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
     const object = value as Record<string, unknown>;
-    for (const key of schema.required ?? []) if (!(key in object)) throw new Error(`${at}.${key}: required`);
-    for (const [key, item] of Object.entries(object)) {
-      if (!Object.hasOwn(schema.properties, key)) throw new Error(`${at}.${key}: unsupported`);
-      check(item, schema.properties[key]!, root, `${at}.${key}`);
+    for (const key of schema.required ?? []) if (!Object.hasOwn(object, key)) throw new Error(`${at}.${key}: required`);
+    if (schema.properties) {
+      for (const [key, item] of Object.entries(object)) {
+        if (!Object.hasOwn(schema.properties, key)) throw new Error(`${at}.${key}: unsupported`);
+        check(item, schema.properties[key]!, root, `${at}.${key}`);
+      }
     }
   }
 }

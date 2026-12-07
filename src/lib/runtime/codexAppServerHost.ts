@@ -4994,7 +4994,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (!method) return this.fail(new Error("Codex app-server message has no method"));
     const params = record(message.params) ?? {};
     if (typeof id === "number" || typeof id === "string") {
-      if (method === "item/tool/call" && params.tool === gateCheckTool.name && params.namespace == null) {
+      if (method === "item/tool/call" && params.tool === gateCheckTool.name) {
         try { decodeCodexServerRequest(this.protocol, id, method, params); }
         catch (error) {
           this.protocolAnomalies++;
