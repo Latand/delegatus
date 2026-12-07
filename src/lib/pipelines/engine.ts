@@ -6496,6 +6496,15 @@ function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageA
   return null;
 }
 
+function publicationMetadataRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {
+  const refused = settledPublicationRefusal(pipeline);
+  const outcome = attempt.publicationRepair?.outcome;
+  if (!refused || !commitsRefusedByPrivacy(refused.failure) || outcome?.status !== "rejected"
+    || !outcome.reason.includes("reported it cannot:")
+    || !/unpublished commit metadata|fresh attempt/i.test(outcome.reason)) return null;
+  return refused.error;
+}
+
 function publicationProducerRepairReady(pipeline: Pipeline, attempt: PipelineStageAttempt,
   evidence: RepairProducerEvidence | undefined, ports: PipelinePorts): boolean {
   const worker = publicationRepairWorker(pipeline, attempt)?.attempt ?? attempt;
@@ -6552,12 +6561,13 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
     || !passedStagePublicationPark(pipeline, attempt)) return false;
   if (restoreParkedPublishedPass(pipeline)) return true;
   const before = JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
-  const detail = publicationCodeRepairDetail(pipeline, attempt);
+  const metadataRepair = publicationMetadataRepairDetail(pipeline, attempt);
+  const detail = publicationCodeRepairDetail(pipeline, attempt) ?? metadataRepair;
   const evidence = await readRepairProducerEvidence(pipeline, stage, attempt, ports, !!detail);
   const refusal = publicationRepairProducerRefusal(pipeline, attempt, evidence, ports);
   const outcome = attempt.publicationRepair?.outcome;
   if (detail && !refusal && publicationProducerRepairReady(pipeline, attempt, evidence, ports)
-    && !(outcome?.status === "rejected" && outcome.reason.includes("reported it cannot:"))) {
+    && (!(outcome?.status === "rejected" && outcome.reason.includes("reported it cannot:")) || !!metadataRepair)) {
     const error = await startPublicationProducerRepair(pipeline, stage, attempt, detail, ports);
     if (!error) return true;
     if (!pipeline.stateDetail?.includes(error)) {
@@ -6575,7 +6585,7 @@ function stagePublicationRepairText(stage: PipelineStage, attempt: PipelineStage
     `What the publication attempt printed:\n${hookOutputForRepair(repair.detail)}`,
     readOnly
       ? `Change only your declared outputs (${(attemptStage(stage, attempt).outputs ?? []).join(", ")}); leave them uncommitted for the controller. Do not stage, commit or push.`
-      : `Fix the files named by the refusal. Preserve all work through ${shortId(repair.baseSha)} and leave the repair uncommitted for the controller. If the refusal requires changing unpublished commit metadata, report that it needs a fresh attempt.`,
+      : `Fix the files named by the refusal. Preserve all work through ${shortId(repair.baseSha)} and leave the repair uncommitted for the controller. If a privacy refusal requires changing unpublished commit metadata, report that it needs a fresh attempt so the refused metadata can be replaced before publication.`,
     "The original pass stays recorded. Changed content that already passed review returns to its review gate under the lane's existing budget rules.",
     "Never bypass the hook: no --no-verify, skip variable, hook path change or disabled check. This is the only publication repair turn; a second refusal parks with its cause.",
     "If you cannot repair it within your scope, end with the reason in this fenced block. stage_report is closed for the accepted stage:",
@@ -8985,6 +8995,9 @@ async function reconcileRoleMemoryDispatch(
       && (!needsStoppedProof(openReceipt) || confirmedStopped)
       && (current.neverBegan === true || claimedTurn?.nonExecution === true)
       && !claimedTurn?.operationConflict && !claimedTurn?.operationRejected) {
+      // The retry claim is the terminal handoff: until this proof exists the
+      // original launch may still be adopted as a live turn.
+      await retireStageGitGuard(launchId);
       attempt.retiredLaunches = [...(attempt.retiredLaunches ?? []).filter(row => row.launchId !== launchId), {
         launchId: launchId!, conversationId, error: current.error ?? ROLE_MEMORY_CHANGED_MESSAGE, retiredAt: ports.now(),
       }].slice(-RETIRED_LAUNCH_LIMIT);
@@ -11475,7 +11488,6 @@ async function tickRunStage(
     && (spawnReceipt.state === "failed" || spawnReceipt.state === "conflicted")
     ? spawnReceipt.error ?? `stage spawn cannot recover from receipt state ${spawnReceipt.state}`
     : null;
-  if (terminalSpawnFailure !== null) await retireStageGitGuard(spawnReceipt?.launchId);
   const delivery = attempt.roleMemoryDelivery;
   const roleMemoryDelivered = roleMemoryDispatchFailed(spawnReceipt) && delivery
     && spawnReceipt?.state === "failed"
@@ -11485,6 +11497,10 @@ async function tickRunStage(
     && (spawnReceipt.generationMatches === true && attempt.agentPath === delivery.transcript
       || spawnReceipt.successorTranscript != null && attempt.agentPath === spawnReceipt.successorTranscript)
     && (spawnReceipt.retryClaimId ?? null) === delivery.retryClaimId;
+  if (terminalSpawnFailure !== null && !roleMemoryDelivered
+    && !(isUnverifiedDeliverySpawnFailure(terminalSpawnFailure) && attempt.agentPath)) {
+    await retireStageGitGuard(spawnReceipt?.launchId);
+  }
   /* A terminal spawn receipt is durable launch evidence. Runtime liveness can
      lag behind receipt settlement or fail to answer, so it has no authority to
      hide the recorded drain cause behind a later transcript park (#1326). */
@@ -18841,11 +18857,12 @@ async function applyPipelinePatch(
           if (repairRefusal) return { error: repairRefusal, status: 409 };
         }
         const codeRepair = publicationCodeRepairDetail(pipeline, attempt);
-        if (codeRepair) {
+        const metadataRepair = publicationMetadataRepairDetail(pipeline, attempt);
+        if (codeRepair || metadataRepair) {
           if (!publicationProducerRepairReady(pipeline, attempt, decisionProducerEvidence, ports)) {
             return { error: "the producer repair turn may still be running or queued; recent transcript or background work is still held", status: 409 };
           }
-          const error = await startPublicationProducerRepair(pipeline, stage, attempt, codeRepair, ports, actor);
+          const error = await startPublicationProducerRepair(pipeline, stage, attempt, codeRepair ?? metadataRepair!, ports, actor);
           if (error) return { error, status: 409 };
           await persist(); requestPipelineTick();
           return { pipeline };

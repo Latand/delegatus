@@ -89,6 +89,26 @@ test("retry-stage replaces a timed-out repair on an idle resident host without r
   } finally { f.close(); }
 });
 
+test("retry-stage starts a fresh producer after a privacy repair identifies unpublished commit metadata", async () => {
+  const f = await refusedFixture("privacy", true);
+  try {
+    const now = Date.parse(f.h.ports.now()) + 1_000;
+    f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: {
+      text: JSON.stringify({ status: "fail", blocked: true, blockedReason: "This privacy refusal requires replacing unpublished commit metadata in a fresh attempt." }), ts: now,
+    }, lastRecordAt: now });
+    f.h.setConversationActive(false);
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome?.status).toBe("rejected");
+    expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome?.reason).toContain("unpublished commit metadata");
+    const result = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
+    expect(current().cursor!.input).toContain("pre-push: privacy");
+    expect(current().lastPassedCommit).toBe(f.accepted);
+  } finally { f.close(); }
+});
+
 test("a completed type repair followed by another hook refusal automatically starts a fresh producer", async () => {
   const f = await fixture(undefined, producerOnly);
   try {

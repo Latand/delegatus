@@ -213,6 +213,9 @@ stage_owner_check() {
         stage_refuse
       }
       [ "$owner_file" != '${RETIRED_STAGE_OWNER}' ] || stage_binding_refuse 'binding is retired' "$lane"
+      # Hooks installed before retirement was introduced still point their
+      # owner file at /dev/null. Give them the same lane-specific recovery path.
+      [ "$owner_file" != /dev/null ] || stage_binding_refuse 'binding is retired' "$lane"
       if [ -n "$release_owner" ]; then
         owned_gitdir=$(lane_git rev-parse --absolute-git-dir) || stage_tag_refuse 'release worktree repository unavailable'
         [ -z "$stage_release_common" ] || [ "$(pwd -P)" = "$stage_release_cwd" ] || stage_tag_refuse 'release worktree repository changed during publication'
@@ -253,7 +256,7 @@ invocation() {
   [ -n "$started" ] || return 1
   printf '%s-%s\\n' "$PPID" "$started"
 }
-if [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && process=$(invocation) && [ -f "$receipt/intents/$process" ]; then
+if [ "$hook" = reference-transaction ] && process=$(invocation); then
   # The commit or merge invocation whose prepare-commit-msg recorded this
   # intent is now moving a branch, before the ref update and before any kill
   # can skip post-commit or post-merge. Only the commit it is writing, with
@@ -261,7 +264,9 @@ if [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && process=$(
   # aborted (editor, commit-msg, author check) never reaches this point, and
   # a later reset, update-ref or unguarded commit is another process.
   # Each line of the intent is one parent set Git may record for it.
-  intent=$(cat "$receipt/intents/$process") || intent=
+  if [ "\${1:-}" = prepared ] && [ -f "$receipt/intents/$process" ]; then
+    intent=$(cat "$receipt/intents/$process") || intent=
+  else intent=; fi
   if [ -n "$intent" ]; then
     printf '%s\\n' "$input" | while read -r old new ref; do
       case "$ref" in HEAD|refs/heads/*) ;; *) continue ;; esac
@@ -269,12 +274,30 @@ if [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && process=$(
       [ "\${#new}" = 40 ] || continue
       made=$(git show -s --no-show-signature --format='%T %P' "$new" 2>/dev/null) || continue
       printf '%s\\n' "$intent" | grep -qxF "$(printf '%s' "\${made% }" | tr ' ' '-')" || continue
-      if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
-      mkdir -p "$receipt/commits" && : > "$receipt/commits/$new"
-      # One intent proves one commit.
-      rm -f "$receipt/intents/$process"
+      mkdir -p "$receipt/commits"
+      case "\${1:-}" in
+        prepared)
+          if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
+          : > "$receipt/commits/.pending-$process-$new"
+          rm -f "$receipt/intents/$process"
+          ;;
+        committed) [ ! -f "$receipt/commits/.pending-$process-$new" ] || mv "$receipt/commits/.pending-$process-$new" "$receipt/commits/$new" ;;
+        aborted) rm -f "$receipt/commits/.pending-$process-$new" ;;
+      esac
     done
   fi
+fi
+if [ "$hook" = reference-transaction ] && process=$(invocation); then
+  case "\${1:-}" in
+    committed)
+      for pending in "$receipt"/commits/.pending-"$process"-*; do
+        [ -f "$pending" ] || continue
+        made=\${pending##*.pending-"$process"-}
+        mv "$pending" "$receipt/commits/$made"
+      done
+      ;;
+    aborted) rm -f "$receipt"/commits/.pending-"$process"-* ;;
+  esac
 fi
 if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-applypatch ] || [ "$hook" = post-rewrite ] || [ "$hook" = prepare-commit-msg ]; then
   common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
