@@ -11,6 +11,30 @@ export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
 }
 
+// Already installed hooks read this backpointer. Keep it present and make
+// its target incapable of naming an owner. Leave the worktree pointer and
+// commit receipts in place for missing-binding diagnostics and settlement.
+const RETIRED_STAGE_OWNER = "/dev/null";
+
+export async function retireStageGitGuard(launchId: string | null | undefined): Promise<void> {
+  if (!launchId) return;
+  const directory = stageGitReceiptDirectory(launchId);
+  const owner = path.join(directory, "owner");
+  try {
+    if (await fs.readFile(owner, "utf8") === RETIRED_STAGE_OWNER) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // A launch without a receipt directory never prepared a binding.
+    try { await fs.access(directory); }
+    catch (missing) { if ((missing as NodeJS.ErrnoException).code === "ENOENT") return; throw missing; }
+  }
+  const pending = path.join(directory, `owner-retiring-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, RETIRED_STAGE_OWNER, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, owner);
+  } finally { await fs.rm(pending, { force: true }); }
+}
+
 /** Rehost the original attempt without claiming or refreshing its start head.
  * The launch id selects the receipt; a worktree's newest owner alone must
  * never grant an older conversation the successor's binding. */
@@ -24,7 +48,9 @@ export async function restoreStageGitGuard(launchId: string | null | undefined, 
   const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
   if (gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) throw new Error("stage Git rehost cannot read the worktree Git directory");
   const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
-  if (await fs.readFile(path.join(directory, "owner"), "utf8") !== ownerFile
+  const owner = await fs.readFile(path.join(directory, "owner"), "utf8");
+  if (owner === RETIRED_STAGE_OWNER) throw new Error("stage Git rehost binding is retired");
+  if (owner !== ownerFile
     || await fs.readFile(ownerFile, "utf8") !== directory) throw new Error("stage Git rehost was superseded by another attempt");
   return { LLV_STAGE_GIT_RECEIPT: directory, LLV_STAGE_GIT_WORKTREE: worktree };
 }
@@ -96,7 +122,14 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
     await assertActivation();
     const current = await readOwner();
     if (current !== directory && current !== (start.previousOwner ?? null)) throw new Error("stage Git guard was superseded by another attempt");
-    await fs.writeFile(path.join(directory, "owner"), ownerFile, { mode: 0o600 });
+    const binding = path.join(directory, "owner");
+    try { await fs.writeFile(binding, ownerFile, { flag: "wx", mode: 0o600 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const recorded = await fs.readFile(binding, "utf8");
+      if (recorded === RETIRED_STAGE_OWNER) throw new Error("stage Git guard binding is retired");
+      if (recorded !== ownerFile) throw new Error("stage Git guard owner does not match the worktree");
+    }
     await handle.writeFile(directory);
     await handle.close();
     await fs.rename(lock, ownerFile);
@@ -111,6 +144,10 @@ export function stageAttemptGuardScript(): string {
   return `
 stage_owner_check() { :; }
 stage_release_binding_check() { :; }
+stage_binding_refuse() {
+  echo "stage Git guard $1 for lane \${2##*/} (hook $hook). For new work, run or retry the stage. If the stage is awaiting a decision, skip-stage accepts an existing head. Do not set LLV_STAGE_GIT_RECEIPT or LLV_STAGE_GIT_WORKTREE by hand." >&2
+  exit 1
+}
 stage_receipt=\${LLV_STAGE_GIT_RECEIPT:-}
 stage_worktree=\${LLV_STAGE_GIT_WORKTREE:-}
 if [ -z "$stage_receipt" ] || [ -z "$stage_worktree" ]; then
@@ -123,10 +160,10 @@ if [ -z "$stage_receipt" ] || [ -z "$stage_worktree" ]; then
     [ -n "$stage_receipt" ] || missing="LLV_STAGE_GIT_RECEIPT"
     [ -n "$stage_worktree" ] || missing="$missing LLV_STAGE_GIT_WORKTREE"
     case "$diagnostic_receipt" in /*)
-      printf '%s\\n' "hook=$hook missing=$missing" > "$diagnostic_receipt/binding-diagnostics" || exit 1 ;;
+      { printf '%s\\n' "hook=$hook missing=$missing" > "$diagnostic_receipt/binding-diagnostics"; } 2>/dev/null || : ;;
     esac
-    echo "stage Git guard missing binding:$missing (hook $hook)" >&2
-    exit 1
+    diagnostic_lane=$(git rev-parse --show-toplevel 2>/dev/null) || diagnostic_lane=$(pwd -P)
+    stage_binding_refuse "missing binding:$missing" "$diagnostic_lane"
   fi
 fi
 if [ -n "$stage_receipt" ] || [ -n "$stage_worktree" ]; then
@@ -155,6 +192,9 @@ stage_release_mode_check() {
   reason=$(cat "$receipt/release-mode") || stage_tag_refuse 'release binding unavailable'
   [ -z "$reason" ] || stage_tag_refuse "$reason"
 }
+stage_binding_retired() {
+  [ "$(cat "$receipt/owner" 2>/dev/null)" = '${RETIRED_STAGE_OWNER}' ]
+}
 stage_owner_check() {
   # Only lane mutations need the fence. Fetches and unrelated fixture repos
   # retain their repository hooks and ordinary argv/stdin.
@@ -172,6 +212,7 @@ stage_owner_check() {
         [ -z "$release_owner" ] || stage_tag_refuse 'release worktree ownership proof unavailable'
         stage_refuse
       }
+      [ "$owner_file" != '${RETIRED_STAGE_OWNER}' ] || stage_binding_refuse 'binding is retired' "$lane"
       if [ -n "$release_owner" ]; then
         owned_gitdir=$(lane_git rev-parse --absolute-git-dir) || stage_tag_refuse 'release worktree repository unavailable'
         [ -z "$stage_release_common" ] || [ "$(pwd -P)" = "$stage_release_cwd" ] || stage_tag_refuse 'release worktree repository changed during publication'
@@ -228,6 +269,7 @@ if [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && process=$(
       [ "\${#new}" = 40 ] || continue
       made=$(git show -s --no-show-signature --format='%T %P' "$new" 2>/dev/null) || continue
       printf '%s\\n' "$intent" | grep -qxF "$(printf '%s' "\${made% }" | tr ' ' '-')" || continue
+      if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
       mkdir -p "$receipt/commits" && : > "$receipt/commits/$new"
       # One intent proves one commit.
       rm -f "$receipt/intents/$process"
@@ -246,10 +288,11 @@ if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-app
       case "$producer/" in "$scratch/"*) owned=true ;; esac
     fi
     if [ "$owned" = true ] && [ "$hook" = prepare-commit-msg ]; then
+      if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
       # Commit and merge run this before the commit object and the ref update
       # exist, --no-verify included, and the same process later runs the
       # reference-transaction hook above. Record the tree and parents it is
-      # about to commit under that process. Never refuse the commit here.
+      # about to commit under that process.
       index=\${GIT_INDEX_FILE:-$(git rev-parse --git-path index)}
       if process=$(invocation) && mkdir -p "$receipt/intents" && copy=$(mktemp "$receipt/intents/.index-XXXXXX"); then
         if cp "$index" "$copy" && tree=$(GIT_INDEX_FILE=$copy git write-tree 2>/dev/null); then
@@ -272,7 +315,7 @@ if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-app
         fi
         rm -f "$copy"
       fi
-    elif [ "$owned" = true ]; then
+    elif [ "$owned" = true ] && ! stage_binding_retired; then
       mkdir -p "$receipt/commits"
       if [ "$hook" = post-rewrite ]; then
         printf '%s\\n' "$input" | while read -r old made rest; do
