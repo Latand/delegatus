@@ -1742,11 +1742,12 @@ export class TelegramBotService {
     const refusal = postRefusal(chat);
     if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
     if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
-    /* Documents have no legacy receipts, so they claim only in their own
-       namespace, beside the `text:` and `media:` ones. */
     const callerKey = `document:${input.conversationId ?? "unidentified"}`;
     const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
-    const claim = store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now());
+    const retired = store.retiredDocumentReceipt(input.conversationId, clientRequestId, chat.chatId);
+    if (retired === "uncertain") throw new TelegramBotError("send_uncertain",
+      "An earlier approval under this clientRequestId may already have delivered the document. Check the original destination and keep the same clientRequestId to avoid a duplicate.");
+    const claim = retired ? { claimed: false as const, row: retired } : store.claimSend(callerKey, clientRequestId, chat.chatId, this.deps.now());
     if (!claim.claimed) {
       if (claim.row.state === "sent") {
         const current = store.chat(claim.row.chatId);

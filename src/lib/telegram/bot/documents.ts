@@ -574,18 +574,27 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
       const matches: { comment?: LocatedMatch; member?: LocatedMatch; embedded?: LocatedMatch } = {};
-      // Check path components on their own for line-anchored matches before quoting a name.
-      const safeComponents = (name: string) => name.split(/[\\/]/).every(part => part === name || !documentSecret(part));
+      // The decoded path can contain a header anchored at the start of a component.
+      const memberNameMatch = (name: string) => {
+        const whole = documentSecret(name);
+        if (whole) return whole;
+        for (const part of name.split(/[\\/]/)) {
+          if (part === name) break;
+          const match = documentSecret(part);
+          if (match) return match;
+        }
+        return null;
+      };
       const { names, hasArchiveComment } = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, isPackage) => {
         if (matches.member) return;
-        const nameHit = documentSecret(name);
+        const nameHit = memberNameMatch(name);
         if (nameHit) {
           matches.member = { ...nameHit, location: "Office package member name" };
           return;
         }
         const contentHit = documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
         if (!contentHit) return;
-        const located = { ...contentHit, location: safeComponents(name) ? `Office package member ${name}` : "Office package member contents" };
+        const located = { ...contentHit, location: `Office package member ${name}` };
         // Stored members can also match in their containing ZIP's raw bytes.
         // Keep a container match in case none of its inspected parts matches.
         if (isPackage) matches.embedded ??= located;
@@ -593,7 +602,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
       }, (kind, name, comment) => {
         const commentHit = documentBytesSecret(comment);
         if (!commentHit || matches.comment) return;
-        const location = name && !documentSecret(name) && safeComponents(name)
+        const location = name && !memberNameMatch(name)
           ? `Office ZIP ${kind} comment in ${name}` : `Office ZIP ${kind} comment`;
         matches.comment = { ...commentHit, location };
       });

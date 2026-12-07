@@ -133,6 +133,67 @@ function openpyxlRecalcParts(text?: string): Record<string, string> {
   return parts;
 }
 
+test.each(["confirmed", "receipt missing", "destination changed"] as const)("direct Viewer retry of a retired document approval (%s) never uploads again", async scenario => {
+  const store = bot["store"]();
+  const conversationId = "conversation_office";
+  const clientRequestId = `retired-recalc-${scenario.replaceAll(" ", "-")}`;
+  const approvalId = `approval-${clientRequestId}`;
+  const originalCaller = `document:${conversationId}`;
+  const approvedCaller = `confirmed-document:${conversationId}`;
+  const approvedKey = `file-confirmation:${approvalId}`;
+  const destination = scenario === "destination changed" ? publicChat : chat;
+  const chatId = String(destination.id);
+  const approvedAt = new Date("2026-10-29T12:00:00Z");
+  const messageId = 70;
+  const parts = openpyxlRecalcParts();
+  parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"]!.replace("</row>", '<c r="B1"><f>3+4</f><v/></c></row>');
+  const filename = `${clientRequestId}.xlsx`;
+  const bytes = officeZip(parts);
+  const attachment = file(filename, bytes);
+  const options = { conversationId, clientRequestId, chat: chatId, topicId: null, replyToMessageId: null,
+    format: "plain", silent: false, document: { path: attachment, filename, caption: null } };
+  const record = {
+    id: approvalId, digest: "a".repeat(64), kind: "document", chatId, chatTitle: destination.title, topicId: null, options,
+    files: [{ path: attachment, resolvedPath: attachment, filename, sha256: "b".repeat(64), bytes: bytes.length }],
+    reasons: [{ code: "document_secret", reason: "The workbook has computed text", secretClass: "computed_text", line: 1 }],
+    createdAt: approvedAt.toISOString(), expiresAt: new Date(approvedAt.getTime() + 600_000).toISOString(),
+    decidedAt: approvedAt.toISOString(), decidedBy: "owner", state: "sent", messageIds: [messageId],
+  };
+  store.postingState(db => db.exec("CREATE TABLE file_send_confirmations (id TEXT PRIMARY KEY, value_json TEXT NOT NULL)"));
+  try {
+    store.postingState(db => db.query("INSERT INTO file_send_confirmations (id, value_json) VALUES (?, ?)").run(approvalId, JSON.stringify(record)));
+    store.claimSend(originalCaller, clientRequestId, chatId, approvedAt);
+    store.failSend(originalCaller, clientRequestId, "document_secret", []);
+    if (scenario !== "receipt missing") {
+      store.claimSend(approvedCaller, approvedKey, chatId, approvedAt);
+      store.completeSend({ callerKey: approvedCaller, clientRequestId: approvedKey, chatId, conversationId, now: approvedAt,
+        sent: [{ messageId, date: approvedAt.getTime() / 1000, text: null, replyToMessageId: null, topicId: null, kind: "document", filename }] });
+    }
+    const original = store.sendRow(originalCaller, clientRequestId);
+    expect(original).toMatchObject({ state: "failed", errorCode: "document_secret", messageIds: [] });
+    const before = transport.calls.length;
+    const response = await fetch(`http://127.0.0.1:${viewer.port}/api/telegram/bot/agent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: process.env[VIEWER_SPAWN_CAPABILITY_ENV]! },
+      body: JSON.stringify({ op: "send_document", chat: "reports", clientRequestId, document: { path: attachment } }),
+    });
+    const answer = await response.json();
+    if (scenario === "confirmed") {
+      expect(response.status).toBe(200);
+      expect(answer).toMatchObject({ chatId, messageIds: [messageId], sentAt: approvedAt.toISOString(), alreadySent: true, attributedTo: { conversationId } });
+    } else {
+      expect(response.status).toBe(409);
+      expect(answer).toMatchObject({ code: "send_uncertain", retryable: false });
+      expect(answer).not.toHaveProperty("chatId");
+      expect(answer).not.toHaveProperty("messageIds");
+    }
+    expect(store.sendRow(originalCaller, clientRequestId)).toEqual(original);
+    expect(transport.calls).toHaveLength(before);
+  } finally {
+    store.postingState(db => db.exec("DROP TABLE file_send_confirmations"));
+  }
+});
+
 test("openpyxl's default recalculation flag allows one byte-identical upload of literal cells", async () => {
   const parts = openpyxlRecalcParts();
   parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"]!.replace("</row>", '<c r="B1"><v>12</v></c></row>');
@@ -508,18 +569,19 @@ test.each([false, true])("a worksheet credential identifies its Office part with
   }
 });
 
-test("an Office refusal leaves credential-shaped components out of the reported member path", async () => {
+test("a credential in an Office member name alone refuses both standalone and embedded packages", async () => {
   const member = ["Cookie", ": ", "session", "=", "fixture".repeat(2), ".xml"].join("");
-  const token = ["gh", "p_", "Ab9".repeat(12)].join("");
-  const parts = { ...officeParts("xlsx"), [`xl/worksheets/${member}`]: `<note>${token}</note>` };
+  const workbook = officeZip({ ...officeParts("xlsx"), [`xl/worksheets/${member}`]: "<note>Neutral text</note>" });
+  const embedded = officeZip({ ...officeParts("docx"), "word/embeddings/Sheet.xlsx": workbook }, true);
   const before = transport.callsOf("sendDocument").length;
-  const answer = await send(file("member-location.xlsx", officeZip(parts)));
-  expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
-    secretClass: "api_token", location: "Office package member contents",
-  } });
-  expect(JSON.stringify(answer)).not.toContain(member);
-  expect(JSON.stringify(answer)).not.toContain(token);
-  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+  for (const [name, bytes] of [["member-location.xlsx", workbook], ["member-location.docx", embedded]] as const) {
+    const answer = await send(file(name, bytes));
+    expect(answer).toMatchObject({ ok: false, code: "document_secret", retryable: false, details: {
+      secretClass: "cookie_header", line: 1, location: "Office package member name",
+    } });
+    expect(JSON.stringify(answer)).not.toContain(member);
+    expect(transport.callsOf("sendDocument")).toHaveLength(before);
+  }
 });
 
 const commentedWorksheet = "xl/worksheets/sheet1.xml";
