@@ -16,6 +16,7 @@ import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdent
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
+import { redactMonitorText } from "../src/lib/monitor/redact";
 import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
 import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
 
@@ -204,7 +205,7 @@ function reportNetworkRetry(detail: string): void {
   reportAdapterPhase(adapterAction, `network unavailable - retrying - ${safeDetail}`.slice(0, 160));
 }
 
-async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?: number } = {}): Promise<{ code: number; stdout: string; stderr: string }> {
+async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?: number } = {}): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   const command = options.timeoutMs === undefined
     ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...argv]
     : ["/usr/bin/setsid", "--wait", "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...argv];
@@ -240,7 +241,7 @@ async function commandResult(argv: string[], options: { cwd?: string; timeoutMs?
   /* A child the bound killed prints nothing about why; name the bound, which
      is also what lets a network step's retry recognize it. */
   const bound = timedOut ? `${argv.slice(0, 4).join(" ")} timed out after ${Math.round(options.timeoutMs! / 1_000)}s` : "";
-  return { code, stdout: stdout.trim(), stderr: [bound, stderr.trim()].filter(Boolean).join("\n") };
+  return { code, stdout: stdout.trim(), stderr: [bound, stderr.trim()].filter(Boolean).join("\n"), timedOut };
 }
 
 async function command(argv: string[], options: { cwd?: string; timeoutMs?: number } = {}): Promise<string> {
@@ -1107,20 +1108,64 @@ export function candidateRehearsalVerdict(
   return performance.ok ? { ok: true } : { ok: false, detail: candidatePerformanceDetail(performance) };
 }
 
-async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): Promise<NonNullable<ViewerHealthEvidence["provisioning"]>> {
-  const { code, stdout } = await commandResult(["docker", "run", "--rm", "--network", "none",
+const PROVISIONING_TIMEOUT_MS = 100_000;
+const PROVISIONING_OUTPUT_LINES = 3;
+const PROVISIONING_OUTPUT_CHARS = 120;
+
+type ProvisioningRehearsal =
+  | { ok: true; workerEntry: string; runtime: string; readyFrame: true }
+  | { ok: false; detail: string };
+
+function provisioningExcerpt(text: string): string {
+  const withoutUrls = text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'\\]+/gi, "[redacted-url]");
+  return probeExcerpt(redactMonitorText(withoutUrls), PROVISIONING_OUTPUT_CHARS);
+}
+
+function provisioningFailure(reason: string): Extract<ProvisioningRehearsal, { ok: false }> {
+  return { ok: false, detail: `candidate provisioning rehearsal: ${reason}` };
+}
+
+function provisioningOutputTail(output: string): string {
+  return output.split("\n").filter(line => line.trim()).slice(-PROVISIONING_OUTPUT_LINES)
+    .map(provisioningExcerpt).join(" | ") || "(empty)";
+}
+
+function provisioningMismatch(field: string, expected: string, actual: unknown): Extract<ProvisioningRehearsal, { ok: false }> {
+  let observed: string;
+  if (typeof actual === "string") observed = provisioningExcerpt(JSON.stringify(actual));
+  else if (actual !== null && typeof actual === "object") observed = Array.isArray(actual) ? "array" : "object";
+  else observed = String(actual);
+  return provisioningFailure(`${field} expected ${expected}, got ${observed}`);
+}
+
+async function rehearseCandidateProvisioning(candidate: ViewerReleaseIdentity): Promise<ProvisioningRehearsal> {
+  const { code, stdout, stderr, timedOut } = await commandResult(["docker", "run", "--rm", "--network", "none",
     "--entrypoint", "/usr/local/bin/bun-container", candidate.image, "--no-env-file", "scripts/verify-provisioning-release.mjs"],
-  { timeoutMs: 100_000 });
-  if (code !== 0) return { ok: false };
+  { timeoutMs: PROVISIONING_TIMEOUT_MS });
+  const output = () => `stdout: ${provisioningOutputTail(stdout)} | stderr: ${provisioningOutputTail(stderr)}`;
+  if (code !== 0) {
+    const reason = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s` : `exited with code ${code}`;
+    return provisioningFailure(`${reason} | ${output()}`);
+  }
   const prefix = "provisioning-release ";
   const line = stdout.split("\n").findLast(line => line.startsWith(prefix));
-  if (!line) return { ok: false };
+  if (!line) return provisioningFailure(`missing the provisioning-release report line | ${output()}`);
+  let report: Record<string, unknown> | null;
   try {
-    const { workerEntry, runtime, readyFrame, graph } = JSON.parse(line.slice(prefix.length));
-    if (workerEntry !== ".next/server/provision-toolchain-worker.js" || runtime !== "bun-container"
-      || readyFrame !== true || typeof graph !== "string" || !/^[a-f0-9]{64}$/.test(graph)) return { ok: false };
-    return { ok: true, workerEntry, runtime, readyFrame };
-  } catch { return { ok: false }; }
+    report = JSON.parse(line.slice(prefix.length));
+  } catch (error) {
+    return provisioningFailure(`invalid provisioning-release report JSON: ${provisioningExcerpt(String(error))}`);
+  }
+  if (report === null) return provisioningFailure("invalid provisioning-release report: got null");
+  const { workerEntry, runtime, readyFrame, graph } = report;
+  const expectedEntry = ".next/server/provision-toolchain-worker.js";
+  const expectedRuntime = "bun-container";
+  if (workerEntry !== expectedEntry) return provisioningMismatch("workerEntry", JSON.stringify(expectedEntry), workerEntry);
+  if (runtime !== expectedRuntime) return provisioningMismatch("runtime", JSON.stringify(expectedRuntime), runtime);
+  if (readyFrame !== true) return provisioningMismatch("readyFrame", "true", readyFrame);
+  if (typeof graph !== "string" || !/^[a-f0-9]{64}$/.test(graph))
+    return provisioningMismatch("graph", "64 lowercase hexadecimal characters", graph);
+  return { ok: true, workerEntry, runtime, readyFrame };
 }
 
 async function verifyArtifactCandidate(
@@ -1230,10 +1275,11 @@ async function verify(
   if (promoted) return { ...viewer, mcpRuntime };
   const runtimeHost = await rehearseCandidateRuntimeHost(candidate, options.reportPhase);
   if (runtimeHost.ok) options.reportPhase?.("rehearsing candidate pipeline provisioning");
-  const provisioning = runtimeHost.ok ? await rehearseCandidateProvisioning(candidate).catch(() => ({ ok: false })) : null;
+  const provisioning = runtimeHost.ok ? await rehearseCandidateProvisioning(candidate).catch((error: unknown) =>
+    provisioningFailure(`could not run: ${provisioningExcerpt(error instanceof Error ? error.message : String(error))}`)) : null;
   if (provisioning?.ok === false) {
-    const detail = "candidate provisioning rehearsal did not verify a cold dependency receipt";
-    return { ...viewer, mcpRuntime, runtimeHost, provisioning, ok: false, detail, localChecks: { readiness: { ok: false, detail } } };
+    const { detail } = provisioning;
+    return { ...viewer, mcpRuntime, runtimeHost, provisioning: { ok: false }, ok: false, detail, localChecks: { readiness: { ok: false, detail } } };
   }
   if (runtimeHost.ok && candidate.artifactEvidence === true) {
     return { ...viewer, mcpRuntime, runtimeHost, ...(provisioning ? { provisioning } : {}),
