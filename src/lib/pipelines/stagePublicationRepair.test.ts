@@ -73,6 +73,158 @@ test("publication repair can rewrite its own refused metadata without restoring 
   } finally { h.cleanup(); }
 });
 
+const interruptedHook = "#!/bin/sh\necho 'pre-push: touched tests: failed (143)' >&2\nexit 143\n";
+
+test.each(["no changes", "unrelated commit", "reviewed file edit", "unrelated untracked edit", "declined with edits", "unowned same-tree commit"] as const)(
+  "an interrupted publication keeps custody of the reviewed tree (%s)", async shape => {
+    const h = fixture();
+    try {
+      reviewedFixture(h);
+      const reviewedTree = h.git("rev-parse", "HEAD^{tree}");
+      fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+      await h.tick();
+      expect(h.requests.map(request => request.conversationId)).toEqual(["conversation_producer"]);
+      expect(h.current().delivery!.operation!.result).toMatchObject({
+        ok: false, failure: { outputTail: expect.stringContaining("pre-push: touched tests: failed (143)") },
+      });
+      if (shape === "reviewed file edit" || shape === "declined with edits") {
+        fs.writeFileSync(path.join(h.repo, "src/work.ts"), "export const work = 2;\n");
+      } else if (shape === "unowned same-tree commit") {
+        h.git("commit", "-qm", "another writer", "--allow-empty");
+        expect(h.git("rev-parse", "HEAD^{tree}")).toBe(reviewedTree);
+      } else if (shape !== "no changes") {
+        fs.writeFileSync(path.join(h.repo, "guardian.txt"), "unrelated gate change\n");
+        if (shape === "unrelated commit") {
+          h.git("add", "guardian.txt"); h.git("commit", "-qm", "change gate infrastructure");
+          expect(h.git("rev-parse", "HEAD^{tree}")).not.toBe(reviewedTree);
+        }
+      }
+      const checkout = [h.git("rev-parse", "HEAD"), h.git("write-tree"), h.git("status", "--porcelain")];
+      h.endTurn(shape === "declined with edits"
+        ? '```json\n{"status":"fail","blocked":true,"blockedReason":"environment still unavailable"}\n```' : undefined);
+      fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      if (shape === "no changes") {
+        await h.tick();
+        expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: h.accepted, publishedCommit: h.accepted });
+        expect(h.git("rev-parse", "HEAD^{tree}")).toBe(reviewedTree);
+        expect(h.pushes()).toBe(2);
+      } else {
+        await settlePendingStageGit(h.ports);
+        const parked = h.current();
+        expect([parked.state, parked.lastPassedCommit, parked.publishedCommit]).toEqual(["needs_decision", h.accepted, null]);
+        expect(parked.stateDetail?.toLowerCase()).toContain("preserve the checkout");
+        expect(parked.delivery!.operation!.state).toBe("settled");
+        expect(parked.runs[1]!.attempts[0]!.reviewHeadSha).toBe(h.accepted);
+        expect([h.git("rev-parse", "HEAD"), h.git("write-tree"), h.git("status", "--porcelain")]).toEqual(checkout);
+        expect(h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`)).toBe("");
+        expect(h.pushes()).toBe(1);
+      }
+      expect(h.requests).toHaveLength(1);
+    } finally { h.cleanup(); }
+  },
+);
+
+test.each(["unchanged", "changed", "stale acceptance"] as const)("a new controller revalidates a saved environmental repair checkpoint (%s)", async shape => {
+  const h = fixture();
+  try {
+    reviewedFixture(h);
+    fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+    await h.tick();
+    if (shape === "changed") {
+      fs.writeFileSync(path.join(h.repo, "src/work.ts"), "export const work = 2;\n");
+      h.git("add", "src/work.ts"); h.git("commit", "-qm", "change reviewed content");
+    }
+    const saved = h.current();
+    const repair = saved.runs[1]!.attempts[0]!.publicationRepair!;
+    repair.committedSha = h.git("rev-parse", "HEAD");
+    repair.settledAt = h.ports.now();
+    repair.outcome = { status: "accepted" };
+    // Replay the legacy record after the refused operation was replaced.
+    delete repair.preserveTree;
+    delete saved.delivery!.operation;
+    if (shape === "stale acceptance") saved.lastPassedCommit = h.base;
+    savePipelines([saved]);
+    fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    const reopen = () => spawnSync(process.execPath, ["-e", `
+      const { defaultPipelinePorts, settlePendingStageGit } = await import("./src/lib/pipelines/engine");
+      await settlePendingStageGit({ ...defaultPipelinePorts(), now: () => "2026-10-11T04:04:00.000Z", scheduleTick: () => {} });
+      await (await import("./src/lib/links/taskPageWorker")).shutdownTaskPageWorker();
+    `], { env: process.env, cwd: process.cwd(), encoding: "utf8", timeout: 20_000 });
+    let operationId: string | undefined;
+    for (let i = 0; i < 2; i++) {
+      const child = reopen();
+      expect(child.status, child.stderr).toBe(0);
+      const lane = h.current();
+      expect(lane.lastPassedCommit).toBe(shape === "stale acceptance" ? h.base : h.accepted);
+      if (shape === "unchanged") {
+        expect(lane.delivery!.operation).toMatchObject({ state: "pending", sha: h.accepted });
+        operationId ??= lane.delivery!.operation!.id;
+        expect(lane.delivery!.operation!.id).toBe(operationId);
+      } else {
+        expect(lane.stateDetail).toContain(shape === "changed" ? "did not preserve the accepted tree" : "accepted publication head changed");
+        expect(lane.delivery!.operation).toBeUndefined();
+      }
+      expect(lane.runs[1]!.attempts[0]!.reviewHeadSha).toBe(h.accepted);
+      expect(h.git("rev-parse", "HEAD")).toBe(repair.committedSha);
+      expect(h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`)).toBe("");
+      expect(h.pushes()).toBe(1);
+    }
+  } finally { h.cleanup(); }
+}, 50_000);
+
+test.each(["producer", "delivery"] as const)("a publication repair continuation loses custody when its %s changes", async owner => {
+  const h = fixture();
+  try {
+    reviewedFixture(h);
+    fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+    await h.tick();
+    const allowed = h.requests[0]!.continuationAllowed!;
+    expect(await allowed()).toBe(true);
+    const lane = h.current();
+    if (owner === "producer") {
+      lane.runs[0]!.attempts[0]!.conversationId = "conversation_replacement";
+    } else {
+      lane.delivery!.epoch++;
+      delete lane.delivery!.operation;
+    }
+    savePipelines([lane]);
+    expect(await allowed()).toBe(false);
+    expect(h.current().lastPassedCommit).toBe(h.accepted);
+    expect(h.pushes()).toBe(1);
+  } finally { h.cleanup(); }
+});
+
+test("a delivery owner that changes during environmental repair settlement fences the retry", async () => {
+  const h = fixture();
+  try {
+    reviewedFixture(h);
+    fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+    await h.tick();
+    h.endTurn();
+    const execute = h.ports.exec;
+    let changed = false;
+    h.ports.exec = async (...args) => {
+      const result = await execute(...args);
+      if (!changed && args[0] === "git" && args[1][0] === "status" && args[1].includes("--porcelain")) {
+        changed = true;
+        const lane = h.current();
+        Object.assign(lane.delivery!, { epoch: 2, ownerId: "successor", active: false, disposition: "comparison", publish: "disabled" });
+        delete lane.delivery!.operation;
+        savePipelines([lane]);
+      }
+      return result;
+    };
+    await settlePendingStageGit(h.ports);
+    expect(changed).toBe(true);
+    const lane = h.current();
+    expect(lane.delivery).toMatchObject({ epoch: 2, ownerId: "successor" });
+    expect(lane.delivery!.operation).toBeUndefined();
+    expect(lane.lastPassedCommit).toBe(h.accepted);
+    expect(lane.runs[1]!.attempts[0]!.publicationRepair!.committedSha).toBeUndefined();
+    expect(h.pushes()).toBe(1);
+  } finally { h.cleanup(); }
+});
+
 test.each([false, true])("a repaired reviewed tree returns to its exact-head gate and retains its budget activation (%s)", async (budgetRecheck) => {
   const h = fixture();
   try {
