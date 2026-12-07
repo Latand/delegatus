@@ -220,9 +220,17 @@ test("unqualified termination still retires its captured host row", async () => 
 test("parked refusal cleanup preserves a successor launch staged after original-row retirement", async () => {
   const conversationId = "conversation-resume-successor";
   const key = { engine: "codex" as const, sessionId: "session-resumed" };
-  const original = { launchId: "original-launch", transport: "structured", conversationId, key,
+  type Receipt = {
+    launchId: string;
+    transport: "structured";
+    conversationId: string;
+    key: typeof key;
+    state: "starting" | "failed";
+    error: string | null;
+  };
+  const original: Receipt = { launchId: "original-launch", transport: "structured", conversationId, key,
     state: "starting", error: null };
-  const successor = { launchId: "successor-launch", transport: "structured", conversationId, key,
+  const successor: Receipt = { launchId: "successor-launch", transport: "structured", conversationId, key,
     state: "starting", error: null };
   const snapshot = {
     receipts: { "original-launch": original, "successor-launch": successor },

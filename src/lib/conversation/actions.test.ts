@@ -372,7 +372,7 @@ test("provider recovery refuses when the action admission sees a replacement gen
     resumeConversation: async () => { throw new Error("unexpected resume"); },
   });
   expect(result).toMatchObject({ status: 409, body: { ok: false, outcome: "failed",
-    code: "provider_recovery_admission_refused", error: "provider recovery launch changed before command admission" } });
+    code: "provider_recovery_admission_refused", error: "provider recovery launch changed before action admission" } });
   expect(controls).toEqual([]);
 });
 

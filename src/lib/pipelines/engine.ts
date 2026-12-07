@@ -13826,9 +13826,11 @@ function parkedProviderAdmissionGuard(pipeline: Pipeline, attempt: PipelineStage
       || currentAttempt(pipeline, target.stageId) !== attempt || pipeline.stateDetail !== attempt.error) return false;
     const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined,
       attemptEvidenceFloor(attempt), undefined, providerWait.turnTs);
+    if (await ports.conversationAgentActive(conversationId) === true) return false;
     return ports.sourcePathAllowed(agentPath) && ports.conversationRegistered?.(conversationId) !== false
       && ports.conversationDeliveryOutstanding?.(conversationId) === false && !recordedHostHeld(conversationId)
-      && await ports.conversationAgentActive(conversationId) !== true
+      && pipeline.cursor?.stageId === target.stageId && pipeline.cursor.state === "running"
+      && currentAttempt(pipeline, target.stageId) === attempt && pipeline.stateDetail === attempt.error
       && stageTurnEvidenceCurrent(latest) === true
       && !(latest?.requestedCutOpen === false && latest.terminalProviderMessage?.ts === providerWait.turnTs)
       && providerRecoveryTurnMatches(attempt, latest, unixMs(ports.now()));

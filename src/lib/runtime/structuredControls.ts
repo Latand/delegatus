@@ -668,27 +668,30 @@ export async function dispatchStructuredControl(
               conversationId: conversation.id,
               turnId: checkpointControlFacts(entry?.structuredHost).turnId,
             };
+    dependencies.authorizeReconfigure?.();
+    assertSwitchCurrent?.();
     if (request.providerRecovery) {
       if (request.admissionGuard && !(await request.admissionGuard())) {
         return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
-          error: "provider recovery turn or delivery proof changed before command admission" } };
+          error: "provider recovery turn or delivery proof changed before command dispatch" } };
       }
+      // The caller's proof can yield while registry ownership changes.
       const latest = registry.readOnlySnapshot();
       const latestConversation = latest.conversations[conversation.id];
       const latestGeneration = latestConversation?.generations.at(-1);
-      if (!latestGeneration || !entryForProviderLaunch(latest.entries, conversation.engine, latestGeneration.id,
+      if (latestGeneration?.id !== generation.id || !entryForProviderLaunch(latest.entries, conversation.engine, generation.id,
         request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath)) {
         return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
           error: "provider recovery launch changed before command dispatch" } };
       }
-    }
-    dependencies.authorizeReconfigure?.();
-    assertSwitchCurrent?.();
-    // All reads and preflight work above can yield. Recheck the complete
-    // provider-cut authority at the command sink, after those awaits.
-    if (request.providerRecovery && request.admissionGuard && !(await request.admissionGuard())) {
-      return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
-        error: "provider recovery turn or delivery proof changed before command dispatch" } };
+      if (request.admissionGuard) {
+        const latestEntry = latest.entries[sessionKeyId(sessionKey)];
+        if (!latestEntry || latestEntry.claimOwner !== entry?.claimOwner || latestEntry.claimEpoch !== entry?.claimEpoch
+          || latestEntry.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch) {
+          return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+            error: "provider recovery writer changed before command dispatch" } };
+        }
+      }
     }
     const result = await client.command(command);
     if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")

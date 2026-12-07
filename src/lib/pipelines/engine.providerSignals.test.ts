@@ -105,7 +105,7 @@ async function parkedRefusalFixture(legacyUnconfirmed = false) {
   return { f, lane, stageId, attempt, turnTs, condition, detail, at, refusal, message };
 }
 
-test.each(["idle", "active", "changed owner", "changed launch", "queued", "unverified", "newer output", "undated output and replay",
+test.each(["idle", "active", "changed owner", "changed launch", "queued", "delivery during admission", "unverified", "newer output", "undated output and replay",
   "same timestamp output and replay", "ambiguous refusal", "unconfirmed stop", "legacy unconfirmed stop", "proven no effect"] as const)(
   "a retained terminal provider refusal retires only its verified idle host (%s)", async state => {
     const { f, lane, stageId, attempt, turnTs, condition, detail, at, refusal, message } = await parkedRefusalFixture(state === "legacy unconfirmed stop");
@@ -152,6 +152,25 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "unver
       expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true,
         expectedSessionId: attempt.sessionId, operationId: expect.stringMatching(/^pipeline-idle-stop-/),
         providerRecovery: { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs, launchId: attempt.launchId } });
+      if (state === "delivery during admission") {
+        const readActivity = f.h.ports.conversationAgentActive;
+        let activityReads = 0;
+        f.h.ports.conversationAgentActive = async () => {
+          const read = ++activityReads;
+          await Promise.resolve();
+          if (read === 2) queued = true;
+          return false;
+        };
+        try {
+          const admitted = await options!.admissionGuard!();
+          expect(activityReads).toBe(2);
+          expect(admitted).toBe(false);
+          return { outcome: "deferred", detail: "provider recovery turn or delivery proof changed before command dispatch" };
+        } finally {
+          f.h.ports.conversationAgentActive = readActivity;
+          queued = false;
+        }
+      }
       const owner = providerRecoveryAttempt([saved], options!.providerRecovery!, { engine: "codex",
         launchId: state === "changed launch" ? "replacement-launch" : attempt.launchId!,
         conversationId: attempt.conversationId!, agentPath: attempt.agentPath, sessionId: state === "changed owner" ? "replacement" : attempt.sessionId! });
@@ -195,7 +214,8 @@ test.each(["idle", "active", "changed owner", "changed launch", "queued", "unver
         "undated output and replay": "native agent output followed the recorded provider refusal",
         "same timestamp output and replay": "native agent output followed the recorded provider refusal",
         "ambiguous refusal": "terminal provider refusal could not be verified",
-        queued: "recorded host has queued delivery or recorded work", unverified: "terminal provider refusal could not be verified" }[state];
+        queued: "recorded host has queued delivery or recorded work", unverified: "terminal provider refusal could not be verified",
+        "delivery during admission": "provider recovery turn or delivery proof changed before command dispatch" }[state];
       expect(pipelineStageRead(saved, stageId, attempt.n).attempt?.providerWait?.hostRetirementBlockedBy).toBe(reason);
     }
     if (state === "active" || state === "proven no effect") {

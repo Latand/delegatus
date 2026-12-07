@@ -71,6 +71,7 @@ function structuredConversation(
     /** Open requests the host recorded no tool use for. */
     unboundAttention?: string[];
     pipeline?: boolean;
+    recordLaunch?: boolean;
   } = {},
 ): { registry: AgentRegistry; path: string; conversationId: string } {
   const engine = options.engine ?? "codex";
@@ -116,6 +117,7 @@ function structuredConversation(
     claimEpoch: 1,
     claimOwner: "structured-host:test",
     pendingAction: null,
+    ...(options.recordLaunch ? { structuredHostOperationId: begun.receipt.launchId } : {}),
   });
   if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
   return { registry, path: pathname, conversationId: begun.receipt.conversationId };
@@ -1669,29 +1671,29 @@ test("structured reconfigure captures an exact ultrafast rollback profile before
 });
 
 test("provider recovery authority reaches the structured kill command", async () => {
-  const fixture = structuredConversation();
+  const fixture = structuredConversation({ recordLaunch: true });
   const original = fixture.registry.readOnlySnapshot();
   const conversation = original.conversations[fixture.conversationId]!;
   const generation = conversation.generations.at(-1)!;
   const entry = original.entries[`codex:${generation.id}`]!;
   const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null,
     launchId: entry.structuredHostOperationId!, sessionId: generation.id, transcriptPath: generation.path };
-  const onlyIfIdle = { revision: 1, writerClaim: "fixture:1" };
+  const onlyIfIdle = { revision: 1, writerClaim: "structured-host:test:1" };
   const commands: unknown[] = [];
   const client = { command: async (command: unknown) => {
     commands.push(command);
     return { operationId: "provider-retire", receipt: { operationId: "provider-retire", status: "queued" }, replayed: false };
   } } as unknown as RuntimeHostClient;
   const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
-    action: "kill", onlyIfIdle, providerRecovery }, {
+    action: "kill", onlyIfIdle, providerRecovery, admissionGuard: async () => true }, {
     registry: fixture.registry, client, operationId: () => "provider-retire", enabled: () => true, kick: () => {},
   });
   expect(result?.status).toBe(202);
   expect(commands).toEqual([expect.objectContaining({ kind: "kill", onlyIfIdle, providerRecovery })]);
 });
 
-test("provider recovery rechecks its launch after the final caller proof and before command dispatch", async () => {
-  const fixture = structuredConversation();
+test.each(["launch", "writer"] as const)("provider recovery refuses a changed %s during the final caller proof", async changedAuthority => {
+  const fixture = structuredConversation({ recordLaunch: true });
   const snapshot = fixture.registry.readOnlySnapshot();
   const conversation = snapshot.conversations[fixture.conversationId]!;
   const original = conversation.generations.at(-1)!;
@@ -1705,31 +1707,35 @@ test("provider recovery rechecks its launch after the final caller proof and bef
   } } as unknown as RuntimeHostClient;
   let admissionReads = 0;
   const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
-    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery,
+    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "structured-host:test:1" }, providerRecovery,
     admissionGuard: async () => {
       admissionReads++;
-      if (admissionReads > 1) return false;
-      const changed = structuredClone(fixture.registry.readOnlySnapshot());
-      const latest = changed.conversations[fixture.conversationId]!;
-      const replacement = { ...latest.generations.at(-1)!, id: "replacement-session", path: `${fixture.path}.replacement` };
-      latest.generations.push(replacement);
-      changed.entries[`codex:${replacement.id}`] = { ...changed.entries[`codex:${original.id}`]!,
-        key: { engine: "codex", sessionId: replacement.id }, artifactPath: replacement.path,
-        structuredHostOperationId: "replacement-launch" };
-      fs.writeFileSync(fixture.registry.filename, JSON.stringify(changed));
-      fixture.registry.readOnlySnapshot();
+      await Promise.resolve();
+      if (changedAuthority === "writer") {
+        fixture.registry.upsert({ ...entry, claimOwner: "structured-host:successor", claimEpoch: 2,
+          structuredHost: { ...entry.structuredHost!, writerClaimEpoch: 2 } });
+      } else {
+        const changed = structuredClone(fixture.registry.readOnlySnapshot());
+        const latest = changed.conversations[fixture.conversationId]!;
+        const replacement = { ...original, id: "replacement-session", path: `${fixture.path}.replacement` };
+        latest.generations.push(replacement);
+        changed.entries[`codex:${replacement.id}`] = { ...entry,
+          key: { engine: "codex", sessionId: replacement.id }, artifactPath: replacement.path,
+          structuredHostOperationId: "replacement-launch" };
+        fs.writeFileSync(fixture.registry.filename, JSON.stringify(changed));
+      }
       return true;
     } }, {
     registry: fixture.registry, client, operationId: () => "provider-retire", enabled: () => true, kick: () => {},
   });
   expect(result).toMatchObject({ status: 409, body: { ok: false, outcome: "failed",
-    code: "provider_recovery_admission_refused", error: "provider recovery turn or delivery proof changed before command dispatch" } });
+    code: "provider_recovery_admission_refused", error: `provider recovery ${changedAuthority} changed before command dispatch` } });
   expect(admissionReads).toBe(1);
   expect(commands).toEqual([]);
 });
 
-test("provider recovery rechecks idle turn, writer, native cut and delivery at the command sink", async () => {
-  const fixture = structuredConversation();
+test("provider recovery refuses a failed caller proof before command dispatch", async () => {
+  const fixture = structuredConversation({ recordLaunch: true });
   const snapshot = fixture.registry.readOnlySnapshot();
   const conversation = snapshot.conversations[fixture.conversationId]!;
   const generation = conversation.generations.at(-1)!;
@@ -1739,8 +1745,11 @@ test("provider recovery rechecks idle turn, writer, native cut and delivery at t
   const commands: unknown[] = [];
   let admissionReads = 0;
   const result = await dispatchStructuredControl({ path: fixture.path, conversationId: fixture.conversationId,
-    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "fixture:1" }, providerRecovery,
-    admissionGuard: async () => ++admissionReads === 1 }, {
+    action: "kill", onlyIfIdle: { revision: 1, writerClaim: "structured-host:test:1" }, providerRecovery,
+    admissionGuard: async () => {
+      admissionReads++;
+      return false;
+    } }, {
     registry: fixture.registry,
     client: { command: async (command: unknown) => {
       commands.push(command);
@@ -1748,8 +1757,9 @@ test("provider recovery rechecks idle turn, writer, native cut and delivery at t
     } } as unknown as RuntimeHostClient,
     operationId: () => "provider-retire", enabled: () => true, kick: () => {},
   });
-  expect(result).toMatchObject({ status: 409, body: { code: "provider_recovery_admission_refused" } });
-  expect(admissionReads).toBe(2);
+  expect(result).toMatchObject({ status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+    error: "provider recovery turn or delivery proof changed before command dispatch" } });
+  expect(admissionReads).toBe(1);
   expect(commands).toEqual([]);
 });
 
