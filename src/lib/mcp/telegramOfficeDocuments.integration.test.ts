@@ -459,6 +459,30 @@ test.each([
   expect(transport.callsOf("sendDocument")).toHaveLength(before);
 });
 
+test("a credential in an embedded workbook identifies its safe nested Office part", async () => {
+  const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const bytes = officeZip({ ...officeParts("docx"),
+    "word/embeddings/Microsoft_Excel_Worksheet.xlsx": officeZip(officeParts("xlsx", secret)) });
+  const before = transport.callsOf("sendDocument").length;
+  const answer = await send(file("nested-location.docx", bytes));
+  expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
+    secretClass: "api_token", location: "Office package member word/embeddings/Microsoft_Excel_Worksheet.xlsx/xl/worksheets/sheet1.xml",
+  } });
+  expect(JSON.stringify(answer)).not.toContain(secret);
+  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+});
+
+test("a raw Office archive match reports the package bytes separately from nested members", async () => {
+  const secret = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const before = transport.callsOf("sendDocument").length;
+  const answer = await send(file("raw-package-match.xlsx", officeZip(officeParts("xlsx", secret), false)));
+  expect(answer).toMatchObject({ ok: false, code: "document_secret", details: {
+    secretClass: "api_token", location: "raw Office package bytes",
+  } });
+  expect(JSON.stringify(answer)).not.toContain(secret);
+  expect(transport.callsOf("sendDocument")).toHaveLength(before);
+});
+
 test("a clean embedded workbook still sends", async () => {
   const before = transport.callsOf("sendDocument").length;
   const bytes = officeZip({ ...officeParts("docx"), "word/embeddings/Microsoft_Excel_Worksheet.xlsx": officeZip(officeParts("xlsx")) });

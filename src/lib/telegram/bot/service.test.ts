@@ -498,9 +498,57 @@ test("a credential in a photo symlink target is refused without exposing the res
     conversationId: null, clientRequestId: "photo-credential", chat: "team-reports", images: [{ path: link, caption: "" }],
   }));
   expect(error.code).toBe("document_secret");
-  expect(error.extra).toEqual({ secretClass: "api_token", line: 1 });
+  expect(error.extra).toEqual({ secretClass: "api_token", line: 1, location: "images[0].resolved path" });
   expect(error.message).not.toContain(FORGE_TOKEN);
   expect(transport.callsOf("sendPhoto")).toHaveLength(0);
+});
+
+test("photo and album captions refuse credentials before either photo transport", async () => {
+  await allowedTeam();
+  const filename = await validImage("caption-secret.png", "png", 1, 1);
+  const photoCalls = transport.callsOf("sendPhoto").length;
+  const albumCalls = transport.callsOf("sendMediaGroup").length;
+  const cases = [
+    { id: "caption-secret-photo", format: "plain", captions: [`Review ${FORGE_TOKEN}`], location: "images[0].caption" },
+    { id: "caption-secret-album", format: "plain", captions: ["Clean", `Review ${FORGE_TOKEN}`], location: "images[1].caption" },
+    { id: "rendered-secret-album", format: "html", captions: ["Clean", `${FORGE_TOKEN.slice(0, 3)}<b>${FORGE_TOKEN.slice(3)}</b>`], location: "images[1].caption rendered text" },
+  ] as const;
+  for (const { id, format, captions, location } of cases) {
+    const images = captions.map(caption => ({ path: filename, caption }));
+    const error = await refusal(() => service.sendMedia({ conversationId: null, clientRequestId: id, chat: "team-reports", format, images }));
+    expect(error).toMatchObject({ code: "document_secret", extra: { secretClass: "api_token", line: 1, location } });
+    expect(JSON.stringify([error.message, error.extra])).not.toContain(FORGE_TOKEN);
+  }
+  expect(transport.callsOf("sendPhoto")).toHaveLength(photoCalls);
+  expect(transport.callsOf("sendMediaGroup")).toHaveLength(albumCalls);
+});
+
+test("a credential in the unchanged requested photo path is refused before opening or upload", async () => {
+  await allowedTeam();
+  const filename = await validImage("photo.png", "png", 1, 1, path.join(HANDOFF, FORGE_TOKEN));
+  const photoCalls = transport.callsOf("sendPhoto").length;
+  const albumCalls = transport.callsOf("sendMediaGroup").length;
+  const error = await refusal(() => service.sendMedia({ conversationId: null, clientRequestId: "path-secret", chat: "team-reports",
+    images: [{ path: filename, caption: "Clean" }] }));
+  expect(error).toMatchObject({ code: "document_secret", extra: { secretClass: "api_token", location: "images[0].path" } });
+  expect(error.message).not.toContain(FORGE_TOKEN);
+  expect(transport.callsOf("sendPhoto")).toHaveLength(photoCalls);
+  expect(transport.callsOf("sendMediaGroup")).toHaveLength(albumCalls);
+});
+
+test("HTML document captions refuse a credential present only in an entity-decoded href", async () => {
+  await allowedTeam();
+  const filename = documentFile(path.join(HANDOFF, "html-link-secret.txt"), "clean attachment");
+  const documentCalls = transport.callsOf("sendDocument").length;
+  const encoded = [...FORGE_TOKEN].map(character => `&#${character.codePointAt(0)};`).join("");
+  const error = await refusal(() => service.sendDocument({ conversationId: null, clientRequestId: "html-link-secret", chat: "team-reports",
+    format: "html", document: { path: filename, caption: `<a href="https://example.org/${encoded}">Reference</a>` } }));
+  expect(error).toMatchObject({
+    code: "document_secret",
+    extra: { secretClass: "api_token", line: 1, location: "document.caption link destination 1" },
+  });
+  expect(error.message).not.toContain(FORGE_TOKEN);
+  expect(transport.callsOf("sendDocument")).toHaveLength(documentCalls);
 });
 
 function sendDocument(document: unknown, extra: Record<string, unknown> = {}) {
@@ -1322,9 +1370,16 @@ test("the operator's test post goes out silently once, is not recorded as an age
   expect(transport.callsOf("getUpdates")).toEqual([]);
 });
 
-/* Exact, owner-confirmed file sends. The transport below is always fake. */
-test.each(["caption", "html", "filename", "outside path", "symlink target", "missing path"] as const)(
-  "a secret in the document %s stays out of the response, journals and chat", async field => {
+/* File sends use synthetic credentials and a fake transport. */
+test.each([
+  ["caption", "document.caption"],
+  ["rendered HTML caption", "document.caption rendered text"],
+  ["filename", "document.filename"],
+  ["outside path", "document.path"],
+  ["symlink target", "document.resolved path"],
+  ["missing path", "document.path"],
+] as const)(
+  "a secret in the document %s stays out of the response, journals and chat", async (field, location) => {
     await allowedTeam();
     const clean = documentFile(path.join(HANDOFF, "report.md"), REPORT);
     transport.script("sendDocument", ok({ message_id: 195, date: T0 }));
@@ -1335,11 +1390,12 @@ test.each(["caption", "html", "filename", "outside path", "symlink target", "mis
     if (field === "outside path" || field === "symlink target") documentFile(outside, FORGE_TOKEN);
     if (field === "symlink target") fs.symlinkSync(outside, link);
     const file = field === "symlink target" ? link : field === "outside path" || field === "missing path" ? outside : clean;
+    const isHtml = field === "rendered HTML caption";
     const metadata = field === "caption" ? { caption: FORGE_TOKEN } : field === "filename" ? { filename: FORGE_TOKEN + ".md" }
-      : field === "html" ? { caption: FORGE_TOKEN.slice(0, 3) + "<b>" + FORGE_TOKEN.slice(3) + "</b>" } : {};
-    const error = await refusal(() => sendDocument({ path: file, ...metadata }, { clientRequestId: "metadata", format: field === "html" ? "html" : "plain" }));
+      : isHtml ? { caption: FORGE_TOKEN.slice(0, 3) + "<b>" + FORGE_TOKEN.slice(3) + "</b>" } : {};
+    const error = await refusal(() => sendDocument({ path: file, ...metadata }, { clientRequestId: "metadata", format: isHtml ? "html" : "plain" }));
     expect(error.code).toBe("document_secret");
-    expect(error.extra).toEqual({ secretClass: "api_token", line: expect.any(Number) });
+    expect(error.extra).toEqual({ secretClass: "api_token", line: 1, location });
     const store = service["store"]();
     const records = store.postingState(db => [
       db.query("SELECT * FROM sends").all(), db.query("SELECT * FROM messages").all(),

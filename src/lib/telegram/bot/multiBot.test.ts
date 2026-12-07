@@ -90,7 +90,7 @@ test("reassigning a group preserves document credential refusal", async () => {
   const send = async (clientRequestId: string) => {
     const error = await failure(() => service.sendDocument({ ...input, clientRequestId }));
     expect(error.code).toBe("document_secret");
-    expect(error.extra).toEqual({ secretClass: "private_key", line: 1 });
+    expect(error.extra).toEqual({ secretClass: "private_key", line: 1, location: "raw document bytes" });
   };
   await send("first");
   await service.assignBot(String(group.id), usernames[1]);

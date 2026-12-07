@@ -926,6 +926,7 @@ async function dispatchViewerControl(
       ...(Array.isArray(result.sentMessageIds) && result.sentMessageIds.every((id) => typeof id === "number") ? { sentMessageIds: result.sentMessageIds } : {}),
       ...(text(result.secretClass) ? { secretClass: text(result.secretClass) } : {}),
       ...(result.code === "document_secret" && typeof result.line === "number" && Number.isSafeInteger(result.line) && result.line > 0 ? { line: result.line } : {}),
+      ...(pathname === "/api/telegram/bot/agent" && result.code === "document_secret" && text(result.location) ? { location: text(result.location) } : {}),
       ...(refusals.length ? { refusals } : {}),
     });
   }
@@ -6517,10 +6518,11 @@ async function telegramBotSendMedia(args: McpToolArgs, control: ViewerControlDep
     ...(args.silent === true ? { silent: true } : {}),
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
-      const { code, secretClass, line } = error.details;
+      const { code, secretClass, line, location } = error.details;
       throw new McpToolRefusal(error.message, { code, retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
         ...(typeof secretClass === "string" ? { secretClass } : {}),
         ...(typeof line === "number" ? { line } : {}),
+        ...(typeof location === "string" ? { location } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals) } : {}) });
     }
     throw error;
@@ -6543,7 +6545,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
       const code = error.details.code;
-      const { retryAfterSeconds, secretClass, line } = error.details;
+      const { retryAfterSeconds, secretClass, line, location } = error.details;
       throw new McpToolRefusal(error.message, {
         code,
         retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
@@ -6551,6 +6553,7 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
         ...(typeof retryAfterSeconds === "number" ? { retryAfterSeconds } : {}),
         ...(typeof secretClass === "string" ? { secretClass } : {}),
         ...(typeof line === "number" ? { line } : {}),
+        ...(typeof location === "string" ? { location } : {}),
       });
     }
     throw error;

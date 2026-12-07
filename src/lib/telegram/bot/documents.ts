@@ -36,6 +36,7 @@ export class DocumentRefusal extends Error {
     message: string,
     readonly secretClass?: string,
     readonly line?: number,
+    readonly location?: string,
   ) {
     super(message);
     this.name = "DocumentRefusal";
@@ -214,11 +215,14 @@ export function documentSecret(text: string): { secretClass: string; line: numbe
 }
 
 /** Metadata can appear in refusal text and Telegram messages. */
-export function assertSafeDocumentMetadata(...values: unknown[]): void {
-  const text = values.filter((value): value is string => typeof value === "string").join("\n");
-  const hit = documentSecret(text);
-  if (hit) throw new TelegramBotError("document_secret",
-    `Document metadata contains a detected secret (${hit.secretClass}, line ${hit.line}). Remove it before sending.`, hit);
+export function assertSafeDocumentMetadataAt(entries: readonly { location: string; value: unknown }[]): void {
+  for (const { location, value } of entries) {
+    if (typeof value !== "string") continue;
+    const hit = documentSecret(value);
+    if (hit) throw new TelegramBotError("document_secret",
+      `Document metadata contains a detected secret (${hit.secretClass}) at ${location}, line ${hit.line}. Remove it before sending.`,
+      { ...hit, location });
+  }
 }
 
 /* Passwords a connection string in a README or a compose file stands in with. */
@@ -531,7 +535,10 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (typeof caption === "string" && caption.length > DOCUMENT_CAPTION_MAX_CHARS) {
     throw new DocumentRefusal("text_too_long", `document caption exceeds ${DOCUMENT_CAPTION_MAX_CHARS} characters`);
   }
-  assertSafeDocumentMetadata(requested, shown, caption, ...roots);
+  assertSafeDocumentMetadataAt([
+    { location: "document.path", value: requested }, { location: "document.filename", value: shown },
+    { location: "document.caption", value: caption }, ...roots.map((value, index) => ({ location: `configured root ${index + 1}`, value })),
+  ]);
   const filename = shown === undefined || shown === null ? path.basename(requested) : shown;
   if (typeof filename !== "string" || filename.trim() === "" || filename.length > 255 || /[\\/\u0000-\u001f\u007f]/.test(filename) || filename.startsWith(".")) {
     throw new DocumentRefusal("document_invalid", "document.filename must be a plain file name without slashes or a leading dot");
@@ -552,7 +559,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
       throw new DocumentRefusal("document_type", `the shown filename must keep the file's type: ${extension} is ${realKind} and ${extensionOf(filename)} is ${shownKind}`);
     }
     return { extension, kind: realKind };
-  }, assertSafeDocumentMetadata);
+  }, resolved => assertSafeDocumentMetadataAt([{ location: "document.resolved path", value: resolved }]));
 
   const signature = extension === ".pdf" ? bytes.subarray(0, 5).toString("latin1") === "%PDF-"
     : extension === ".png" ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
@@ -562,11 +569,18 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
 
   // Use the resolved file's type so a shown filename cannot skip inspection.
   let hit = kind === "text" ? documentBytesSecret(bytes) : null;
+  let hitLocation = "raw document bytes";
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
       hit = documentBytesSecret(bytes);
+      if (hit) hitLocation = "raw Office package bytes";
       const names = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text) => {
-        hit ??= documentSecret(name) ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
+        if (hit) return;
+        const nameHit = documentSecret(name);
+        hit = nameHit ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
+        if (hit) {
+          hitLocation = nameHit ? "Office package member name" : `Office package member ${name}`;
+        }
       });
       if (!names.has("[Content_Types].xml") || !names.has("_rels/.rels") || !names.has(OFFICE_MAIN_PART[kind])) {
         throw new Error("Missing Office package parts");
@@ -577,7 +591,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   }
   if (hit) {
     throw new DocumentRefusal("document_secret",
-      `The file contains what looks like a secret (${hit.secretClass}, line ${hit.line}). Remove it before sending.`, hit.secretClass, hit.line);
+      `The file contains what looks like a secret (${hit.secretClass}) in ${hitLocation}, line ${hit.line}. Remove it before sending.`, hit.secretClass, hit.line, hitLocation);
   }
 
   const type = MIME[extension as keyof typeof MIME];

@@ -74,6 +74,7 @@ export function telegramBotFailure(error: unknown): NextResponse {
       ...(error.extra.refusals ? { refusals: error.extra.refusals } : {}),
       ...(error.extra.secretClass ? { secretClass: error.extra.secretClass } : {}),
       ...(error.extra.line !== undefined ? { line: error.extra.line } : {}),
+      ...(error.extra.location ? { location: error.extra.location } : {}),
     }, { status: STATUS[error.code] ?? 400 });
   }
   if (error instanceof UnsafeTelegramSessionError) {

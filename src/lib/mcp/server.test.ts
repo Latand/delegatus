@@ -35,6 +35,56 @@ import { fixturePidAlive, ownFixtureChild, ownedFixturePids, reapFixtureChildren
 
 const scratch: string[] = [];
 
+test("credential-shaped file-send IDs refuse before receipt admission and return no request ID", async () => {
+  const store = new MemoryMcpReceiptStore();
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => { dispatches++; return {}; },
+    telegram_bot_send_media: async () => { dispatches++; return {}; },
+  } as unknown as McpToolBindings;
+  const service = createMcpToolService(bindings, store);
+  const secretId = ["gh", "p_", "Ab9".repeat(12)].join("");
+  const calls = [
+    ["telegram_bot_send_document", { chat: "reports", document: { path: "/handoff/report.txt" } }],
+    ["telegram_bot_send_media", { chat: "reports", images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+  ] as const;
+  for (const [tool, payload] of calls) {
+    const args = { ...payload, clientRequestId: secretId };
+    const answer = await service.callTool(tool, args);
+    expect(answer).toMatchObject({ ok: false, code: "document_secret", clientRequestId: null,
+      details: { secretClass: "api_token", line: 1, location: "clientRequestId" } });
+    expect(JSON.stringify(answer)).not.toContain(secretId);
+    expect(store.lookup(`${tool}:${secretId}`)).toBeNull();
+  }
+  expect(dispatches).toBe(0);
+});
+
+test("legacy file-confirmation receipts replay as safe uncertain outcomes without dispatch", async () => {
+  const store = new MemoryMcpReceiptStore();
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => {
+      dispatches++;
+      throw new McpToolRefusal("legacy confirmation prompt", {
+        code: "document_secret", retryable: false, confirmation: { url: "https://example.invalid/retired" },
+      });
+    },
+  } as unknown as McpToolBindings;
+  const args = { clientRequestId: "legacy-file-request", chat: "reports", document: { path: "/handoff/report.txt" } };
+  const legacyWriter = createMcpToolService(bindings, store);
+  expect(await legacyWriter.callTool("telegram_bot_send_document", args)).toMatchObject({ ok: false, code: "document_secret" });
+  expect(store.lookup("telegram_bot_send_document:legacy-file-request")?.result).toMatchObject({
+    error: "legacy confirmation prompt", details: { confirmation: { url: "https://example.invalid/retired" } },
+  });
+  const service = createMcpToolService(bindings, store);
+  const replay = await service.callTool("telegram_bot_send_document", args);
+  expect(replay).toMatchObject({ ok: false, code: "send_uncertain", clientRequestId: null, replayed: true, retryable: false,
+    details: { outcome: "unknown", nextAction: "inspect-destination" } });
+  expect(JSON.stringify(replay)).not.toContain("legacy confirmation prompt");
+  expect(JSON.stringify(replay)).not.toContain("example.invalid");
+  expect(dispatches).toBe(1);
+});
+
 test("generic MCP task replies suppress local review eviction evidence", async () => {
   const bindings = {
     list_tasks: async () => ({ tasks: [{
