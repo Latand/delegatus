@@ -1,5 +1,6 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
+import { answerOwnerLegatus, type OwnerLegatusPorts } from "./ownerLegatus";
 import { answerProjectFollowUp, openProjectQuestion } from "./ownerProjectQuestion";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
@@ -243,6 +244,7 @@ export { completeRelayRequest } from "./relayCompletion";
 const OWNER_INTENT_TIMEOUT_MS = 15_000;
 type RelayRuntime = HeadlessReviewRuntime & ToolLoopRuntime & {
   timeoutMs?: number; ownerPorts?: OwnerRunPorts; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
+  ownerLegatusPorts?: OwnerLegatusPorts;
   onUnknownFeature?: () => Promise<unknown>; onLeaseReady?: () => void; leaseWorker?: boolean; ownerRecovery?: RunRecord;
 };
 export async function runClaimedRequest(
@@ -367,7 +369,7 @@ export async function runClaimedRequest(
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
-  let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
+  let answerRoute: "owner-handoff" | "owner-project" | "owner-legatus" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
   const outcomeLabel = (value: ExternalRelayCompletion) => value.outcome !== "answered" ? `${value.outcome}:${value.reason}`
     : failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
@@ -431,7 +433,7 @@ export async function runClaimedRequest(
   };
   let executionScope = false;
   const loopRecord = () => ({ ...(loop ? { rounds, toolCalls: loop.records } : ownerTools?.records.length ? { toolCalls: ownerTools.records } : {}), ...(chain ? { chain } : {}) });
-  const finish = (body: ExternalRelayCompletion): Promise<ExternalRelayCompletion | null> => {
+  const finish = (body: ExternalRelayCompletion, authorizeFixedHandoff?: () => boolean): Promise<ExternalRelayCompletion | null> => {
     if (finishing) return finishing;
     finishing = (async () => {
     leaveRelayHold(requestId);
@@ -473,7 +475,8 @@ export async function runClaimedRequest(
       }
       // Persist the local decision before any delivery wait: a restart must
       // leave the generated answer and early declines inspectable.
-      if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (body.outcome === "answered" && (allowOwnerReply && !allowOwnerReply() || authorizeFixedHandoff && !authorizeFixedHandoff()))
+        body = failed(body.lease_id, "cancelled");
       // The lease's verified trigger owns the destination. Neither native
       // answer tools nor structured Cloud output can redirect this reply.
       if (owner?.entry?.tier === "requester" && body.outcome === "answered" && body.answer.action === "reply")
@@ -531,7 +534,8 @@ export async function runClaimedRequest(
       journal.outcome = outcomeLabel(body);
       const deliveryStart = Date.now();
       const until = releaseRequested ? deliveryStart : deadline.at;
-      if (body.outcome === "answered" && allowOwnerReply && !allowOwnerReply()) body = failed(body.lease_id, "cancelled");
+      if (body.outcome === "answered" && (allowOwnerReply && !allowOwnerReply() || authorizeFixedHandoff && !authorizeFixedHandoff()))
+        body = failed(body.lease_id, "cancelled");
       if (finishQuietly && body.outcome === "answered" && ownerPastWindow()) {
         claimTerminal = true;
         journal.delivery = null;
@@ -888,6 +892,16 @@ export async function runClaimedRequest(
       return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
         answer: { action: "reply", text: reply.text, reply_to: reply.message,
           ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
+    }
+    if (!recovery) {
+      const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
+      const legatus = await answerOwnerLegatus(relay, request, caps!, leaseHeld, deadline.at, runtime?.ownerLegatusPorts);
+      if (legatus) {
+        answerRoute = "owner-legatus";
+        if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
+        return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - deadline.receivedAt,
+          answer: legatus.answer }, legatus.authorized);
+      }
     }
     if (dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
