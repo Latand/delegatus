@@ -934,26 +934,56 @@ test("seat agenda worker returns operator forms beside routed asks with source f
 test("task form currency survives the real board summary and notice builders", async () => {
   const { prototypeTask } = await import("@/lib/voiceCompanion/prototypeRead.fixture");
   const { withPrototypeReviewSummaries, prototypeReviewNotices } = await import("@/lib/prototypeReview/read");
+  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { seatTickFormPage } = await import("@/lib/monitor/seatTickForms");
+  const { emptySeatTickState } = await import("@/lib/monitor/types");
   const { seatAgendaInWorker } = await import("./filesResponseWorker");
   const state = scratchState();
   const task = prototypeTask("task-summary-form", "project-a");
-  task.prototypeReviews![0]!.source = { conversationId: "publishing-seat", pipelineId: "finished-lane", stageId: "design" };
-  const lane = { id: "finished-lane", task: "Published design", state: "completed", project: "project-a", stages: [], runs: [], taskIds: [task.id], createdAt: task.createdAt };
-  const body = { files: [], pipelines: [lane], tasks: withPrototypeReviewSummaries([task], new Map()), prototypeReviewNotices: prototypeReviewNotices([task]) };
+  const round = task.prototypeReviews![0]!;
+  round.source = { conversationId: "publishing-seat", pipelineId: "finished-lane", stageId: "design" };
+  const attempt = { n: 1, historical: false, state: "passed", verdict: { status: "pass" }, startedAt: "2026-10-10T11:59:00.000Z",
+    completedAt: "2026-10-10T12:00:01.000Z" };
+  const lane = { id: "finished-lane", task: "Published design", state: "completed", cursor: null, project: "project-a",
+    stages: [{ id: "design", kind: "run", next: null }], runs: [{ stageId: "design", attempts: [attempt] }],
+    taskIds: [task.id], createdAt: attempt.startedAt, closedAt: attempt.completedAt };
+  const now = Date.parse("2026-10-10T12:05:00.000Z");
+  const body = { files: [], ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]),
+    tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now) };
   expect(body.tasks[0]).not.toHaveProperty("prototypeReviews");
+  const wakeLine = (decisionForms: Awaited<ReturnType<typeof seatAgendaInWorker>>["forms"]) => seatTickFormPage({
+    project: task.project, now, decisionForms, state: emptySeatTickState(), seat: null, pipelines: [], tasks: [],
+    events: [], pullRequests: [], pullRequestsUnavailable: null, signals: [], ownLanes: [], children: [], childrenUnavailable: null,
+    changeFingerprint: "fixture",
+  })?.rows[0]?.line;
   try {
-    const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", Date.parse("2026-11-12T12:00:00Z") / 1000, runtimeFor(state));
-    expect(result.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: task.prototypeReviews![0]!.id } });
-    expect(result.forms.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
+    const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", now / 1000, runtimeFor(state));
+    expect(result.forms).toMatchObject({ count: 1, rows: [{ stale: false, subject: { reviewId: round.id }, evidence: [] }] });
+    expect(wakeLine(result.forms)).toContain("| current |");
+
+    const later = { ...attempt, n: 2, startedAt: "2026-10-10T12:01:00.000Z", completedAt: "2026-10-10T12:02:00.000Z" };
+    lane.runs[0]!.attempts.push({ ...later, historical: true });
+    const retained = { ...body, ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const history = await seatAgendaInWorker(JSON.stringify(retained), "project-a", now / 1000, runtimeFor(state));
+    expect(wakeLine(history.forms)).toContain("| current |");
+
+    lane.runs[0]!.attempts.push({ ...later, n: 3, startedAt: "2026-10-10T12:03:00.000Z", completedAt: "2026-10-10T12:04:00.000Z" });
+    lane.closedAt = lane.runs[0]!.attempts[2]!.completedAt;
+    const retried = { ...body, ...filesReadSummary([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const moved = await seatAgendaInWorker(JSON.stringify(retried), "project-a", now / 1000, runtimeFor(state));
+    expect(moved.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: round.id },
+      evidence: [{ code: "lane-moved-past", stale: true }] });
+    expect(wakeLine(moved.forms)).toContain("| STALE: lane-moved-past");
+
     const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
     const { dismissAttention } = await import("@/lib/attention/dismissals");
     const previous = loadTasks();
-    const target = { kind: "prototype" as const, taskId: task.id, reviewId: task.prototypeReviews![0]!.id };
+    const target = { kind: "prototype" as const, taskId: task.id, reviewId: round.id };
     try {
       saveTasks([task]);
       await dismissAttention(target, { kind: "operator", surface: "desktop" });
       const withdrawn = { ...body, tasks: withPrototypeReviewSummaries(loadTasks()) };
-      const next = await seatAgendaInWorker(JSON.stringify(withdrawn), "project-a", Date.parse("2026-11-12T13:00:00Z") / 1000, runtimeFor(state));
+      const next = await seatAgendaInWorker(JSON.stringify(withdrawn), "project-a", now / 1000, runtimeFor(state));
       expect(next.forms.rows).toEqual([]);
     } finally { await dismissAttention(target, { kind: "operator", surface: "desktop" }, { undo: true }); saveTasks(previous); }
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }

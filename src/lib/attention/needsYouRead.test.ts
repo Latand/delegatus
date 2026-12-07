@@ -3,7 +3,9 @@ import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { needsYouSections } from "@/components/attention/needsYouPanel";
 import { conversationNeed, SYSTEM_CLEAR_CARD_SECONDS } from "@/components/attention/needReason";
 import type { FileEntry } from "@/lib/types";
-import type { Pipeline } from "@/lib/pipelines/types";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { prototypeReviewNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { translate } from "@/lib/i18n/core";
 import { DismissalError } from "./dismissals";
@@ -244,16 +246,108 @@ test("forge, merge and newer work are stale hints; lane detail and update blocke
   expect(needsYouEvidence(entry, ports(body)).some(e => e.code === "newer-work" && e.stale)).toBe(true);
 });
 
-test("prototype evidence names later decisions and stages without making a choice", () => {
+const prototypeTime = (offset: number) => new Date(Date.parse(at) + offset).toISOString();
+const stageAttempt = (n: number, offset: number) => ({
+  n, startedAt: prototypeTime(offset), completedAt: prototypeTime(offset + 2),
+  state: "passed", verdict: { status: "pass" },
+}) as PipelineStageAttempt;
+
+function terminalPrototype(firstStage: "visual" | "audit" = "audit") {
+  const publishing = lane("publishing", "completed");
+  const edges = [[firstStage, "prototype"], ["prototype", "proto-critic"], ["proto-critic", "proto-publish"],
+    ["proto-fix", "proto-critic"], ["proto-publish", null]] as const;
+  publishing.stages = edges.map(([id, next]) => ({ id, kind: "run", next, prompt: id })) as Pipeline["stages"];
+  publishing.stages.find(stage => stage.id === "proto-critic")!.onFail = { to: "proto-fix", maxRounds: 2, onExhausted: "park" };
+  publishing.runs = [
+    { stageId: firstStage, attempts: [stageAttempt(1, -12)] },
+    { stageId: "prototype", attempts: [stageAttempt(1, -10)] },
+    { stageId: "proto-critic", attempts: [
+      { ...stageAttempt(1, -8), state: "failed", verdict: { status: "fail" } },
+      stageAttempt(2, -4),
+    ] },
+    { stageId: "proto-fix", attempts: [stageAttempt(1, -6)] },
+    { stageId: "proto-publish", attempts: [stageAttempt(1, -1)] },
+  ];
+  publishing.cursor = null;
+  publishing.closedAt = prototypeTime(2);
+  const task = fixture().tasks[0]!;
+  delete task.prototypeReview;
+  const round: PrototypeReviewRound = {
+    id: "round-a", taskId: task.id, project: task.project, title: "Choose a layout", createdAt: at,
+    source: { conversationId: "publisher", pipelineId: publishing.id, stageId: "proto-publish", attempt: 1 },
+    publicationKey: "fixture-publication", inputDigest: "fixture-digest", variants: [],
+    questions: [{ id: "layout", text: "Which layout?", options: [{ label: "Compact" }, { label: "Spacious" }] }],
+  };
+  task.prototypeReviews = [round];
+  return { task, publishing, round, body: { files: [], tasks: [task], pipelines: [publishing] } };
+}
+
+test.each(["visual", "audit"] as const)("a terminal prototype with a %s stage stays current through completion and merge", async firstStage => {
+  const { task, publishing, round, body } = terminalPrototype(firstStage);
+  const board = { ...body, tasks: withPrototypeReviewSummaries([task], new Map(), now * 1000),
+    prototypeReviewNotices: prototypeReviewNotices([task], now * 1000) };
+  const input = sources({ board: async () => board, tasks: async () => [task], pipelines: async () => [publishing] });
+  const closedAt = publishing.closedAt;
+  const attempt = publishing.runs.find(run => run.stageId === "proto-publish")!.attempts;
+  const passed = attempt[0]!;
+  publishing.state = "running";
+  publishing.cursor = { stageId: "proto-publish", state: "running", input: null, activatedBy: null };
+  publishing.closedAt = null;
+  attempt[0] = { ...passed, state: "running", completedAt: null, verdict: null };
+  setSystemTime(new Date(now * 1000));
+  try {
+    const expectCurrent = async () => {
+      const answer = await readNeedsYou("project-a", { kinds: ["prototype"], full: true }, "panel", input.readers);
+      expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{
+        subject: { reviewId: round.id }, target: { kind: "prototype", taskId: task.id, reviewId: round.id },
+        stale: false, evidence: [],
+      }] });
+    };
+    await expectCurrent();
+    attempt[0] = passed;
+    publishing.state = "completed";
+    publishing.cursor = null;
+    publishing.closedAt = closedAt;
+    await expectCurrent();
+    publishing.merge = { state: "merged", updatedAt: prototypeTime(3) } as Pipeline["merge"];
+    await expectCurrent();
+  } finally { setSystemTime(); }
+});
+
+test.each(["proto-fix", "proto-publish", "follow-up"] as const)("work started in %s after publication supersedes the round's source", stageId => {
+  const { publishing, body } = terminalPrototype();
+  publishing.state = "running";
+  publishing.closedAt = null;
+  if (stageId === "follow-up") {
+    const publisher = publishing.stages.find(stage => stage.id === "proto-publish")!;
+    publisher.next = stageId;
+    publishing.stages.push({ ...publisher, id: stageId, next: null });
+    publishing.runs.push({ stageId, attempts: [] });
+  }
+  const run = publishing.runs.find(run => run.stageId === stageId)!;
+  run.attempts.push(stageAttempt(run.attempts.length + 1, 3));
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: 1, rows: [{
+    subject: { reviewId: "round-a" }, stale: true, evidence: [{ code: "lane-moved-past", stale: true }],
+  }] });
+});
+
+test("a newer prototype retires the earlier pending round from the open rows", () => {
+  const { task, round, body } = terminalPrototype();
+  task.prototypeReviews!.push({ ...round, id: "round-b", publicationKey: "fixture-publication-next", createdAt: prototypeTime(1) });
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{ subject: { reviewId: "round-b" }, stale: false }] });
+});
+
+test("prototype evidence names a later decision without making a choice", () => {
   const body = fixture();
   const entry = needsYouEntries(body, null, now, "project-a").find(e => e.kind === "prototype")!;
   body.tasks[0]!.prototypeReviews = [
     { id: "round-a", source: { pipelineId: "decision", stageId: "design" } },
     { id: "round-b", source: {}, decision: { at, chosen: [1] } },
   ] as BoardTask["prototypeReviews"];
-  body.pipelines[0]!.state = "completed";
   const facts = needsYouEvidence(entry, ports(body));
-  expect(facts).toEqual(expect.arrayContaining([expect.objectContaining({ code: "later-round-decided", stale: true }), expect.objectContaining({ code: "lane-moved-past", stale: true })]));
+  expect(facts).toMatchObject([{ code: "later-round-decided", stale: true }]);
 });
 
 
@@ -357,7 +451,7 @@ test("a reason Delegatus cleared stays in the cleared list and on the card with 
 
 test("a taskless round carries publishing-lane and earlier-seat facts from its notice", async () => {
   const { seatRoundNotice } = await import("@/lib/prototypeReview/model");
-  const publishing = lane("published-lane", "completed");
+  const publishing = lane("published-lane", "closed");
   const notice = seatRoundNotice({ id: "round-seat", project: "project-a", title: "Choose a direction", createdAt: at,
     source: { conversationId: "earlier-seat", pipelineId: publishing.id, stageId: "review", attempt: 1 } });
   const body = { files: [], tasks: [], pipelines: [publishing], seatDecisions: [notice] };

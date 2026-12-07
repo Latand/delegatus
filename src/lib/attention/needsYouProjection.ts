@@ -127,9 +127,13 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     if (index >= 0 && later?.decision) add("later-round-decided", true, "A later round was decided", "tasks", later.decision.at);
     const source = round?.source ?? entry.notice.source;
     const lane = source?.pipelineId ? ports.pipelines.find(p => p.id === source.pipelineId) : undefined;
-    const sourceIndex = lane?.stages.findIndex(s => s.id === source?.stageId) ?? -1;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");
-    if (lane && (["completed", "closed"].includes(lane.state) || sourceIndex >= 0 && lane.runs.some(r => lane.stages.findIndex(s => s.id === r.stageId) > sourceIndex && r.attempts.some(a => after(a.startedAt, since))))) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    // Completion and merge leave the published question open. A later launch
+    // can come from a retry or a fail edge, regardless of stage order.
+    const laterWork = lane?.runs.some(run => run.attempts.some(attempt =>
+      !attempt.historical && after(attempt.startedAt, since)
+      && (run.stageId !== source?.stageId || source?.attempt === undefined || attempt.n > source.attempt)));
+    if (lane && (lane.state === "closed" || laterWork)) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
     if (task?.prototypeReviewReplica) add("elsewhere", false, "This review belongs to another installation", "tasks");
     if (entry.notice.undelivered) add("undelivered", false, "The round is decided and its message keeps failing to reach the seat; Delegatus retries it", "tasks",
       task?.prototypeReviews?.find(r => r.id === entry.notice.reviewId)?.decision?.delivery.failingSince ?? null);
