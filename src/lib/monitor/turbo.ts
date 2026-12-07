@@ -168,6 +168,28 @@ function withBoundDeadline(turbo: TurboSetting, until: string | null): TurboSett
   return { ...turbo, until, autonomyEpisode: { ...turbo.autonomyEpisode!, boundUntil: until } };
 }
 
+function rollbackFixedDuration(turbo: TurboSetting, parent: AutonomySetting, boundUntil: string | null | undefined): boolean {
+  // Without a snapshot, the parent's deadline must predate the Turbo grant.
+  const startedAt = Date.parse(turbo.startedAt);
+  if (boundUntil === undefined && !(Date.parse(parent.updatedAt) < startedAt)) return false;
+  if (turbo.until === (boundUntil === undefined ? parent.until : boundUntil)) return false;
+
+  const editedAt = Date.parse(turbo.updatedAt);
+  const parentEnd = Math.min(parent.until === null ? Infinity : Date.parse(parent.until),
+    parent.enabled ? Infinity : Date.parse(parent.endedAt ?? ""));
+  if (!Number.isFinite(editedAt) || Number.isNaN(parentEnd)) return false;
+  if (editedAt < parentEnd) return true;
+  if (turbo.until === null) return false;
+
+  // Editing an explanation overwrites updatedAt. Recover a fixed deadline only
+  // if every supported duration that could have produced it predates the end.
+  const earliest = Math.max(startedAt, Date.parse(parent.startedAt));
+  const deadline = Date.parse(turbo.until);
+  const possibleEdits = TURBO_HOURS.map(hours => deadline - hours * HOUR)
+    .filter(at => at >= earliest && at <= editedAt);
+  return possibleEdits.length > 0 && possibleEdits.every(at => at < parentEnd);
+}
+
 /** Project the stored authority before using it or applying an edit to it. */
 export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project }:
   Pick<SeatTickSettings, "turbo" | "autonomy" | "autonomyHistory" | "project">, now: number): TurboSetting | null {
@@ -177,14 +199,7 @@ export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project
   const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
   const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
   const linked = parent ?? previousParent;
-  const editedAt = Date.parse(turbo.updatedAt);
-  // Rollback writers spread the link when setting fixed hours. Earlier linked
-  // rows lack the snapshot. A newer edit must also match the fixed-hours shape.
-  const fixed = link.boundUntil !== undefined ? turbo.until !== link.boundUntil
-    : linked && turbo.until !== linked.until && editedAt >= Date.parse(linked.updatedAt)
-      && (turbo.until === null || TURBO_HOURS.some(hours => Date.parse(turbo.until!) - editedAt === hours * HOUR));
-  if (fixed && linked && (linked.until === null || editedAt < Date.parse(linked.until))
-    && (linked.enabled || linked.endedAt && editedAt <= Date.parse(linked.endedAt))) {
+  if (linked && rollbackFixedDuration(turbo, linked, link.boundUntil)) {
     const detached = { ...turbo };
     delete detached.autonomyEpisode;
     return detached;
