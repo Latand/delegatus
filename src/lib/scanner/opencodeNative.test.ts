@@ -568,7 +568,7 @@ test("project delete submits and removes only the ordinary transcript in a mixed
   expect((await conversationPage({ project })).items.map(row => row.path)).toEqual([native.path]);
 });
 
-function workspaceRequests(project: string) {
+function workspaceRequests(project: string, fixtureKey = "a".repeat(32)) {
   const store = teamStore();
   const now = Date.now();
   const person = (id: string, role: Member["role"]): Member => {
@@ -577,9 +577,10 @@ function workspaceRequests(project: string) {
     store.insertMember(row);
     return row;
   };
-  const owner = person("m_owner", "owner");
-  const member = person("m_reader", "member");
-  const { workspace } = createWorkspace(store, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture Lab", projects: [project] });
+  const owner = person(`m_owner_${fixtureKey}`, "owner");
+  const member = person(`m_reader_${fixtureKey}`, "member");
+  const name = fixtureKey === "a".repeat(32) ? "Fixture Lab" : `Fixture Lab ${fixtureKey.slice(-6)}`;
+  const { workspace } = createWorkspace(store, owner, { id: `w_${fixtureKey}`, name, projects: [project] });
   store.putWorkspaceMember(workspace.id, member.id, "member", owner.id, new Date(start).toISOString());
   const device = { surface: "desktop", browser: "chrome" } as const;
   const cookie = mintSession(store, member.id, "claim", device, now).value;
@@ -646,6 +647,72 @@ test("a replacement checkout cannot inherit OpenCode history through the catalog
     catalogRows: conversationCatalogSnapshot().filter(row => openCodeSessionId(row.path) === "ses_clay").map(row => row.project),
     reads,
   }).toEqual({ fileRows: [], catalogRows: [], reads: [refused, refused] });
+});
+
+test("native Git attribution rejects reused sibling worktree paths and plain directories on every reader", async () => {
+  deletedNativeCheckout();
+  const sibling = path.join(root, "kiln-sibling");
+  fs.mkdirSync(sibling, { recursive: true });
+  fs.writeFileSync(path.join(sibling, ".git"), `gitdir: ${path.join(repoA, ".git", "worktrees", "kiln-sibling")}\n`);
+  db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(sibling);
+
+  const live = await discoverOpenCodeSessions();
+  const original = live.entries.find(entry => openCodeSessionId(entry.path) === "ses_clay")!;
+  expect(original.description).toMatchObject({ project: projectForCwd(repoA), worktree: "kiln-sibling" });
+  expect(readOpenCodeSession(original.path)?.messages).toHaveLength(2);
+
+  const focus = (project: string, pathname: string, sequence: number) => upsertPresence({
+    schemaVersion: 1, viewSessionId: "sibling-reuse-view", deviceId: "sibling-reuse-desktop",
+    device: { kind: "desktop", browser: "chrome" }, visibility: "visible", sequence, inputSequence: sequence,
+    project, mode: "scheme", viewport: { width: 100, height: 100, dpr: 1 }, camera: null,
+    focusedPath: pathname, selectedPaths: [], visiblePaths: [pathname],
+    board: { renderedRevision: null, durableRevision: null, sync: "unavailable" },
+  });
+  const assertUnavailable = async (project: string, locators: string[], fixtureKey: string) => {
+    const scan = await currentFileScan({ fresh: true });
+    const { request, ownerCookie } = workspaceRequests(project, fixtureKey);
+    const reads = [];
+    for (const [index, pathname] of locators.entries()) {
+      const query = new URLSearchParams({ path: pathname, project });
+      const sessionResponse = await getSession(request(`/api/session?${query}`));
+      const logResponse = await getLog(request(`/api/log?${query}`));
+      focus(project, pathname, index + 1);
+      const snapshot = await postSnapshot(request("/api/agent/snapshot", { schemaVersion: 1 }, "POST", ownerCookie));
+      const payload = await snapshot.json();
+      reads.push({
+        session: sessionResponse.status,
+        sessionHasHistory: (await sessionResponse.text()).includes("Write a kiln checklist"),
+        log: logResponse.status,
+        logHasHistory: (await logResponse.text()).includes("Write a kiln checklist"),
+        snapshot: snapshot.status,
+        returnedPaths: payload.scope?.returnedPaths,
+        snapshotHasHistory: JSON.stringify(payload).includes("Write a kiln checklist"),
+      });
+    }
+    const refused = {
+      session: 403, sessionHasHistory: false, log: 403, logHasHistory: false,
+      snapshot: 200, returnedPaths: [], snapshotHasHistory: false,
+    };
+    expect({
+      fileRows: scan.snapshot.files.filter(file => openCodeSessionId(file.path) === "ses_clay").map(file => file.project),
+      catalogRows: conversationCatalogSnapshot().filter(row => openCodeSessionId(row.path) === "ses_clay").map(row => row.project),
+      reads,
+    }).toEqual({ fileRows: [], catalogRows: [], reads: locators.map(() => refused) });
+  };
+
+  fs.rmSync(sibling, { recursive: true });
+  const replacement = repo("kiln-sibling");
+  const replacementProject = projectForCwd(replacement)!;
+  expect(replacementProject).not.toBe(original.description.project);
+  const replacementLocator = openCodePath({ id: "ses_clay", cwd: sibling }, database, replacementProject);
+  await assertUnavailable(replacementProject, [original.path, replacementLocator], "b".repeat(32));
+
+  fs.rmSync(sibling, { recursive: true });
+  fs.mkdirSync(sibling, { recursive: true });
+  const directoryProject = projectForCwd(sibling)!;
+  expect(directoryProject).not.toBe(original.description.project);
+  const directoryLocator = openCodePath({ id: "ses_clay", cwd: sibling }, database, directoryProject);
+  await assertUnavailable(directoryProject, [original.path, directoryLocator], "c".repeat(32));
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {

@@ -955,6 +955,26 @@ export function projectForCwd(cwd: string): string | null {
 /** A native checkout hint can recover a deleted worktree. Conflicting Git
     evidence makes the session unavailable until its attribution agrees. */
 export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: string; repository: string }): ProjectInfo | null {
+  let checkoutExists = false;
+  if (hint) {
+    try {
+      fs.lstatSync(hint.checkout);
+      checkoutExists = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+    if (checkoutExists) {
+      // A remembered worktree mapping can outlive the checkout and must not
+      // stand in for live evidence after the path has been reused.
+      const liveRepository = worktreeFromGitFile(cwd)?.repo || repositoryRootForPath(cwd);
+      if (!liveRepository) return null;
+      try {
+        if (fs.realpathSync.native(liveRepository) !== fs.realpathSync.native(hint.repository)) return null;
+      } catch {
+        return null;
+      }
+    }
+  }
   const info = projectInfoFromCwd(cwd, undefined, true) ?? unresolvedProjectInfo();
   if (!hint) return info;
   if (info.repo) {
@@ -966,12 +986,10 @@ export function projectInfoForOpenCodeSession(cwd: string, hint?: { checkout: st
     }
   }
   if (info.worktree || info.project !== directoryProjectId(cwd)) return info;
-  try {
-    fs.lstatSync(hint.checkout);
-    return info;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return info;
-  }
+  // A native Git relation is enough to recover a deleted checkout. Once the
+  // path exists, however, it must resolve to that repository above. A plain
+  // directory at the reused path is conflicting evidence too.
+  if (checkoutExists) return null;
   try {
     const repository = fs.realpathSync.native(hint.repository);
     if (repositoryRootForPath(repository) !== repository) return info;

@@ -297,7 +297,7 @@ test("a deleted OpenCode worktree still groups under its parent repo", () => {
   };
   expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
   fs.mkdirSync(cwd, { recursive: true });
-  expect(projectInfoForOpenCodeSession(cwd, hint)?.project).toBe(directoryProjectId(fs.realpathSync.native(cwd)));
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toBeNull();
   fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repository, ".git", "worktrees", "kiln-notes")}\n`);
   expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
   const linkedRepository = path.join(SANDBOX, "linked-kiln-ledger");

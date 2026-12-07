@@ -27,13 +27,19 @@ function openCodeDataRoots(): string[] {
 }
 
 function projectForSession({ cwd, gitProject }: OpenCodeSession, dataRoots: readonly string[]) {
-  if (gitProject) for (const data of dataRoots) {
-    const container = path.join(data, "worktree", gitProject.id.slice(0, 6));
-    const relative = path.relative(container, cwd);
-    const name = relative.split(path.sep)[0];
-    if (name && name !== ".." && !path.isAbsolute(relative)) {
-      return projectInfoForOpenCodeSession(cwd, { checkout: path.join(container, name), repository: gitProject.repository });
+  if (gitProject) {
+    for (const data of dataRoots) {
+      const container = path.join(data, "worktree", gitProject.id.slice(0, 6));
+      const relative = path.relative(container, cwd);
+      const name = relative.split(path.sep)[0];
+      if (name && name !== ".." && !path.isAbsolute(relative)) {
+        return projectInfoForOpenCodeSession(cwd, { checkout: path.join(container, name), repository: gitProject.repository });
+      }
     }
+    // OpenCode can record sessions from arbitrary Git worktrees too. Apply
+    // the saved repository relation even when the cwd is outside its managed
+    // <data>/worktree container.
+    return projectInfoForOpenCodeSession(cwd, { checkout: cwd, repository: gitProject.repository });
   }
   return projectInfoForOpenCodeSession(cwd);
 }
