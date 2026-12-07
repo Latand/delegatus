@@ -63,6 +63,28 @@ beforeAll(async () => {
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 describe("checkForUpdate against a bare-repo remote", () => {
+  test("tracked history reaches an eligible revision beyond the former ten-commit slice", async () => {
+    const repo = join(root, "long-history");
+    await git(root, "init", "--initial-branch=main", repo);
+    writeFileSync(join(repo, "history.txt"), "0\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "serving revision");
+    const serving = await git(repo, "rev-parse", "HEAD");
+    const revisions: string[] = [];
+    for (let index = 1; index <= 11; index++) {
+      writeFileSync(join(repo, "history.txt"), `${index}\n`);
+      await git(repo, "commit", "-am", `main revision ${index}`);
+      revisions.push(await git(repo, "rev-parse", "HEAD"));
+    }
+    const history = await trackedUpdateHistory(repo, serving, revisions.at(-1)!);
+    expect(history).toHaveLength(11);
+    expect(history[10]).toBe(revisions[0]);
+    const firstPage = await trackedUpdateHistory(repo, serving, revisions.at(-1)!, 10, 0);
+    const continuation = await trackedUpdateHistory(repo, serving, revisions.at(-1)!, 10, firstPage.length);
+    expect(firstPage).toHaveLength(10);
+    expect(continuation).toEqual([revisions[0]]);
+  });
+
   test("reads the running revision from package.json and git", async () => {
     const running = await readRevision(checkout, "HEAD");
     expect(running.version).toBe("1.0.0");

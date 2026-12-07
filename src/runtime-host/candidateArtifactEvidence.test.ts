@@ -58,6 +58,7 @@ function api(evidence: CandidateArtifactEvidence, workflow: object, checkConclus
       app: { id: 15368 }, head_sha: binding.revision, output: { text: JSON.stringify(evidence) },
       external_id: candidateArtifactExternalId(evidence.producer),
     }] });
+    if (url.includes("/actions/workflows/")) return Response.json({ workflow_runs: [workflow] });
     expect(url).toContain("/actions/runs/31/attempts/2");
     return Response.json({ ...workflow });
   }) as typeof fetch;
@@ -189,7 +190,7 @@ test("the check is correlated with the exact successful trusted workflow attempt
 
 test("pending evidence and GitHub rate limits retain distinct causes", async () => {
   const pending = (async (url: string) => url.includes("check-runs") ? Response.json({ check_runs: [] })
-    : Response.json({ workflow_runs: [{ id: 6, head_sha: binding.revision, status: "queued", event: "push" }] })) as typeof fetch;
+    : Response.json({ workflow_runs: [{ id: 6, head_sha: binding.revision, head_branch: "main", status: "queued", event: "push" }] })) as typeof fetch;
   expect(await readCandidateArtifactEvidence("example/repo", binding, pending)).toMatchObject({
     state: "pending", detail: expect.stringContaining("still being measured (run 6)"),
   });
@@ -202,6 +203,33 @@ test("pending evidence and GitHub rate limits retain distinct causes", async () 
   ) satisfies typeof fetch;
   expect(await readCandidateArtifactEvidence("example/repo", binding, limited)).toMatchObject({
     state: "unavailable", retryAfter: "2026-01-01T00:00:00.000Z",
+  });
+});
+
+test("a failed workflow without a published evidence check is terminal", async () => {
+  const failed = { ...successfulRun, id: 32, status: "completed", conclusion: "failure" };
+  const fetcher = (async (url: string) => url.includes("check-runs?")
+    ? Response.json({ check_runs: [] })
+    : Response.json({ workflow_runs: [failed] })) as typeof fetch;
+  expect(await readCandidateArtifactEvidence("example/repo", binding, fetcher)).toMatchObject({
+    state: "refused", detail: expect.stringContaining("run 32 failed before publishing evidence"),
+  });
+});
+
+test("a live remeasurement supersedes an older refused artifact check", async () => {
+  const evidence = passingArtifact();
+  const active = { ...successfulRun, id: 32, status: "in_progress", conclusion: null };
+  const fetcher = (async (url: string) => {
+    if (url.includes("check-runs?")) return Response.json({ check_runs: [{
+      id: 4, name: CANDIDATE_ARTIFACT_CHECK, status: "completed", conclusion: "failure",
+      app: { id: 15368 }, head_sha: binding.revision, output: { text: JSON.stringify(evidence) },
+      external_id: candidateArtifactExternalId(evidence.producer),
+    }] });
+    if (url.includes("/actions/workflows/")) return Response.json({ workflow_runs: [active] });
+    return Response.json(successfulRun);
+  }) as typeof fetch;
+  expect(await readCandidateArtifactEvidence("example/repo", binding, fetcher)).toMatchObject({
+    state: "pending", detail: expect.stringContaining("still being measured (run 32)"),
   });
 });
 

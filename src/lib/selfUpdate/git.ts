@@ -143,8 +143,11 @@ export type CheckOutcome =
 export interface CheckInput { repo: string; remote: string; branch: string; installed?: string; fetchInstalled?: boolean }
 
 /** Mainline revisions ordered from the advertised tip back to the serving range. */
-export async function trackedUpdateHistory(repo: string, installed: string, tip: string): Promise<string[]> {
-  return (await git(repo, "rev-list", "--first-parent", "--max-count=10", `${installed}..${tip}`)).trim().split("\n").filter(Boolean);
+export async function trackedUpdateHistory(repo: string, installed: string, tip: string, limit = 1000, skip = 0): Promise<string[]> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000 || !Number.isSafeInteger(skip) || skip < 0) {
+    throw new Error("tracked update history page is invalid");
+  }
+  return (await git(repo, "rev-list", "--first-parent", `--max-count=${limit}`, `--skip=${skip}`, `${installed}..${tip}`)).trim().split("\n").filter(Boolean);
 }
 
 export async function updateRange(repo: string, base: string, target: string, countHint?: number): Promise<{ delta: UpdateDelta; behind: number }> {

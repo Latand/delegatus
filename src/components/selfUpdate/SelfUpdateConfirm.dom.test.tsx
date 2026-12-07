@@ -536,6 +536,30 @@ describe("a confirmed action keeps its answer in its own card and on screen", ()
     });
   }
 
+  test("a verified target entering measurement during confirmation gives a neutral Update result", async () => {
+    viewport = { width: 390, height: 844 };
+    const ready = { ...snapshot("ready"), mode: "managed", managedUpdate: {
+      state: "ready", target: rev(NEW, "1.11.0"), newer: null, delta: null, behind: 1,
+    }, update: idleUpdate(MANAGED_STEPS) } as unknown as Snapshot;
+    const measuring = { ...ready, managedUpdate: { state: "measuring", detail: "artifact run is still active" } } as Snapshot;
+    let posts = 0;
+    globals.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts++;
+        return new Response(JSON.stringify({ code: "no-verified-update", snapshot: measuring }), { status: 409, headers: { "content-type": "application/json" } });
+      }
+      return json(200, ready);
+    }) as typeof fetch;
+    await mount(<SelfUpdateDialog onClose={() => {}} />);
+    for (let tries = 0; tries < 40 && !dom.document.querySelector("[data-action='update']"); tries++) await wait(25);
+    await act(async () => { button(dom.document, "[data-action='update']").click(); });
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); });
+    await wait(30);
+    expect(posts).toBe(1);
+    expect(dom.document.querySelector("[data-selection='measuring']")).not.toBeNull();
+    expect(dom.document.querySelector("[data-section='update'] [data-error='action']")).toBeNull();
+  });
+
   /* The Update card's answer, at every size where the dialog scrolls. The
      confirmation scrolls to the card before the answer exists, and the answer
      adds lines under the button, so the lines are scrolled in once drawn. */

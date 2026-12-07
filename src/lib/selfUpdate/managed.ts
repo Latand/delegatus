@@ -220,17 +220,21 @@ export function readManagedRecord(file: string): ManagedRecord | null {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as ManagedRecord;
     if (typeof parsed.deploymentId !== "string" || typeof parsed.target !== "string") return null;
     // A saved explicit wait is historical evidence. It no longer holds update custody.
-    if ((parsed.phase as string) === "waiting-for-artifact") {
-      const { artifactWait, ...record } = parsed as ManagedRecord & { artifactWait?: { detail?: unknown; since?: unknown } };
-      return { ...record, phase: "failed", lastStep: parsed.lastStep ?? "image",
-        finishedAt: parsed.finishedAt ?? (typeof artifactWait?.since === "string" ? artifactWait.since : parsed.requestedAt),
-        error: parsed.error ?? (typeof artifactWait?.detail === "string" ? artifactWait.detail : "This explicit update was waiting for artifact verification"),
-        retryAfter: undefined, retryReason: undefined };
-    }
-    return parsed;
+    return normalizeLegacyArtifactWait(parsed as ManagedRecord & { artifactWait?: { detail?: unknown; since?: unknown } });
   } catch {
     return null;
   }
+}
+
+/** Old explicit-SHA waits can survive only in the host journal. Treat either
+ * persisted shape as a completed historical refusal and release custody. */
+export function normalizeLegacyArtifactWait<T extends ManagedRecord & { artifactWait?: { detail?: unknown; since?: unknown } }>(parsed: T): ManagedRecord {
+  if ((parsed.phase as string) !== "waiting-for-artifact") return parsed;
+  const { artifactWait, ...record } = parsed;
+  return { ...record, phase: "failed", lastStep: parsed.lastStep ?? "image",
+    finishedAt: parsed.finishedAt ?? (typeof artifactWait?.since === "string" ? artifactWait.since : parsed.requestedAt),
+    error: typeof artifactWait?.detail === "string" ? artifactWait.detail : parsed.error ?? "This explicit update was waiting for artifact verification",
+    retryAfter: undefined, retryReason: undefined };
 }
 
 export function writeManagedRecord(file: string, record: ManagedRecord): void {

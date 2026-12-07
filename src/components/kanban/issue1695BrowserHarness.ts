@@ -6027,7 +6027,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
  * fixture lists, so opening it is a real navigation. */
 export async function captureUpdateRecoveryFrames(browser: Browser, base: string, out: string, widths: readonly number[], agent: string) {
   fs.mkdirSync(out, { recursive: true });
-  const { MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
+  const { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
   const OLD = "7fb7345".padEnd(40, "1"), VERIFIED = "2fda8a4".padEnd(40, "e"), TIP = "c81d03f".padEnd(40, "5");
   const at = "2026-12-07T09:00:00.000Z", nextAt = "2026-12-07T10:00:00.000Z";
   const rev = (sha: string, version: string) => ({ sha, short: sha.slice(0, 7), version, date: "2026-12-07T08:00:00.000Z" });
@@ -6046,12 +6046,18 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
     deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
     steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
   const offered = { updateId: "deploy_fixture", live: false };
+  const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
+    attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
+      state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
+      tail: index === 2 ? ["checkout recovery fixture"] : [] })) };
   const states = [
     { name: "ready-newer-measuring", defining: "[data-newer='measuring']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready } },
     { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
     { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
     { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
       managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
     { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
       serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
     { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
@@ -6117,6 +6123,19 @@ export async function captureUpdateRecoveryFrames(browser: Browser, base: string
           return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
         });
         if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("failed")) {
+          const recovery = await card.locator("[data-agent]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()];
+            return { bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+          });
+          const button = await card.locator("[data-action='update-agent']").evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { bottom: rect.bottom, right: rect.right, left: rect.left };
+          });
+          if (recovery.bottom > height || recovery.right > width || button.bottom > height || button.left < 0 || button.right > width)
+            failures.push(`${tag}: recovery status or action is outside the opening phone view`);
+        }
         await page.screenshot({ path: path.join(out, `${tag}-first-screen.png`) });
         await card.locator(state.defining).scrollIntoViewIfNeeded();
         const measured = await card.evaluate((element) => {

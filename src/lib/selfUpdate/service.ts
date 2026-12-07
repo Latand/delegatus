@@ -55,6 +55,7 @@ import {
   observeDeployment,
   observeMissing,
   managedIdempotencyKey,
+  normalizeLegacyArtifactWait,
   readManagedRecord,
   requestManagedUpdate,
   writeManagedRecord,
@@ -1593,12 +1594,24 @@ export class SelfUpdateService {
     try {
       const serving = await this.managedServing();
       if (!serving || serving.viewer !== outcome.installed.sha) return this.managedUnavailable("The serving revision identities could not be confirmed");
-      const history = await trackedUpdateHistory(input.repo, serving.viewer, tip.sha);
-      let newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"] = null;
-      let measuring: GreenVerdict | undefined;
+      const scanFile = join(this.deps.dir, "managed-history-scan.json");
+      type HistoryScan = { version: 1; serving: string; tip: string; nextOffset: number; newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"]; measuringDetail?: string };
+      let savedScan: HistoryScan | null = null;
+      try {
+        const row = JSON.parse(readFileSync(scanFile, "utf8")) as HistoryScan;
+        if (row.version === 1 && row.serving === serving.viewer && row.tip === tip.sha && Number.isSafeInteger(row.nextOffset) && row.nextOffset > 0) savedScan = row;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return this.managedUnavailable("The saved main history scan is unreadable");
+      }
+      const offset = savedScan?.nextOffset ?? 0;
+      const pageSize = 1000;
+      const history = await trackedUpdateHistory(input.repo, serving.viewer, tip.sha, pageSize, offset);
+      let newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"] = savedScan?.newer ?? null;
+      let measuring: GreenVerdict | undefined = savedScan?.measuringDetail ? { state: "pending", detail: savedScan.measuringDetail } : undefined;
       let failed: GreenVerdict | undefined;
+      let reachedServingBoundary = false;
       for (const revision of history) {
-        if (!await this.managedForward(input.repo, serving, revision)) break;
+        if (!await this.managedForward(input.repo, serving, revision)) { reachedServingBoundary = true; break; }
         const artifact = await this.greenReader.readArtifact(this.deps.remote, revision, input.repo, { required: true });
         const verdict = artifact.state === "green"
           ? await this.greenReader.read(this.deps.remote, this.deps.branch, revision, input.repo, undefined, true, "managed-update")
@@ -1610,6 +1623,7 @@ export class SelfUpdateService {
           const [target, range] = revision === tip.sha ? [tip, { delta: outcome.delta, behind: outcome.behind }] : await Promise.all([
             this.deps.describe(input.repo, revision), updateRange(input.repo, serving.viewer, revision),
           ]);
+          rmSync(scanFile, { force: true });
           return { selection: { state: "ready", target, newer }, ...range, serving };
         }
         const pending = verdict.state === "pending";
@@ -1617,6 +1631,12 @@ export class SelfUpdateService {
         if (pending) measuring ??= verdict;
         else failed ??= verdict;
       }
+      if (!reachedServingBoundary && history.length === pageSize) {
+        writeJsonDurably(scanFile, { version: 1, serving: serving.viewer, tip: tip.sha, nextOffset: offset + history.length,
+          newer, measuringDetail: measuring?.detail ?? savedScan?.measuringDetail });
+        return noTarget("measuring", measuring?.detail ?? savedScan?.measuringDetail ?? "Checking the remaining tracked main revisions");
+      }
+      rmSync(scanFile, { force: true });
       return measuring ? noTarget("measuring", measuring.detail ?? "Verification is still in progress")
         : noTarget("none", failed?.detail ?? (failed ? "No newer revision passed verification" : "No newer revision is ahead of the serving components"));
     } catch (error) {
@@ -1751,12 +1771,28 @@ export class SelfUpdateService {
   }
 
   private async startManagedUpdate(clientKey: string): Promise<ActionResult> {
+    try { managedIdempotencyKey("0".repeat(40), clientKey); }
+    catch { return refuse(400, "cannot-update", "The update request key is invalid"); }
     await this.refreshManaged(true);
     const snapshot = await this.snapshot();
     if (snapshot.busy) return busy(snapshot.busy);
     if (this.managed?.trigger === "operator" && this.managed.idempotencyKey === managedIdempotencyKey(this.managed.target, clientKey)) {
       return { ok: true };
     }
+    const intentFile = join(this.deps.dir, `managed-intent-${clientKey}.json`);
+    let bound: Revision | null = null;
+    try {
+      const saved = JSON.parse(readFileSync(intentFile, "utf8")) as { version?: unknown; clientKey?: unknown; target?: Revision };
+      if (saved.version !== 1 || saved.clientKey !== clientKey || !saved.target || !/^[a-f0-9]{40}$/.test(saved.target.sha)) {
+        return refuse(409, "cannot-update", "The saved update intent is unreadable; check for updates before retrying");
+      }
+      bound = saved.target;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse(409, "cannot-update", "The saved update intent is unreadable; check for updates before retrying");
+    }
+    // A browser key is permanently bound before host dispatch. Replays after
+    // a lost response ask the host about the same target and idempotency key.
+    if (bound) return this.deploy(bound, clientKey);
     await this.check();
     const comparison = this.slice.managed;
     if (!comparison || comparison.selection.state !== "ready") return this.noVerifiedUpdate();
@@ -1765,6 +1801,7 @@ export class SelfUpdateService {
       return refuse(409, "no-verified-update", "The serving revisions changed. Check for updates again.");
     }
     if (this.retaining || managedActive(this.displayedManaged())) return busy("update");
+    writeJsonDurably(intentFile, { version: 1, clientKey, target: comparison.selection.target, createdAt: new Date(this.deps.now()).toISOString() });
     return this.deploy(comparison.selection.target, clientKey);
   }
 
@@ -1782,8 +1819,11 @@ export class SelfUpdateService {
     if (snapshot.mode === "managed") {
       await this.check();
       comparison = this.slice.managed;
-      if (!comparison || comparison.selection.state !== "ready") return this.noVerifiedUpdate();
-      target = comparison.selection.target.sha;
+      target = comparison?.selection.state === "ready"
+        ? comparison.selection.target.sha
+        : snapshot.update.target ?? "";
+      if (!/^[a-f0-9]{40}$/.test(target)) return stale();
+      if (comparison?.selection.state !== "ready") comparison = undefined;
     } else {
       const decision = await this.decide();
       if (!decision.record?.checkout || !snapshot.update.target || !/^[a-f0-9]{40}$/.test(snapshot.update.target)) return stale();
@@ -2496,11 +2536,16 @@ export class SelfUpdateService {
           const status = await this.deps.readDeployment(id);
           if (status && (!this.observedManaged || Date.parse(status.createdAt) >= Date.parse(this.observedManaged.requestedAt))) {
             const before = this.displayedManaged();
-            this.observedManaged = observeDeployment({
+            const base: ManagedRecord = {
               deploymentId: id, idempotencyKey: status.idempotencyKey, target: status.revision,
               targetShort: shortSha(status.revision), targetVersion: null, requestedAt: status.createdAt,
-              observed: {}, lastStep: null, finishedAt: null, phase: null, error: null, servingProgress: null,
-            }, status);
+              observed: {}, lastStep: null, finishedAt: null, phase: status.phase, error: status.error, servingProgress: status.servingProgress,
+            };
+            const legacy = normalizeLegacyArtifactWait(Object.assign(base, {
+              artifactWait: (status as unknown as { artifactWait?: { detail?: unknown; since?: unknown } }).artifactWait,
+            }));
+            this.observedManaged = legacy.phase === "failed" && (status.phase as string) === "waiting-for-artifact"
+              ? legacy : observeDeployment(base, status);
             const after = this.displayedManaged();
             if (after?.deploymentId !== before?.deploymentId || after?.phase !== before?.phase) {
               this.changes.emit();

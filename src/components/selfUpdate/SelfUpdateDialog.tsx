@@ -109,7 +109,10 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const payload = await response.json().catch(() => null) as ActionResponse | null;
-      if (!response.ok) record({ error: actionError(response.status, payload) });
+      const latest = payload?.snapshot ?? payload;
+      const measuringOnly = key === "update" && payload?.code === "no-verified-update"
+        && latest?.managedUpdate?.state === "measuring";
+      if (!response.ok && !measuringOnly) record({ error: actionError(response.status, payload) });
       else if (payload?.optionalCheckFailures?.length) record({ error: null, optionalCheckFailures: payload.optionalCheckFailures });
       const next = response.ok ? payload as Snapshot | null : payload?.snapshot;
       if (next && next.meta) feed.accept(next, ticket);

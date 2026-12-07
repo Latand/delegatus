@@ -61,7 +61,7 @@ function readRecord(file: string): AgentRecord | null {
 }
 
 function liveConversation(record: AgentRecord, receipt: AgentReceipt | null): string | null {
-  if (!receipt || receipt.state === "failed" || receipt.state === "conflicted" || receipt.hostExit) return null;
+  if (!receipt || receipt.state === "completed" || receipt.state === "failed" || receipt.state === "conflicted" || receipt.hostExit) return null;
   const grant = receipt.deployGrant;
   return grant?.grantedBy.kind === "update-panel" && grant.grantedBy.updateId === record.updateId
     && grant.revision === record.target && grant.project === record.project ? receipt.conversationId : null;
@@ -71,7 +71,9 @@ export function updateAgentView(directory: string, snapshot: Snapshot, ports: Up
   const updateId = failedUpdateId(snapshot);
   if (!updateId) return undefined;
   const record = readRecord(join(directory, "agent-fallback.json"));
-  const conversationId = record?.updateId === updateId ? liveConversation(record, ports.receipt(record.clientAttemptId)) : null;
+  // One live recovery agent owns the panel across successor deployment
+  // failures too; changing the displayed failure must not hide or replace it.
+  const conversationId = record ? liveConversation(record, ports.receipt(record.clientAttemptId)) : null;
   return conversationId ? { updateId, live: true, conversationId } : { updateId, live: false };
 }
 
@@ -80,7 +82,10 @@ function launchRecord(context: LaunchContext, updateId: string, generation: numb
   const reason = failed?.failure ? updateFailureDetail(snapshot.update) : failed?.tail.at(-1) ?? updateFailureDetail(snapshot.update);
   const duration = failed?.durationMs == null ? "an unknown duration" : `${failed.durationMs} ms`;
   const checkedAt = snapshot.mode === "managed" ? snapshot.check.at ?? snapshot.meta.serverTime : snapshot.meta.serverTime;
-  const evidence = snapshot.mode === "managed" ? "newest main revision with required CI green and verified artifact evidence"
+  const evidence = snapshot.mode === "managed"
+    ? snapshot.managedUpdate?.state === "ready" && snapshot.managedUpdate.target?.sha === target
+      ? "newest main revision with required CI green and verified artifact evidence"
+      : "the failed deployment target; verify current main ancestry, required CI and artifact evidence before requesting approval to change the running install"
     : "the failed checkout revision with exact-deploy CI green";
   return {
     ...context, updateId, generation, target, clientAttemptId: clientAttemptId(updateId, generation),
@@ -89,7 +94,7 @@ function launchRecord(context: LaunchContext, updateId: string, generation: numb
       'The operator pressed "Let an agent update" after an update of this Delegatus failed.',
       `Failed update: ${updateId} (${snapshot.mode}), target ${snapshot.update.target}, stopped at ${failed?.name ?? "an unknown step"} after ${duration}: ${JSON.stringify(reason.slice(0, 4000))}; rollback: ${snapshot.update.rolledBack ? "done" : "none"}.`,
       `Serving: web ${snapshot.serving.web?.sha || "unknown"}, host ${snapshot.serving.runtimeHost?.sha || "unknown"}.`,
-      `Target: ${target}, ${evidence} at ${checkedAt}. Deploy only this revision.`,
+      `Target: ${target}, ${evidence}${snapshot.managedUpdate?.state === "ready" ? ` at ${checkedAt}` : ""}. Keep investigation read-only until the target is verified.`,
       "1. Investigate read-only: deployment_status for the failed update where available and recent deployments, candidate log, health evidence, lifecycle_events. Explain the cause.",
       "2. Before each step that changes the running Delegatus (deployment, restart, rollback, installed files), state it and its effect, call request_attention and stop until the operator approves it here. One approval, one step.",
       '3. Deploy with deploy_exact_sha and poll deployment_status to a terminal phase (AGENTS.md, "Host deploy command and team authentication").',
@@ -109,6 +114,9 @@ export async function launchUpdateAgent(
     return await withFileTransactionAsync(file, "Update agent launch is busy", async (): Promise<UpdateAgentResult> => {
       if (!await current()) return { ok: false, status: 409, code: "stale-update", error: "The failed update changed. Refresh the Update panel." };
       const previous = readRecord(file);
+      const previousReceipt = previous ? ports.receipt(previous.clientAttemptId) : null;
+      const previousLive = previous && liveConversation(previous, previousReceipt);
+      if (previousLive) return { ok: true, state: "live", conversationId: previousLive };
       const matching = previous?.updateId === updateId ? previous : null;
       const receipt = matching ? ports.receipt(matching.clientAttemptId) : null;
       const live = matching && liveConversation(matching, receipt);

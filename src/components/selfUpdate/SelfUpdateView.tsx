@@ -495,7 +495,6 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
         {cause ? <p data-cause="" className="m-0 font-mono text-label [overflow-wrap:anywhere]">{cause}</p> : null}
         {retryGuidance ? <p data-retry-guidance="" className="m-0 text-label [overflow-wrap:anywhere]">{retryGuidance}</p> : null}
       </div>
-      {managed ? <ManagedSelection s={s} t={t} /> : null}
       {agent ? <p data-agent={agent.live ? "live" : "offered"} className={NOTE}>{t(agent.live ? "selfUpdate.agent.liveNote" : "selfUpdate.agent.note")}</p> : null}
       {offersUpdate || agent ? (
         <div data-failed-actions="" className="flex flex-wrap justify-end gap-2">
@@ -503,6 +502,7 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
           {agent ? <Button action="update-agent" label={t(agent.live ? "selfUpdate.agent.open" : "selfUpdate.agent.start")} onClick={actions.updateAgent} disabled={blocked} /> : null}
         </div>
       ) : null}
+      {managed ? <ManagedSelection s={s} t={t} /> : null}
       <UpdateOutcome state={state} t={t} />
       {steps(short, update.steps)}
     </section>
@@ -821,6 +821,7 @@ function InstallActionCard({ s, actions, state, t }: { s: Snapshot; actions: Vie
 
 export function SelfUpdateView({ snapshot: s, live, state, actions }: { snapshot: Snapshot; live: Live; state: ViewState; actions: ViewActions }) {
   const { t, locale } = useLocale();
+  const updateFailed = s.update.state === "failed";
   if (s.selfUpdateDisabled) return (
     <section data-section="updates-disabled" role="status" className={CARD}>
       <h2 className="m-0 text-body font-semibold text-primary">{t("selfUpdate.disabled.title")}</h2>
@@ -857,7 +858,7 @@ export function SelfUpdateView({ snapshot: s, live, state, actions }: { snapshot
       {/* On phones process health comes before the update log tails. */}
       <div className="flex flex-col gap-4 max-sm:gap-3 min-[900px]:grid min-[900px]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] min-[900px]:items-start">
         <div className="contents min-[900px]:flex min-[900px]:min-w-0 min-[900px]:flex-col min-[900px]:gap-4">
-          <div className="order-3 flex min-w-0 flex-col gap-3 min-[900px]:order-none">
+          <div className={`${updateFailed ? "order-1" : "order-3"} flex min-w-0 flex-col gap-3 min-[900px]:order-none`}>
             <UpdateSection s={s} state={state} actions={actions} t={t} />
             {s.previousAttempt?.state === "failed" ? <section data-section="previous-attempt" className={`${CARD} ${EDGE.danger}`}>
               <p className="m-0 text-ui text-danger">{t("selfUpdate.update.previousFailed", { target: s.previousAttempt.targetShort ?? "" })}</p>

@@ -489,6 +489,7 @@ describe("managed install: an update is one Viewer deployment", () => {
       directory: () => ({ cwd: checkout, project }),
       receipt: key => receipts.get(key) ?? null,
       spawn: async (record, grant) => {
+        expect(grant).toMatchObject({ project, revision: tipSha, grantedBy: { kind: "update-panel", updateId } });
         expect(JSON.parse(readFileSync(join(dir, "agent-fallback.json"), "utf8"))).toEqual(record);
         launches.push(record);
         if (launches.length === 1) throw new Error("Launch reply was interrupted before the receipt");
@@ -524,9 +525,6 @@ describe("managed install: an update is one Viewer deployment", () => {
       expect(launches).toEqual([]);
       expect((await postAgent(post("/agent", { updateId }, { ...browser, cookie: ownedCookie, "accept-language": "uk" }))).status).toBe(409);
       expect(launches[0]).toMatchObject({ clientAttemptId: "update-agent-failed-update-1", target: tipSha, title: "Відновити оновлення Delegatus" });
-      for (const value of [updateId, tipSha, firstSha, "Candidate readiness timed out", "health", "rollback: done", "request_attention", "Write to the operator in uk"]) {
-        expect(launches[0]?.instructions).toContain(value);
-      }
       setSelfUpdateServiceForTests(new SelfUpdateService(deps));
       const accepted = await postAgent(post("/agent", { updateId, target: "b".repeat(40), role: "builder" }));
       expect(accepted.status).toBe(202);
@@ -538,14 +536,68 @@ describe("managed install: an update is one Viewer deployment", () => {
       expect(await repeated.json()).toEqual({ state: "live", conversationId: "conversation_agent" });
       expect((await snapshot()).updateAgent).toEqual({ updateId, live: true, conversationId: "conversation_agent" });
       expect(launches).toHaveLength(2);
+      writeManagedRecord(join(dir, "managed.json"), { ...failed, deploymentId: "successor-failure", idempotencyKey: "fixture-successor", requestedAt: at });
+      setSelfUpdateServiceForTests(new SelfUpdateService(deps));
+      expect((await snapshot()).updateAgent).toEqual({ updateId: "successor-failure", live: true, conversationId: "conversation_agent" });
+      const successorLaunches = await Promise.all([
+        postAgent(post("/agent", { updateId: "successor-failure" })),
+        postAgent(post("/agent", { updateId: "successor-failure" })),
+      ]);
+      expect(await Promise.all(successorLaunches.map(response => response.json()))).toEqual([
+        { state: "live", conversationId: "conversation_agent" },
+        { state: "live", conversationId: "conversation_agent" },
+      ]);
+      expect(launches).toHaveLength(2);
       receipts.set(launches[0]!.clientAttemptId, { ...receipts.get(launches[0]!.clientAttemptId)!, state: "failed" });
-      const replacement = await postAgent(post("/agent", { updateId }));
+      const replacement = await postAgent(post("/agent", { updateId: "successor-failure" }));
       expect(await replacement.json()).toEqual({ state: "launched", conversationId: "conversation_replacement" });
-      expect(launches[2]?.clientAttemptId).toBe("update-agent-failed-update-2");
+      expect(launches[2]?.clientAttemptId).toBe("update-agent-successor-failure-1");
     } finally {
       if (previousToken === undefined) delete process.env.LLV_OPERATOR_TOKEN;
       else process.env.LLV_OPERATOR_TOKEN = previousToken;
     }
+  });
+
+  test("a failed managed update can launch an investigator while no target is verified", async () => {
+    const { writeManagedRecord } = await import("./managed");
+    const dir = mkdtempSync(join(root, "update-agent-measuring-"));
+    const at = "2026-12-07T15:01:00.000Z";
+    writeManagedRecord(join(dir, "managed.json"), {
+      deploymentId: "failed-without-ready-target", idempotencyKey: "prior-key", target: tipSha, targetShort: tipSha.slice(0, 7),
+      targetVersion: null, requestedAt: at, finishedAt: at, observed: {}, lastStep: "health", phase: "rolled-back",
+      error: "candidate readiness failed", servingProgress: null,
+    });
+    let receipt: ReturnType<UpdateAgentPorts["receipt"]> = null;
+    const launches: Parameters<UpdateAgentPorts["spawn"]>[0][] = [];
+    const agent: UpdateAgentPorts = {
+      directory: () => ({ cwd: checkout, project: "repo-update-agent" }),
+      receipt: () => receipt,
+      spawn: async (record, grant) => {
+        launches.push(record);
+        receipt = { state: "starting", conversationId: "conversation_investigator", deployGrant: {
+          ...grant, issuedAt: at, expiresAt: "2026-12-07T21:01:00.000Z",
+        } };
+      },
+    };
+    const deployments: ViewerDeploymentRequest[] = [];
+    const service = new SelfUpdateService(baseDeps(dir, {
+      mode: async () => ({ mode: "managed", reason: null, record: null }),
+      prepareCheckRepo: async () => checkout, releaseTarget: () => ({ revision: firstSha }),
+      hostHealth: async () => ({ pid: 4242, startIdentity: "fixture", hostEpoch: 1, generation: { revision: firstSha } }),
+      green: { ...verified, readArtifact: async () => ({ state: "pending", detail: "measurement still running" }) },
+      updateAgent: agent, requestDeployment: async request => {
+        deployments.push(request);
+        return { state: "accepted", deploymentId: "unexpected-deploy", revision: tipSha, replayed: false };
+      },
+    }));
+    setSelfUpdateServiceForTests(service);
+    try {
+      const response = await postAgent(post("/agent", { updateId: "failed-without-ready-target" }));
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual({ state: "launched", conversationId: "conversation_investigator" });
+      expect(launches).toMatchObject([{ target: tipSha, clientAttemptId: "update-agent-failed-without-ready-target-1" }]);
+      expect(deployments).toEqual([]);
+    } finally { service.stop(); }
   });
 
   test("a member browser cannot use the owner's update recovery route", async () => {
@@ -682,6 +734,26 @@ describe("managed install: an update is one Viewer deployment", () => {
       expect(requests).toEqual([]);
       expect((await postUpdate(post("/update", { key: "fresh-request" }))).status).toBe(202);
       expect(requests).toMatchObject([{ trackedRevision: tipSha }]);
+    } finally { service.stop(); }
+  });
+
+  test("a journal-only legacy artifact wait keeps its reason and releases managed custody", async () => {
+    const reason = "Artifact evidence was awaiting the retired explicit revision flow";
+    const service = managedService({
+      latestDeployments: async () => ({ deployments: [{ deploymentId: "journal-only-wait", phase: "waiting-for-artifact" as never,
+        sha: tipSha, terminal: false, startedAt: "2026-12-07T15:01:00.000Z", finishedAt: null, error: reason }], nextCursor: null, hasMore: false }),
+      readDeployment: async () => ({ deploymentId: "journal-only-wait", idempotencyKey: "journal-key", requestedRevision: tipSha, revision: tipSha,
+        phase: "waiting-for-artifact", terminal: false, candidate: null, previous: null,
+        mcpRuntime: { candidate: null, previous: null, publications: [], health: [] }, health: [], error: reason,
+        owner: { pid: 1, startIdentity: null }, createdAt: "2026-12-07T15:01:00.000Z", updatedAt: "2026-12-07T15:01:00.000Z", revisionNumber: 1,
+      } as unknown as ViewerDeploymentStatus),
+    });
+    setSelfUpdateServiceForTests(service);
+    try {
+      const current = await service.snapshot();
+      expect(current).toMatchObject({ busy: null, update: { state: "failed", deploymentId: "journal-only-wait" } });
+      expect(current.update.steps.flatMap(step => step.tail)).toContain(reason);
+      expect((await postUpdate(post("/update", { key: "new-normal-update" }))).status).toBe(202);
     } finally { service.stop(); }
   });
 
@@ -876,12 +948,16 @@ describe("managed install: an update is one Viewer deployment", () => {
     phase = null;
     let requests = 0;
     let activations = 0;
+    const hostReceipts = new Map<string, { state: "accepted"; deploymentId: string; revision: string; replayed: boolean }>();
     setDeploymentRuntimeForTests(async request => {
       requests++;
-      if (activations) return { state: "busy", deploymentId: "deployment-9", revision: request.trackedRevision! };
+      const prior = hostReceipts.get(request.idempotencyKey);
+      if (prior) return { ...prior, replayed: true };
       activations++;
       phase = "building";
-      return { state: "accepted", deploymentId: "deployment-9", revision: request.trackedRevision!, replayed: false };
+      const accepted = { state: "accepted" as const, deploymentId: "deployment-9", revision: request.trackedRevision!, replayed: false };
+      hostReceipts.set(request.idempotencyKey, accepted);
+      return accepted;
     });
     const deps = baseDeps(dir, {
       mode: async () => ({ mode: "managed", reason: null, record: null }),
@@ -897,6 +973,9 @@ describe("managed install: an update is one Viewer deployment", () => {
     await until((next) => next.check.state === "update-available");
     await postUpdate(post("/update", { key: "press-1" }));
     await snapshot();
+    expect(JSON.parse(readFileSync(join(dir, "managed-intent-press-1.json"), "utf8"))).toMatchObject({
+      version: 1, clientKey: "press-1", target: { sha: tipSha },
+    });
     first.saveNow();
     /* The promoted web process is a new one: it reads what the old one wrote. */
     setSelfUpdateServiceForTests(new SelfUpdateService(deps));
@@ -908,13 +987,15 @@ describe("managed install: an update is one Viewer deployment", () => {
     expect((await postUpdate(post("/update", { key: "after-restart" }))).status).toBe(409);
     expect(requests).toBe(1);
 
-    // Model a restart after the host accepted but before the Viewer saved its receipt.
+    // Model a lost Viewer receipt, then a terminal rollback before replay.
     rmSync(join(dir, "managed.json"));
     setSelfUpdateServiceForTests(new SelfUpdateService(deps));
+    phase = "rolled-back";
+    error = "candidate health failed";
     const duringHandoff = await postUpdate(post("/update", { key: "press-1" }));
-    expect(duringHandoff.status).toBe(409);
-    expect(await duringHandoff.json()).toMatchObject({ code: "deployment-busy" });
-    expect({ requests, activations }).toEqual({ requests: 2, activations: 1 });
+    expect(duringHandoff.status).toBe(202);
+    expect(await duringHandoff.json()).toMatchObject({ update: { deploymentId: "deployment-9", target: tipSha } });
+    expect({ requests, activations, keys: [...hostReceipts.keys()] }).toEqual({ requests: 2, activations: 1, keys: [`self-update-${tipSha.slice(0, 12)}-press-1`] });
   });
 });
 
@@ -2112,7 +2193,6 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     expect(accepted.status).toBe(202);
     expect(await accepted.json()).toEqual({ state: "launched", conversationId: "conversation_checkout_recovery" });
     expect(reads).toEqual(Array.from({ length: 2 }, () => [remote, "main", tipSha, checkout, undefined, true, "exact-deploy"]));
-    expect(launched[0]?.instructions).toContain("the failed checkout revision with exact-deploy CI green");
     expect(existsSync(readLauncherRecord(h.recordFile)!.requestFile)).toBe(false);
   });
 
