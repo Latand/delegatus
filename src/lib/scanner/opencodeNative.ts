@@ -170,6 +170,7 @@ interface SessionRow {
   time_created: number | null;
   time_updated: number | null;
   project_id: string | null;
+  is_git: 0 | 1;
   repository: string | null;
 }
 
@@ -187,6 +188,7 @@ const SESSION_COLUMNS = `
   CASE WHEN ${SESSION_METADATA_FITS} THEN s.time_created END AS time_created,
   CASE WHEN ${SESSION_METADATA_FITS} THEN s.time_updated END AS time_updated,
   CASE WHEN octet_length(project.id) BETWEEN 6 AND 64 THEN project.id END AS project_id,
+  CASE WHEN octet_length(project.vcs) = 3 THEN project.vcs = 'git' ELSE 0 END AS is_git,
   CASE WHEN octet_length(project.worktree) <= ${MAX_PATH_BYTES}
     AND octet_length(project.vcs) = 3 AND project.vcs = 'git'
     AND octet_length(project.id) BETWEEN 6 AND 64
@@ -216,6 +218,9 @@ function sessionFromRow(row: SessionRow): OpenCodeSession | null {
   const gitProject = row.project_id && /^[a-f0-9]{6,64}$/.test(row.project_id) && absoluteDirectory(row.repository)
     ? { id: row.project_id, repository: path.normalize(row.repository) }
     : undefined;
+  // Incomplete Git evidence, including a prefix collision, cannot authorize
+  // falling back to whichever project now occupies the recorded directory.
+  if (row.is_git === 1 && !gitProject) return null;
   return {
     id: row.id,
     cwd: path.normalize(row.directory),
@@ -330,18 +335,29 @@ function readMessages(db: Database, sessionId: string): Buffer {
   return Buffer.concat(lines.reverse(), bytes);
 }
 
+function sessionMetadata(db: Database, sessionId: string): OpenCodeSession | null {
+  const row = db.query<SessionRow, [string]>(`
+    SELECT ${SESSION_COLUMNS} FROM ${SESSION_FROM} WHERE s.id = ?
+  `).get(sessionId);
+  return row ? sessionFromRow(row) : null;
+}
+
+export function readOpenCodeNativeMetadata(filename: string, sessionId: string) {
+  const source = inspectSource(filename);
+  if (!source || source === "missing") return null;
+  return readDatabase(filename, source, db => sessionMetadata(db, sessionId), null);
+}
+
 export function readOpenCodeNativeSession(
   filename: string,
   sessionId: string,
   admits: (session: OpenCodeSession) => boolean,
+  admittedStamp?: string,
 ): { value: Buffer | null; stamp: string } | null {
   const source = inspectSource(filename);
-  if (!source || source === "missing") return null;
+  if (!source || source === "missing" || (admittedStamp !== undefined && source.stamp !== admittedStamp)) return null;
   return readDatabase(filename, source, db => {
-    const row = db.query<SessionRow, [string]>(`
-      SELECT ${SESSION_COLUMNS} FROM ${SESSION_FROM} WHERE s.id = ?
-    `).get(sessionId);
-    const session = row && sessionFromRow(row);
+    const session = sessionMetadata(db, sessionId);
     return session && admits(session) ? readMessages(db, session.id) : null;
   }, null);
 }

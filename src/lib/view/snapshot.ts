@@ -1,4 +1,5 @@
 import { snapshotSpawnsFromRegistry, type RegistryFile, type SnapshotSpawnProjection } from "@/lib/agent/registry";
+import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
 import type { FileEntry } from "@/lib/types";
 
 import { compactText } from "./compactText";
@@ -136,16 +137,18 @@ export async function composeSnapshot(input: { request: SnapshotRequestV1; files
   }
   const returnedPaths = resolvedEntries.map(({ entry }) => entry.path);
   let textRemaining = MAX_TEXT_BYTES;
-  const conversations = resolvedEntries.map(({ entry, resolvedFrom }) => {
+  const conversations: SnapshotConversation[] = [];
+  for (const { entry, resolvedFrom } of resolvedEntries) {
     const card = conversation(entry);
     if (resolvedFrom) card.resolvedFrom = resolvedFrom;
     if (input.request.text?.include !== false) {
-      const text = compactText(entry, input.request.text?.lastMessages ?? 6, input.request.text?.maxCharsPerConversation ?? 3000, textRemaining);
+      const openCode = entry.engine === "opencode" ? await readOpenCodeSnapshot(entry.path) : null;
+      const text = compactText(entry, input.request.text?.lastMessages ?? 6, input.request.text?.maxCharsPerConversation ?? 3000, textRemaining, openCode?.data);
       textRemaining -= text.messages.reduce((total, message) => total + Buffer.byteLength(message.text, "utf8"), 0);
       card.text = text;
     }
-    return card;
-  });
+    conversations.push(card);
+  }
   const omittedCount = scope.all.length - returnedPaths.length - stubs.length;
   const snapshot: ViewerSnapshotV1 = {
     ok: true, schemaVersion: 1, capability: "viewer.snapshot", generatedAt: new Date(now).toISOString(),

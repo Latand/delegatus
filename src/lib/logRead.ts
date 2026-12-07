@@ -118,7 +118,7 @@ async function readUtf8Slice(fh: fs.FileHandle, from: number, to: number): Promi
     excluded at this page's leading edge. */
 export async function readHistoryChunk(pathname: string, beforeInput: number, bytes = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
   if (openCodeSessionId(pathname)) {
-    const snapshot = allowed(pathname) ? readOpenCodeSnapshot(pathname) : null;
+    const snapshot = allowed(pathname) ? await readOpenCodeSnapshot(pathname) : null;
     if (!snapshot || (revision !== undefined && snapshot.revision !== revision)) return null;
     const end = Math.min(snapshot.data.length, Number.isFinite(beforeInput) ? Math.max(0, Math.floor(beforeInput)) : 0);
     const chunk = openCodeChunk(snapshot.data, Math.max(0, end - bytes), end);
@@ -165,7 +165,7 @@ export async function readHistoryChunk(pathname: string, beforeInput: number, by
  */
 export async function readTailChunk(pathname: string, offsetInput: number, budget = MAX_CHUNK, allowed: (pathname: string) => boolean = pathAllowed, revision?: string): Promise<LogChunk | null> {
   if (openCodeSessionId(pathname)) {
-    const snapshot = allowed(pathname) ? readOpenCodeSnapshot(pathname) : null;
+    const snapshot = allowed(pathname) ? await readOpenCodeSnapshot(pathname) : null;
     if (!snapshot) return null;
     const size = snapshot.data.length;
     const reset = revision !== snapshot.revision && (offsetInput > 0 || revision !== undefined);

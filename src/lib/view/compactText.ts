@@ -3,7 +3,6 @@ import fs from "node:fs";
 import { redactSecrets } from "@/lib/review";
 import { redactKnownProviderSecrets } from "@/lib/accounts/providerSecretRedaction";
 import { openclawMessage } from "@/lib/scanner/openclawNative";
-import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
 import { normalizeSessionLine } from "@/lib/session/reader";
 import type { FileEntry } from "@/lib/types";
 
@@ -76,12 +75,11 @@ function contentText(value: unknown): string {
   if (!Array.isArray(value)) return "";
   return value.filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === "object" && !Array.isArray(part)).filter((part) => part.type === "text").map((part) => text(part.text)).join("\n");
 }
-function tailMessages(entry: FileEntry): { messages: CompactMessage[]; scannedBytes: number; error: boolean } {
+function tailMessages(entry: FileEntry, openCodeData?: Buffer): { messages: CompactMessage[]; scannedBytes: number; error: boolean } {
   if (entry.engine === "opencode") {
-    const snapshot = readOpenCodeSnapshot(entry.path);
-    if (!snapshot) return { messages: [], scannedBytes: 0, error: true };
+    if (!openCodeData) return { messages: [], scannedBytes: 0, error: true };
     const messages: CompactMessage[] = [];
-    for (const line of snapshot.data.toString("utf8").trimEnd().split("\n")) {
+    for (const line of openCodeData.toString("utf8").trimEnd().split("\n")) {
       if (!line) continue;
       for (const { record } of normalizeSessionLine("opencode", object(JSON.parse(line)))) {
         if (record.kind === "message" && (record.role === "user" || record.role === "assistant")) {
@@ -89,7 +87,7 @@ function tailMessages(entry: FileEntry): { messages: CompactMessage[]; scannedBy
         }
       }
     }
-    return { messages, scannedBytes: snapshot.data.length, error: false };
+    return { messages, scannedBytes: openCodeData.length, error: false };
   }
   let data: string; let scannedBytes: number;
   let descriptor: number | null = null;
@@ -150,8 +148,8 @@ function truncateUtf8(value: string, maxCodePoints: number, maxBytes: number): {
   return { value: output, truncated: false };
 }
 
-export function compactText(entry: FileEntry, lastMessages: number, maxChars: number, remainingBytes: number): NonNullable<SnapshotConversation["text"]> {
-  const tail = tailMessages(entry);
+export function compactText(entry: FileEntry, lastMessages: number, maxChars: number, remainingBytes: number, openCodeData?: Buffer): NonNullable<SnapshotConversation["text"]> {
+  const tail = tailMessages(entry, openCodeData);
   const messages = tail.messages.slice(-lastMessages);
   let usedCodePoints = 0;
   let usedBytes = 0;

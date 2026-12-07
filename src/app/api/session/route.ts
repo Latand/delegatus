@@ -20,7 +20,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ReturnType<t
   const conversationId = req.nextUrl.searchParams.get("conversationId");
   const requestedPath = req.nextUrl.searchParams.get("path") ?? "";
   if (!conversationId && openCodeSessionId(requestedPath)) {
-    const session = readOpenCodeSession(requestedPath);
+    const session = await readOpenCodeSession(requestedPath);
     return session ? NextResponse.json(session) : NextResponse.json({ error: "OpenCode session is unavailable" }, { status: 404 });
   }
   const target = await readAgentSessionTarget(conversationId, requestedPath, req.signal);

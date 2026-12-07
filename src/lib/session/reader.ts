@@ -556,8 +556,8 @@ function readCodex(pathname: string): SessionReadResult {
   return out;
 }
 
-export function readOpenCodeSession(pathname: string): SessionReadResult | null {
-  const snapshot = readOpenCodeSnapshot(pathname);
+export async function readOpenCodeSession(pathname: string): Promise<SessionReadResult | null> {
+  const snapshot = await readOpenCodeSnapshot(pathname);
   if (!snapshot) return null;
   const out: SessionReadResult = { path: pathname, engine: "opencode", messages: [], reasoning: [], tools: [], traces: [] };
   for (const obj of parseJsonl(snapshot.data.toString("utf8"))) {

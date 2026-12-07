@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +18,7 @@ import { POST as postSnapshot } from "@/app/api/agent/snapshot/route";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { readHistoryChunk, readTailChunk } from "@/lib/logRead";
 import { LogTailStreamSession, type LogTailStreamEvent } from "@/lib/logTailStream";
+import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
 import { readOpenCodeSession } from "@/lib/session/reader";
 import type { Member } from "@/lib/team/contract";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
@@ -56,6 +58,7 @@ function session(id: string, cwd: string, title: string, projectId = "global") {
 }
 
 const gitProjectId = createHash("sha1").update("git-remote:fictional.example/clay-lab").digest("hex");
+const collidingProjectId = gitProjectId.slice(0, 6) + (gitProjectId[6] === "d" ? "e" : "d") + "e".repeat(33);
 function deletedNativeCheckout() {
   db.query("INSERT INTO project VALUES (?, ?, 'git')").run(gitProjectId, repoA);
   const native = path.join(openCodeDataDirectory(), "worktree", gitProjectId.slice(0, 6), "kiln-notes");
@@ -71,12 +74,29 @@ function part(sessionId: string, id: string, ordinal: number, data: { type: stri
   db.query("INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, ?, ?, ?)").run(sessionId, id, ordinal, data.type, start, start, JSON.stringify(data));
 }
 
-function repo(name: string, remoteName = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")): string {
+function repo(name: string, remoteName: string | null = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")): string {
   const cwd = path.join(root, name);
   fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
   fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
-  fs.writeFileSync(path.join(cwd, ".git", "config"), `[core]\nrepositoryformatversion = 0\n[remote \"origin\"]\nurl = https://fictional.example/${remoteName}.git\n`);
+  const origin = remoteName === null ? "" : `[remote "origin"]\nurl = https://fictional.example/${remoteName}.git\n`;
+  fs.writeFileSync(path.join(cwd, ".git", "config"), `[core]\nrepositoryformatversion = 0\n${origin}`);
   return cwd;
+}
+
+function seedLocalRoot(cwd: string): string {
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+      GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      GIT_AUTHOR_DATE: new Date(start).toISOString(), GIT_COMMITTER_DATE: new Date(start).toISOString(),
+    },
+  }).trim();
+  git("init", "--quiet", "--template=", "--initial-branch=main");
+  const id = git("commit-tree", git("write-tree"), "-m", "Seed local clay");
+  git("update-ref", "refs/heads/main", id);
+  return id;
 }
 
 function claudeTranscript(id: string): string {
@@ -158,7 +178,7 @@ test("v2.4.5 discovery, canonical grouping and normalized text reach the feed re
   expect(deleted.conversationCatalog?.find(entry => entry.path === file.path)).toMatchObject({ project: file.project, worktree: file.worktree });
   const page = await loadConversationCatalogPage(deleted.conversationCatalog!, { project: file.project });
   expect(page.items.map(entry => entry.path)).toEqual([file.path]);
-  const read = readOpenCodeSession(file.path);
+  const read = await readOpenCodeSession(file.path);
   expect(read?.messages.map(({ role, text }) => [role, text])).toEqual([
     ["user", "Write a kiln checklist 🏺"],
     ["assistant", "Wait for the kiln to cool.\nCheck the temperature.\nThen record the color."],
@@ -176,29 +196,26 @@ test("a cold native worktree needs unique Git project evidence", async () => {
   const parent = projectForCwd(repoA)!;
   const grouped = (await describeClay())!;
   expect(grouped.description).toMatchObject({ project: parent, worktree: "kiln-notes", projectRoot: repoA });
-  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(grouped.path))?.messages).toHaveLength(2);
 
-  const collidingProjectId = gitProjectId.slice(0, 6) + (gitProjectId[6] === "d" ? "e" : "d") + "e".repeat(33);
   db.query("INSERT INTO project VALUES (?, ?, 'git')").run(collidingProjectId, repoB);
-  const ambiguous = (await describeClay())!;
-  expect(ambiguous.description.project).toStartWith("dir-");
-  expect(readOpenCodeSession(grouped.path)).toBeNull();
-  expect(readOpenCodeSession(ambiguous.path)?.messages).toHaveLength(2);
+  expect(await describeClay()).toBeUndefined();
+  expect(await readOpenCodeSession(grouped.path)).toBeNull();
   db.query("DELETE FROM project WHERE worktree = ?").run(repoB);
   expect((await describeClay())?.path).toBe(grouped.path);
-  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(grouped.path))?.messages).toHaveLength(2);
 
   const foreign = repo(path.relative(root, native));
   const replacement = openCodePath({ id: "ses_clay", cwd: path.join(native, "notes") }, database, projectForCwd(foreign)!);
   expect(await describeClay()).toBeUndefined();
-  expect(readOpenCodeSession(grouped.path)).toBeNull();
-  expect(readOpenCodeSession(replacement)).toBeNull();
+  expect(await readOpenCodeSession(grouped.path)).toBeNull();
+  expect(await readOpenCodeSession(replacement)).toBeNull();
   fs.rmSync(native, { recursive: true });
   expect((await describeClay())?.path).toBe(grouped.path);
-  expect(readOpenCodeSession(grouped.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(grouped.path))?.messages).toHaveLength(2);
   db.query("UPDATE project SET worktree = ? WHERE id = ?").run(path.join(repoA, "unverified-subdirectory"), gitProjectId);
   expect((await describeClay())?.description.project).toStartWith("dir-");
-  expect(readOpenCodeSession(grouped.path)).toBeNull();
+  expect(await readOpenCodeSession(grouped.path)).toBeNull();
 });
 
 test("active WAL reads expose committed rows without modifying the source or its sidecars", async () => {
@@ -290,11 +307,11 @@ test("missing, unsupported, incomplete and oversized native data stay isolated",
   db.exec("INSERT INTO session_message VALUES ('msg_corrupt', 'ses_clay', 'user', 3, 0, 0, '{')");
   message("msg_large", "ses_clay", "user", 4, { text: "x".repeat(200_000) });
   message("msg_empty", "ses_clay", "assistant", 5, { content: [] });
-  expect(readOpenCodeSession(file.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(file.path))?.messages).toHaveLength(2);
   const fake = openCodePath({ id: "ses_glaze", cwd: checkout }, database, file.description.project);
-  expect(readOpenCodeSession(fake)).toBeNull();
+  expect(await readOpenCodeSession(fake)).toBeNull();
   db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(repoB);
-  expect(readOpenCodeSession(file.path)).toBeNull();
+  expect(await readOpenCodeSession(file.path)).toBeNull();
   expect(pathAllowedWithRoots(database, [["claude-projects", root]])).toBe(false);
 });
 
@@ -595,10 +612,20 @@ function workspaceRequests(project: string, fixtureKey = "a".repeat(32)) {
   return { request, ownerCookie };
 }
 
-test("a replacement checkout cannot inherit OpenCode history through the catalog, session, log or focused snapshot", async () => {
+test.each([
+  ["a deleted checkout gets a different origin", "checkout", "replacement-clay", false],
+  ["a deleted checkout gets a repository without origin", "checkout", null, false],
+  ["a deleted checkout's recorded parent gets a repository without origin", "parent", null, false],
+  ["a main checkout gets a repository without origin", "main", null, false],
+  ["native IDs collide and a replacement occupies the deleted checkout", "checkout", "replacement-clay", true],
+] as const)("withholds OpenCode history and both locators when %s", async (_scenario, replaced, origin, collision) => {
   const native = deletedNativeCheckout();
+  const mainCheckout = replaced === "main";
+  const cwd = mainCheckout ? repoA : path.join(native, "notes");
+  if (mainCheckout) db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(cwd);
   const original = (await completedFileScan({ revalidate: false })).snapshot.files.find(file => file.title === "Kiln notebook")!;
-  expect(original).toMatchObject({ project: projectForCwd(repoA), worktree: "kiln-notes" });
+  expect(original.project).toBe(projectForCwd(repoA)!);
+  expect(original.worktree).toBe(mainCheckout ? undefined : "kiln-notes");
   const focus = (project: string, pathname: string, sequence: number) => upsertPresence({
     schemaVersion: 1, viewSessionId: "reuse-view", deviceId: "reuse-desktop",
     device: { kind: "desktop", browser: "chrome" }, visibility: "visible", sequence, inputSequence: sequence,
@@ -613,10 +640,15 @@ test("a replacement checkout cannot inherit OpenCode history through the catalog
   expect(before.status).toBe(200);
   expect(await before.text()).toContain("Write a kiln checklist");
 
-  const replacement = repo(path.relative(root, native));
-  const project = projectForCwd(replacement)!;
+  const target = replaced === "checkout" ? native : repoA;
+  fs.rmSync(target, { recursive: true, force: true });
+  const replacement = repo(path.relative(root, target), origin);
+  if (origin === null) expect(seedLocalRoot(replacement)).not.toBe(gitProjectId);
+  if (collision) db.query("INSERT INTO project VALUES (?, ?, 'git')").run(collidingProjectId, repoB);
+  const project = projectIdentityFromRepositoryRoot(replacement)!.project;
   expect(project).not.toBe(original.project);
-  const replacementPath = openCodePath({ id: "ses_clay", cwd: path.join(native, "notes") }, database, project);
+  const replacementPath = openCodePath({ id: "ses_clay", cwd }, database, project);
+  const warmLocatorHasHistory = (await readOpenCodeSession(original.path)) !== null;
   const { request, ownerCookie } = workspaceRequests(project);
   const scan = await currentFileScan({ fresh: true });
   const paths = [original.path, replacementPath];
@@ -645,10 +677,25 @@ test("a replacement checkout cannot inherit OpenCode history through the catalog
     snapshot: 200, returnedPaths: [], snapshotHasHistory: false,
   };
   expect({
+    warmLocatorHasHistory,
     fileRows: scan.snapshot.files.filter(file => openCodeSessionId(file.path) === "ses_clay").map(file => file.project),
     catalogRows: conversationCatalogSnapshot().filter(row => openCodeSessionId(row.path) === "ses_clay").map(row => row.project),
     reads,
-  }).toEqual({ fileRows: [], catalogRows: [], reads: [refused, refused] });
+  }).toEqual({ warmLocatorHasHistory: false, fileRows: [], catalogRows: [], reads: [refused, refused] });
+});
+
+test.each(["cached ID", "root commit"] as const)("keeps OpenCode history in an origin-less repository with its matching %s", async (source) => {
+  const local = repo("Local Clay", null);
+  const rootCommit = seedLocalRoot(local);
+  const id = source === "cached ID" ? gitProjectId : rootCommit;
+  if (source === "cached ID") {
+    fs.writeFileSync(path.join(local, ".git", "opencode"), `${id}\n`);
+  }
+  db.query("INSERT INTO project VALUES (?, ?, 'git')").run(id, local);
+  db.query("UPDATE session_v2 SET project_id = ?, directory = ? WHERE id = 'ses_clay'").run(id, local);
+  const original = (await discoverOpenCodeSessions()).entries.find(entry => openCodeSessionId(entry.path) === "ses_clay");
+  expect(original?.description.project).toBe(projectForCwd(local)!);
+  expect((await readOpenCodeSession(original!.path))?.messages).toHaveLength(2);
 });
 
 test("native Git attribution rejects reused sibling worktree paths and plain directories on every reader", async () => {
@@ -661,7 +708,7 @@ test("native Git attribution rejects reused sibling worktree paths and plain dir
   const live = await discoverOpenCodeSessions();
   const original = live.entries.find(entry => openCodeSessionId(entry.path) === "ses_clay")!;
   expect(original.description).toMatchObject({ project: projectForCwd(repoA), worktree: "kiln-sibling" });
-  expect(readOpenCodeSession(original.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(original.path))?.messages).toHaveLength(2);
 
   const focus = (project: string, pathname: string, sequence: number) => upsertPresence({
     schemaVersion: 1, viewSessionId: "sibling-reuse-view", deviceId: "sibling-reuse-desktop",
@@ -727,7 +774,7 @@ test("OpenCode sessions in a second clone and its linked worktree keep the share
   const parent = projectForCwd(repoA)!;
   const cloned = (await describeClay())!;
   expect(cloned.description).toMatchObject({ project: parent, projectRoot: clone });
-  expect(readOpenCodeSession(cloned.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(cloned.path))?.messages).toHaveLength(2);
 
   const sibling = path.join(root, "clay-linked-worktree");
   fs.mkdirSync(sibling, { recursive: true });
@@ -735,7 +782,7 @@ test("OpenCode sessions in a second clone and its linked worktree keep the share
   db.query("UPDATE session_v2 SET directory = ? WHERE id = 'ses_clay'").run(sibling);
   const linked = (await describeClay())!;
   expect(linked.description).toMatchObject({ project: parent, worktree: "clay-linked-worktree" });
-  expect(readOpenCodeSession(linked.path)?.messages).toHaveLength(2);
+  expect((await readOpenCodeSession(linked.path))?.messages).toHaveLength(2);
 });
 
 test("all Viewer read routes enforce the native session's catalog project", async () => {
