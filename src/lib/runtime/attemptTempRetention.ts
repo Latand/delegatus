@@ -196,6 +196,12 @@ export class AttemptTempStore implements CheckoutLinkProgress {
         this.db.exec(`CREATE TABLE IF NOT EXISTS checkout_link_progress (
           repository TEXT PRIMARY KEY, at REAL NOT NULL, bytes INTEGER NOT NULL, reads TEXT NOT NULL)`);
       }
+      if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='checkout_link_progress_chunks' AND type='table'").get()) {
+        assertStateStartupMutation(path.dirname(filename), "attempt temp checkout progress chunks");
+        this.db.exec(`CREATE TABLE checkout_link_progress_chunks (
+          repository TEXT NOT NULL, chunk INTEGER NOT NULL, at REAL NOT NULL, bytes INTEGER NOT NULL, reads TEXT NOT NULL,
+          PRIMARY KEY(repository, chunk))`);
+      }
       this.db.exec("CREATE TABLE IF NOT EXISTS attempt_cleanup_minutes (minute INTEGER PRIMARY KEY, reclaimedBytes REAL NOT NULL, cpuSeconds REAL NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS root_blocked(directory TEXT PRIMARY KEY, count INTEGER NOT NULL, entries TEXT NOT NULL, at REAL NOT NULL)");
       this.db.exec("CREATE TABLE IF NOT EXISTS copy_retention_failures(destination TEXT PRIMARY KEY, failure TEXT NOT NULL)");
@@ -237,28 +243,45 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     } catch (error) { this.db.close(); this.releaseMemoryTracking(); this.releaseMemoryTracking = undefined; throw error; }
   }
   loadCheckoutLinks(repository: string, now: number): ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> {
-    const row = this.db.query<{ reads: string }, [string, number, number]>(
+    const chunks = this.db.query<{ reads: string }, [string, number, number]>(
+      "SELECT reads FROM checkout_link_progress_chunks WHERE repository=? AND at>=? AND at<=? ORDER BY chunk"
+    ).all(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
+    const legacy = chunks.length ? null : this.db.query<{ reads: string }, [string, number, number]>(
       "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
     ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    try { return new Map(row ? JSON.parse(row.reads) : []); }
+    try { return new Map((chunks.length ? chunks.flatMap(chunk => JSON.parse(chunk.reads)) : legacy ? JSON.parse(legacy.reads) : [])); }
     catch { return new Map(); } // A rebuildable cache whose bytes could not be decoded.
   }
   saveCheckoutLinks(repository: string, now: number, reads: Parameters<CheckoutLinkProgress["saveCheckoutLinks"]>[2]) {
-    const encoded = JSON.stringify([...reads]), bytes = Buffer.byteLength(encoded);
-    if (bytes > CHECKOUT_PROGRESS_BYTES) return;
     try {
       this.db.transaction(() => {
         this.db.query("DELETE FROM checkout_link_progress WHERE at<? OR at>? OR repository=?")
           .run(now - CHECKOUT_PROGRESS_MAX_AGE_MS, now, repository);
-        const oldest = this.db.query<{ repository: string; bytes: number }, []>(
-          "SELECT repository, bytes FROM checkout_link_progress ORDER BY at, repository").all();
-        let total = bytes + oldest.reduce((sum, row) => sum + row.bytes, 0);
-        for (const row of oldest) {
-          if (total <= CHECKOUT_PROGRESS_BYTES) break;
-          this.db.query("DELETE FROM checkout_link_progress WHERE repository=?").run(row.repository);
-          total -= row.bytes;
+        this.db.query("DELETE FROM checkout_link_progress_chunks WHERE at<? OR at>? OR repository=?")
+          .run(now - CHECKOUT_PROGRESS_MAX_AGE_MS, now, repository);
+        const insert = this.db.query("INSERT INTO checkout_link_progress_chunks VALUES(?,?,?,?,?)");
+        let rows: Array<[string, unknown]> = [], size = 2, chunk = 0;
+        const flush = () => {
+          if (!rows.length) return;
+          const encoded = JSON.stringify(rows), batchBytes = Buffer.byteLength(encoded);
+          insert.run(repository, chunk++, now, batchBytes, encoded);
+          rows = []; size = 2;
+        };
+        for (const row of reads) {
+          const encodedRow = JSON.stringify(row), rowBytes = Buffer.byteLength(encodedRow) + (rows.length ? 1 : 0);
+          if (rows.length && size + rowBytes > 512 * 1024) flush();
+          rows.push(row as [string, unknown]); size += rowBytes;
         }
-        this.db.query("INSERT INTO checkout_link_progress VALUES(?,?,?,?)").run(repository, now, bytes, encoded);
+        flush();
+        const total = this.db.query<{ bytes: number }, []>("SELECT COALESCE(SUM(bytes),0) AS bytes FROM checkout_link_progress_chunks").get()!.bytes;
+        if (total > CHECKOUT_PROGRESS_BYTES) {
+          const stale = this.db.query<{ repository: string }, [string]>("SELECT repository FROM checkout_link_progress_chunks WHERE repository<>? GROUP BY repository ORDER BY MIN(at)").all(repository);
+          for (const row of stale) {
+            this.db.query("DELETE FROM checkout_link_progress_chunks WHERE repository=?").run(row.repository);
+            const remaining = this.db.query<{ bytes: number }, []>("SELECT COALESCE(SUM(bytes),0) AS bytes FROM checkout_link_progress_chunks").get()!.bytes;
+            if (remaining <= CHECKOUT_PROGRESS_BYTES) break;
+          }
+        }
       })();
     } catch (error) {
       if (!stateDatabaseBusy(error)) throw error;
@@ -1043,8 +1066,13 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     row.disposition === "deferred" ? "recovery_binding_scan"
       : row.reason === "recovered attempt owner" ? "recovery_owner_recovered" : "recovery_owner_unknown");
   if (options.scheduledOnly && recovery.recoveredDirectory && remaining() > 0) {
-    recoveredIntent = store.owner(recovery.recoveredDirectory);
-    if (recoveredIntent) await options.state(recoveredIntent, inventory);
+    const recovered = store.owner(recovery.recoveredDirectory);
+    // A manifest can rebind a quarantine to its existing ledger owner. That
+    // path must honor the same EACCES retry admission as ledger-only recovery.
+    if (recovered && recovered.checkedAt <= now()) {
+      recoveredIntent = recovered;
+      await options.state(recoveredIntent, inventory);
+    }
   }
   const visit = async (row: Row, deadlineCode: "tick_budget" | "root_budget" = "tick_budget") => {
     report.checked++;

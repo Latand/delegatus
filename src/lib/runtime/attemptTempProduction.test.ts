@@ -673,6 +673,24 @@ function workScratchFixture(total: number, overdue: number) {
   return seedWorkScratchFixture(root, total, overdue);
 }
 
+test.skipIf(process.platform !== "linux")("a leading reclaim hold is superseded by the later expiry removal in the persisted tick report", async () => {
+  const { store, directories: [directory] } = workScratchFixture(1, 1);
+  const at = WORK_TICK + 120_000;
+  try {
+    const recent = new Date(at - 60 * 60_000);
+    fs.utimesSync(path.join(directory!, "payload"), recent, recent);
+    fs.utimesSync(directory!, recent, recent);
+    fs.writeFileSync(statePath("attempt-temp-report.json"), JSON.stringify({ condition: { mode: "on", overCap: true, failing: false },
+      overCap: { checked: 0, ended: "budget", capBytes: 0 } }));
+    const report = await productionFixtureTick(at, [], { ...process.env, LLV_ATTEMPT_TEMP_CAP_BYTES: "0" });
+    expect(report.overCap.held).toHaveProperty("recently_touched");
+    expect(report).toMatchObject({ stageScratch: { removed: 1, held: 0, deferred: 0 } });
+    const persisted = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    expect(persisted.stageScratch).toEqual({ removed: 1, held: 0, deferred: 0 });
+    expect(fs.existsSync(directory!)).toBeFalse();
+  } finally { store.close(); }
+}, 45_000);
+
 test.each([
   "released", "early-release", "unreleased", "running", "cursor", "process", "retained",
   "custody", "linked", "keep", "intent", "vanished", "checkout",
@@ -1831,6 +1849,81 @@ test("a checkout link created after the first authority inventory keeps its atte
     expect(fs.existsSync(directory)).toBeTrue();
     expect(fs.lstatSync(checkoutLink).isSymbolicLink()).toBeTrue();
   } finally { observed.mockRestore(); store.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("unregistered retirement refreshes checkout links after a prior root is removed", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "unregistered-late-link-boundary-")); roots.push(root); isolateState(root);
+  const { AttemptTempStore } = await import("./attemptTempRetention");
+  const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
+  const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
+  const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
+  const first = path.join(scratch, "llv-stage-boundary-a1"), second = path.join(scratch, "llv-stage-boundary-b2");
+  const checkout = path.join(root, "consumer"); fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  for (const directory of [first, second]) { fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture"); }
+  const old = new Date(Date.now() - 48 * 60 * 60_000);
+  for (const directory of [first, second]) { fs.utimesSync(path.join(directory, "payload"), old, old); fs.utimesSync(directory, old, old); }
+  const link = path.join(checkout, "late-stage-root");
+  const store = new AttemptTempStore();
+  let injected = false;
+  try {
+    const report = await runUnregisteredScratchPass(store, {
+      mode: "on", now: () => Date.now(), availableBytes: () => 100e9,
+      scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, paths: [checkout] }] }),
+      references: async () => true,
+      remove: async (target, ...args) => {
+        const result = await removeTreeWithinAttemptBudget(target, ...args);
+        if (target === first && !injected) { fs.symlinkSync(second, link, "dir"); injected = true; }
+        return result;
+      },
+    });
+    expect(injected).toBeTrue();
+    expect(report.removed).toBe(1);
+    expect(fs.readFileSync(path.join(second, "payload"), "utf8")).toBe("fixture");
+    expect(fs.lstatSync(link).isSymbolicLink()).toBeTrue();
+  } finally { store.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechecks a checkout link added before its retry", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "unregistered-quarantine-link-")); roots.push(root); isolateState(root);
+  const { AttemptTempStore } = await import("./attemptTempRetention");
+  const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
+  const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
+  const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
+  const directory = path.join(scratch, "llv-stage-quarantine-a1"), checkout = path.join(root, "consumer");
+  fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture");
+  fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  const old = new Date(Date.now() - 48 * 60 * 60_000);
+  fs.utimesSync(path.join(directory, "payload"), old, old); fs.utimesSync(directory, old, old);
+  const stat = fs.lstatSync(directory), identity = `${stat.dev}:${stat.ino}`;
+  const claimSuffix = ["11111111", "1111", "4111", "8111", "111111111111"].join("-");
+  const tombstone = path.join(scratch, `.delegatus-trash-claim-${identity.replace(":", "-")}-${claimSuffix}`);
+  const link = path.join(checkout, "late-quarantine");
+  const store = new AttemptTempStore(); let now = Date.now(), calls = 0;
+  const ports = (remove?: typeof removeTreeWithinAttemptBudget) => ({ mode: "on" as const, now: () => now,
+    availableBytes: () => 100e9,
+    scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, paths: [checkout] }] }),
+    references: async () => true, ...(remove ? { remove } : {}) });
+  try {
+    const refused = async (target: string, mutationStarted: () => void, runner?: Parameters<typeof removeTreeWithinAttemptBudget>[2],
+      expected?: string, account?: Parameters<typeof removeTreeWithinAttemptBudget>[4]) => {
+      calls++;
+      if (calls === 1) {
+        fs.renameSync(target, tombstone); mutationStarted();
+        throw Object.assign(new Error("EACCES: fixture removal refused"), { code: "EACCES", claimedDirectory: tombstone });
+      }
+      if (calls === 2) throw Object.assign(new Error("EACCES: fixture retry refused"), { code: "EACCES" });
+      return removeTreeWithinAttemptBudget(target, mutationStarted, runner, expected, account);
+    };
+    const first = await runUnregisteredScratchPass(store, ports(refused));
+    expect(first?.errors).toBe(1); expect(fs.readFileSync(path.join(tombstone, "payload"), "utf8")).toBe("fixture");
+    fs.symlinkSync(tombstone, link, "dir");
+    now += 7 * 60 * 60_000;
+    const held = await runUnregisteredScratchPass(store, ports());
+    expect(held?.removed).toBe(0); expect(fs.readFileSync(path.join(tombstone, "payload"), "utf8")).toBe("fixture");
+    fs.unlinkSync(link); now += 61 * 60_000;
+    const retried = await runUnregisteredScratchPass(store, ports());
+    expect(retried?.finishedInterrupted).toBe(1); expect(fs.existsSync(tombstone)).toBeFalse();
+  } finally { store.close(); }
 });
 
 test("a paused lane's repository checkout keeps a released producer payload with an empty process scan", async () => {

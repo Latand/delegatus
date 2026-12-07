@@ -423,12 +423,38 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         const inUse = ports.lanes?.() ?? currentLane;
         const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity);
         const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
-        const dispatch = hold ? null : store.withUnattributedRoot(original, identity, () => ({
+        // A cached negative inventory may have been valid when this root was
+        // examined and stale by the time a different root reaches deletion.
+        // Re-read every current process checkout at the destructive boundary,
+        // including when replaying a tombstone left by an earlier helper.
+        let referenceHold: string | null = null;
+        if (!hold) {
+          const scan = refreshScan();
+          const boundaryInventory = new RepositoryLinkInventory({ budgetMs: Math.min(remainingMs(), 30_000) });
+          if (!attemptProcessScanComplete(scan)) referenceHold = "process_scan_unverified";
+          else {
+            try {
+              const warmed = await warmCheckoutInventory(scan, boundaryInventory);
+              if (warmed.incomplete) referenceHold = "checkout_unreadable";
+              else {
+                const why = { code: "process_reference" };
+                const clear = await attemptReferencesClear(original, target, scan, containers, boundaryInventory, code => { why.code = code; });
+                if (!clear || !boundaryInventory.unchangedAll()) referenceHold = why.code === "process_reference" ? "checkout_link_reference" : why.code;
+                const holdState = { code: "process_reference" };
+                if (!referenceHold && !await unreferenced(original, scan, holdState)) referenceHold = holdState.code;
+              }
+            } catch (error) {
+              if (error instanceof AttemptTempBudgetDeferred) throw error;
+              referenceHold = "checkout_unreadable";
+            }
+          }
+        }
+        const dispatch = hold || referenceHold ? null : store.withUnattributedRoot(original, identity, () => ({
           removal: withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
             () => remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds)),
         }));
         if (!dispatch) {
-          const code = hold ?? "attributable_owner";
+          const code = hold ?? referenceHold ?? "attributable_owner";
           keep({ ...entry, name: path.basename(target), directory: target }, code, describeHold(code), bytes);
           if (target === original) ledger.endRemoval(identity);
           return false;

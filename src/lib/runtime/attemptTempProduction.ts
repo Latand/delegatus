@@ -376,11 +376,17 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       (cpu.user + cpu.system) / 1e6 + cleanupChildCpuSeconds);
     // The tick's totals cover both paths; `overCap` keeps its own share.
     const bytes = store.bytes();
-    const classified = new Map([...roots.outcomes, ...overCap?.outcomes ?? []].map(row => [row.directory, row]));
+    // Keep the outcome from the last phase that actually ran for each path:
+    // leading reclaim precedes expiry, while follow-up reclaim comes after it.
+    const classifiedRows = leading
+      ? [...overCap?.outcomes ?? [], ...roots.outcomes]
+      : [...roots.outcomes, ...overCap?.outcomes ?? []];
+    const classified = new Map(classifiedRows.map(row => [row.directory, row]));
     const accounted = [...classified.values()].filter(row => mode === "dry-run" || row.disposition !== "removed").reduce((sum, row) => sum + row.bytes, 0);
     const registered = [...classified.values()];
     const stageScratch = {
-      removed: mode === "on" ? roots.removed + (overCap?.removed ?? 0) + (unregistered?.removed ?? 0) + (unregistered?.finishedInterrupted ?? 0) : 0,
+      removed: mode === "on" ? registered.filter(row => row.disposition === "removed").length
+        + (unregistered?.removed ?? 0) + (unregistered?.finishedInterrupted ?? 0) : 0,
       held: registered.filter(row => row.disposition !== "removed" && row.disposition !== "deferred" && row.reasonCode !== "root_missing").length
         + (unregistered?.held ?? 0),
       deferred: registered.filter(row => row.disposition === "deferred").length + (unregistered?.deferredRoots ?? 0),
