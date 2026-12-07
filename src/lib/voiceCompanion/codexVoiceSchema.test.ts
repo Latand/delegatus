@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
+import { CodexPinnedProtocol, installedCodexVersion } from "@/lib/accounts/codexPinnedProtocol";
 import { CODEX_V3_VOICES, CODEX_VOICE, codexVoiceContext, codexVoiceStart, codexVoiceText, codexVoiceThread, codexVoiceToolResult } from "./codexProvider";
 import { VOICE_IMAGES } from "./boardReads";
 import type { VoiceToolSnapshot } from "@/lib/voiceTools/snapshot";
@@ -39,21 +40,34 @@ const ADDED: VoiceToolSnapshot = { revision: 3, servers: [{ name: "music", title
     { wire: "music__play", tool: "play", description: "Play a song", inputSchema: { type: "object", properties: { song: { type: "string" } }, required: ["song"] }, acts: true },
     { wire: "music__now_playing", tool: "now-playing", description: "What plays", inputSchema: { type: "object" }, acts: false }] }] };
 const codexBinary = codexAccountBinary();
+test.each(["0.172.0", "0.173.0", "0.174.0"])("voice startup uses the reviewed %s wire shape", version => {
+  const protocol = new CodexPinnedProtocol(version);
+  const acceptsVoice = version !== "0.174.0";
+  const method = "thread/realtime/start";
+  expect(protocol.hasRequestField(method, "voice")).toBe(acceptsVoice);
+  const params = codexVoiceStart("fixture", "en", "v=0\n", "Fixture", acceptsVoice ? CODEX_VOICE : null);
+  expect(Object.hasOwn(params, "voice")).toBe(acceptsVoice);
+  expect(() => protocol.assertRequest(method, params)).not.toThrow();
+  if (!acceptsVoice) expect(() => protocol.assertRequest(method, { ...params, voice: CODEX_VOICE })).toThrow("params.voice");
+});
+
 test.if(Bun.which(codexBinary) !== null)("the installed Codex experimental schema contains every field the voice sends", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "voice-schema-"));
   try {
     const generated = Bun.spawnSync([codexBinary, "app-server", "generate-json-schema", "--experimental", "--out", directory], { stdout: "ignore", stderr: "pipe", env: { ...process.env, CODEX_HOME: directory } });
     expect(generated.exitCode).toBe(0);
+    const realtime = JSON.parse(fs.readFileSync(path.join(directory, "v2/ThreadRealtimeStartParams.json"), "utf8")) as Exclude<Schema, boolean>;
+    const voice = Object.hasOwn(realtime.properties ?? {}, "voice") ? CODEX_VOICE : null;
     const cases = [
       ["v1/InitializeParams", { clientInfo: { name: "agent-log-viewer", version: "0.11.7" }, capabilities: { experimentalApi: true } }],
       ["v2/GetAccountParams", {}],
       ["v2/ThreadStartParams", codexVoiceThread(directory, false)],
       ["v2/ThreadStartParams", codexVoiceThread(directory, true)],
-      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture")],
+      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture", voice)],
       ["v2/ThreadStartParams", codexVoiceThread(directory,true,"M".repeat(2400))],
       ["v2/ThreadStartParams", codexVoiceThread(directory, true, "", "en", ADDED)],
-      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture", undefined, "", ADDED)],
-      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture", undefined,"M".repeat(2400))],
+      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture", voice, "", ADDED)],
+      ["v2/ThreadRealtimeStartParams", codexVoiceStart("fixture", "en", "v=0\n", "Fixture", voice,"M".repeat(2400))],
       ["v2/ThreadRealtimeStopParams", { threadId: "fixture" }],
       ["v2/ThreadRealtimeAppendSpeechParams", { threadId: "fixture", text: "The board could not be read just now." }],
       ["v2/ThreadInjectItemsParams", codexVoiceContext("fixture", "The operator views the second project.")],
@@ -76,6 +90,8 @@ test.if(Bun.which(codexBinary) !== null)("the installed Codex experimental schem
 test.if(Bun.which(codexBinary) !== null)("the installed Codex accepts exactly the listed V3 voices, the operator's pick among them", async () => {
   expect(CODEX_V3_VOICES).toContain(CODEX_VOICE);
   expect(codexVoiceStart("fixture", "en", "v=0\n").voice).toBe(CODEX_VOICE);
+  const protocol = new CodexPinnedProtocol(installedCodexVersion(codexBinary, process.env));
+  if (!protocol.hasRequestField("thread/realtime/start", "voice")) return;
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "voice-list-"));
   const child = Bun.spawn([codexBinary, "-c", "cli_auth_credentials_store=file", "-c", "mcp_servers={}", "-c", "analytics.enabled=false", "--enable", "realtime_conversation", "app-server"],
     { cwd: directory, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { PATH: process.env.PATH, HOME: directory, CODEX_HOME: directory, TMPDIR: directory } });
