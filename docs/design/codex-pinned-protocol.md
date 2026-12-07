@@ -2,7 +2,7 @@
 
 Delegatus pins the generated app-server schemas for Codex 0.154.0, 0.159.0,
 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0, 0.167.0, 0.168.0, 0.169.0, 0.170.0,
-0.171.0, 0.172.0 and 0.173.0.
+0.171.0, 0.172.0, 0.173.0 and 0.174.0.
 Each version has the CLI's stable and experimental bundles and their SHA-256 digests under `src/lib/accounts/protocol/`. Each
 schema is read and checked against its digest when a protocol check first
 needs it, then cached for the process. Production server bundles retain the
@@ -27,8 +27,8 @@ contract.
 
 ## CI coverage
 
-New installs select **0.173.0**. The native CI window covers **0.171.0,
-0.172.0 and 0.173.0**. Compatible 0.172.x patches still compare against 0.172.0.
+New installs select **0.174.0**. The native CI window covers **0.172.0,
+0.173.0 and 0.174.0**. Compatible 0.172.x patches still compare against 0.172.0.
 `src/lib/accounts/codexVersions.ts` selects them numerically from the retained
 protocol manifests. Adding a reviewed pin automatically rotates the oldest
 version out of the window. Historical schemas remain available for exact-version
@@ -297,6 +297,29 @@ diff in the published packages. The macOS credential job uses the 2.1.334
 platform binary. The Linux job exercises queued delivery, incomplete membership
 and process restart with that release against a loopback API.
 [Claude changelog](https://github.com/anthropics/claude-code/blob/v2.1.334/CHANGELOG.md) · [2.1.332 package](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.332) · [2.1.334 package](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.334)
+
+## Codex 0.174.0 dynamic tool results
+
+The npm Linux x64 archives for 0.172.0, 0.173.0 and 0.174.0 match their
+published SHA-512 integrity values. The first two versions regenerate the
+retained stable and experimental bundles byte for byte. The 0.174.0 CLI
+generates the new bundles unchanged under `src/lib/accounts/protocol/0.174.0/`.
+
+Both 0.174.0 bundles add optional `supportedResultFormat: "structuredContent"`
+to `item/tool/call` and change the bundled `DynamicToolCallResponse` reference
+to resolve to `DynamicToolCallResult`. The reply has exactly one of
+`contentItems`, `structuredContent` or `errorMessage`. The error variant
+requires `success: false`. The ordinary host returns the recorded verdict as
+structured JSON when the request offers it and sends a failed wait as an
+error message. Requests without the offer receive the legacy content items.
+Gate receipts retain the exact dispatched reply and digest for recovery.
+
+The experimental realtime start request drops its per-call `voice` override.
+The companion sends that field only for pins that declare it. With 0.174.0,
+Codex uses the account's voice preference. The companion's tool replies keep
+content items, which also carry image attachments. The existing compatibility
+check requires a reviewed pin for the new callback contract.
+[Codex 0.174.0 release](https://github.com/openai/codex/releases/tag/rust-v0.174.0) · [Dynamic tool changes](https://github.com/openai/codex/pull/63766) · [Voice preference changes](https://github.com/openai/codex/pull/63810)
 
 ## Fallback generation in the Docker install
 
