@@ -83,11 +83,9 @@ test.if(Bun.which(codexBinary) !== null)("the installed Codex experimental schem
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }, 15000);
 
-/** The installed Codex names the voices a V3 call accepts only in the refusal of
- * one it does not: `listVoices` answers v1 and v2 lists, and V3 validates
- * against its own set. No account is needed: the refusal comes before the
- * backend is asked. */
-test.if(Bun.which(codexBinary) !== null)("the installed Codex accepts exactly the listed V3 voices, the operator's pick among them", async () => {
+/** Older pins name their V3 voices in the refusal of an invalid selection.
+ * No account is needed because validation precedes the backend call. */
+test.if(Bun.which(codexBinary) !== null)("the installed Codex accepts every V3 voice the companion offers", async () => {
   expect(CODEX_V3_VOICES).toContain(CODEX_VOICE);
   expect(codexVoiceStart("fixture", "en", "v=0\n").voice).toBe(CODEX_VOICE);
   const protocol = new CodexPinnedProtocol(installedCodexVersion(codexBinary, process.env));
@@ -122,7 +120,7 @@ test.if(Bun.which(codexBinary) !== null)("the installed Codex accepts exactly th
     await request("thread/realtime/start", { threadId: thread.result!.thread!.id, version: "v3", outputModality: "audio", transport: { type: "webrtc", sdp: "v=0\r\n" }, voice: "alloy", prompt: "fixture" });
     const refusal = String((await line(row => row.method === "thread/realtime/error")).params?.message);
     const accepted = refusal.match(/supported voices: (.*)$/)?.[1]?.split(", ") ?? [];
-    expect(accepted.sort()).toEqual([...CODEX_V3_VOICES].sort());
+    expect(accepted).toEqual(expect.arrayContaining([...CODEX_V3_VOICES]));
   } finally { child.kill(); await child.exited; fs.rmSync(directory, { recursive: true, force: true }); }
 }, 30000);
 

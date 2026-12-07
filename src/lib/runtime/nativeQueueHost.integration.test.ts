@@ -119,14 +119,19 @@ plugins = false
     const methods = new Map<number, string>();
     const inbound = createInterface({ input });
     inbound.on("line", line => {
-      const message = JSON.parse(line); if (typeof message.id === "number") methods.set(message.id, message.method);
+      const message = JSON.parse(line);
+      if (typeof message.id === "number" && typeof message.method === "string") methods.set(message.id, message.method);
       if (message.method) requests.push({ method: message.method, params: message.params ?? {} });
       child.stdin.write(line + "\n");
     });
     input.on("finish", () => child.stdin.end());
     const outbound = createInterface({ input: child.stdout });
     outbound.on("line", line => {
-      const message = JSON.parse(line); const method = methods.get(message.id);
+      const message = JSON.parse(line);
+      // Only replies correlate with our requests. The app-server assigns
+      // callback IDs independently of the IDs used by the host.
+      const method = message.method ? undefined : methods.get(message.id);
+      if (method) methods.delete(message.id);
       if (scenario === "dynamic-results" && message.method === "item/tool/call") dynamicRequests.push(message.params);
       if (message.id === -1) {
         // This read belongs to the fixture barrier, outside the host's RPCs.
@@ -318,12 +323,20 @@ plugins = false
         id, call_id: id, type: "function_call", name: gateCheckTool.name, arguments: JSON.stringify({ log, reason: "fixture check" }),
       });
       expect(await host.send({ id: "gate-exchange", text: "Check the recorded verdict" })).toMatchObject({ outcome: "turn-started" });
-      await until(() => responses.length === 1);
+      await until(() => providerInputs.length === 1);
+      expect(providerInputs[0]).toContain(gateCheckTool.name);
       complete(0, [call("valid-wait", log)]);
-      await until(() => providerInputs.length === 2);
+      const nextInput = async (count: number) => {
+        try { await until(() => providerInputs.length >= count); }
+        catch (error) {
+          const trail = options.eventStore.load(threadId).map(event => event.kind === "item" ? [event.kind, event.phase] : [event.kind]);
+          throw new Error(`Provider requests: ${providerInputs.length}, dynamic callbacks: ${dynamicRequests.length}, events: ${JSON.stringify(trail)}`, { cause: error });
+        }
+      };
+      await nextInput(2);
       expect(providerInputs[1]).toContain("fixture check result");
       complete(1, [call("refused-wait", "relative.log")]);
-      await until(() => providerInputs.length === 3);
+      await nextInput(3);
       expect(providerInputs[2]).toContain("absolute log");
       complete(2, []);
       await until(async () => (await host!.health()).activeTurnRef === null);

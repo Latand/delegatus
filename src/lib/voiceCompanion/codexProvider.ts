@@ -26,8 +26,7 @@ type VoiceAccount = { id: string; kind: "managed" | "legacy"; home: string; auth
  * names them as its v1 list, and a V3 start validates against the same set. */
 export const CODEX_V3_VOICES = ["juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"] as const;
 export type CodexVoice = typeof CODEX_V3_VOICES[number];
-/** The operator's pick (2026-10-11) from greetings recorded in each V3 voice. Named
- * on every start, so a change of Codex's own default leaves it as it is. */
+/** The companion default for clients that accept a per-call voice override. */
 export const CODEX_VOICE: CodexVoice = "cove";
 export interface CodexVoiceOptions {
   accounts?(): readonly VoiceAccount[];
