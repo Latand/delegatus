@@ -12,7 +12,7 @@ import { waitForStateLock } from "@/lib/state/lockWait";
 import { OperationLease } from "@/lib/operationLease";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { currentMcpHttpCaller, type McpHttpCaller } from "./callerContext";
-import { decodeTaskChannel, TASK_CHANNEL_CALLS, TASK_CHANNEL_HEADER, TASK_CHANNEL_REQUEST_HEADER, TASK_CHANNEL_TOOLS, TASK_CHANNEL_INPUT_BYTES, TASK_CHANNEL_REPLY_BYTES, type TaskChannelResponse } from "./taskChannel";
+import { decodeTaskChannel, TASK_CHANNEL_CALLS, TASK_CHANNEL_HEADER, TASK_CHANNEL_REQUEST_HEADER, TASK_CHANNEL_TOOLS, TASK_CHANNEL_INPUT_BYTES, TASK_CHANNEL_REPLY_BYTES } from "./taskChannel";
 import type { McpToolArgs, McpToolCallContext, McpToolResult } from "./server";
 
 // Team membership writes can wait on SQLite; keep them off the Viewer loop.
@@ -23,10 +23,10 @@ export const TASK_EXECUTOR_FRAME_BYTES = 32 * 1024 * 1024;
 // Legacy HTTP clients still receive structuredContent and its text copy.
 export const TASK_EXECUTOR_HTTP_FRAME_BYTES = TASK_CHANNEL_REPLY_BYTES;
 export type ExecutorHttpResponse = { status: number; headers: [string, string][]; body: ReadableStream<Uint8Array> };
-type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse | TaskChannelResponse };
+type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse };
 type ExecutorReply = { id: number; result?: ExecutorResult; error?: string; http?: ExecutorHttpResponse; control?: { ready?: string | null; heartbeat?: boolean; retiring?: boolean; memory?: boolean; prepareTasks?: { id: number; deadlineAt: number } } };
 type ExecutorWireReply = Omit<ExecutorReply, "http"> & { http?: Omit<ExecutorHttpResponse, "body"> };
-type Pending = { tool: string; claim: string; bytes: number; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void; dispatch: () => void };
+type Pending = { tool: string; claim: string; bytes: number; bufferHttpReply: boolean; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void; dispatch: () => void };
 export type TaskExecutorRequest = { id: number; name: string; args: McpToolArgs; caller: McpHttpCaller; deadlineAt: number; nativeWork?: McpToolCallContext["nativeWork"] };
 type ReplyFailureSource = "reply" | "output-ended" | "output-error";
 // Only real system codes may leave this boundary; error.code is caller data.
@@ -36,20 +36,31 @@ function streamFailureClass(kind: string, error: unknown): string {
   return `${kind}${typeof code === "string" && STREAM_ERRNOS.has(code) ? `:${code}` : ""}`;
 }
 
+export function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
+}
+
 /** HTTP bodies cross the pipe as bytes. Only their small header is decoded on
  * the Viewer; a slow network consumer pauses the pipe. Cancelled bodies drain
  * through their existing frame so replies for other callers stay aligned. */
 export class TaskExecutorReplies {
   private parts: Buffer[] = [];
   private bytes = 0;
-  private output?: { id: number; bytes: number; controller?: ReadableStreamDefaultController<Uint8Array> };
+  private output?: {
+    id: number;
+    bytes: number;
+    controller?: ReadableStreamDefaultController<Uint8Array>;
+    buffered?: { header: NonNullable<ExecutorWireReply["http"]>; parts: Buffer[] };
+  };
   private closed = false;
   private ended = false;
   private queued?: Buffer;
   private continuation?: ReturnType<typeof setImmediate>;
 
   constructor(private source: Readable, private reply: (value: ExecutorReply) => void,
-    private complete: (id: number) => void, private failed: (error: Error, source: ReplyFailureSource) => void) {
+    private complete: (id: number) => void, private failed: (error: Error, source: ReplyFailureSource) => void,
+    private shouldBufferHttpReply: (id: number) => boolean = () => false) {
     source.on("data", (chunk: Buffer) => withViewerOperation("mcp.tasks.executor", () => {
       if (this.closed) return;
       this.source.pause();
@@ -95,11 +106,25 @@ export class TaskExecutorReplies {
         const body = end < 0 ? slice : slice.subarray(0, end);
         output.bytes += body.length;
         if (output.bytes > TASK_EXECUTOR_HTTP_FRAME_BYTES) throw new Error("task executor HTTP frame exceeds its bound");
-        if (body.length && output.controller) {
-          output.controller.enqueue(body);
+        if (body.length) {
+          if (output.buffered) output.buffered.parts.push(body);
+          else output.controller?.enqueue(body);
         }
         if (end < 0) { this.defer(chunk.subarray(body.length)); return; }
-        output.controller?.close(); this.output = undefined;
+        output.controller?.close();
+        this.output = undefined;
+        if (output.buffered) {
+          const { header, parts } = output.buffered;
+          const chunks = parts.values();
+          const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              const next = chunks.next();
+              if (next.done) controller.close();
+              else controller.enqueue(next.value);
+            },
+          });
+          this.reply({ id: output.id, http: { ...header, body } });
+        }
         this.complete(output.id);
         this.defer(chunk.subarray(end + 1)); return;
       }
@@ -119,6 +144,12 @@ export class TaskExecutorReplies {
         if (!value.http) throw new Error("task executor HTTP header is missing");
         const output: NonNullable<TaskExecutorReplies["output"]> = { id: value.id, bytes: headerBytes + 2 };
         this.output = output;
+        if (this.shouldBufferHttpReply(value.id)) {
+          // A keyed append can recover its receipt only while it is still
+          // waiting for a reply. Keep the headers pending until the frame ends.
+          output.buffered = { header: value.http, parts: [] };
+          this.defer(chunk.subarray(end + 1)); return;
+        }
         const body = new ReadableStream<Uint8Array>({
           start(controller) { output.controller = controller; },
           pull: () => { if (this.output === output) this.defer(); },
@@ -218,7 +249,7 @@ export class McpTaskExecutor {
       headers: [...request.headers].filter(([name]) => ["accept", "content-type", "mcp-protocol-version", "mcp-session-id", "user-agent"].includes(name)),
     }, caller, context);
     if (!("http" in result) || !result.http || typeof result.http !== "object") throw new Error("invalid task executor HTTP reply");
-    const response = result.http as ExecutorHttpResponse | TaskChannelResponse;
+    const response = result.http as ExecutorHttpResponse;
     const answer = new Response(response.body, { status: response.status, headers: response.headers });
     if (this.channel && caller.capability && response.status === 200 && request.headers.get(TASK_CHANNEL_REQUEST_HEADER) === "1") {
       answer.headers.set(TASK_CHANNEL_HEADER, this.channel);
@@ -256,11 +287,14 @@ export class McpTaskExecutor {
         };
         const cancelDeadline = this.schedule(cancel, Math.max(1, deadlineAt - this.now()));
         context.signal?.addEventListener("abort", cancel, { once: true });
-        const httpBody = name === "httpTaskCall" ? args.body as { params?: { name?: string; arguments?: McpToolArgs } } | undefined : undefined;
+        const [httpMessage] = name === "httpTaskCall" ? jsonRpcMessages(args.body) : [];
+        const httpArgs = (httpMessage?.params as { arguments?: McpToolArgs } | undefined)?.arguments;
         const tool = name === "httpTaskCall" && typeof args.toolName === "string" && TASK_EXECUTOR_TOOLS.has(args.toolName) ? args.toolName : name;
-        const requestKey = (httpBody?.params?.arguments ?? args).clientRequestId;
+        const requestKey = (httpArgs ?? args).clientRequestId;
+        const bufferHttpReply = tool === "update_task" && typeof httpArgs?.appendLine === "string"
+          && typeof requestKey === "string" && requestKey.trim().length > 0;
         const claim = createHash("sha256").update(`${tool}:${typeof requestKey === "string" ? requestKey : "unkeyed"}`).digest("hex");
-        const pending: Pending = { tool, claim, bytes, finish, dispose: () => {
+        const pending: Pending = { tool, claim, bytes, bufferHttpReply, finish, dispose: () => {
           if (this.pending.get(id) !== pending) return;
           cancelDeadline(); context.signal?.removeEventListener("abort", cancel);
           this.pending.delete(id); this.inputBytes -= bytes;
@@ -334,7 +368,8 @@ export class McpTaskExecutor {
       }
     }, (error, source) => this.retire(child, `stopped (${source === "reply"
       ? error instanceof SyntaxError ? "reply-unparseable" : "reply-invalid"
-      : source === "output-error" ? streamFailureClass(source, error) : source})`));
+      : source === "output-error" ? streamFailureClass(source, error) : source})`),
+    id => this.pending.get(id)?.bufferHttpReply === true);
     leasedHelperInput(child).on("error", error => this.retire(child, `stopped (${streamFailureClass("input-error", error)})`));
     child.once("error", () => this.retire(child, "could not start"));
     child.once("close", (code, signal) => this.retire(child, `exited (${signal ?? code})`));

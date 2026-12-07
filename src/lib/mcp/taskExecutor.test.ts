@@ -1,6 +1,7 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { TASK_DETAILS_LIMIT } from "@/lib/tasks/types";
 import { taskRevision } from "@/lib/tasks/revision";
+import { shortId } from "@/lib/shortIds";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -583,8 +584,14 @@ test("isolated HTTP dispatch preserves the SDK envelope and direct-service recei
   });
 });
 
-test.each(["fits", "overflows"] as const)("a long keyed HTTP append that %s settles even if the worker stops mid-reply", async mode => {
-  const clientRequestId = `interrupted-append-${mode}`;
+test.each([
+  ["object", "fits"],
+  ["object", "overflows"],
+  ["array", "fits"],
+  ["array", "overflows"],
+  ["object", "full"],
+] as const)("a long keyed HTTP append (%s, %s) settles even if the worker stops mid-reply", async (shape, mode) => {
+  const clientRequestId = `interrupted-append-${shape}-${mode}`;
   const marker = path.join(root, `${clientRequestId}.marker`);
   const executor = new McpTaskExecutor({
     launch: { executable: process.execPath, workerPath: path.join(import.meta.dir, "writerConcurrencyChild.ts") },
@@ -601,44 +608,58 @@ test.each(["fits", "overflows"] as const)("a long keyed HTTP append that %s sett
   holder[key] = executor;
   try {
     const details = "Existing detail";
+    const full = mode === "full";
+    // JSON escapes these units in the full record and again in its text copy.
+    const padding = full ? "\u0001" : "界";
+    const text = full ? "Append receipt fixture ".padEnd(2_000, padding) : "Append receipt fixture";
     const created = await call(executor, "create_task", withTaskDue({
-      project: "fixture", text: "Append receipt fixture", details, board: "hidden", clientRequestId: `create-append-fixture-${mode}`,
+      project: "fixture", text, details, board: "hidden", clientRequestId: `create-append-fixture-${shape}-${mode}`,
     }));
     if (!created.ok || typeof created.taskId !== "string") throw new Error("fixture task creation failed");
     const taskId = created.taskId;
     const prefix = `Quoted 'word', "error", src/lib/lineEdits.ts. `;
-    const extra = mode === "fits" ? 0 : 1;
-    const appendLine = prefix.padEnd(TASK_DETAILS_LIMIT - details.length - 1 + extra, "界");
-    const args = { taskId, clientRequestId, appendLine, note: "Append receipt note" };
+    const extra = mode === "overflows" ? 1 : 0;
+    const appendLine = prefix.padEnd(TASK_DETAILS_LIMIT - details.length - 1 + extra, padding);
+    const args = { taskId, clientRequestId, appendLine, note: "Append receipt note", ...(full ? { full: true } : {}) };
+    const appendedDetails = `${details}\n${appendLine}`;
     const post = async (id: number) => {
+      const message = { jsonrpc: "2.0", id, method: "tools/call", params: { name: "update_task", arguments: args } };
       const response = await fetch(new URL("/api/mcp", listener.url), {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "x-llv-spawn-capability": capability },
-        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "update_task", arguments: args } }),
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+          "x-llv-spawn-capability": capability, "user-agent": "fixture-http/1" },
+        body: JSON.stringify(shape === "array" ? [message] : message),
         signal: AbortSignal.timeout(15_000),
       });
       expect(response.status).toBe(200);
-      const reply = await response.json() as { id: number; result: { structuredContent: McpToolResult } };
+      const wire = await response.text();
+      if (full) expect(Buffer.byteLength(wire)).toBeGreaterThan(256 * 1024);
+      const reply = JSON.parse(wire) as { id: number; result: { content: Array<{ text: string }>; structuredContent: McpToolResult; isError?: boolean } };
       expect(reply.id).toBe(id);
-      return reply.result.structuredContent;
+      expect(JSON.parse(reply.result.content[0]!.text)).toEqual(reply.result.structuredContent);
+      return reply.result;
     };
 
-    const first = await post(1);
+    const firstReply = await post(1);
+    const first = firstReply.structuredContent;
     expect(fs.existsSync(marker)).toBe(true);
-    if (mode === "fits") {
-      expect(first).toMatchObject({ ok: true, replayed: true, taskId, detailsLength: TASK_DETAILS_LIMIT });
-    } else {
+    if (mode === "overflows") {
+      expect(firstReply.isError).toBe(true);
       expect(first).toMatchObject({ ok: false, replayed: true, retryable: false, code: "TASK_INVALID_FIELD",
         details: { field: "details" }, error: expect.stringContaining(`${TASK_DETAILS_LIMIT} UTF-16 code units`) });
+    } else {
+      expect(first).toMatchObject({ ok: true, replayed: true, taskId, detailsLength: TASK_DETAILS_LIMIT });
+      if (full) expect(first).toMatchObject({ task: { text, details: appendedDetails }, omittedFieldCount: 0 });
     }
-    expect(await post(2)).toEqual(first);
+    expect(await post(2)).toEqual(firstReply);
     const { loadTasksByIds } = await import("@/lib/tasks/store");
     const [task] = loadTasksByIds(new Set([taskId]));
     if (!task) throw new Error("fixture task is missing");
-    expect(task).toMatchObject(mode === "fits"
-      ? { details: `${details}\n${appendLine}`, note: { text: args.note } }
-      : { details });
-    expect(taskRevision(task)).toBe(first.ok ? first.revision : created.revision);
+    expect(task).toMatchObject(mode === "overflows" ? { details } : { details: appendedDetails, note: { text: args.note } });
+    const receiptRevision = first.ok ? first.revision : created.revision;
+    if (typeof receiptRevision !== "string") throw new Error("receipt is missing its task revision");
+    const storedRevision = taskRevision(task);
+    expect(receiptRevision).toBe(full ? storedRevision : shortId(storedRevision));
     if (mode === "overflows") expect(task).not.toHaveProperty("note");
   } finally {
     listener.stop(true);
