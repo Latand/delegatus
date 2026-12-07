@@ -241,6 +241,19 @@ test("dismiss follows a completed lane archived after authorization", async () =
   expect(loadArchivedPipelines().find(row => row.id === lane.id)).toMatchObject({ dismissedAt: h.ports.now() });
 });
 
+test("dismiss acknowledges a finished lane that retained a prior decision dismissal", async () => {
+  const h = harness();
+  const lane = { ...completedLane("pipeline_resolved_after_dismissal"), dismissedAt: "2026-11-03T11:00:00.000Z" };
+  h.ports.now = () => "2026-11-08T12:00:00.000Z";
+  savePipelines([lane]);
+  expect(await archiveSettledPipelines(Date.parse(h.ports.now()))).toBe(1);
+  const call = await protocol(h);
+  const dismiss = () => call("pipeline_action", { pipelineId: lane.id, action: "dismiss" });
+  expect((await dismiss()).data).toMatchObject({ ok: true, dismissal: { dismissed: true } });
+  expect(findPipelineRecord(lane.id)).toMatchObject({ dismissedAt: h.ports.now() });
+  expect((await dismiss()).data).toMatchObject({ ok: true, dismissal: { alreadyClear: true } });
+});
+
 test("dismiss rechecks the lane's project after authorization", async () => {
   const h = harness();
   const lane = completedLane("pipeline_project_changed_during_dismissal");

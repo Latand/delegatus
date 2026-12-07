@@ -8,7 +8,7 @@ import { redactMonitorText } from "@/lib/monitor/redact";
 
 import { statePath } from "@/lib/configDir";
 import type { PipelinePatchResult } from "@/lib/pipelines/engine";
-import { laneMovedSince } from "@/lib/pipelines/laneMovement";
+import { finishedLaneWorkDismissed, laneMovedSince } from "@/lib/pipelines/laneMovement";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
@@ -246,7 +246,11 @@ const prototypeIndex = dismissalsStore.existingIndex(file => {
 
 /** Decisions look up prototype keys, including aliases contributed by other subjects. */
 export function readExistingPrototypeDismissals(filePath = attentionDismissalsFile()): Map<string, AttentionDismissalV1> {
-  return prototypeIndex(filePath);
+  return prototypeIndex.snapshot(filePath);
+}
+
+export function existingPrototypeDismissal(reviewId: string, filePath = attentionDismissalsFile()) {
+  return prototypeIndex.get(filePath, `prototype:${reviewId}`);
 }
 
 /** Each conversation's dismissal, by durable id and by transcript path, for
@@ -606,7 +610,9 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
     // An explicit lane dismissal also acknowledges finished work that still
     // appears in seat wakes. Task-wide dismissals still follow the board asks.
     const finished = target.kind === "pipeline" && pipeline.state === "completed" && !pipeline.hiddenAt;
-    const nothing = undo ? !pipeline.dismissedAt : !(finished || laneAsks(pipeline)) || laneWaitCleared(pipeline);
+    const localWork = finished && !finishedLaneWorkDismissed(pipeline);
+    const boardWait = laneAsks(pipeline) && !laneWaitCleared(pipeline);
+    const nothing = undo ? !pipeline.dismissedAt : !(localWork || boardWait);
     if (nothing || pipeline.state === "draft" || pipeline.state === "closed") {
       alreadyClear.push(answer);
       continue;

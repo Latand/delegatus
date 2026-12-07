@@ -1,3 +1,6 @@
+import { nativeFormMediaUrl } from "./mediaGrant";
+import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
+import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -11,12 +14,13 @@ import { refuseAnonymous, teamActor } from "@/lib/team";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
-import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds, readFormRound } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
-import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
+import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
+import { operatorFormDeadline, type FormDeadlineOperatorAction } from "./formDeadlines";
 import { runsElsewhere } from "@/lib/links/linked";
 import type { DecidePrototypeInput } from "./types";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -24,6 +28,9 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { postPrototypeReviewToTelegram } from "./telegramPost";
 import { isTelegramDestinationConfigurationReason } from "./telegramPostSignals";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
+
+/** The operator's answer-timer actions on the decisions route (build plan, slice 5). */
+const FORM_DEADLINE_OPERATOR_ACTIONS: readonly FormDeadlineOperatorAction[] = ["extend", "cancel", "restore"];
 
 class PrototypeSeatAuthorityError extends PrototypeError {
   constructor() { super("taskless forms require the current authorized seat", 403); }
@@ -157,6 +164,16 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   try {
     const body = await request.json();
+    if (body?.reviewId !== undefined) {
+      const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+      if (!acceptNativeRelayHandoff(request, body, "form-read")) throw new PrototypeError("form caller is unavailable", 403);
+      const native = nativeRelayConversation(request);
+      const caller = native ?? world.caller(request).conversationId;
+      const target = legatusFormTarget(caller, body.reviewId, body.taskId);
+      const expected = request.headers.get(PROTOTYPE_RECEIPT_SCOPE_HEADER);
+      if (expected !== null && (!caller || expected !== encodeURIComponent(legatusFormReceiptScope(caller, target)))) throw new PrototypeReceiptScopeError();
+      return NextResponse.json(readFormRound(target.round, native ? (id, kind) => nativeFormMediaUrl(native, target, id, kind) : undefined), { headers: { "cache-control": "private, no-store" } });
+    }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
       await refreshSeatDeliveries(target.seat!,delivery);
@@ -283,8 +300,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
   try {
     const caller = world.caller(request);
     if (caller.conversationId) throw new PrototypeError("only the operator may decide prototypes",403);
-    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true }) & { project?: unknown };
+    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true } | { reviewId: string; deadline: unknown }) & { project?: unknown };
     if (!raw || typeof raw !== "object" || typeof raw.project !== "string" || !raw.project || typeof raw.reviewId !== "string" || ("retry" in raw && raw.retry !== true)) throw new PrototypeError("invalid decision");
+    if ("deadline" in raw && (!FORM_DEADLINE_OPERATOR_ACTIONS.includes(raw.deadline as FormDeadlineOperatorAction) || Object.keys(raw).some(field => !["project", "reviewId", "deadline"].includes(field)))) {
+      throw new PrototypeError("deadline: extend, cancel or restore, with project and reviewId only");
+    }
     const { project, ...body } = raw;
     const key = canonicalProject(project);
     const seat = findSeatRound(body.reviewId);
@@ -296,8 +316,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
       if (!task) throw new PrototypeError("review not found",404);
       taskId = taskForPrototype(task.id,caller,true).id;
     }
-    if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
-    else if (decidePrototype(request,taskId,body,world)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
+    if ("deadline" in body) {
+      await operatorFormDeadline({ reviewId: body.reviewId, action: body.deadline as FormDeadlineOperatorAction,
+        authorize: formProject => browserDecisionActor(request, formProject, key) });
+    } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now }, key);
+    else if (decidePrototype(request,taskId,body,world,key)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
     return NextResponse.json(operatorDecisions(key),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/projects/decisions"); }
 }
@@ -305,8 +328,8 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
 /** An explicit resend waits for its delivery verdict instead of acknowledging a
  * counter reset. Unknown execution never grants permission to send again. */
 async function retryPrototypeDecision(request: NextRequest, taskId: string | null, reviewId: string,
-  ports: PrototypeDeliveryPorts): Promise<void> {
-  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world)) {
+  ports: PrototypeDeliveryPorts, expectedProject?: string): Promise<void> {
+  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world, expectedProject)) {
     await deliverPrototypeDecision(taskId, reviewId, ports);
     const decision = await withPrototypeState(() => findPrototypeRound(taskId, reviewId)?.decision);
     if (decision?.delivery.state === "uncertain") throw new PrototypeError(

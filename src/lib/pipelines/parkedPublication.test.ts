@@ -191,35 +191,26 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
         expect(startPipelineControllerJob(`held-publication-${n}`, () => held, async () => "unchanged")).toBe(true);
         expect(startPipelineControllerJob(`held-publisher-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
       }
-      // The first refusal starts admission's clock. A replacement controller
-      // retains all three retry windows before the preserved pass parks.
+      await tickPipelinesController([], ports);
+      clock = "2026-10-21T11:22:00.000Z";
       await tickPipelinesController([], ports);
       expect(h.current().state).toBe("running");
-      clock = "2026-10-20T10:15:00.000Z";
-      const admissionTimes = [clock, "2026-10-20T10:16:00.000Z", "2026-10-20T10:32:00.000Z",
-        "2026-10-20T10:52:00.000Z", "2026-10-20T11:22:00.000Z"];
-      const script = `const { defaultPipelinePorts } = await import(${JSON.stringify(path.join(import.meta.dir, "engine.ts"))});
-        const { tickPipelinesController } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerPass.ts"))});
-        const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerJobs.ts"))});
-        const { findPipelineRecord } = await import(${JSON.stringify(path.join(import.meta.dir, "store.ts"))});
-        const { registerPipelineTick } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerSignal.ts"))});
-        registerPipelineTick(async () => {});
-        let release; const held = new Promise(resolve => { release = resolve; });
-        try {
-          for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
-            startPipelineControllerJob('held-' + n, () => held, async () => 'unchanged');
-            startPipelineControllerJob('held-publisher-' + n, () => held, async () => 'unchanged', 'publication');
-          }
-          for (const [index, now] of ${JSON.stringify(admissionTimes)}.entries()) {
-            await tickPipelinesController([], { ...defaultPipelinePorts(), now: () => now,
-              conversationAgentActive: async () => false, stageHostResident: async () => false, paneAgentAlive: async () => false });
-            if (index < 4 && findPipelineRecord(${JSON.stringify(h.lane.id)}).state !== 'running') throw new Error('admission parked before its retry bound');
-          }
-        } finally { release(); await settlePipelineControllerJobs(); }`;
-      const restarted = await realExec(process.execPath, ["-e", script], process.cwd(), process.env, { timeoutMs: 30_000 });
-      expect(restarted.code, restarted.stderr).toBe(0);
-      clock = admissionTimes.at(-1)!;
-      expect(h.current().state).toBe("needs_decision");
+      expect(h.current().stateDetail).toContain("settlement pool since");
+      expect(h.current().delivery?.operation).toEqual(queued.delivery?.operation);
+      // Exercise manual recovery from a decision written by an older controller.
+      const legacy = h.current();
+      legacy.state = "needs_decision";
+      legacy.stateDetail = "settling the stage push: no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
+      const parked = legacy.runs[0]!.attempts[0]!;
+      parked.state = "needs_decision";
+      parked.error = legacy.stateDetail;
+      parked.settlementAdmissionRetry = { retryAt: now, failures: 3 };
+      const operation = legacy.delivery!.operation;
+      if (operation?.state === "pending") {
+        operation.state = "settled";
+        operation.result = { ok: false, error: "publication admission superseded by the passed-stage settlement decision" };
+      }
+      savePipelines([legacy]);
       expect(h.current().lastPassedCommit).toBe(previous);
       expect(h.current().publishedCommit).toBe(previous);
       expect(h.current().stateDetail).toContain("settling the stage push:");
@@ -252,7 +243,7 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
   } finally { release(); await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-test("admission expiry preserves an executing publisher and an owned settlement job", async () => {
+test("a capacity wait preserves an executing publisher and an owned settlement job", async () => {
   const h = fixture();
   const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
   const { tickPipelinesController } = await import("./controllerPass");
@@ -293,10 +284,11 @@ test("admission expiry preserves an executing publisher and an owned settlement 
     expect(h.current().delivery!.operation!.state).toBe("running");
     release();
     expect(await publication).toMatchObject({ ok: true, remote: "published" });
+    expect(h.pushes()).toBe(1);
   } finally { release(); await publication; await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses a lane changed before its mutation (${change})`, async () => {
+for (const change of ["epoch", "pause"] as const) test(`a capacity wait preserves a lane changed before its mutation (${change})`, async () => {
   const h = fixture();
   const store = await import("./store");
   const mutate = store.withPipelineMutation;
@@ -311,19 +303,14 @@ for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses
     const attempt = h.lane.runs[0]!.attempts[0]!;
     attempt.state = "committing"; attempt.startedAt = "2026-10-20T10:00:00.000Z"; attempt.completedAt = null;
     savePipelines([h.lane]);
-    let now = Date.parse("2026-10-20T11:00:00.000Z");
-    const ports = { ...h.ports, now: () => new Date(now).toISOString() };
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     expect((await patchPipeline(h.lane.id, { action: "publish" }, ports)).error).toBeUndefined();
     const reservation = h.current().delivery!.operation!.id;
     for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
       expect(startPipelineControllerJob(`racing-job-${n}`, () => held, async () => "unchanged")).toBe(true);
       expect(startPipelineControllerJob(`racing-publication-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
     }
-    await tickPipelinesController([], ports);
-    expect(h.current().runs[0]!.attempts[0]!.settlementAdmissionRetry?.failures).toBe(0);
-    now += 15 * 60_000;
-    // Interpose a real peer write after selection and before the expiry's
-    // mutation lease. The expiry must retain that writer's epoch or pause.
+    // Change the selected row before the capacity wait acquires its mutation lease.
     mutation = spyOn(store, "withPipelineMutation").mockImplementationOnce(async (apply, observe) => {
       await mutate(async (rows, persist) => {
         const lane = rows.find(row => row.id === h.lane.id)!;

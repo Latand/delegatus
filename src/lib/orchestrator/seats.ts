@@ -591,6 +591,7 @@ export type BeginSeatIntentResult =
 export type NotReplayedSeatIntent = { kind: "not_replayed" };
 
 export interface BeginSeatIntentInput {
+  assertOwner?: () => void;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   /** See `OrchestratorSeat.workspaceFromMessage`. */
   workspaceFromMessage?: boolean;
@@ -643,6 +644,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
     if (input.workspace && !memberLegatusDesignation && !workspacePrincipalAllows(input.workspace, input.project))
       throw new TeamError("workspace_forbidden", "workspace access denied", 403);
     return mutateSeats<BeginSeatIntentResult | NotReplayedSeatIntent>((file) => {
+    input.assertOwner?.();
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
     if (active && active.intent.clientRequestId === input.clientRequestId) {

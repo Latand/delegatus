@@ -107,3 +107,19 @@ test("a seat status poll resolves task projects once for the whole seat history"
     expect(aliasReads).toBeLessThan(80);
   } finally { stat.mockRestore(); load.mockRestore(); }
 });
+
+test("the seat read carries the standing recovery alarm only for the seat it was recorded against", async () => {
+  const active = healthySeat();
+  const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
+  const { emptySeatTickState } = await import("@/lib/monitor/types");
+  const alarm = { conversationId: active.conversationId!, seatEpoch: active.seatEpoch, reason: "host-claim" as const,
+    since: "2026-10-11T17:05:00.000Z", lostAt: "2026-10-11T17:03:00.000Z", lastLostAt: "2026-10-11T17:05:00.000Z" };
+  expect((await read()).recoveryAlarm).toBeNull();
+  writeSeatTickState("atlas", { ...emptySeatTickState(), seatEpoch: active.seatEpoch, hostRecoveryAlarm: alarm });
+  expect((await read()).recoveryAlarm).toMatchObject({
+    kind: "replacement-failed", role: "orchestrator", conversationId: active.conversationId, seatEpoch: active.seatEpoch,
+    since: "2026-10-11T17:03:00.000Z", recovered: false, nextAttemptAt: null,
+  });
+  writeSeatTickState("atlas", { ...emptySeatTickState(), seatEpoch: active.seatEpoch, hostRecoveryAlarm: { ...alarm, seatEpoch: active.seatEpoch + 1 } });
+  expect((await read()).recoveryAlarm).toBeNull();
+});

@@ -133,11 +133,11 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-function mount(): HTMLElement {
+function mount(project = PROJECT): HTMLElement {
   const host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  flushSync(() => root!.render(<ReportLog project={PROJECT} variant="column" now={new Date(Date.UTC(2026, 8, 24, 12))} />));
+  flushSync(() => root!.render(<ReportLog project={project} variant="column" now={new Date(Date.UTC(2026, 8, 24, 12))} />));
   return host;
 }
 
@@ -192,6 +192,27 @@ for (const locale of ["en", "uk"] as const) {
     expect(host.textContent).not.toContain("javascript:");
     expect(settingWrites).toEqual([]);
     expect(dismissals).toEqual([]);
+  });
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`Legatus's log signs its seat's reports Legatus and names no orchestrator, in ${locale}`, async () => {
+    setLocale(locale);
+    const legatus = "legatus:install-1";
+    pages = [page([entry(1, { author: { kind: "manager", conversationId: "conversation_legatus", role: "orchestrator" } })], { project: legatus })];
+    const host = mount(legatus);
+    await settle();
+    expect(host.querySelector("[data-report-author]")!.textContent).toBe(locale === "uk" ? "Легат" : "Legatus");
+    expect(host.querySelector("[data-report-log]")!.getAttribute("aria-label")).toBe(locale === "uk" ? "Звіти Легата" : "Legatus reports");
+    expect(host.textContent).not.toMatch(/orchestrator|оркестр/i);
+  });
+
+  test(`Legatus's empty log says Legatus has reported nothing yet, in ${locale}`, async () => {
+    setLocale(locale);
+    pages = [page([], { project: "legatus:install-1" })];
+    const host = mount("legatus:install-1");
+    await settle();
+    expect(host.querySelector("[data-report-log-empty]")!.textContent).toBe(locale === "uk" ? "Легат ще нічого не повідомив." : "Legatus has not reported anything yet.");
   });
 }
 

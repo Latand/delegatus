@@ -1,3 +1,4 @@
+import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
@@ -23,7 +24,7 @@ import { withdrawRuntimeWake } from "@/lib/orchestrator/seatChannel";
 import { defaultSeatTickAdmissionSources } from "./seatTickAdmissionSources";
 import { readReleaseProject } from "@/lib/release/store";
 import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
-import { recoverSeatQuota } from "./seatQuotaRecovery";
+import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
@@ -41,7 +42,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
-import { laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
+import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
@@ -81,6 +82,8 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { pipelineMergeResolutionPaths } from "@/lib/pipelines/git";
+import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
@@ -558,7 +561,9 @@ export interface SeatTickSources {
       the panel itself reads. Absent: none. Null: read skipped or unavailable. */
   workerAsks?: (project: string, seatConversationId?: string, pauses?: SeatAgendaPauses) => Promise<readonly SeatTickWorkerAskInput[] | import("./types").SeatTickAgendaInput | null>;
   seatTurnOutcome?: (conversationId: string) => Promise<SeatTurnOutcome | null>;
-  recoverQuota?: (project: string) => Promise<boolean>;
+  /** `rotate` is the seat command's rotation, supplied by the tick controller
+      so the quota module never imports the seat command graph itself. */
+  recoverQuota?: (project: string, rotate: typeof import("@/lib/orchestrator/seatCommand").executeOrchestratorRotation) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -575,6 +580,7 @@ export interface SeatTickSources {
   seatEverHeld?: (project: string) => boolean;
   /** Projects that currently hold an active seat. */
   activeSeats: () => string[];
+  capacityGovernor?: typeof checkCapacity;
   workerCounts?: typeof projectWorkerCounts;
   pipelines: () => readonly Pipeline[];
   /** Settled lanes the hot store has already let go of (#1289). Cold storage,
@@ -866,7 +872,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     },
     wakeResponse: observeSeatWakeResponse,
     wakeResponseStart: captureSeatWakeResponseStart,
-    recoverQuota: recoverSeatQuota,
+    recoverQuota: recoverSeatQuotaFromTick,
     reviveSeatHost: async (request, dependencies) =>
       (await import("@/lib/runtime/structuredRecovery")).recoverDeadStructuredConversation(request, dependencies),
     maintenanceRuns,
@@ -874,6 +880,7 @@ export function defaultSeatTickSources(): SeatTickSources {
        folder's old identity is the seat of the key its lanes are written to. */
     seatEverHeld: (project) => orchestratorSeatEverHeld(project),
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
+    capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
     pipelines: () => deepFreeze(loadPipelinesForList()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
@@ -1075,7 +1082,7 @@ function isFinished(pipeline: Pipeline): boolean {
 }
 
 function showsLocalFinishedWork(pipeline: Pipeline): boolean {
-  return isFinished(pipeline) && pipeline.state !== "closed" && !pipeline.dismissedAt;
+  return isFinished(pipeline) && pipeline.state !== "closed" && !finishedLaneWorkDismissed(pipeline);
 }
 
 /** The projection `evidence.ts` correlates on, built in-process rather than
@@ -1292,13 +1299,18 @@ function recordedSeatDeploys(
     if (!Number.isFinite(requestedAt) || context.now - requestedAt >= context.backlogAfterMs) continue;
     const read = sources.deployment(record.deploymentId);
     const status = read.state === "ok" ? read.value : undefined;
-    if (!status || !status.terminal) continue;
+    if (!status || !status.terminal || status.protectedWork?.state === "observing") continue;
+    const work = status.protectedWork;
     settled.push({
       deploymentId: record.deploymentId,
       phase: status.phase,
       sha: status.revision,
       error: status.error ? redactBounded(status.error, OWN_LANE_DETAIL_LIMIT) : null,
-      settledAt: status.updatedAt ?? null,
+      ...(work?.state === "needs_decision" ? { workNotice: [
+        `${work.owed} still owed, ${work.givenUp} given up`, work.inventoryError,
+        `Read deployment_status for ${record.deploymentId}`,
+      ].filter(Boolean).join(". ") } : {}),
+      settledAt: work?.settledAt && work.settledAt > status.updatedAt ? work.settledAt : status.updatedAt ?? null,
     });
   }
   return context.catchUp ? settled : settled.slice(-SEAT_DEPLOY_LIMIT);
@@ -2096,13 +2108,35 @@ export function gitPostimages(raw: string): Array<[string, string]> {
 /** Squash and batch merges change commit identity. Main's bounded raw history
  * proves delivery of each changed path even after later edits replace it.
  * Failure to complete the read is unknown, never evidence of missing work. */
-export async function localLaneContentMissing(base: string, sha: string, ref: string, git: (args: string[]) => Promise<string>): Promise<boolean> {
+async function localLaneContentMissing(base: string, sha: string, ref: string, repoDir: string,
+  git: (args: string[]) => Promise<string>, execute: ExecPort): Promise<boolean> {
   const images = new Map(gitPostimages(await git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, sha, "--"])));
   if (!images.size) return false;
   const history = await git(["--literal-pathspecs", "log", "--format=", "--raw", "-z", "--no-abbrev", "--no-renames", "-m", `${base}..${ref}`, "--", ...images.keys()]);
   // A file can be changed repeatedly; keep every observed postimage.
   for (const [file, image] of gitPostimages(history)) if (images.get(file) === image) images.delete(file);
-  return images.size > 0;
+  if (!images.size) return false;
+
+  // Cherry-picks can preserve a patch even when the file's full postimage
+  // changes. Inspect a returned merge separately: it has no patch ID.
+  const revision = `${ref}...${sha}`;
+  const cherry = ["-c", "diff.ignoreSubmodules=none", "rev-list", "--cherry-pick", "--right-only", "--max-count=1"];
+  const unmatched = (await git([...cherry, "--parents", revision, "--"])).trim();
+  if (!unmatched) return false;
+  if (unmatched.split(" ").length < 3) return true;
+  if ((await git([...cherry, "--no-merges", revision, "--"])).trim()) return true;
+
+  // Once the ordinary patches match, only surviving merge resolutions with
+  // a missing postimage can leave work. Reconstruct merges in private Git
+  // storage so repository-specific merge drivers cannot run in the monitor.
+  const merges = await git(["rev-list", "--right-only", "--merges", "--parents", revision, "--"]);
+  for (const row of merges.trim().split("\n").filter(Boolean)) {
+    const [commit, first, second, ...rest] = row.split(" ");
+    if (!commit || !first || !second) throw new Error("local Git merge parents unavailable");
+    const paths = await pipelineMergeResolutionPaths(repoDir, commit, first, second, rest, execute);
+    if (paths.some(file => images.has(file))) return true;
+  }
+  return false;
 }
 
 /** A local lane tip outside its recorded local base is actionable without any
@@ -2145,24 +2179,31 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
       if (!pipeline.repoDir || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)
         || !base || !/^[A-Za-z0-9._/-]+$/.test(base) || base.includes("..") || base.startsWith("/")) return null;
       const deadline = performance.now() + LOCAL_GIT_TIMEOUT_MS;
-      const git = async (args: string[]) => {
+      const runGit = (args: string[], cwd: string, env?: Partial<NodeJS.ProcessEnv>) => {
         const remaining = Math.ceil(deadline - performance.now());
         if (remaining <= 0) throw new Error("local Git deadline expired");
-        return (await execFileAsync("git", args, {
-          cwd: pipeline.repoDir, timeout: remaining, encoding: "utf8", maxBuffer: 256 * 1024,
-        })).stdout;
+        return execFileAsync("git", args, {
+          cwd, timeout: remaining, encoding: "utf8", maxBuffer: 256 * 1024,
+          ...(env ? { env: { ...process.env, ...env } } : {}),
+        });
+      };
+      const git = async (args: string[]) => (await runGit(args, pipeline.repoDir)).stdout;
+      const execute: ExecPort = async (_command, args, cwd, env) => {
+        try { return { ...await runGit(args, cwd, env), code: 0 }; }
+        catch (error) {
+          const result = error as NodeJS.ErrnoException & { stdout: string; stderr: string };
+          if (Number(result.code) !== 1) throw error;
+          return { code: 1, stdout: result.stdout, stderr: result.stderr };
+        }
       };
       const refs = [`refs/remotes/origin/${base}`, `refs/heads/${base}`];
       for (const ref of refs) {
         try {
-          const common = (await git(["merge-base", `${sha}^{commit}`, `${ref}^{commit}`])).trim();
+          const tip = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).trim();
+          const common = (await git(["merge-base", `${sha}^{commit}`, tip])).trim();
           if (common === sha) return null;
           try {
-            if (!await localLaneContentMissing(common, sha, ref, git)) return null;
-            // A cherry-pick can preserve the patch while changing the file's
-            // full postimage. Unique merge commits also appear in this walk.
-            const unique = await git(["-c", "diff.ignoreSubmodules=none", "rev-list", "--cherry-pick", "--right-only", "--max-count=1", `${ref}...${sha}`, "--"]);
-            return unique.trim() ? { pipeline, sha } : null;
+            return await localLaneContentMissing(common, sha, tip, pipeline.repoDir, git, execute) ? { pipeline, sha } : null;
           }
           catch { noteLocalProbeFailure(`${pipeline.id}: content unavailable`); return null; }
         } catch (error) {

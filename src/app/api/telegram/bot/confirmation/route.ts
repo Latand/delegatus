@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ownerTelegramGap } from "@/lib/team";
+import { ownerTelegramGap, teamActor } from "@/lib/team";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 import { companionOperator } from "@/lib/voiceCompanion/http";
 import { readBoundedJson } from "@/lib/keys/access";
@@ -42,7 +42,12 @@ export async function POST(req: NextRequest) {
     || typeof input.id !== "string" || input.id.length > 80 || typeof input.digest !== "string" || !/^[a-f0-9]{64}$/.test(input.digest) || typeof input.approve !== "boolean")
     return NextResponse.json({ code: "INVALID_REQUEST" }, { status: 400, headers: NO_STORE });
   try {
-    const authorize = () => { if (owner(req)) throw new TelegramBotError("forbidden", "The paired owner's live session is required to approve this send."); };
+    const authorize = () => {
+      const actor = teamActor(req);
+      if (owner(req) || actor.kind !== "member")
+        throw new TelegramBotError("forbidden", "The paired owner's live session is required to approve this send.");
+      return actor.memberId;
+    };
     const result = await telegramBotService().decideFileConfirmation(input.id, input.digest, input.approve, authorize);
     return NextResponse.json(result, { headers: NO_STORE });
   } catch (error) { return failure(error); }

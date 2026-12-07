@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import sharp from "sharp";
 import path from "node:path";
+import { TelegramBotError } from "./errors";
 import { inspectOfficePackage } from "./officeDocuments";
 
 import { knownProviderSecretOffset } from "@/lib/accounts/providerSecretRedaction";
@@ -221,6 +222,14 @@ export function documentSecret(text: string): { secretClass: string; line: numbe
   return null;
 }
 
+/** Metadata is copied into review records, refusal text and Telegram messages.
+ * Only the attachment itself can receive a content-secret exception. */
+export function assertSafeDocumentMetadata(...values: unknown[]): void {
+  const text = values.filter((value): value is string => typeof value === "string").join("\n");
+  const hit = documentSecret(text);
+  if (hit) throw new TelegramBotError("document_secret", "Document metadata contains a detected secret. Remove it before sending.", { secretClass: hit.secretClass });
+}
+
 /* Passwords a connection string in a README or a compose file stands in with. */
 const URL_PLACEHOLDERS = new Set(["password", "pass", "passwd", "pwd", "secret", "changeme"]);
 
@@ -389,6 +398,13 @@ function refusePlace(real: string, requested: string, realRoots: readonly string
   }
 }
 
+/** Recheck the location of the bytes already loaded for an approved send. */
+export function documentLocationWarnings(file: { path: string; resolvedPath: string }, roots: string[], environment: DocumentEnvironment): DocumentWarning[] {
+  const warnings: DocumentWarning[] = [];
+  refusePlace(file.resolvedPath, file.path, roots.map(realOrSelf), roots, environment, warnings);
+  return warnings;
+}
+
 /**
  * The path the kernel holds for an open descriptor, or null where the
  * platform cannot say (no `/proc`). A file unlinked after the open reads with
@@ -426,11 +442,15 @@ export function readUnderRoots<Admitted = void>(
   } catch {
     throw new DocumentRefusal("document_invalid", `${requested} does not exist or cannot be read on the Viewer host`);
   }
+  if (warnings && real !== requested) assertSafeDocumentMetadata(real);
   const realRoots = roots.map((root) => realOrSelf(root));
   refusePlace(real, requested, realRoots, roots, environment, warnings);
   const admitted = admit(real);
 
-  return { ...readOpenedFile(requested, real, maxBytes, opened => refusePlace(opened, requested, realRoots, roots, environment, opened === real ? warnings : undefined)), admitted };
+  return { ...readOpenedFile(requested, real, maxBytes, opened => {
+    if (warnings && opened !== real) assertSafeDocumentMetadata(opened);
+    refusePlace(opened, requested, realRoots, roots, environment, opened === real ? warnings : undefined);
+  }), admitted };
 }
 
 /** Private generated output has no document root. Its exact path, including
@@ -527,6 +547,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (typeof caption === "string" && caption.length > DOCUMENT_CAPTION_MAX_CHARS) {
     throw new DocumentRefusal("text_too_long", `document caption exceeds ${DOCUMENT_CAPTION_MAX_CHARS} characters`);
   }
+  assertSafeDocumentMetadata(requested, shown, caption, ...roots);
   const requestedDot = dotSegment(requested);
   if (requestedDot !== null) detected(warnings, dotDirectoryWarning(requested, requestedDot, environment));
   const filename = shown === undefined || shown === null ? path.basename(requested) : shown;
@@ -562,13 +583,16 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
       hit = documentBytesSecret(bytes);
-      const names = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, requiresConsent) => {
-        if (requiresConsent) hit ??= { secretClass: "computed_text", line: 1 };
+      let calcWarningFirst = false;
+      const { names, requiresConsent } = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, fullCalcOnLoad) => {
+        if (fullCalcOnLoad && hit === null) calcWarningFirst = true;
         hit ??= documentSecret(name) ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
       });
       if (!names.has("[Content_Types].xml") || !names.has("_rels/.rels") || !names.has(OFFICE_MAIN_PART[kind])) {
         throw new Error("Missing Office package parts");
       }
+      // Keep the original warning order for workbooks that still require consent.
+      if (requiresConsent && calcWarningFirst) hit = { secretClass: "computed_text", line: 1 };
     } catch {
       throw new DocumentRefusal("document_invalid", "The Office package could not be fully inspected. Its ZIP or XML is damaged, unsupported, encrypted or exceeds inspection limits, or it embeds an object that cannot be inspected.");
     }

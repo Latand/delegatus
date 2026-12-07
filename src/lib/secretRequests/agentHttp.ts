@@ -5,6 +5,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { SECRET_NEXT_STEP, secretRequestAgentView } from "./agentView";
 import { authorizeSecretCaller, secretCallerWorld, type SecretCallerWorld } from "./caller";
+import { SecretDestinationOutsideRoots } from "./destination";
 import { kickSecretOutcome } from "./outcome";
 import { createSecretRequest, findSecretRequestRecord, secretRequestRecords, type CreateSecretRequest } from "./store";
 import { SecretRequestError, secretError, type SecretRefusal, type SecretRequestRecord, type SecretState } from "./types";
@@ -26,7 +27,6 @@ const MESSAGES: Partial<Record<SecretRefusal, string>> = {
   secret_caller_not_allowed: "Only this project's orchestrator and the agents it launched may ask for a secret. Ask the project's orchestrator to make the request.",
   secret_request_not_found: "No secret request with that id is readable by this caller.",
   secret_request_input: "The request arguments are invalid; see the tool schema.",
-  secret_destination_outside_roots: "The destination is outside this project's folders and the folders the operator allowed.",
   secret_destination_name: "A path component holds a control or bidirectional formatting character, or is .git.",
   secret_destination_private: "The destination lies in a private area (a tool home, a config directory or Delegatus state).",
   secret_destination_link: "The destination is a symbolic link, or its parent resolves outside the allowed folders.",
@@ -60,10 +60,12 @@ function json(body: unknown, init = 200) {
   return NextResponse.json(body, { status: init, headers: { "cache-control": "private, no-store" } });
 }
 
-function refusal(error: unknown, route: string) {
+async function refusal(error: unknown, route: string) {
   const { code } = secretError(error, "secret_request_unavailable");
   console.info(`[secret-request] ${route} refused ${code}`);
-  return json({ error: MESSAGES[code] ?? `Secret request refused: ${code}.`, code }, status(code));
+  const message = error instanceof SecretDestinationOutsideRoots ? await error.retryMessage()
+    : MESSAGES[code] ?? `Secret request refused: ${code}.`;
+  return json({ error: message, code }, status(code));
 }
 
 async function body(request: NextRequest): Promise<Record<string, unknown>> {

@@ -9,12 +9,12 @@ import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
-import { workspaceScope } from "./workspaceAccess";
+import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
-import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -284,6 +284,18 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
+  const review = route === "/api/prototype-reviews/read" ? input.reviewId
+    : route === "/api/image" ? url.searchParams.get("prototype") : null;
+  if (typeof review === "string" && agentCapabilityClaim(request) === "valid"
+    && (route === "/api/prototype-reviews/read" || !supplied("taskId"))) {
+    const caller = callerConversationId(request);
+    if (currentLegatusSeat(caller)) {
+      const { legatusFormTarget } = await import("@/lib/prototypeReview/legatusRead");
+      try { projects.push(legatusFormTarget(caller, review, route === "/api/image" ? null : undefined).project); }
+      catch { projects.push(null); }
+      return projects;
+    }
+  }
   // Taskless forms address the authenticated seat's project. The route has no
   // explicit task/project argument in this case; absence is not a global read.
   if (["/api/prototype-reviews", "/api/prototype-reviews/scope", "/api/prototype-reviews/read"].includes(route)
@@ -353,7 +365,8 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
+      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session"].includes(route);
+      const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
           && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
