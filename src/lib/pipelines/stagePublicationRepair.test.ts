@@ -75,17 +75,20 @@ test("publication repair can rewrite its own refused metadata without restoring 
 
 const interruptedHook = "#!/bin/sh\necho 'pre-push: touched tests: failed (143)' >&2\nexit 143\n";
 
-test.each(["no changes", "unrelated commit", "reviewed file edit", "unrelated untracked edit", "declined with edits", "unowned same-tree commit"] as const)(
+test.each(["no changes", "unrelated commit", "supervisor killed", "reviewed file edit", "unrelated untracked edit", "declined with edits", "unowned same-tree commit"] as const)(
   "an interrupted publication keeps custody of the reviewed tree (%s)", async shape => {
     const h = fixture();
     try {
       reviewedFixture(h);
       const reviewedTree = h.git("rev-parse", "HEAD^{tree}");
-      fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+      const diagnostic = shape === "supervisor killed"
+        ? 'pre-push: touched tests: failed ("touched tests" supervisor was terminated by SIGTERM; command completion is unconfirmed)'
+        : "pre-push: touched tests: failed (143)";
+      fs.writeFileSync(h.hook, `#!/bin/sh\necho '${diagnostic}' >&2\nexit ${shape === "supervisor killed" ? 1 : 143}\n`, { mode: 0o700 });
       await h.tick();
       expect(h.requests.map(request => request.conversationId)).toEqual(["conversation_producer"]);
       expect(h.current().delivery!.operation!.result).toMatchObject({
-        ok: false, failure: { outputTail: expect.stringContaining("pre-push: touched tests: failed (143)") },
+        ok: false, failure: { outputTail: expect.stringContaining(diagnostic) },
       });
       if (shape === "reviewed file edit" || shape === "declined with edits") {
         fs.writeFileSync(path.join(h.repo, "src/work.ts"), "export const work = 2;\n");
@@ -94,7 +97,7 @@ test.each(["no changes", "unrelated commit", "reviewed file edit", "unrelated un
         expect(h.git("rev-parse", "HEAD^{tree}")).toBe(reviewedTree);
       } else if (shape !== "no changes") {
         fs.writeFileSync(path.join(h.repo, "guardian.txt"), "unrelated gate change\n");
-        if (shape === "unrelated commit") {
+        if (shape === "unrelated commit" || shape === "supervisor killed") {
           h.git("add", "guardian.txt"); h.git("commit", "-qm", "change gate infrastructure");
           expect(h.git("rev-parse", "HEAD^{tree}")).not.toBe(reviewedTree);
         }
@@ -117,6 +120,86 @@ test.each(["no changes", "unrelated commit", "reviewed file edit", "unrelated un
         expect(parked.runs[1]!.attempts[0]!.reviewHeadSha).toBe(h.accepted);
         expect([h.git("rev-parse", "HEAD"), h.git("write-tree"), h.git("status", "--porcelain")]).toEqual(checkout);
         expect(h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`)).toBe("");
+        expect(h.pushes()).toBe(1);
+      }
+      expect(h.requests).toHaveLength(1);
+    } finally { h.cleanup(); }
+  },
+);
+
+test.each(["clean integration", "merge with extra content", "unrelated commit", "moved after acceptance", "dirty after acceptance"] as const)(
+  "publish acceptedSha after an interrupted publication (%s)", async (shape) => {
+    const h = fixture();
+    try {
+      reviewedFixture(h);
+      fs.writeFileSync(h.hook, interruptedHook, { mode: 0o700 });
+      await h.tick();
+      expect(h.requests.map(request => request.conversationId)).toEqual(["conversation_producer"]);
+      const mainRepo = path.join(h.root, "repo");
+      fs.writeFileSync(path.join(mainRepo, "main.txt"), "unrelated main change\n");
+      h.git("-C", mainRepo, "add", "main.txt");
+      h.git("-C", mainRepo, "commit", "-qm", "advance main");
+      const mainSha = h.git("-C", mainRepo, "rev-parse", "HEAD");
+      h.git("--git-dir", path.join(h.root, "remote.git"), "fetch", "-q", mainRepo, "main:refs/heads/main");
+      h.git("fetch", "-q", "origin", "main:refs/remotes/origin/main");
+      if (shape !== "unrelated commit") h.git("merge", "-q", "--no-edit", "origin/main");
+      const writeExtra = () => fs.writeFileSync(path.join(h.repo, "extra.txt"), "unreviewed lane change\n");
+      if (shape === "merge with extra content" || shape === "unrelated commit") {
+        writeExtra();
+        h.git("add", "extra.txt");
+        if (shape === "merge with extra content") h.git("commit", "-q", "--amend", "--no-edit");
+        else h.git("commit", "-qm", "additional lane work");
+      }
+      const moved = h.git("rev-parse", "HEAD");
+      h.endTurn();
+      fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      await settlePendingStageGit(h.ports);
+      await h.tick();
+      expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: h.accepted, publishedCommit: null });
+      expect(h.pushes()).toBe(1);
+
+      const { patchPipeline } = await import("./engine");
+      if (shape === "clean integration") {
+        const producer = { kind: "agent" as const, role: "worker", conversationId: "conversation_producer" };
+        const unauthorized = await patchPipeline(h.lane.id, { action: "publish", acceptedSha: moved }, h.ports, producer);
+        expect(unauthorized.status).toBe(403);
+        expect(h.current().lastPassedCommit).toBe(h.accepted);
+      }
+      const publication = await patchPipeline(h.lane.id, { action: "publish", acceptedSha: moved }, h.ports);
+      if (shape === "merge with extra content" || shape === "unrelated commit") {
+        expect(publication.status).toBe(409);
+        expect(publication.error).toContain(shape === "merge with extra content"
+          ? "additional content or resolutions" : "additional lane work");
+      } else {
+        expect(publication.error).toBeUndefined();
+        expect(h.current().runs[1]!.attempts[0]!.publicationIntegration).toEqual({
+          passedSha: h.accepted, acceptedSha: moved, mainSha,
+        });
+        if (shape === "moved after acceptance" || shape === "dirty after acceptance") writeExtra();
+        if (shape === "moved after acceptance") {
+          h.git("add", "extra.txt");
+          h.git("commit", "-qm", "move after admission");
+        }
+      }
+      const checkoutHead = h.git("rev-parse", "HEAD");
+      const admittedOperation = h.current().delivery!.operation!.id;
+      await settlePendingStageGit(h.ports);
+      if (shape === "clean integration") {
+        expect(h.current().delivery!.operation).toMatchObject({ id: admittedOperation, sha: moved, state: "pending" });
+      }
+      await h.tick();
+      await h.tick();
+      const lane = h.current();
+      expect(lane.runs[1]!.attempts[0]!.reviewHeadSha).toBe(h.accepted);
+      expect(h.git("rev-parse", "HEAD")).toBe(checkoutHead);
+      const remoteHead = h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`).split(/\s+/)[0];
+      if (shape === "clean integration") {
+        expect(lane).toMatchObject({ state: "completed", lastPassedCommit: moved, publishedCommit: moved });
+        expect(remoteHead).toBe(moved);
+        expect(h.pushes()).toBe(2);
+      } else {
+        expect(lane).toMatchObject({ state: "needs_decision", publishedCommit: null });
+        expect(remoteHead).toBe("");
         expect(h.pushes()).toBe(1);
       }
       expect(h.requests).toHaveLength(1);

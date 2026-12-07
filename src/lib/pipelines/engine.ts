@@ -6482,12 +6482,13 @@ function publicationRepairPreservesTree(pipeline: Pipeline, attempt: PipelineSta
   const operation = pipeline.delivery?.operation;
   if (repair ? operation?.id !== repair.operationId : operation?.sha !== pipeline.lastPassedCommit) refusal = null;
   const failure = refusal?.failure;
+  const diagnostic = failure?.outputTail ?? repair?.detail ?? "";
   return !!refusal && (recoverablePublication(refusal) || publicationEnvironmentFailure(refusal)
     || failure?.privacyConfigurationFault === true || failure?.signal != null)
     || !!repair && !refusal && publicationDeadlineKind(repair.detail) !== null
     // Git can report exit 1 when the hook's own child was terminated.
-    || /^(?:publishing the pipeline branch: exit (?:130|137|143) \(|pre-push: [^;:\n]+: failed \((?:130|137|143)\)|admitted checks exited (?:130|137|143)(?:$|\b))/m
-      .test(failure?.outputTail ?? repair?.detail ?? "");
+    || /^(?:publishing the pipeline branch: exit (?:130|137|143) \(|pre-push: [^;:\n]+: failed \((?:130|137|143)\)|admitted checks exited (?:130|137|143)(?:$|\b))/m.test(diagnostic)
+    || /^pre-push: (?:[^;:\n]+: failed \()?"[^"\n]+" supervisor was terminated by SIG[A-Z0-9]+; command completion is unconfirmed(?:\)|; gate failed)$/m.test(diagnostic);
 }
 
 /** Only code-check refusals authorize another producer. Transport, privacy and
@@ -6711,6 +6712,11 @@ async function settlePublicationRepairWithCustody(
     await park(pipeline, attempt.error);
     return false;
   };
+  const integration = attempt.publicationIntegration;
+  // The explicit publish action records this proof before moving the accepted
+  // head. The exact SHA can cross the repair boundary without producer edits.
+  const integrationHead = preserveTree && integration?.passedSha === repair.sha
+    && integration.acceptedSha === pipeline.lastPassedCommit ? integration.acceptedSha : null;
   if (preserveTree) {
     const refuse = async (reason: string) => {
       retirePendingStageReservation(pipeline);
@@ -6721,28 +6727,31 @@ async function settlePublicationRepairWithCustody(
     const delivery = pipeline.delivery;
     const ownerError = delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }));
     if (!delivery || ownerError) return refuse(ownerError ?? "Publication repair has no delivery owner");
-    if (pipeline.lastPassedCommit !== (repair.republishQueued ? repair.committedSha : repair.sha)) {
+    if (!integrationHead && pipeline.lastPassedCommit !== (repair.republishQueued ? repair.committedSha : repair.sha)) {
       return refuse("The accepted publication head changed during repair");
     }
     const current = await currentPipelineBranchHead(pipeline, ports.exec);
     if (!current.ok) return refuse(current.error);
-    if (repair.committedSha && current.sha !== repair.committedSha) return refuse("The publication repair head moved during settlement");
+    const expectedHead = integrationHead ?? repair.committedSha;
+    if (expectedHead && current.sha !== expectedHead) return refuse("The publication repair head moved during settlement");
     if (current.sha !== repair.sha) {
-      const trees = await ports.exec("git", ["rev-parse", `${repair.sha}^{tree}`, `${current.sha}^{tree}`],
-        pipeline.worktreeDir, pipelineLiteralGitEnv());
-      const [acceptedTree, candidateTree] = trees.stdout.trim().split("\n");
-      if (trees.code !== 0 || !/^[0-9a-f]{40}$/.test(acceptedTree ?? "") || acceptedTree !== candidateTree) {
-        return refuse("The environmental publication repair did not preserve the accepted tree");
+      if (!integrationHead) {
+        const trees = await ports.exec("git", ["rev-parse", `${repair.sha}^{tree}`, `${current.sha}^{tree}`],
+          pipeline.worktreeDir, pipelineLiteralGitEnv());
+        const [acceptedTree, candidateTree] = trees.stdout.trim().split("\n");
+        if (trees.code !== 0 || !/^[0-9a-f]{40}$/.test(acceptedTree ?? "") || acceptedTree !== candidateTree) {
+          return refuse("The environmental publication repair did not preserve the accepted tree. Use publish with acceptedSha for a verified clean main integration");
+        }
+        const proof = worker && await settleStageAttemptPush(pipeline, worker.attempt, ports.exec, ports.now(), { acceptedHead: repair.sha });
+        if (!proof?.ok || proof.sha !== current.sha) return refuse("The environmental publication repair head has no current producer custody proof");
       }
-      const proof = worker && await settleStageAttemptPush(pipeline, worker.attempt, ports.exec, ports.now(), { acceptedHead: repair.sha });
-      if (!proof?.ok || proof.sha !== current.sha) return refuse("The environmental publication repair head has no current producer custody proof");
       const ancestor = await ports.exec("git", ["merge-base", "--is-ancestor", repair.baseSha, current.sha], pipeline.worktreeDir, pipelineLiteralGitEnv());
       if (ancestor.code !== 0) return refuse("The environmental publication repair does not preserve its published/base boundary");
     }
     if (deadProducer && !producerGone(await readRepairProducerEvidence(pipeline, stage, attempt, ports, true))) {
       return refuse("The publication repair producer changed during settlement");
     }
-    if (!repair.committedSha) {
+    if (repair.committedSha !== current.sha) {
       repair.settledAt ??= ports.now();
       repair.committedSha = current.sha;
       await persist();
@@ -6896,7 +6905,7 @@ async function settlePublicationRepairWithCustody(
   }
   if (!repair.republishQueued) {
     const operation = pipeline.delivery!.operation;
-    if (operation?.state === "pending" && operation.id !== repair.operationId) {
+    if (operation?.state === "pending" && operation.id !== repair.operationId && operation.sha !== integrationHead) {
       // The held publication lock proves this admission never executed.
       operation.state = "settled";
       operation.result = { ok: false, outcome: "superseded", error: "publication admission superseded by the repaired head before execution" };
@@ -17923,6 +17932,10 @@ async function applyPipelinePatch(
       }
       if (custodyAcceptance && !(current.state === "needs_decision" && passedStageCustodyPark(current, attempt))) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
+      }
+      if (moved && attempt?.publicationRepair && publicationRepairPreservesTree(current, attempt)
+        && !mayAnswerPipelineDecision(current, actor, "decision")) {
+        return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can accept an integration during environmental publication repair", status: 403 };
       }
       if (moved || custodyAcceptance) {
         current.lastPassedCommit = accepted;
