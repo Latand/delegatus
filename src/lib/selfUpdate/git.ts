@@ -142,6 +142,20 @@ export type CheckOutcome =
     repository learn it from the remote first. */
 export interface CheckInput { repo: string; remote: string; branch: string; installed?: string; fetchInstalled?: boolean }
 
+/** Mainline revisions ordered from the advertised tip back to the serving range. */
+export async function trackedUpdateHistory(repo: string, installed: string, tip: string): Promise<string[]> {
+  return (await git(repo, "rev-list", "--first-parent", "--max-count=10", `${installed}..${tip}`)).trim().split("\n").filter(Boolean);
+}
+
+export async function updateRange(repo: string, base: string, target: string, countHint?: number): Promise<{ delta: UpdateDelta; behind: number }> {
+  const [commits, oldLog, newLog] = await Promise.all([
+    commitsBetween(repo, base, target), showFile(repo, base, "CHANGELOG.md"), showFile(repo, target, "CHANGELOG.md"),
+  ]);
+  // A tip that only merges known work still counts its merges.
+  const behind = commits.length || countHint || await count(repo, `${base}..${target}`);
+  return { behind, delta: { commits, summary: summarizeDelta(changelogDelta(oldLog, newLog), behind) } };
+}
+
 export async function checkForUpdate({ repo, remote, branch, installed: installedRev = "HEAD", fetchInstalled = false }: CheckInput): Promise<CheckOutcome> {
   let installed: Revision | null = null;
   try {
@@ -158,23 +172,16 @@ export async function checkForUpdate({ repo, remote, branch, installed: installe
     const relation: Relation = behindAll === 0 ? "ahead" : ahead === 0 ? "behind" : "diverged";
     if (relation === "ahead") return { ok: true, installed, available: null, relation, ahead, behind: 0, delta: null };
 
-    const [available, commits, oldLog, newLog] = await Promise.all([
-      readRevision(repo, tip),
-      commitsBetween(repo, base, tip),
-      showFile(repo, base, "CHANGELOG.md"),
-      showFile(repo, tip, "CHANGELOG.md"),
+    const [available, range] = await Promise.all([
+      readRevision(repo, tip), updateRange(repo, base, tip, behindAll),
     ]);
-    /* Counted as listed (no merges); a tip that only merges known work still
-       counts its merges rather than reading "0 commits behind". */
-    const behind = commits.length > 0 ? commits.length : behindAll;
     return {
       ok: true,
       installed,
       available,
       relation,
       ahead,
-      behind,
-      delta: { commits, summary: summarizeDelta(changelogDelta(oldLog, newLog), behind) },
+      ...range,
     };
   } catch (error) {
     return {

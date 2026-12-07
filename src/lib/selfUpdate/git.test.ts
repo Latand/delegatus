@@ -3,7 +3,7 @@ import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { checkForUpdate, readRevision, runGit, targetOnCurrentBranch } from "./git";
+import { checkForUpdate, readRevision, runGit, targetOnCurrentBranch, trackedUpdateHistory, updateRange } from "./git";
 import { applyCheck, initialCheck } from "./checkState";
 
 /* A local bare repository stands in for the canonical remote: no network. */
@@ -214,4 +214,22 @@ test("ancestry uses the fetched commit when the branch advances immediately afte
   expect(await targetOnCurrentBranch(repo, pathToFileURL(source).href, "main", firstSha, advanceAfterFetch)).toBe(true);
   expect(advanced).toBe(true);
   expect((await runGit(["cat-file", "-e", tipSha], repo)).code).not.toBe(0);
+});
+
+
+test("managed history follows first parents and stops after ten revisions", async () => {
+  const [tip, parent, side] = (await git(work, "rev-list", "--parents", "-n", "1", tipSha)).split(" ");
+  expect(side).toBeDefined();
+  const initial = await trackedUpdateHistory(work, firstSha, tip!);
+  expect(initial.slice(0, 2)).toEqual([tip, parent]);
+  expect(initial).not.toContain(side);
+  const tree = await git(work, "rev-parse", `${tip}^{tree}`);
+  const later: string[] = [];
+  for (let index = 0; index < 11; index++) {
+    later.unshift(await git(work, "commit-tree", tree, "-p", later[0] ?? tip!, "-m", `Candidate ${index}`));
+  }
+  expect(await trackedUpdateHistory(work, firstSha, later[0]!)).toEqual(later.slice(0, 10));
+  const range = await updateRange(work, firstSha, parent!);
+  expect(range.behind).toBeGreaterThan(0);
+  expect(range.delta.commits.map(commit => commit.short)).not.toContain(side!.slice(0, 7));
 });

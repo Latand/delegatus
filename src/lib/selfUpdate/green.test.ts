@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { candidateArtifactExternalId, CANDIDATE_ARTIFACT_CHECK } from "@/runtime-host/candidateArtifactEvidence";
+import { binding, passingArtifact } from "@/runtime-host/fixtures/candidateArtifactEvidence";
 import { GreenReader } from "./green";
 
 const SHA = "a".repeat(40);
@@ -22,6 +24,32 @@ test("the managed artifact read checks the exact target and leaves older revisio
   contains = false;
   expect(await subject.readArtifact("https://github.com/example/project", SHA, "mirror")).toEqual({ state: "green" });
   expect(calls).toHaveLength(1);
+  expect(await subject.readArtifact("https://github.com/example/project", SHA, "mirror", { required: true }))
+    .toMatchObject({ state: "red", detail: "This revision has no supported artifact workflow" });
+  expect(calls).toHaveLength(1);
+});
+
+test("required artifact evidence binds the exact tree to a successful producer", async () => {
+  const evidence = passingArtifact();
+  const producer = evidence.producer;
+  let tree = binding.tree;
+  const subject = new GreenReader({
+    fetch: (async (url: string) => Response.json(url.includes("/check-runs") ? { check_runs: [{
+      id: 1, name: CANDIDATE_ARTIFACT_CHECK, app: { id: 15368 }, head_sha: binding.revision,
+      status: "completed", conclusion: "success", external_id: candidateArtifactExternalId(producer),
+      output: { text: JSON.stringify(evidence) },
+    }] } : {
+      id: producer.runId, run_attempt: producer.runAttempt, path: producer.path, event: producer.event,
+      head_sha: binding.revision, head_branch: "main", status: "completed", conclusion: "success",
+    })) as typeof fetch,
+    treeOf: async () => tree,
+    containsArtifactWorkflow: async () => true,
+    now: () => 0,
+  });
+  const check = () => subject.readArtifact("https://github.com/example/project", binding.revision, "mirror", { required: true });
+  expect(await check()).toEqual({ state: "green" });
+  tree = "d".repeat(40);
+  expect(await check()).toMatchObject({ state: "red" });
 });
 
 function reader(options: { runs?: Record<string, unknown>[]; targetRuns?: Record<string, unknown>[]; statuses?: Record<string, unknown>[]; required?: string[]; requiredChecks?: { context: string; app_id: number }[]; workflowRuns?: Record<string, unknown>[]; pull?: boolean; mergeSha?: string; tree?: string; response?: number; invalidBranch?: boolean; unprotected?: boolean; branchStatus?: number; rules?: unknown; rulesStatus?: number; statusChecks?: unknown } = {}) {
@@ -50,6 +78,24 @@ function reader(options: { runs?: Record<string, unknown>[]; targetRuns?: Record
 }
 
 describe("green merge evidence", () => {
+  test("managed Update reads required CI on the tracked SHA without a PR lookup", async () => {
+    const remote = "github.com/example/project";
+    const targetRuns = [{ id: 1, name: "types", status: "queued", conclusion: null as string | null }];
+    const h = reader({ pull: false, targetRuns, required: ["types"] });
+    const check = (fresh = false) => h.subject.read(remote, "main", SHA, "mirror", undefined, fresh, "managed-update");
+    expect(await check()).toMatchObject({ state: "pending", checks: ["types"] });
+    targetRuns[0]!.status = "completed";
+    targetRuns[0]!.conclusion = "success";
+    expect(await check()).toMatchObject({ state: "green", done: 1, total: 1 });
+    const count = h.reads();
+    expect(await check()).toMatchObject({ state: "green" });
+    expect(h.reads()).toBe(count);
+    targetRuns[0]!.conclusion = "failure";
+    expect(await check(true)).toMatchObject({ state: "red", checks: ["types"] });
+    expect(h.calls.filter(url => url.includes("/pulls"))).toEqual([]);
+    expect(h.calls.filter(url => url.includes("/check-runs")).every(url => url.includes(`/commits/${SHA}/`))).toBe(true);
+  });
+
   test("exact deployment reads required checks on the target while the equal-tree PR head is red", async () => {
     const targetRuns = [
       { id: 12, name: "runtime-gate", status: "in_progress", conclusion: null as string | null, app: { id: 15368 } },

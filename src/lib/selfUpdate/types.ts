@@ -111,6 +111,8 @@ export interface UpdateState {
   /** Managed mode: the deployment this update is, and whether a failure was
       rolled back to the previous release. */
   deploymentId: string | null;
+  /** Checkout attempt identity when no exact-deploy receipt exists. */
+  attemptId?: string;
   rolledBack: boolean;
   steps: Step[];
   startedAt: string | null;
@@ -158,6 +160,7 @@ export type RefusalCode =
   | "busy-restart-web"
   | "busy-restart-runtime-host"
   | "no-update"
+  | "no-verified-update" | "use-update" | "stale-update" | "agent-unavailable"
   | "not-failed"
   | "cannot-check"
   | "updates-disabled"
@@ -215,7 +218,20 @@ export interface WorkEvidence {
   phases: WorkPhases | null;
 }
 
+export type ManagedUpdateSelection =
+  | { state: "ready"; target: Revision; newer: { revision: Revision; state: "measuring" | "failed" } | null }
+  | { state: "measuring" | "none" | "up-to-date"; detail?: string }
+  | { state: "unavailable"; detail: string; nextAt?: string };
+
+export interface UpdateAgentView {
+  updateId: string;
+  live: boolean;
+  conversationId?: string;
+}
+
 export interface Snapshot {
+  managedUpdate?: ManagedUpdateSelection & { delta: UpdateDelta | null; behind: number };
+  updateAgent?: UpdateAgentView;
   /** Installation policy, resolved at Viewer launch. Absent on older servers. */
   selfUpdateDisabled?: boolean;
   /** The dialog's earlier attempt when a newer external deployment supersedes it. */

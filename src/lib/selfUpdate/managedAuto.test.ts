@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
@@ -16,10 +17,30 @@ import { updateOperatorSettings } from "@/lib/operator/settings";
 import { UNRESOLVED_TURN_GRACE_MS } from "./quiet";
 import { owners } from "./quietTestFixtures";
 
-const root = mkdtempSync("/var/tmp/self-update-managed-auto-");
+const root = mkdtempSync(join(tmpdir(), "self-update-managed-auto-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-const OLD = "b".repeat(40);
-const TARGET = "a".repeat(40);
+const manualHistory = join(root, "operator-history");
+mkdirSync(manualHistory);
+function historyGit(...args: string[]): string {
+  const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+    cwd: manualHistory, env: { ...process.env, GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" },
+  });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  return result.stdout.toString().trim();
+}
+
+historyGit("init", "-q", "--initial-branch=main");
+historyGit("commit", "-q", "--allow-empty", "-m", "Serving");
+const OLD = historyGit("rev-parse", "HEAD");
+historyGit("commit", "-q", "--allow-empty", "-m", "Frozen automatic target");
+const TARGET = historyGit("rev-parse", "HEAD");
+historyGit("commit", "-q", "--allow-empty", "-m", "Newer operator target");
+const NEWER = historyGit("rev-parse", "HEAD");
+
+function admitManualTarget(deps: ServiceDeps): void {
+  deps.prepareCheckRepo = async () => manualHistory;
+  deps.green!.readArtifact = async () => ({ state: "green" });
+}
 const revision = (sha: string): Revision => ({ sha, short: sha.slice(0, 7), version: "1", date: "" });
 
 test("installation policy prevents a saved managed automatic preference from deploying", async () => {
@@ -1350,6 +1371,7 @@ test("an interrupted unaccepted request waits for fresh green and quiet admissio
 test.each(["hot", "cold"] as const)("manual managed completion releases an unaccepted drain during %s recovery", async (recovery) => {
   const cold = recovery === "cold";
   const h = scenario();
+  admitManualTarget(h.deps);
   h.setTurns(1);
   let service = h.service();
   let ticks = 0;
@@ -1496,7 +1518,8 @@ test.each(["ancestor", "removed"] as const)("managed admission fetches real main
 
 test.each(["hot", "cold", "admitted-hot", "admitted-cold"] as const)("a successful manual newer target settles the frozen cohort during %s recovery", async (recovery) => {
   const h = scenario();
-  const newer = "c".repeat(40);
+  admitManualTarget(h.deps);
+  const newer = NEWER;
   let service = h.service();
   let deployed = false;
   let hostRevision = OLD;
@@ -1507,7 +1530,7 @@ test.each(["hot", "cold", "admitted-hot", "admitted-cold"] as const)("a successf
   h.deps.hostHealth = async () => ({ pid: 102, startIdentity: "fixture", hostEpoch: 1, generation: { revision: hostRevision } });
   h.deps.check = async () => deployed
     ? { ok: true, installed: revision(newer), available: null, relation: "equal", ahead: 0, behind: 0, delta: null }
-    : { ok: true, installed: revision(OLD), available: revision(newer), relation: "behind", ahead: 0, behind: 2, delta: null };
+    : { ok: true, installed: revision(h.deps.web.revision!), available: revision(newer), relation: "behind", ahead: 0, behind: 2, delta: null };
   h.deps.requestDeployment = async body => {
     if (body.revision === TARGET) return automaticRequest(body);
     h.requests.push(body);

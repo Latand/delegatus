@@ -106,6 +106,8 @@ test("the real stdio deploy command admits and attributes only a live grant for 
   const cases = [
     { name: "granted", success: true },
     { name: "joining", success: true },
+    { name: "update-panel", success: true, updatePanel: true },
+    { name: "update-panel-wrong-revision", reason: "revision", revision: "b".repeat(40), updatePanel: true },
     { name: "collision", code: "deploy_revision_refused", history: sha + "\n" + "a".repeat(12) + "b".repeat(28) },
     { name: "other-match", code: "deploy_revision_refused", history: "a".repeat(12) + "b".repeat(28) },
     { name: "wrong-revision", reason: "revision", revision: "b".repeat(40) },
@@ -146,12 +148,13 @@ test("the real stdio deploy command admits and attributes only a live grant for 
   try {
     for (const scenario of cases) {
       const capability = createHash("sha256").update(scenario.name).digest("base64url");
+      const launcher = "updatePanel" in scenario ? { kind: "update-panel", updateId: "failed-deployment" } as const : grantedBy;
       const begun = beginLegacySpawnFixture(registry, {
         engine: "codex", cwd, role: "role" in scenario ? scenario.role : "deployer",
         clientAttemptId: `grant-${scenario.name}`,
         explicitProject: "foreign" in scenario ? "repo-11111111111111111111111111111111" : project,
         origin: { kind: "operator" }, spawnCapabilityDigest: createHash("sha256").update(capability).digest("hex"),
-        deployGrant: "ungranted" in scenario ? null : { project, revision: sha, grantedBy },
+        deployGrant: "ungranted" in scenario ? null : { project, revision: sha, grantedBy: launcher },
       });
       if (begun.kind !== "created") throw new Error("expected a fresh receipt");
       const { launchId, conversationId } = begun.receipt;
@@ -212,7 +215,7 @@ test("the real stdio deploy command admits and attributes only a live grant for 
         const row = journal.viewerDeploymentByIdempotencyKey(scenario.name);
         expect(row).toMatchObject({ requestedRevision: sha.slice(0, 12), revision: sha });
         expect(result).toMatchObject({ ok: true, state: "accepted", deploymentId: row!.deploymentId, wakeOnSettle: false });
-        expect(seatDeploymentsFor(conversationId, launchId)).toMatchObject([{ conversationId, launchId, grantedBy, revision: sha }]);
+        expect(seatDeploymentsFor(conversationId, launchId)).toMatchObject([{ conversationId, launchId, grantedBy: launcher, revision: sha }]);
         expect(seatDeploymentsFor(conversationId)).toEqual([]);
         expect((await run(scenario.name, callerCapability, sha.slice(0, 12)))).toMatchObject({ ok: true, replayed: true, wakeOnSettle: false });
         if (scenario.name === "joining") {
@@ -227,7 +230,7 @@ test("the real stdio deploy command admits and attributes only a live grant for 
         expect(journal.viewerDeploymentByIdempotencyKey(scenario.name)).toBeNull();
       }
     }
-    expect(controlRequests).toEqual(Array.from({ length: 8 }, () => ({ mcp: true, agentHeader: false })));
+    expect(controlRequests).toEqual(Array.from({ length: 10 }, () => ({ mcp: true, agentHeader: false })));
   } finally {
     build.resolve();
     const admitted = journal.viewerDeploymentByIdempotencyKey("granted");
