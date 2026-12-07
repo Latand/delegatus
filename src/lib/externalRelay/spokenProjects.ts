@@ -74,11 +74,12 @@ export function wordsNameSpelling(words: readonly string[], spelling: string): "
     && words.some(word => sameSpokenWord(word, run[0]!)) ? "head" : null;
 }
 
-/** Every allowed project the text names, sorted. A project fitting only by
- * its leading word drops out when a whole-name fit used that same word. */
+/** Every allowed project the text names, sorted. Whole-name mode requires the
+ * spelling or its short form to account for every word of the input. A leading
+ * word fit drops out when a full fit used that same word. */
 export function spokenProjectMatches(text: string, directory: Pick<NamedProjectDirectory, "names" | "labels" | "canonical">,
-  allowed: ReadonlySet<string>): string[] {
-  const words = messageWords(text);
+  allowed: ReadonlySet<string>, { wholeName = false } = {}): string[] {
+  const words = wholeName ? nameWords(text) : messageWords(text);
   if (!words.length) return [];
   const full = new Set<string>(), used = new Set<string>(), head = new Map<string, Set<string>>();
   const consider = (spelling: string, projects: Iterable<string>) => {
@@ -87,6 +88,7 @@ export function spokenProjectMatches(text: string, directory: Pick<NamedProjectD
     const fit = wordsNameSpelling(words, spelling);
     if (!fit) return;
     const run = nameWords(spelling);
+    if (wholeName && words.length !== (fit === "full" ? run.length : 1)) return;
     for (const project of fitting) {
       if (fit === "full") { full.add(project); for (const word of run) used.add(word); }
       else head.set(project, new Set([...(head.get(project) ?? []), run[0]!]));
