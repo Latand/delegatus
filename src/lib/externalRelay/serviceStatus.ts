@@ -1,5 +1,5 @@
 import { readOperatorSettings } from "@/lib/operator/settings";
-import { RELAY_SERVICE_STATUS, type ExternalRelayRequest, type ExternalRelayDecision, type RelayServiceStatus } from "./protocol";
+import { RELAY_SERVICE_STATUS, type ExternalRelayAnswer, type ExternalRelayRequest, type ExternalRelayDecision, type RelayServiceStatus } from "./protocol";
 import type { PairedRelay } from "./store";
 
 export const offersRelayServiceStatus = (relay?: Pick<PairedRelay, "features">) =>
@@ -31,4 +31,18 @@ export function markRelayServiceReply(answer: ExternalRelayDecision | null, code
 
 export function authoredRelayServiceStatus(value: unknown): RelayServiceStatus | undefined {
   return value && typeof value === "object" ? authoredStatuses.get(value) : undefined;
+}
+
+// A withheld service notice crosses the same sanitizer as an agent's ignore.
+// The runner reads this identity to settle it quietly, including past the
+// service window, where an ignore has nothing to deliver.
+const withheldNotices = new WeakSet<object>();
+
+export function markRelayServiceNoticeWithheld(answer: ExternalRelayAnswer & { action: "ignore" }): ExternalRelayAnswer {
+  withheldNotices.add(answer);
+  return answer;
+}
+
+export function relayServiceNoticeWithheld(value: unknown): boolean {
+  return !!value && typeof value === "object" && withheldNotices.has(value);
 }

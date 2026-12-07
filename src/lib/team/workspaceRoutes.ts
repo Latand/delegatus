@@ -124,6 +124,7 @@ export const WORKSPACE_ROUTES = {
   "/api/operator/agent-state": "owner",
   "/api/operator/heap": "owner",
   "/api/operator/settings": "owner",
+  "/api/operator/settings/issue-report-policy": "owner",
   "/api/operator/worker-limit": "owner",
   "/api/orchestrator/ghost": "project",
   "/api/orchestrator/message": "project",
