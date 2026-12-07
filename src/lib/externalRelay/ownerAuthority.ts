@@ -46,6 +46,7 @@ function requesterLeaseAllows(run: RunRecord, tier: "owner" | "requester"): bool
 }
 
 export function ownerRunSettingsAllow(run: RunRecord, store: Pick<RelayStore, "relays">): boolean {
+  if (run.ownerTurn?.leaseLoss) return false;
   if (run.ownerTurn && guestOwnerTurn(run.ownerTurn) && !verifiedGuestHandoff(run)) return false;
   if (run.ownerTurn?.prototype !== true) return effectiveOwnerRunTier(run, store) !== null;
   const relay = store.relays.find(relay => relay.id === run.relayId);
@@ -77,6 +78,7 @@ export function ownerRunIsRequester(run: RunRecord, store: Pick<RelayStore, "rel
 
 /** The final /send boundary must require owner tier, even for pre-upgrade rows. */
 export function ownerLateDeliveryAllowed(run: RunRecord): boolean {
+  if (run.ownerTurn?.leaseLoss) return false;
   const store = readAuthorityStore();
   return !!store && effectiveOwnerRunTier(run, store) === "owner";
 }
@@ -339,7 +341,7 @@ async function readToolAuthority(relayId: string, targetId: string, requestId: s
   const ledger = JSON.parse(ledgerText) as RunLedger;
   const run = ledger.runs.find(row => row.requestId === requestId && row.relayId === relayId && row.targetId === targetId);
   const turn = run?.ownerTurn;
-  if (store.v !== 1 || ledger.v !== 1 || !run || !turn || turn.cancel || turn.quarantinedAt
+  if (store.v !== 1 || ledger.v !== 1 || !run || !turn || turn.leaseLoss || turn.cancel || turn.quarantinedAt
     || guestOwnerTurn(turn) && !verifiedGuestHandoff(run)) return null;
   return { run, turn, tier: configuredRunTier(run, store) };
 }

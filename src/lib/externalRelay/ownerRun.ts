@@ -1003,8 +1003,7 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
       turnError: scrubOwnerOutput(quota.message), quotaCut: quota.cut };
   }
   if (transcript.error) return { state: "failed", conversationId: id, turnError: scrubOwnerOutput(transcript.error) };
-  if (!transcript.reply) {
-    if (!transcript.terminal || !allowSilentTerminal) return { state: "running", firstMessagePending: false };
+  if (transcript.terminal && (transcript.reply || allowSilentTerminal)) {
     const currentReceipt = await receipt(run.continuation!.operationId);
     const currentConversation = sources.registry().conversation(id as `conversation_${string}`);
     const currentGeneration = currentConversation?.generations.at(-1);
@@ -1012,6 +1011,9 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
       || currentReceipt.acceptedAt !== sent.acceptedAt || currentConversation?.engine !== conversation.engine
       || currentGeneration?.id !== generation.id || currentGeneration.path !== generation.path)
       return { state: "running", firstMessagePending: false };
+  }
+  if (!transcript.reply) {
+    if (!transcript.terminal || !allowSilentTerminal) return { state: "running", firstMessagePending: false };
     return { state: "ended", conversationId: id, finalText: null, firstMessagePending: false };
   }
   // Select a framed reply before scrubbing so credentials in narration cannot
@@ -1080,16 +1082,28 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
           if (!Number.isFinite(startAt) || startAt < sentAt || startAt > silentUserAt) return { reply: null, error: null, terminal: false };
           const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
           const afterPrompt = reverseRecords.filter(record => record !== row);
-          const terminal = !!turnId && !afterPrompt.some(record => {
+          if (!turnId || afterPrompt.some(record => {
             const after = record.payload as Record<string, unknown> | undefined;
             return after?.type === "task_started";
-          }) && afterPrompt.some(record => {
-            const after = record.payload as Record<string, unknown> | undefined;
-            const timestamp = Date.parse(String(record.timestamp ?? ""));
-            return after?.type === "task_complete" && Number.isFinite(timestamp) && timestamp >= silentUserAt!
-              && (after.turn_id === undefined || after.turn_id === turnId);
+          })) return { reply: null, error: null, terminal: false };
+          const terminal = afterPrompt.findIndex(record => (record.payload as Record<string, unknown> | undefined)?.type === "task_complete");
+          const terminalRecord = afterPrompt[terminal];
+          const terminalPayload = terminalRecord?.payload as Record<string, unknown> | undefined;
+          if (!terminalRecord || !(Date.parse(String(terminalRecord.timestamp ?? "")) >= silentUserAt)
+            || terminalPayload?.turn_id !== undefined && terminalPayload.turn_id !== turnId)
+            return { reply: null, error: null, terminal: false };
+          // Codex can leave last_agent_message null and put the final answer
+          // in a separate record. Require its explicit phase and a matching
+          // task boundary so drafts and adjacent turns cannot supply text.
+          const final = afterPrompt.slice(terminal + 1).find(record => {
+            const message = record.payload as Record<string, unknown> | undefined;
+            return message?.phase === "final_answer"
+              && (message.type === "agent_message" || message.type === "message" && message.role === "assistant")
+              && (message.turn_id === undefined || message.turn_id === turnId)
+              && Date.parse(String(record.timestamp ?? "")) >= silentUserAt!;
           });
-          return { reply: null, error: null, terminal };
+          const reply = final && lastAssistantMessageFromRecords([final], root, 0, { preserveWhitespace: true });
+          return { reply: reply?.text.trim() ? reply : null, error: transcriptErrorFromRecords(reverseRecords.reverse(), engine), terminal: true };
         }
         const user = engine === "claude"
           ? row.type === "user" && !(row.message as { content?: { type?: string }[] } | undefined)?.content?.some?.(part => part.type === "tool_result")

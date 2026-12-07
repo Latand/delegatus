@@ -1,9 +1,14 @@
 import type { RelayHttpRefusal } from "./httpDiagnostics";
 import { answerTooLongNotice, completionRefusal, recordCompletionRefusal, type CompletionRefusal } from "./completionRefusal";
 import { ExternalRelayError, isUnknownFeatureRefusal, relayCall } from "./client";
+import { richTextRefusal, type AnswerCapabilities } from "./answerV2";
+import { relayPlainText } from "./answerText";
+import { scrubOwnerOutput } from "./ownerOutput";
 import type { PairedRelay } from "./store";
 import type { RelayAnswerDelivery } from "./answers";
 import type { ExternalRelayCompletion } from "./protocol";
+
+type ReplyCompletion = Extract<ExternalRelayCompletion, { outcome: "answered" }>;
 
 export async function completeRelayRequest(
   relay: PairedRelay,
@@ -16,7 +21,10 @@ export async function completeRelayRequest(
   onRefusal?: (refusal: CompletionRefusal) => void,
   onHttpRefusal?: (record: RelayHttpRefusal) => void,
   onDowngrade?: (refusal: CompletionRefusal) => void,
-): Promise<{ body: ExternalRelayCompletion; delivery: RelayAnswerDelivery; refusalCode?: string; tooLong?: true }> {
+  formatContext?: AnswerCapabilities,
+  canComplete?: () => boolean,
+): Promise<{ body: ExternalRelayCompletion; delivery: RelayAnswerDelivery; refusalCode?: string; tooLong?: true; formatRepaired?: true }> {
+  plainMax = Math.min(plainMax, formatContext?.plainMax ?? plainMax);
   let wait = 1000;
   let attempted = false;
   let downgraded = false;
@@ -24,7 +32,9 @@ export async function completeRelayRequest(
   let attachmentFallbackUsed = false;
   let unresolved = false;
   let tooLong = false;
-  const result = (delivery: RelayAnswerDelivery) => ({ body, delivery, ...(tooLong ? { tooLong: true as const } : {}) });
+  let formatAttempt: "original" | "revalidated" | "plain" = "original";
+  const result = (delivery: RelayAnswerDelivery) => ({ body, delivery, ...(tooLong ? { tooLong: true as const } : {}),
+    ...(formatAttempt !== "original" ? { formatRepaired: true as const } : {}) });
   const markDowngrade = (refusal: CompletionRefusal) => { onDowngrade?.(refusal); };
   const lengthNotice = (refusal: CompletionRefusal) => {
     if (body.outcome !== "answered" || body.answer.service || tooLong) return false;
@@ -33,6 +43,16 @@ export async function completeRelayRequest(
     body = { ...body, answer: { action: "reply", text, reply_to: body.answer.reply_to } };
     markDowngrade(refusal);
     tooLong = true;
+    return true;
+  };
+  const plainReply = (reply: ReplyCompletion, refusal: CompletionRefusal) => {
+    const { action, text, reply_to, format, service } = reply.answer;
+    const plain = format === "rich_markdown" || hasActiveMediaReference(text) ? relayPlainText(text,
+      allowOwnerReply ? value => scrubOwnerOutput(value, [relay.credential]) : undefined) : text;
+    if (!plain.trim()) return false;
+    if ([...plain].length > plainMax) return lengthNotice(refusal);
+    body = { ...reply, answer: { action, text: plain, reply_to, format: "plain", buttons: [], ...(service ? { service } : {}) } };
+    markDowngrade(refusal);
     return true;
   };
   let refusalCode: string | undefined;
@@ -44,17 +64,26 @@ export async function completeRelayRequest(
     return body;
   };
   while (true) {
+    if (canComplete && !canComplete()) {
+      refusalCode = "lease_lost";
+      return refused();
+    }
     if (attempted && Date.now() >= until()) return result("unconfirmed");
     attempted = true;
     authorizedBody();
     const choiceKeyboard = body.outcome === "answered" && !!body.answer.choice_buttons;
     const plainKeyboard = body.outcome === "answered" && body.answer.format === undefined
       && (choiceKeyboard || !!body.answer.buttons?.length);
+    const repairContext = formatContext?.rich && body.outcome === "answered" && body.answer.action === "reply"
+      && (formatAttempt !== "original" || !downgraded && body.answer.format !== undefined) ? formatContext : undefined;
     let responseStatus = 0;
     try {
       await relayCall(relay.api_base, `/requests/${encodeURIComponent(requestId)}/complete`, "POST", body, relay.credential,
         { timeoutMs: 5000, onResponseStatus: status => { responseStatus = status; }, maxBytes: relay.limits.max_response_bytes, onHttpRefusal,
-          ...(allowOwnerReply ? { prepareBody: authorizedBody } : {}) });
+          ...(allowOwnerReply || canComplete ? { prepareBody: () => {
+            if (canComplete && !canComplete()) throw new ExternalRelayError("lease_lost", 409);
+            return authorizedBody();
+          } } : {}) });
       return result("accepted");
     } catch (error) {
       const observedRefusal = responseStatus >= 300
@@ -66,7 +95,35 @@ export async function completeRelayRequest(
         if (error.status === 409 && error.code === "lease_lost") refusalCode = error.code;
         if (allowOwnerReply && error.status === 409 && error.code === "already_completed") return result("unconfirmed");
         if (unresolved && error.status >= 400 && error.status < 500) return refused();
+        if (repairContext && body.outcome === "answered" && error.status === 400 && error.code === "malformed") {
+          // A complete, structured service refusal proves that this variant
+          // did not settle. A parser error can also have code "malformed".
+          if (responseStatus !== 400 || !error.payload) return result("unconfirmed");
+          refusalCode = "malformed";
+          if (formatAttempt === "plain" || tooLong || downgraded && !attachmentRemoved) return refused();
+          if (formatAttempt === "revalidated") {
+            if (!plainReply(body, refusal)) return refused();
+            formatAttempt = "plain";
+          } else {
+            const { answer } = body;
+            if (answer.format === "rich_markdown" ? richTextRefusal(answer.text, repairContext)
+              : [...answer.text].length > plainMax || hasActiveMediaReference(answer.text)) {
+              if (!plainReply(body, refusal)) return refused();
+            } else if (answer.mentions?.length) {
+              // The receiver uses the same refusal for mention and schema
+              // errors. A locally valid annotation may still be refused there.
+              const repaired = { ...answer };
+              delete repaired.mentions;
+              body = { ...body, answer: repaired };
+              markDowngrade(refusal);
+            }
+            formatAttempt = "revalidated";
+          }
+          refusalCode = undefined;
+          continue;
+        }
         if (tooLong && error.status >= 400 && error.status < 500 && error.status !== 429) return refused();
+        if (formatAttempt !== "original" && [413, 415, 422].includes(error.status)) return refused();
         if (plainKeyboard && body.outcome === "answered" && (error.status === 413 || error.status === 415
           || error.status === 400 && error.code === "malformed" || error.status === 422 && error.code === "invalid_format")) {
           downgraded = true;
@@ -124,8 +181,9 @@ export async function completeRelayRequest(
         }
         if ([400, 401, 404, 409, 413, 426].includes(error.status)) return refused();
       }
-      // An uncertain keyboard delivery keeps its original body on retries.
-      unresolved ||= !!allowOwnerReply || choiceKeyboard || plainKeyboard;
+      // An uncertain delivery keeps the same variant on retries.
+      unresolved ||= !!allowOwnerReply || choiceKeyboard || plainKeyboard
+        || !!repairContext && (responseStatus !== 429 || !(error instanceof ExternalRelayError) || error.status !== 429);
       if (Date.now() >= until()) return result("unconfirmed");
       if (body.outcome === "answered" && (body.answer.format !== undefined || tooLong) && error instanceof ExternalRelayError && error.status === 429 && error.retryAfterSeconds !== null) wait = Math.max(1, error.retryAfterSeconds * 1000);
       await new Promise(resolve => setTimeout(resolve, Math.min(wait, Math.max(0, until() - Date.now()))));

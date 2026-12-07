@@ -2,9 +2,130 @@ import { expect, spyOn, test } from "bun:test";
 import { completionRefusal, answerTooLongNotice } from "./completionRefusal";
 import { ExternalRelayError } from "./errors";
 import { completeRelayRequest } from "./relayCompletion";
+import { answerCapabilities } from "./answerV2";
+import { richRequest } from "./rich.fixture";
 import { startTestRelay } from "./testRelay";
 import type { PairedRelay } from "./store";
 import type { ExternalRelayCompletion } from "./protocol";
+
+// Receiver pinned at 0f1ca74c6eb5323af988902183a8c774e9a14c52.
+// In relay_v1.py, _error emits this envelope. relay_protocol.py validates
+// the answer before settlement and compares body bytes after acceptance.
+const malformedCompletion = { status: 400, body: { error: { code: "malformed", message: "malformed" } } };
+const completionAck = { body: { status: "accepted", duplicate: false } };
+
+function formatFixture() {
+  const request = richRequest();
+  const body: Extract<ExternalRelayCompletion, { outcome: "answered" }> = {
+    lease_id: request.lease_id, outcome: "answered", duration_ms: 1,
+    answer: { action: "reply", text: "😀 Person has an **update**.", reply_to: "m1", format: "rich_markdown", buttons: [],
+      mentions: [{ author_key: "u1", offset: 2, length: 6 }] },
+  };
+  return { request, body };
+}
+
+for (const part of ["declared author", "unknown author", "invalid scalar span", "guide block limit", "unoffered mentions"] as const) {
+  test(`completion repairs ${part} after a structured malformed refusal`, async () => {
+    const { request, body } = formatFixture();
+    switch (part) {
+      case "declared author": request.input.mentionable = ["u1"]; break;
+      case "unknown author": body.answer.mentions![0]!.author_key = "foreign"; break;
+      case "invalid scalar span": body.answer.mentions![0]!.offset = [...body.answer.text].length - 1; break;
+      case "guide block limit":
+        body.answer.text = "😀 Person has an **update**.\n\nSecond paragraph.";
+        request.input.format = { ...request.input.format!, max_blocks: 1 };
+        break;
+      case "unoffered mentions": request.input.format = { ...request.input.format!, mentions: undefined }; break;
+    }
+    const posted: unknown[] = [];
+    const server = await startTestRelay((_req, received) => {
+      posted.push(received);
+      return posted.length === 1 ? malformedCompletion : completionAck;
+    });
+    const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+    const until = Date.now() + 5000;
+    const context = answerCapabilities(request, "");
+    const { mentions, ...answer } = body.answer;
+    const repaired: typeof body = { ...body, answer: part === "guide block limit"
+      ? { ...answer, format: "plain", text: "😀 Person has an update.\n\nSecond paragraph." }
+      : answer };
+    try {
+      const result = await completeRelayRequest(relay, "format_revalidation", body, () => until,
+        undefined, undefined, undefined, undefined, undefined, undefined, context);
+      expect(result).toEqual({ body: repaired, delivery: "accepted", formatRepaired: true });
+      expect(posted).toEqual([body, repaired]);
+      expect(body.answer.mentions).toEqual(mentions!);
+    } finally { await server.close(); }
+  });
+}
+
+for (const failure of ["unstructured 400", "different 400 code", "lost repair acknowledgement", "invalid format", "invalid format after repair", "lease lost"] as const) {
+  test(`completion keeps the delivery boundary on ${failure}`, async () => {
+    const { request, body } = formatFixture();
+    const repaired = { ...body, answer: { ...body.answer } };
+    delete repaired.answer.mentions;
+    const posted: unknown[] = [];
+    const raw: string[] = [];
+    const server = await startTestRelay((_req, received, bytes) => {
+      posted.push(received);
+      raw.push(bytes!.toString());
+      if (failure === "lost repair acknowledgement")
+        return posted.length === 2 ? { drop: true } : malformedCompletion;
+      if (failure === "invalid format after repair")
+        return posted.length === 1 ? malformedCompletion : { status: 422, body: { error: { code: "invalid_format" } } };
+      if (failure === "unstructured 400") return { status: 400, raw: Buffer.from("proxy error") };
+      if (failure === "different 400 code") return { status: 400, body: { error: { code: "invalid_answer" } } };
+      if (failure === "lease lost") return { status: 409, body: { error: { code: "lease_lost" } } };
+      return posted.length === 1 ? { status: 422, body: { error: { code: "invalid_format" } } } : completionAck;
+    });
+    const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+    const until = Date.now() + 4000;
+    const context = answerCapabilities(request, "");
+    try {
+      const result = await completeRelayRequest(relay, "format_delivery_boundary", body, () => until,
+        undefined, undefined, undefined, undefined, undefined, undefined, context);
+      if (failure === "lost repair acknowledgement") {
+        expect(result).toEqual({ body: repaired, delivery: "unconfirmed", formatRepaired: true });
+        expect(raw).toEqual([JSON.stringify(body), JSON.stringify(repaired), JSON.stringify(repaired)]);
+      } else if (failure === "invalid format after repair") {
+        expect(result).toEqual({ body: repaired, delivery: "refused", formatRepaired: true });
+        expect(posted).toEqual([body, repaired]);
+      } else if (failure === "invalid format") {
+        const plain: typeof body = { ...body, answer: { action: "reply", text: body.answer.text, reply_to: "m1", format: "plain", buttons: [] } };
+        expect(result).toEqual({ body: plain, delivery: "accepted" });
+        expect(posted).toEqual([body, plain]);
+      } else {
+        expect(result).toEqual({ body, delivery: failure === "unstructured 400" ? "unconfirmed" : "refused",
+          ...(failure === "lease lost" ? { refusalCode: "lease_lost" } : {}) });
+        expect(posted).toEqual([body]);
+      }
+    } finally { await server.close(); }
+  });
+}
+
+for (const revokeAt of [1, 2]) {
+  test(`completion rechecks owner authority after malformed refusal ${revokeAt}`, async () => {
+    const { request, body } = formatFixture();
+    const repaired = { ...body, answer: { ...body.answer } };
+    delete repaired.answer.mentions;
+    const posted: unknown[] = [];
+    let allowed = true;
+    const server = await startTestRelay((_req, received) => {
+      posted.push(received);
+      return posted.length <= revokeAt ? malformedCompletion : completionAck;
+    });
+    const relay = { api_base: `${server.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 1048576 } } as PairedRelay;
+    const until = Date.now() + 5000;
+    const context = answerCapabilities(request, "");
+    const cancelled = { lease_id: body.lease_id, outcome: "failed", reason: "cancelled", detail: null };
+    try {
+      const result = await completeRelayRequest(relay, "format_revoked", body, () => until, () => allowed,
+        undefined, undefined, () => { if (posted.length === revokeAt) allowed = false; }, undefined, undefined, context);
+      expect(result).toMatchObject({ body: cancelled, delivery: "accepted" });
+      expect(posted).toEqual(revokeAt === 1 ? [body, cancelled] : [body, repaired, cancelled]);
+    } finally { await server.close(); }
+  });
+}
 
 test("a service completion keeps its marker on downgrade and sends no substitute on a length refusal", async () => {
   const sent: unknown[] = [];

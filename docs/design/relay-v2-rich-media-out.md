@@ -1,5 +1,23 @@
 # Relay v2, install side: rich answers, URL buttons and media out
 
+## Amendment: mention map and completion repair (2026-12-06)
+
+The receiving contract at `62cc4e99` adds `relay_mentionable` to feature
+negotiation. When supplied, `input.mentionable` contains the opaque author
+keys from the service's final mention map. Check membership in that list
+before completion, including keys outside the reply chain. An empty list
+permits zero mentions. An absent field uses the legacy author and requester
+checks. The receiver validates the annotations against its map again.
+
+A confirmed 400 `malformed` permits one repair. Remove all mention
+annotations, preserve `reply_to`, and check the reply against `input.format`.
+Keep the rich format when it passes those checks. A second confirmed 400
+`malformed` permits one final plain fallback without annotations, subject to
+the plain text limit. A lost acknowledgement permits replay of the same body
+under the same lease. The validation-before-settlement and byte-digest checks
+are in `relay_v1.py` and `relay_protocol.py` at receiver revision
+`0f1ca74c6eb5323af988902183a8c774e9a14c52`.
+
 ## Amendment: opt-in document originals (2026-10-20)
 
 `RELAY_MEDIA_ANY_DOCUMENT` in `src/lib/externalRelay/mediaInputValidation.ts`
@@ -28,9 +46,8 @@ and failed or cancelled preparation removes all partial originals.
 ## Amendment: mentions, photo references and media input (2026-10-19)
 
 The service contract `docs/design/relay-protocol-v2.md` at `efeac13c`
-supersedes the older exclusions and separate-photo rules below. This slice
-adds no flags for mentions or carousel composition. Reply-chain negotiation
-and compaction remain outside this amendment.
+supersedes the older exclusions and separate-photo rules below. Reply-chain
+negotiation and compaction remain outside this amendment.
 
 - `protocol.ts`, `mediaInputValidation.ts`, `poller.ts`, and the rich fixture preserve the new guide,
   mention annotations, message media, and document extraction metadata.
@@ -42,11 +59,10 @@ and compaction remain outside this amendment.
 - `answerV2.ts`, `ownerAnswer.ts`, `ownerRun.ts`, and `runner.ts` preserve
   original source offsets. Mentions require rich format, at most 16 sorted,
   non-overlapping, nonblank spans of 1–128 scalars in one ordinary text leaf.
-  Admit only final-request author/requester keys; exclude self, anonymous and
-  explicitly tagged non-person identities and numeric keys. The service's
-  private admitted-person map remains the final authority for bot/channel
-  identities that the public wire cannot distinguish. Invalid annotations
-  raise 400 `malformed`; never repair offsets or silently drop annotations.
+  Without a declared mention map, admit only final-request author/requester
+  keys and exclude self, anonymous and explicitly tagged non-person
+  identities. Numeric keys and invalid annotations raise 400 `malformed`
+  during local validation.
   The owner tool maps malformed mention fields to the same error. Owner
   transcript reads opt into source-preserving extraction through
   `scanner/lastAssistantMessage.ts` and `spawnNotice/production.ts`, including
@@ -526,7 +542,8 @@ legacy bodies. For a body carrying v2 parts:
 
 | Answer | Action |
 |---|---|
-| 422 `invalid_format`, 415, or 400 `malformed` | one resend without `format: "rich_markdown"`, buttons or attachments, if the text is nonblank and at most `plainMax`; otherwise send a fixed plain notice that the answer was too long to deliver, within `plainMax`. Keep the original answer in the saved record. These codes prove the body was not accepted |
+| Confirmed 400 `malformed` | follow the bounded format repair and plain fallback in the amendment above |
+| 422 `invalid_format` or 415 on the initial completion | one resend without `format: "rich_markdown"`, buttons or attachments, if the text is nonblank and at most `plainMax`; otherwise send a fixed plain notice that the answer was too long to deliver, within `plainMax`. Keep the original answer in the saved record. These codes prove the body was refused |
 | 422 `attachment_not_ready` | one resend without attachments, preserving rich text and buttons when no photo references require those attachments |
 | 413 | send the same bounded length notice; never truncate the answer |
 | 409 `already_completed` | delivery `accepted`; the claim settles terminal |
@@ -787,9 +804,15 @@ literal text.
 
 A native run can supply text inside one `<relay_reply>` block in its final
 message. Each marker occupies its own line. The relay reads the block when
-the tool did not supply text. A standalone `[ignore]` or `[handoff]` remains
+the tool did not supply text. When Codex records final text separately from
+`task_complete.last_agent_message`, the transcript reader accepts final-phase
+text within the completed turn's boundary. A standalone `[ignore]` or `[handoff]` remains
 a relay control. Codex Cloud uses the JSON answer's `text` field. The chat
 receives the selected reply after the usual redaction and format checks.
+
+The context labels messages with `author.self: true` as `self`, using the
+service's target-specific attribution. The original author key remains in the
+context, and the incoming author fields remain in the answer record.
 
 `ownerAnswer` scrubs the reply text before validating it. The scrub keeps
 public URLs and their Markdown delimiters intact, including ordinary query

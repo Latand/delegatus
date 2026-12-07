@@ -19,7 +19,8 @@ export function promptReplyContext({ quote, external_reply_context }: Pick<Conve
 
 export function promptConversationMessage(message: ConversationMessage) {
   const { quote, external_reply_context, ...row } = message;
-  const rendered = { ...row, ...promptReplyContext({ quote, external_reply_context }) };
+  const author = row.author.self ? { ...row.author, name: "self" } : row.author;
+  const rendered = { ...row, author, ...promptReplyContext({ quote, external_reply_context }) };
   if (row.kind !== "sticker") return rendered;
   const label = row.sticker_emoji ? `sticker ${row.sticker_emoji}` : "sticker";
   const description = row.media_description ? `${label}: ${row.media_description}` : label;
