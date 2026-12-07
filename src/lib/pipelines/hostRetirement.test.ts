@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { pipelineHostHasLiveWork } from "./hostRetirement";
+import { classifyProviderCondition } from "./providerConditions";
 import * as retirement from "./hostRetirement";
 import { buildPipeline, isStoredPipeline, pipelineIdentity, savePipelines } from "./store";
 import { pipelineRetirementReader } from "./retirementEvidence";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { checkpointControlFacts } from "@/lib/agentState/control";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/runtime/agentScope";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { terminateStructuredHostTree } from "@/lib/runtime/structuredHostControl";
@@ -78,7 +80,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
   const state = { activeQueue: queue };
   let pipelineReads = 0;
   const deps = {
-    ...retirement, runtimeIdleKillMatches, sameRecordedProcessIdentity, blockingHostActivityFlags, registryRowsMatching,
+    ...retirement, runtimeIdleKillMatches, sameRecordedProcessIdentity, blockingHostActivityFlags, registryRowsMatching, checkpointControlFacts,
     recordedAgentScope, recordedScopeProcess, sameAgentScope,
     stopped: false, state, queue, CONTROLLER_STOP_SOURCE: "controller-stop",
     client: { readSession: async () => session, operationStatus: async () => ({ receipt: { status: "delivering", retirementClaim: claim } }) },
@@ -307,6 +309,32 @@ test.each(["human", "human-before-new-cut", "control", "report", "verdict", "new
   expect(await f.terminate()).toBe(false);
   expect(f.signals).toEqual([]);
 });
+
+test.each(["idle", "changed control", "different terminal", "queued after proof", "changed writer after proof"] as const)(
+  "a parked typed refusal requires current authority at actuation (%s)", async state => {
+    const f = fixture();
+    const text = "Synthetic provider refusal";
+    const condition = classifyProviderCondition("codex", "cyber_policy", text);
+    const detail = `stage recovery after ${condition.label} could not terminate its recorded host: deferred`;
+    const at = new Date(cut + 1).toISOString();
+    f.pipeline.state = f.attempt.state = "needs_decision";
+    f.pipeline.stateDetail = f.attempt.error = detail;
+    f.attempt.completedAt = at;
+    Object.assign(f.attempt.providerWait!, { condition, text });
+    f.attempt.providerRecoveries = [{ action: "park", condition, at, summary: detail }];
+    fs.writeFileSync(f.transcript, JSON.stringify({ type: "event_msg", timestamp: new Date(cut).toISOString(),
+      payload: { type: "task_complete", error: { message: text, codex_error_info: state === "different terminal" ? "other" : "cyber_policy" } } }) + "\n");
+    if (state === "changed control") f.pipeline.controlGeneration = "replacement-control";
+    const status = f.deps.client.operationStatus;
+    f.deps.client.operationStatus = async () => {
+      if (state === "queued after proof") Object.assign(f.snapshot.heldDeliveries, { fixture: { conversationId: f.attempt.conversationId, state: "held" } });
+      if (state === "changed writer after proof") f.entry.claimOwner = "replacement-writer";
+      return status();
+    };
+    expect(await f.terminate()).toBe(state === "idle");
+    expect(f.signals).toEqual(state === "idle" ? [987001, 987002] : []);
+  },
+);
 
 test.each(["control", "report", "human", "new-cut", "other-owner", "publication", "writer"] as const)("provider recovery revalidates before the next signal: %s", async change => {
   const f = fixture();

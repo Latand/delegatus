@@ -1,5 +1,7 @@
 import { expect, test, tickPipelines, loadPipelines, savePipelines, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, stampPipelinePrompt, providerRecoveryHarness, cutChainKit, CHAIN_RESET, otherKindCut, largeToolResult, engineModule, patchPipeline, ProjectAccountRefusedError } from "./engine.fixture";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
+import { classifyProviderCondition } from "./providerConditions";
+import { providerRecoveryAttempt } from "./hostRetirement";
 
 type RefusalHarness = Awaited<ReturnType<typeof providerRecoveryHarness>>;
 type StageAttempt = ReturnType<typeof loadPipelines>[number]["runs"][number]["attempts"][number];
@@ -70,6 +72,96 @@ function refusalHosts(f: RefusalHarness) {
 }
 
 const latest = () => loadPipelines()[0]!.runs[0]!.attempts.at(-1)!;
+
+test.each(["idle", "active", "changed owner", "queued", "unverified", "unconfirmed stop", "legacy unconfirmed stop"] as const)(
+  "a retained terminal provider refusal retires only its verified idle host (%s)", async state => {
+    const message = "Synthetic provider refusal";
+    const f = await providerRecoveryHarness("codex", "cyber_policy", message);
+    const lane = loadPipelines()[0]!;
+    const stageId = lane.cursor!.stageId;
+    const attempt = latest();
+    f.advance(1_000);
+    const turnTs = f.now();
+    const condition = classifyProviderCondition("codex", "cyber_policy", message);
+    const detail = `stage recovery after ${condition.label} could not terminate its recorded host: ${state === "legacy unconfirmed stop" ? "unconfirmed" : "deferred"}`;
+    f.advance(1_000);
+    const at = f.h.ports.now();
+    const transcript = stageTranscript("terminal-stage-refusal", state === "unverified" ? [] : [
+      { type: "event_msg", timestamp: new Date(turnTs).toISOString(),
+        payload: { type: "task_complete", error: { codex_error_info: "cyber_policy", message } } },
+    ]);
+    readFixtures(f.h, { [attempt.agentPath!]: transcript });
+    lane.state = "needs_decision";
+    lane.stateDetail = detail;
+    Object.assign(lane.runs[0]!.attempts[0]!, {
+      state: "needs_decision", error: detail, completedAt: at,
+      providerWait: { condition, text: message, accountId: attempt.accountId, turnTs, tries: 0, startedAt: at, resumeAt: at, resetsAt: null },
+      providerRecoveries: [{ action: "wait", condition, summary: `waiting for ${condition.label}`, at }, { action: "park", condition, summary: detail, at }],
+    });
+    savePipelines([lane]);
+
+    let resident = true;
+    let stops = 0;
+    f.h.setConversationActive(state === "active");
+    f.h.ports.stageHostResident = async () => resident;
+    let queued = false;
+    const readTurn = f.h.ports.durableTurnEvidence;
+    f.h.ports.durableTurnEvidence = async (...args) => {
+      const evidence = await readTurn(...args);
+      queued ||= state === "queued";
+      return evidence;
+    };
+    f.h.ports.conversationDeliveryOutstanding = () => queued;
+    f.h.ports.stopStageAgent = async (target, options) => {
+      const saved = loadPipelines()[0]!;
+      expect(target).toMatchObject({ stageId, attempt: attempt.n, launchId: attempt.launchId,
+        conversationId: attempt.conversationId, agentPath: attempt.agentPath });
+      expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true,
+        expectedSessionId: attempt.sessionId, operationId: expect.stringMatching(/^pipeline-idle-stop-/),
+        providerRecovery: { pipelineId: lane.id, stageId, attempt: attempt.n, turnTs } });
+      const owner = providerRecoveryAttempt([saved], options!.providerRecovery!, { engine: "codex",
+        conversationId: attempt.conversationId!, agentPath: attempt.agentPath, sessionId: state === "changed owner" ? "replacement" : attempt.sessionId! });
+      if (!owner) return { outcome: "deferred", detail: "recorded host ownership changed" };
+      stops++;
+      if (state === "unconfirmed stop") return { outcome: "unconfirmed", operationId: "fixture-stop", detail: "kill accepted as queued but termination was not confirmed" };
+      resident = false;
+      return { outcome: "stopped" };
+    };
+    for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+    const saved = loadPipelines()[0]!;
+    expect(saved).toMatchObject({ state: "needs_decision", stateDetail: detail });
+    expect(latest()).toMatchObject({ state: "needs_decision", error: detail, completedAt: at,
+      providerWait: { condition, text: message, turnTs }, providerRecoveries: [{ action: "wait" }, { action: "park", summary: detail }] });
+    expect(saved.runs[0]!.attempts).toHaveLength(1);
+    expect(f.sends).toEqual([]);
+    expect(f.h.spawnInputs).toHaveLength(1);
+    expect(saved.graphEdits ?? []).toEqual([]);
+    expect(stops).toBe(state === "idle" || state === "unconfirmed stop" ? 1 : 0);
+    expect(resident).toBe(state !== "idle");
+    if (state === "idle") {
+      expect(saved.terminalReap?.settledAttempts).toContain(`${stageId}:${attempt.n}`);
+      expect(saved.unconfirmedHosts).toBeUndefined();
+    } else if (state === "unconfirmed stop" || state === "legacy unconfirmed stop") {
+      expect(saved.unconfirmedHosts).toEqual([expect.objectContaining({ stageId, attempt: attempt.n,
+        conversationId: attempt.conversationId, agentPath: attempt.agentPath,
+        detail: state === "unconfirmed stop" ? "kill accepted as queued but termination was not confirmed"
+          : "the earlier stage stop has no verified receipt or exit evidence",
+        operationId: state === "unconfirmed stop" ? "fixture-stop" : null })]);
+    } else {
+      const reason = { active: "recorded host has an active turn", "changed owner": "recorded host ownership changed",
+        queued: "recorded host has queued delivery or recorded work", unverified: "terminal provider refusal could not be verified" }[state];
+      expect(pipelineStageRead(saved, stageId, attempt.n).attempt?.providerWait?.hostRetirementBlockedBy).toBe(reason);
+    }
+    if (state === "active") {
+      f.h.setConversationActive(false);
+      for (let tick = 0; tick < 2; tick++) await tickPipelines([], f.h.ports);
+      expect(stops).toBe(1);
+      expect(resident).toBe(false);
+      expect(latest().providerWait?.hostRetirementBlockedBy).toBeUndefined();
+      expect(latest().error).toBe(detail);
+    }
+  },
+);
 
 test.each([
   ["a fresh first attempt", "other", REFUSAL_NOTICE, false],
@@ -221,6 +313,7 @@ test("a second refusal whose move to Claude cannot be made parks the Codex attem
   expect(second).toMatchObject({ n: 2, effectiveRole: { engine: "codex" } });
   // The role registry cannot resolve the Claude configuration.
   f.h.ports.roleLookup = () => null;
+  f.h.ports.conversationDeliveryOutstanding = () => false;
   hosts.refuse(second, "other", REFUSAL_NOTICE);
   await hosts.settle(id);
   const parked = loadPipelines()[0]!;
@@ -236,6 +329,7 @@ test("a second refusal whose move to Claude cannot be made parks the Codex attem
     ],
   });
   // The parked refusal's idle host is retired; nothing else launched.
+  expect(parked.unconfirmedHosts).toBeUndefined();
   expect(hosts.stops).toEqual([1, 2]);
   expect(parked.terminalReap?.settledAttempts).toContain(`${stageId}:${second.n}`);
   expect(f.h.spawnInputs).toHaveLength(2);

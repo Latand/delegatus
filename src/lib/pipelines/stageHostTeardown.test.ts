@@ -497,6 +497,44 @@ test("provider recovery authority survives the engine idle retirement helper", a
   expect(killed).toEqual([expect.objectContaining({ onlyIfIdle, providerRecovery })]);
 });
 
+test.each(["idle", "active", "changed owner", "queued", "unknown"] as const)(
+  "strict retirement reads idle state and the recorded session before dispatch (%s)", async state => {
+    const fixture = hostedConversation();
+    const { terminalIdleStopKey } = await import("./stageControlCustody");
+    const recorded = { ...target(fixture.conversationId, fixture.path), launchId: fixture.launchId };
+    const fence = { revision: 7, writerClaim: "fixture:writer" };
+    const client = { readSession: async () => ({ conversationId: fixture.conversationId,
+      sessionKey: { ...fixture.key, sessionId: state === "changed owner" ? "replacement" : fixture.key.sessionId },
+      host: "hosted", turn: state === "active" ? "running" : state === "unknown" ? "unknown" : "idle",
+      activeTurnId: state === "active" ? "turn-fixture" : null, attentionIds: [], retirementBlocked: state === "queued",
+      artifactPath: fixture.path, ...fence }) } as unknown as RuntimeHostClient;
+    const providerRecovery = { pipelineId: "pipeline-fixture", stageId: recorded.stageId, attempt: recorded.attempt,
+      turnTs: 42, controlGeneration: null };
+    let stops = 0;
+    try {
+      const stop = () => retirePipelineStageAgent(recorded, { client, providerRecovery, requireIdleEvidence: true,
+        operationId: terminalIdleStopKey(recorded), expectedSessionId: fixture.key.sessionId, action: async request => {
+          expect(request).toMatchObject({ onlyIfIdle: fence, providerRecovery });
+          stops++;
+          fixture.registry.terminateStructuredHost(fixture.key);
+          return { status: 200, body: { ok: true } };
+        } });
+      const result = await stop();
+      if (state === "idle") {
+        expect(result).toEqual({ outcome: "stopped" });
+        expect(await stop()).toEqual({ outcome: "not-running" });
+      } else {
+        const detail = { active: "recorded host has an active turn or pending attention", "changed owner": "recorded host ownership changed",
+          queued: "recorded host has a queued or unsettled runtime operation", unknown: "recorded host idle state could not be verified" }[state];
+        expect(result).toEqual({ outcome: "deferred", detail });
+        expect(await defaultPipelinePorts().stageHostResident(recorded)).toBe(true);
+      }
+      expect(stops).toBe(state === "idle" ? 1 : 0);
+      expect(killed).toEqual([]);
+    } finally { setAgentRegistryForTests(null); }
+  },
+);
+
 
 test("provider recovery authority cannot select an unconditional engine stop", async () => {
   const fixture = hostedConversation();

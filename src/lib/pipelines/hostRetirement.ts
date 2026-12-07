@@ -26,13 +26,14 @@ export function pipelineAttemptReleased(pipeline: Pipeline, attempt: PipelineSta
 
 type HostIdentity = Pick<PipelineStageHostRef, "conversationId" | "agentPath" | "paneId" | "launchId"> & { sessionId?: string | null };
 
-function parkedCodexRefusal(attempt: PipelineStageAttempt): boolean {
+export function parkedCodexRefusal(attempt: PipelineStageAttempt): boolean {
   const wait = attempt.providerWait;
   const recovery = attempt.providerRecoveries?.at(-1);
-  return attempt.effectiveRole.engine === "codex" && Boolean(attempt.completedAt)
-    && !attempt.report && !attempt.verdict && !wait?.stageRetry
+  return attempt.state === "needs_decision" && attempt.effectiveRole.engine === "codex" && Boolean(attempt.completedAt)
+    && !attempt.historical && !attempt.report && !attempt.verdict && !wait?.stageRetry && !wait?.retryCancelled
     && wait?.condition.kind === "other" && wait.condition.label === CODEX_CYBERSECURITY_REFUSAL
-    && recovery?.action === "park" && recovery.condition.label === CODEX_CYBERSECURITY_REFUSAL;
+    && recovery?.action === "park" && recovery.condition.kind === wait.condition.kind && recovery.condition.label === wait.condition.label
+    && Boolean(attempt.error) && recovery.summary === attempt.error;
 }
 
 /** A repair may be reserved by a later stage and dispatched to an earlier
@@ -135,6 +136,9 @@ export function providerRecoveryAttempt(
     && retry.controlGeneration === ref.controlGeneration
     && retry.detail === pipeline.stateDetail && retry.detail === attempt.error
     && (wait.condition.kind === "usage_limit" || retry.fallback === false);
+  if (wait.condition.label === CODEX_CYBERSECURITY_REFUSAL) {
+    return pipeline.state === "needs_decision" && attempt.error === pipeline.stateDetail && parkedCodexRefusal(attempt) ? attempt : null;
+  }
   return running || parked || parkedProviderError(pipeline, attempt) ? attempt : null;
 }
 
@@ -147,6 +151,9 @@ export function providerRecoveryTurnMatches(attempt: PipelineStageAttempt, evide
   // Older releases parked this exact Codex failure as a generic provider error.
   const retainedWorkspaceFailure = cut.condition.kind === "other" && cut.condition.label === "provider error"
     && condition.label === CODEX_WORKSPACE_REQUIREMENTS_FAILURE && cut.text === redactBounded(notice.text, 300);
+  if (parkedCodexRefusal(attempt) && (condition.label !== cut.condition.label || cut.text !== redactBounded(notice.text, 300)
+    || (evidence.lastAgentOutputAt ?? 0) > cut.turnTs
+    || (evidence.automaticPromptAfterCut ?? evidence.prompts?.some(prompt => prompt.origin !== "external" && prompt.ts > cut.turnTs)))) return false;
   return (condition.kind === cut.condition.kind || retainedWorkspaceFailure)
     && Array.isArray(evidence.prompts)
     && !(evidence.externalPromptAfterCut ?? evidence.prompts.some(prompt => prompt.origin === "external" && prompt.ts > cut.turnTs))
