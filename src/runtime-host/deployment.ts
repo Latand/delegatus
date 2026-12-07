@@ -321,7 +321,6 @@ export class ViewerDeploymentCoordinator {
       return this.recoveryUpdate(active, {
         phase: "failed", terminal: true,
         error: reason,
-        finishedAt: active.finishedAt ?? (typeof legacy.artifactWait?.since === "string" ? legacy.artifactWait.since : active.updatedAt),
       });
     }
     const sameOwner = active.owner.pid === this.owner.pid && active.owner.startIdentity === this.owner.startIdentity;

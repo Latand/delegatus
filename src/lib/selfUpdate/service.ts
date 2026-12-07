@@ -2574,7 +2574,7 @@ export class SelfUpdateService {
             const base: ManagedRecord = {
               deploymentId: id, idempotencyKey: status.idempotencyKey, target: status.revision,
               targetShort: shortSha(status.revision), targetVersion: null, requestedAt: status.createdAt,
-              observed: {}, lastStep: null, finishedAt: null, phase: status.phase, error: status.error, servingProgress: status.servingProgress,
+              observed: {}, lastStep: null, finishedAt: null, phase: status.phase, error: status.error, servingProgress: status.servingProgress ?? null,
             };
             const legacy = normalizeLegacyArtifactWait(Object.assign(base, {
               artifactWait: (status as unknown as { artifactWait?: { detail?: unknown; since?: unknown } }).artifactWait,
