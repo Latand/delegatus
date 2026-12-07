@@ -157,6 +157,91 @@ test("owner final answers cut by max_chars after the scrub keep no credential pa
   }
 });
 
+const answerShapes = ["group", "private", "max_chars"] as const;
+function shapedRequest(shape: typeof answerShapes[number]) {
+  const r = request();
+  if (shape === "private") (r as unknown as { delivery: string }).delivery = "guest";
+  if (shape === "max_chars") r.answer.max_chars = 20;
+  return r;
+}
+
+test("owner final answers refuse digit-only credential values in quoted, nested and truncated shapes", () => {
+  // A PIN or an OTP is a quoted run of digits; it is not a masked scalar.
+  for (const value of [["481", "516"], ["4815", "1623"], ["48151", "62342"]].map(parts => parts.join(""))) {
+    const texts = [`error: "request failed {"password":"${value}"}`, `error: "request failed {"password":"${value}`,
+      JSON.stringify({ detail: `error: "request failed {"password":"${value}"}` }), `{"password":"${value}`,
+      JSON.stringify({ detail: `{"password":"${value}` }), `error: "request failed {"password":${value}}`];
+    for (const text of texts) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+  // Usage counts named after tokens and short scalars stay data.
+  const r = request(); r.answer.max_chars = 32000;
+  expect(() => ownerAnswer(JSON.stringify({ input_tokens: 123456, max_tokens: 4096, status: "Done" }), r, instruction())).not.toThrow();
+  expect(() => ownerAnswer("API key: configured", r, instruction())).not.toThrow();
+});
+
+test("owner final answers refuse Python repr credentials", () => {
+  const value = ["fixture", "python", "repr", "value"].join("-");
+  for (const text of [`{u'password': u'${value}'}`, `{u'password': u'${value}`])
+    for (const shape of answerShapes) expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+});
+
+test("owner final answers refuse values under credential keys the shared classifier misses", () => {
+  const value = ["fixture", "missed", "key", "value"].join("-");
+  for (const key of ["password ", "aws_secret_access_key", "secret_access_key", "password_confirmation", "passwordConfirmation", "passphrase"]) {
+    const texts = [`{"${key}":"${value}"}`, `{"${key}":"abc"}`, `{"${key}":"${value}`, `error: "request failed {"${key}":"${value}"}`,
+      JSON.stringify({ detail: `{"${key}":"${value}` })];
+    for (const text of texts) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+});
+
+test("production owner observation refuses a framed reply whose credential the scrub would mask", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-withheld-"));
+  const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_withheld";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation").mockReturnValue({ id, engine: "codex", generations: [{ id: "generation_withheld", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_observed_withheld", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-observed-withheld", claimedAt: startedAt, launchedAt: startedAt };
+  const writeReply = (reply: string) => fs.writeFileSync(transcript, [
+    { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+    { timestamp: completedAt, payload: { type: "task_complete", last_agent_message: relayReply(reply) } },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const run = (limit: number) => {
+    const r = request(); r.answer.max_chars = limit;
+    return runOwnerAgent({ request: r, owner: instruction(), target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+      ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+        stop: async () => {}, pollMs: 1 } }).done;
+  };
+  const secret = ["fixture", "observed", "credential", "value"].join("-"), pin = ["4815", "1623"].join("");
+  try {
+    for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`, JSON.stringify({ detail: `{"password":"${secret}` }),
+      `error: "request failed {"password":"${secret}`, `error: "request failed {"password":"${pin}"}`]) {
+      writeReply(text);
+      const observed = await observeOwnerTurn(turn, sources);
+      expect(observed).toMatchObject({ state: "ended", finalTextWithheld: true, finalText: relayReply("[redacted]") });
+      for (const limit of [20, 32000]) {
+        const result = await run(limit);
+        expect(result).toMatchObject({ status: "failed", answer: null });
+        expect(JSON.stringify(result)).not.toContain(secret.slice(0, 12));
+        expect(JSON.stringify(result)).not.toContain(pin);
+      }
+    }
+    writeReply("All set.");
+    const clean = await observeOwnerTurn(turn, sources);
+    expect(clean.finalTextWithheld).toBeUndefined();
+    expect(await run(32000)).toMatchObject({ status: "done", answer: { text: "All set." } });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("owner final answers withhold encoded known credentials", () => {
   const r = request(); r.answer.max_chars = 32000;
   const value = ["fixture", "installation", "access", "value"].join("-");
