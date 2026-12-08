@@ -18,7 +18,31 @@ function readReports(): DiskCleanerPass[] {
 }
 
 function pendingFile() { return `${diskCleanerReportsFile()}.pending`; }
+function journalRetriesFile() { return `${diskCleanerReportsFile()}.journal-retries`; }
 type PendingReportWrite = { pending: DiskCleanerPass[]; archive: DiskCleanerPass };
+type JournalRetries = Record<string, number>;
+const JOURNAL_RETRY_MS = 60_000;
+
+async function readJournalRetries(): Promise<JournalRetries | null> {
+  try { return JSON.parse(await fs.promises.readFile(journalRetriesFile(), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+function needsJournalRetry(pass: DiskCleanerPass) {
+  return pass.finished?.journalReadFailed && !pass.journalUnavailable;
+}
+
+function archivedJournalRetries(reports: DiskCleanerPass[]): JournalRetries {
+  return Object.fromEntries(reports.filter(needsJournalRetry).map(pass => [pass.id, 0]));
+}
+
+function dueJournalRetry(retries: JournalRetries, now: number) {
+  let due: string | undefined;
+  for (const [id, at] of Object.entries(retries)) {
+    if (at <= now && (due === undefined || at < retries[due]!)) due = id;
+  }
+  return due;
+}
 
 function writeArchive(pass: DiskCleanerPass, reports: DiskCleanerPass[]) {
   const index = reports.findIndex(row => row.id === pass.id);
@@ -58,10 +82,17 @@ function publishReport(pass: DiskCleanerPass, pending: DiskCleanerPass[], report
 /** Called under the pass lease. Keep completed wake items available while
  * the next pass runs, including for seats that are still mid-turn. */
 export async function recordDiskCleanerReport(pass: DiskCleanerPass): Promise<DiskCleanerPass> {
-  return withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", () => {
+  return withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", async () => {
     const pending = readPending();
     const prior = readReports(), recorded = prior.find(row => row.id === pass.id);
     if (recorded) return recorded;
+    if (needsJournalRetry(pass)) {
+      const retries = await readJournalRetries() ?? archivedJournalRetries(prior);
+      // Persist the retry before publication so acknowledgement and pass
+      // replacement cannot lose it.
+      retries[pass.id] = 0;
+      writeJsonDurably(journalRetriesFile(), retries);
+    }
     publishReport(pass, pending, prior);
     return pass;
   }, { waitMs: STATE_LOCK_WAIT_MS });
@@ -105,22 +136,51 @@ export async function reconcileDiskCleanerReport(passId: string): Promise<boolea
     const pending = readPending();
     const reports = readReports(), index = reports.findIndex(pass => pass.id === passId && pass.finished);
     if (index < 0) return false;
-    const original = reports[index]!, finished = original.finished!;
-    const journal = await readCleanerJournal(passId, !original.journalUnavailable);
-    // Leave the previous report and its diagnostic references in place. A
-    // rejected reconciliation keeps the native recovery record for a retry.
-    if (journal.journalReadFailed)
-      throw new Error(`Reconcile Cleaner report: ${journal.journalIssues.at(-1) ?? "pass journal unavailable"}`);
-    const counted = finished.missingErrorDetails === undefined
-      ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
-      : finished.errors - (finished.journalIssues?.length ?? 0);
-    const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
-    const { removed, removedCount, uncertain } = journal;
-    const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
-      incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
-    if (JSON.stringify(finished) === JSON.stringify(updated.finished)) return true;
-    publishReport(updated, pending, reports);
-    return true;
+    return refreshReport(reports[index]!, pending, reports);
+  }, { waitMs: STATE_LOCK_WAIT_MS });
+}
+
+async function refreshReport(original: DiskCleanerPass, pending: DiskCleanerPass[], reports: DiskCleanerPass[], active = () => true) {
+  const finished = original.finished!;
+  const journal = await readCleanerJournal(original.id, !original.journalUnavailable);
+  if (!active()) return false;
+  // Keep the published diagnostics and the caller's retry record on failure.
+  if (journal.journalReadFailed)
+    throw new Error(`Reconcile Cleaner report: ${journal.journalIssues.at(-1) ?? "pass journal unavailable"}`);
+  const counted = finished.missingErrorDetails === undefined
+    ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
+    : finished.errors - (finished.journalIssues?.length ?? 0);
+  const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
+  const { removed, removedCount, uncertain } = journal;
+  const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
+    incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
+  if (JSON.stringify(finished) !== JSON.stringify(updated.finished)) publishReport(updated, pending, reports);
+  return true;
+}
+
+/** Retry one archived journal per pressure beat, including during pass backoff. */
+export async function retryDiskCleanerReport(now: number, active: () => boolean) {
+  const observed = await readJournalRetries();
+  if (observed ? !dueJournalRetry(observed, now) : !fs.existsSync(diskCleanerReportsFile())) return;
+  await withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", async () => {
+    const stored = await readJournalRetries();
+    if (!active() || stored && !dueJournalRetry(stored, now)) return;
+    const pending = readPending(), reports = readReports();
+    // Seed retries once for archives created before the retry file existed.
+    const retries = stored ?? archivedJournalRetries(reports);
+    const id = dueJournalRetry(retries, now);
+    if (id) {
+      const original = reports.find(pass => pass.id === id && needsJournalRetry(pass));
+      try {
+        if (original && !await refreshReport(original, pending, reports, active)) return;
+      } catch (error) {
+        retries[id] = now + JOURNAL_RETRY_MS;
+        writeJsonDurably(journalRetriesFile(), retries);
+        throw error;
+      }
+      delete retries[id];
+    }
+    writeJsonDurably(journalRetriesFile(), retries);
   }, { waitMs: STATE_LOCK_WAIT_MS });
 }
 

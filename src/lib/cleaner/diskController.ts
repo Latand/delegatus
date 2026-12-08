@@ -14,7 +14,7 @@ import {
   type CleanerErrorDetail, type CleanerHold, type CleanerSlice,
 } from "./diskJournal";
 import { readDiskCleanerPass, type CleanerSpace, type DiskCleanerPass } from "./diskState";
-import { recordDiskCleanerReport } from "./diskReport";
+import { recordDiskCleanerReport, retryDiskCleanerReport } from "./diskReport";
 import type { CleanerSweepRequest, CleanerSweepResult } from "./diskSweep";
 import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { backoffUntil, passWaitHeld, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
@@ -129,6 +129,10 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
   if (!mode || !ports.active()) return;
   const file = diskCleanerStateFile();
   assertRetentionTestPath(file);
+  await retryDiskCleanerReport(now(), active).catch(error => {
+    console.warn("[disk cleaner] report retry failed", cleanerErrorReason(error));
+  });
+  if (!active()) return;
   const readSpace = (after = false) => {
     if (ports.measure) return ports.measure(pressure);
     return measureCleanerSpace(pressure, !after);
@@ -168,7 +172,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         const retained = fingerprint && uncertain === 0 && journal.journalIssues.length === 0 && removedCount === 0
           ? { fingerprint, stamp: retainedStamp(kept), retryAt: at + (unchanged ? UNCHANGED_RETRY_MS : DISK_CLEANER_COOLDOWN_MS) }
           : undefined;
-        const result = { ...run, finished: { removed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
+        const result = { ...run, incomplete, finished: { removed, removedCount, uncertain, ...diagnostics, incomplete, kept, at, after: readSpace(true), retained,
           ...(ownersUnreadable ? { ownersUnreadable: true as const } : {}),
           pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) } };
         writeJsonDurably(file, result);

@@ -332,6 +332,7 @@ function restartedViewer(prefix: string) {
       import { cleanerAuditPending, cleanerJournal, cleanerJournalFile, diskCleanerReportsFile, settleCleanerAudit } from "./src/lib/cleaner/diskJournal";
       import { diskCleanerSignals, reconcileDiskCleanerReport } from "./src/lib/cleaner/diskReport";
       import { clearBackoff, passState } from "./src/lib/maintenance/passLedger";
+      import { seatTickSignalVersion } from "./src/lib/monitor/seatTick";
       import { updateOperatorSettings } from "./src/lib/operator/settings";
       let at = ${at};
       const calls = [];
@@ -487,6 +488,91 @@ test.each(["append", "sync", "create", "read", "close"])("the seat can find erro
       }]);
       expect(result.rows.filter((row: { phase: string }) => row.phase === "error")).toHaveLength(failure === "sync" ? 1 : 0);
     }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test.each(["registered", "preexisting", "later pass"])("a failed first journal read recovers across Viewer restarts (%s)", async scenario => {
+  const { root, run } = restartedViewer("disk-cleaner-report-retry-");
+  const reportFixture = `
+    const seat = { conversationId: "fixture-seat", seatEpoch: 1 };
+    const reports = () => JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"));
+    const healthyPressure = () => ({ ...pressure("ok"), volumes: [] });
+    const healthyPorts = () => ports({ measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 200e9 }] });
+    const open = fs.promises.open;
+    let failedReads = 0;
+    const failReads = matches => {
+      fs.promises.open = async (file, flags, ...args) => {
+        if (typeof flags === "number" && !(flags & fs.constants.O_APPEND) && matches(file)) {
+          failedReads++;
+          throw Object.assign(new Error("fixture: too many open files"), { code: "EMFILE" });
+        }
+        return open(file, flags, ...args);
+      };
+    };
+  `;
+  try {
+    const first = await run(reportFixture + `
+      failReads(file => String(file).endsWith(".ndjson"));
+      await reconcileAutomaticDiskCleaner(pressure(), ports({
+        releases: async id => {
+          const audit = cleanerJournal(id, "release");
+          audit("intent", "fixture/removed", 4096, "verified release");
+          audit("removed", "fixture/removed", 4096, "verified release");
+          return { kept: [], errors: 1, errorDetails: [{ path: "fixture/held", reason: "fixture release failure" }] };
+        },
+      }));
+      const [signal] = await diskCleanerSignals("fixture");
+      await diskCleanerSignals("fixture", [seatTickSignalVersion(signal, seat)], seat);
+      output({ label: signal.label, archived: reports()[0], signals: await diskCleanerSignals("fixture") });
+    `, NOW);
+    expect(first.archived.finished).toMatchObject({ errors: 2, missingErrorDetails: 1, removed: { release: 0 }, journalReadFailed: true });
+    expect(first.label).toContain("disk-cleaner/reports.json");
+    expect(first.label).not.toContain(".ndjson");
+    expect(first.signals).toEqual([]);
+    const id = JSON.stringify(first.pass.id);
+    if (scenario === "later pass") {
+      const later = await run(reportFixture + `
+        const id = ${id};
+        failReads(file => file === cleanerJournalFile(id));
+        await reconcileAutomaticDiskCleaner(pressure(), ports({}));
+        output({ failedReads, archived: reports().find(row => row.id === id) });
+      `, NOW + HOUR);
+      expect(later.failedReads).toBe(1);
+      expect(later.pass.id).not.toBe(first.pass.id);
+      expect(later.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+      expect(later.archived).toEqual(first.archived);
+      const waiting = await run(reportFixture + `
+        failReads(file => file === cleanerJournalFile(${id}));
+        await reconcileAutomaticDiskCleaner(healthyPressure(), healthyPorts());
+        output({ failedReads });
+      `, NOW + HOUR + 30_000);
+      expect(waiting.failedReads).toBe(0);
+      expect(waiting.calls).toEqual([]);
+    }
+    const retryAt = scenario === "later pass" ? NOW + HOUR + 60_000 : NOW + 30_000;
+    const recovered = await run(reportFixture + `
+      const id = ${id};
+      if (${JSON.stringify(scenario)} === "preexisting") fs.rmSync(diskCleanerReportsFile() + ".journal-retries");
+      await reconcileAutomaticDiskCleaner(healthyPressure(), healthyPorts());
+      const [signal] = (await diskCleanerSignals("fixture")).filter(row => row.id === "disk-cleaner:" + id);
+      if (signal) await diskCleanerSignals("fixture", [seatTickSignalVersion(signal, seat)], seat);
+      output({ signal, archived: reports().find(row => row.id === id), errors: rows(id).filter(row => row.phase === "error") });
+    `, retryAt);
+    expect(recovered.calls).toEqual([]);
+    expect(recovered.archived.finished).toMatchObject({ errors: 1, missingErrorDetails: 0, uncertain: 0,
+      removedCount: 1, removed: { release: 4096 }, journalHasErrorDetails: true });
+    expect(recovered.archived.finished.journalReadFailed).toBeUndefined();
+    expect(recovered.signal.label).toContain(`Журнал disk-cleaner/${first.pass.id}.ndjson`);
+    expect(recovered.errors).toEqual([{ phase: "error", number: 1, operation: "release retention", path: "fixture/held",
+      reason: "fixture release failure", at: new Date(NOW).toISOString() }]);
+    const settled = await run(reportFixture + `
+      failReads(file => file === cleanerJournalFile(${id}));
+      await reconcileAutomaticDiskCleaner(healthyPressure(), healthyPorts());
+      output({ failedReads, signals: (await diskCleanerSignals("fixture")).filter(row => row.id === "disk-cleaner:" + ${id}) });
+    `, retryAt + DISK_CLEANER_COOLDOWN_MS);
+    expect(settled.failedReads).toBe(0);
+    expect(settled.calls).toEqual([]);
+    expect(settled.signals).toEqual([]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
