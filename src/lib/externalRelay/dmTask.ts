@@ -118,6 +118,7 @@ const replies = {
     blocked: "The board could not accept the task.", created: "Task created and submitted to the orchestrator.",
     pending: "Task created. Delivery to the orchestrator is unconfirmed.", open: "Open board card", title: "Review Telegram task request",
     routed: (project: string, install: string) => `Project: ${project}, installation: ${install}.`, thisInstall: "this installation",
+    mentioned: (install: string) => `The chat mentions linked installation ${install}; this installation's orchestrator relays to it when needed.`,
   },
   uk: {
     denied: "У цьому чаті не можна створити цю задачу.", expired: "Строк вибору проєкту минув. Надішліть задачу ще раз.",
@@ -130,6 +131,7 @@ const replies = {
     blocked: "Дошка не прийняла задачу.", created: "Задачу створено й передано оркестратору.",
     pending: "Задачу створено. Доставку оркестратору ще не підтверджено.", open: "Відкрити картку", title: "Розглянути запит із Telegram",
     routed: (project: string, install: string) => `Проєкт: ${project}, інсталяція: ${install}.`, thisInstall: "ця інсталяція",
+    mentioned: (install: string) => `У чаті згадано пов'язану інсталяцію ${install}; оркестратор цієї інсталяції передасть їй роботу, якщо потрібно.`,
   },
 } as const;
 
@@ -442,8 +444,10 @@ export async function answerDmTask(
     if (!projectAllowed(selected)) return leaseHeld() ? answer(copy.denied) : null;
     // A private chat with the sender: the reply names where the card went.
     const routeLabel = routed?.label ?? namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats }).labels.get(selected) ?? selected;
-    const routeInstall = routed?.install.label ?? readSelf()?.label ?? copy.thisInstall;
-    const message = `${submitted ? copy.created : copy.pending} ${copy.routed(routeLabel, routeInstall)}`;
+    // The card and its directive stay on this installation; a linked install the chat named is mentioned only as context.
+    const routeInstall = readSelf()?.label ?? copy.thisInstall;
+    const mentioned = routed?.mentioned?.label ? ` ${copy.mentioned(routed.mentioned.label)}` : "";
+    const message = `${submitted ? copy.created : copy.pending} ${copy.routed(routeLabel, routeInstall)}${mentioned}`;
     const confirmation = [...`${message}\n${url.href}`].length <= caps.plainMax ? `${message}\n${url.href}` : url.href;
     const linkButton = caps.rich ? caps.rows && caps.perRow && caps.totalButtons : choicesAvailable && live()?.choices;
     return linkButton

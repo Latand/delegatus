@@ -15,8 +15,9 @@ import { labelInWords, messageWords, spokenProjectMatches } from "./spokenProjec
  *
  * Linked installs contribute their shared-project rosters: a project shared
  * with a linked install lists that install too, and a chat that names the
- * install's label prefers it. The request still goes to this installation's
- * designated seat, which alone may relay over the link.
+ * install's label makes that project likelier and is kept as `mentioned`. The
+ * request still goes to this installation's designated seat, which alone may
+ * relay over the link, so `install` is always this installation.
  */
 
 export const ROUTE_WEIGHTS = { trigger: 16, quote: 8, chain: 4, history: 1 } as const;
@@ -33,8 +34,10 @@ export type RouteInstall = { id: string | null;
 export type RelayRoute = {
   project: string;
   label: string;
-  /** The installation the context points to; this one unless the chat named a linked install's label. */
+  /** The installation that receives the request: always this one. */
   install: RouteInstall;
+  /** A linked installation sharing the project that the chat names, as context only; it receives nothing from this route. */
+  mentioned: RouteInstall | null;
   /** Every installation that shares the project with this one, this one first. */
   installs: RouteInstall[];
   /** named: the request's own words name it; context: replies, quotes or history do; default: nothing did. */
@@ -130,10 +133,12 @@ export function chooseRelayRoute(evidence: readonly RouteEvidence[], directory: 
     return { project, score: scores.get(project) ?? 0, installHint: Math.max(0, ...installs.map(install => install.score)), installs };
   }).sort((a, b) => b.score - a.score || b.installHint - a.installHint || byLabel(label(a.project), label(b.project)));
   const best = ranked[0]!;
-  const install = best.installs.reduce((top, candidate) => candidate.score > top.score ? candidate : top, best.installs[0]!);
+  const mentioned = best.installs.slice(1).reduce<(RouteInstall & { score: number }) | null>((top, candidate) =>
+    candidate.score > (top?.score ?? 0) ? candidate : top, null);
   const strip = (row: RouteInstall & { score: number }): RouteInstall => ({ id: row.id, label: row.label, here: row.here, reachable: row.reachable });
   return {
-    project: best.project, label: label(best.project), install: strip(install), installs: best.installs.map(strip),
+    project: best.project, label: label(best.project), install: strip(best.installs[0]!), mentioned: mentioned ? strip(mentioned) : null,
+    installs: best.installs.map(strip),
     basis: namedByRequest.has(best.project) ? "named" : best.score > 0 ? "context" : "default",
     candidates: ranked.length,
   };

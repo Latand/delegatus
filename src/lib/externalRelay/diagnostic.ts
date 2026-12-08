@@ -41,3 +41,20 @@ export function ownerTurnDiagnostic(source: OwnerTurnDiagnostic["source"], reaso
       kind: "mandatory_core_too_large" as const, mandatoryBytes: reason.mandatoryBytes, limitBytes: 32_000,
     } } : {}) };
 }
+
+/** Words a provider uses when a model account meets its usage or rate limit:
+ * Claude's and Codex's "You've hit your … limit", their error codes, and an
+ * HTTP 429. Read only from a failure the turn already recorded. */
+const PROVIDER_LIMIT = [
+  /\bYou(?:'|’)ve (?:hit|reached) your [^\n.]{0,64}?limit\b/i,
+  /\b(?:usage_limit_reached|usage_limit_exceeded|usageLimitExceeded|rateLimitExceeded|insufficient_quota|rate_limit_error)\b/,
+  /\busage limit reached\b/i,
+];
+
+/** True when the recorded owner-turn failure is a provider account limit. */
+export function providerLimitDiagnostic(diagnostic: Pick<OwnerTurnDiagnostic, "message" | "status" | "primaryFailure"> | undefined): boolean {
+  if (!diagnostic) return false;
+  if (diagnostic.status === 429) return true;
+  const texts = [diagnostic.message, diagnostic.primaryFailure?.reason ?? ""];
+  return texts.some(text => PROVIDER_LIMIT.some(pattern => pattern.test(text)));
+}

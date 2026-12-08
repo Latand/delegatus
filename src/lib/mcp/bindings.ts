@@ -9088,7 +9088,8 @@ function ownerHandoffRoute(project: string, args: McpToolArgs, ownerConversation
     installation: installs[0]!.label ?? "this installation",
     // The seat here relays over a link; other installs sharing the project are listed, never contacted by this call.
     sharedWith: installs.slice(1).map(install => ({ installation: install.label, reachable: install.reachable })),
-    ...(routed && !routed.install.here ? { contextInstallation: routed.install.label } : {}),
+    // A linked install the chat named is context only: the request went to this installation's seat.
+    ...(routed?.mentioned ? { contextInstallation: routed.mentioned.label } : {}),
     note: "Tell the owner which project and installation received the request; it was queued for that seat, not yet confirmed done.",
   };
 }

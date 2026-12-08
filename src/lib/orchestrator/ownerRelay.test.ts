@@ -1564,7 +1564,7 @@ function parkedRecords() {
   const directory = path.join(process.env.LLV_STATE_DIR!, "external-relay", "owner-parked");
   if (!fs.existsSync(directory)) return [];
   return fs.readdirSync(directory).flatMap(chat => fs.readdirSync(path.join(directory, chat)).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
-    .map(name => JSON.parse(fs.readFileSync(path.join(directory, chat, name), "utf8")) as { state: string; project: string; key: string; attempts: number; basis: string }));
+    .map(name => JSON.parse(fs.readFileSync(path.join(directory, chat, name), "utf8")) as { state: string; project: string; key: string; attempts: number; basis: string; installLabel: string | null; mentionedInstallLabel?: string | null }));
 }
 
 test("an owner request that meets an account limit is saved, handed to its context's seat once, and survives a restart", async () => {
@@ -1674,6 +1674,224 @@ test("the owner's next turn in that chat reads the saved request's durable state
     const saved = promptSection<Array<{ state: string; request: string }>>(launchPrompt, "saved_requests");
     expect(saved).toEqual([expect.objectContaining({ state: "queued", request: "Глянь звіт в Атласі" })]);
   } finally { send.mockRestore(); selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("a provider limit met during the owner's run saves the request, and an unknown send is delivered once by recovery", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const { OwnerParkedRecovery } = await import("@/lib/externalRelay/ownerParked");
+  const structured = await import("@/lib/runtime/structuredMessageDelivery");
+  await questionProjects();
+  const atlas = actor("project-b"); actor("project-a");
+  const sender = actor();
+  ownerRun(sender); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  // The selector finds an account; the provider refuses it only once the run has started.
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env } } });
+  // The seat's queue keeps one message per client key, as the real queue does.
+  const destination = new Map<string, { conversationId: string | null | undefined; text: string }>();
+  const keys: string[] = [];
+  let answer: "lost" | "kept" = "lost";
+  const send = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
+    message.admissionGuard?.();
+    const key = message.clientMessageId!;
+    keys.push(key);
+    if (!destination.has(key)) destination.set(key, { conversationId: message.conversationId, text: message.text });
+    // The first answer is lost after the seat admitted the message.
+    return answer === "lost" ? { ok: false, structured: true, outcome: "failed", error: "the answer was lost", status: 504, transportUncertain: true }
+      : { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: `operation-${key}` };
+  });
+  const rows = [
+    { id: "history", text: "Beacon вчора оновили", reply_to: null },
+    { id: "work", text: "Звіт в Атласі не рахує підсумки", reply_to: null },
+    { id: "ask", text: "Передай це, будь ласка", reply_to: "work" },
+  ];
+  const privateChat = { guest: false, type: "private" as const, chat: "owner-limit-chat-key-03" };
+  let launches = 0;
+  const ports = {
+    launch: async () => { launches++; return { status: 202, body: { conversationId: sender.id } }; },
+    observe: async () => ({ state: "ended" as const, turnError: "You've hit your session limit · resets 3pm" }),
+    stop: async () => {}, pollMs: 1,
+  };
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: null })) })) }));
+    const relay = () => readRelayStore().relays[0]!;
+    const first = await runClaimedRequest(relay(), questionWire("limited-in-run", rows, "ask", privateChat), undefined, { leaseWorker: false, ownerPorts: ports });
+    expect(launches).toBe(1);
+    // Saved, never "please try again": the reply says the send is not confirmed yet.
+    expect(first).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: "ask",
+      text: expect.stringContaining("Доставку ще не підтверджено") } });
+    expect(first?.outcome === "answered" && first.answer.text).not.toContain("Спробуйте ще раз");
+    expect(parkedRecords()).toMatchObject([{ state: "parked", project: "project-b", basis: "context", attempts: 1 }]);
+    expect(destination.size).toBe(1);
+
+    // Two fresh processes recover it; the one key reaches the seat's queue once.
+    answer = "kept";
+    for (const instance of [new OwnerParkedRecovery(() => true), new OwnerParkedRecovery(() => true)]) {
+      try { await instance.run(); } finally { await instance.close(); }
+    }
+    expect(new Set(keys).size).toBe(1);
+    expect(keys.length).toBe(2);
+    expect([...destination.values()]).toEqual([{ conversationId: atlas.id, text: expect.stringContaining("Звіт в Атласі не рахує підсумки") }]);
+    expect(parkedRecords()).toMatchObject([{ state: "queued", project: "project-b", attempts: 2 }]);
+
+    // The same message claimed again answers from its record; the agent never runs twice.
+    const again = await runClaimedRequest(relay(), questionWire("limited-in-run-redelivered", rows, "ask", privateChat), undefined, { leaseWorker: false, ownerPorts: ports });
+    expect(again).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("у черзі оркестратора") } });
+    expect(launches).toBe(1);
+    expect(keys.length).toBe(2);
+  } finally { send.mockRestore(); selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("an ordinary owner-run failure is not saved as a limit", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  await questionProjects();
+  actor("project-b"); actor("project-a");
+  const sender = actor();
+  ownerRun(sender); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env } } });
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: null })) })) }));
+    const result = await runClaimedRequest(readRelayStore().relays[0]!, questionWire("ordinary-failure",
+      [{ id: "f", text: "Глянь звіт в Атласі", reply_to: null }], "f", { guest: false, type: "private", chat: "owner-limit-chat-key-04" }), undefined, {
+      leaseWorker: false, ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: sender.id } }),
+        observe: async () => ({ state: "ended" as const, turnError: "fixture tool crashed" }), stop: async () => {}, pollMs: 1 } });
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Не вдалося завершити запит. Спробуйте ще раз." } });
+    expect(parkedRecords()).toEqual([]);
+  } finally { selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("a saved request with no project words goes to the target's project, and the owner's own words still override it", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const structured = await import("@/lib/runtime/structuredMessageDelivery");
+  await questionProjects();
+  const atlas = actor("project-b"); const beacon = actor("project-a");
+  ownerRun(actor()); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "exhausted", resetsAt: null });
+  const sent: Array<string | null | undefined> = [];
+  const send = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
+    message.admissionGuard?.();
+    sent.push(message.conversationId);
+    return { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: `operation-${sent.length}` };
+  });
+  const privateChat = { guest: false, type: "private" as const, chat: "owner-limit-chat-key-05" };
+  const noAgent = { launch: async () => { throw new Error("a saved request needs no agent"); }, observe: async () => ({ state: "ended" as const, finalText: null }), stop: async () => {}, pollMs: 1 };
+  try {
+    // Beacon is this target's project; with no evidence, label order alone would pick Atlas Compose.
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-a" })) })) }));
+    const relay = () => readRelayStore().relays[0]!;
+    await runClaimedRequest(relay(), questionWire("unnamed-limited", [{ id: "u", text: "Передай це, будь ласка", reply_to: null }], "u", privateChat),
+      undefined, { leaseWorker: false, ownerPorts: noAgent });
+    await runClaimedRequest(relay(), questionWire("named-limited", [{ id: "n", text: "Передай Атласу, будь ласка", reply_to: null }], "n", privateChat),
+      undefined, { leaseWorker: false, ownerPorts: noAgent });
+    expect(parkedRecords().map(record => [record.project, record.basis]).sort()).toEqual([["project-a", "target"], ["project-b", "named"]]);
+    expect([...sent].sort()).toEqual([atlas.id, beacon.id].sort());
+  } finally { send.mockRestore(); selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("a saved request names this installation as its receiver and a linked install the chat names only as context", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const structured = await import("@/lib/runtime/structuredMessageDelivery");
+  const linked = await import("@/lib/links/linked");
+  const self = await import("@/lib/links/self");
+  await questionProjects();
+  const atlas = actor("project-b"); actor("project-a");
+  ownerRun(actor()); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "exhausted", resetsAt: null });
+  const sent: Array<{ conversationId: string | null | undefined; text: string }> = [];
+  const send = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
+    message.admissionGuard?.();
+    sent.push({ conversationId: message.conversationId, text: message.text });
+    return { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: "operation-peer-label" };
+  });
+  const studio = { key: "peer:install-studio", side: "peer" as const, id: "install-studio-link", install: "install-studio", prefix: "inst",
+    label: "Studio box", projects: new Set(["project-b"]) };
+  // No self id and no linked board set, so task writes and row preparation stay as on an unlinked install.
+  const context = spyOn(linked, "linkedContext").mockReturnValue({ self: null, all: new Set(), links: [studio], labels: new Map([["install-studio", "Studio box"]]) });
+  const here = spyOn(self, "readSelf").mockReturnValue({ v: 1, installId: "fixture", label: "Home desk", publicUrl: null, check: null });
+  const noAgent = { launch: async () => { throw new Error("a saved request needs no agent"); }, observe: async () => ({ state: "ended" as const, finalText: null }), stop: async () => {}, pollMs: 1 };
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: null })) })) }));
+    const result = await runClaimedRequest(readRelayStore().relays[0]!, questionWire("peer-label-limited",
+      [{ id: "p", text: "Звіт в Атласі на Studio box не рахує підсумки", reply_to: null }], "p",
+      { guest: false, type: "private", chat: "owner-limit-chat-key-06" }), undefined, { leaseWorker: false, ownerPorts: noAgent });
+    const text = result?.outcome === "answered" ? result.answer.text : "";
+    expect(text).toContain("проєкту Atlas Compose (інсталяція Home desk)");
+    expect(text).toContain("У чаті згадано пов'язану інсталяцію Studio box");
+    expect(text).not.toContain("інсталяція Studio box");
+    expect(parkedRecords()).toMatchObject([{ state: "queued", project: "project-b", installLabel: "Home desk", mentionedInstallLabel: "Studio box" }]);
+    // The directive goes to this installation's seat, which alone may relay over the link.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.conversationId).toBe(atlas.id);
+    expect(sent[0]!.text).toContain(`The chat names the linked installation ${JSON.stringify("Studio box")}`);
+  } finally { here.mockRestore(); context.mockRestore(); send.mockRestore(); selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("an owner's turn reads earlier work from every linked install it may reach, and nothing else", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const linked = await import("@/lib/links/linked");
+  const linkState = await import("@/lib/links/state");
+  const taskStore = await import("@/lib/tasks/store");
+  await questionProjects();
+  actor("project-b"); actor("project-a");
+  const sender = actor();
+  ownerRun(sender); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env } } });
+  // Two installs share Atlas Compose (one of them unreachable); a third shares only a project this owner cannot route to.
+  const link = (install: string, label: string, projects: string[]) => ({ key: `peer:${install}`, side: "peer" as const, id: `${install}-link`,
+    install, prefix: install.slice(0, 4), label, projects: new Set(projects) });
+  const links = [link("install-studio", "Studio box", ["project-b"]), link("install-down", "Night server", ["project-b"]), link("install-lab", "Lab rack", ["project-z"])];
+  // No self id and no linked board set, so task writes and row preparation stay as on an unlinked install.
+  const context = spyOn(linked, "linkedContext").mockReturnValue({ self: null, all: new Set(), links, labels: new Map(links.map(row => [row.install, row.label])) });
+  const peers = spyOn(linkState, "readPeers").mockReturnValue({ v: 1, peers: links.map(row => ({ id: row.id, install: row.install, label: row.label,
+    state: row.install === "install-down" ? "failing" : "active" })) } as unknown as ReturnType<typeof linkState.readPeers>);
+  const board = (id: string, project: string, text: string, machine?: string) => ({ id, project, text, status: "doing",
+    createdAt: "2026-11-01T00:00:00.000Z", updatedAt: "2026-11-01T00:00:00.000Z", ...(machine ? { machine } : {}) });
+  const tasks = spyOn(taskStore, "loadTasksForList").mockReturnValue([
+    board("task-here-match", "project-b", "Звіт про підсумки не сходиться"),
+    board("task-studio-match", "project-b", "Звіт про підсумки на студії", "install-studio"),
+    board("task-down-hidden", "project-b", "Звіт про підсумки вночі", "install-down"),
+    board("task-lab-unshared", "project-z", "Звіт про підсумки в лабораторії", "install-lab"),
+  ] as unknown as ReturnType<typeof taskStore.loadTasksForList>);
+  let launchPrompt = "";
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: null })) })) }));
+    await runClaimedRequest(readRelayStore().relays[0]!, questionWire("linked-lookup", [{ id: "q", text: "Що з тим звітом про підсумки?", reply_to: null }], "q",
+      { guest: false, type: "private", chat: "owner-lookup-chat-key-01" }), undefined, { leaseWorker: false, ownerPorts: {
+      launch: async input => { launchPrompt = String(input.prompt); return { status: 202, body: { conversationId: sender.id } }; },
+      observe: async () => ({ state: "ended" as const, finalText: relayReply("Found it on the studio box.") }),
+      stop: async () => {}, pollMs: 1,
+    } });
+    const lookup = promptSection<{ installations: Array<{ installation: string | null; here: boolean; status: string; matches: Array<{ task: string }> }>; outOfScope: number }>(launchPrompt, "linked_lookup");
+    expect(lookup.installations.map(row => [row.here, row.installation, row.status, row.matches.map(match => match.task)])).toEqual([
+      [true, null, "available", ["task-here-match"]],
+      [false, "Night server", "unavailable", []],
+      [false, "Studio box", "available", ["task-studio-match"]],
+    ]);
+    expect(lookup.outOfScope).toBe(1);
+    for (const withheld of ["task-down-hidden", "task-lab-unshared", "Lab rack"]) expect(launchPrompt).not.toContain(withheld);
+  } finally { tasks.mockRestore(); peers.mockRestore(); context.mockRestore(); selection.mockRestore(); await server.close(); }
 }, 30_000);
 
 test("a target's project receives an unnamed handoff and a named project overrides it", async () => {

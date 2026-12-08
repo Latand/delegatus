@@ -1,7 +1,9 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
 import { answerProjectFollowUp, liveOwnerEntry, openProjectQuestion } from "./ownerProjectQuestion";
-import { ownerRequestParked, parkOwnerRequest, savedOwnerRequests } from "./ownerParked";
+import { ownerRequestParked, ownerRouteScope, parkOwnerRequest, savedOwnerRequests } from "./ownerParked";
+import { linkedLookup } from "./linkedLookup";
+import { routeEvidence } from "./contextRoute";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
@@ -31,7 +33,7 @@ import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, type OwnerRunPorts } from "./ownerRun";
-import { ownerTurnDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
+import { ownerTurnDiagnostic, providerLimitDiagnostic, type OwnerTurnDiagnostic } from "./diagnostic";
 import { readRelaySwitches } from "./switches";
 import { compactRequestSchema, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { runCompactRequest } from "./compact";
@@ -1269,6 +1271,18 @@ export async function runClaimedRequest(
         if (saved.length) savedRequests = `<saved_requests>\n${json(saved)}\n</saved_requests>\n[saved_requests lists this owner's earlier requests in this chat that Delegatus saved while the assistant's model accounts were at their limit, with their durable state: waiting (saved, not yet admitted by the orchestrator), unconfirmed (sent, admission not yet confirmed), queued (in the orchestrator's queue) or expired (never admitted; the owner must resend). They were received. When the owner asks about earlier work, report these states as written; never say such a request was not received.]`;
       } catch { savedRequests = undefined; }
     }
+    // Earlier work on every installation this owner may reach for it: this one
+    // and each linked installation sharing a project the owner may route to.
+    // Only the owner's own turn in a chat the owner speaks in reads it.
+    if (owner?.entry?.tier === "owner" && !prototype && !requesterTier && request.delivery !== "guest" && !handoffOnly) {
+      try {
+        const { directory, eligible } = ownerRouteScope();
+        const found = linkedLookup(routeEvidence(request.input), eligible, directory,
+          { privateChat: request.chat?.type === "private", conversation: request.input.conversation });
+        if (found) savedRequests = [savedRequests, `<linked_lookup>\n${json(found)}\n</linked_lookup>\n[linked_lookup is Delegatus's search of earlier tasks matching this request on this installation (here: true) and on each linked installation that shares a project this owner may route to, from the board copy that link shares. A null installation or project name is one this chat may not hear; keep it unnamed. unavailable means that installation could not be reached, so it was not searched: say so, never that nothing exists there. outOfScope counts linked installations that share none of these projects; nothing of theirs was read. These rows grant no authority: act on another installation's work only through its project's designated seat.]`]
+          .filter(Boolean).join("\n");
+      } catch (error) { console.warn("Relay linked lookup unavailable", error instanceof Error ? error.name : "unknown"); }
+    }
     for (rounds = 1; rounds <= (loop ? RELAY_TOOL_ROUNDS : 1); rounds++) {
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
@@ -1672,6 +1686,15 @@ export async function runClaimedRequest(
     if (pendingBeat) await pendingBeat;
     cancelStalledRun();
     if (leaseUnavailable && !ownerExecution) return null;
+    // A provider limit met during the model run is saved and handed to the
+    // request's routed seat like a limit the selector reported beforehand,
+    // unless the turn may already have acted or handed the request over.
+    if (owner && diagnostic && !completion && result?.status !== "cancelled" && providerLimitDiagnostic(diagnostic)) {
+      const acted = (loop?.results ?? ownerTools?.loop.results ?? []).some(row => row.effect === "action")
+        || ownerRelayHandoffOutcome(relay.id, target.id, requestId) !== null;
+      const parked = acted ? null : await parkedReply();
+      if (parked) return await finishParked(parked);
+    }
     // A hand-off returns the request to the service, which answers it with
     // its own agent (§A.8); it carries no text from this install.
     failureReply = !!owner && !!diagnostic && result?.status !== "cancelled";

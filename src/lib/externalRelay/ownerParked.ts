@@ -53,7 +53,10 @@ const parkedSchema = z.strictObject({
   /** The owner's own messages the trigger replies to, nearest first. */
   quoted: z.array(z.string().max(4_000)).max(12),
   entryId: bounded(128), requestId: bounded(128),
-  project: bounded(256), label: bounded(256), installLabel: bounded(256).nullable(), basis: z.enum(["named", "context", "default"]),
+  /** installLabel names this installation, which receives the request; mentionedInstallLabel is a linked install the chat named, as context only. */
+  project: bounded(256), label: bounded(256), installLabel: bounded(256).nullable(), mentionedInstallLabel: bounded(256).nullable().optional(),
+  /** target: the relay target's configured project, as on the live handoff path. */
+  basis: z.enum(["named", "target", "context", "default"]),
   key: bounded(200),
   /** parked: no seat admission yet (uncertain when the last answer was unknown); queued: the seat admitted it; expired: never admitted. */
   state: z.enum(["parked", "queued", "expired"]), uncertain: z.boolean(),
@@ -109,6 +112,11 @@ function ownerChain(request: ExternalRelayRequest, triggerId: string): string[] 
 
 const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null);
 const directoryNow = () => namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats });
+/** The project directory, and the projects with a designated seat an owner request may be routed to. */
+export function ownerRouteScope() {
+  const directory = directoryNow();
+  return { directory, eligible: new Set([...directory.active].filter(project => !isLegatusProject(project))) };
+}
 
 function countRecords(): number {
   let count = 0;
@@ -134,7 +142,8 @@ function savedRequest(record: ParkedOwnerRequest): ExternalRelayRequest {
 
 function directiveText(record: ParkedOwnerRequest): string {
   const quoted = record.quoted.length ? `\n\nOwner messages this request replied to: ${JSON.stringify(record.quoted)}` : "";
-  return bridgeDirectiveBody(`${OWNER_RELAY_DIRECTIVE}\n\nThe Telegram relay saved this owner request at ${record.receivedAt}, while every model account its target may use was at its limit, and hands it to this project's orchestrator unchanged. Its project was chosen from the request and its chat; the request may concern work on another linked installation that shares this project.\n\nOwner request: ${JSON.stringify({ text: record.trigger.text, requestText: record.requestText })}${quoted}`);
+  const mentioned = record.mentionedInstallLabel ? ` The chat names the linked installation ${JSON.stringify(record.mentionedInstallLabel)}, which shares this project; relay to its seat if the work is there.` : "";
+  return bridgeDirectiveBody(`${OWNER_RELAY_DIRECTIVE}\n\nThe Telegram relay saved this owner request at ${record.receivedAt}, while every model account its target may use was at its limit, and hands it to this project's orchestrator unchanged. Its project was chosen from the request and its chat; the request may concern work on another linked installation that shares this project.${mentioned}\n\nOwner request: ${JSON.stringify({ text: record.trigger.text, requestText: record.requestText })}${quoted}`);
 }
 
 export type ParkedPorts = { deliver?: typeof submitDirective; now?: () => number };
@@ -158,10 +167,12 @@ async function attempt(relay: PairedRelay, file: string, record: ParkedOwnerRequ
 
 const COPY: Record<RelayLanguage, {
   where: (project: string | null, install: string | null) => string;
+  mentioned: (install: string) => string;
   queued: (where: string) => string; parked: (where: string) => string; uncertain: (where: string) => string; expired: (where: string) => string;
 }> = {
   uk: {
     where: (project, install) => project ? `проєкту ${project}${install ? ` (інсталяція ${install})` : ""}` : "обраного проєкту",
+    mentioned: install => ` У чаті згадано пов'язану інсталяцію ${install}; цей оркестратор передасть їй роботу, якщо потрібно.`,
     queued: where => `Моделі асистента зараз на ліміті, тому запит збережено й передано оркестратору ${where}. Він у черзі оркестратора; згадувати мене ще раз не треба.`,
     parked: where => `Моделі асистента зараз на ліміті, тому запит збережено. Його буде передано оркестратору ${where}, щойно той зможе прийняти; згадувати мене ще раз не треба.`,
     uncertain: where => `Моделі асистента зараз на ліміті, тому запит збережено й надіслано оркестратору ${where}. Доставку ще не підтверджено; буде повторено з тим самим ключем.`,
@@ -169,6 +180,7 @@ const COPY: Record<RelayLanguage, {
   },
   ru: {
     where: (project, install) => project ? `проекта ${project}${install ? ` (инсталляция ${install})` : ""}` : "выбранного проекта",
+    mentioned: install => ` В чате упомянута связанная инсталляция ${install}; этот оркестратор передаст ей работу, если нужно.`,
     queued: where => `Модели ассистента сейчас на лимите, поэтому запрос сохранён и передан оркестратору ${where}. Он в очереди оркестратора; упоминать меня ещё раз не нужно.`,
     parked: where => `Модели ассистента сейчас на лимите, поэтому запрос сохранён. Он будет передан оркестратору ${where}, как только тот сможет принять; упоминать меня ещё раз не нужно.`,
     uncertain: where => `Модели ассистента сейчас на лимите, поэтому запрос сохранён и отправлен оркестратору ${where}. Доставка ещё не подтверждена; попытка повторится с тем же ключом.`,
@@ -176,6 +188,7 @@ const COPY: Record<RelayLanguage, {
   },
   en: {
     where: (project, install) => project ? `the ${project} project${install ? ` on installation ${install}` : ""}` : "the chosen project",
+    mentioned: install => ` The chat mentions linked installation ${install}; this orchestrator relays the work there if needed.`,
     queued: where => `The assistant's model accounts are at their limit, so this request was saved and handed to the orchestrator of ${where}. It is in that orchestrator's queue; no need to mention me again.`,
     parked: where => `The assistant's model accounts are at their limit, so this request was saved. It goes to the orchestrator of ${where} as soon as that orchestrator can accept it; no need to mention me again.`,
     uncertain: where => `The assistant's model accounts are at their limit, so this request was saved and sent to the orchestrator of ${where}. Delivery is not confirmed yet; it is retried under the same key.`,
@@ -188,10 +201,13 @@ function statusReply(record: ParkedOwnerRequest, request: ExternalRelayRequest, 
   const copy = COPY[language];
   // A group hears a project or installation name only when its own messages already contain it.
   const privateChat = !record.guest && record.chatType === "private";
-  const shown = routeLabelsShown(privateChat, request.input.conversation, [record.label, ...(record.installLabel ? [record.installLabel] : [])]);
+  const mentionedLabel = record.mentionedInstallLabel ?? null;
+  const shown = routeLabelsShown(privateChat, request.input.conversation,
+    [record.label, ...(record.installLabel ? [record.installLabel] : []), ...(mentionedLabel ? [mentionedLabel] : [])]);
   const where = copy.where(shown.has(record.label) ? record.label : null, record.installLabel && shown.has(record.installLabel) ? record.installLabel : null);
-  const text = record.state === "queued" ? copy.queued(where) : record.state === "expired" ? copy.expired(where)
+  const state = record.state === "queued" ? copy.queued(where) : record.state === "expired" ? copy.expired(where)
     : record.uncertain ? copy.uncertain(where) : copy.parked(where);
+  const text = state + (mentionedLabel && record.state !== "expired" && shown.has(mentionedLabel) ? copy.mentioned(mentionedLabel) : "");
   const points = [...text];
   return { action: "reply", reply_to: request.delivery === "guest" ? null : record.trigger.id,
     text: points.length > caps.plainMax ? points.slice(0, caps.plainMax - 1).join("") + "…" : text,
@@ -220,10 +236,20 @@ export async function parkOwnerRequest(relay: PairedRelay, request: ExternalRela
           console.warn("Relay saved owner requests are at their bound; the limit answer stands");
           return null;
         }
-        const directory = directoryNow();
-        const eligible = new Set([...directory.active].filter(project => !isLegatusProject(project)));
-        const route: RelayRoute | null = chooseRelayRoute(routeEvidence(request.input), directory, eligible);
+        const { directory, eligible } = ownerRouteScope();
+        const evidence = routeEvidence(request.input);
+        let route: RelayRoute | null = chooseRelayRoute(evidence, directory, eligible);
         if (!route) return null;
+        // As on the live handoff path, the target's configured project takes a
+        // request that does not name another project in its own words.
+        const configured = relay.targets.find(target => target.id === request.target_id)?.project;
+        const targetProject = configured ? directory.canonical(configured) : null;
+        let basis: ParkedOwnerRequest["basis"] = route.basis;
+        if (route.basis !== "named" && targetProject && eligible.has(targetProject) && targetProject !== route.project) {
+          route = chooseRelayRoute(evidence, directory, new Set([targetProject]));
+          if (!route) return null;
+        }
+        if (route.basis !== "named" && targetProject === route.project) basis = "target";
         const at = new Date(now()).toISOString();
         record = {
           v: 1, identity: found.identity, relayId: relay.id, targetId: request.target_id, chatKey: request.chat!.key,
@@ -232,7 +258,8 @@ export async function parkOwnerRequest(relay: PairedRelay, request: ExternalRela
           requestText: request.input.request_text?.slice(0, 4_000) ?? null, quoted: ownerChain(request, found.trigger.id),
           entryId, requestId: request.request_id,
           project: route.project, label: route.label.slice(0, 256) || route.project, installLabel: route.install.label?.slice(0, 256) || null,
-          basis: route.basis, key: bridgeDirectiveId(`relay_owner_parked_${found.identity.slice(0, 48)}`, 0),
+          mentionedInstallLabel: route.mentioned?.label?.slice(0, 256) || null,
+          basis, key: bridgeDirectiveId(`relay_owner_parked_${found.identity.slice(0, 48)}`, 0),
           state: "parked", uncertain: false, attempts: 0, receivedAt: at, updatedAt: at,
         };
         // Saved before any send: a crash after this line still has the request.
@@ -257,7 +284,8 @@ export function savedOwnerRequests(relayId: string, request: ExternalRelayReques
   try { names = fs.readdirSync(directory).filter(name => fileName.test(name)); }
   catch { return []; }
   const privateChat = request.delivery !== "guest" && request.chat?.type === "private";
-  return names.slice(0, 64).flatMap(name => { const record = readParked(path.join(directory, name)); return record ? [record] : []; })
+  // Every record of this chat is read before the newest are taken; MAX_RECORDS bounds them all.
+  return names.slice(0, MAX_RECORDS).flatMap(name => { const record = readParked(path.join(directory, name)); return record ? [record] : []; })
     .filter(record => record.relayId === relayId && record.targetId === request.target_id)
     .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt)).slice(0, limit)
     .map(record => {

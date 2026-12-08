@@ -75,8 +75,9 @@ test("linked installs that share the project are listed; unshared projects and i
   const evidence = routeEvidence(input([{ id: "t", text: "Atlas on the Studio box is stuck" }], "t"));
   const route = chooseRelayRoute(evidence, directory, allowed, ports(links, { "install-studio-link": true, "install-down-link": false }));
   expect(route?.project).toBe("repo-atlas");
-  // The chat named a linked install's label, so that install is the one the context points to.
-  expect(route?.install).toEqual({ id: "install-studio", label: "Studio box", here: false, reachable: true });
+  // The chat named a linked install's label: it is kept as context, while this install receives the request.
+  expect(route?.install).toEqual({ id: "install-here", label: "Home desk", here: true, reachable: true });
+  expect(route?.mentioned).toEqual({ id: "install-studio", label: "Studio box", here: false, reachable: true });
   expect(route?.installs).toEqual([
     { id: "install-here", label: "Home desk", here: true, reachable: true },
     { id: "install-down", label: "Night server", here: false, reachable: false },
@@ -85,6 +86,7 @@ test("linked installs that share the project are listed; unshared projects and i
   expect(JSON.stringify(route)).not.toContain("Lab rack");
   const plain = chooseRelayRoute(routeEvidence(input([{ id: "t", text: "Atlas is stuck" }], "t")), directory, allowed, ports(links));
   expect(plain?.install).toMatchObject({ here: true, label: "Home desk" });
+  expect(plain?.mentioned).toBeNull();
 });
 
 test("a group sees only labels its own messages already contain; a private chat sees all", () => {

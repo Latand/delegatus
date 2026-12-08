@@ -421,6 +421,22 @@ test("an unnamed private task follows the message it replies to or quotes, with 
   expect(directives.map(row => row.conversationId)).toEqual(["conversation_beacon", "conversation_beacon"]);
 });
 
+test("a linked install the chat names is context only: the reply names this installation as the receiver", async () => {
+  const linked = await import("@/lib/links/linked");
+  const studio = { key: "peer:install-studio", side: "peer" as const, id: "install-studio-link", install: "install-studio", prefix: "inst",
+    label: "Studio box", projects: new Set([atlas]) };
+  // No self id and no linked board set, so the card write stays as on an unlinked install.
+  const context = spyOn(linked, "linkedContext").mockReturnValue({ self: null, all: new Set(), links: [studio], labels: new Map([["install-studio", "Studio box"]]) });
+  try {
+    const answer = await reply(contextClaim(owner, [{ id: "peer-trigger", text: "Fix the Atlas build output on the Studio box" }], "peer-trigger"));
+    expect(answer.text).toContain("Project: Atlas, installation: Test board.");
+    expect(answer.text).toContain("The chat mentions linked installation Studio box");
+    expect(answer.text).not.toContain("installation: Studio box");
+    expect(newTasks()).toMatchObject([{ project: atlas }]);
+    expect(directives).toMatchObject([{ conversationId: "conversation_atlas" }]);
+  } finally { context.mockRestore(); }
+});
+
 test("the same unnamed request lands on the same project in any chat", async () => {
   const first = await reply(contextClaim(owner, [{ id: "plain-one", text: "Fix the build output" }], "plain-one"));
   const second = await reply(contextClaim(owner, [{ id: "plain-two", text: "Fix the build output" }], "plain-two", secondChat));

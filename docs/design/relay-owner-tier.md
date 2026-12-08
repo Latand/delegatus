@@ -446,7 +446,7 @@ that the owner's request merely points at.
 | R9 | relay paused, target disabled, not configured | today's declines (`runner.ts:238-242`) |
 | R10 | update drain | `declined` / `busy` (`runner.ts:269`, `:403`); the spawn lane holds too |
 | R11 | target at its concurrency | `declined` / `busy` (`runner.ts:299-301`) |
-| R12 | no account with capacity | `declined` / `no_capacity`, except for a verified owner-tier request: it is saved first (`ownerParked.ts`), handed to the designated seat of the project its own words, reply chain, quotes and recent chat history point to (`contextRoute.ts`), and answered `answered` with its saved state. The poller retries an unadmitted save under the same directive key; trusted requesters and members still get `no_capacity` |
+| R12 | no account with capacity | `declined` / `no_capacity`, except for a verified owner-tier request: it is saved first (`ownerParked.ts`), handed to the designated seat of the project its own words, reply chain, quotes and recent chat history point to (`contextRoute.ts`), and answered `answered` with its saved state. A provider limit reported during the owner's model run takes the same path unless the turn may already have acted or handed the request over. The poller retries an unadmitted save under the same directive key; trusted requesters and members still get `no_capacity`. The reply names this installation as the receiver; a linked installation the chat names is mentioned only as context |
 | R13 | the spawn lane refuses, or the structured runtime is unavailable | `failed` / `agent_error`; the restricted profile is never used as a silent substitute |
 | R14 | staging Viewer | relays are off there (`routeGuard.ts:19-20`) |
 | R15 | a team member trying to turn the switch on | `operator_only` (`routeGuard.ts:8-22`) |
@@ -520,6 +520,21 @@ Why this shape:
   instruction too.
 - No detector, pattern list or refusal on matched text is added. The frame
   says what is data, the agent judges, and the switch is the human's control.
+
+Two sections are added to an owner-tier turn after these, as data:
+
+- `<saved_requests>` lists this owner's requests in this chat that were
+  saved at an account limit (R12), with their durable state, so a follow-up
+  about earlier work reports them as received.
+- `<linked_lookup>` (`linkedLookup.ts`), only when this installation has a
+  live link, searches the tasks matching the request's own words, quotes and
+  reply chain on this installation and on every linked installation that
+  shares a project the owner may route to, from the board copy that link
+  already shares. A link whose last call failed is listed as unavailable and
+  is not searched; links that share none of those projects are only counted.
+  In a group chat an installation or project name appears only when the
+  chat's own messages already contain it. The rows grant no authority: work
+  on another installation still goes through its project's designated seat.
 
 ## 5. The answer window, and how long work leaves it
 
