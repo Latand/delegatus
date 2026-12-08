@@ -12,7 +12,7 @@
  */
 import { createHash } from "node:crypto";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { projectCeilingView, selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
@@ -409,10 +409,21 @@ export function accountLimitRows(input: AccountLimitsInput) {
       now: input.now,
     });
     const nextChosenId = nextChosen?.kind === "available" ? nextChosen.accountId : null;
+    /* Weekly ceilings of the caller's project (the default 95 % without one):
+       what each account answers to and which readings are over it. */
+    const ceilingView = engine === "claude" || engine === "codex"
+      ? projectCeilingView({
+        project: input.project ?? null, engine,
+        accounts: engineAccounts.map((account) => ({ id: account.accountId, authPresent: account.authPresent ?? true })),
+        observations: Object.values(observationMap), bindings: [...(input.bindings ?? [])], model: input.model, now: input.now,
+        ceilingsIgnored: nextChosen?.kind === "available" && nextChosen.ceilingsIgnored === true,
+      })
+      : null;
     return engineAccounts
       .filter((account) => !input.accountId || account.accountId === input.accountId)
       .map((account) => {
         const observation = observationMap[account.accountId];
+        const breach = ceilingView?.overCeiling.find((item) => item.accountId === account.accountId);
         const rawLimits = observation?.limits ?? null;
         const antigravityExpired = engine === "antigravity"
           && rawLimits?.session != null
@@ -426,6 +437,9 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(engine === "codex" ? { spendCredits: account.spendCredits === true, credits: limits?.credits ?? null } : {}),
           active: (input.active[engine] ?? null) === account.accountId,
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
+          ...(ceilingView?.ceilings[account.accountId] !== undefined ? { ceiling: ceilingView.ceilings[account.accountId] } : {}),
+          ...(breach ? { overCeiling: { window: breach.window, usedPercent: breach.usedPercent, ceiling: breach.ceiling, resetsAt: breach.resetsAt } } : {}),
+          ...(ceilingView?.ceilingsIgnored && nextChosenId === account.accountId ? { ceilingsIgnored: true } : {}),
           /* Whether the observation is recent enough for the automatic switch to
              act on — the same test the accounts panel draws "stale" from. */
           fresh: liveFreshObservation(observation, input.now),

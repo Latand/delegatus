@@ -1476,3 +1476,146 @@ test("the sparkline places the week on the popover's axis and reads an over-pace
   expect(sparklineGeometry({ ...series(50), windowUnreported: true })).toBeNull();
   expect(sparklineGeometry({ ...series(50), samples: [{ t: start, remaining: 100 }] })).toBeNull();
 });
+
+/* ── Per-project roles and weekly ceilings in the open row ────────────── */
+
+const projectAccounts = ["acc-a", "acc-b"].map((id) => ({ id, label: id.toUpperCase(), kind: "managed" as const, authPresent: true, authHealth: "authenticated" as const, loginPending: false, loginState: "authenticated" as const, deviceAuth: null, login: null }));
+const projectBase = (over: Partial<ProjectAccountContext> = {}): ProjectAccountContext => ({
+  project: "project-fixture", restricted: false, allowed: [], carrying: [], outsidePool: [], ...over,
+});
+/** A select's change, as React hears it. */
+const choose = (select: HTMLSelectElement, value: string) => {
+  const key = Object.keys(select).find((name) => name.startsWith("__reactProps$"))!;
+  flushSync(() => (select as unknown as Record<string, { onChange(event: unknown): void }>)[key]!.onChange({ target: { value } }));
+};
+const optionTexts = (select: Element) => [...select.querySelectorAll("option")].map((option) => option.textContent);
+
+test.each(["en", "uk"] as const)("an open row in a project panel offers the role and the weekly ceiling, with their own words in %s", async (locale) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase());
+    mounted.push(view);
+    // Closed rows carry neither line.
+    expect(view.host.querySelector("[data-project-account-lines]")).toBeNull();
+    openRow(view.host, "acc-a");
+    const row = view.host.querySelector('[data-account-row="acc-a"]')!;
+    expect(row.querySelector("[data-project-account-lines]")).not.toBeNull();
+    expect(view.host.querySelector('[data-account-row="acc-b"] [data-project-account-lines]')).toBeNull();
+    const role = row.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!;
+    const ceiling = row.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+    expect(optionTexts(role)).toEqual(["rolePrimary", "roleFallback", "roleOff"].map((key) => translate(locale, `projectAccounts.${key}` as "projectAccounts.rolePrimary")));
+    expect(optionTexts(ceiling)).toHaveLength(6);
+    expect(optionTexts(ceiling)[0]).toBe(translate(locale, "projectAccounts.ceilingDefault"));
+    expect(optionTexts(ceiling)).toContain(translate(locale, "projectAccounts.ceilingNone"));
+    expect(role.value).toBe("primary");
+    expect(ceiling.value).toBe("default");
+    expect(row.textContent).toContain(translate(locale, "projectAccounts.role"));
+    expect(row.textContent).toContain(translate(locale, "projectAccounts.ceiling"));
+  } finally { setLocale(previous); }
+});
+
+test("the install-wide panel has no project, so its rows carry neither line", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "footer");
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  expect(view.host.querySelector("[data-project-account-lines]")).toBeNull();
+});
+
+test("choosing a ceiling or a role posts one set, and the default choice writes null", async () => {
+  const posts: unknown[] = [];
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    posts.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  let changed = 0;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a", engine: "codex" }), "header",
+      projectBase({ storedCeilings: { "acc-a": 90 }, onChanged: () => { changed += 1; } }));
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+    expect(ceiling.value).toBe("90");
+    choose(ceiling, "default");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!, "fallback");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!, "100");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(posts).toEqual([
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", ceiling: null } },
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", role: "fallback" } },
+      { method: "POST", body: { action: "set", project: "project-fixture", engine: "codex", accountId: "acc-a", ceiling: 100 } },
+    ]);
+    expect(changed).toBe(3);
+  } finally { globalThis.fetch = saved; }
+});
+
+test("a ceiling the list does not offer shows as one extra choice, and an account that is off cannot take a ceiling", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header",
+    projectBase({ restricted: true, allowed: [{ accountId: "acc-a", label: "A" }], storedCeilings: { "acc-a": 85 } }));
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!;
+  expect(ceiling.querySelectorAll("option")).toHaveLength(7);
+  expect(ceiling.value).toBe("85");
+  openRow(view.host, "acc-b");
+  const off = view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-b"]')!;
+  expect(off.value).toBe("off");
+  expect(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-b"]')!.disabled).toBe(true);
+});
+
+test("«Не брати» is disabled with its reason on the last allowed account", async () => {
+  const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header",
+    projectBase({ restricted: true, allowed: [{ accountId: "acc-a", label: "A" }] }));
+  mounted.push(view);
+  openRow(view.host, "acc-a");
+  const role = view.host.querySelector<HTMLSelectElement>('[data-project-account-role="acc-a"]')!;
+  expect(role.querySelector<HTMLOptionElement>('option[value="off"]')!.disabled).toBe(true);
+  expect(view.host.querySelector("[data-project-account-last]")?.textContent).toBe(translate(getLocale(), "projectAccounts.lastAllowed"));
+  // The unrestricted pool of one account reads the same.
+  const single = await mount(state(login(), { accounts: [projectAccounts[0]!], active: "acc-a" }), "header", projectBase());
+  mounted.push(single);
+  openRow(single.host, "acc-a");
+  expect(single.host.querySelector<HTMLOptionElement>('[data-project-account-role="acc-a"] option[value="off"]')!.disabled).toBe(true);
+});
+
+test("a refused save shows an alert and returns the choice to what is on record", async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ message: "the binding could not be written" }), { status: 500, headers: { "content-type": "application/json" } })) as typeof fetch;
+  try {
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase());
+    mounted.push(view);
+    openRow(view.host, "acc-a");
+    choose(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!, "50");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(view.host.querySelector('[data-project-account-failed][role="alert"]')?.textContent).toBe(translate(getLocale(), "projectAccounts.saveFailed"));
+    expect(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="acc-a"]')!.value).toBe("default");
+  } finally { globalThis.fetch = saved; }
+});
+
+test.each(["en", "uk"] as const)("a reading at the ceiling is said once on the row and again in the dot's popover in %s", async (locale) => {
+  const previous = getLocale();
+  const now = 1_800_000_000;
+  setSystemTime(new Date(now * 1000));
+  setLocale(locale);
+  try {
+    const resetsAt = now + 2 * 86_400;
+    const view = await mount(state(login(), { accounts: projectAccounts, active: "acc-a" }), "header", projectBase({
+      nextChosenAccountId: "acc-b", ceilingsIgnored: true,
+      overCeiling: [{ accountId: "acc-a", window: "weekly", usedPercent: 96, ceiling: 95, resetsAt }, { accountId: "acc-b", window: "weekly", usedPercent: 95, ceiling: 95, resetsAt: null }],
+    }));
+    mounted.push(view);
+    const words = (key: "projectAccounts.ceilingReached" | "projectAccounts.ceilingReachedNoReset", params: Record<string, string | number>) => translate(locale, key, params);
+    const note = (id: string) => view.host.querySelector(`[data-account-row="${id}"] [data-account-note="ceiling"]`)?.textContent;
+    expect(note("acc-a")).toBe(words("projectAccounts.ceilingReached", { ceiling: 95, used: 96, time: formatResetClock(resetsAt, now) }));
+    expect(note("acc-b")).toBe(words("projectAccounts.ceilingReachedNoReset", { ceiling: 95, used: 95 }));
+    // The next row's popover also says that every account is at its ceiling.
+    flushSync(() => { (view.host.querySelector('[data-account-row="acc-b"] [data-account-status]') as HTMLButtonElement).click(); });
+    const popover = document.body.querySelector('[data-account-status-popover="acc-b"]')!.textContent!;
+    expect(popover).toContain(translate(locale, "projectAccounts.allOver"));
+    expect(popover).toContain(words("projectAccounts.ceilingReachedNoReset", { ceiling: 95, used: 95 }));
+  } finally { setLocale(previous); }
+});

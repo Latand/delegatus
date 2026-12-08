@@ -493,3 +493,117 @@ test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
     observations: [guarded, observation(SPARE, 70)].map(row => ({ ...row, engine: "codex" })) }))
     .toEqual({ kind: "available", accountId: SPARE });
 });
+
+/* ── Weekly usage ceilings (default 95 %, least-used fallback) ───────────── */
+
+const CEILING_RESET = Math.floor(NOW / 1_000) + 86_400;
+const DAY_MS = 86_400_000;
+
+function codexWeekly(accountId: string, used: number, options: { ageMs?: number; reset?: number | null } = {}): DurableQuotaObservation {
+  const at = new Date(NOW - (options.ageMs ?? 1_000)).toISOString();
+  return {
+    engine: "codex", accountId, authenticated: true, authCheckedAt: at, observedAt: at,
+    limits: { session: null, weekly: { usedPercent: used, resetsAt: options.reset === undefined ? CEILING_RESET : options.reset }, plan: "pro", capturedAt: Math.floor((NOW - (options.ageMs ?? 1_000)) / 1_000) },
+    provenance: { source: "live", reason: null, staleSince: null }, bootId: "boot-ceiling-selection",
+  };
+}
+
+function codexRow(accountId: string, extra: Partial<AccountProjectBinding> = {}, project = ATLAS): AccountProjectBinding {
+  return { engine: "codex", accountId, project, createdAt: new Date(NOW - 60_000).toISOString(), ...extra };
+}
+
+const codexInput = (observations: DurableQuotaObservation[], bindings: AccountProjectBinding[], extra: Record<string, unknown> = {}) => ({
+  project: ATLAS, engine: "codex" as const, accounts: ACCOUNTS, observations, bindings, preferredId: RESERVED, now: NOW, ...extra,
+});
+
+test("the live stale case: the account at a stale 100 percent is skipped and the 52 percent one is picked", () => {
+  const observations = [codexWeekly(RESERVED, 100, { ageMs: 6 * 60_000 }), codexWeekly(SPARE, 52, { ageMs: 6 * 60_000 })];
+  expect(selectProjectAccount(codexInput(observations, []))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, [codexRow(RESERVED), codexRow(SPARE)]))).toEqual({ kind: "available", accountId: SPARE });
+});
+
+test("an account with no ceiling is skipped at the 95 percent default, with or without a project", () => {
+  const observations = [codexWeekly(RESERVED, 96), codexWeekly(SPARE, 70)];
+  expect(selectProjectAccount(codexInput(observations, []))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, [], { project: null }))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 94), codexWeekly(SPARE, 94)], []))).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("a ceiling is per project: the same account at 60 percent is skipped only where its ceiling is 50", () => {
+  const observations = [codexWeekly(RESERVED, 60), codexWeekly(SPARE, 70)];
+  const bindings = [codexRow(RESERVED, { ceiling: 50 }), codexRow(SPARE), codexRow(RESERVED, {}, "project-beacon"), codexRow(SPARE, {}, "project-beacon")];
+  expect(selectProjectAccount(codexInput(observations, bindings))).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(codexInput(observations, bindings, { project: "project-beacon" }))).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("«Без стелі» (100) never skips an account that still has room", () => {
+  const observations = [codexWeekly(RESERVED, 99), codexWeekly(SPARE, 98)];
+  expect(selectProjectAccount(codexInput(observations, [codexRow(RESERVED, { ceiling: 100 }), codexRow(SPARE)]))).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("a stale reading at the ceiling counts as over until its reset", () => {
+  const stale = codexWeekly(RESERVED, 96, { ageMs: 2 * DAY_MS });
+  const fresh = codexWeekly(SPARE, 40);
+  expect(selectProjectAccount(codexInput([stale, fresh], []))).toEqual({ kind: "available", accountId: SPARE });
+  // The reset has passed: the old number no longer holds the account back, and it keeps the routing preference.
+  const passed = codexWeekly(RESERVED, 96, { ageMs: 2 * DAY_MS, reset: Math.floor(NOW / 1_000) - 60 });
+  expect(selectProjectAccount(codexInput([passed], [])).kind).toBe("available");
+});
+
+test("a reserve account serves only after every primary is over its ceiling, then the least used of all is taken", () => {
+  const rows = [codexRow(RESERVED), codexRow(SPARE, { fallback: true })];
+  // Primary under its ceiling wins over a roomier reserve.
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 80), codexWeekly(SPARE, 10)], rows))).toEqual({ kind: "available", accountId: RESERVED });
+  // Primary over its ceiling, reserve under: the reserve.
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 96), codexWeekly(SPARE, 10)], rows))).toEqual({ kind: "available", accountId: SPARE });
+  // Both over: ceilings are ignored and the least used one, reserve or not, takes the work.
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 96)], rows)))
+    .toEqual({ kind: "available", accountId: SPARE, ceilingsIgnored: true });
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 96), codexWeekly(SPARE, 97)], rows)))
+    .toEqual({ kind: "available", accountId: RESERVED, ceilingsIgnored: true });
+});
+
+test("when every account is over, an exhausted one is never taken and a lone exhausted pool still answers exhausted", () => {
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 100), codexWeekly(SPARE, 97)], rows)))
+    .toEqual({ kind: "available", accountId: SPARE, ceilingsIgnored: true });
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 100), codexWeekly(SPARE, 100)], rows)))
+    .toMatchObject({ kind: "exhausted", resetsAt: CEILING_RESET });
+});
+
+test("a named account and the placement of running work ignore ceilings", () => {
+  const observations = [codexWeekly(RESERVED, 97), codexWeekly(SPARE, 10)];
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  expect(selectProjectAccount(codexInput(observations, rows, { requestedId: RESERVED }))).toEqual({ kind: "available", accountId: RESERVED });
+  expect(placedAccountHolds({ ...codexInput(observations, rows), accountId: RESERVED })).toBe(true);
+});
+
+test("a recovery target over its ceiling gives way only while another account is under", () => {
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  const target = { requestedId: RESERVED, requireCapacity: true };
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 10)], rows, target)).kind).toBe("unavailable");
+  expect(selectProjectAccount(codexInput([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 98)], rows, target)))
+    .toEqual({ kind: "available", accountId: RESERVED, ceilingsIgnored: true });
+});
+
+test("an automatic move onto an over-ceiling target parks only while another allowed account is under its ceiling", () => {
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  const admit = (observations: DurableQuotaObservation[], bindings = rows, project: string | null = ATLAS) =>
+    admitAutomaticAccountTarget({ project, engine: "codex", targetId: RESERVED, observations, bindings, now: NOW });
+  expect(admit([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 10)]).kind).toBe("unavailable");
+  expect(admit([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 98)])).toEqual({ kind: "available", accountId: RESERVED });
+  expect(admit([codexWeekly(RESERVED, 94), codexWeekly(SPARE, 10)])).toEqual({ kind: "available", accountId: RESERVED });
+  // The other account is spent, so it is no alternative.
+  expect(admit([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 100)])).toEqual({ kind: "available", accountId: RESERVED });
+  // An unbound project keeps its historical admission.
+  expect(admit([codexWeekly(RESERVED, 97), codexWeekly(SPARE, 10)], [], "project-unbound")).toEqual({ kind: "available", accountId: RESERVED });
+});
+
+test("the credit guard still holds when ceilings are ignored", () => {
+  const guarded = codexWeekly(RESERVED, 99);
+  guarded.limits!.credits = { hasCredits: true, balance: "10", unlimited: false };
+  const rows = [codexRow(RESERVED), codexRow(SPARE)];
+  expect(selectProjectAccount(codexInput([guarded, codexWeekly(SPARE, 97)], rows)))
+    .toEqual({ kind: "available", accountId: SPARE, ceilingsIgnored: true });
+  expect(selectProjectAccount(codexInput([guarded], [codexRow(RESERVED)]))).toMatchObject({ kind: "exhausted" });
+});

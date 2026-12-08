@@ -7,6 +7,7 @@ import { workspaceDefaultsForProject } from "@/lib/team/workspaceDefaultsRead";
 import { ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { BINDINGS_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
 import type { ProjectSpawnResolution } from "./contracts";
+import { validUsageCeiling } from "./usageCeilingValue";
 
 /**
  * Account↔project bindings (issue #1279).
@@ -47,6 +48,9 @@ export interface AccountProjectBinding {
   project: string;
   createdAt: string;
   fallback?: boolean;
+  /** Weekly used-percent ceiling for this project's automatic picks, an
+      integer 1–100. Absent means the default (`DEFAULT_USAGE_CEILING`). */
+  ceiling?: number;
 }
 
 interface BindingFile {
@@ -87,12 +91,14 @@ function bindingList(value: unknown): AccountProjectBinding[] | null {
       || typeof record.project !== "string" || !record.project.trim()
       || typeof record.createdAt !== "string" || !record.createdAt.trim()) return null;
     if (record.fallback !== undefined && typeof record.fallback !== "boolean") return null;
+    if (record.ceiling !== undefined && !validUsageCeiling(record.ceiling)) return null;
     entries.push({
       engine: record.engine,
       accountId: record.accountId,
       project: record.project,
       createdAt: record.createdAt,
       fallback: record.fallback === true,
+      ...(record.ceiling !== undefined ? { ceiling: record.ceiling } : {}),
     });
   }
   return entries;
@@ -248,6 +254,11 @@ export type BindingMutationFailure =
   | "INVALID_ACCOUNT"
   | "INVALID_PROJECT"
   | "NOT_BOUND"
+  | "INVALID_ROLE"
+  | "INVALID_CEILING"
+  /** «Не брати» on the only allowed account would leave an empty set, which
+      reads as unrestricted, so it is refused instead. */
+  | "LAST_ACCOUNT"
   /** The record on disk is damaged, so this mutation refused to read it, and
       refused to write over it. Its own failure because the repair is the
       operator's and nothing else will do: no launch, reseat or switch selects
@@ -330,7 +341,7 @@ function refusalWithRecord(input: { ok: false; code: BindingMutationFailure; mes
  * renames it, and comparing a canonicalized request against a raw stored
  * spelling matches neither name — which is the fence answering "unbound".
  */
-function bindingKey(project: string): string {
+export function bindingKey(project: string): string {
   return canonicalProject(project.trim());
 }
 
@@ -409,6 +420,87 @@ export function unbindAccountFromProject(
       return { ok: false, code: "NOT_CONFIRMED", message: "the binding is still present in the record read back", bindings: confirmed };
     }
     return { ok: true, changed: existed, bindings: confirmed };
+  });
+}
+
+export type ProjectAccountRole = "primary" | "fallback" | "off";
+
+export interface ProjectAccountSetting {
+  /** Omitted keeps the account's current role (primary when it is new). */
+  role?: ProjectAccountRole;
+  /** An integer 1–100; `null` clears it back to the default; omitted keeps it. */
+  ceiling?: number | null;
+}
+
+/**
+ * The accounts panel's one write: an account's role in a project and its weekly
+ * ceiling, in a single record transaction.
+ *
+ * The first change on an engine the project has not bound materializes the
+ * pool as it stood: every other account in `catalog` (or the inherited
+ * workspace pool) becomes a primary row without a ceiling, so the pool changes
+ * only where the person changed it. «Не брати» deletes the row, ceiling
+ * included, and is refused on the last allowed account because an empty set
+ * reads as unrestricted. The answer carries the record re-read afterwards.
+ */
+export function setAccountProjectBinding(
+  engine: unknown,
+  accountId: unknown,
+  project: unknown,
+  setting: ProjectAccountSetting,
+  catalog: readonly string[],
+  now: () => string = () => new Date().toISOString(),
+): BindingMutationResult {
+  const input = normalized(engine, accountId, project);
+  if (!input.ok) return refusalWithRecord(input);
+  const role = setting.role;
+  if (role !== undefined && role !== "primary" && role !== "fallback" && role !== "off") {
+    return refusalWithRecord({ ok: false, code: "INVALID_ROLE", message: "role must be primary, fallback or off" });
+  }
+  const ceiling = setting.ceiling;
+  if (ceiling !== undefined && ceiling !== null && !validUsageCeiling(ceiling)) {
+    return refusalWithRecord({ ok: false, code: "INVALID_CEILING", message: "ceiling must be an integer from 1 to 100, or null" });
+  }
+  return inRecordTransaction(() => {
+    const current = readBindings();
+    const stamp = now();
+    const scoped = (binding: AccountProjectBinding) => binding.engine === input.engine && binding.project === input.project;
+    let next = [...current];
+    if (!current.some(scoped)) {
+      const inherited = allowedAccountIdsForProject(input.project, input.engine, current);
+      const base = new Set(inherited ?? catalog);
+      for (const id of base) {
+        next.push({ engine: input.engine, accountId: id, project: input.project, createdAt: stamp, fallback: false });
+      }
+    }
+    const target = next.find((binding) => sameBinding(binding, input.engine, input.accountId, input.project));
+    if (role === "off") {
+      next = next.filter((binding) => binding !== target);
+      if (!next.some(scoped)) {
+        return { ok: false, code: "LAST_ACCOUNT", message: "the last allowed account cannot be switched off", bindings: accountProjectBindings() };
+      }
+    } else {
+      const row: AccountProjectBinding = target ?? {
+        engine: input.engine, accountId: input.accountId, project: input.project, createdAt: stamp, fallback: false,
+      };
+      if (role !== undefined) row.fallback = role === "fallback";
+      if (ceiling === null) delete row.ceiling;
+      else if (ceiling !== undefined) row.ceiling = ceiling;
+      if (!target) next.push(row);
+    }
+    if (!writeBindings(next)) {
+      return { ok: false, code: "STORE_ERROR", message: "the binding could not be written", bindings: accountProjectBindings() };
+    }
+    const confirmed = accountProjectBindings();
+    const stored = confirmed.find((binding) => sameBinding(binding, input.engine, input.accountId, input.project));
+    const landed = role === "off" ? !stored
+      : !!stored
+        && (role === undefined || (stored.fallback === true) === (role === "fallback"))
+        && (ceiling === undefined || stored.ceiling === (ceiling ?? undefined));
+    if (!landed) {
+      return { ok: false, code: "NOT_CONFIRMED", message: "the binding is not as requested in the record read back", bindings: confirmed };
+    }
+    return { ok: true, changed: true, bindings: confirmed };
   });
 }
 

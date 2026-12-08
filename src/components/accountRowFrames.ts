@@ -24,6 +24,16 @@ import { translate } from "@/lib/i18n";
 
 export type RowEngine = "claude" | "codex";
 export type RowSet = "core" | "edge";
+/** What the project's view serves while a state reads inside a project: the pool, its roles and weekly ceilings, and which readings are over theirs. */
+export type ProjectFrame = {
+  /** A fenced pool lists `allowed`; an unrestricted one lists every account. */
+  allowed?: string[];
+  fallback?: string[];
+  stored?: Record<string, number>;
+  over?: { accountId: string; window: string; usedPercent: number; ceiling: number; resetsInHours: number | null }[];
+  ignored?: boolean;
+  next?: string | null;
+};
 type Raw = Record<string, unknown> & { id: string; label: string };
 type Model = Record<RowEngine, { active: string; accounts: Raw[] }>;
 
@@ -101,16 +111,19 @@ export function accountRowRoutes() {
   const control = {
     set: "core" as RowSet,
     next: null as string | null,
-    refuse: { spend: false, remove: false },
+    /** The project view of a state read inside a project; null reads outside one. */
+    project: null as ProjectFrame | null,
+    refuse: { spend: false, remove: false, save: false },
     /** Whether `GET /api/limits/history` answers with a week for every account that reports one; off, the read fails and a row draws nothing behind it. */
     history: false,
     /** Accounts whose history read fails even with `history` on: a row with a reading and no series. */
     noHistory: new Set<string>(["reserve"]),
     calls: [] as Call[],
     model: accountRowModel("core"),
-    reset(set: RowSet, next: string | null = null) {
+    reset(set: RowSet, next: string | null = null, project: ProjectFrame | null = null) {
       control.set = set; control.next = next; control.model = accountRowModel(set);
-      control.refuse = { spend: false, remove: false }; control.calls = [];
+      control.project = project ? structuredClone(project) : null;
+      control.refuse = { spend: false, remove: false, save: false }; control.calls = [];
     },
   };
   const find = (engine: RowEngine, id: unknown) => control.model[engine].accounts.find((account) => account.id === id);
@@ -141,10 +154,45 @@ export function accountRowRoutes() {
         claudeAccountId: engine === "claude" ? id : null, codexAccountId: engine === "codex" ? id : null, historySince: null,
       });
     },
-    "/api/account-project-bindings": () => Response.json({ engines: {
-      claude: { nextChosenAccountId: control.next },
-      codex: { nextChosenAccountId: control.next },
-    } }),
+    "/api/account-project-bindings": async (request) => {
+      const project = control.project;
+      if (request.method === "POST") {
+        const body = await record(request, null, "/save") as { engine?: RowEngine; accountId?: string; role?: string; ceiling?: number | null } | null;
+        if (control.refuse.save || !project || !body?.engine || !body.accountId) return Response.json({ error: "STORE_ERROR", message: "the binding could not be written" }, { status: 500 });
+        const every = control.model[body.engine].accounts.map((account) => account.id);
+        if (body.role !== undefined) {
+          const pool = new Set(project.allowed ?? every);
+          if (body.role === "off") pool.delete(body.accountId); else pool.add(body.accountId);
+          project.allowed = [...pool];
+          project.fallback = (project.fallback ?? []).filter((id) => id !== body.accountId);
+          if (body.role === "fallback") project.fallback.push(body.accountId);
+        }
+        if (body.ceiling !== undefined) {
+          project.stored = { ...project.stored };
+          if (body.ceiling === null) delete project.stored[body.accountId]; else project.stored[body.accountId] = body.ceiling;
+        }
+        return Response.json({ ok: true });
+      }
+      if (!project) {
+        return Response.json({ engines: { claude: { nextChosenAccountId: control.next }, codex: { nextChosenAccountId: control.next } } });
+      }
+      const engines = Object.fromEntries((["claude", "codex"] as const).map((engine) => {
+        const every = control.model[engine].accounts.map((account) => account.id);
+        const allowed = project.allowed ? every.filter((id) => project.allowed!.includes(id)) : every;
+        const ceilings = Object.fromEntries(allowed.map((id) => [id, project.stored?.[id] ?? 95]));
+        return [engine, {
+          engine, restricted: project.allowed !== undefined, allowed: allowed.map((accountId) => ({ accountId, label: accountId })), carrying: [], outsidePool: [],
+          nextChosenAccountId: project.next ?? control.next, ceilings,
+          overCeiling: (project.over ?? []).filter((item) => allowed.includes(item.accountId)).map(({ resetsInHours, ...item }) => ({ ...item, resetsAt: resetsInHours === null ? null : clock() + resetsInHours * HOUR })),
+          ceilingsIgnored: project.ignored === true,
+        }];
+      }));
+      const bindings = (["claude", "codex"] as const).flatMap((engine) => (control.model[engine].accounts.map((account) => account.id))
+        .filter((id) => project.allowed === undefined || project.allowed.includes(id))
+        .map((accountId) => ({ engine, accountId, project: "atlas", fallback: project.fallback?.includes(accountId) === true,
+          ...(project.stored?.[accountId] !== undefined ? { ceiling: project.stored[accountId] } : {}) })));
+      return Response.json({ project: "atlas", engines, bindings });
+    },
     "/api/accounts/codex/spend-credits": async (request) => {
       const body = await record(request, "codex", "/spend-credits");
       if (control.refuse.spend) return Response.json({ error: "refused" }, { status: 503 });
@@ -221,7 +269,9 @@ export type RowState = {
   engine: RowEngine;
   /** The project's next pick the scene marks, for the next-for-unpinned note. */
   next?: string;
-  refuse?: Partial<{ spend: boolean; remove: boolean }>;
+  /** Reads inside a project: the scene gets this project's roles, ceilings and over-ceiling readings. */
+  project?: ProjectFrame;
+  refuse?: Partial<{ spend: boolean; remove: boolean; save: boolean }>;
   /** The frame holds a height change half way, so it is not waited out. */
   inMotion?: boolean;
   /** Drives the page into the state and returns the selector of the element that defines it. */
@@ -248,7 +298,7 @@ async function pressTool(page: Page, id: string, tool: string) {
 }
 
 /** States that only open, close or read: they send nothing. */
-const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude"]);
+const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude", "project-lines", "ceiling-set", "no-ceiling", "over-ceiling-fresh", "over-ceiling-stale", "all-over", "role-off", "last-allowed"]);
 
 export const ROW_STATES: RowState[] = [
   { id: "rest", set: "core", engine: "codex", run: async () => `${rowOf("night-shift")} [data-account-default-mark]` },
@@ -301,6 +351,44 @@ export const ROW_STATES: RowState[] = [
     // Half way through the height change: the first row closing, the second opening.
     await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 90; } });
     return `${rowOf("team-seat")} [data-account-opening]`;
+  } },
+  /* The project's own lines in an open row: its role and its weekly ceiling (the shared select, 3 and 6 choices). */
+  { id: "project-lines", set: "core", engine: "codex", project: {}, run: async (page) => {
+    await openRow(page, "studio");
+    const counts = await page.evaluate((id) => [`[data-project-account-role="${id}"]`, `[data-project-account-ceiling="${id}"]`].map((selector) => document.querySelector(selector)?.querySelectorAll("option").length ?? 0), "studio");
+    if (counts[0] !== 3 || counts[1] !== 6) throw new Error(`project-lines: expected 3 role and 6 ceiling choices, saw ${counts.join(" and ")}`);
+    return `${rowOf("studio")} [data-project-account-lines]`;
+  } },
+  { id: "ceiling-set", set: "core", engine: "codex", project: { stored: { studio: 90 } }, run: async (page) => { await openRow(page, "studio"); return `${rowOf("studio")} [data-project-account-lines]`; } },
+  { id: "no-ceiling", set: "core", engine: "codex", project: { stored: { studio: 100 } }, run: async (page) => { await openRow(page, "studio"); return `${rowOf("studio")} [data-project-account-lines]`; } },
+  // The default ceiling reached by a fresh reading: the note on the row and the same words in the status popover.
+  { id: "over-ceiling-fresh", set: "core", engine: "codex", project: { over: [{ accountId: "night-shift", window: "weekly", usedPercent: 97, ceiling: 95, resetsInHours: 48 }] }, run: async (page) => {
+    await page.locator(`${rowOf("night-shift")} [data-account-status]`).click();
+    await settlePopover(page);
+    return `${rowOf("night-shift")} [data-account-note="ceiling"]`;
+  } },
+  // A reading from days ago at the ceiling: its «last known values» note and the ceiling note stand apart, both whole.
+  { id: "over-ceiling-stale", set: "edge", engine: "codex", project: { over: [{ accountId: "stale-read", window: "weekly", usedPercent: 96, ceiling: 95, resetsInHours: 40 }] }, run: async () => `${rowOf("stale-read")} [data-account-note="ceiling"]` },
+  // Every allowed account is over: the next row says the least used one was taken.
+  { id: "all-over", set: "core", engine: "codex", next: "studio", project: { ignored: true, over: ["night-shift", "studio", "reserve", "team-seat"].map((accountId) => ({ accountId, window: "weekly", usedPercent: 97, ceiling: 95, resetsInHours: 72 })) }, run: async (page) => {
+    await page.locator(`${rowOf("studio")} [data-account-status]`).click();
+    await settlePopover(page);
+    return `[data-account-status-popover="studio"]`;
+  } },
+  { id: "role-off", set: "core", engine: "codex", project: { allowed: ["night-shift", "studio", "team-seat"] }, run: async (page) => {
+    await openRow(page, "reserve");
+    if (!(await page.locator(`[data-project-account-ceiling="reserve"]`).isDisabled())) throw new Error("role-off: the ceiling stays editable on «Не брати»");
+    return `${rowOf("reserve")} [data-project-account-lines]`;
+  } },
+  { id: "last-allowed", set: "core", engine: "codex", project: { allowed: ["studio"] }, run: async (page) => {
+    await openRow(page, "studio");
+    return `${rowOf("studio")} [data-project-account-last]`;
+  } },
+  { id: "save-failed", set: "core", engine: "codex", project: {}, refuse: { save: true }, run: async (page) => {
+    await openRow(page, "studio");
+    await page.locator(`[data-project-account-ceiling="studio"]`).selectOption("90");
+    await page.locator(`${rowOf("studio")} [data-project-account-failed]`).waitFor();
+    return `${rowOf("studio")} [data-project-account-failed]`;
   } },
 ];
 
@@ -533,10 +621,10 @@ export async function captureAccountRowFrames(options: FrameOptions): Promise<{ 
   const only = options.only?.filter(Boolean) ?? [];
   const states = ROW_STATES.filter((state) => only.length === 0 || only.some((needle) => state.id.includes(needle)));
   for (const width of widths) for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const state of states) {
-    routes.control.reset(state.set, state.next ?? null);
+    routes.control.reset(state.set, state.next ?? null, state.project ?? null);
     Object.assign(routes.control.refuse, state.refuse ?? {});
     const key = `${surface}-${width}-${locale}-${theme}-${state.id}`;
-    const query = `scenario=account-row&surface=${surface}&engine=${state.engine}${state.next ? `&next=${state.next}` : ""}`;
+    const query = `scenario=account-row&surface=${surface}&engine=${state.engine}${state.next ? `&next=${state.next}` : ""}${state.project ? "&project=atlas" : ""}`;
     const { page, context, pageErrors } = await openFixture(browser, `${base}?${query}`, { width, height }, theme, locale, "no-preference", phone);
     try {
       await page.locator(phone ? "[data-mobile2-account]" : "[data-account-row]").first().waitFor({ timeout: 15_000 }).catch(async (error) => {

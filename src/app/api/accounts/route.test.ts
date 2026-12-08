@@ -725,6 +725,27 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
   expect(body.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(true);
 });
 
+test("accounts GET skips a stale account at the 95 percent default ceiling and reports why", async () => {
+  const active = createManagedClaudeAccount("Account A");
+  const spare = createManagedClaudeAccount("Account B");
+  authenticateClaude(active);
+  authenticateClaude(spare);
+  setActiveClaudeAccount(active.id);
+  const observedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  const nowS = Math.floor(Date.now() / 1000);
+  const reading = (accountId: string, used: number) => ({ engine: "claude" as const, accountId, authenticated: true, authCheckedAt: observedAt, observedAt,
+    bootId: "route-test", provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: used, resetsAt: nowS + 2 * 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS - 600 } });
+  agentRegistry().recordQuotaEvaluation({ engine: "claude", observations: [reading(active.id, 96), reading(spare.id, 50)], signature: null, bootId: "route-test", now: observedAt, minimumGapMs: 60_000 });
+
+  const body = await (await GET()).json() as { claude: { accounts: { id: string; nextChosen?: boolean; overCeiling?: { usedPercent: number; ceiling: number } }[] } };
+  const rows = body.claude.accounts;
+  expect(rows.find((row) => row.id === spare.id)?.nextChosen).toBe(true);
+  expect(rows.find((row) => row.id === active.id)?.nextChosen).toBe(false);
+  expect(rows.find((row) => row.id === active.id)?.overCeiling).toMatchObject({ usedPercent: 96, ceiling: 95 });
+  expect(rows.find((row) => row.id === spare.id)?.overCeiling).toBeUndefined();
+});
+
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {
   const copilot = createManagedCopilotAccount("Auth state unknown");
   const body = await (await GET()).json() as { copilot: { accounts: Array<{ id: string; authPresent: boolean }> } };

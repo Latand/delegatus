@@ -267,3 +267,47 @@ test.each(["off", "sqlite"] as const)("the %s view follows routing and quota cha
     registry.close();
   }
 });
+
+test("the project view reports the effective weekly ceiling of every allowed account, the default included", async () => {
+  const view = await read(ATLAS) as { engines: Record<string, { ceilings: Record<string, number>; overCeiling: unknown[]; ceilingsIgnored: boolean }> };
+  expect(view.engines.claude?.ceilings[MAIN]).toBe(95);
+  expect(view.engines.claude?.overCeiling).toEqual([]);
+  expect(view.engines.claude?.ceilingsIgnored).toBe(false);
+});
+
+test("set writes a ceiling, answers with the record read back, and null returns the account to the default", async () => {
+  const set = await mutate({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, ceiling: 80 });
+  expect(set.status).toBe(200);
+  expect(set.payload).toMatchObject({
+    ok: true,
+    bindings: [{ engine: "claude", accountId: MAIN, project: ATLAS, ceiling: 80 }],
+    project: { engines: { claude: { restricted: true, ceilings: { [MAIN]: 80 } } } },
+  });
+  expect(accountProjectBindings()).toMatchObject([{ accountId: MAIN, ceiling: 80 }]);
+  const cleared = await mutate({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, ceiling: null });
+  expect(cleared.payload).toMatchObject({ ok: true, project: { engines: { claude: { ceilings: { [MAIN]: 95 } } } } });
+  expect(accountProjectBindings()[0]).not.toHaveProperty("ceiling");
+});
+
+test("set refuses a ceiling out of range, an unknown role and the last account's «Не брати»", async () => {
+  for (const ceiling of [0, 101, 1.5, "95"]) {
+    const refused = await mutate({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, ceiling });
+    expect(refused.status).toBe(400);
+    expect(refused.payload).toMatchObject({ error: "INVALID_CEILING" });
+  }
+  expect((await mutate({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, role: "boss" })).payload).toMatchObject({ error: "INVALID_ROLE" });
+  const last = await mutate({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, role: "off" });
+  expect(last.status).toBe(409);
+  expect(last.payload).toMatchObject({ error: "LAST_ACCOUNT" });
+  expect(accountProjectBindings()).toEqual([]);
+});
+
+test("set is refused from another origin and changes nothing", async () => {
+  const response = await POST(new NextRequest("http://127.0.0.1/api/account-project-bindings", {
+    method: "POST",
+    headers: { "content-type": "application/json", host: "127.0.0.1:8898", origin: "https://elsewhere.example" },
+    body: JSON.stringify({ action: "set", engine: "claude", accountId: MAIN, project: ATLAS, ceiling: 50 }),
+  }));
+  expect(response.status).toBe(403);
+  expect(accountProjectBindings()).toEqual([]);
+});

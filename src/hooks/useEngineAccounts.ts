@@ -136,6 +136,15 @@ export type AccountResetCredits = { availableCount: number; expiresAt: number | 
 
 export type AccountAuthHealth = "authenticated" | "signed_out" | "unknown" | "error";
 
+/** One weekly window at or over its ceiling, as the account route reports it. */
+export interface AccountOverCeiling {
+  window: string;
+  usedPercent: number;
+  ceiling: number;
+  /** Unix seconds, or null when the reading names no reset. */
+  resetsAt: number | null;
+}
+
 export type AccountOption = {
   spendCredits?: boolean;
   spendCreditsError?: boolean;
@@ -149,6 +158,12 @@ export type AccountOption = {
   authPresent: boolean;
   /** The current reset-aware selector's unpinned choice for this panel context. */
   nextChosen?: boolean;
+  /** The latest reading puts this account over its weekly ceiling (the
+      default install-wide, the project's own inside a project panel). */
+  overCeiling?: AccountOverCeiling;
+  /** Every allowed account is over its ceiling, so this one, the least used,
+      is the next pick anyway. */
+  ceilingsIgnored?: boolean;
   authHealth?: AccountAuthHealth;
   /** Public subscription tier reported by the account read. */
   plan?: string | null;

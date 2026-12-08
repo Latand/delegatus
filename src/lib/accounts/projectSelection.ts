@@ -1,4 +1,5 @@
-import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSelection";
+import { accountQuotaVerdict, selectHeadlessAccount, selectLeastUsedAccount, type AccountCapacityRanking } from "./headlessSelection";
+import { ceilingBreach, effectiveCeiling, type CeilingBreach } from "./usageCeiling";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
@@ -112,7 +113,7 @@ import {
 export type ProjectAccountSelection =
   /** `accountId: null` means nothing constrained or preferred the choice, so the
       engine's own default account stands. */
-  | { kind: "available"; accountId: string | null }
+  | { kind: "available"; accountId: string | null; ceilingsIgnored?: true }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
   | { kind: "unavailable"; allowedAccountIds: string[] };
@@ -220,21 +221,51 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     : null;
   const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
+  const now = input.now ?? Date.now();
+  const paid = (id: string) => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now);
+  /* Weekly ceilings govern Claude and Codex only. */
+  const ceilinged = input.engine === "claude" || input.engine === "codex";
+  const ceilingOf = (id: string) => effectiveCeiling(input.bindings, input.project, input.engine, id);
+  /* Accounts over their ceiling leave the ordinary ranking. */
+  const observationOf = (id: string) => input.observations.find(item => item.accountId === id);
+  const over = new Set(!ceilinged ? [] : permitted
+    .filter(account => !unavailable.has(account.id)
+      && ceilingBreach(observationOf(account.id), ceilingOf(account.id), now, input.model))
+    .map(account => account.id));
+  if (requestedId && over.has(requestedId) && permitted.some(account => account.id !== requestedId
+    && !unavailable.has(account.id) && !over.has(account.id)
+    && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], account.id, now, input.model).capacity))) {
+    /* A recovery target over its ceiling gives way while another is under. */
+    return { kind: "unavailable", allowedAccountIds: allowed ?? permitted.map(account => account.id) };
+  }
   const selected = selectHeadlessAccount(
-    candidates,
+    candidates.filter(account => !over.has(account.id)),
     [...input.observations],
     preferred,
     [...(input.excludedIds ?? [])],
-    input.now,
+    now,
     input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    paid,
     input.ranking,
     requestedId ? undefined : fallbackIds,
+    ceilinged ? ceilingOf : undefined,
   );
   if (selected.kind === "available") return selected;
+  /* Every allowed account is over its ceiling or spent: ceilings are ignored
+     and the least used one takes the work, so a launch never waits on them. */
+  let outcome = selected;
+  if (over.size) {
+    const leastUsed = input.ranking ? null
+      : selectLeastUsedAccount(candidates, [...input.observations], preferred, [...(input.excludedIds ?? [])], now, input.model, paid);
+    if (leastUsed) return { kind: "available", accountId: leastUsed, ceilingsIgnored: true };
+    /* Nothing is left to take: the refusal is today's, read without ceilings. */
+    outcome = selectHeadlessAccount(candidates, [...input.observations], preferred, [...(input.excludedIds ?? [])], now, input.model, paid,
+      input.ranking, requestedId ? undefined : fallbackIds);
+    if (outcome.kind === "available") return input.ranking ? outcome : { ...outcome, ceilingsIgnored: true };
+  }
   const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
-  return selected.kind === "exhausted"
-    ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted }
+  return outcome.kind === "exhausted"
+    ? { kind: "exhausted", resetsAt: outcome.resetsAt, allowedAccountIds: consulted }
     : { kind: "unavailable", allowedAccountIds: consulted };
 }
 
@@ -283,6 +314,15 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
   if (!allowed.includes(targetId)) {
     return { kind: "not_allowed", accountId: targetId, allowedAccountIds: allowed };
   }
+  /* A target over its weekly ceiling parks only while another allowed account
+     is under its own; when all are over, the move goes ahead as capacity says. */
+  const now = input.now ?? Date.now();
+  const ceilingOf = (id: string) => effectiveCeiling(input.bindings, input.project, input.engine, id);
+  const overCeiling = (id: string) => ceilingBreach(input.observations.find(item => item.accountId === id), ceilingOf(id), now, input.model);
+  if (overCeiling(targetId) && allowed.some(id => id !== targetId && !overCeiling(id)
+    && ["available", "unknown"].includes(accountQuotaVerdict([...input.observations], id, now, input.model).capacity))) {
+    return { kind: "unavailable", allowedAccountIds: allowed };
+  }
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
     const primary = selectProjectAccount({ ...input,
@@ -326,4 +366,36 @@ export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "tar
   if (allowedAccountIdsForProject(input.project, input.engine, input.bindings) === null) return false;
   return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
     requestedId: input.accountId, requireCapacity: true }).kind === "available";
+}
+
+/** One account over its weekly ceiling, as the views show it. */
+export interface OverCeilingAccount extends CeilingBreach { accountId: string }
+
+/**
+ * The ceiling facts of one project and engine for the panel and the MCP
+ * answers: each permitted account's effective ceiling, the ones over it on
+ * their latest reading, and whether the pick ignores ceilings because all are.
+ */
+export function projectCeilingView(input: {
+  project: string | null;
+  engine: BindingEngine;
+  accounts: readonly { id: string; authPresent: boolean }[];
+  observations: readonly DurableQuotaObservation[];
+  bindings: readonly AccountProjectBinding[];
+  model?: string | null;
+  now?: number;
+  ceilingsIgnored: boolean;
+}): { ceilings: Record<string, number>; overCeiling: OverCeilingAccount[]; ceilingsIgnored: boolean } {
+  const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
+  const now = input.now ?? Date.now();
+  const permitted = allowed === null ? [...input.accounts] : input.accounts.filter(account => allowed.includes(account.id));
+  const ceilings: Record<string, number> = {};
+  const overCeiling: OverCeilingAccount[] = [];
+  for (const account of permitted) {
+    const ceiling = effectiveCeiling(input.bindings, input.project, input.engine, account.id);
+    ceilings[account.id] = ceiling;
+    const breach = ceilingBreach(input.observations.find(item => item.accountId === account.id), ceiling, now, input.model);
+    if (breach) overCeiling.push({ accountId: account.id, ...breach });
+  }
+  return { ceilings, overCeiling, ceilingsIgnored: input.ceilingsIgnored };
 }
