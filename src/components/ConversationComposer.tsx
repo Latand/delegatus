@@ -38,6 +38,7 @@ import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
+import { MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/contracts";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import { NativeQueuePanel } from "@/components/NativeQueuePanel";
 import {
@@ -5438,6 +5439,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         conversationId: structuredSession.session.conversationId,
         text: [taskReferencePrelude(reference.tasks), requestedText].filter(Boolean).join("\n"),
         idempotencyKey: clientMessageId,
+        ...(structuredSession.session.turn === "running" && structuredSession.session.activeTurnId
+          ? { turnId: structuredSession.session.activeTurnId } : {}),
         ...(requestedFiles.length
           ? { files: requestedFiles.map(composerFilePayload) }
           : {}),
@@ -5478,18 +5481,24 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       } else if (answerLost) {
         updateOutbox(owner, clientMessageId, { deliveryUncertain: true });
       }
-      const restoreDraft = !answer.ok && !operationExists && !answerLost;
-      if (answer.receipt?.kind === "inject" && receiptHasAbsorbingOutcome(answer.receipt)) releaseInjectionFence(owner, clientMessageId, true);
-      else if (restoreDraft) releaseInjectionFence(owner, clientMessageId, false);
+      const rejectedContext = answer.receipt?.kind === "inject" && answer.receipt.status === "rejected"
+        && answer.receipt.idempotencyKey === clientMessageId
+        && answer.receipt.conversationId === structuredSession.session.conversationId
+        && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn");
+      const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
+      const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
+      const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");
+      if (restoreDraft) releaseInjectionFence(owner, clientMessageId, false);
+      else if (answer.receipt?.kind === "inject" && receiptHasAbsorbingOutcome(answer.receipt)) releaseInjectionFence(owner, clientMessageId, true);
       if (restoreDraft) {
         const laterWords = payloadOwner.current === owner ? textRef.current.trim() : sessionStorage.getItem(draftKey(owner))?.trim();
         const laterChips = chipProject ? readTaskChips(chipProject) : [];
         if (chips.length && (laterWords || laterChips.length)) {
-          updateOutbox(owner, clientMessageId, { state: "failed", error: answer.error ?? t("inject.refused"), settledAt: nowMs() });
-          if (payloadOwner.current === owner) setStatus({ kind: "err", text: answer.error ?? t("inject.refused") });
+          updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
+          if (payloadOwner.current === owner) setStatus({ kind: "err", text: refusal });
           return;
         }
-        updateOutbox(owner, clientMessageId, { state: "failed", error: answer.error ?? t("inject.refused"), settledAt: nowMs() });
+        updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
         if (!editFailedContext(owner, clientMessageId, snapshotText)) return;
       }
       /* The composer may show another conversation by now, or none. The answer
@@ -5509,7 +5518,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         setStatus({ kind: "ok", text: t("inject.submitted") });
         return;
       }
-      if (operationExists) {
+      if (operationExists && !restoreDraft) {
         /* A named operation that failed settles on its row, with Edit there. */
         setStatus(null);
         return;
@@ -5517,7 +5526,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       /* A REFUSAL GIVES THE DRAFT BACK — and never over something the operator
          has typed since. The documents never left, so there is nothing to
          restore for them. */
-      setStatus({ kind: "err", text: answer.error ?? t("inject.refused") });
+      setStatus({ kind: "err", text: refusal });
 
     })();
   };

@@ -79,6 +79,46 @@ test("an injection is admitted against an idle thread", () => {
   journal.close();
 });
 
+test("a model change claim and live context admission arbitrate in the same journal", () => {
+  const journal = journalWithSession("model-change", { turn: "running", inject: true });
+  try {
+    const change = {
+      kind: "reconfigure" as const, conversationId: "conv-one",
+      operationId: "fixture-model-change", idempotencyKey: "fixture-model-change",
+      model: "fixture-model", effort: "high", fast: false,
+    };
+    journal.executeOperation(change);
+    const first = journal.executeOperation(injectCommand({ operationId: "fixture-context-first" }));
+    expect(first.receipt.status).toBe("queued");
+    expect(journal.effectBatch(100, ["runtime.inject"])[0]?.payload.turnId).toBe("turn-live");
+    // The change may have listed its effects before the inject was admitted.
+    expect(() => journal.transitionOperation(change.operationId, "applying")).toThrow("waiting for current-turn context delivery");
+    journal.transitionOperation(first.operationId, "delivering");
+    expect(() => journal.transitionOperation(change.operationId, "applying")).toThrow("waiting for current-turn context delivery");
+    journal.transitionOperation(first.operationId, "delivered");
+    journal.transitionOperation(change.operationId, "applying");
+    const late = injectCommand({ operationId: "fixture-context-late", idempotencyKey: "key-late" });
+    const refused = journal.executeOperation(late);
+    expect(refused.receipt).toMatchObject({ status: "rejected", reason: "model-change-context-unavailable" });
+    expect(journal.effectBatch(100, ["runtime.inject"])).toEqual([]);
+    journal.transitionOperation(change.operationId, "applied");
+    expect(journal.executeOperation(late)).toMatchObject({ replayed: true, receipt: refused.receipt });
+  } finally { journal.close(); }
+});
+
+test("an idle context injection is refused while a model change is queued", () => {
+  const journal = journalWithSession("idle-model-change", { turn: "idle", inject: true });
+  try {
+    journal.executeOperation({
+      kind: "reconfigure", conversationId: "conv-one", operationId: "fixture-model-change",
+      idempotencyKey: "fixture-model-change", model: "fixture-model", effort: "high", fast: false,
+    });
+    expect(journal.executeOperation(injectCommand({ operationId: "fixture-idle-context" })).receipt)
+      .toMatchObject({ status: "rejected", reason: "model-change-context-unavailable" });
+    expect(journal.effectBatch(100, ["runtime.inject"])).toEqual([]);
+  } finally { journal.close(); }
+});
+
 test("a host that has not advertised the capability is refused at admission", () => {
   const journal = journalWithSession("uncapable", { turn: "idle", inject: false });
   const admitted = journal.executeOperation(injectCommand() as never);

@@ -21,6 +21,7 @@ import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
+import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -1833,7 +1834,7 @@ export class StructuredDeliveryQueue {
       (latest, effect) => !latest || effect.eventSeq > latest.eventSeq ? effect : latest, null);
     const switchDeferred = latestSwitch
       && this.reconfigureRetries.get(latestSwitch.operationId)?.ready() === false;
-    if (switchDeferred) {
+    if (switchDeferred && latestSwitch?.accountId) {
       this.retrySoon();
       waitAll("switching-accounts", "retry");
       effects = effects.filter(isControlEffect);
@@ -1913,7 +1914,10 @@ export class StructuredDeliveryQueue {
         continue;
       }
       durableStatuses.set(effect.operationId, durable.value);
-      openEffects.push(effect);
+      // Effects persisted before the turn was stamped into their payload
+      // still have their original live-turn binding on the admission receipt.
+      openEffects.push(effect.kind === "inject" && effect.turnId === undefined && typeof durable.value?.turnId === "string"
+        ? { ...effect, turnId: durable.value.turnId } : effect);
     }
     // An unreadable native receipt retains the message/switch barrier, while
     // interrupt/answer/kill can still use their independently readable receipts.
@@ -1924,6 +1928,18 @@ export class StructuredDeliveryQueue {
       (current, effect) => !current || effect.eventSeq > current.eventSeq ? effect : current,
       null,
     );
+    // Controls keep their precedence. Only a queued model change yields to
+    // live context: ordinary sends still wait for the chosen profile, and an
+    // applying switch already owns the writer handoff.
+    const liveContextBeforeSwitch = currentReconfigure && !currentReconfigure.accountId
+      && durableStatuses.get(currentReconfigure.operationId)?.status !== "applying"
+      ? effects.filter(effect => effect.kind === "inject" && typeof effect.turnId === "string") : [];
+    if (liveContextBeforeSwitch.length) {
+      const contextIds = new Set(liveContextBeforeSwitch.map(effect => effect.operationId));
+      const priority = (effect: DeliveryEffect) =>
+        isControlEffect(effect) ? 0 : contextIds.has(effect.operationId) ? 1 : 2;
+      effects.sort((left, right) => priority(left) - priority(right));
+    }
     /* A pick after a terminal provider turn applies now (#1983). Other idle
        picks retain the next-engagement behavior from #1846. */
     const engaged = effects.some(isEngagement)
@@ -2166,6 +2182,12 @@ export class StructuredDeliveryQueue {
         }
         if (effect.accountId && !engaged && !this.port.reconfigureCancelled?.(effect)
           && durableStatuses.get(effect.operationId)?.status !== "applying") continue;
+        if (!this.port.reconfigureCancelled?.(effect)
+          && liveContextBeforeSwitch.some(inject => this.activeInjections.has(inject.operationId))) {
+          this.scheduleControlSettlementCheck(durableStatuses.get(effect.operationId) ?? null);
+          blockRest("conversation-busy", "event", MODEL_CHANGE_AWAITS_CONTEXT);
+          return true;
+        }
         /* Every later message of this conversation waits behind the switch, so
            a send already claimed on the predecessor that was never dispatched
            can only go out after it. The switch carries those to the successor
@@ -2345,7 +2367,8 @@ export class StructuredDeliveryQueue {
           () => this.port.confirmedDelivery!(effect.operationId), this.timing.reconcileReadMs,
           "host delivery evidence is unavailable") : null;
         if (arrived?.readable && arrived.value) {
-          await this.transitionUnlessSettled(effect.operationId, "delivered", confirmationDetails(arrived.value), { confirmedDelivery: true });
+          await this.transitionUnlessSettled(effect.operationId, "delivered", confirmationDetails(arrived.value),
+            effect.kind === "inject" ? { fromStatuses: ["delivering"] } : { confirmedDelivery: true });
         } else {
           const echo = await readEvidence(() => this.port.progress?.get(effect.operationId) ?? null,
             "delivery timing evidence is unavailable");
@@ -2465,11 +2488,6 @@ export class StructuredDeliveryQueue {
           if (heldForUpdate() || this.port.handoffHeld?.()) throw new StructuredDispatchDeferredError("automatic-update-handoff");
           if (effect.roleMemoryRevision && roleMemoryRevisionToken() !== effect.roleMemoryRevision)
             throw new StructuredSendRefusedError(ROLE_MEMORY_CHANGED_MESSAGE);
-          let current: RuntimeInjectionBinding | null | undefined;
-          try { current = this.port.injectionBinding?.(effect.conversationId); }
-          catch { throw new StructuredDispatchDeferredError("context injection ownership is unavailable"); }
-          if (!current || current.threadId !== binding.value!.threadId || current.accountId !== binding.value!.accountId
-            || current.writerClaim !== binding.value!.writerClaim) throw new StructuredDispatchDeferredError("context injection ownership changed");
         })) return true;
         continue;
       }
@@ -3538,6 +3556,14 @@ export class StructuredDeliveryQueue {
     this.noteWait(effect, "dispatching", { lane, attempted: true, wake: "event" });
     const authorize = () => {
       assertOwner();
+      if (lane?.released || this.port.handoffHeld?.()) throw new StructuredDispatchDeferredError("context injection dispatch is paused");
+      let owner: RuntimeInjectionBinding | null | undefined;
+      try { owner = this.port.injectionBinding?.(effect.conversationId); }
+      catch { throw new StructuredDispatchDeferredError("context injection ownership is unavailable"); }
+      if (!owner) throw new StructuredDispatchDeferredError("context injection ownership is unavailable");
+      if (owner.threadId !== binding.threadId || owner.accountId !== binding.accountId || owner.writerClaim !== binding.writerClaim) {
+        throw new StructuredInjectError("stale-generation", "refused");
+      }
       const current = host.agentControlState?.();
       if (current && !sameHostControlRoute(health, current)) {
         const reason = current.status === "attention" && current.turnId === health.turnId
@@ -3716,6 +3742,7 @@ export class StructuredDeliveryQueue {
       return await this.transitionUnlessSettled(effect.operationId, status, details, undefined, canContinue);
     } catch (error) {
       if (!canContinue()) return false;
+      if (status === "applying" && failureReason(error) === MODEL_CHANGE_AWAITS_CONTEXT) throw error;
       const retry = this.reconfigureRetries.get(retryOwner.operationId) ?? new RetryBackoff();
       retry.fail();
       this.reconfigureRetries.set(retryOwner.operationId, retry);
@@ -3749,7 +3776,13 @@ export class StructuredDeliveryQueue {
       const health = state.value;
       if (health.status === "active" || health.status === "attention" || health.turnId) return true;
     }
-    if (!await this.transitionReconfigure(effect, "applying")) return false;
+    try {
+      if (!await this.transitionReconfigure(effect, "applying")) return false;
+    } catch (error) {
+      if (failureReason(error) !== MODEL_CHANGE_AWAITS_CONTEXT) throw error;
+      this.retrySoon();
+      return true;
+    }
     let outcome: Awaited<ReturnType<typeof this.reconfigure>>;
     try {
       outcome = await withLiveReconfigureHost(host, () => this.reconfigure(effect, {

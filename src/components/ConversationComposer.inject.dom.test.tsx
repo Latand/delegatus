@@ -532,6 +532,33 @@ test("a refusal gives the draft back instead of reporting success", async () => 
   root.unmount();
 });
 
+test("an admission refused during a model change explains the refusal and restores the context draft", async () => {
+  turn = "running";
+  holdInjection = true;
+  const { host, root } = await mount();
+  try {
+    await type(host, "retain this synthetic context");
+    await stageFile(host, "fixture-notes.md", "synthetic document");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    expect(injections).toHaveLength(1);
+    expect(injections[0]?.turnId).toBe("turn-live");
+    const reason = "model-change-context-unavailable";
+    injectAnswer = { ok: false, status: 409, error: reason, operationId: "fixture-refused-context", receipt: {
+      operationId: "fixture-refused-context", conversationId: CARD, idempotencyKey: injections[0]!.idempotencyKey,
+      kind: "inject", status: "rejected", reason, revision: 1, at: "2026-01-01T10:00:00.000Z",
+    } };
+    await settle(() => releaseInjection?.());
+
+    expect(textarea(host).value).toBe("retain this synthetic context");
+    expect(host.textContent).toContain("The model is changing");
+    expect(host.textContent).toContain("fixture-notes.md");
+    expect(readOutbox(CARD).filter(entry => entry.intent === "context")).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(queueWrites).toEqual([]);
+  } finally { root.unmount(); }
+});
+
 test("every send-menu action stays reachable: the menu scrolls instead of overflowing", async () => {
   turn = "running";
   const { host, root } = await mount();

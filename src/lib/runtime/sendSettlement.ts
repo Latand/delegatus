@@ -636,7 +636,9 @@ function recipientObservation(file: RegistryFile): string {
     Object.keys(file.conversations).sort().map(id => {
       const conversation = file.conversations[id]!;
       const generation = conversation.generations.at(-1);
-      return [id, conversation.engine, generation?.id, generation?.path];
+      return [id, conversation.engine, generation?.id, generation?.path,
+        conversation.reconfigure?.operationId, conversation.reconfigure?.status,
+        conversation.migration?.operationId, conversation.migration?.phase];
     }),
     Object.keys(file.entries).sort().map(key => {
       const entry = file.entries[key]!;
@@ -715,7 +717,7 @@ async function recipientStillWorking(
   const currentEntry = current.entries[key];
   const currentConversation = registry.conversation(subject.conversationId);
   if (sendReceiptFor(current, subject.operationId)?.state !== "in-flight") return false;
-  if (recipientProvenDead(registry, current, subject.conversationId)) return false;
+  if (recipientProvenDead(current, subject.conversationId)) return false;
   // A hand-over during the read is no proof that the successor is idle.
   // Leave the same operation pending for a fresh observation of its owner.
   if (currentConversation?.generations.at(-1)?.id !== generation.id
@@ -810,14 +812,16 @@ function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPo
   return Math.min(acceptedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
 }
 
-/** A terminal host row or an exact process identity proven dead. Missing
- * publication alone is insufficient: startup and account switches publish later. */
-function recipientProvenDead(registry: AgentRegistry, file: RegistryFile, conversationId: ViewerConversationId): boolean {
-  const conversation = registry.conversation(conversationId);
+/** The current conversation can still owe a writer after its old process exits. */
+function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversationId): boolean {
+  const conversation = file.conversations[resolveConversationAlias(file, conversationId)];
   const generation = conversation?.generations.at(-1);
   if (!conversation || !generation) return false;
+  const migration = conversation.migration?.phase;
+  if (conversation.reconfigure?.status === "applying"
+    || migration === "preparing" || migration === "successor-starting" || migration === "verifying") return false;
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
-  if (!entry) return false;
+  if (!entry || entry.status === "starting" || entry.status === "handoff") return false;
   const process = entry.structuredHost?.process;
   return process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
 }
@@ -832,7 +836,7 @@ function pastSettlementDeadline(
   ports: SendSettlementPorts,
 ): boolean {
   if (!subject.settleable) return false;
-  if (recipientProvenDead(registry, file, subject.conversationId)) return true;
+  if (recipientProvenDead(file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
@@ -866,7 +870,7 @@ function settlementDeadline(
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;
-  const dead = recipientProvenDead(registry, file, subject.conversationId);
+  const dead = recipientProvenDead(file, subject.conversationId);
   if (subject.failedSwitch) {
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
@@ -1351,7 +1355,7 @@ async function settleSendReceipt(
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
     const currentSubject = settlementSubject(current, operationId, ports);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
-    if (!forced && currentSubject && !recipientProvenDead(registry, current, subject.conversationId)
+    if (!forced && currentSubject && !recipientProvenDead(current, subject.conversationId)
       && (currentSubject.failedSwitch !== subject.failedSwitch
         || (observedRecipient && (recipientObservation(current) !== observedRecipient.publication
           || recipientTranscriptVersion(current, subject.conversationId) !== observedRecipient.transcriptVersion

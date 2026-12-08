@@ -95,6 +95,8 @@ export const RUNTIME_RECEIPT_STATUSES = [
 export type RuntimeReceiptStatus = (typeof RUNTIME_RECEIPT_STATUSES)[number];
 /** Absorbing terminal reason written when the operator discards a send. */
 export const RUNTIME_DELIVERY_DISCARDED_REASON = "delivery-discarded";
+export const MODEL_CHANGE_CONTEXT_UNAVAILABLE = "model-change-context-unavailable";
+export const MODEL_CHANGE_AWAITS_CONTEXT = "model change is waiting for current-turn context delivery";
 /**
  * The longest idempotency key the runtime journal will admit (#1771).
  *

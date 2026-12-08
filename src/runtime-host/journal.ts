@@ -29,6 +29,8 @@ import {
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
   type ViewerDeploymentList, type ViewerDeploymentListOptions,
   RUNTIME_DELIVERY_DISCARDED_REASON,
+  MODEL_CHANGE_AWAITS_CONTEXT,
+  MODEL_CHANGE_CONTEXT_UNAVAILABLE,
   assertRuntimeEvent,
   normalizeRuntimeEventInput,
   parseRuntimeScope,
@@ -923,7 +925,10 @@ export class RuntimeJournal {
             ...command,
             operationId,
             ...(command.kind === "interrupt" ? { controlBinding, turnId: receipt.turnId } : {}),
-            ...(command.kind === "inject" ? { binding: this.injectionBindingAtAdmission(command.conversationId) } : {}),
+            ...(command.kind === "inject" ? {
+              binding: this.injectionBindingAtAdmission(command.conversationId),
+              ...(typeof receipt.turnId === "string" ? { turnId: receipt.turnId } : {}),
+            } : {}),
             ...(this.structuredHosts
               && (command.kind === "send" || command.kind === "steer")
               && typeof receipt.turnId === "string"
@@ -1327,6 +1332,14 @@ export class RuntimeJournal {
           const unclaimed = previous.status === "pending" || previous.status === "queued";
           details = { ...details, reason: unclaimed ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
+      }
+      // A queue listing can miss an inject admitted while it was checking
+      // host health. Claim the switch in the same transaction as admission
+      // and leave the old writer in place until that delivery has settled.
+      if (status === "applying" && command.kind === "reconfigure" && !command.accountId
+        && this.entity<RuntimeSession>("session", command.conversationId)?.sessionKey.engine === "codex"
+        && this.currentTurnInjectionPending(command.conversationId)) {
+        throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
@@ -3022,6 +3035,12 @@ export class RuntimeJournal {
       } else if (command.turnId !== undefined && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
+      } else if (session.sessionKey.engine === "codex"
+        && (this.modelChangeApplying(command.conversationId)
+          || (session.pendingReconfigure && !session.pendingReconfigure.accountId
+            && (control?.turn !== "running" || !control.turnId || control.attentionPending)))) {
+        status = "rejected";
+        reason = MODEL_CHANGE_CONTEXT_UNAVAILABLE;
       } else {
         status = "queued";
         turnId = control?.turnId ?? null;
@@ -3173,6 +3192,31 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", conversationId);
     if (!session?.writerClaim) return null;
     return { threadId: session.sessionKey.sessionId, accountId: session.accountId, writerClaim: session.writerClaim };
+  }
+
+  private currentTurnInjectionPending(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations
+      JOIN outbox ON outbox.id = 'effect:' || operations.operation_id
+      WHERE operations.conversation_id = ? AND outbox.kind = 'runtime.inject' AND outbox.state = 'pending'
+        AND json_type(operations.receipt_json, '$.turnId') = 'text'
+        AND json_extract(operations.receipt_json, '$.status') IN ('pending', 'queued', 'delivering')
+      LIMIT 1
+    `).get(conversationId);
+  }
+
+  // The session projects the newest choice. A superseded claim can still be
+  // applying while that newer choice is queued.
+  private modelChangeApplying(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND json_extract(request_json, '$.kind') = 'reconfigure'
+        AND json_extract(request_json, '$.accountId') IS NULL
+        AND (json_extract(receipt_json, '$.status') = 'applying'
+          OR (json_extract(receipt_json, '$.status') = 'queued'
+            AND json_extract(receipt_json, '$.reason') = 'switch-writer-busy'))
+      LIMIT 1
+    `).get(conversationId);
   }
 
   private retirementInProgress(conversationId: string): string | null {

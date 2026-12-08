@@ -59,6 +59,8 @@ type EngineHost = import("./engineHost").EngineHost;
 type HostState = import("./engineHost").HostState;
 type QueueEntry = import("./engineHost").QueueEntry;
 type DeliveryReceipt = import("./engineHost").DeliveryReceipt;
+type RuntimeInjectRequest = import("./engineHost").RuntimeInjectRequest;
+type InjectCapableHost = import("./engineHost").InjectCapableHost;
 type ViewerConversationId = `conversation_${string}`;
 
 afterAll(() => {
@@ -140,7 +142,7 @@ interface Fixture {
   close(): void;
 }
 
-function fixture(name: string, options: { now?: () => number; engine?: "codex" | "claude"; sqlite?: boolean } = {}): Fixture {
+function fixture(name: string, options: { now?: () => number; journalNow?: () => number; engine?: "codex" | "claude"; sqlite?: boolean } = {}): Fixture {
   const directory = fs.mkdtempSync(path.join(isolated, `${name}-`));
   const registry = new AgentRegistry(
     path.join(directory, "agent-registry.json"),
@@ -153,7 +155,7 @@ function fixture(name: string, options: { now?: () => number; engine?: "codex" |
       ...(options.sqlite ? { sqliteMode: "sqlite" as const, sqliteFilename: path.join(directory, "agent-registry.sqlite") } : {}),
     },
   );
-  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true, now: options.journalNow });
   const transcriptPath = path.join(directory, `${name}.jsonl`);
   const launchProfile = emptyLaunchProfile({ cwd: directory });
   registry.reconcileConversations([{
@@ -217,6 +219,168 @@ function fixture(name: string, options: { now?: () => number; engine?: "codex" |
     close: () => journal.close(),
   };
 }
+
+function publishInjectionWriter(active: Fixture, writerClaim: string, activeTurnId: string | null) {
+  active.journal.append({
+    scope: { type: "session", id: active.conversationId },
+    kind: "session-status",
+    payload: {
+      conversationId: active.conversationId,
+      sessionKey: { engine: "codex", sessionId: active.generationId },
+      hostKind: "codex-app-server",
+      host: "hosted",
+      turn: activeTurnId ? "running" : "idle",
+      activeTurnId,
+      writerClaim,
+      accountId: "settlement-fixture-account",
+      provenance: "structured",
+      capabilities: { inject: true, steer: true, structuredAttention: true },
+    },
+  });
+}
+
+function acceptContext(active: Fixture, operationId: string) {
+  const content = structuredContent(`Synthetic context for ${operationId}`, []);
+  const reservation = active.registry.holdDelivery(active.conversationId, content.content.text, operationId, "text", [], null,
+    { operationId, kind: "inject" });
+  expect(active.registry.beginDeliveryAttempt(reservation.id, active.generationId)).not.toBeNull();
+  return active.journal.executeOperation({
+    kind: "inject", operationId, conversationId: active.conversationId, idempotencyKey: operationId,
+    text: content.content.text, contentDigest: content.contentDigest,
+  });
+}
+
+function queueModelChange(active: Fixture) {
+  return active.journal.executeOperation({
+    kind: "reconfigure", operationId: "model-change", idempotencyKey: "model-change",
+    conversationId: active.conversationId, model: "fixture-model", effort: "high", fast: false,
+  });
+}
+
+test("two live context injects reach the original writer before a queued model change replaces it", async () => {
+  let now = Date.parse("2026-01-01T10:00:00Z");
+  const clock = () => now;
+  const active = fixture("model-change-inject-order", { now: clock, journalNow: clock });
+  let turnId: string | null = "running-turn";
+  let writer = "writer:1";
+  let running = true;
+  const observation = Promise.withResolvers<boolean>();
+  const contextSettled = Promise.withResolvers<void>();
+  const dispatched: RuntimeInjectRequest[] = [];
+  const events: string[] = [];
+  const host = {
+    ...recordingHost(active.generationId).host,
+    health: async (): Promise<HostState> => ({
+      ...idleState(active.generationId), status: turnId ? "active" : "idle",
+      activeTurnRef: turnId, activeFlags: ["native-inject"],
+    }),
+    inject: async (request: RuntimeInjectRequest) => {
+      dispatched.push(request);
+      events.push(`ack:${writer}:${request.operationId}`);
+      return { placement: "pending-input" as const, turnId,
+        observe: async () => request.operationId === "context-second" ? observation.promise : true };
+    },
+  } satisfies InjectCapableHost;
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, cursor) => active.journal.effectBatch(100, kinds, cursor),
+    status: async (id) => active.journal.operationResult(id)?.receipt ?? null,
+    transition: async (id, status, details, options) => {
+      active.journal.transitionOperation(id, status, details, options);
+      if (id === "context-second" && status === "delivered") contextSettled.resolve();
+    },
+    injectionBinding: () => ({ threadId: active.generationId, accountId: "settlement-fixture-account", writerClaim: writer }),
+  }, () => running ? host : null, undefined, undefined, undefined, async () => {
+    events.push("writer:1-exited");
+    running = false;
+    now += 8_000;
+    await settleDueSends({ registry: active.registry, client: active.client, now: () => now });
+    writer = "writer:2";
+    publishInjectionWriter(active, writer, null);
+    running = true;
+    events.push("writer:2-published");
+    return "applied";
+  }, undefined, undefined, { now: () => now });
+  try {
+    publishInjectionWriter(active, writer, turnId);
+    expect(queueModelChange(active).receipt.status).toBe("queued");
+    await queue.drain();
+    expect(events).toEqual([]);
+    for (const id of ["context-first", "context-second"]) {
+      now += 15_000;
+      expect(acceptContext(active, id).receipt).toMatchObject({ status: "queued", turnId });
+    }
+    await queue.drain();
+    expect(dispatched.map(request => [request.operationId, request.expectedTurnId])).toEqual([
+      ["context-first", "running-turn"], ["context-second", "running-turn"],
+    ]);
+    expect(events).toEqual(["ack:writer:1:context-first", "ack:writer:1:context-second"]);
+    turnId = null;
+    publishInjectionWriter(active, writer, turnId);
+    await queue.drain();
+    expect(active.journal.operationResult("model-change")?.receipt.status).toBe("queued");
+    expect(active.journal.operationResult("context-second")?.receipt.status).toBe("delivering");
+    observation.resolve(true);
+    await contextSettled.promise;
+    await queue.drain();
+    expect(active.journal.operationResult("model-change")?.receipt.status).toBe("applied");
+    expect(events).toEqual([
+      "ack:writer:1:context-first", "ack:writer:1:context-second", "writer:1-exited", "writer:2-published",
+    ]);
+    for (const id of ["context-first", "context-second"]) {
+      expect(active.journal.operationResult(id)?.receipt).toMatchObject({ status: "delivered", turnId: "running-turn" });
+    }
+  } finally {
+    observation.resolve(false);
+    queue.retire();
+    active.close();
+  }
+});
+
+test("settlement preserves pristine context during the gap between writer exit and replacement publication", async () => {
+  let now = Date.parse("2026-01-01T10:00:00Z");
+  const clock = () => now;
+  const active = fixture("model-change-writer-gap", { now: clock, journalNow: clock });
+  try {
+    publishInjectionWriter(active, "writer:1", "running-turn");
+    queueModelChange(active);
+    const ids = ["context-first", "context-second"];
+    for (const id of ids) expect(acceptContext(active, id).receipt.status).toBe("queued");
+    publishInjectionWriter(active, "writer:1", null);
+    // Emulate a switch already claimed by the old controller when the Viewer
+    // starts, with both original admissions still in the journal.
+    expect(active.registry.claimConversationReconfigure(active.conversationId, {
+      operationId: "model-change", revision: 1,
+      profile: { model: "fixture-model", effort: "high", fast: false, serviceTier: null },
+    }).kind).toBe("claimed");
+    const entry = active.registry.readOnlySnapshot().entries[`codex:${active.generationId}`]!;
+    active.registry.upsert({ ...entry, status: "dead", structuredHost: null });
+    now += 60_000;
+    const ports = { registry: active.registry, client: active.client, now: () => now };
+    expect(await settleDueSends(ports)).toMatchObject({ examined: 2, settled: [] });
+    for (const id of ids) {
+      expect(await resolveSendReceipt(id, ports)).toMatchObject({ state: "in-flight" });
+      expect(active.journal.operationResult(id)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    }
+    publishInjectionWriter(active, "writer:2", null);
+    active.registry.upsert({ ...entry, status: "idle", claimEpoch: 2 });
+    active.registry.settleConversationReconfigure(active.conversationId, "model-change", 1, "applied", null);
+    const replacement = recordingHost(active.generationId);
+    const queue = new StructuredDeliveryQueue({
+      effects: async (kinds, cursor) => active.journal.effectBatch(100, kinds, cursor),
+      status: async (id) => active.journal.operationResult(id)?.receipt ?? null,
+      transition: async (id, status, details, options) => { active.journal.transitionOperation(id, status, details, options); },
+      injectionBinding: () => ({ threadId: active.generationId, accountId: "settlement-fixture-account", writerClaim: "writer:2" }),
+      reconfigureCancelled: () => true,
+    }, () => replacement.host, undefined, undefined, undefined, undefined, undefined, undefined, { now: () => now });
+    try {
+      await queue.drain();
+      expect(replacement.received).toEqual([]);
+      for (const id of ids) {
+        expect(active.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "stale-generation" });
+      }
+    } finally { queue.retire(); }
+  } finally { active.close(); }
+});
 
 /**
  * Admits one send exactly the way the structured send path does: a durable

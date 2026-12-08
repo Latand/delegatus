@@ -81,6 +81,8 @@ function probeHost(options: {
 
 function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}, authorizeDispatch?: StructuredDeliveryQueuePort["authorizeDispatch"]) {
   const transitions: Transition[] = [];
+  let writerClaim = "owner:1";
+  let afterClaim: (() => void) | undefined;
   const text = typeof payload.text === "string" ? payload.text : "extra context";
   const queue = new StructuredDeliveryQueue({
     authorizeDispatch,
@@ -100,12 +102,16 @@ function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}, au
     }],
     status: async () => ({ status: "queued", revision: 1 }),
     hostClaim: async () => "owner:1",
-    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim: "owner:1" }),
+    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim }),
     transition: async (operationId, status, details) => {
       transitions.push({ operationId, status, ...details });
+      if (status === "delivering") afterClaim?.();
     },
   }, () => probe.host);
-  return { queue, transitions };
+  return {
+    queue, transitions,
+    replaceWriterAfterClaim: () => { afterClaim = () => { writerClaim = "owner:2"; }; },
+  };
 }
 
 test("an injection reaches the host and never interrupts, steers or starts a turn", async () => {
@@ -340,6 +346,16 @@ test("the admitted binding is also compared with the actual host thread", async 
   await queue.drain();
   expect(probe.injections).toEqual([]);
   expect(transitions).toEqual([{ operationId: "inject-one", status: "failed", reason: "stale-generation" }]);
+});
+
+test("a writer replacement during the delivery claim refuses the bound injection before dispatch", async () => {
+  const probe = probeHost({ activeTurnRef: "turn-live" });
+  const { queue, transitions, replaceWriterAfterClaim } = injectQueue(probe, { turnId: "turn-live" });
+  replaceWriterAfterClaim();
+  await queue.drain();
+  expect(probe.injections).toEqual([]);
+  expect(transitions.map(({ status }) => status)).toEqual(["delivering", "failed"]);
+  expect(transitions.at(-1)?.reason).toBe("stale-generation");
 });
 
 
