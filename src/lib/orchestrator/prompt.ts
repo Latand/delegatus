@@ -124,7 +124,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v73 also records that the release switch pauses queued requests.
 // v74 asks for secrets with request_secret and never in chat.
 // v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
-export const ORCHESTRATOR_PROMPT_VERSION = 75;
+// v76 delivers the final budget fix and files residual findings after merge.
+export const ORCHESTRATOR_PROMPT_VERSION = 76;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -612,12 +613,14 @@ const SHIPPED_TASK_CURRENT_BULLETS = [
 ] as const;
 const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a brief update_task note and progress (0-100) in plain operator language. Give every promise a dueAt: a task due then, or an open task step due no later.";
 
-/** Review and merge policy shared by fresh mandates and exact shipped-text
-    upgrades. A terminal advance gate owes the last fixed head one check. */
-const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
-const ORCHESTRATOR_REVIEW_READY_BAR = "A PR is ready when its final head passed review (terminal re-check included) or a nonterminal gate's last budget fix passed, required checks are green and its body is read.";
+/** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
+const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
+const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent. On pass, a terminal lane completes without another review and a nonterminal gate takes its pass edge. Merge per setting, then file remaining findings as board tasks. Never propose another review round in forms, questions or successor lanes. Legacy re-check park: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
+const SHIPPED_TERMINAL_REVIEW_READY_BAR = "A PR is ready when its final head passed review (terminal re-check included) or a nonterminal gate's last budget fix passed, required checks are green and its body is read.";
+const ORCHESTRATOR_REVIEW_READY_BAR = "PR readiness requires a passed review or final budget fix, green required checks and a read of the body.";
 const ORCHESTRATOR_RELEASE_POLICY = "- Release checks require seat_tick_settings.release.enabled, including requestNow. Hold releases during production incidents.";
-const ORCHESTRATOR_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes with passed reviews or passed nonterminal budget fixes; required checks must settle green";
+const SHIPPED_TERMINAL_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes with passed reviews or passed nonterminal budget fixes; required checks must settle green";
+const ORCHESTRATOR_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes after required hosted checks settle green";
 const SHIPPED_AUTOMATIC_MERGE_BAR = "Setting on: Delegatus merges a completed lane when reviews passed or only nonterminal gates spent their budget with the last fix passed, once checks settle green";
 const SHIPPED_RED_CHECK_STOP = "Red checks hold merging; unverified, assumed or synthetic premises go to the operator.";
 const ORCHESTRATOR_RED_CHECK_STOP = "Required reds block; note optional reds. Unknown required set: all reds block. Unverified premises need the operator.";
@@ -819,9 +822,9 @@ const DELIVERED_DIRECTIVES: readonly { markers: readonly string[]; directive: st
     (v56), so no seat is told to ask with reply drafts. A v55–v57 mandate gets
     the v58 maintenance practice after its outputs bullet and the current
     working rule 16 the same way, through `orchestratorMandateUpgraded`, which
-    a seat request applies before it records a new intent. The v62 upgrade
-    replaces the shipped review and merge clauses with the terminal re-check
-    policy by exact match, preserving bespoke wording and pending replay.
+    a seat request applies before it records a new intent. The review and
+    merge clauses also upgrade by exact match. Bespoke wording and pending
+    replay retain their original text.
 
     Last, delivery renders the role table (#1880) from `roles` and puts it at
     the end, replacing any table the mandate already carried. Server callers
@@ -870,6 +873,9 @@ export function orchestratorMandateUpgraded(mandate: string): string {
     mandate = mandate.replace("\n\n## Pipeline stage contract", `\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}\n\n## Pipeline stage contract`);
   }
   mandate = mandate.split(SHIPPED_REVIEW_POLICY).join(ORCHESTRATOR_REVIEW_POLICY)
+    .split(SHIPPED_TERMINAL_REVIEW_POLICY).join(ORCHESTRATOR_REVIEW_POLICY)
+    .split(SHIPPED_TERMINAL_REVIEW_READY_BAR).join(ORCHESTRATOR_REVIEW_READY_BAR)
+    .split(SHIPPED_TERMINAL_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split("A PR is ready when reviews passed its final head or the last budget fix passed, required checks are green and its body is read.").join(ORCHESTRATOR_REVIEW_READY_BAR)
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)

@@ -6,7 +6,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { emptyRepositoryEntry, forgeCacheView, readForgeCache, updateForgeCache } from "@/lib/forge/cache";
 import { resolvePipelineLink } from "./linkSource";
 import { resolveDeliveryRemote } from "./git";
-import { fs, os, path, realExec, tickPipelines, loadPipelines, savePipelines } from "./engine.fixture";
+import { fs, os, path, realExec, tickPipelines, loadPipelines, savePipelines, seedLegacyTerminalRecheck } from "./engine.fixture";
 import { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary } from "./stagePullRequest.fixture";
 
 
@@ -17,20 +17,20 @@ test.each(["Checks corrected.", "Виправлено перевірки."])("PR
     expect(f.body()).not.toContain("Виправлено");
     expect(f.body()).toContain(`Fix result: ${publicationSummary(result)}`);
     expect(f.body().endsWith(originalBudgetBody)).toBe(true);
-    expect(p.cursor?.activatedBy?.budgetRecheck).toBe(true);
+    expect(p.cursor).toBeNull();
     expect(p.runs[0]!.attempts.at(-1)!.publicationLanguageHints?.hints).toContainEqual({ part: "body", line: 1 });
   } finally { f.close(); }
 });
 
 
-for (const lost of [false, true]) test(`the final budget fix refreshes the PR head and public result before the terminal re-check (lost reply: ${lost})`, async () => {
+for (const lost of [false, true]) test(`the final budget fix refreshes the PR head and public result before completing (lost reply: ${lost})`, async () => {
   const f = await finalBudgetFixFixture();
   try {
     if (lost) f.setLost();
     const head = await f.git(f.worktree, "rev-parse", "HEAD");
     const p = await f.finish(fixSummary, 3);
-    expect(p.state, p.stateDetail ?? undefined).toBe("running");
-    expect(p.cursor?.activatedBy?.budgetRecheck).toBe(true);
+    expect(p.state, p.stateDetail ?? undefined).toBe("completed");
+    expect(p.cursor).toBeNull();
     expect(p.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
     expect(f.body()).toContain(head);
     expect(f.body()).toContain(fixSummary);
@@ -68,6 +68,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       const internal = format === "localized legacy" ? `Виправлено перевірки.\n\n${report}` : report;
       const head = await f.git(f.worktree, "rev-parse", "HEAD");
       await f.finish(internal, 3, "pass", "Checks corrected.");
+      seedLegacyTerminalRecheck();
       expect(f.body()).toContain("Fix result: Checks corrected.");
       expect(f.body()).not.toContain(internal);
       if (format !== "marked") f.setBody(`## Latest pipeline result\n\nHead: \`${head}\`\n\n**Last fix was not re-reviewed: review budget spent.**\n\n`
@@ -119,6 +120,7 @@ test.each(["pass", "fail"] as const)("a refused terminal %s body refresh stays v
   const f = await finalBudgetFixFixture();
   try {
     await f.finish(fixSummary, 3);
+    seedLegacyTerminalRecheck();
     await tickPipelines([], f.h.ports);
     f.setRefused();
     const lane = await f.finish("Internal review report.", 4, verdict);
@@ -135,7 +137,7 @@ test("a final fix without a result publishes a fixed status and excludes its pri
   try {
     const internal = "/home/" + "private-user/work — Notes outside this fix";
     const lane = await f.finish(internal, 3, "pass", "");
-    expect(lane.state).toBe("running");
+    expect(lane.state).toBe("completed");
     expect(f.body()).toContain("Fix result: Fix stage passed.");
     expect(f.body()).not.toContain(internal);
   } finally { f.close(); }
@@ -150,8 +152,8 @@ test("the final budget PR refresh uses REST when GraphQL Projects classic is una
     f.setBody(original);
     const head = await f.git(f.worktree, "rev-parse", "HEAD");
     const p = await f.finish(summary, 3);
-    expect(p.state, p.stateDetail ?? undefined).toBe("running");
-    expect(p.cursor?.activatedBy?.budgetRecheck).toBe(true);
+    expect(p.state, p.stateDetail ?? undefined).toBe("completed");
+    expect(p.cursor).toBeNull();
     expect(f.body()).toBe(`<!-- delegatus:latest-pipeline-result -->\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**Last fix was not re-reviewed: review budget spent.**\n\n`
       + `Fix result: ${summary}\n<!-- /delegatus:latest-pipeline-result -->\n\n${original}`);
     expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
@@ -230,8 +232,8 @@ test.each(["body", "title"] as const)("the final budget refresh adopts the match
       return result;
     };
     const p = await f.finish(fixSummary, 3);
-    expect(p.state).toBe("running");
-    expect(p.cursor?.activatedBy?.budgetRecheck).toBe(true);
+    expect(p.state).toBe("completed");
+    expect(p.cursor).toBeNull();
     const error = p.runs.find(run => run.stageId === "build")!.attempts.at(-1)!.error;
     expect(error).toContain("inspection-error");
     expect(error).toContain(`"${field}":"missing"`);
@@ -660,7 +662,7 @@ test.each(["stale", "unavailable"] as const)("a final-fix PR body refresh deferr
       return exec(...input);
     };
     const deferred = await f.finish(fixSummary, 3);
-    expect(deferred.state).toBe("running");
+    expect(deferred.state).toBe("completed");
     expect(deferred.delivery!.pendingPullRequestRefresh).toMatchObject({
       epoch: deferred.delivery!.epoch, sha: deferred.publishedCommit, number: 17, summary: fixSummary,
     });
@@ -668,7 +670,8 @@ test.each(["stale", "unavailable"] as const)("a final-fix PR body refresh deferr
     expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
 
     const refreshAttempt = deferred.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
-    const recovered = await ensureStagePullRequest(deferred, refreshAttempt, exec, deferred.publishedCommit ?? undefined);
+    const recovered = await ensureStagePullRequest(deferred, refreshAttempt, exec, deferred.publishedCommit ?? undefined,
+      undefined, { allowTerminalRefresh: true });
     expect(recovered).toEqual({ ok: true });
     expect(deferred.delivery!.pendingPullRequestRefresh).toBeUndefined();
     expect(f.body()).toContain(`Head: \`${deferred.publishedCommit}\``);
@@ -686,7 +689,9 @@ test.each([60 * 1024, 74_999])("F5: internal output of %s characters is excluded
     const exec = f.h.ports.exec;
     f.h.ports.exec = async (...input) => input[0] === "gh" && input[1][1] === "view"
       ? { code: 1, stdout: "", stderr: "forge unavailable" } : exec(...input);
-    const lane = await f.finish(fixSummary, 3);
+    await f.finish(fixSummary, 3);
+    seedLegacyTerminalRecheck();
+    const lane = loadPipelines().find(row => row.id === f.id)!;
     const producer = lane.runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
     producer.report!.summary = null;
     producer.output = "x".repeat(length);
@@ -830,7 +835,8 @@ test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the
   const prFile = path.join(f.root, "terminal-pull-request.json");
   try {
     const afterFix = await f.finish(fixSummary, 3);
-    expect(afterFix.state).toBe("running");
+    expect(afterFix.state).toBe("completed");
+    seedLegacyTerminalRecheck();
     await tickPipelines([], f.h.ports);
     const head = afterFix.publishedCommit!;
     const externalPrefix = "Operator introduction.\n\n";
@@ -966,7 +972,7 @@ test("Git continuation keeps the exact review head and the forge merge fence", a
       return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), headRefOid: oldHead }) };
     };
     const p = await f.finish();
-    expect(p.state).toBe("running");
+    expect(p.state).toBe("completed");
     expect(p.cursor?.stageId).toBe("review");
     expect(p.lastPassedCommit).toBe(head);
     expect(p.publishedCommit).toBe(head);
@@ -1008,7 +1014,7 @@ test("a published lane advances through real asynchronous PR head backoff", asyn
       return result;
     };
     const p = await f.finish();
-    expect(p.state).toBe("running");
+    expect(p.state).toBe("completed");
     expect(p.cursor?.stageId).toBe("review");
     expect(reads).toBe(2);
     expect(scheduledTurnRanDuringBackoff).toBe(true);

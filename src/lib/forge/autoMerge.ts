@@ -17,7 +17,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
-import { failEdgeExhaustion } from "@/lib/pipelines/failEdgeBudget";
+import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBudget";
 import { isReviewGate } from "@/lib/roles/sizing";
 import { loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
@@ -176,8 +176,8 @@ function reviewHasReadOnlySuffix(pipeline: Pipeline, stage: PipelineStage): bool
  * For a graph with review stages, at least one review stage must have run,
  * and every one that ran ended passed, was accepted by the operator (skipped,
  * or its unreviewed head accepted with `accept-head`), or spent its budget
- * with the fix of its last findings passed. Refresh lanes require passed
- * reviews because their resolution has not been reviewed by the original lane.
+ * with the fix of its last findings passed. Refresh lanes must pass their
+ * resolution review or finish its final budget fix.
  * An ordinary PR can also enter the queue when its graph has no review gate.
  */
 export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipeline.merge?.prNumber)): boolean {
@@ -197,31 +197,33 @@ export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipel
         || integration?.passedSha === head && integration.acceptedSha === pipeline.lastPassedCommit)) implementedHeadCovered = true;
       continue;
     }
-    // A refresh requires a passed review of its integration resolution.
-    if (pipeline.refreshOf) return false;
+    if (terminalAdvanceFixPassed(pipeline, stage, latest)) {
+      implementedHeadCovered = true;
+      continue;
+    }
     const acceptance = (pipeline.reviewAcceptances ?? []).find(row => row.stageId === stage.id && row.attempt === latest.n);
+    // A refresh requires resolution of its own terminal gate.
+    if (pipeline.refreshOf && !(stage.next === null && acceptance?.currentHead === pipeline.lastPassedCommit)) return false;
     if (latest.state === "skipped" || acceptance) {
       if (reviewHasReadOnlySuffix(pipeline, stage)
         && (latest.state === "skipped" || acceptance?.currentHead === pipeline.lastPassedCommit)) implementedHeadCovered = true;
       continue;
     }
-    if (stage.next !== null && latest.budgetSpent && stage.onFail && failEdgeExhaustion(stage.onFail) !== "park") {
-      const fix = pipeline.runs.find((run) => run.stageId === stage.onFail!.to)?.attempts.find((attempt) => !attempt.historical
-        && attempt.state === "passed"
-        && attempt.activatedBy?.edge === "fail"
-        && attempt.activatedBy.budgetSpent === true
-        && attempt.activatedBy.stageId === stage.id
-        && attempt.activatedBy.attempt === latest.n);
-      if (fix) {
-        if (reviewHasReadOnlySuffix(pipeline, stage)) implementedHeadCovered = true;
-        continue;
-      }
+    if (stage.next !== null && passedBudgetFix(pipeline, stage, latest)) {
+      if (reviewHasReadOnlySuffix(pipeline, stage)) implementedHeadCovered = true;
+      continue;
     }
     return false;
   }
   if (reviewed) return implementedHeadCovered;
   return hasPullRequest && !pipeline.refreshOf && !pipeline.proactiveTaskIds?.length
     && pipeline.stages.length > 0 && !pipeline.stages.some(stage => isReviewGate(stage) || ordinaryReviewStage(stage));
+}
+
+function terminalAdvanceFixPassed(pipeline: Pipeline, stage: PipelineStage, review: PipelineStageAttempt): boolean {
+  return stage.next === null && !!stage.onFail && failEdgeExhaustion(stage.onFail) === "advance"
+    && (review.state === "failed" || review.state === "needs_decision")
+    && !!passedBudgetFix(pipeline, stage, review);
 }
 
 /** Git landing needs explicit evidence that the published commit is covered
@@ -278,9 +280,18 @@ function hasExplicitReviewHeadMismatch(pipeline: Pipeline): boolean {
   const captured = latest.attempt.reviewHeadSha ?? latest.attempt.outputBaseHead ?? latest.attempt.report?.provenance.head;
   if (!captured || captured === pipeline.lastPassedCommit || captured === headBeforeLocalOutput(pipeline)) return false;
   const integration = latest.attempt.publicationIntegration;
-  const accepted = (pipeline.reviewAcceptances ?? []).some(row => row.stageId === latest.stageId && row.attempt === latest.attempt.n
-    && row.currentHead === pipeline.lastPassedCommit);
-  return !(integration?.passedSha === captured && integration.acceptedSha === pipeline.lastPassedCommit) && !accepted;
+  if (integration?.passedSha === captured && integration.acceptedSha === pipeline.lastPassedCommit) return false;
+  if (pipeline.reviewAcceptances?.some(row => row.stageId === latest.stageId && row.attempt === latest.attempt.n
+    && row.currentHead === pipeline.lastPassedCommit)) return false;
+  // A terminal budget fix (or explicit acceptance of a terminal head) covers
+  // the delivered head after any earlier passed review.
+  return !pipeline.stages.some(stage => {
+    if (stage.next !== null || !isReviewStage(pipeline, stage)) return false;
+    const attempt = pipeline.runs.find(run => run.stageId === stage.id)?.attempts.filter(a => !a.historical).at(-1);
+    return !!attempt && (terminalAdvanceFixPassed(pipeline, stage, attempt)
+      || pipeline.reviewAcceptances?.some(row => row.stageId === stage.id && row.attempt === attempt.n
+        && row.currentHead === pipeline.lastPassedCommit));
+  });
 }
 
 export { lanePullRequest };

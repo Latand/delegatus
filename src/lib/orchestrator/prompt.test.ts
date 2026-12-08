@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(75);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(76);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -140,7 +140,8 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(72)).toBe(true);
   expect(orchestratorMandateStale(73)).toBe(true);
   expect(orchestratorMandateStale(74)).toBe(true);
-  expect(orchestratorMandateStale(75)).toBe(false);
+  expect(orchestratorMandateStale(75)).toBe(true);
+  expect(orchestratorMandateStale(76)).toBe(false);
 });
 
 /**
@@ -247,6 +248,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   73: "9a1b4982cd285e6775eebee02508596c2f4cdd00fd48ad01940410c9dbb938b1",
   74: "55908c77a019fa1c8083229bf8e0e945fb4fd172365a84ed4a341010ed644d94",
   75: "726f94f0d08ebdfed8cc5127e910f5b974898408b094be73c70ff36b05c99762",
+  76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -781,6 +783,18 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
    form is kept for what stays materially ambiguous. These tests prove how the
    text is composed and delivered; no model reads it here. */
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
+
+test("fresh and upgraded mandates deliver the spent review policy", () => {
+  for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate()]) {
+    const delivered = orchestratorMandateForDelivery(source);
+    expect(delivered).toContain("one final fix when the budget is spent");
+    expect(delivered).toContain("a terminal lane completes without another review");
+    expect(delivered).toContain("merge completed lanes after required hosted checks settle green");
+    expect(delivered).toContain("then file remaining findings as board tasks");
+    expect(delivered).toContain("Never propose another review round in forms, questions or successor lanes");
+    expect(delivered).not.toContain("re-check last fix once");
+  }
+});
 
 test("the v64 fixture is the text v64 shipped, and v65 changes only three lines", () => {
   const v64 = v64Mandate();

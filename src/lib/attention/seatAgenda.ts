@@ -1,3 +1,4 @@
+import { terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { attentionReason } from "@/components/attention";
 import { laneState } from "@/components/kanban/cardState";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
@@ -101,8 +102,11 @@ function laneLine(pipeline: Pipeline): string {
     case "lane-merge":
       return `${kind}${mergeStep(pipeline)}; ${title} — completed; merge reason: ${clip(pipeline.merge?.reason ?? "no reason recorded", QUESTION_MAX)}; ${escalate}`;
     case "lane-review":
-      return `${kind}${title} —${stage} review budget spent, the last fix was not re-reviewed; pipeline_action accept-head once it holds; ${escalate}`;
+      return `${kind}${title} —${stage} this lane is set to stop after the final fix. Use pipeline_action accept-head when ready. With the merge setting on, the lane will merge once required checks are green. ${escalate}`;
     default: {
+      if (terminalReviewPark(pipeline)) {
+        return `${kind}${title} —${stage} legacy terminal review stopped after the final fix. Use pipeline_action accept-head with the current revision to deliver the retained head. With the merge setting on, required checks gate the merge. File any remaining findings as board tasks after merging.`;
+      }
       if (stop?.kind === "review") {
         return `${kind}${title} —${stage} ${laneQuestion(pipeline)}; inspect the retained review and its findings; review budget is fixed; close the lane with pipeline_action close if work cannot continue; ${escalate}`;
       }

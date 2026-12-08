@@ -257,20 +257,19 @@ test("onExhausted: park keeps today's park once the review budget is spent (#186
   expect(current.stages.find((stage) => stage.id === "critique")!.onFail).toEqual({ to: "build", maxRounds: 2, onExhausted: "park" });
 });
 
-test("a spent review budget on the last stage parks after its final re-check (#3037)", async () => {
-  const h = harness();
-  await create(h.ports, BUDGET_STAGES({ to: "build", maxRounds: 1 }, null) as never);
-  await tickPipelines([], h.ports);
-  await failEveryCritique(h, 1);
-
-  const current = loadPipelines()[0]!;
-  expect(current.state).toBe("needs_decision");
-  expect(current.cursor?.stageId).toBe("critique");
-  expect(current.reviewPending?.terminalRecheck).toBe(true);
-  expect(current.runs.find((run) => run.stageId === "build")!.attempts).toHaveLength(2);
-  const critiques = current.runs.find((run) => run.stageId === "critique")!.attempts;
-  expect(critiques).toHaveLength(2);
-  expect(critiques[0]).toMatchObject({ state: "failed", budgetSpent: true, verdict: { findings: ["P2 evidence gap 1"] } });
+test("a terminal final fixer that fails after committing does not deliver the rejected head", async () => {
+  const h = movingHeadHarness();
+  const stages = BUDGET_STAGES({ to: "build", maxRounds: 1 }, null);
+  Object.assign(stages[0]!, { role: { roleId: "builder", params: { mode: "apply-fixes" } } });
+  Object.assign(stages[1]!, { role: { roleId: "reviewer" }, access: "read-only" });
+  await create(h.ports, stages as never);
+  const { pipeline } = await driveWithController(h, (id, n) => {
+    if (id === "build" && n === 2) h.beforeBuildPass();
+    return id === "critique" || n === 2;
+  });
+  expect(pipeline).toMatchObject({ state: "needs_decision", lastPassedCommit: REVIEW_HEADS[0], cursor: { stageId: "build" } });
+  expect(pipeline.runs.find(run => run.stageId === "build")!.attempts.at(-1)).toMatchObject({ state: "failed", verdict: { status: "fail" } });
+  expect(pipeline.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(1);
 });
 
 test("onExhausted is validated and edited with the fail edge, and freezes with it (#1868)", async () => {
@@ -434,7 +433,7 @@ test("an accepted historical continue-review receipt replays without extending o
   expect(h.spawnInputs).toHaveLength(spawned);
 });
 
-test("accept-head completes a stop-after-fix lane along the review stage's null pass edge, records who accepted, replays and is refused outside needs_review (#2187)", async () => {
+test("accept-head completes a stop-after-fix lane along the review stage's null pass edge, records who accepted, replays and is refused while the lane is running (#2187)", async () => {
   const h = movingHeadHarness();
   movingHead.ports = h.ports;
   await create(h.ports, BUDGET_STAGES({ to: "build", maxRounds: 1, ...STOP_AFTER_FIX }, null) as never);
@@ -443,7 +442,7 @@ test("accept-head completes a stop-after-fix lane along the review stage's null 
   const running = loadPipelines()[0]!;
   const early = await acceptHead(running, "accept-early");
   expect(early.status).toBe(409);
-  expect(early.error).toContain("requires a pipeline in needs_review");
+  expect(early.error).toContain("requires a stop after the final fix");
   await failEveryCritique(h, 1, h.beforeBuildPass);
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_review");
@@ -524,26 +523,27 @@ test("another gate's fail loop gives a spent gate a fresh bounded check cycle (#
   expect(pipeline.state).toBe("completed");
   expect(pipeline.runs.find((run) => run.stageId === "review")!.attempts).toHaveLength(2);
   expect(pipeline.runs.find((run) => run.stageId === "fix")!.attempts).toHaveLength(4);
-  expect(pipeline.runs.find((run) => run.stageId === "ui-check")!.attempts.map((attempt) => attempt.verdict!.status)).toEqual(["fail", "fail", "pass"]);
+  expect(pipeline.runs.find((run) => run.stageId === "ui-check")!.attempts.map((attempt) => attempt.verdict!.status)).toEqual(["fail", "fail"]);
 });
 
-test.each([1, 3, 5])("terminal advance budget %s parks after its N reviews, final fix and terminal re-check", async (reviews) => {
+test.each([1, 3, 5])("terminal advance budget %s completes on the final fix and retains the last review", async (reviews) => {
   const h = movingHeadHarness();
   await create(h.ports, BUDGET_STAGES({ to: "build", maxRounds: reviews }, null) as never);
   const { pipeline } = await driveWithController(h);
   const builds = pipeline.runs.find(run => run.stageId === "build")!.attempts;
   const critiques = pipeline.runs.find(run => run.stageId === "critique")!.attempts;
-  expect(pipeline.state).toBe("needs_decision");
-  expect(pipeline.cursor?.stageId).toBe("critique");
-  expect(pipeline.reviewPending?.terminalRecheck).toBe(true);
-  expect(critiques).toHaveLength(reviews + 1);
+  expect(pipeline).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: REVIEW_HEADS[reviews] });
+  expect(pipeline.reviewPending).toBeUndefined();
+  expect(critiques).toHaveLength(reviews);
   expect(builds).toHaveLength(reviews + 1);
+  expect(builds.at(-1)).toMatchObject({ state: "passed", activatedBy: { stageId: "critique", attempt: reviews, edge: "fail", budgetSpent: true } });
   expect(builds.at(-1)!.input).toContain(`P2 evidence gap ${reviews}`);
-  expect(builds.at(-1)!.state).toBe("passed");
-  expect(critiques.at(-1)!.activatedBy?.budgetRecheck).toBe(true);
-  expect(pipelineCompletedUnreviewed(pipeline)).toBeNull();
+  expect(critiques.at(-1)).toMatchObject({ budgetSpent: true, verdict: { status: "fail", findings: [`P2 evidence gap ${reviews}`] } });
+  expect(pipelineCompletedUnreviewed(pipeline)).toEqual({
+    stageId: "critique", reviewedHead: REVIEW_HEADS[reviews - 1], currentHead: REVIEW_HEADS[reviews], findings: 1,
+  });
   await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(reviews + 1);
+  expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(reviews);
 });
 
 

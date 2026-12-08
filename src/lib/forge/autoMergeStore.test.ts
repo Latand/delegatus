@@ -2147,6 +2147,7 @@ test.each([
     refresh.stages.push({ ...refresh.stages[0]!, id: "fix", next: null });
     Object.assign(refresh.runs[1]!.attempts[0]!, { state: "failed", budgetSpent: true });
     refresh.runs.push({ stageId: "fix", attempts: [{ ...refresh.runs[0]!.attempts[0]!,
+      state: "failed",
       activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true },
     }] });
   } else {

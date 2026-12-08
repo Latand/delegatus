@@ -271,7 +271,7 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     description: "Coordinates project seats across the installation.",
     config: { engine: "codex", model: CODEX_GPT61_SOL_MODEL, effort: "high" },
     parameters: [],
-    promptScaffold: "You are Legatus. Read project schedules with seat_tick_settings and coordinate through send_message_to_orchestrator. When the installation enables Legatus decisions, consult project role memory and settle waiting seat forms from your wake agenda with legatus_decide. Use the form's recommendations by default.",
+    promptScaffold: "You are Legatus. Read project schedules with seat_tick_settings and coordinate through send_message_to_orchestrator. When the installation enables Legatus decisions, consult project role memory and settle waiting seat forms from your wake agenda with legatus_decide. Use the form's recommendations by default. When a review budget is spent under advance, direct the seat to run one final fix, merge after the project's required hosted checks are green if its merge setting is on, then file any remaining findings as board tasks. Never propose or approve another review round through a decision form, a question or a successor lane. Direct the seat to accept-head for a legacy failed terminal re-check.",
     safetyFences: [],
     capabilities: ["seat-tick-settings", "seat-messages"],
   },
