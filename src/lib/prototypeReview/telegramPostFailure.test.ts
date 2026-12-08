@@ -36,6 +36,29 @@ test("tokens, ids, paths, addresses, links and quoted text never reach the detai
   }
 });
 
+test("paths with segments in any script never reach the detail", () => {
+  const absolute = ["", "srv", "Проекти", "дані", "bot.sqlite"].join("/");
+  const mixed = ["", "srv", "data", "Звіти", "черга.json"].join("/");
+  const relative = ["стан", "телеграм", "бот.sqlite"].join("/");
+  const windows = ["D:", "Користувачі", "власник", "стан.sqlite"].join("\\");
+  const windowsRelative = ["Робочі", "форми.json"].join("\\");
+  const detail = telegramPostFailureDetail(new Error(`ENOENT: no such file ${absolute}, ${mixed}, ${relative}, ${windows} or ${windowsRelative}`));
+  expect(detail.startsWith("Error: ENOENT: no such file ")).toBe(true);
+  for (const leaked of ["srv", "Проекти", "дані", "bot.sqlite", "Звіти", "черга", "стан", "телеграм", "бот", "Користувачі", "власник", "Робочі", "форми"]) {
+    expect(detail).not.toContain(leaked);
+  }
+});
+
+test("a code or class name that could carry an id or a path is left out", () => {
+  expect(telegramPostFailureDetail(Object.assign(new Error("x"), { code: "-1001234567890" }))).toBe("Error: x");
+  expect(telegramPostFailureDetail(Object.assign(new Error("x"), { code: "chat1234567" }))).toBe("Error: x");
+  expect(telegramPostFailureDetail(Object.assign(new Error("x"), { code: "ECONNRESET" }))).toBe("Error[ECONNRESET]: x");
+  expect(telegramPostFailureDetail(Object.assign(new Error("m"), { name: "Err /srv/data/x" }))).toBe("Error: m");
+  expect(telegramPostFailureDetail(Object.assign(new Error("m"), { name: "Chat-1001234567890" }))).toBe("Error: m");
+  class Chat1001234567890Error extends Error {}
+  expect(telegramPostFailureDetail(new Chat1001234567890Error("m"))).toBe("Error: m");
+});
+
 test("a long message is bounded after scrubbing and an unsafe code is left out", () => {
   const detail = telegramPostFailureDetail(new SessionStorageError(`${"word ".repeat(200)}-100987654321`, "code with spaces"));
   expect(detail.length).toBe(TELEGRAM_POST_FAILURE_DETAIL_MAX);

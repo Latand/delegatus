@@ -966,6 +966,9 @@ export interface SeatTickWakeCommit {
   deployResumeThrough?: string;
   /** Versions of agenda items carried by this frozen delivery plan. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals this plan carries, with their item
+      versions, so the landing records exactly the ones the seat saw. */
+  telegramFailuresShown?: { id: string; version: string }[];
   /** Stall episodes still active when this wake was decided. */
   activeStallTokens?: string[];
   /** Complete redacted bullets used to verify visibility in the frozen text. */
@@ -1212,6 +1215,16 @@ export interface SeatTickReportsInput {
   latestCoversOwedAt: string | null;
 }
 
+/** Telegram failure signals a landed wake showed; bounded, newest last. */
+export const SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT = 500;
+
+/** A prototype Telegram failure signal a landed wake carried, and its recipient. */
+export interface SeatTickTelegramFailureShown {
+  id: string;
+  conversationId: string | null;
+  seatEpoch: number | null;
+}
+
 /** Project tick state; SQLite accounting owns persistence and legacy migration. */
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
@@ -1239,6 +1252,9 @@ export interface SeatTickProjectState {
   diskPressureShown?: string;
   /** Latest delivered versions, bounded to 2000 recent agenda items. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals a landed wake showed, and to which
+      seat. Kept across rotation, so a successor is not woken for them again. */
+  telegramFailuresShown?: SeatTickTelegramFailureShown[];
   /** Problem versions whose delivered credit awaits the asynchronous memory read. */
   memoryProblemCreditOwed?: { shown: string[]; recipient: { conversationId: string; seatEpoch: number } | null };
   accounting?: { filename: string; revision: number; gap: string | null };

@@ -629,17 +629,23 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
     expect(decision.verdict.kind).toBe("wake");
     expect(JSON.stringify(decision.verdict)).toContain("SessionStorageError: refused");
     // The wake lands on the seat: its shown items are committed as production does.
-    const landed = seatTickWakeCommit(decision.state, seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW);
+    const landed = seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
+      operationId: null, commit: { proposal: false, reasons: [], fingerprint: "f", eventsThrough: 0, children: [] } } },
+    seatTickWakeCommitPlan(decision.verdict, { fingerprint: first.changeFingerprint, eventsThrough: 0 })!, NOW);
     insertSeatRound(later);
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toBeUndefined();
 
-    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, landed);
-    expect(raised(second)).toEqual([id(later)]);
-    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toMatchObject({ conversationId: CONVERSATION, seatEpoch: 7 });
-
-    // Rotation: the successor starts from the epoch-reset row and was shown nothing.
+    // Rotation before any later check of seat A: the successor starts from the
+    // epoch-reset row, whose shown item versions were bound to seat A.
     const successor = ["conversation", "5a1c0e55e2c0ffee"].join("_");
     const rotated = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
     expect(raised(rotated)).toEqual([id(later)]);
+    // The round records the seat the landed wake reached, not the successor.
+    expect(findSeatRound(carried.id)!.telegramPost!.seatNotified).toMatchObject({ conversationId: CONVERSATION, seatEpoch: 7 });
+
+    // The same seat's next check does not raise it again either.
+    const second = await gather({ seatConversationId: CONVERSATION, seatEpoch: 7 }, landed);
+    expect(raised(second)).toEqual([id(later)]);
 
     // A resend that fails again writes a new receipt, which is a new failure.
     mutatePrototypeRound(null, carried.id, held => {

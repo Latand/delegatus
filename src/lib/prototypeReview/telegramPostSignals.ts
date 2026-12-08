@@ -27,17 +27,21 @@ function dismissedRounds(): (round: PrototypeReviewRound) => boolean {
   return round => index.get(`prototype:${round.id}`)?.taskId === round.taskId;
 }
 
-/** The recipient of a seat wake and the item versions it already showed. */
+type TelegramPostSignalRecipient = { conversationId: string; seatEpoch: number | null };
+
+/** What the seat tick knows of earlier wakes: the failure signals landed
+    wakes carried (kept across rotation), and this seat's shown item versions. */
 export interface TelegramPostSignalDelivery {
-  shown: readonly string[];
-  versionOf: (signal: SeatTickSignalInput) => string;
-  recipient: { conversationId: string; seatEpoch: number | null };
+  landed?: readonly { id: string; conversationId: string | null; seatEpoch: number | null }[];
+  shown?: readonly string[];
+  versionOf?: (signal: SeatTickSignalInput) => string;
+  recipient?: TelegramPostSignalRecipient;
   /** Records the announcement on the round; false leaves the signal raised. */
-  acknowledge?: (round: PrototypeReviewRound, recipient: TelegramPostSignalDelivery["recipient"]) => boolean;
+  acknowledge?: (round: PrototypeReviewRound, recipient: TelegramPostSignalRecipient) => boolean;
 }
 
 /** Mark this receipt key as announced, unless a resend replaced it meanwhile. */
-export function markTelegramPostSeatNotified(round: PrototypeReviewRound, recipient: TelegramPostSignalDelivery["recipient"], at = new Date()): boolean {
+export function markTelegramPostSeatNotified(round: PrototypeReviewRound, recipient: TelegramPostSignalRecipient, at = new Date()): boolean {
   const key = round.telegramPost?.key;
   if (!key) return false;
   try {
@@ -89,9 +93,17 @@ function telegramFailureSignals(rounds: readonly PrototypeReviewRound[], deliver
       label: `Prototype Telegram post ${post.state}: ${post.reason ?? "unavailable"}${cause}; reviewId ${r.id}. ${post.state === "uncertain"
         ? "Check which parts reached Telegram using the existing receipt."
         : "Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId."}` };
-    // A wake that landed on this seat showed it: record that once on the
-    // round, so neither this seat nor a successor is woken for it again.
-    if (delivery && delivery.shown.includes(delivery.versionOf(signal)) && acknowledge(r, delivery.recipient)) return [];
+    // A landed wake carried it: its landing recorded the signal, and that
+    // record survives rotation, so no seat is woken for it again. It is also
+    // written on the round, which outlives the bounded record.
+    const landed = delivery?.landed?.find(entry => entry.id === signal.id);
+    if (landed) {
+      if (landed.conversationId) acknowledge(r, { conversationId: landed.conversationId, seatEpoch: landed.seatEpoch });
+      return [];
+    }
+    // A wake this seat was shown before landings were recorded.
+    if (delivery?.recipient && delivery.versionOf && delivery.shown?.includes(delivery.versionOf(signal))
+      && acknowledge(r, delivery.recipient)) return [];
     return [signal];
   });
 }
