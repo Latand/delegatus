@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { CodexAccount } from "./codex";
+import type { HeadlessAccountSelection } from "./headlessSelection";
 import type { CodexQuotaProbe } from "./codexRuntime";
 import type { QuotaProbePort } from "./migration/quotaController";
 import type { QuotaObservation } from "./migration/quotaPolicy";
@@ -91,10 +92,10 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     },
     authenticated, envelope: null, resetCredits: null,
   });
-  const available = { kind: "available", accountId: account.id };
-  const unavailable = { kind: "unavailable" };
+  const available: HeadlessAccountSelection = { kind: "available", accountId: account.id };
+  const unavailable: HeadlessAccountSelection = { kind: "unavailable" };
   const expectExhausted = (rows: ReturnType<typeof read>, resetsAt: number) => {
-    expect(select(rows)).toEqual({ kind: "exhausted", resetsAt });
+    expect(select(rows)).toEqual({ kind: "exhausted", resetsAt } satisfies HeadlessAccountSelection);
     expect(() => voice(rows)).toThrow("CODEX_LIMIT_REACHED");
   };
 
@@ -108,7 +109,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     const terminal = read();
     expect(terminal[0]).toMatchObject({ authenticated: null, authCheckedAt: null, observedAt: iso(capturedAt),
       provenance: { source: "transcript" }, limits: { session: { usedPercent: 100, observedAt: capturedAt / 1_000 } } });
-    expectExhausted(terminal, capturedAt / 1_000 + 3600);
+    expectExhausted(terminal, Math.floor(capturedAt / 1_000) + 3600);
     expect(exhaustionNeedsLiveRead(terminal[0], now)).toBe(true);
     const noCredentials = { ...account, authPresent: false };
     expect(select(terminal, noCredentials)).toEqual(unavailable);
@@ -140,7 +141,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
       limits: { session: { usedPercent: 100 }, credits: { balance: "0" } },
       provenance: { source: "live" },
     });
-    expectExhausted([liveHold!], confirmedAt / 1_000 + 3600);
+    expectExhausted([liveHold!], Math.floor(confirmedAt / 1_000) + 3600);
 
     fs.unlinkSync(transcript);
     now += 1_000;
@@ -148,7 +149,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     if (refresh === "manual") expect(failed).toEqual({ kind: "probe_failed", detail: fixtureError.message });
     const afterEmptyProbe = read();
     expect(afterEmptyProbe).toEqual([liveHold]);
-    expectExhausted(afterEmptyProbe, confirmedAt / 1_000 + 3600);
+    expectExhausted(afterEmptyProbe, Math.floor(confirmedAt / 1_000) + 3600);
 
     now += 1_000;
     writeTranscript(capturedAt);
@@ -158,7 +159,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     });
     const held = read();
     expect(held).toEqual([liveHold]);
-    expectExhausted(held, confirmedAt / 1_000 + 3600);
+    expectExhausted(held, Math.floor(confirmedAt / 1_000) + 3600);
 
     capturedAt = confirmedAt + 1_000;
     writeTranscript(capturedAt);
@@ -191,7 +192,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(staleAuth[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(confirmedAt), observedAt: iso(capturedAt),
       provenance: { source: "transcript" }, limits: { session: { usedPercent: 100, observedAt: capturedAt / 1_000 } } });
     expect(accountProjection(staleAuth[0], true, now).auth).toMatchObject({ state: "unknown", checkedAt: iso(confirmedAt) });
-    expectExhausted(staleAuth, capturedAt / 1_000 + 3600);
+    expectExhausted(staleAuth, Math.floor(capturedAt / 1_000) + 3600);
     capturedAt = now + 1_000;
     now += 2_000;
     writeTranscript(capturedAt);
@@ -238,7 +239,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     expect(() => voice(noTranscript)).toThrow("NO_CODEX_ACCOUNT");
 
     now = signedOutAt + 300_001;
-    expectExhausted(noTranscript, capturedAt / 1_000 + 3600);
+    expectExhausted(noTranscript, Math.floor(capturedAt / 1_000) + 3600);
     now = capturedAt + 300_001;
     expect(select(noTranscript)).toEqual(available);
     expect(voice(noTranscript)).toEqual(account);
@@ -281,7 +282,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
       provenance: { source: "transcript" }, limitReached: true,
       limitReachedObservedAt: iso(markerAt), limitReachedSource: "live",
     });
-    expect(select(retainedMarker)).toEqual({ kind: "exhausted", resetsAt: null });
+    expect(select(retainedMarker)).toEqual({ kind: "exhausted", resetsAt: null } satisfies HeadlessAccountSelection);
     expect(() => voice(retainedMarker)).toThrow("CODEX_LIMIT_REACHED");
     now = markerAt + 300_001;
     expect(select(read())).toEqual(available);
@@ -408,14 +409,14 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     await refreshQuota();
     expectExhausted(read(), weeklyReset);
 
-    const partialAt = now + 1_000;
-    writeTranscript(partialAt);
+    const weeklyPartialAt = now + 1_000;
+    writeTranscript(weeklyPartialAt);
     now += 2_000;
     await peerRefresh();
     const partial = read();
-    expect(partial[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(weeklyAt), observedAt: iso(partialAt),
+    expect(partial[0]).toMatchObject({ authenticated: true, authCheckedAt: iso(weeklyAt), observedAt: iso(weeklyPartialAt),
       provenance: { source: "transcript" }, limits: { capturedAt: weeklyAt / 1_000,
-        session: { usedPercent: 31, observedAt: partialAt / 1_000, source: "transcript" },
+        session: { usedPercent: 31, observedAt: weeklyPartialAt / 1_000, source: "transcript" },
         weekly: { usedPercent: 100, resetsAt: weeklyReset, observedAt: weeklyAt / 1_000, source: "live" },
       } });
     expectExhausted(partial, weeklyReset);
@@ -448,7 +449,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
         session: { usedPercent: 100, observedAt: rejectedAt / 1_000, source: "transcript" },
         weekly: { usedPercent: 20, resetsAt: weeklyReset, observedAt: liveAt / 1_000, source: "live" },
       } });
-    expectExhausted(rejected, oldCapture / 1_000 + 3600);
+    expectExhausted(rejected, Math.floor(oldCapture / 1_000) + 3600);
     now = rejectedAt + 300_001;
     expect(select(rejected)).toEqual(available);
     expect(voice(rejected)).toEqual(account);
