@@ -492,6 +492,11 @@ export interface RuntimeProviderRecoveryRef {
   attempt: number;
   turnTs: number;
   controlGeneration: string | null;
+  /** Required for a parked refusal's original structured launch. */
+  launchId?: string;
+  /** Session and transcript are pinned so admission cannot retarget a newer generation. */
+  sessionId?: string;
+  transcriptPath?: string;
 }
 
 export function runtimeIdleKillMatches(

@@ -3522,6 +3522,7 @@ describe("managed MCP catalog failure", () => {
             const snapshot = {
               mode: "managed", unsupportedReason: null, installed: rev(OLD), available: rev(TARGET), serving: { web: rev(OLD), runtimeHost: rev(OLD) },
               check: idleCheck(), busy: null, processes: { web: processView(1001), runtimeHost: processView(1002) },
+              managedUpdate: { state: "ready", target: rev(TARGET), newer: null, delta: null, behind: 1 },
               meta: { branch: "main", remote: "", checkout: null, pollMinutes: 60, serverTime: at },
               update: { ...idleUpdate(MANAGED_STEPS), state: "failed", target: TARGET, targetShort: TARGET.slice(0, 7), targetVersion: "1.13.0", startedAt: at, finishedAt: "2026-10-16T08:00:39.900Z",
                 steps: MANAGED_STEPS.map((name, index) => ({ name, state: index < 3 ? "done" : index === 3 ? "failed" : "pending", startedAt: at, durationMs: index === 3 ? 11900 : index === 1 ? 28000 : 0, tail: index === 3 ? [reason] : [], exitCode: null,
@@ -3536,7 +3537,8 @@ describe("managed MCP catalog failure", () => {
             else {
               expect(cause).toBe(key ? translate(lang, key, { tools }) : reason);
               expect(guidance).toBe(translate(lang, state === "temporary" ? "selfUpdate.mcp.retryTemporary" : state === "legacy" ? "selfUpdate.mcp.retryLegacy" : "selfUpdate.mcp.retryCandidate"));
-              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='retry']"]) {
+              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='update']"]) {
+                await panel.locator(selector).scrollIntoViewIfNeeded();
                 const box = await panel.locator(selector).boundingBox();
                 expect(box).not.toBeNull(); expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
                 expect(box!.y).toBeGreaterThanOrEqual(0); expect(box!.y + box!.height).toBeLessThanOrEqual(width === 390 ? 844 : 900);
@@ -6398,6 +6400,21 @@ describe("administrator self-update policy", () => {
   }, 180_000);
 });
 
+describe("Updates dialog verified version and agent recovery", () => {
+  browserTest("each selection, a failure and a live agent at desktop and middle widths in en and uk, light and dark", async () => {
+    const { captureUpdateRecoveryFrames, ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "update-recovery-desktop");
+    const server = await serveEvidenceFixture(out);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const result = await captureUpdateRecoveryFrames(browser, server.base, out, [1440, 800], "conversation_upload-api");
+      expect(result.failures).toEqual([]);
+      expect(result.frames).toBe(2 * 2 * 2 * 12);
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 600_000);
+});
+
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
@@ -6419,6 +6436,9 @@ describe("Updates dialog first state", () => {
         : { ...idleCheck(), state: "update-available", at, nextPollAt: "2026-10-07T10:00:00.000Z", relation: "behind", behind: 17,
           delta: { commits: [{ short: TARGET.slice(0, 7), subject: "Production gets CPU priority over tests and pipeline work (#2574)" }], summary: { commitCount: 17, entryCount: 0, counts: [], groups: [] } } },
       update: idleUpdate(MANAGED_STEPS), busy: null,
+      managedUpdate: installed === TARGET
+        ? { state: "up-to-date", delta: null, behind: 0 }
+        : { state: "ready", target: rev(TARGET, "1.9.2"), newer: null, delta: null, behind: 17 },
       processes: { web: { ...proc(4141, installed.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, installed.slice(0, 7)) },
       meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
       ...(work ? { workEvidence: work === "pending"
@@ -23464,6 +23484,42 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
   }, 600_000);
 });
 
+describe("blocked seat recovery alarm on the desktop", () => {
+  /*
+   * A seat whose recovery is blocked draws one alarm with its action beside it,
+   * on the delegatus project's (folded) seat, on Legatus's screen and, for
+   * Legatus's own alarm, on the delegatus project's board and on the Overview, over
+   * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
+   * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
+   * review's rest past its rows: none kept, one kept beside one gone, and two
+   * kept but not listed, and Legatus's screen with an incident open beside its
+   * lost recovery, in uk and en. Each frame is read (exact
+   * text, the seat's status word, control labels, whole on the first screen, no
+   * text cut or under the button) and the action is clicked: Replace must leave
+   * the rotate draft drawn and uncovered on the screen, Review must list exactly
+   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * Frames and `readings.json` go to
+   * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
+   * narrows a run to the frames whose name holds one of its comma-separated terms.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its action on the project's seat and on Legatus's screen", async () => {
+    const { captureSeatRecoveryAlarms } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "desktop");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, false, [1440, 1000],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen: frames and readings over the real Viewer", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over
@@ -23473,7 +23529,10 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
    * 768 px, in uk and en, light and dark. Each frame is read before it is
    * shot: the island, the column's tab, the rail's Legatus row and the rows
    * of the list say one number; no «Done» is drawn in the column; the column
-   * stands on «Needs you». The phone's widths are the phone driver's.
+   * stands on «Needs you»; the seat's header is two rows with its controls
+   * behind the settings (`-settings`); an incident has its section, its word
+   * and a link to its form; the column's end is whole (`-end`). The phone's
+   * widths are the phone driver's.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus screen"
@@ -23562,16 +23621,63 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
               dashed: [...document.querySelectorAll<HTMLElement>("[data-legatus-card], [data-legatus-card] *")].filter((node) => getComputedStyle(node).borderTopStyle === "dashed").length,
               /* A remote card's edge is the remote tint, never the text colour a missing edge falls back to. */
               remoteEdges: [...document.querySelectorAll<HTMLElement>('[data-legatus-card-remote="1"]')].map((card) => getComputedStyle(card).borderTopColor === getComputedStyle(card).color),
-              /* The seat's header: its state word, and one facts row with the engine, the tick's schedule and the workers. */
+              /* The seat's header (operator, 2026-12-01): the state word, then one facts row with the tick's schedule, the
+                 engine and the workers, at most two rows in all; no slider, no dashed edge, the controls behind the settings. */
               word: document.querySelector("[data-legatus-seat] [data-orchestrator-badge]")?.textContent?.trim() ?? null,
-              facts: (() => {
-                const row = document.querySelector("[data-legatus-seat] [data-orchestrator-incumbent]");
-                if (!row) return null;
+              wordColor: (() => { const word = document.querySelector("[data-legatus-seat] [data-orchestrator-badge]"); return word ? getComputedStyle(word).color : null; })(),
+              head: (() => {
+                const head = document.querySelector<HTMLElement>("[data-legatus-seat] [data-seat-head]");
+                const facts = head?.querySelector<HTMLElement>("[data-legatus-facts]");
+                if (!head || !facts) return null;
+                const middles = [...head.querySelectorAll<HTMLElement>("button, .seat-title, [data-legatus-fact], [data-legatus-facts] > *")].filter((node) => node.getClientRects().length)
+                  .map((node) => { const box = node.getBoundingClientRect(); return (box.top + box.bottom) / 2; }).sort((a, b) => a - b);
                 return {
-                  engine: /Codex/.test(row.querySelector("[data-orchestrator-identity]")?.textContent ?? ""),
-                  workers: row.querySelector('[data-legatus-fact="workers"]')?.textContent ?? null,
-                  tick: row.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? null,
-                  unconfirmed: Boolean(row.querySelector('[data-orchestrator-context="unconfirmed"]')),
+                  rows: middles.filter((middle, index) => index === 0 || middle - middles[index - 1]! > 8).length,
+                  height: Math.round(head.getBoundingClientRect().height),
+                  tick: facts.querySelector('[data-legatus-fact="tick"]')?.textContent?.trim() ?? null,
+                  engine: /Codex/.test(facts.textContent ?? ""),
+                  workers: facts.querySelector('[data-legatus-fact="workers"]')?.textContent?.trim() ?? null,
+                  sliders: head.querySelectorAll('[role="slider"], [data-orchestrator-controls]').length,
+                  dashed: [...head.querySelectorAll<HTMLElement>("*")].filter((node) => [getComputedStyle(node).borderTopStyle, getComputedStyle(node).outlineStyle].includes("dashed")).length,
+                  settings: Boolean(head.querySelector("[data-seat-settings]")),
+                  cut: head.scrollWidth > head.clientWidth + 0.5,
+                };
+              })(),
+              /* The wake line: one line of text. */
+              wake: (() => {
+                const line = document.querySelector<HTMLElement>("[data-legatus-tick]");
+                if (!line) return null;
+                const range = document.createRange();
+                range.selectNodeContents(line);
+                return { text: line.textContent ?? "", lines: new Set([...range.getClientRects()].map((box) => Math.round(box.top))).size };
+              })(),
+              /* The incident's section: right under the head, its three texts whole on the first screen. */
+              incident: (() => {
+                const section = document.querySelector<HTMLElement>("[data-legatus-seat] [data-legatus-incident]");
+                if (!section) return null;
+                const head = document.querySelector("[data-legatus-seat] [data-seat-head]")!.getBoundingClientRect();
+                const box = section.getBoundingClientRect();
+                const link = section.querySelector<HTMLElement>("[data-legatus-incident-form]");
+                return { under: Math.abs(box.top - head.bottom) < 1.5, whole: box.bottom <= innerHeight && section.scrollWidth <= section.clientWidth + 0.5,
+                  what: section.querySelector("[data-legatus-incident-what]")?.textContent ?? "", doing: section.querySelector("[data-legatus-incident-doing]")?.textContent ?? "",
+                  link: link?.textContent?.trim() ?? null, linkHeight: link ? link.getBoundingClientRect().height : 0, background: getComputedStyle(section).backgroundColor };
+              })(),
+              /* The column's bottom: a list with more below fades out over its own padding, and its open card is whole with
+                 «Withdraw form» inside it and its title said once. */
+              bottom: (() => {
+                const list = column?.querySelector<HTMLElement>("[data-decision-list]");
+                if (!list) return null;
+                const card = list.querySelector<HTMLElement>('[data-decision-card="open"]');
+                const withdraw = card?.querySelector<HTMLElement>("[data-decision-withdraw]");
+                const title = card?.querySelector("[data-decision-title]")?.textContent?.trim() ?? null;
+                return {
+                  more: list.scrollHeight > list.clientHeight + 1,
+                  faded: /linear-gradient/.test(getComputedStyle(list).maskImage), padding: parseFloat(getComputedStyle(list).paddingBottom),
+                  withdrawInside: card ? Boolean(withdraw) : null, strayWithdraw: [...list.querySelectorAll("[data-decision-withdraw]")].filter((node) => !node.closest("[data-decision-card]")).length,
+                  /* The form's last line stands above the fade with the list unscrolled. */
+                  withdrawWhole: withdraw ? list.scrollTop === 0 && withdraw.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom - 27 : null,
+                  cardBottom: card ? Math.round(card.getBoundingClientRect().bottom) : null, listBottom: Math.round(list.getBoundingClientRect().bottom),
+                  titles: title && card ? [...card.querySelectorAll<HTMLElement>("p, span")].filter((node) => !node.children.length && node.textContent?.trim() === title).length : null,
                 };
               })(),
               chatRows: document.querySelectorAll("[data-legatus-seat] [data-orchestrator-conversation] [data-tts-message]").length,
@@ -23597,15 +23703,62 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           if (reading.dashed) fail(`${reading.dashed} dashed boxes on the orchestrator cards`);
           if (reading.remoteEdges.some(Boolean)) fail("a remote card's border is drawn in its text colour");
           const running = state !== "not-started" && state !== "member";
+          if (reading.bottom && (reading.bottom.strayWithdraw || reading.bottom.withdrawInside === false)) fail(`«Withdraw form» is outside the open card ${JSON.stringify(reading.bottom)}`);
+          if (reading.bottom?.withdrawWhole === false) fail(`the open card is cut by the column's bottom ${JSON.stringify(reading.bottom)}`);
+          if (reading.bottom?.titles && reading.bottom.titles > 1) fail(`the open card says its title ${reading.bottom.titles} times`);
+          if (reading.bottom && (!reading.bottom.faded || reading.bottom.padding < 28)) fail(`the column's bottom has no cue ${JSON.stringify(reading.bottom)}`);
+          if ((state === "incident") !== Boolean(reading.incident)) fail(`the incident section is ${reading.incident ? "shown" : "missing"} in ${state}`);
           if (running) {
-            if (reading.word !== translate(lang, "orchPanel.badgeWorking")) fail(`the seat's word is «${reading.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
-            if (!reading.facts?.workers || !reading.facts.engine || !reading.facts.tick || reading.facts.tick === "—") fail(`the header's facts row lacks a fact ${JSON.stringify(reading.facts)}`);
-            if (reading.facts?.unconfirmed) fail("the header shows the unconfirmed context word");
+            const word = translate(lang, state === "incident" ? "legatus.incident.word" : "orchPanel.badgeWorking");
+            if (reading.word !== word) fail(`the seat's word is «${reading.word}», not «${word}»`);
+            const tick = translate(lang, "legatus.facts.tick", { schedule: translate(lang, "seatTick.everyMin", { n: 20 }) });
+            if (!reading.head?.workers || !reading.head.engine || reading.head.tick !== tick) fail(`the header's facts row lacks a fact ${JSON.stringify(reading.head)}`);
+            if (!reading.head || reading.head.rows > 2 || reading.head.sliders || reading.head.dashed || !reading.head.settings || reading.head.cut) fail(`the header is not two calm rows ${JSON.stringify(reading.head)}`);
+            const wake = translate(lang, "seatTick.status.wakeLine", { value: translate(lang, "seatTick.nextWake.inMin", { n: 13 }), every: translate(lang, "seatTick.everyMin", { n: 20 }) });
+            if (reading.wake?.text !== wake || reading.wake.lines !== 1) fail(`the wake line is ${JSON.stringify(reading.wake)}, not one line «${wake}»`);
+            if (reading.incident && (!reading.incident.under || !reading.incident.whole || !reading.incident.what || !reading.incident.doing || !reading.incident.link || reading.incident.linkHeight < 24)) fail(`the incident section ${JSON.stringify(reading.incident)}`);
             if (reading.wakeLine === "unknown") fail("the wake line could not be read");
             /* Where the chat stands beside the column, Legatus's own rows are in it. */
             if (width === 1440 && reading.chatRows === 0) fail("the Legatus chat shows no rows");
           }
           await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+          /* The column's end, scrolled to: its last row is whole above the fade. */
+          if (reading.bottom?.more) {
+            const end = await page.evaluate(() => {
+              const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+              list.scrollTop = list.scrollHeight;
+              return { last: Math.round(list.lastElementChild!.getBoundingClientRect().bottom), list: Math.round(list.getBoundingClientRect().bottom) };
+            });
+            readings[`${name}-end`] = end;
+            if (end.last > end.list - 27) fail(`the column's last row is cut at its end ${JSON.stringify(end)}`);
+            await page.waitForTimeout(150);
+            await page.screenshot({ path: path.join(OUT, `${name}-end.png`) });
+            await page.evaluate(() => { document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!.scrollTop = 0; });
+          }
+          /* The header's settings hold the controls: every row whole inside the window. */
+          if (running) {
+            await page.click("[data-legatus-seat] [data-seat-settings]");
+            await page.waitForSelector("[data-seat-settings-popover]", { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const settings = await page.evaluate(() => {
+              const box = document.querySelector<HTMLElement>("[data-seat-settings-popover]")!;
+              const frame = box.getBoundingClientRect();
+              return { inside: frame.left >= 0 && frame.right <= innerWidth && frame.top >= 0 && frame.bottom <= innerHeight, cut: box.scrollWidth > box.clientWidth + 0.5 || box.scrollHeight > box.clientHeight + 1,
+                sliders: box.querySelectorAll('[role="slider"]').length, controls: ["[data-orchestrator-rotate]", "button[data-seat-tick-chip]", "[data-seat-reports-chip]", "[data-tts-header]"].filter((control) => !box.querySelector(control)),
+                small: [...box.querySelectorAll<HTMLElement>("button, a")].filter((node) => node.getBoundingClientRect().height < 24 && !node.hasAttribute("disabled")).map((node) => `${node.textContent} ${node.getBoundingClientRect().height}`), text: box.innerText };
+            });
+            readings[`${name}-settings`] = settings;
+            if (!settings.inside || settings.cut || settings.sliders || settings.controls.length || settings.small.length) fail(`the settings ${JSON.stringify(settings)}`);
+            await page.screenshot({ path: path.join(OUT, `${name}-settings.png`) });
+            await page.keyboard.press("Escape");
+          }
+          /* The incident's link opens the form that blocks it. */
+          if (state === "incident") {
+            await page.locator('[data-legatus-column] [data-decision-row]').first().click();
+            await page.click("[data-legatus-incident-form]");
+            const opened = await page.waitForSelector('[data-legatus-column] [data-decision-card="open"][data-decision-review="pr_legatus_1"]', { timeout: 5_000 }).catch(() => null);
+            if (!opened) fail("the incident's link does not open its form");
+          }
         } finally { await opened.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -41592,12 +41745,31 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           await page.waitForSelector("[data-previous-seats-popover]", { timeout: 10_000 });
           await legatus(page, "previous-seats", "[data-previous-seats-popover]", shot(page, "previous-seats"), false);
           await page.keyboard.press("Escape");
-          await page.click("[data-legatus-seat] .seat-head [data-seat-tick-chip]");
+          /* The tick stands behind the header's settings. */
+          await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
+          await page.click("[data-seat-settings-popover] [data-seat-tick-chip]");
           await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
           await page.waitForTimeout(400);
           await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          /* One Escape closes the panel alone, also once a poll has re-rendered the header
+             under it. The first combination waits that poll out, for both panels. */
+          const polled = base === "1440-uk-light";
+          const escapeNested = async (panel: string) => {
+            if (polled) await page.waitForTimeout(12_000);
+            await page.keyboard.press("Escape");
+            await page.waitForSelector(panel, { state: "detached", timeout: 10_000 });
+            await page.waitForTimeout(200);
+            if (!await page.locator("[data-seat-settings-popover]").count()) {
+              fail("settings", `one Escape on ${panel} closed the settings too`);
+              await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
+            }
+          };
+          await escapeNested("[data-seat-tick-popover]");
+          await page.click("[data-seat-settings-popover] [data-seat-reports-chip]");
+          await page.waitForSelector("[data-seat-reports-popover]", { timeout: 10_000 });
+          await escapeNested("[data-seat-reports-popover]");
           await page.keyboard.press("Escape");
-          await page.waitForSelector("[data-seat-tick-popover]", { state: "detached", timeout: 10_000 });
+          await page.waitForSelector("[data-seat-settings-popover]", { state: "detached", timeout: 10_000 });
           await page.click('[data-legatus-column] [data-decision-tab="reports"]');
           await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
           await page.waitForTimeout(300);

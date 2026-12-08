@@ -1,3 +1,4 @@
+import manifest174 from "./protocol/0.174.0/manifest.json";
 import manifest173 from "./protocol/0.173.0/manifest.json";
 import manifest172 from "./protocol/0.172.0/manifest.json";
 import manifest171 from "./protocol/0.171.0/manifest.json";
@@ -15,7 +16,7 @@ import oldestManifest from "./protocol/0.154.0/manifest.json";
 
 /** Retained reviewed schemas, including historical compatibility fixtures. */
 export const CODEX_PROTOCOL_MANIFESTS = [
-  manifest173, manifest172, manifest171, manifest170, manifest169, manifest168, currentManifest, latestPriorManifest, newestPriorManifest, lastManifest, recentManifest,
+  manifest174, manifest173, manifest172, manifest171, manifest170, manifest169, manifest168, currentManifest, latestPriorManifest, newestPriorManifest, lastManifest, recentManifest,
   priorManifest, previousManifest, oldestManifest,
 ];
 
