@@ -23,9 +23,6 @@ import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlo
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
-// The release cut does not export this hook diagnostic yet.
-const PUBLICATION_CLOUD_FALLBACK = "pre-push: Cloud unavailable after confirmation; running the same checks locally once";
-
 /** The cold full-project check needs headroom for generated Next validators. */
 export function viewerBuildEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", NEXT_PUBLIC_RUNTIME_UI: "1",
