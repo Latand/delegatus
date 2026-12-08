@@ -669,6 +669,46 @@ test.each(["timeout", "error", "missing HEAD", "dirty settlement"] as const)("cu
   }
 });
 
+test("a push receipt retains a clean lane HEAD when report provenance cannot read HEAD", async () => {
+  const h = fixture();
+  const launchId = "push-receipt-report-head-unavailable";
+  try {
+    const attempt = h.lane.runs[0]!.attempts[0]!;
+    const now = "2026-10-20T10:00:00.000Z";
+    attempt.state = "committing"; attempt.startedAt = now; attempt.completedAt = null; attempt.launchId = launchId;
+    h.lane.state = "running"; h.lane.stateDetail = null;
+    await prepareStageGitGuard(launchId, h.repo, realExec, now, async () => {});
+    const refusal = "stage push refused: fixture push receipt was refused";
+    fs.writeFileSync(path.join(stageGitReceiptDirectory(launchId), "refused"), `${refusal}\n`);
+    const report = await observePassedStage(h, now, async (...args) => {
+      if (args[0] === "git" && args[1][0] === "rev-parse" && args[1][1] === "HEAD") {
+        return { code: 128, stdout: "", stderr: "fixture report HEAD read failed" };
+      }
+      return h.ports.exec(...args);
+    });
+    expect(report.provenance).toMatchObject({ state: "unknown", head: null });
+    savePipelines([h.lane]);
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
+    await tickPipelines([], ports);
+    const parked = h.current();
+    const cleanHead = h.git("rev-parse", "HEAD");
+    expect(parked).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining(refusal) });
+    expect(parked.runs[0]!.attempts[0]).toMatchObject({ custodyRefusedHead: cleanHead, report: { provenance: { head: null } } });
+
+    fs.writeFileSync(path.join(h.repo, "different-tree.txt"), "changed\n");
+    h.git("add", "different-tree.txt");
+    h.git("commit", "-qm", "different accepted tree");
+    const changed = h.git("rev-parse", "HEAD");
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: changed }, ports)).toMatchObject({ status: 409,
+      error: expect.stringContaining("changes the reviewed tree") });
+    h.git("reset", "--hard", cleanHead);
+    expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: cleanHead }, ports)).error).toBeUndefined();
+  } finally {
+    h.cleanup();
+    fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true });
+  }
+});
+
 for (const alreadyRemote of [false, true]) test(`parked publication accepts a clean merge descendant and advances (already remote: ${alreadyRemote})`, async () => {
   const h = fixture();
   try {

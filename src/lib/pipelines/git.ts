@@ -2678,32 +2678,38 @@ async function checkCommitMailboxes(cwd: string, acceptedSha: string, excluded: 
   return null;
 }
 
-export async function checkStageCommitMailboxes(pipeline: Pipeline, head: string, exec: ExecPort): Promise<string | null> {
-  if (head === pipeline.lastPassedCommit || head === pipeline.publishedCommit) return null;
+export type StageMailboxCheck = { status: "clear" } | { status: "refused"; error: string } | { status: "deferred"; error: string };
+
+export async function checkStageCommitMailboxes(pipeline: Pipeline, head: string, exec: ExecPort): Promise<StageMailboxCheck> {
+  if (head === pipeline.lastPassedCommit || head === pipeline.publishedCommit) return { status: "clear" };
   const cwd = pipeline.worktreeDir;
   const git = withLiteralGitObjects(exec);
   const excluded = [...new Set([pipeline.lastPassedCommit, pipeline.publishedCommit, pipeline.baseRef]
     .filter((sha): sha is string => !!sha && /^[0-9a-f]{40}$/i.test(sha)))];
   const refusal = await checkCommitMailboxes(cwd, head, excluded, git);
-  if (!refusal || !isPublicationMailboxRefusal(refusal)) return refusal;
+  if (!refusal) return { status: "clear" };
+  if (!isPublicationMailboxRefusal(refusal)) return { status: "refused", error: refusal };
   const base = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
-  if (!validBaseBranch(base)) return refusal;
+  if (!validBaseBranch(base)) return { status: "refused", error: refusal };
   // Only a refusal needs a remote read. A merged base can contain older public
   // commits with different attribution. Editable tracking refs prove nothing.
   const baseRemote = publicationBaseRemote(pipeline);
-  if (baseRemote === null) return refusal;
+  if (baseRemote === null) return { status: "refused", error: refusal };
   const probe = await readRemotePipelineBranch(pipeline, git, "checking published history for stage settlement", `refs/heads/${base}`, baseRemote);
-  if (!probe.ok) return refusal;
+  if (!probe.ok) return { status: "deferred", error: "the remote history needed to verify commit identities is unavailable; retry stage settlement" };
   const destination = pipeline.delivery?.target.remote || "origin";
   const published = new Set(excluded);
   for (const [sha, remote] of [[probe.sha, destination], [probe.baseSha, baseRemote ?? destination]] as const) {
     if (!sha || published.has(sha)) continue;
-    if (!await resolveMailboxExclusion(cwd, sha, remote, git)) return refusal;
+    if (!await resolveMailboxExclusion(cwd, sha, remote, git)) {
+      return { status: "deferred", error: "the remote commit needed to verify commit identities could not be fetched; retry stage settlement" };
+    }
     published.add(sha);
   }
-  if (published.size === excluded.length) return refusal;
+  if (published.size === excluded.length) return { status: "refused", error: refusal };
   const checked = await checkCommitMailboxes(cwd, head, [...published], git);
-  return checked === UNREADABLE_COMMIT_MAILBOXES ? refusal : checked;
+  if (checked === UNREADABLE_COMMIT_MAILBOXES) return { status: "refused", error: refusal };
+  return checked ? { status: "refused", error: checked } : { status: "clear" };
 }
 
 async function resolveMailboxExclusion(cwd: string, sha: string, remote: string, git: ExecPort): Promise<boolean> {

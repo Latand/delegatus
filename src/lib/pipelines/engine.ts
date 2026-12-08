@@ -7313,7 +7313,14 @@ async function commitPassedStage(
     return park(pipeline, afterCommitRepair(attempt, recovery ? `${reason}\n${recovery}` : reason), attempt);
   };
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
-  if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
+  if (pushRefusal !== null) {
+    const head = await currentPipelineBranchHead(pipeline, ports.exec);
+    const clean = head.ok && /^[0-9a-f]{40}$/.test(head.sha)
+      ? await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv())
+      : null;
+    await parkStage(pushRefusal, clean?.code === 0 && !clean.stdout.trim() ? head.sha : null);
+    return;
+  }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
   const repair = attempt.commitRepair;
@@ -18184,7 +18191,7 @@ async function applyPipelinePatch(
           pipeline.worktreeDir, literal)).code !== 0) return { error: "acceptedSha does not preserve the published commit", status: 409 };
         if (refusedStageHead) {
           const refusal = await checkStageCommitMailboxes(pipeline, accepted, ports.exec);
-          if (refusal) return { error: refusal, status: 409 };
+          if (refusal.status !== "clear") return { error: refusal.error, status: 409 };
         }
         // The explicitly accepted commit must include all worktree changes.
         const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, literal);

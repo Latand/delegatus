@@ -2375,7 +2375,9 @@ test("publication excludes the remote base and lane tips and admits a forge comm
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
-test.each([false, true])("stage mailbox checks resolve an unseen remote base tip (invalid stage commit: %s)", async invalidStageCommit => {
+test.each(["remote ref lookup", "exact-tip fetch"].flatMap(unavailableRead => [false, true].map(invalidStageCommit =>
+  [unavailableRead, invalidStageCommit] as const)))
+  ("stage mailbox checks defer unavailable remote evidence and retry (%s; invalid stage commit: %s)", async (unavailableRead, invalidStageCommit) => {
   const box = await publishSandbox();
   try {
     const cwd = box.subject.worktreeDir;
@@ -2401,9 +2403,22 @@ test.each([false, true])("stage mailbox checks resolve an unseen remote base tip
 
     const privateAncestor = invalidStageCommit ? await commitWithWrongAuthor(cwd, "unpublished history") : null;
     const head = await box.commit("stage.txt", "stage output\n");
-    const refusal = await checkStageCommitMailboxes(box.subject, head, realExec);
-    if (privateAncestor) expect(refusal).toContain(`${shortId(privateAncestor)} author identity`);
-    else expect(refusal).toBeNull();
+    let unavailable = true;
+    const interrupted: ExecPort = async (command, args, repo, env, options) => {
+      const targetCall = unavailableRead === "remote ref lookup"
+        ? command === "git" && args[0] === "ls-remote" && args.includes("refs/heads/main")
+        : command === "git" && args[0] === "fetch" && args.at(-1) === tip;
+      if (unavailable && targetCall) {
+        unavailable = false;
+        return { code: 1, stdout: "", stderr: "fixture transport unavailable" };
+      }
+      return realExec(command, args, repo, env, options);
+    };
+    expect(await checkStageCommitMailboxes(box.subject, head, interrupted)).toMatchObject({ status: "deferred" });
+    expect(unavailable).toBe(false);
+    const retry = await checkStageCommitMailboxes(box.subject, head, realExec);
+    if (privateAncestor) expect(retry).toMatchObject({ status: "refused", error: expect.stringContaining(`${shortId(privateAncestor)} author identity`) });
+    else expect(retry).toEqual({ status: "clear" });
     expect(await git(cwd, "rev-parse", "refs/remotes/origin/main")).toBe(published);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });

@@ -8,7 +8,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import path from "node:path";
 
-import { checkStageCommitMailboxes, commitPipelineStage, currentPipelineBranchHead, isPublicationMailboxRefusal, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
+import { checkStageCommitMailboxes, commitPipelineStage, currentPipelineBranchHead, isPublicationMailboxRefusal, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl, type StageMailboxCheck } from "./git";
 import { pipelinePublishesRemoteBranch } from "./publication";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -250,8 +250,8 @@ export async function commitAndAdoptStageBranch(
     : other.branch === name && !pipelineTerminal(other));
   const sourceOwner = ownerOf(source);
   if (sourceOwner) return refused(`another pipeline owns the stage branch (pipeline ${sourceOwner.id})`);
-  const checkMailboxes = async (head: string): Promise<string | null> => {
-    if (!attempt || !pipelinePublishesRemoteBranch(pipeline)) return null;
+  const checkMailboxes = async (head: string): Promise<StageMailboxCheck> => {
+    if (!attempt || !pipelinePublishesRemoteBranch(pipeline)) return { status: "clear" };
     return checkStageCommitMailboxes(pipeline, head, exec);
   };
   const retainCustodyHead = async (error: string, expected: string): Promise<PipelineGitResult> => {
@@ -279,8 +279,10 @@ export async function commitAndAdoptStageBranch(
       if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) return { ok: false,
         error: "settling the stage push: the lane head cannot be read; both tips are preserved", custodyRefusedHead: null };
       custodyHead = head.stdout.trim();
-      const mailboxRefusal = await checkMailboxes(custodyHead);
-      if (mailboxRefusal) {
+      const mailboxCheck = await checkMailboxes(custodyHead);
+      if (mailboxCheck.status === "deferred") return { ok: false, error: mailboxCheck.error, deferred: true };
+      if (mailboxCheck.status === "refused") {
+        const mailboxRefusal = mailboxCheck.error;
         if (!isPublicationMailboxRefusal(mailboxRefusal)) return refuseMailbox(custodyHead, mailboxRefusal);
         // Preserve eligible uncommitted output in the ordinary controller
         // commit before pinning the complete tree for attribution repair.
@@ -296,8 +298,9 @@ export async function commitAndAdoptStageBranch(
       // A proved push can fast-forward the checkout. Check the resulting SHA
       // before handing it to the controller as the accepted stage head.
       if (settled?.ok && settled.sha !== custodyHead) {
-        const error = await checkMailboxes(settled.sha);
-        if (error) return refuseMailbox(settled.sha, error);
+        const mailboxCheck = await checkMailboxes(settled.sha);
+        if (mailboxCheck.status === "deferred") return { ok: false, error: mailboxCheck.error, deferred: true };
+        if (mailboxCheck.status === "refused") return refuseMailbox(settled.sha, mailboxCheck.error);
       }
       return settled;
     });
@@ -383,11 +386,12 @@ export async function commitAndAdoptStageBranch(
   }
   // Park identity repairs after adoption establishes the owned checkout.
   // lastPassedCommit still names the predecessor until this check succeeds.
-  const mailboxRefusal = await checkMailboxes(committed.sha);
+  const mailboxCheck = await checkMailboxes(committed.sha);
+  if (mailboxCheck.status === "deferred") return { ok: false, error: mailboxCheck.error, deferred: true };
   const finalHead = (await exec("git", ["rev-parse", "HEAD"], cwd));
   const finalBranch = (await exec("git", ["branch", "--show-current"], cwd));
   if (finalHead.code !== 0 || finalHead.stdout.trim() !== committed.sha || finalBranch.code !== 0 || finalBranch.stdout.trim() !== destination) {
     return refused("the adopted checkout moved before acceptance");
   }
-  return mailboxRefusal ? refuseMailbox(committed.sha, mailboxRefusal) : committed;
+  return mailboxCheck.status === "refused" ? refuseMailbox(committed.sha, mailboxCheck.error) : committed;
 }
