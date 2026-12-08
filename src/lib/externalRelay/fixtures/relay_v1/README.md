@@ -271,7 +271,8 @@ The design at that revision, `docs/design/relay-guest-mode.md` sections 3.1
 and 4, limits arbitrary history-item media to guest photos. Documents retain
 the trigger/direct-parent rule. All fixture identifiers are synthetic.
 
-The claim advertises `relay_guest_answers` together with `requester_context`.
+The claim advertises `relay_guest_answers`, `requester_context` and
+`relay_isolated_requesters`.
 Guest requests preserve `delivery`, require final-only delivery and handoff-only
 service tools, and offer handoff even with an empty index. Neither structured
 answers nor native owner answers accept ignore. Final text is bounded by
@@ -328,4 +329,4 @@ final validation. A missing delivery field keeps the prior defaults.
 
 | Guest capture | Bytes | SHA-256 |
 |---|---:|---|
-| `install_guest_loop.json` | 845 | `3397b1f7c5bdf32f195fc2534a562413bebf5d3fba446d15cbda742b28a5ab41` |
+| `install_guest_loop.json` | 880 | `e373f347cc89400f41a1b001f29549d17e0710bcc9e182ad2da1e1bbd684b0a4` |

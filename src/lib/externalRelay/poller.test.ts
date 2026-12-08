@@ -1124,13 +1124,13 @@ test("claim advertises on-demand tools only when the stored descriptor offers th
   expect(relayClaimCapabilities().features).not.toContain("relay_tools_on_demand");
 });
 
-test("claim keeps isolated guest requester routing off until the paired release", () => {
+test("claim keeps isolated guest support gated regardless of the cached descriptor", () => {
   const legacy = relayClaimCapabilities({ features: [] }).features;
   expect(legacy).toContain("relay_guest_answers");
   expect(legacy).toContain("requester_context");
   expect(legacy).not.toContain("relay_isolated_requesters");
   expect(relayClaimCapabilities().features).toEqual(legacy);
-  expect(relayClaimCapabilities({ features: [] }).features).toEqual(legacy);
+  expect(relayClaimCapabilities({ features: ["relay_isolated_requesters"] }).features).toEqual(legacy);
 });
 
 test("inbound media is advertised only when the descriptor offers it and includes requester context", () => {
