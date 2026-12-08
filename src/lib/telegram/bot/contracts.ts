@@ -55,7 +55,6 @@ export type TelegramBotErrorCode =
   | "document_too_large"
   | "document_secret"
   | "document_roots_invalid"
-  | "confirmation_invalid"
   | "format_invalid"
   | "reaction_invalid"
   | "reaction_not_allowed"

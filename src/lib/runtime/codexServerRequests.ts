@@ -1,11 +1,12 @@
 import type { CodexPinnedProtocol } from "@/lib/accounts/codexPinnedProtocol";
-import type { ServerRequest } from "@/lib/accounts/protocol/0.167.0/types/ServerRequest";
+import type { ServerRequest as LegacyServerRequest } from "@/lib/accounts/protocol/0.167.0/types/ServerRequest";
 import type { CommandExecutionRequestApprovalResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/CommandExecutionRequestApprovalResponse";
 import type { FileChangeRequestApprovalResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/FileChangeRequestApprovalResponse";
 import type { PermissionsRequestApprovalResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/PermissionsRequestApprovalResponse";
 import type { ToolRequestUserInputResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/ToolRequestUserInputResponse";
 import type { McpServerElicitationRequestResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/McpServerElicitationRequestResponse";
 import type { DynamicToolCallResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/DynamicToolCallResponse";
+import type { JsonValue } from "@/lib/accounts/protocol/0.167.0/types/serde_json/JsonValue";
 import type { ChatgptAuthTokensRefreshResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/ChatgptAuthTokensRefreshResponse";
 import type { AttestationGenerateResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/AttestationGenerateResponse";
 import type { CurrentTimeReadResponse } from "@/lib/accounts/protocol/0.167.0/types/v2/CurrentTimeReadResponse";
@@ -14,6 +15,10 @@ import type { ExecCommandApprovalResponse } from "@/lib/accounts/protocol/0.167.
 import { isDeepStrictEqual } from "node:util";
 import { codexAttentionActions } from "./codexAttentionActions";
 
+type DynamicToolCall = Extract<LegacyServerRequest, { method: "item/tool/call" }>;
+type ServerRequest = Exclude<LegacyServerRequest, DynamicToolCall>
+  | (DynamicToolCall & { params: { supportedResultFormat?: "structuredContent" | null } });
+
 export type CodexServerRequestMethod = ServerRequest["method"];
 export type CodexServerResponses = {
   "item/commandExecution/requestApproval": CommandExecutionRequestApprovalResponse;
@@ -21,7 +26,7 @@ export type CodexServerResponses = {
   "item/permissions/requestApproval": PermissionsRequestApprovalResponse;
   "item/tool/requestUserInput": ToolRequestUserInputResponse;
   "mcpServer/elicitation/request": McpServerElicitationRequestResponse;
-  "item/tool/call": DynamicToolCallResponse;
+  "item/tool/call": DynamicToolCallResponse | { structuredContent: JsonValue; success: boolean } | { errorMessage: string; success: false };
   "account/chatgptAuthTokens/refresh": ChatgptAuthTokensRefreshResponse;
   "attestation/generate": AttestationGenerateResponse;
   "currentTime/read": CurrentTimeReadResponse;
@@ -136,6 +141,9 @@ export function encodeCodexServerResponse(protocol: CodexPinnedProtocol, method:
   if (params !== undefined) {
     const request = decodeCodexServerRequest(protocol, 0, method, params);
     const result = object(value);
+    if (request.method === "item/tool/call" && request.params.supportedResultFormat !== "structuredContent" && !Object.hasOwn(result, "contentItems")) {
+      throw new Error("Codex dynamic tool call did not offer structured results");
+    }
     if (request.method === "item/commandExecution/requestApproval") {
       const offered = request.params.availableDecisions;
       const decision = result.decision;
