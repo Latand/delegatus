@@ -39,6 +39,7 @@ import {
   type RuntimeDeliveryMode,
   type RuntimeDeliveryFailure,
   type RuntimeOperationReceipt,
+  type RuntimeOperationResult,
   type RuntimeReceiptStatus,
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
@@ -573,7 +574,9 @@ async function fenceOperation(
       try {
         await client.transitionOperation(operationId, "failed", { reason: SEND_UNVERIFIED_REASON });
       } catch (error) {
-        const current = await client.operationStatus(operationId);
+        let current: RuntimeOperationResult | null;
+        try { current = await client.operationStatus(operationId); }
+        catch { throw error; }
         const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
         if (verdict) return verdict;
         throw error;
@@ -588,7 +591,9 @@ async function fenceOperation(
   } catch (error) {
     // Acceptance can win between the read and the fence. Its actual outcome
     // must answer the operator before a stale read can call a resend safe.
-    const current = await client.operationStatus(operationId, { currentRetryLeaf: true });
+    let current: RuntimeOperationResult | null;
+    try { current = await client.operationStatus(operationId, { currentRetryLeaf: true }); }
+    catch { throw error; }
     const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
     if (verdict) return verdict;
     if (current && !pristineJournalAdmission(current.receipt)) {

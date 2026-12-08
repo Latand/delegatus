@@ -57,5 +57,10 @@ export function requestStructuredDeliveryQueue(waitMs = 5_000): void | Promise<v
 }
 
 export function kickStructuredDeliveryQueue(freshAdmission = false, conversationId?: string, operationId?: string): void | Promise<void> {
-  return freshAdmission ? signalStore.__llvStructuredDeliveryKick?.(true, conversationId, operationId) : signalStore.__llvStructuredDeliveryKick?.();
+  if (freshAdmission) {
+    const kick = signalStore.__llvStructuredDeliveryKick;
+    if (!kick) throw new Error("structured delivery controller is unavailable for operation acknowledgement");
+    return kick(true, conversationId, operationId);
+  }
+  return signalStore.__llvStructuredDeliveryKick?.();
 }

@@ -1762,6 +1762,16 @@ export async function enqueueStructuredMessage(
       || typeof client.operationStatus !== "function") return null;
     let result: RuntimeOperationResult | null = null;
     try { result = await client.operationStatus(reservation.command.operationId); } catch { /* the queue's standing record still owns its attempt */ }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && ["delivered", "turn-started", "steered"].includes(result.receipt.status)) {
+      return { ok: true, structured: true, target: conversation.id, outcome: "delivered",
+        operationId: result.operationId, receipt: result.receipt };
+    }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+      return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+        status: 409, operationId: result.operationId, receipt: result.receipt };
+    }
     if (!result || result.operationId !== reservation.command.operationId
       || !["queued", "pending", "delivering"].includes(result.receipt.status)) {
       if (reservation.command.kind === "inject") {

@@ -2607,7 +2607,10 @@ export async function bindStructuredDeliveryQueue(
   state.activeQueue = queue;
   state.activeRegistry = registry;
   setStructuredDeliveryKick((freshAdmission = false, conversationId, operationId) => {
-    if (stopped) return;
+    if (stopped) {
+      if (freshAdmission) throw new Error("structured delivery controller has stopped before writer acknowledgement");
+      return;
+    }
     /* A fresh admission always owns its own pass. An observer kick cancels the
        pending wake only when the queue can start a pass; during listing
        backoff, drain() will refuse the pass and its retrySoon callback must not

@@ -953,7 +953,7 @@ export class StructuredDeliveryQueue {
   /** #1560: injections whose engine write is done and whose canonical evidence
       is still being read, detached from the pass that issued them. */
   private readonly activeInjections = new Map<string, Promise<void>>();
-  private readonly injectionAcks = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  private readonly injectionAcks = new Map<string, { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void }>();
   private readonly requestedInjectionAcks = new Set<string>();
   /** The conversations those compactions belong to. Reads block on this rather
       than on a whole-group barrier, so an unfinished compaction holds messages
@@ -1062,7 +1062,15 @@ export class StructuredDeliveryQueue {
     if (this.retirementExecutor.retired) return Promise.resolve();
     if (operationId) this.requestedInjectionAcks.add(operationId);
     const running = this.freshDrains.get(conversationId);
-    if (running) { this.freshReruns.add(conversationId); return running.then(() => this.waitInjectionAck(operationId)); }
+    if (running) {
+      this.freshReruns.add(conversationId);
+      return running.then(() => this.waitInjectionAck(operationId)).finally(() => {
+        if (operationId) {
+          this.requestedInjectionAcks.delete(operationId);
+          this.injectionAcks.delete(operationId);
+        }
+      });
+    }
     this.retirementExecutor.draining = true;
     const run = (async () => {
       do {
@@ -1072,6 +1080,10 @@ export class StructuredDeliveryQueue {
         if (this.lanes.has(conversationId)) break;
       } while (this.freshReruns.has(conversationId) && !this.retirementExecutor.retired);
     })().then(() => this.waitInjectionAck(operationId)).finally(() => {
+      if (operationId) {
+        this.requestedInjectionAcks.delete(operationId);
+        this.injectionAcks.delete(operationId);
+      }
       this.freshDrains.delete(conversationId);
       this.retirementExecutor.draining = this.activeDrain !== null || this.freshDrains.size > 0;
       if (!this.retirementExecutor.draining && this.retirementExecutor.pendingClaims.size === 0) retirementExecutors.delete(this.executorId);
@@ -1086,8 +1098,8 @@ export class StructuredDeliveryQueue {
     const ack = this.injectionAcks.get(operationId);
     this.requestedInjectionAcks.delete(operationId);
     if (!ack) throw new Error("context injection writer acknowledgement is unavailable");
-    await ack.promise;
-    this.injectionAcks.delete(operationId);
+    try { await ack.promise; }
+    finally { this.injectionAcks.delete(operationId); }
   }
 
   private resumeFreshAdmission(conversationId: string): void {
@@ -2485,7 +2497,7 @@ export class StructuredDeliveryQueue {
       if (effect.kind === "send" && effect.policy === "context-or-queue"
         && effect.turnId === undefined && !effect.content.images.length && !effect.runtime
         && health.status === "active" && health.turnId && health.activeFlags.includes(NATIVE_INJECT_CAPABILITY)
-        && hostSupportsInject(host)) {
+        && hostSupportsInject(host) && host.supportsActiveTurnInject !== false) {
         const binding = await this.checking(lane, effect, "reading context injection ownership",
           () => readEvidence(() => this.port.injectionBinding?.(effect.conversationId) ?? null));
         if (!binding.readable || !binding.value) {
@@ -2531,8 +2543,8 @@ export class StructuredDeliveryQueue {
       /* A host whose engine reads an interrupt as the operator refusing the
          running tool call (Claude) takes an `interrupt-active` send as the
          next turn's input: it waits for the turn, and never interrupts it. */
-      const waitsForTurn = effect.policy === "interrupt-active" && !steerByInterrupt
-        && host.sendWaitsForRunningTurn === true;
+      const waitsForTurn = (effect.policy === "context-or-queue" && host.supportsActiveTurnInject === false
+        || (effect.policy === "interrupt-active" && !steerByInterrupt && host.sendWaitsForRunningTurn === true));
       const replacesTurn = (effect.policy === "interrupt-active" && !waitsForTurn) || steerByInterrupt;
       const replacementIsActive = replacesTurn
         && (health.status === "active" || health.status === "attention")
@@ -2559,11 +2571,13 @@ export class StructuredDeliveryQueue {
          answer keeps the wait, and a seat keeps its combined inbox. */
       const nativeJoinsRunningTurn = host.supportsQueuedSend === true && host.coalescesQueuedInput === true
         && host.sendWaitsForRunningTurn === true && host.acceptsInputDuringTurn === true && effect.kind === "send"
+        && effect.policy !== "context-or-queue"
         && (effect.turnId === undefined || effect.turnId === health.turnId) && !effect.onlyIfIdle
         && effect.origin?.role !== "owner-relay"
         && (effect.policy === "queue" || steerOrQueue || waitsForTurn)
         && health.status === "active" && Boolean(health.turnId);
       const joinsRunningTurn = nativeJoinsRunningTurn || (waitsForTurn && host.acceptsInputDuringTurn === true && effect.kind === "send"
+        && effect.policy !== "context-or-queue"
         && effect.origin?.kind === "operator" && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
         && health.status === "active" && Boolean(health.turnId));
       const queuesDuringTurn = joinsRunningTurn || (host.supportsQueuedSend === true && effect.kind === "send"
@@ -3524,14 +3538,17 @@ export class StructuredDeliveryQueue {
     let acknowledge: (() => void) | null = null;
     if (this.requestedInjectionAcks.has(effect.operationId)) {
       let resolve!: () => void;
-      const acknowledgement = new Promise<void>(done => { resolve = done; });
+      let reject!: (error: Error) => void;
+      const acknowledgement = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+      void acknowledgement.catch(() => {});
       acknowledge = resolve;
-      this.injectionAcks.set(effect.operationId, { promise: acknowledgement, resolve });
+      this.injectionAcks.set(effect.operationId, { promise: acknowledgement, resolve, reject });
     }
     const releaseAttempt = () => {
-      acknowledge?.();
-      this.requestedInjectionAcks.delete(effect.operationId);
-      this.injectionAcks.delete(effect.operationId);
+      if (acknowledge) {
+        this.injectionAcks.get(effect.operationId)?.reject(new Error("context injection writer did not acknowledge the native write"));
+        if (!this.requestedInjectionAcks.has(effect.operationId)) this.injectionAcks.delete(effect.operationId);
+      }
       this.activeInjections.delete(effect.operationId);
     };
     const transitionAttempt = (

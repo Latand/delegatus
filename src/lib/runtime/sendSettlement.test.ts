@@ -365,7 +365,9 @@ test("live admission waits for the writer to refuse an ended bound turn", async 
       clientMessageId: "live-turn-race", operationId: "live-turn-race", kind: "inject", text: "preserve this context",
     }, {
       enabled: () => true, registry: () => active.registry, client: () => active.client,
-      kick: (_fresh, conversationId) => queue.drainFreshAdmission(conversationId!), requestMigrationTick: () => {},
+      kick: (_fresh, conversationId, operationId) => queue.drainFreshAdmission(conversationId!, operationId),
+      injectionAck: (conversationId, operationId) => queue.drainFreshAdmission(conversationId, operationId),
+      requestMigrationTick: () => {},
     });
     expect(result).toMatchObject({ ok: false, status: 409, error: "stale-turn" });
     expect(insertions).toBe(0);
@@ -1353,6 +1355,7 @@ test("a custody refusal survives an unreadable status reread and leaves the pris
       now: AFTER_THE_WINDOW,
     });
     expect(answered?.state).toBe("in-flight");
+    expect(custodyRefused).toBe(true);
     expect(active.registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe("delivery-uncertain");
     expect(active.journal.operationResult(operationId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
     expect(active.journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${operationId}`]);

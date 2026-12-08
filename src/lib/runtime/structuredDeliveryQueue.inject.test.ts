@@ -358,20 +358,25 @@ test("a writer replacement during the delivery claim refuses the bound injection
   expect(transitions.at(-1)?.reason).toBe("stale-generation");
 });
 
-test("a fresh injection admission waits for the bound writer's delayed refusal", async () => {
+test("a fresh injection admission propagates the bound writer's delayed refusal", async () => {
   let refuse!: (error: Error) => void;
   let inserted = 0;
   let settled = false;
   const delayed = new Promise<RuntimeInjectOutcome>((_resolve, reject) => { refuse = reject; });
   const probe = probeHost({ activeTurnRef: "turn-live", inject: async () => delayed.then(outcome => { inserted += 1; return outcome; }) });
   const { queue, transitions } = injectQueue(probe, { turnId: "turn-live" });
-  const admission = queue.drainFreshAdmission("conversation-one", "inject-one").then(() => { settled = true; });
+  const admission = queue.drainFreshAdmission("conversation-one", "inject-one").then(() => {
+    settled = true;
+    return null;
+  }, error => error);
   for (let turn = 0; turn < 20 && !transitions.some(row => row.status === "delivering"); turn += 1) await Promise.resolve();
   expect(transitions.map(row => row.status)).toEqual(["delivering"]);
   expect(settled).toBe(false);
   refuse(new StructuredInjectError("stale-turn", "refused"));
-  await admission;
-  expect(settled).toBe(true);
+  const refusal = await admission;
+  expect(refusal).toBeInstanceOf(Error);
+  expect((refusal as Error).message).toContain("writer did not acknowledge");
+  expect(settled).toBe(false);
   expect(inserted).toBe(0);
   expect(transitions.at(-1)).toMatchObject({ status: "failed", reason: "stale-turn" });
 });
@@ -379,7 +384,9 @@ test("a fresh injection admission waits for the bound writer's delayed refusal",
 test("a failed journal delivery claim releases the injection waiter and allows a clean retry", async () => {
   let rejectClaim!: (error: Error) => void;
   let holdClaim = true;
+  let claimEntered!: () => void;
   let releaseClaim!: () => void;
+  const claimStarted = new Promise<void>(resolve => { claimEntered = resolve; });
   const claimHeld = new Promise<void>(resolve => { releaseClaim = resolve; });
   const claimFailure = new Promise<void>((_resolve, reject) => { rejectClaim = reject; });
   const probe = probeHost({ activeTurnRef: null });
@@ -398,16 +405,19 @@ test("a failed journal delivery claim releases the injection waiter and allows a
     transition: async (operationId, status, details) => {
       if (status === "delivering" && holdClaim) {
         holdClaim = false;
+        claimEntered();
         await Promise.race([claimHeld, claimFailure]);
       }
       transitions.push({ operationId, status, ...details });
     },
-  }, () => probe.host, { passBudgetMs: 5 });
+  }, () => probe.host, undefined, undefined, undefined, undefined, undefined, undefined, { passBudgetMs: 5 });
 
   let firstRejected = false;
   const firstAdmission = queue.drainFreshAdmission("conversation-one", "retry-inject").catch(() => { firstRejected = true; });
-  await new Promise(resolve => setTimeout(resolve, 20));
+  await claimStarted;
+  expect(firstRejected).toBe(false);
   expect(probe.injections).toEqual([]);
+  expect(transitions).toEqual([]);
   rejectClaim(new Error("journal delivering transition refused"));
   releaseClaim();
   await firstAdmission;

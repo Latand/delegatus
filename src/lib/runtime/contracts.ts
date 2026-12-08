@@ -439,8 +439,8 @@ export interface RuntimeSendCommand extends RuntimeCommandBase {
   contentDigest?: string;
   /** Privacy revision that must still be current when a pipeline first prompt dispatches. */
   roleMemoryRevision?: string;
-  /** context-or-queue chooses native context for a supported active host at dispatch,
-   * otherwise waits for an idle wake. A possibly written insertion is never retried. */
+  /** context-or-queue chooses native context only when the active host can
+   * bind that write to its live turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-if-active" | "steer-or-queue" | "interrupt-active";
   turnId?: string | null;
   /** Automatic continuation requires this same idle revision and writer at admission and execution. */

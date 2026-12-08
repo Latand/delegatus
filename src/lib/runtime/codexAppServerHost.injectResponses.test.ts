@@ -189,11 +189,12 @@ plugins = false
 test("real Codex: active-turn injection is explicitly refused before the unbound RPC", async () => {
   const f = await fixture();
   try {
+    expect(f.host.supportsActiveTurnInject).toBe(false);
     const send = await f.host.send({ id: "start-fixture-turn", text: "start fixture turn" });
     expect(send.outcome).toBe("turn-started");
     await until(() => f.requests.length === 1);
     const at = f.rpcOut.length;
-    const receipt = f.admit("active turn context", (send as { turnId: string }).turnId);
+    const receipt = f.admit("active turn context");
     await f.queue.drain();
     expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
     expect(f.requests).toHaveLength(1);
@@ -216,22 +217,18 @@ test("real Codex: idle injection persists with no generation", async () => {
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: interrupt runs while observation is pending; ending without proof settles uncertain", async () => {
+test("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
   const f = await fixture();
   try {
     const send = await f.host.send({ id: "start-interrupted-turn", text: "start fixture turn" });
     await until(() => f.requests.length === 1);
     const receipt = f.admit();
     await f.queue.drain();
-    expect(receipt().status).toBe("delivering");
-    /* This is an independently requested interrupt, not an injection fallback.
-       It settles while the observation is still pending in its thirty-second
-       window, so it cannot have waited for that observation. */
+    expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
     const interrupted = await f.interrupt((send as { turnId: string }).turnId);
     expect(interrupted.status).toBe("interrupted");
-    await until(() => receipt().status === "uncertain");
     await f.queue.drain();
-    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(0);
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 

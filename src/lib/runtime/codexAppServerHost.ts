@@ -1446,6 +1446,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     promise: Promise<{ deliveryId: string; acknowledged: true }>;
   }>();
   readonly supportsSteer = true;
+  readonly supportsActiveTurnInject = false;
   nativeQueue?: NativeQueueHost;
   private nativeQueueRevision = 0;
   private readonly selectedExecutable: string;
