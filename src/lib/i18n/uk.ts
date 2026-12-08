@@ -1788,6 +1788,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "receipt.human.switchWriterBusy": "Перемикається акаунт — журнал доставки зайнятий, перемикання повториться за мить",
   "receipt.human.modelChangeContextUnavailable": "Модель змінюється. Додайте контекст знову, коли зміна завершиться.",
   "receipt.human.liveContextNotAcknowledged": "Поточний хід не підтвердив доставку контексту. Чернетку відновлено.",
+  "receipt.human.liveContextPlacementUnavailable": "Codex не може гарантувати додавання контексту до активного ходу. Чернетку відновлено.",
   "receipt.human.noTurn": "немає активного ходу",
   "receipt.human.discarded": "Відкинуто",
   "receipt.human.unsupportedCapability": "Delegatus не має каналу для цієї команди тут",
@@ -5168,7 +5169,7 @@ export const uk: Record<keyof typeof en, Message> = {
      яку операція справді дає: текст стає частиною того, що модель прочитає
      НАСТУПНИМ, а це не те саме, що модель його вже прочитала. */
   "inject.action": "Додати в контекст",
-  "inject.hintActive": "Додає до вводу запущеного ходу, не перериваючи його. Прочитається на наступному кроці.",
+  "inject.hintActive": "Додає до активного ходу, якщо хост може гарантувати розміщення. Інакше дія відмовляє та відновлює чернетку.",
   "inject.hintIdle": "Зберігає в розмові для наступного запиту. Зараз нічого не запускає.",
   "inject.submitting": "Додаю в контекст\u2026",
   "inject.submitted": "Прийнято \u2014 квитанція підтвердить, коли дійде до треду",

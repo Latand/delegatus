@@ -376,6 +376,50 @@ test("a fresh injection admission waits for the bound writer's delayed refusal",
   expect(transitions.at(-1)).toMatchObject({ status: "failed", reason: "stale-turn" });
 });
 
+test("a failed journal delivery claim releases the injection waiter and allows a clean retry", async () => {
+  let rejectClaim!: (error: Error) => void;
+  let holdClaim = true;
+  let releaseClaim!: () => void;
+  const claimHeld = new Promise<void>(resolve => { releaseClaim = resolve; });
+  const claimFailure = new Promise<void>((_resolve, reject) => { rejectClaim = reject; });
+  const probe = probeHost({ activeTurnRef: null });
+  const effects: StructuredDeliveryEffect[] = [{
+    id: "effect:retry-inject", kind: "runtime.inject", eventSeq: 1,
+    payload: { kind: "inject", operationId: "retry-inject", conversationId: "conversation-one",
+      text: "retry after journal refusal", contentDigest: structuredContent("retry after journal refusal", []).contentDigest,
+      binding: { threadId: "thread-one", accountId: null, writerClaim: "owner:1" } },
+  }];
+  const transitions: Transition[] = [];
+  const queue = new StructuredDeliveryQueue({
+    effects: async () => effects,
+    status: async () => ({ status: "queued", revision: 1 }),
+    hostClaim: async () => "owner:1",
+    injectionBinding: () => ({ threadId: "thread-one", accountId: null, writerClaim: "owner:1" }),
+    transition: async (operationId, status, details) => {
+      if (status === "delivering" && holdClaim) {
+        holdClaim = false;
+        await Promise.race([claimHeld, claimFailure]);
+      }
+      transitions.push({ operationId, status, ...details });
+    },
+  }, () => probe.host, { passBudgetMs: 5 });
+
+  let firstRejected = false;
+  const firstAdmission = queue.drainFreshAdmission("conversation-one", "retry-inject").catch(() => { firstRejected = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(probe.injections).toEqual([]);
+  rejectClaim(new Error("journal delivering transition refused"));
+  releaseClaim();
+  await firstAdmission;
+  expect(firstRejected).toBe(true);
+  expect(probe.injections).toEqual([]);
+
+  await queue.drainFreshAdmission("conversation-one", "retry-inject");
+  expect(probe.injections).toHaveLength(1);
+  expect(transitions.filter(row => row.operationId === "retry-inject").map(row => row.status))
+    .toEqual(["delivering", "delivered"]);
+});
+
 
 for (const denied of [false, true]) test(`context injection rechecks the durable wake origin before writing (denied=${denied})`, async () => {
   const probe = probeHost({ activeTurnRef: "turn-live" });

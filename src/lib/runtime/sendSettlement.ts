@@ -841,8 +841,7 @@ function pastSettlementDeadline(
   const conversation = file.conversations[resolveConversationAlias(file, subject.conversationId)];
   /* The model-only replacement barrier owns pristine context until the new
      writer publishes (or the switch is cancelled), even after admission age. */
-  if (subject.kind === "inject" && (conversation?.reconfigure?.status === "applying"
-    || conversation?.reconfigure?.status === "queued")) return false;
+  if (subject.kind === "inject" && conversation?.reconfigure?.status === "applying") return false;
   if (recipientProvenDead(file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
@@ -1454,13 +1453,20 @@ async function settleSendReceipt(
       () => client.operationStatus(journalOperationId), readMs,
       "the delivery journal status is unavailable after a refused fence",
     );
-    if (fenced.reason.includes("recipient writer custody") && current.readable && current.value
-      && ["pending", "queued"].includes(current.value.receipt.status)
-      && pristineJournalAdmission(current.value.receipt)) {
+    if (fenced.reason.includes("recipient writer custody")) {
       if (!canExpire()) return recipientChanged ? reobserve() : sendReceiptFor(
         registry.deliverySnapshotForOperation(operationId), operationId,
       );
-      return { ...projected, ...routeFields(current.value.receipt) };
+      if (current.readable && current.value) {
+        const currentVerdict = journalVerdict(current.value.receipt.status, current.value.receipt.reason,
+          current.value.receipt.primaryFailure);
+        if (currentVerdict) return settleExpired(currentVerdict, "delivery-journal");
+        return { ...projected, ...routeFields(current.value.receipt) };
+      }
+      /* The journal itself refused the destructive fence for replacement
+         custody. A failed follow-up read cannot erase that refusal and let the
+         stale registry projection end the still-queued operation. */
+      return projected;
     }
   }
   return settleExpired(

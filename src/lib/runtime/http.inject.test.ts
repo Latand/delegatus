@@ -122,6 +122,7 @@ function chain(name: string, options: { activeTurnRef?: string | null; inject?: 
       registry: () => registry,
       enqueue: enqueueStructuredMessage,
       kick: () => {},
+      injectionAck: async (conversationId, operationId) => queue.drainFreshAdmission(conversationId, operationId),
     } as RuntimeHttpDependencies,
   };
 }
@@ -151,6 +152,55 @@ test("an injection posted to the route reaches the engine as an injection", asyn
   });
   expect(link.ledger.writes).toEqual([]);
   expect(link.journal.operationResult(body.operationId)?.receipt.status).toBe("delivered");
+  link.journal.close();
+});
+
+test("a held registry claim and an unreadable same-key status never return injection success", async () => {
+  const link = chain("inject-claim-held");
+  link.registry.beginDeliveryAttemptOffLoop = async () => ({ acquired: false });
+  const body = {
+    conversationId: link.conversationId,
+    text: "keep this synthetic injection pending",
+    idempotencyKey: "inject-claim-held-key",
+  };
+  const first = await handleRuntimeCommand(request(body), "inject", link.dependencies);
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ delivery: "uncertain", error: expect.stringContaining("writer acknowledgement") });
+
+  const client = link.dependencies.client!();
+  if (!client) throw new Error("synthetic runtime client is unavailable");
+  link.dependencies.client = () => ({
+    ...client,
+    operationStatus: async () => { throw new Error("synthetic unreadable journal status"); },
+  } as RuntimeHostClient);
+  const replay = await handleRuntimeCommand(request(body), "inject", link.dependencies);
+  expect(replay.status).toBe(503);
+  expect(await replay.json()).toMatchObject({ delivery: "uncertain", error: expect.stringContaining("writer acknowledgement") });
+  expect(link.ledger.injections).toEqual([]);
+  link.journal.close();
+});
+
+test("the composer route waits for the operation-scoped writer acknowledgement", async () => {
+  const link = chain("inject-ack-wait");
+  let releaseAck!: () => void;
+  const heldAck = new Promise<void>(resolve => { releaseAck = resolve; });
+  const actualAck = link.dependencies.injectionAck!;
+  link.dependencies.injectionAck = async (conversationId, operationId) => {
+    await heldAck;
+    await actualAck(conversationId, operationId);
+  };
+  let responseReady = false;
+  const pending = handleRuntimeCommand(request({
+    conversationId: link.conversationId,
+    text: "wait for writer decision",
+    idempotencyKey: "inject-ack-wait-key",
+  }), "inject", link.dependencies).then(response => { responseReady = true; return response; });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(responseReady).toBe(false);
+  releaseAck();
+  const response = await pending;
+  expect(response.status).toBe(202);
+  expect(link.ledger.injections).toHaveLength(1);
   link.journal.close();
 });
 

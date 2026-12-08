@@ -1309,6 +1309,56 @@ test("a journal that answers reads and refuses the fence still ends the send, an
   }
 });
 
+test("a custody refusal survives an unreadable status reread and leaves the pristine inject queued", async () => {
+  const active = fixture("inject-custody-reread");
+  try {
+    const operationId = "op_inject_custody_reread";
+    const clientMessageId = "inject-custody-reread-key";
+    const text = "synthetic context awaiting its replacement writer";
+    publishInjectionWriter(active, "writer:1", "turn-live");
+    active.journal.executeOperation({ kind: "reconfigure", operationId: "inject-custody-model-change",
+      conversationId: active.conversationId, idempotencyKey: "inject-custody-model-change",
+      model: "replacement-model", effort: "high", fast: false });
+    const held = active.registry.holdDelivery(active.conversationId, text, clientMessageId, "text", [], null,
+      { operationId, kind: "inject" });
+    if (held.state !== "assigned") throw new Error("fixture injection was not assigned");
+    if (!active.registry.beginDeliveryAttempt(held.id, active.generationId)) throw new Error("fixture injection was not claimed");
+    const admission = active.journal.executeOperation({ kind: "inject", operationId,
+      conversationId: active.conversationId, idempotencyKey: clientMessageId, text,
+      contentDigest: structuredContent(text, []).contentDigest, turnId: "turn-live" });
+    expect(admission.receipt.status).toBe("queued");
+    publishInjectionWriter(active, "writer:1", null);
+
+    let custodyRefused = false;
+    const replacementPendingClient = {
+      ...active.client,
+      operationStatus: async (id: string, options?: Parameters<RuntimeHostClient["operationStatus"]>[1]) => {
+        if (custodyRefused) throw new Error("status read unavailable after custody refusal");
+        return active.client.operationStatus(id, options);
+      },
+      transitionOperation: async (id: string, status: Parameters<RuntimeHostClient["transitionOperation"]>[1],
+        details?: Parameters<RuntimeHostClient["transitionOperation"]>[2],
+        options?: Parameters<RuntimeHostClient["transitionOperation"]>[3]) => {
+        try { return await active.client.transitionOperation(id, status, details, options); }
+        catch (error) {
+          if (error instanceof Error && error.message.includes("recipient writer custody")) custodyRefused = true;
+          throw error;
+        }
+      },
+    } as RuntimeHostClient;
+
+    const answered = await resolveSendReceipt(operationId, {
+      registry: active.registry,
+      client: replacementPendingClient,
+      now: AFTER_THE_WINDOW,
+    });
+    expect(answered?.state).toBe("in-flight");
+    expect(active.registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe("delivery-uncertain");
+    expect(active.journal.operationResult(operationId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    expect(active.journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${operationId}`]);
+  } finally { active.close(); }
+});
+
 test("an operation id nothing ever admitted is answered with nothing, not an invented in-flight state", () => {
   const active = fixture("unknown");
   try {

@@ -3528,7 +3528,20 @@ export class StructuredDeliveryQueue {
       acknowledge = resolve;
       this.injectionAcks.set(effect.operationId, { promise: acknowledgement, resolve });
     }
-    const releaseAttempt = () => { acknowledge?.(); this.activeInjections.delete(effect.operationId); };
+    const releaseAttempt = () => {
+      acknowledge?.();
+      this.requestedInjectionAcks.delete(effect.operationId);
+      this.injectionAcks.delete(effect.operationId);
+      this.activeInjections.delete(effect.operationId);
+    };
+    const transitionAttempt = (
+      status: StructuredDeliveryTransition,
+      details?: RuntimeTransitionDetails,
+      options?: RuntimeTransitionOptions,
+    ): Promise<boolean> => this.transitionUnlessSettled(effect.operationId, status, details, options).catch(error => {
+      releaseAttempt();
+      throw error;
+    });
     const assertOwner = this.captureHostOwner(effect.conversationId, host);
     const binding = effect.binding;
     const current = await readEvidence(() => this.port.injectionBinding?.(effect.conversationId) ?? null);
@@ -3540,13 +3553,13 @@ export class StructuredDeliveryQueue {
     if (!binding || !current.value || binding.threadId !== health.sessionKey
       || binding.threadId !== current.value.threadId || binding.accountId !== current.value.accountId
       || binding.writerClaim !== current.value.writerClaim) {
-      await this.transitionUnlessSettled(effect.operationId, wakeIfIdle ? "queued" : "failed", { reason: "stale-generation" });
+      await transitionAttempt(wakeIfIdle ? "queued" : "failed", { reason: "stale-generation" });
       releaseAttempt();
       if (wakeIfIdle) this.retrySoon();
       return true;
     }
     if (!hostSupportsInject(host)) {
-      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "unsupported-injection" });
+      await transitionAttempt("failed", { reason: "unsupported-injection" });
       releaseAttempt();
       return true;
     }
@@ -3555,21 +3568,30 @@ export class StructuredDeliveryQueue {
        a named turn must still be the one running. Refused BEFORE `delivering`,
        so a stale fence costs no durable actuation record at all. */
     if (effect.turnId !== undefined && effect.turnId !== health.turnId) {
-      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
+      await transitionAttempt("failed", { reason: "stale-turn" });
       releaseAttempt();
       return true;
     }
     /* The reads above can outlast this executor: a successor that replaced it,
        or a pass that let its lane go, may be handing this operation over now. */
     if (lane?.released || this.retirementExecutor.retired) { releaseAttempt(); return false; }
-    if (!await this.transitionUnlessSettled(effect.operationId, "delivering", {
-      turnId: health.turnId,
-      reason: deliveringOwnershipReason(wakeIfIdle ? `context:${this.executorId}` : this.executorId, { readable: true, value: binding.writerClaim }),
-    },
-    /* Only from a state nobody is delivering it in, as for a send: the journal
-       answers a second `delivering` write as a replay, and the engine does not
-       deduplicate an insertion, so a second executor has to be refused here. */
-    { fromStatuses: ["pending", "queued"] })) {
+    let deliveryClaimed: boolean;
+    try {
+      deliveryClaimed = await transitionAttempt("delivering", {
+        turnId: health.turnId,
+        reason: deliveringOwnershipReason(wakeIfIdle ? `context:${this.executorId}` : this.executorId, { readable: true, value: binding.writerClaim }),
+      },
+      /* Only from a state nobody is delivering it in, as for a send: the journal
+         answers a second `delivering` write as a replay, and the engine does not
+         deduplicate an insertion, so a second executor has to be refused here. */
+      { fromStatuses: ["pending", "queued"] });
+    } catch (error) {
+      /* Journal refusal can arrive after the acknowledgement budget. Drop this
+         operation's in-memory attempt on every exit so a later pass can retry
+         its queued row and the request waiter cannot remain parked forever. */
+      throw error;
+    }
+    if (!deliveryClaimed) {
       releaseAttempt();
       return true;
     }
@@ -3578,7 +3600,7 @@ export class StructuredDeliveryQueue {
       /* Replaced while the fence was being written. Nothing was handed over,
          so the operation goes back to the queue for the executor that drains
          this conversation now. */
-      await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "executor-retired" }, { fromStatuses: ["delivering"] });
+      await transitionAttempt("queued", { reason: "executor-retired" }, { fromStatuses: ["delivering"] });
       releaseAttempt();
       return false;
     }
@@ -3626,28 +3648,29 @@ export class StructuredDeliveryQueue {
          may have written, and saying `failed` there would tell a caller the
          context is absent when it may be sitting in the thread. */
       if (error instanceof StructuredDispatchDeferredError) {
-        await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
+        await transitionAttempt("queued", { reason });
         releaseAttempt();
         this.retrySoon();
         return true;
       }
       if (error instanceof StructuredSendRefusedError) {
-        await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
+        await transitionAttempt("failed", { reason });
         releaseAttempt();
         return true;
       }
       if (error instanceof StructuredInjectError && error.phase === "refused") {
         if (wakeIfIdle) {
-          await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
+          await transitionAttempt("queued", { reason });
           releaseAttempt();
           this.retrySoon();
           return true;
         }
-        await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
+        await transitionAttempt("failed", { reason });
         releaseAttempt();
         return true;
       }
-      await this.terminalizeUnverified(effect.operationId, `${INJECTION_UNVERIFIED_AFTER_ACTUATION}: ${reason}`);
+      try { await this.terminalizeUnverified(effect.operationId, `${INJECTION_UNVERIFIED_AFTER_ACTUATION}: ${reason}`); }
+      catch (settlementError) { releaseAttempt(); throw settlementError; }
       releaseAttempt();
       return true;
     }
@@ -3669,6 +3692,8 @@ export class StructuredDeliveryQueue {
       this.retrySoon();
     });
     this.activeInjections.set(effect.operationId, settle);
+    /* This operation now belongs to the detached observer. Keep its active
+       fence until that owner settles, while the admission waiter is released. */
     this.noteWait(effect, "dispatching", { wake: "none", detail: "handed over; its arrival has not been confirmed yet" });
     void settle.catch(() => undefined);
     return true;

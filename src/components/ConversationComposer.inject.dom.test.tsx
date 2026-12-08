@@ -1345,6 +1345,21 @@ test("a proven context refusal preserves words typed while the answer was pendin
   } finally { await act(async () => root.unmount()); }
 });
 
+test("a real-writer placement refusal restores the context draft and shows its reason", async () => {
+  injectAnswer = { ok: false, status: 409, operationId: "inject-live-refused",
+    receipt: { ...injectionReceipt("failed"), reason: "live-context-placement-unavailable" } };
+  const { host, root } = await mount();
+  try {
+    await type(host, "keep this for the current turn");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    await settleUntil(() => textarea(host).value.includes("keep this for the current turn"));
+    expect(textarea(host).value).toBe("keep this for the current turn");
+    expect(host.textContent).toContain("Codex cannot guarantee adding context to the running turn. Your draft is back.");
+    expect(host.textContent).not.toContain("Accepted — the receipt confirms when it reaches the thread");
+  } finally { await act(async () => root.unmount()); }
+});
+
 
 test("a delivered response after remount consumes the new composer's reattached document", async () => {
   holdInjection = true;

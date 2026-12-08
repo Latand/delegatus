@@ -1265,7 +1265,7 @@ export class RuntimeJournal {
         const pendingReconfigureStatus = pendingReconfigureReceipt
           ? (JSON.parse(pendingReconfigureReceipt.receipt_json) as RuntimeOperationReceipt).status : null;
         if (["pending", "queued", "applying"].includes(pendingReconfigureStatus ?? "")
-          || session?.writerStatus === "starting" || session?.writerStatus === "handoff") {
+          || session?.writerStatus?.host === "registering" || session?.writerStatus?.host === "recovering") {
           throw new Error("recipient writer custody is pending replacement");
         }
         /* Older send/steer rows predate persisted bindings; they retain the

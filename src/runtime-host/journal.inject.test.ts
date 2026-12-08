@@ -157,6 +157,26 @@ test("a pending model replacement protects a pristine injection before the new c
   } finally { journal.close(); }
 });
 
+test("a registering writer publication protects a pristine injection during startup", () => {
+  const journal = journalWithSession("registering-writer-custody", { turn: "idle", inject: true });
+  try {
+    const admitted = journal.executeOperation(injectCommand({ operationId: "registering-writer-inject" }));
+    journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
+      conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
+      hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
+      writerClaim: "owner:1", writerStatus: {
+        sessionKey: { engine: "codex", sessionId: "thread-one" }, writerClaim: "owner:1",
+        host: "registering", turn: "idle", activeTurnId: null,
+      },
+    } });
+    expect(() => journal.transitionOperation(admitted.operationId, "failed", { reason: "dead recipient" }, {
+      fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true,
+    })).toThrow("recipient writer custody is pending replacement");
+    expect(journal.operationResult(admitted.operationId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    expect(journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${admitted.operationId}`]);
+  } finally { journal.close(); }
+});
+
 test("canonical read-back may settle the original inject operation", () => {
   const journal = journalWithSession("canonical-inject-ack", { turn: "idle", inject: true });
   try {

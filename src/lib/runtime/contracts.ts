@@ -13,6 +13,7 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import type { NativeQueueCommand } from "./nativeQueueContracts";
 import type { MessageOrigin } from "./messageOrigin";
 import type { RuntimeImageCapability, StructuredImageRef } from "./structuredContent";
+export { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "./injectionReasons";
 
 export const RUNTIME_SCHEMA_VERSION = 1;
 export const RUNTIME_SCOPE_KINDS = ["session", "flow", "workflow", "task", "operation", "deployment", "edge", "account", "system"] as const;
@@ -95,8 +96,6 @@ export const RUNTIME_RECEIPT_STATUSES = [
 export type RuntimeReceiptStatus = (typeof RUNTIME_RECEIPT_STATUSES)[number];
 /** Absorbing terminal reason written when the operator discards a send. */
 export const RUNTIME_DELIVERY_DISCARDED_REASON = "delivery-discarded";
-export const MODEL_CHANGE_CONTEXT_UNAVAILABLE = "model-change-context-unavailable";
-export const LIVE_CONTEXT_NOT_ACKNOWLEDGED = "live-context-not-acknowledged";
 export const MODEL_CHANGE_AWAITS_CONTEXT = "model change is waiting for current-turn context delivery";
 /**
  * The longest idempotency key the runtime journal will admit (#1771).

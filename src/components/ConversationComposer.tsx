@@ -38,7 +38,7 @@ import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
-import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/contracts";
+import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/injectionReasons";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import { NativeQueuePanel } from "@/components/NativeQueuePanel";
 import {
@@ -5323,10 +5323,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
    *
    * The third thing the operator can do with a draft, beside sending it (which
    * interrupts) and queuing it (which waits). Native `thread/inject_items`
-   * appends it to the model-visible input: with a turn running it joins that
-   * turn and is read at its next model request, and with the thread idle it is
-   * stored and read by whatever asks next. No turn is interrupted and none is
-   * started, in either case.
+   * appends it to the model-visible input where the host can guarantee its
+   * placement. Idle history is supported; a host that cannot bind it to a live
+   * turn refuses it and restores the draft. No turn is interrupted or started.
    *
    * Refused HERE when it cannot work, before anything durable exists — a host
    * that has not advertised the capability, and an image payload the raw
@@ -5486,7 +5485,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         && answer.receipt.idempotencyKey === clientMessageId
         && answer.receipt.conversationId === structuredSession.session.conversationId
         && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn"
-          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED || answer.receipt.reason === "stale-generation");
+          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED || answer.receipt.reason === LIVE_CONTEXT_PLACEMENT_UNAVAILABLE
+          || answer.receipt.reason === "stale-generation");
       const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
       const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
       const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");
