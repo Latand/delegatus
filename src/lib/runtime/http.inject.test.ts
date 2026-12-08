@@ -142,8 +142,9 @@ test("an injection posted to the route reaches the engine as an injection", asyn
      command enqueue builds must be one the journal will admit. */
   expect(response.status).toBe(200);
   const body = await response.json() as { operationId: string; receipt?: { kind: string; status: string } };
-  expect(body.receipt.kind).toBe("inject");
-  expect(["delivering", "delivered"]).toContain(body.receipt.status);
+  expect(body.receipt).toBeDefined();
+  expect(body.receipt!.kind).toBe("inject");
+  expect(["delivering", "delivered"]).toContain(body.receipt!.status);
 
   await link.drain();
 
