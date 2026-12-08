@@ -244,8 +244,10 @@ test("provider recovery retires its own running cut through the production callb
 
 test("ordinary idle retirement rechecks live work inside registry writer admission", async () => {
   const f = fixture();
-  f.deps.registry.deliveryWriteOrBusy = async (context: { label?: string }, write: () => unknown) => {
-    if (context.label === "registry.terminateInactiveStructuredHost") f.snapshot.heldDeliveries["new-held-work"] = {};
+  f.deps.registry.deliveryWriteOrBusy = async (context: unknown, write: () => unknown) => {
+    if ((context as { label?: string }).label === "registry.terminateInactiveStructuredHost") {
+      (f.snapshot.heldDeliveries as Record<string, unknown>)["new-held-work"] = {};
+    }
     return write();
   };
   f.deps.registry.terminateInactiveStructuredHost = () => true;
