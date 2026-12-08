@@ -142,7 +142,9 @@ export function SecretRequestCard({ request, onCollapse, onUpdate }: {
   const role = requester.stage ? t("secretRequest.role.stage")
     : requester.role === "orchestrator" || requester.role === "agent" ? t(seatKey(request.project, `secretRequest.role.${requester.role}`)) : t("secretRequest.role.agent");
   const source = [...new Set([requester.title, role].filter(Boolean))];
-  const reason = request.purpose.split(/\r?\n/, 1)[0] ?? "";
+  /* The explanation's first line stands over the field, whole; the rest waits under «Details». */
+  const [reason = "", ...more] = request.purpose.split(/\r?\n/);
+  const rest = more.join("\n").trim();
   const focus = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
   const row = "min-w-0 [overflow-wrap:anywhere]";
   return (
@@ -154,7 +156,7 @@ export function SecretRequestCard({ request, onCollapse, onUpdate }: {
         <time dateTime={new Date(request.createdAt).toISOString()} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(new Date(request.createdAt).toISOString(), locale)}</time>
       </FoldHeader>
       <div className="flex min-w-0 flex-col gap-2 px-3 pb-1 pt-2 text-ui leading-snug text-primary has-[details[open]]:pb-3">
-        <p data-secret-reason="" className="m-0 truncate text-secondary" dir="auto" title={request.purpose}>{reason}</p>
+        <p data-secret-reason="" className="m-0 text-secondary [overflow-wrap:anywhere]" dir="auto">{reason}</p>
         {unencrypted() ? <p role="status" className="m-0 text-label text-warning">{t("secretRequest.unencrypted")}</p> : null}
         <form onSubmit={(event) => { event.preventDefault(); void submit("value"); }} autoComplete="off" className="flex min-w-0 flex-col gap-1.5">
           <div className="relative flex min-w-0">
@@ -215,10 +217,10 @@ export function SecretRequestCard({ request, onCollapse, onUpdate }: {
                 <span>{t("secretRequest.waitsUntil", { at: waitingUntil })}</span>
               </dd>
             </div>
-            <div className={row}>
+            {rest ? <div className={row}>
               <dt className="font-semibold text-primary">{t("secretRequest.purpose")}</dt>
-              <dd className="m-0 whitespace-pre-line" dir="auto">{request.purpose}</dd>
-            </div>
+              <dd className="m-0 whitespace-pre-line" dir="auto">{rest}</dd>
+            </div> : null}
           </dl>
         </details>
       </div>
