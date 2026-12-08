@@ -647,7 +647,7 @@ test("list_pipelines pages through active and archived lanes with one order and 
     state: "draft", srcPath: null, srcConversationId: null, now, spec: "é".repeat(6500) });
   const newer = lane("z-newer", "2026-11-05T12:00:00.000Z");
   const older = lane("older", "2026-11-02T12:00:00.000Z");
-  const archived = lane("a-archived", newer.createdAt, OWN, "Archived lane PR #2800");
+  const archived = lane("a-archived", newer.createdAt, "archived-board", "Archived lane PR #2800");
   const foreign = lane("foreign-archive", AT, FOREIGN, "Foreign archive PR #2800");
   for (const record of [archived, foreign]) {
     record.state = "completed";
@@ -658,8 +658,9 @@ test("list_pipelines pages through active and archived lanes with one order and 
   const archiveAt = Date.parse(AT) + 4 * 24 * 60 * 60 * 1000;
   expect(await archiveSettledPipelines(archiveAt)).toBe(2);
   expect(loadArchivedPipelines().map(row => row.id).sort()).toEqual([archived.id, foreign.id].sort());
+  expect(persistProjectAliases([{ source: archived.project, target: OWN, displayName: "Example Board" }])).toBe(true);
 
-  const filters = { project: OWN, includeClosed: true };
+  const filters = { project: archived.project, includeClosed: true };
   const first = await h.call("list_pipelines", { ...filters, full: false, limit: 2 });
   expect(first).toMatchObject({ ok: true, total: 3, count: 2, remainingCount: 1, hasMore: true,
     cursorReset: false, pipelines: [{ id: newer.id }, { id: archived.id, state: "completed" }] });
@@ -701,6 +702,55 @@ test("list_pipelines pages through active and archived lanes with one order and 
   expect(await h.call("list_pipelines", { project: OWN, full: false })).toMatchObject({
     ok: true, total: 1, count: 1, hasMore: false, nextCursor: null, pipelines: [{ id: older.id }],
   });
+});
+
+test.each([
+  { view: "another project's open lanes", args: { project: FOREIGN, state: "open" }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project's explicit states", args: { project: FOREIGN, state: ["running", "paused"] }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project without a state filter", args: { project: FOREIGN }, ids: ["lane-completed", "lane-paused", "lane-running"] },
+  { view: "an unscoped read", args: { state: "open" }, ids: ["lane-paused", "lane-running", "lane-own"] },
+])("list_pipelines hot projection covers $view after a scoped read", async ({ args, ids }) => {
+  const h = await harness(); h.indexed();
+  const lane = (id: string, project: string, state: "running" | "paused" | "completed", offset: number) => {
+    const now = new Date(Date.parse(AT) + offset * 1000).toISOString();
+    const record = buildPipeline({ id, project, task: `Lane ${id}`, repoDir: h.folder,
+      stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now });
+    record.state = state;
+    if (state === "completed") {
+      record.closedAt = now;
+      record.cursor = null;
+    }
+    return record;
+  };
+  savePipelines([
+    lane("lane-own", OWN, "running", 0),
+    lane("lane-completed", FOREIGN, "completed", 3),
+    lane("lane-paused", "foreign-old", "paused", 2),
+    lane("lane-running", FOREIGN, "running", 1),
+  ]);
+  h.mode("agent"); h.seat(null);
+  const source = h.domain.pipelineSelectionSource!()!;
+  const index = boardSelection(source.filename, "pipelines");
+  const ownArgs = { project: OWN, state: "open", full: false };
+  const own = await h.call("list_pipelines", ownArgs);
+  expect(own).toMatchObject({ ok: true, count: 1, total: 1, pipelines: [{ id: "lane-own" }] });
+
+  const { rebuilds, metadataRows } = index.work;
+  expect(rebuilds).toBe(1);
+  expect(await h.call("list_pipelines", ownArgs)).toEqual(own);
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
+
+  const expected = {
+    ok: true, total: ids.length, count: ids.length, hasMore: false, nextCursor: null,
+    pipelines: ids.map(id => ({ id })),
+  };
+  expect(await h.call("list_pipelines", { ...args, full: false })).toMatchObject(expected);
+  if (args.project) {
+    expect(await h.call("list_pipelines", { ...args, project: "foreign-old", full: false })).toMatchObject(expected);
+  }
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
 });
 
 test("includeClosed project index bootstrap reads only that project's archive metadata", async () => {

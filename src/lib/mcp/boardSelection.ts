@@ -103,7 +103,9 @@ export class BoardSelection {
         if (updates.some(update => !update.changes.length)) {
           this.work.rebuilds++;
           this.db.exec("DELETE FROM rows; DELETE FROM terms; DELETE FROM links;");
-          const projectKeys = project ? [project, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === project)] : [];
+          // Hot pipelines share one index across project pages and unscoped task links.
+          const indexedScope = this.collection === "pipelines" && this.collections.length === 1 ? "" : project;
+          const projectKeys = indexedScope ? [indexedScope, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === indexedScope)] : [];
           const readRows = source.query<Metadata, SQLQueryBindings[]>(this.metadataSql(projectKeys));
           // Active rows take precedence, as they do in the by-id reader.
           for (const collection of [...this.collections].reverse()) {
@@ -240,11 +242,12 @@ export class BoardSelection {
       let record = keyed.get(candidate.id);
       if (!record) { this.work.recordReads++; record = source.read(candidate.id) ?? undefined; }
       if (!record) continue;
-      // A malformed active row can shadow an archived row with the same id in
-      // the by-id reader. Never project that fallback under the active row's
-      // indexed project or count it as an admissible page result.
       const sourceRow = record as Record<string, unknown>;
-      if (sourceRow.id !== candidate.id || sourceRow.project !== candidate.project
+      // The pipeline store revives canonical project keys. Keep the guard
+      // against archived fallbacks from a different project with the same id.
+      const sameProject = sourceRow.project === candidate.project
+        || (this.collection === "pipelines" && sourceRow.project === this.projects.canonical(candidate.project));
+      if (sourceRow.id !== candidate.id || !sameProject
         || !matches(sourceRow, scope, this.collection, this.projects.canonical)) continue;
       const row = project(record), size = Buffer.byteLength(JSON.stringify(row)) + 1;
       if (rows.length && bytes + size > LIST_ANSWER_BYTES) break;
