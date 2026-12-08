@@ -201,6 +201,7 @@ export const WORKSPACE_ROUTES = {
   "/api/self-update/restart": "owner",
   "/api/self-update/steps/[step]/log": "owner",
   "/api/self-update/update": "owner",
+  "/api/self-update/agent": "owner",
   "/api/session": "project",
   "/api/session/supersedence": "project",
   "/api/session/title": "project",

@@ -6020,3 +6020,184 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
 }
+
+/** The Update dialog's verified-version and recovery states
+ * (docs/design/update-newest-verified-agent-fallback.md), driven through the
+ * real Viewer by both browser drivers at the widths each one owns. The dialog's
+ * stream is spoken by the driver, and the agent route is answered here, so
+ * nothing is updated or launched. `agent` is a conversation the driver's own
+ * fixture lists, so opening it is a real navigation. */
+export async function captureUpdateRecoveryFrames(browser: Browser, base: string, out: string, widths: readonly number[], agent: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
+  const OLD = "7fb7345".padEnd(40, "1"), VERIFIED = "2fda8a4".padEnd(40, "e"), TIP = "c81d03f".padEnd(40, "5");
+  const at = "2026-12-07T09:00:00.000Z", nextAt = "2026-12-07T10:00:00.000Z";
+  const rev = (sha: string, version: string) => ({ sha, short: sha.slice(0, 7), version, date: "2026-12-07T08:00:00.000Z" });
+  const proc = (pid: number, revision: string) => ({ ...stoppedProcess(), state: "healthy" as const, pid, startedAt: "2026-12-07T07:00:00.000Z", lastHealthAt: at, lastHealthOk: true, revision, tail: [] });
+  const delta = { commits: [{ short: VERIFIED.slice(0, 7), subject: "Show stalled-seat alerts and their actions on project boards" }],
+    summary: { commitCount: 9, entryCount: 1, counts: [{ type: "Fixed", count: 1 }], groups: [{ type: "Fixed", items: ["The composer keeps a draft on reconnect."], more: 0 }] } };
+  const compared = {
+    mode: "managed", unsupportedReason: null, installed: rev(OLD, "1.9.1"), serving: { web: rev(OLD, "1.9.1"), runtimeHost: rev(OLD, "1.9.1") },
+    available: rev(TIP, "1.9.3"), check: { ...idleCheck(), state: "update-available", at, nextPollAt: nextAt, relation: "behind", behind: 12 },
+    update: idleUpdate(MANAGED_STEPS), busy: null, processes: { web: { ...proc(4141, OLD.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, OLD.slice(0, 7)) },
+    meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
+  };
+  const ready = { state: "ready", target: rev(VERIFIED, "1.9.2"), newer: { revision: rev(TIP, "1.9.3"), state: "measuring" }, delta, behind: 9 };
+  const nothing = (state: string, detail?: string) => ({ state, ...(detail ? { detail } : {}), delta: null, behind: 0 });
+  const failure = (reason: string, rolledBack = true) => ({ ...idleUpdate(MANAGED_STEPS), state: "failed", target: VERIFIED, targetShort: VERIFIED.slice(0, 7), targetVersion: "1.9.2",
+    deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
+    steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
+  const offered = { updateId: "deploy_fixture", live: false };
+  /* The record earlier code left for a chosen revision still being measured. */
+  const held = { ...failure("candidate artifact evidence is still being measured", false), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3", retryReason: "artifact-evidence" };
+  const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
+    attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
+      state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
+      tail: index === 2 ? ["checkout recovery fixture"] : [] })) };
+  const states = [
+    { name: "ready-newer-measuring", defining: "[data-newer='measuring']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready } },
+    { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
+    { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
+    { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
+      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), source: "github", nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "legacy-explicit", defining: "[data-held] ~ [data-selection='ready']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready, update: held } },
+    { name: "legacy-explicit-measuring", defining: "[data-held] ~ [data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring"), update: held } },
+    { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
+      managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
+    { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
+      serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
+    { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: offered } },
+    { name: "failed-other-verified", defining: "[data-selection='ready']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: { ...failure("candidate health gate failed: GET / answered 500"), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3" }, updateAgent: offered } },
+    { name: "failed-nothing-verified", defining: "[data-selection='measuring']", actions: ["update-agent"], snapshot: { ...compared, managedUpdate: nothing("measuring"),
+      update: failure("candidate health gate failed: GET / answered 500", false), updateAgent: offered } },
+    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update-agent", "update"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: agent } } },
+  ];
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of widths) {
+    const phone = width < 640, height = phone ? 844 : 900;
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+    try {
+      await context.addInitScript(({ lang, theme, agent }) => {
+        localStorage.setItem("llv_lang", lang);
+        localStorage.setItem("llv-theme", theme);
+        const streams: Record<string, ((event: { data: string }) => void)[]>[] = [];
+        let Source = window.EventSource;
+        Object.defineProperty(window, "EventSource", { configurable: true, get: () => Source, set: (Base: typeof EventSource) => {
+          Source = class extends Base {
+            constructor(url: string | URL) {
+              super(url);
+              if (String(url).startsWith("/api/self-update/events") && !String(url).includes("readOnly")) {
+                const listeners: Record<string, ((event: { data: string }) => void)[]> = {};
+                streams.push(listeners);
+                Object.assign(this, { addEventListener: (type: string, listener: (event: { data: string }) => void) => { (listeners[type] ??= []).push(listener); } });
+              }
+            }
+          } as typeof EventSource;
+        } });
+        const posts: string[] = [];
+        let fetcher = window.fetch;
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+          fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+            if (!String(input).startsWith("/api/self-update/agent")) return next(input, init);
+            posts.push(String(init?.body ?? ""));
+            return Promise.resolve(new Response(JSON.stringify({ state: "live", conversationId: agent }), { status: 200, headers: { "content-type": "application/json" } }));
+          }) as typeof fetch;
+        } });
+        Object.assign(window, { updateEmit: (data: unknown) => { for (const listeners of streams) for (const listener of listeners.state ?? []) listener({ data: JSON.stringify(data) }); return streams.length; }, updatePosts: () => posts });
+      }, { lang, theme, agent });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.goto(base);
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
+      await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      const dialog = page.locator("[data-self-update-dialog]");
+      await dialog.waitFor();
+      for (const state of states) {
+        const tag = `${width}-${lang}-${theme}-${state.name}`;
+        await page.evaluate((data) => (window as unknown as { updateEmit(data: unknown): number }).updateEmit(data), state.snapshot);
+        const card = dialog.locator("[data-section='update']");
+        await card.locator(state.defining).waitFor();
+        /* The first screen: the dialog scrolled to its top. */
+        await dialog.locator("[data-section='header']").evaluate((element) => { for (let node = element.parentElement; node; node = node.parentElement) node.scrollTop = 0; });
+        const status = await dialog.locator("[data-status]").evaluate((element) => {
+          const range = document.createRange(); range.selectNodeContents(element);
+          const rects = [...range.getClientRects()];
+          return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+        });
+        if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("legacy")) {
+          const reason = await card.locator("[data-held]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            return Math.max(...[...range.getClientRects()].map((rect) => rect.bottom));
+          });
+          if (reason > height) failures.push(`${tag}: the old request's reason is off the first screen`);
+        }
+        if (state.name.startsWith("failed")) {
+          const recovery = await card.locator("[data-agent]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()];
+            return { bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+          });
+          const button = await card.locator("[data-action='update-agent']").evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { bottom: rect.bottom, right: rect.right, left: rect.left };
+          });
+          if (recovery.bottom > height || recovery.right > width || button.bottom > height || button.left < 0 || button.right > width)
+            failures.push(`${tag}: recovery status or action is outside the opening phone view`);
+        }
+        await page.screenshot({ path: path.join(out, `${tag}-first-screen.png`) });
+        await card.locator(state.defining).scrollIntoViewIfNeeded();
+        const measured = await card.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          const cut: string[] = [];
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            /* A step's own title truncates with its full text in `title`. */
+            if (!node.textContent?.trim() || node.parentElement?.closest(".truncate")) continue;
+            const range = document.createRange(); range.selectNodeContents(node);
+            for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5) cut.push(node.textContent.trim());
+          }
+          const scroller = element.closest("[data-self-update-dialog]")!.querySelector<HTMLElement>(".overflow-y-auto")!;
+          return {
+            text: (element as HTMLElement).innerText,
+            cut,
+            overflow: [element.scrollWidth - element.clientWidth, scroller.scrollWidth - scroller.clientWidth, document.documentElement.scrollWidth - window.innerWidth],
+            buttons: [...element.querySelectorAll<HTMLButtonElement>("button[data-action]")].filter((button) => button.dataset.action !== "toggle-log").map((button) => {
+              const rect = button.getBoundingClientRect();
+              return { action: button.dataset.action!, label: button.textContent ?? "", disabled: button.disabled, height: Math.round(rect.height),
+                inside: rect.left >= bounds.left && rect.right <= bounds.right, clipped: button.scrollWidth > button.clientWidth + 1 };
+            }),
+            untranslated: /selfUpdate\.[A-Za-z]/.test(element.textContent ?? ""),
+          };
+        });
+        if (measured.cut.length) failures.push(`${tag}: text leaves the card: ${measured.cut.join(" | ")}`);
+        if (measured.overflow.some((value) => value > 1)) failures.push(`${tag}: horizontal overflow ${measured.overflow.join("/")}`);
+        if (measured.untranslated) failures.push(`${tag}: an untranslated key is drawn`);
+        if (measured.buttons.map((button) => button.action).join(",") !== state.actions.join(",")) failures.push(`${tag}: actions are ${measured.buttons.map((button) => button.action).join(",") || "none"}`);
+        for (const button of measured.buttons) {
+          if (!button.inside || button.clipped || button.disabled) failures.push(`${tag}: ${button.action} is clipped, outside or disabled`);
+          if (phone && button.height < 44) failures.push(`${tag}: ${button.action} is ${button.height}px tall on a phone`);
+        }
+        await card.screenshot({ path: path.join(out, `${tag}.png`) });
+        readings.push({ lang, theme, width, state: state.name, status: status.text, card: measured.text, buttons: measured.buttons });
+      }
+      /* «Open the agent» posts the failed update, leaves the dialog and opens that conversation. */
+      await dialog.locator("[data-action='update-agent']").click();
+      await dialog.waitFor({ state: "detached" });
+      await page.waitForFunction((id) => location.hash.includes(id), agent, { timeout: 10_000 }).catch(() => failures.push(`${width}-${lang}-${theme}: the agent's conversation was not opened`));
+      await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-agent-opened.png`) });
+      const posts = await page.evaluate(() => (window as unknown as { updatePosts(): string[] }).updatePosts());
+      if (posts.length !== 1 || posts[0] !== JSON.stringify({ updateId: "deploy_fixture" })) failures.push(`${width}-${lang}-${theme}: agent posts were ${JSON.stringify(posts)}`);
+      if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+    } finally { await context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}

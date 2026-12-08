@@ -1003,6 +1003,21 @@ describe("runtime idle performance", () => {
   }, 180_000);
 });
 
+describe("self-update verified version and agent recovery", () => {
+  browserTest("each selection, a failure and a live agent fit the phone in en and uk, light and dark", async () => {
+    const { captureUpdateRecoveryFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "update-recovery-phone");
+    const served = await serveEvidenceFixture(out, "src/components/mobile/issue1671Evidence.fixture.tsx");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"], ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const result = await captureUpdateRecoveryFrames(browser, served.base, out, [390, 360], "conversation_running");
+      expect(result.failures).toEqual([]);
+      expect(result.frames).toBe(2 * 2 * 2 * 12);
+    } finally { await browser.close(); sockets.close(); served.stop(); }
+  }, 600_000);
+});
+
 describe("self-update reload notice", () => {
   browserTest("a phone page open across a release switch offers a visible reload button", async () => {
     const { base, stop } = await serveFixture();
