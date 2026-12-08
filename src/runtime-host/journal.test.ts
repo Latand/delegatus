@@ -4844,9 +4844,10 @@ test("a legacy stop before a fresh semantic idle publication does not cancel it,
   const filename = path.join(sandbox("semantic-stop-order"), "events.sqlite");
   const conversationId = "conversation_semantic_stop_order";
   const key = { engine: "codex" as const, sessionId: "semantic-stop-generation" };
-  const publish = (journal: RuntimeJournal) => journal.append({ scope: runtimeScope("session", conversationId), kind: "session-status", payload: {
-    conversationId, sessionKey: key, hostKind: "codex-app-server", host: "unhosted", turn: "idle", activeTurnId: null,
-    writerClaim: null, idleSubject: "a".repeat(48), idleBoundary: "b".repeat(64), attentionIds: [],
+  const publish = (journal: RuntimeJournal, host: "hosted" | "unhosted" = "unhosted", writerClaim: string | null = null) => journal.append({
+    scope: runtimeScope("session", conversationId), kind: "session-status", payload: {
+    conversationId, sessionKey: key, hostKind: "codex-app-server", host, turn: "idle", activeTurnId: null,
+    writerClaim, idleSubject: "a".repeat(48), idleBoundary: "b".repeat(64), attentionIds: [],
     capabilities: { steer: true, structuredAttention: true },
   } });
   let journal = new RuntimeJournal(filename, { structuredHosts: true });
@@ -4861,11 +4862,12 @@ test("a legacy stop before a fresh semantic idle publication does not cancel it,
 
   journal = new RuntimeJournal(filename, { structuredHosts: true });
   try {
-    publish(journal);
-    const fence = runtimeIdleFence(journal.readSession({ conversationId })!, "released-session", true);
+    publish(journal, "hosted", "fresh-writer:2");
+    const fence = runtimeIdleFence(journal.readSession({ conversationId })!, "fresh-writer:2");
     expect(fence.witness).toBeDefined();
-    expect(journal.executeOperation({ kind: "send", conversationId, operationId: "fresh-continuation",
-      idempotencyKey: "fresh-continuation", text: "continue", policy: "queue", turnId: null, onlyIfIdle: fence }).receipt.status).toBe("queued");
+    const fresh = journal.executeOperation({ kind: "send", conversationId, operationId: "fresh-continuation",
+      idempotencyKey: "fresh-continuation", text: "continue", policy: "queue", turnId: null, onlyIfIdle: fence });
+    expect(fresh.receipt).toMatchObject({ status: "queued" });
 
     journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "new-stop", idempotencyKey: "new-stop",
       origin: { kind: "operator" } });

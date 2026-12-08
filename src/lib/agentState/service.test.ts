@@ -580,8 +580,8 @@ test("an unreported Claude background task remains a central obligation and bloc
     await f.service.request();
     expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
     expect(sendSettlementDue(owner.command.operationId, ports)).toBe(false);
-    const completion = { type: "user", timestamp: new Date(f.service.ports.now() + 1).toISOString(), isMeta: true,
-      origin: "task", message: { role: "user", content: "<task-notification><task-id>fixture-background</task-id><status>completed</status></task-notification>" } };
+    const completion = { type: "attachment", timestamp: new Date(f.service.ports.now() + 1).toISOString(),
+      attachment: { type: "queued_command", prompt: "<task-notification><task-id>fixture-background</task-id><status>completed</status></task-notification>" } };
     fs.appendFileSync(f.transcript, `${JSON.stringify(completion)}\n`);
     await f.service.request();
     expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("settlement-window");

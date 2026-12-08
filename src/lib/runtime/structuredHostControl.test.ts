@@ -1105,9 +1105,9 @@ test("journal work evidence permits ownerless settled and abandoned hosts but fe
   const filename = process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
   const journal = new RuntimeJournal(filename, { structuredHosts: true });
   const scope = { type: "session" as const, id: LANE_CONVERSATION };
-  const publish = (turn: "idle" | "running", writerClaim: string | null = null) => journal.append({ scope, kind: "session-status", payload: {
+  const publish = (turn: "idle" | "running", writerClaim: string | null = null, host: "hosted" | "unhosted" = "unhosted") => journal.append({ scope, kind: "session-status", payload: {
     sessionKey: { engine: "claude", sessionId: CLAUDE_SESSION }, idleSubject: "a".repeat(48),
-    hostKind: "claude-broker", host: "unhosted", writerClaim, turn,
+    hostKind: "claude-broker", host, writerClaim, turn,
     activeTurnId: turn === "running" ? "abandoned-turn" : null,
   } });
   try {
@@ -1122,9 +1122,13 @@ test("journal work evidence permits ownerless settled and abandoned hosts but fe
     publish("idle", "replacement:2");
     expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
 
-    journal.executeOperation({ kind: "send", conversationId: LANE_CONVERSATION, operationId: "new-work",
+    publish("idle", "replacement:2", "hosted");
+    const newWorkFence = journalHostWorkReader();
+    expect(newWorkFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+    const admitted = journal.executeOperation({ kind: "send", conversationId: LANE_CONVERSATION, operationId: "new-work",
       idempotencyKey: "new-work", text: "continue", policy: "queue" });
-    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+    expect(admitted.receipt.status).toBe("queued");
+    expect(newWorkFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
   } finally {
     journal.close();
     if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previous;

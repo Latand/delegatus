@@ -390,8 +390,6 @@ export interface StructuredHostTerminationDependencies {
   ppidMap?(): Map<number, number>;
   processGroupId?(pid: number): number | null;
   signal?(pid: number, signal: NodeJS.Signals): void;
-  /** The receipt acquired by this stop travels with its native release. */
-  capturedTreeId?(): string | undefined;
   /** Persist every verified identity in the captured tree before any runtime
       release or process signal can make a child disappear from observation. */
   persistCapturedTree?(identities: readonly ProcessIdentity[]): boolean | Promise<boolean>;
@@ -544,7 +542,6 @@ export async function retireMigratedStructuredHost(
     scope,
     retainedSurvivors: entry.structuredTerminationSurvivors,
     authorize,
-    capturedTreeId: () => capture?.captureId,
     persistCapturedTree: identities => write(source, () => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);
@@ -838,7 +835,7 @@ async function terminateStructuredHostTreeFenced(
           () => terminateOwned(key, expected, async () => await readAuthority() ?? authorityRefusal(), () => {
             stoppedVia = "runtime";
             markStarted();
-          }), dependencies.capturedTreeId?.())) {
+          }))) {
           stoppedVia = "runtime";
           markStarted();
         }
