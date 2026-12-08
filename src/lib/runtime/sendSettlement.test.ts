@@ -1084,6 +1084,42 @@ test("a send queued behind the recipient's own turn waits, and stops being exemp
   }
 });
 
+test("a native terminal closes detached recipient activity despite its stale running writer mark", async () => {
+  const active = fixture("detached-terminal");
+  const liveness = await import("./liveness");
+  const tailRead = spyOn(liveness, "readTranscriptCutEvidence");
+  try {
+    const { operationId } = acceptSend(active, { clientMessageId: "detached-terminal-key" });
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const entry = active.registry.hostEntry({ engine: "codex", sessionId: active.generationId })!;
+    active.registry.setStructuredHost(entry.key, { ...entry.structuredHost!,
+      process: captureProcessIdentity(process.pid), activeTurnRef: "recipient-turn" });
+    active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status", payload: {
+      conversationId: active.conversationId, sessionKey: { engine: "codex", sessionId: active.generationId },
+      hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "recipient-turn",
+      writerClaim: "stale-writer:1", writerEventCursor: 0, attentionIds: [],
+      capabilities: { steer: true, structuredAttention: true },
+    } });
+    const activeAnswer = await resolveSendReceipt(operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
+    expect(activeAnswer?.state).toBe("in-flight");
+    const { projectEngineHostEvent } = await import("@/lib/runtime/engineHostEvents");
+    active.journal.append(projectEngineHostEvent(active.conversationId, `codex:${active.generationId}`,
+      { kind: "turn-ended", turnId: "recipient-turn", seq: 1, status: "completed" })!);
+    expect(active.journal.readSession({ conversationId: active.conversationId })).toMatchObject({
+      turn: "idle", activeTurnId: null, writerStatus: { turn: "running", activeTurnId: "recipient-turn" },
+    });
+
+    const answer = await resolveSendReceipt(operationId, { registry: active.registry, client: active.client,
+      now: () => Date.now() + 61 * 60_000 });
+    expect(answer?.state).toBe("failed");
+    expect(receiptOf(active, operationId)?.state).toBe("failed");
+    expect(tailRead).not.toHaveBeenCalled();
+  } finally {
+    tailRead.mockRestore();
+    active.close();
+  }
+});
+
 test("a retried send is judged by its current attempt, not by the ancestor it replaced", async () => {
   const active = fixture("retried");
   try {

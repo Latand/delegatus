@@ -1097,6 +1097,41 @@ test.each(["capture", "grace", "republication"] as const)("resource idle stop re
   }
 });
 
+test("journal work evidence permits ownerless settled and abandoned hosts but fences changed custody", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { journalHostWorkReader } = await import("./deploymentLedger");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "resource-ownerless-journal-"));
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  const filename = process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  const scope = { type: "session" as const, id: LANE_CONVERSATION };
+  const publish = (turn: "idle" | "running", writerClaim: string | null = null) => journal.append({ scope, kind: "session-status", payload: {
+    sessionKey: { engine: "claude", sessionId: CLAUDE_SESSION }, idleSubject: "a".repeat(48),
+    hostKind: "claude-broker", host: "unhosted", writerClaim, turn,
+    activeTurnId: turn === "running" ? "abandoned-turn" : null,
+  } });
+  try {
+    publish("idle");
+    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+
+    publish("running");
+    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+
+    const changedFence = journalHostWorkReader();
+    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+    publish("idle", "replacement:2");
+    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+
+    journal.executeOperation({ kind: "send", conversationId: LANE_CONVERSATION, operationId: "new-work",
+      idempotencyKey: "new-work", text: "continue", policy: "queue" });
+    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+  } finally {
+    journal.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a conversation-bound launch awaiting its key protects the resource and exact launch lookup", () => {
   const file = gateSnapshot();
   const entry = file.entries[`claude:${CLAUDE_SESSION}`]!;

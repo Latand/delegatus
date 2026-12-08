@@ -1,6 +1,6 @@
 import { hostTurnBusy } from "@/lib/agentState/model";
 import fs from "node:fs";
-import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
+import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { cancelSendFailureNotice, recordSendFailureNotice } from "./sendFailureNotice";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
@@ -11,7 +11,6 @@ import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/
 export { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import {
   agentRegistry,
-  structuredClaimIdentity,
   conversationRegistryEntries,
   deliveryRegistryEntriesForKey,
   ownsItsSettlement,
@@ -695,27 +694,15 @@ async function recipientStillWorking(
         && live.turnId !== null && (live.status === "active" || live.status === "attention");
     }
     // A retained journal row alone cannot keep a departed writer alive.
-    const writer = entry?.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
     if (entry?.artifactPath !== generation.path || !entry?.structuredHost?.process
       || processIdentityStatus(entry.structuredHost.process) !== "alive") return false;
-    if (!client?.readSession || !writer || processIdentityStatus(writer) !== "alive") {
-      if (conversation.engine !== "claude" && conversation.engine !== "codex") return false;
-      // A surviving stdio engine can keep working without its old Viewer's
-      // stream. Its fresh native work renews the wait without replacing it.
-      const { readTranscriptCutEvidence } = await import("./liveness");
-      const work = await readTranscriptCutEvidence(conversation.engine, generation.path);
-      const observed = work.lastWork?.at;
-      return work.verified && work.turn === "busy" && observed !== undefined
-        && observed <= now && observed >= now - (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)
-        && processIdentityStatus(entry.structuredHost.process) === "alive";
-    }
+    if (!client?.readSession || processIdentityStatus(entry.structuredHost.process) !== "alive") return false;
+    // The journal's current generation and turn fold outlive the Viewer writer
+    // mark. A terminal native event can close the turn while that mark still
+    // says running, so settlement must use the keyed central session directly.
     const session = await readRuntimeSession(client, { conversationId: subject.conversationId });
-    const claim = entry.claimOwner ? `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}` : null;
-    const published = session?.writerStatus?.writerClaim === claim ? session.writerStatus : session;
-    const control = published && runtimeControlFacts(published);
-    return published?.sessionKey.engine === conversation.engine && published.sessionKey.sessionId === generation.id
-      && (!claim || session?.writerClaim === claim) && published.host === "hosted"
-      && control?.turnId != null && control.open;
+    return session?.sessionKey.engine === conversation.engine && session.sessionKey.sessionId === generation.id
+      && session.turn !== "idle" && session.turn !== "unknown" && session.activeTurnId !== null;
   }, ports.readMs ?? SEND_SETTLEMENT_READ_MS, "recipient turn evidence is unavailable");
   ports.assertActive?.();
   const observedAt = (ports.now ?? Date.now)();

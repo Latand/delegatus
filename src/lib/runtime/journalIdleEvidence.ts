@@ -23,12 +23,10 @@ export function retirementInProgress(db: Database, conversationId: string): stri
 
 /** A stop admitted after the observed idle session fences automatic work
     even when teardown fails without changing that session's revision. */
-export function idleContinuationStopped(db: Database, conversationId: string, fence: RuntimeIdleKillFence, operationId: string): boolean {
+export function idleContinuationStopped(db: Database, conversationId: string, fence: RuntimeIdleKillFence, _operationId: string): boolean {
   const ids = ["stop", "interrupt", "kill"].flatMap(kind => ["operator", "unknown"].map(origin =>
     `${kind}-boundary:${conversationId}:${origin}`));
   ids.push(`kill-boundary:${conversationId}`);
-  const admission = db.query<{ event_seq: number }, [string]>("SELECT event_seq FROM outbox WHERE id = ?")
-    .get(`effect:${operationId}`)?.event_seq ?? Number(db.query<{ value: string }, []>("SELECT value FROM journal_meta WHERE key = 'seq'").get()!.value);
   return !!db.query<{ present: number }, (string | number)[]>(`
     SELECT 1 AS present FROM outbox AS boundary
     WHERE (boundary.id IN (?, ?, ?, ?, ?, ?, ?)
@@ -39,10 +37,13 @@ export function idleContinuationStopped(db: Database, conversationId: string, fe
       AND COALESCE(json_extract(boundary.payload_json, '$.origin'), 'unknown') != 'system'
       AND (json_extract(boundary.payload_json, '$.sessionRevision') BETWEEN ? AND ?
         OR json_extract(boundary.payload_json, '$.sessionRevision') IS NULL
-          AND (? = 1 OR COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) > ?))
+          AND COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) >
+            COALESCE((SELECT MAX(seq) FROM events
+              WHERE scope = 'session:' || ? AND kind = 'session-status'
+                AND revision <= COALESCE((SELECT revision FROM entities WHERE kind = 'session' AND id = ?), 0)), 0))
     LIMIT 1
   `).get(...ids, conversationId, idleFenceRevision(fence), fence.revision ??
-    journalSession(db, conversationId)?.revision ?? idleFenceRevision(fence), Number(fence.witness !== undefined), admission);
+    journalSession(db, conversationId)?.revision ?? idleFenceRevision(fence), conversationId, conversationId);
 }
 
 /** Keyed, durable work evidence; the eight displayed receipts cannot prove

@@ -4840,6 +4840,46 @@ test("older kill acknowledgements preserve the newer idle stop at the same times
   } finally { journal.close(); }
 });
 
+test("a legacy stop before a fresh semantic idle publication does not cancel it, while a later stop survives reopen", () => {
+  const filename = path.join(sandbox("semantic-stop-order"), "events.sqlite");
+  const conversationId = "conversation_semantic_stop_order";
+  const key = { engine: "codex" as const, sessionId: "semantic-stop-generation" };
+  const publish = (journal: RuntimeJournal) => journal.append({ scope: runtimeScope("session", conversationId), kind: "session-status", payload: {
+    conversationId, sessionKey: key, hostKind: "codex-app-server", host: "unhosted", turn: "idle", activeTurnId: null,
+    writerClaim: null, idleSubject: "a".repeat(48), idleBoundary: "b".repeat(64), attentionIds: [],
+    capabilities: { steer: true, structuredAttention: true },
+  } });
+  let journal = new RuntimeJournal(filename, { structuredHosts: true });
+  publish(journal);
+  journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "old-stop", idempotencyKey: "old-stop",
+    origin: { kind: "operator" } });
+  journal.transitionOperation("old-stop", "failed", { reason: "termination unavailable" });
+  const db = new Database(filename);
+  db.query("UPDATE outbox SET payload_json = json_remove(payload_json, '$.sessionRevision') WHERE kind = 'runtime.stop-boundary'").run();
+  db.close();
+  journal.close();
+
+  journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try {
+    publish(journal);
+    const fence = runtimeIdleFence(journal.readSession({ conversationId })!, "released-session", true);
+    expect(fence.witness).toBeDefined();
+    expect(journal.executeOperation({ kind: "send", conversationId, operationId: "fresh-continuation",
+      idempotencyKey: "fresh-continuation", text: "continue", policy: "queue", turnId: null, onlyIfIdle: fence }).receipt.status).toBe("queued");
+
+    journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "new-stop", idempotencyKey: "new-stop",
+      origin: { kind: "operator" } });
+    journal.close();
+    journal = new RuntimeJournal(filename, { structuredHosts: true });
+    expect(journal.transitionOperation("fresh-continuation", "delivering").receipt).toMatchObject({
+      status: "failed", reason: "idle-continuation-pre-execution-refused",
+    });
+    expect(journal.executeOperation({ kind: "send", conversationId, operationId: "after-new-stop",
+      idempotencyKey: "after-new-stop", text: "continue again", policy: "queue", turnId: null, onlyIfIdle: fence }).receipt.status).toBe("rejected");
+    expect(journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { journal.close(); fs.rmSync(path.dirname(filename), { recursive: true, force: true }); }
+});
+
 test.each([false, true])("a base-release failed stop fences its admitted continuation after upgrade (compact=%s)", compact => {
   const filename = path.join(sandbox("legacy-pending-continuation"), "events.sqlite");
   const conversationId = "conversation_legacy_pending";

@@ -7,7 +7,8 @@ import type { Database } from "bun:sqlite";
 import { journalIdleWitness, journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
 import { statePath } from "@/lib/configDir";
 
-import { runtimeIdleFence, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "./contracts";
+import { runtimeIdleFence, type RuntimeIdleKillFence } from "./contracts";
+import { runtimeControlFacts } from "@/lib/agentState/control";
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
 import { startupPendingOperationPage } from "./startupOperationLedger";
 
@@ -83,7 +84,15 @@ export function journalHostWorkReader() {
     const released = session.writerClaim === null;
     const fence = fences.get(conversationId) ?? runtimeIdleFence(session,
       session.writerClaim ?? "released-session", released);
-    if (session.pendingReconfigure || !runtimeIdleKillMatches(session, key, fence)) return true;
+    const currentWitness = fence.witness === undefined
+      ? session.revision === fence.revision
+      : session.idleSubject === fence.subject
+        && (session.idleWitnessHead === session.revision ? session.idleWitness : session.revision) === fence.witness;
+    const expectedWriter = fence.releasedSession === true ? null : fence.writerClaim;
+    if (session.pendingReconfigure || session.writerClaim !== expectedWriter || !currentWitness
+      || !Array.isArray(session.nativeTurnClaims) || session.nativeTurnClaims.length > 0
+      || session.retirementBlocked === true
+      || runtimeControlFacts(session).attentionPending) return true;
     fences.set(conversationId, fence);
     return false;
   };

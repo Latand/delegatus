@@ -485,9 +485,22 @@ for (const scenario of retirementScenarios) test(`retirement with idle memory pr
   const memory = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue(idleHost);
   const held = spyOn(deliveryController, "hasStructuredDeliveryHost").mockReturnValue(scenario.held);
   setAgentRegistryForTests(f.registry);
+  const productionJournal = scenario.name === "an abandoned open turn without an operation"
+    || scenario.name === "a native end_turn with a historical launch";
+  const previousJournal = process.env.LLV_RUNTIME_JOURNAL;
+  const journal = productionJournal ? new RuntimeJournal(path.join(f.root, "retirement-journal.sqlite"), { structuredHosts: true }) : null;
+  if (journal) {
+    process.env.LLV_RUNTIME_JOURNAL = path.join(f.root, "retirement-journal.sqlite");
+    const conversationId = readAgentProjection(f.registry, subjectId(f.entry()))!.conversationId!;
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: f.entry().key, hostKind: "claude-broker", host: "unhosted", writerClaim: null,
+      turn: scenario.closed ? "idle" : "running", activeTurnId: scenario.closed ? null : "abandoned-native-turn", attentionIds: [],
+    } });
+  }
   let terminations = 0;
   try {
-    const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
+    const report = await runStructuredHostRetirementSweep({ ...(journal ? {} : { journalWork: () => false }),
+      snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
       handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
       orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
       readCursor: () => null, writeCursor: () => {}, record: () => {}, now: f.service.ports.now, owned: () => scenario.held,
@@ -508,7 +521,11 @@ for (const scenario of retirementScenarios) test(`retirement with idle memory pr
     // Retirement eligibility must preserve the native boundary for resume.
     expect(readAgentProjection(f.registry, subjectId(f.entry()))!.facts.turn).toMatchObject({ determined: true,
       value: { state: turnState } });
-  } finally { held.mockRestore(); memory.mockRestore(); setAgentRegistryForTests(null); }
+  } finally {
+    journal?.close();
+    if (previousJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previousJournal;
+    held.mockRestore(); memory.mockRestore(); setAgentRegistryForTests(null);
+  }
 });
 
 test("an unreported Claude background task remains a central obligation and blocks retirement", async () => {
@@ -563,8 +580,9 @@ test("an unreported Claude background task remains a central obligation and bloc
     await f.service.request();
     expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
     expect(sendSettlementDue(owner.command.operationId, ports)).toBe(false);
-    delete result.toolUseResult;
-    fs.writeFileSync(f.transcript, [...rows.open, ...rows.close].map(row => JSON.stringify(row)).join("\n") + "\n");
+    const completion = { type: "user", timestamp: new Date(f.service.ports.now() + 1).toISOString(), isMeta: true,
+      origin: "task", message: { role: "user", content: "<task-notification><task-id>fixture-background</task-id><status>completed</status></task-notification>" } };
+    fs.appendFileSync(f.transcript, `${JSON.stringify(completion)}\n`);
     await f.service.request();
     expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("settlement-window");
     expect(sendSettlementDue(owner.command.operationId, ports)).toBe(true);
@@ -642,13 +660,18 @@ test("a newer owned memory turn stays ahead of an older native terminal boundary
 
 test("resource inventory reports central turn evidence and marks expired observations before a keyed refresh", async () => {
   const f = fixture();
-  await f.service.request();
-  const rows = (now: number) => readStructuredHostRecords({ snapshot: () => f.registry.readOnlySnapshot(), owned: () => false, now: () => now });
-  expect(rows(FIXTURE_NOW + 2000)[0]).toMatchObject({ turnBusy: false, agentState: { state: "unowned", quality: "verified" } });
-  expect(rows(FIXTURE_NOW + 8000)[0]).toMatchObject({ turnBusy: null, agentState: { state: "unowned", quality: "unverified" } });
-  f.advance(6000);
-  await f.service.request();
-  expect(rows(FIXTURE_NOW + 8000)[0]).toMatchObject({ turnBusy: false, agentState: { quality: "verified" } });
+  setAgentRegistryForTests(f.registry);
+  try {
+    await f.service.request();
+    const rows = (now: number) => readStructuredHostRecords({ owned: () => false, now: () => now });
+    expect(rows(FIXTURE_NOW + 2000)[0]).toMatchObject({ turnBusy: false, agentState: { state: "unowned", quality: "verified" } });
+    expect(rows(FIXTURE_NOW + 8000)[0]).toMatchObject({ turnBusy: null, agentState: { state: "unowned", quality: "unverified" } });
+    const durableRevision = readAgentProjection(f.registry, subjectId(f.entry()))!.revision;
+    f.advance(6000);
+    await f.service.request();
+    expect(rows(FIXTURE_NOW + 8000)[0]).toMatchObject({ turnBusy: false, agentState: { quality: "verified" } });
+    expect(readAgentProjection(f.registry, subjectId(f.entry()))!.revision).toBe(durableRevision);
+  } finally { setAgentRegistryForTests(null); }
 });
 
 test("stuck counters retain engine and current checking detail and clear after native settlement", async () => {
