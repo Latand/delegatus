@@ -3,7 +3,7 @@ import readline from "node:readline";
 import { spawn } from "node:child_process";
 
 if (process.argv.includes("--version")) {
-  console.log("codex-cli 0.162.1");
+  console.log(`codex-cli ${process.env.VOICE_STUB_VERSION ?? "0.162.1"}`);
   process.exit(0);
 }
 

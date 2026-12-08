@@ -1169,6 +1169,25 @@ export async function withDeliveryMutationAsync<R>(operation: (tx: StateBoundedT
   }, remaining()));
 }
 
+/** Update one record in place. Holding both leases keeps archival from moving
+ * the row between the lookup and the write. Active records take precedence. */
+export function withPipelineRecordMutation<R>(id: string, change: (pipeline: Pipeline | null, persist: () => void) => R): Promise<R> {
+  return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(admitted =>
+    waitForStateLock("pipelines.record-mutation", () => {
+      const { active, archive } = stores();
+      const archived: Pipeline[] = [];
+      return active.boundedPatch(2, tx => {
+        admitted();
+        const current = tx.get(id);
+        const pipeline = current ?? archive.get(id);
+        return change(pipeline, () => {
+          if (current) tx.put(current);
+          else if (pipeline) archived.push(pipeline);
+        });
+      }, undefined, { collection: archive, prepare: () => ({ records: archived }) });
+    }, { waitMs: pipelineLockWaitMs(), subject: id })));
+}
+
 /** Checkpoint callbacks are replayable. SQLite rolls the whole patch back on
  * overflow, so re-admit once with a larger cap and recheck all row fences. */
 export async function withProvisioningCheckpoint<R>(operation: (tx: StateBoundedTransaction<Pipeline>) => R, waitMs: number): Promise<R> {

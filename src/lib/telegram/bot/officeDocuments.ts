@@ -23,10 +23,13 @@ const OFFICE_MAX_ENTRIES = 4096;
 const COMPOUND_FILE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 const ZIP_NAME = /\.(?:zip|jar|epub|xps|oxps|thmx|xlsb|xlam|od[tspg]|(?:doc|dot|xls|xlt|ppt|pot|pps|ppa|sld|vsd|vss|vst)[xm])$/i;
 
-type Budget = { bytes: number; entries: number };
+type Budget = { bytes: number; entries: number; hasArchiveComment: boolean };
 /** Receives each member under its full name and the name of its package
- * (empty for the file itself, `outer/` for an embedded package). */
-type Inspect = (name: string, bytes: Buffer, packagePrefix: string) => void;
+ * (empty for the file itself, `outer/` for an embedded package), and
+ * identifies members that also have contents of their own. */
+type OfficeMember = [name: string, bytes: Buffer, packagePrefix: string, isPackage: boolean];
+type Inspect = (...member: OfficeMember) => void;
+type InspectComment = (kind: "entry" | "archive", name: string, bytes: Buffer) => void;
 
 const END_OF_DIRECTORY = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
 
@@ -58,20 +61,32 @@ function embeddedZip(name: string, bytes: Buffer): boolean {
  * embedded OLE compound files fail closed before any send. Returns the
  * top-level names. */
 export function inspectOfficeZip(bytes: Buffer, maxBytes: number, inspect: Inspect): Set<string> {
-  return inspectZip(bytes, { bytes: maxBytes, entries: OFFICE_MAX_ENTRIES }, inspect, "", 0);
+  const { names, hasArchiveComment } = readOfficeZip(bytes, maxBytes, inspect);
+  if (hasArchiveComment) throw new Error("Office ZIP archive comments are unsupported");
+  return names;
 }
 
-function inspectZip(bytes: Buffer, budget: Budget, inspect: Inspect, prefix: string, depth: number): Set<string> {
+function readOfficeZip(bytes: Buffer, maxBytes: number, inspect: Inspect, inspectComment?: InspectComment) {
+  const budget: Budget = { bytes: maxBytes, entries: OFFICE_MAX_ENTRIES, hasArchiveComment: false };
+  const names = inspectZip(bytes, budget, inspect, inspectComment, "", 0);
+  return { names, hasArchiveComment: budget.hasArchiveComment };
+}
+
+function inspectZip(bytes: Buffer, budget: Budget, inspect: Inspect, inspectComment: InspectComment | undefined, prefix: string, depth: number): Set<string> {
   const invalid = (): never => { throw new Error("Office ZIP cannot be fully inspected"); };
   const end = endOfDirectory(bytes);
-  // Office writers leave the archive comment empty. A comment could hold a
-  // second archive whose directory other readers choose, so it is refused.
-  if (end === -1 || end !== bytes.length - 22) return invalid();
+  if (end === -1) return invalid();
   const count = bytes.readUInt16LE(end + 10);
   const directory = bytes.readUInt32LE(end + 16);
   if (bytes.readUInt16LE(end + 4) || bytes.readUInt16LE(end + 6)
     || bytes.readUInt16LE(end + 8) !== count || !count || count > budget.entries
     || directory + bytes.readUInt32LE(end + 12) !== end) return invalid();
+  // An archive comment can conceal a second package. Record the comment for
+  // screening, and report its presence so the caller can refuse the archive.
+  if (end + 22 < bytes.length) {
+    budget.hasArchiveComment = true;
+    inspectComment?.("archive", prefix.slice(0, -1), bytes.subarray(end + 22));
+  }
   budget.entries -= count;
   const names = new Set<string>();
   const filenameDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -82,7 +97,8 @@ function inspectZip(bytes: Buffer, budget: Budget, inspect: Inspect, prefix: str
     const flags = bytes.readUInt16LE(position + 8), method = bytes.readUInt16LE(position + 10);
     const compressed = bytes.readUInt32LE(position + 20), expanded = bytes.readUInt32LE(position + 24);
     const nameLength = bytes.readUInt16LE(position + 28);
-    const next = position + 46 + nameLength + bytes.readUInt16LE(position + 30) + bytes.readUInt16LE(position + 32);
+    const commentLength = bytes.readUInt16LE(position + 32);
+    const next = position + 46 + nameLength + bytes.readUInt16LE(position + 30) + commentLength;
     const local = bytes.readUInt32LE(position + 42);
     if (next > end || !nameLength || (flags & ~0x080e) || ![0, 8].includes(method)
       || bytes.readUInt16LE(position + 34) || compressed === 0xffffffff || expanded === 0xffffffff
@@ -114,11 +130,13 @@ function inspectZip(bytes: Buffer, budget: Budget, inspect: Inspect, prefix: str
     }
     if (content.length !== expanded || crc32(content) !== bytes.readUInt32LE(position + 16)) return invalid();
     budget.bytes -= content.length;
-    inspect(prefix + filename, content, prefix);
     if (content.subarray(0, COMPOUND_FILE.length).equals(COMPOUND_FILE)) return invalid();
-    if (embeddedZip(filename, content)) {
+    const isPackage = embeddedZip(filename, content);
+    if (commentLength) inspectComment?.("entry", prefix + filename, bytes.subarray(next - commentLength, next));
+    inspect(prefix + filename, content, prefix, isPackage);
+    if (isPackage) {
       if (depth >= OFFICE_MAX_NESTING) return invalid();
-      inspectZip(content, budget, inspect, `${prefix}${filename}/`, depth + 1);
+      inspectZip(content, budget, inspect, inspectComment, `${prefix}${filename}/`, depth + 1);
     }
     ranges.push([local, finish]);
     position = next;
@@ -327,7 +345,7 @@ function packageWordStyles(members: Map<string, Buffer>): WordStyles | undefined
   return part && wordStyles(part);
 }
 
-function rejectWordImports(members: Array<[string, Buffer, string]>): void {
+function rejectWordImports(members: readonly OfficeMember[]): void {
   for (const [name, bytes] of members) {
     if (name.toLowerCase().endsWith(".rels") && relationships(bytes).some(item => /\/aFChunk$/i.test(item.type))) {
       throw new Error("Word imported content is unsupported");
@@ -339,43 +357,27 @@ function rejectWordImports(members: Array<[string, Buffer, string]>): void {
   }
 }
 
-const LITERAL_SPREADSHEET_PARTS = new Set([
-  "[Content_Types].xml", "_rels/.rels",
-  "docProps/app.xml", "docProps/core.xml",
-  "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/sharedStrings.xml", "xl/styles.xml",
-]);
-const NUMBERED_SPREADSHEET_PART = /^xl\/(?:worksheets\/sheet|theme\/theme)[0-9]+\.xml$/;
-const SHEET_COMPUTATION_TAGS = new Set(["f", "definedName", "formula", "formula1", "formula2", "numFmt", "extLst"]);
-
-/** Inspect a package with {@link inspectOfficeZip} and hand every member, with
- * the text {@link officeXmlText} reads from it, to `visit`. Text is read once
- * the whole package has been checked, so the Word styles of each package
- * (the file itself or an embedded one) apply to all of its parts. */
-export function inspectOfficePackage(bytes: Buffer, maxBytes: number, visit: (name: string, bytes: Buffer, text: string | null, fullCalcOnLoad: boolean) => void): { names: Set<string>; requiresConsent: boolean } {
-  const members: Array<[string, Buffer, string]> = [];
-  const names = inspectOfficeZip(bytes, maxBytes, (name, content, prefix) => { members.push([name, content, prefix]); });
+/** Hand each member and its XML text to `visit` and each bounded ZIP comment
+ * to `inspectComment`. Read XML after ZIP validation so the Word styles of
+ * each package apply to all its parts. The caller must refuse archive comments. */
+export function inspectOfficePackage(
+  bytes: Buffer,
+  maxBytes: number,
+  visit: (name: string, bytes: Buffer, text: string | null, isPackage: boolean) => void,
+  inspectComment: InspectComment,
+): { names: Set<string>; hasArchiveComment: boolean } {
+  const members: OfficeMember[] = [];
+  const zip = readOfficeZip(bytes, maxBytes, (...member) => { members.push(member); }, inspectComment);
   rejectWordImports(members);
   const styles = new Map<string, WordStyles | undefined>();
-  let workbookFullCalcOnLoad = false, otherFullCalcOnLoad = false;
-  let literalSpreadsheet = true;
-  for (const [name, content, prefix] of members) {
+  for (const [name, content, prefix, isPackage] of members) {
     if (!styles.has(prefix)) {
       const own = members.filter(member => member[2] === prefix).map(([member, data]) => [member.slice(prefix.length).toLowerCase(), data] as const);
       styles.set(prefix, packageWordStyles(new Map(own)));
     }
-    const inspection = officeXmlTextInspection(name, content, styles.get(prefix));
-    if (inspection.fullCalcOnLoad) {
-      if (name === "xl/workbook.xml") workbookFullCalcOnLoad = true;
-      else otherFullCalcOnLoad = true;
-    }
-    // Writers such as openpyxl set fullCalcOnLoad even on literal-cell books.
-    // Waive that warning only for a basic workbook whose every part has been
-    // inspected, including worksheets that follow workbook.xml in the ZIP.
-    literalSpreadsheet &&= !inspection.calculatedContent
-      && (LITERAL_SPREADSHEET_PARTS.has(name) || NUMBERED_SPREADSHEET_PART.test(name));
-    visit(name, content, inspection.text, inspection.fullCalcOnLoad);
+    visit(name, content, officeXmlText(name, content, styles.get(prefix)), isPackage);
   }
-  return { names, requiresConsent: otherFullCalcOnLoad || (workbookFullCalcOnLoad && !literalSpreadsheet) };
+  return zip;
 }
 
 /* The displayed reading. Word, Excel and PowerPoint lay out only part of the
@@ -594,11 +596,9 @@ function displayedText(styles: WordStyles | undefined) {
  * display cannot split a token it does. Those trim only a leaf that does not
  * itself preserve its spaces. Fatal decoding and parsing apply to XML parts
  * even after a secret is found. */
-function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyles): {
-  text: string | null; fullCalcOnLoad: boolean; calculatedContent: boolean;
-} {
+export function officeXmlText(name: string, bytes: Buffer, styles?: WordStyles): string | null {
   if (!/\.(?:xml|rels|vml|svg)$/i.test(name) && !startsWithXml(bytes, xmlEncoding(bytes))) {
-    return { text: null, fullCalcOnLoad: false, calculatedContent: false };
+    return null;
   }
   const pieces: string[] = [];
   const compact: string[] = [];
@@ -607,7 +607,6 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
   const formulaLiterals: string[] = [];
   let formulaDepth = 0;
   let formulaText = "";
-  let fullCalcOnLoad = false, calculatedContent = false;
   const open: SaxesTagNS[] = [];
   const hasChild: boolean[] = [];
   const preserve: boolean[] = [];
@@ -642,13 +641,7 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
       preserve.push(preserved);
       ownPreserve.push(own);
       shown.open(tag, resolve);
-      if (SHEET.has(tag.uri)) {
-        if (tag.local === "calcPr" && /^(?:1|true|on)$/i.test(plainValue(tag, "fullCalcOnLoad") ?? "")) fullCalcOnLoad = true;
-        if (tag.local === "f") { formulaDepth++; formulaText = ""; }
-        calculatedContent ||= SHEET_COMPUTATION_TAGS.has(tag.local);
-      }
-      calculatedContent ||= (tag.uri === COMPATIBILITY && tag.local === "AlternateContent")
-        || (tag.local === "Relationship" && plainValue(tag, "TargetMode")?.toLowerCase() === "external");
+      if (SHEET.has(tag.uri) && tag.local === "f") { formulaDepth++; formulaText = ""; }
       if (tag.local === "numFmt") {
         const format = Object.values(tag.attributes).find(value => value.uri === "" && value.local === "formatCode")?.value;
         if (format) {
@@ -681,12 +674,5 @@ function officeXmlTextInspection(name: string, bytes: Buffer, styles?: WordStyle
     },
   });
   // Attribute values are separate from the displayed text and from each other.
-  return {
-    text: [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n"),
-    fullCalcOnLoad, calculatedContent,
-  };
-}
-
-export function officeXmlText(name: string, bytes: Buffer, styles?: WordStyles): string | null {
-  return officeXmlTextInspection(name, bytes, styles).text;
+  return [pieces.join(""), compact.join(""), separated.join(""), ...shown.readings(4 * length + (1 << 20)), ...formulaLiterals, ...attributes].join("\n");
 }

@@ -75,12 +75,18 @@ export function parseRuntimeProviderRecoveryRef(value: unknown): import("./contr
   if (!Number.isSafeInteger(ref.attempt) || (ref.attempt as number) < 1
     || !Number.isFinite(ref.turnTs) || (ref.turnTs as number) <= 0
     || ref.controlGeneration === undefined) throw new Error("provider recovery reference is invalid");
+  if (ref.transcriptPath !== undefined && (typeof ref.transcriptPath !== "string" || !ref.transcriptPath || ref.transcriptPath.length > 4096)) {
+    throw new Error("transcriptPath is invalid");
+  }
   return {
     pipelineId: requiredId(ref.pipelineId, "pipelineId"),
     stageId: requiredId(ref.stageId, "stageId"),
     attempt: ref.attempt as number,
     turnTs: ref.turnTs as number,
     controlGeneration: ref.controlGeneration === null ? null : requiredId(ref.controlGeneration, "controlGeneration"),
+    ...(ref.launchId === undefined ? {} : { launchId: requiredId(ref.launchId, "launchId") }),
+    ...(ref.sessionId === undefined ? {} : { sessionId: requiredId(ref.sessionId, "sessionId") }),
+    ...(ref.transcriptPath === undefined ? {} : { transcriptPath: ref.transcriptPath as string }),
   };
 }
 
