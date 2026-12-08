@@ -38,7 +38,10 @@ const HOME_PATH = /\/(?:home\/[^/\s]+|Users\/[^/\s]+|root)\/[^\r\n"'<>|,;]*/g;
  * route-shaped vocabulary reads, and it names no location.
  */
 const ABSOLUTE_PATH = /(?<![\w:/~.%-])\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)+/g;
-const EMAIL = /(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const EMAIL = new RegExp(
+  ["(?<![\\w.+-])[A-Za-z0-9._%+-]+", "@", "[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"].join(""),
+  "g",
+);
 
 function collapsePath(match: string): string {
   const last = match.split("/").filter(Boolean).at(-1);
