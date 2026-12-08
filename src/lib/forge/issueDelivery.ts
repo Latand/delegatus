@@ -58,6 +58,15 @@ function titleNamesLane(title: NonNullable<ReturnType<typeof titleWorkLink>>, la
   return pr?.number === title.number && canonical(pr.repository, cache) === canonical(title.repository, cache);
 }
 
+/** A title can carry a prior PR onto a newly claimed branch only when the
+ * recorded PR on that branch owner proves the same repository and number. */
+export function titleNamedPreviousPullRequest(lane: Pipeline, repository: string, previous: Pipeline | null,
+  cache: ForgeCacheView): number | null {
+  if (!previous) return null;
+  const title = titleWorkLink(lane.task, repository);
+  return title && titleNamesLane(title, previous, cache) ? title.number : null;
+}
+
 function titlePredecessor(lane: Pipeline, title: ReturnType<typeof titleWorkLink>, repository: string,
   cache: ForgeCacheView, history: () => readonly Pipeline[]): Pipeline | undefined {
   if (!title || !lane.taskIds.length || canonical(title.repository, cache) !== canonical(repository, cache)) return undefined;
@@ -216,6 +225,27 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
       !!lane.refreshOf || (deliveryOwner(lane)?.epoch ?? 0) > 1
       || !!titlePredecessor(lane, titleWorkLink(lane.task, repository), repository, snapshot.view,
         () => ports.loadTaskHistory?.(lane.taskIds) ?? rows);
+    const legacySuccessorAtLanding = (predecessor: Pipeline, link: StoredWorkLink, landing: LandingOwnership,
+      rows: readonly Pipeline[]) => {
+      if (predecessor.delivery) return false;
+      const predecessorPr = ownerPrOf(predecessor);
+      const branch = predecessor.branch.startsWith("refs/heads/") ? predecessor.branch : `refs/heads/${predecessor.branch}`;
+      if (!predecessorPr || predecessorPr.number !== landing.pr || predecessorPr.repository !== landing.repository) return false;
+      return rows.some(other => {
+        const owner = deliveryOwner(other);
+        const predecessorRepository = ports.repositoryOf(predecessor);
+        if (!owner || Date.parse(other.createdAt) <= Date.parse(predecessor.createdAt)
+          || owner.target.branch !== branch || !predecessorRepository
+          || canonical(owner.target.repository, snapshot.view) !== canonical(predecessorRepository, snapshot.view)) return false;
+        const claim = owner.journal.find(entry => entry.epoch === owner.epoch && (entry.kind === "claim" || entry.kind === "takeover"));
+        if (Date.parse(claim?.at ?? other.createdAt) > landing.latestAt) return false;
+        const title = titleWorkLink(other.task, landing.repository);
+        if (!title || !titleNamesLane(title, predecessor, snapshot.view)) return false;
+        const successorLink = deliveredIssues(other, ports.loadTasks(new Set(other.taskIds)), landing.repository, snapshot.view)
+          .find(candidate => keyOf(candidate) === keyOf(link));
+        return successorLink?.part === true;
+      });
+    };
     // Read only tasks belonging to a landed lane in this rollout.
     const landed = lanes.flatMap(lane => {
       const repository = ports.repositoryOf(lane);
@@ -282,6 +312,10 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
           const verified = verifiedLanding;
           const matches = (other: Pipeline) => supersededAtLanding(liveOwner, verified, other, ownerPrOf);
           const superseded = rows.some(matches) || !!ports.hasArchivedOwner?.(liveOwner.target, liveOwner.epoch, matches);
+          if (superseded && !savingSuperseded) throw new DeliverySuperseded();
+          if (!superseded && savingSuperseded) throw new DeliveryChanged();
+        } else if (verifiedLanding && !liveOwner) {
+          const superseded = legacySuccessorAtLanding(live, link, verifiedLanding, rows);
           if (superseded && !savingSuperseded) throw new DeliverySuperseded();
           if (!superseded && savingSuperseded) throw new DeliveryChanged();
         } else if (savingSuperseded) throw new DeliveryChanged();

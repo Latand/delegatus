@@ -2,7 +2,7 @@ import "./engineEnvironment.fixture";
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { boardTask, BUILD_ONLY, createPipelineFromRequest, harness, loadPipelines, ORIGIN_MAIN_SHA, rawPatchPipeline, savePipelines, saveTasks } from "./engine.fixture";
-import { buildPipeline, findPipelineRecord, hasLaterArchivedDeliveryOwner, loadPipelinesForTasks, withPipelineMutation } from "./store";
+import { buildPipeline, createPipelineWithDelivery, findPipelineRecord, hasLaterArchivedDeliveryOwner, loadPipelinesForTasks, withPipelineMutation } from "./store";
 import { emptyRepositoryEntry, forgeViewOf, type ForgeCacheFile } from "@/lib/forge/cache";
 import { sweepIssueDelivery, type IssueDeliveryPorts } from "@/lib/forge/issueDelivery";
 import { lanePullRequest, pipelineRepository } from "@/lib/forge/resolve";
@@ -28,7 +28,7 @@ afterEach(() => {
   setSystemTime();
 });
 
-test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full", "immediate-owner"] as const)(
+test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full", "immediate-owner", "named-pr-without-input", "comparison-shadow"] as const)(
   "successor issue delivery uses %s intent through the store and merge sweep",
   async (scenario) => {
     const { ports } = harness();
@@ -52,6 +52,16 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full",
       disposition: "owner", publish: "disabled", ownerId: predecessor.id, epoch: 2, active: false, journal: [],
     };
     const history = [predecessor];
+    if (scenario === "comparison-shadow") {
+      const comparison = buildPipeline({ id: "a-comparison", task: "Retained comparison", taskIds: [task.id],
+        project: task.project, repoDir: "/repo", stages: [], srcPath: null, srcConversationId: null, now: "2026-11-24T08:30:00.000Z" });
+      comparison.workLinks = [];
+      comparison.state = "closed";
+      comparison.closedAt = comparison.createdAt;
+      savePipelines([predecessor]);
+      await createPipelineWithDelivery(comparison, predecessor.delivery.target, true);
+      history.unshift(comparison);
+    }
     if (scenario === "immediate-owner") {
       const firstOwner = buildPipeline({ id: "first-owner", task: predecessor.task, taskIds: [task.id],
         project: task.project, repoDir: "/repo", stages: [], srcPath: null, srcConversationId: null, now: "2026-11-24T08:00:00.000Z" });
@@ -67,12 +77,13 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full",
     }
 
     const full = scenario === "explicit-full";
-    const designTask = scenario === "immediate-owner" ? `#${PR}: Revise the widget controller design` : `Design document #${PR}: final revision`;
+    const designTask = ["immediate-owner", "named-pr-without-input", "comparison-shadow"].includes(scenario)
+      ? `#${PR}: Revise the widget controller design` : `Design document #${PR}: final revision`;
     const created = await createPipelineFromRequest({
       task: full ? "Complete the widget controller" : designTask,
       spec: full ? "Deliver the remaining implementation." : "Deliver the design. Implementation follows separately.",
       taskIds: [task.id], repoDir: "/repo", baseRef: ORIGIN_MAIN_SHA, autoStart: false, stages: BUILD_ONLY as never,
-      delivery: { branch: BRANCH, pr: PR },
+      delivery: { branch: BRANCH, ...(["named-pr-without-input", "comparison-shadow"].includes(scenario) ? {} : { pr: PR }) },
     }, ports);
     if (!created.pipeline) throw new Error(created.error);
     const id = created.pipeline.id;

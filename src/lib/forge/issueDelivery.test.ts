@@ -143,6 +143,40 @@ test.each(["attached", "ambiguous", "other-repository", "untyped"] as const)(
     expect([f.reads.length, f.writes.length]).toEqual(io);
   },
 );
+test("a landed legacy predecessor with an attached PR is fenced by its partial successor", async () => {
+  const predecessor = lane("legacy", 3845);
+  predecessor.workLinks = [link(3900), { ...link(3845), kind: "pr" }];
+  predecessor.delivery = undefined;
+  predecessor.merge = undefined;
+  const successor = lane("successor", 3909);
+  successor.task = "#3845 Continue widget work";
+  successor.taskIds = [...predecessor.taskIds];
+  successor.createdAt = new Date(NOW + 1_000).toISOString();
+  successor.delivery!.target.branch = `refs/heads/${predecessor.branch}`;
+  successor.delivery!.target.repository = REPO;
+  successor.delivery!.epoch = 2;
+  successor.delivery!.journal = [{ at: AT, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  successor.workLinks = [link(3900, true)];
+  const f = fixture([predecessor, successor]);
+  cached(f, 3845, "merged", "Legacy implementation");
+  f.ports.repositoryOf = () => REPO;
+  f.ports.pullRequestOf = p => p.id === predecessor.id
+    ? { repository: REPO, number: 3845 }
+    : p.delivery?.target.pr ? { repository: REPO, number: p.delivery.target.pr } : null;
+  const run = f.ports.run;
+  f.ports.run = async args => {
+    if (args[1] === `repos/${REPO}/pulls/3845`) return JSON.stringify({ ...f.primary, number: 3845, title: "Legacy implementation" });
+    return run(args);
+  };
+
+  await f.sweep();
+
+  expect(f.issue.state).toBe("open");
+  expect(f.writes).toEqual([["api", `repos/${REPO}/issues/3900/comments`, "--method", "POST", "-f",
+    "body=Part of this issue landed in #3909: Deliver widget controls"]]);
+  expect(predecessor.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+});
 test.each(["pr", "404"])("uncached title that resolves to %s is skipped without writes", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks![0]!.kind = null;
   if (kind === "pr") f.issue.pull_request = {};
