@@ -1360,9 +1360,11 @@ export async function runClaimedRequest(
         }
       }
       const final = rounds === RELAY_TOOL_ROUNDS || !!loop && loop.callsLeft() === 0;
-      // A progress line is requested only where the runner shows it: notes mode
-      // without progress steps. Progress steps never show the agent's text.
-      const progressNote = !steps && request.answer.progress === "notes";
+      // A progress line is requested only where the runner shows it and can
+      // strip it: a local run in notes mode without progress steps. Progress
+      // steps never show the agent's text, and a Codex Cloud round has no note
+      // channel (cloud.ts skips commentary), so neither gets the request.
+      const progressNote = !steps && request.answer.progress === "notes" && !(usingCloud && !cloudFailed && !prototype);
       const ownerSeatRouting: AnswerPromptOptions["ownerSeatRouting"] = guestOwner && !owner
         ? ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" : undefined;
       try {

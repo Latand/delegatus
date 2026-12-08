@@ -27,8 +27,9 @@ export function promptConversationMessage(message: ConversationMessage) {
 }
 
 /** progressNote: the runner shows the agent's first streamed message as a
- * progress note (notes mode without progress steps). Only then is that message
- * requested, as its own message outside the JSON answer. */
+ * progress note and strips it from the answer (a local run in notes mode
+ * without progress steps; a Codex Cloud round has no note channel). Only then
+ * is that message requested, as its own message outside the JSON answer. */
 export type AnswerPromptOptions = { ownerSeatRouting?: "not_selected" | "unavailable"; progressNote?: boolean };
 
 /** The answer text is the chat message itself; narration has no place in it. */
