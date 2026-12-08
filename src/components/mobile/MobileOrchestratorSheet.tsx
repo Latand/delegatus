@@ -49,6 +49,7 @@ import {
   type SeatSubmitFailure,
   type SeatTransition,
   seatFailureCopy,
+  seatRecoveryLost,
 } from "../orchestrator/seatState";
 import type { SeatConfirmLaunch } from "../orchestrator/useSeatConfirm";
 import { humanizeDuration } from "../turnDuration";
@@ -117,7 +118,11 @@ export function seatBadgeReading(
   now: number,
   /** A decision form of the seat's project is open: its finished turn reads «waiting». */
   decisionWaiting = false,
+  /** The seat's recovery alarm says it has not responded since a time it names. */
+  lost = false,
 ): { tone: SeatBadgeTone; text: string } {
+  /* No word from the transcript may contradict a standing loss of response. */
+  if (lost) return { tone: "danger", text: t("orchPanel.badgeUnresponsive") };
   if (view.badge === "conversation" && file) {
     const conversation = mobileRowState(file, now, { decisionWaiting, seatWaiting: view.state === "waiting" });
     /* A waiting row's dot is its tone: a decision asks (warning), an idle seat only waits (neutral). */
@@ -583,7 +588,9 @@ function SeatDraftSheet({
             </span>
             <span className="truncate text-caption text-muted" title={projectName}>{projectName}</span>
           </span>
-          <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>
+          {state.kind === "live" && seatRecoveryLost(state.recoveryAlarm)
+            ? <SeatBadge tone="danger">{t("orchPanel.badgeUnresponsive")}</SeatBadge>
+            : <SeatBadge tone={SEAT_STATE_TONE[view.state]}>{t(ROW_STATE_LABEL[view.state])}</SeatBadge>}
           <button
             type="button"
             onClick={onClose}
@@ -1285,7 +1292,7 @@ function SeatIdentity({
   /* The card's own reading, so the seat says one thing on the board and the
      same thing in the sheet the board's tap opens. */
   const decisionWaiting = useOpenDecisionCount(state.seat.project) > 0;
-  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now, decisionWaiting);
+  const badge = seatBadgeReading(t, seatCardView(state, { conversationReady: Boolean(file) }), file, now, decisionWaiting, seatRecoveryLost(state.recoveryAlarm));
 
   return (
     <div

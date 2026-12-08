@@ -57,7 +57,7 @@ async function requested(): Promise<{ record: ManagedRecord; bodies: ViewerDeplo
 describe("requestManagedUpdate", () => {
   test("pins the exact revision the check showed, with a key per press", async () => {
     const { record, bodies } = await requested();
-    expect(bodies).toEqual([{ revision: SHA, idempotencyKey: `self-update-${SHA.slice(0, 12)}-press-1` }]);
+    expect(bodies).toEqual([{ trackedRevision: SHA, idempotencyKey: `self-update-${SHA.slice(0, 12)}-press-1` }]);
     expect(record).toMatchObject({ deploymentId: "deployment-1", target: SHA, targetShort: SHA.slice(0, 7), targetVersion: "1.2.3", finishedAt: null });
     expect(managedActive(record)).toBe(true);
   });

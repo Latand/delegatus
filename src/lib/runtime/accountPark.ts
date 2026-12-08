@@ -63,7 +63,7 @@ export interface AccountParkSources {
  */
 function unknownResetRecheckAt(observation: DurableQuotaObservation, now: number): string {
   const observedAt = Date.parse(observation.observedAt);
-  const authCheckedAt = Date.parse(observation.authCheckedAt);
+  const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
   const evidenceFrom = Math.min(observedAt, authCheckedAt);
   /* The reading still answers AT the horizon and stops one instant past it, so
      that instant is the recheck: at `until`, this park is gone unless a fresher

@@ -8,10 +8,14 @@ import { workerReading } from "@/lib/operator/workerLimitView";
 import { defaultSeatTickSettings, readSeatTickSettingsFile } from "@/lib/monitor/seatTickSettings";
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer, type SeatTickSettingsAnswerPorts } from "@/lib/monitor/seatTickSettingsAnswer";
 import { seatTickPolicy } from "@/lib/monitor/seatTick";
+import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
+import { peekSeatTickState } from "@/lib/monitor/seatTickState";
+import { agentRegistry } from "@/lib/agent/registry";
 
 import { localLegatusProject } from "./legatusSeat";
 import { activeOrchestratorSeats, orchestratorSeatFor } from "./seats";
 import type { OrchestratorSeat } from "./seatRecords";
+import type { SeatRecoveryAlarmView } from "./seatRecoveryAlarm";
 
 /*
  * The Legatus screen's one read (docs/design/legatus/build-plan.md, slice 4):
@@ -88,6 +92,10 @@ export interface LegatusScreenRead {
       plan, so this read leaves it out until then. */
   incident?: LegatusIncident | null;
   orchestrators: LegatusOrchestratorCard[];
+  /** The standing block on Legatus's own recovery, as its seat shows it. Owner
+      only, like the seat; every board draws it, so Legatus's silence is seen
+      from wherever the operator is. Absent when there is none. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
 }
 
 export interface LegatusScreenSources {
@@ -101,6 +109,8 @@ export interface LegatusScreenSources {
   machineWorkers: () => { running: number; limit: number } | null;
   /** Opened once per request; the function it returns answers one project's tick summary. */
   ticks: () => (project: string) => SeatTickSettingsAnswer | null;
+  /** The recovery alarm standing for this exact Legatus seat, or null. */
+  recoveryAlarm?: (project: string, seat: OrchestratorSeat) => SeatRecoveryAlarmView | null;
 }
 
 const GATEWAY_ACTOR = { kind: "gateway", conversationId: null, project: null, seatEpoch: null } as const;
@@ -140,6 +150,9 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
     return { running: reading.runningMachine, limit: reading.machine };
   },
   ticks: seatTickSummaries,
+  recoveryAlarm: (project, seat) => seatRecoveryAlarmView({
+    project, state: peekSeatTickState(project), seat, registry: agentRegistry(), projectName: "", now: Date.now(),
+  }),
 };
 
 function seatView(seat: OrchestratorSeat): LegatusSeatView {
@@ -206,6 +219,8 @@ export function legatusScreenRead(
     capacity: owner ? safely(sources.capacityGauge) : null,
     workers: owner ? safely(sources.machineWorkers) : null,
     orchestrators: [...local, ...remote],
+    ...(owner && project && held?.active?.conversationId && sources.recoveryAlarm
+      ? { recoveryAlarm: safely(() => sources.recoveryAlarm!(project, held.active!)) } : {}),
   };
 }
 
