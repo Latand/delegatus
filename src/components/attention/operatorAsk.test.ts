@@ -41,6 +41,31 @@ for (const locale of ["en", "uk"] as const) {
     expect(ask.sentence.length).toBeGreaterThan(40);
   });
 
+  test.each(["needs_decision", "fail"] as const)(`${locale}: a legacy terminal re-check with %s findings directs the operator to accept the retained head`, status => {
+    const head = "a".repeat(40);
+    const lane = diagnose({ verdict: { status, findings: ["P2 — Retained finding"] }, summary: "Review result." }, {
+      lastPassedCommit: head,
+      stages: [
+        { id: "review", next: null, onFail: { to: "fix", maxRounds: 1 } },
+        { id: "fix", next: "review" },
+      ],
+      cursor: { stageId: "review" },
+      runs: [
+        { stageId: "review", attempts: [{ n: 2, state: status === "fail" ? "failed" : "needs_decision", completedAt: at,
+          verdict: { status, findings: ["P2 — Retained finding"] }, report: { verdict: { status }, summary: "Review result." },
+          activatedBy: { stageId: "fix", attempt: 1, edge: "pass", budgetRecheck: true } }] },
+        { stageId: "fix", attempts: [{ n: 1, state: "passed", completedAt: at,
+          activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true } }] },
+      ],
+    });
+    const ask = laneOperatorAsk(tr, lane);
+    expect(ask).toMatchObject({ question: null, options: [] });
+    expect(ask.sentence).toContain("accept-head");
+    expect(ask.sentence).toContain(locale === "en" ? "required checks" : "обов’язкових перевірок");
+    expect(ask.sentence).toContain(locale === "en" ? "findings" : "зауваження");
+    if (locale === "uk") expect(ask.sentence).not.toContain("stage failed its legacy terminal re-check");
+  });
+
   test(`${locale}: a parked question remains in the language supplied by its author`, () => {
     const question = "Чи залишити очищені рядки на панелі?";
     expect(laneOperatorAsk(tr, diagnose({ verdict, summary: question })).question).toBe(question);

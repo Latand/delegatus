@@ -5479,6 +5479,33 @@ async function reconcileTerminalReviewPending(pipeline: Pipeline): Promise<boole
 /** An old default-advance stop after a passed fix still owes its successor.
     A failed terminal re-check retains its exhausted-budget decision. */
 async function reconcileDefaultAdvanceBudgetPark(pipeline: Pipeline, ports: PipelinePorts): Promise<boolean> {
+  /* Older controllers persisted a pending reviewer cursor after the spent
+     terminal fix. Upgrade that unstarted re-check directly to the completed
+     handoff, retaining the original review and its findings as lane history. */
+  const cursor = pipeline.cursor;
+  if (pipeline.state === "running" && cursor?.state === "pending" && cursor.activatedBy?.budgetRecheck) {
+    const reviewStage = pipeline.stages.find(stage => stage.id === cursor.stageId);
+    const activation = cursor.activatedBy;
+    const fixStage = pipeline.stages.find(stage => stage.id === activation.stageId);
+    const fix = fixStage && runFor(pipeline, fixStage.id)?.attempts.find(attempt => attempt.n === activation.attempt && !attempt.historical);
+    const reviewRun = reviewStage && runFor(pipeline, reviewStage.id);
+    const reviewerStarted = reviewRun?.attempts.some(attempt => !attempt.historical
+      && attempt.activatedBy?.budgetRecheck === true
+      && attempt.activatedBy.stageId === activation.stageId
+      && attempt.activatedBy.attempt === activation.attempt);
+    if (reviewStage?.next === null && reviewStage.onFail
+      && failEdgeExhaustion(reviewStage.onFail) === "advance"
+      && activation.edge === "pass" && fix?.state === "passed"
+      && fix.n === activation.attempt && fix.activatedBy?.stageId === reviewStage.id
+      && fix.activatedBy.edge === "fail" && fix.activatedBy.budgetSpent === true
+      && reviewRun?.attempts.some(attempt => !attempt.historical && attempt.n === fix.activatedBy!.attempt
+        && attempt.budgetSpent === true && attempt.state === "failed")
+      && !reviewerStarted && cursor.stageId === reviewStage.id && !pipelineSurvivorRefusal(pipeline)) {
+      await advancePipeline(pipeline, fixStage!, ports, fix);
+      await clearEngineTaskNote(pipeline);
+      return true;
+    }
+  }
   if (pipeline.state !== "needs_decision" && pipeline.state !== "needs_review") return false;
   const pending = pipeline.reviewPending;
   if (!pending || pending.terminalRecheck) return false;

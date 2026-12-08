@@ -792,6 +792,7 @@ test("fresh and upgraded mandates deliver the spent review policy", () => {
     expect(delivered).toContain("merge completed lanes after required hosted checks settle green");
     expect(delivered).toContain("then file remaining findings as board tasks");
     expect(delivered).toContain("Never propose another review round in forms, questions or successor lanes");
+    expect(delivered).toContain("after the final budget fix, follow the engine's failure path and never route to another review");
     expect(delivered).not.toContain("re-check last fix once");
   }
 });

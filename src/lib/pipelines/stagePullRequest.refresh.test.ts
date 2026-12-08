@@ -972,7 +972,7 @@ test("Git continuation keeps the exact review head and the forge merge fence", a
       return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), headRefOid: oldHead }) };
     };
     const p = await f.finish();
-    expect(p.state).toBe("completed");
+    expect(p.state).toBe("running");
     expect(p.cursor?.stageId).toBe("review");
     expect(p.lastPassedCommit).toBe(head);
     expect(p.publishedCommit).toBe(head);
@@ -1014,7 +1014,7 @@ test("a published lane advances through real asynchronous PR head backoff", asyn
       return result;
     };
     const p = await f.finish();
-    expect(p.state).toBe("completed");
+    expect(p.state).toBe("running");
     expect(p.cursor?.stageId).toBe("review");
     expect(reads).toBe(2);
     expect(scheduledTurnRanDuringBackoff).toBe(true);

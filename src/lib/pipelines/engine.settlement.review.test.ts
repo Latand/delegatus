@@ -1,4 +1,4 @@
-import { expect, test, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeRoundsUsed, pipelineCompletedUnreviewed, patchPipeline, entry, harness, create, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, BUILD_ONLY } from "./engine.fixture";
+import { expect, test, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeRoundsUsed, pipelineCompletedUnreviewed, patchPipeline, entry, harness, create, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, seedLegacyTerminalRecheck, BUILD_ONLY } from "./engine.fixture";
 
 test("a rejected structured fail verdict parks before fail-edge traversal (#429)", async () => {
   const h = harness();
@@ -544,6 +544,28 @@ test.each([1, 3, 5])("terminal advance budget %s completes on the final fix and 
   });
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(reviews);
+});
+
+test("upgrade completes an unstarted legacy terminal re-check cursor without launching a reviewer", async () => {
+  const h = movingHeadHarness();
+  let launches = 0;
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (...args) => {
+    launches++;
+    return spawn(...args);
+  };
+  await create(h.ports, BUDGET_STAGES({ to: "build", maxRounds: 1 }, null) as never);
+  const { pipeline } = await driveWithController(h);
+  expect(pipeline.state).toBe("completed");
+  const launchesBeforeUpgrade = launches;
+  seedLegacyTerminalRecheck();
+
+  await tickPipelines([], h.ports);
+  const recovered = loadPipelines()[0]!;
+  expect(recovered).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: REVIEW_HEADS[1] });
+  expect(recovered.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(1);
+  expect(launches).toBe(launchesBeforeUpgrade);
+  expect(pipelineCompletedUnreviewed(recovered)).toMatchObject({ stageId: "critique", findings: 1 });
 });
 
 

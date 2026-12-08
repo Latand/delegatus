@@ -246,6 +246,12 @@ function gitOnlyReviewBindsHead(pipeline: Pipeline): boolean {
       evidence = true;
       continue;
     }
+    /* A spent terminal budget is covered by the exact published final-fix
+       commit. gitOnlyDeliveryReady separately pins publication to this head. */
+    if (terminalAdvanceFixPassed(pipeline, stage, latest)) {
+      evidence = true;
+      continue;
+    }
     const accepted = (pipeline.reviewAcceptances ?? []).some(row => row.stageId === stage.id
       && row.attempt === latest.n && row.currentHead === head);
     if (!accepted) return false;

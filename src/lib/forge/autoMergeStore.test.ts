@@ -278,6 +278,29 @@ describe("global merge admission", () => {
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
   });
 
+  test("Git-only landing accepts the exact published head from a passed terminal budget fix", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
+    const fixture = gitOnlyFixture("git-only-terminal-budget-fix");
+    try {
+      const reviewStage = fixture.lane.stages.find(stage => stage.id === "review")!;
+      reviewStage.onFail = { to: "build", maxRounds: 1, onExhausted: "advance" };
+      const review = fixture.lane.runs.find(run => run.stageId === "review")!.attempts[0]!;
+      Object.assign(review, { state: "failed", budgetSpent: true, activatedBy: { stageId: "build", attempt: 1, edge: "pass" },
+        verdict: { status: "fail", findings: ["P2 — Retained finding"] } });
+      const fix = fixture.lane.runs.find(run => run.stageId === "build")!.attempts[0]!;
+      fix.activatedBy = { stageId: "review", attempt: review.n, edge: "fail", budgetSpent: true };
+      savePipelines([fixture.lane]);
+      const ports = productionAutoMergePorts({ now: () => T0, loadPipelines, pullRequestOf: () => null,
+        cachedState: () => null, setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+        run: async () => { throw new Error("Git-only landing must not read the forge"); } });
+      await sweepAutoMerge(ports);
+      await sweepTaskFinishes(ports);
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "merged", gitOnly: true, prNumber: null, reviewedHead: fixture.head, mergedHead: fixture.head });
+      expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.head);
+    } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
+  });
+
   test("Git-only landing refuses a passed review that names another commit", async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
