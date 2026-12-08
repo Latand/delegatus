@@ -275,6 +275,9 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         tries: selected.providerWait.tries,
         resumeAt: selected.providerWait.resumeAt,
         lastError: clampChars(selected.providerWait.text, ERROR_CHARS),
+        ...(selected.providerWait.hostRetirementBlockedBy ? {
+          hostRetirementBlockedBy: clampChars(selected.providerWait.hostRetirementBlockedBy, ERROR_CHARS),
+        } : {}),
       } : undefined,
       providerRecoveries: selected.providerRecoveries?.map(({ at, action, condition, summary }) => ({
         at, action, condition: condition.label, summary: clampChars(summary, ERROR_CHARS + 100),

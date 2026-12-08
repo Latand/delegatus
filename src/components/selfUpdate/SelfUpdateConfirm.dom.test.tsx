@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import type { ProcessView, Revision, ResumeWork, Snapshot, WorkEvidence } from "@/lib/selfUpdate/types";
-import { CHECKOUT_STEPS, idleCheck, idleUpdate, stoppedProcess } from "@/lib/selfUpdate/types";
+import { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, stoppedProcess } from "@/lib/selfUpdate/types";
 
 /*
  * The update confirmation (docs/design/self-update-confirm.md, variant 1):
@@ -50,6 +50,7 @@ const { groupWorkRows, publishBlockerNames, workRows } = await import("./blocker
 const { SelfUpdateConfirm } = await import("./SelfUpdateConfirm");
 const { SelfUpdateDialog } = await import("./SelfUpdateDialog");
 const { setLocale, translate } = await import("@/lib/i18n");
+const { setFragmentNavigator } = await import("@/lib/navigation/fragmentNavigation");
 const { MOBILE_LAYOUT_QUERY, mobileLayoutViewport } = await import("@/lib/attention/eligibility");
 
 /* Opaque keys of the scanner's shape, built here so no literal looks like one. */
@@ -151,6 +152,7 @@ afterEach(() => {
   root = null;
   host = null;
   publishBlockerNames({ projects: {}, conversations: {} });
+  dom.window.localStorage.removeItem("delegatus.self-update.intent.v1");
   setLocale("en");
 });
 
@@ -291,6 +293,98 @@ describe("the Update dialog asks before it applies", () => {
     expect(posts.map((post) => post.path)).toEqual(["/api/self-update/update"]);
     expect(Object.keys(posts[0]!.body as object).sort()).toEqual(["key", "retry"]);
     expect((posts[0]!.body as { retry: boolean }).retry).toBe(true);
+  });
+});
+
+/* A managed install has no retry of a chosen revision: its failed card offers
+   the normal Update, which names the verified revision, and hands the update to
+   an agent without asking here (the agent asks before each step itself). */
+describe("a failed managed update", () => {
+  const VERIFIED = "c0ffee1".padEnd(40, "3");
+  const failed = (live = false): Snapshot => ({
+    ...snapshot("ready"),
+    mode: "managed",
+    managedUpdate: { state: "ready", target: rev(VERIFIED, "1.11.1"), newer: null, delta: null, behind: 2 },
+    update: { ...idleUpdate(MANAGED_STEPS), state: "failed", trigger: "operator", target: NEW, targetShort: NEW.slice(0, 7), deploymentId: "deploy_fixture",
+      steps: idleUpdate(MANAGED_STEPS).steps.map((step, index) => ({ ...step, state: index === 0 ? "failed" as const : "pending" as const })) },
+    updateAgent: live ? { updateId: "deploy_fixture", live: true, conversationId: "conversation_agent" } : { updateId: "deploy_fixture", live: false },
+  });
+  const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  let visited: string[] = [];
+  let release = () => {};
+  beforeAll(() => { release = setFragmentNavigator((hash) => { visited.push(hash); return true; }); });
+  afterAll(() => release());
+  afterEach(() => { visited = []; });
+
+  async function open(answer: () => Response | Promise<Response>, served: () => Snapshot = failed) {
+    const posts: { path: string; body: unknown }[] = [];
+    let closed = 0;
+    globals.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "POST") return json(200, served());
+      posts.push({ path: String(input), body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return answer();
+    }) as typeof fetch;
+    await mount(<SelfUpdateDialog onClose={() => { closed += 1; }} />);
+    for (let tries = 0; tries < 40 && !dom.document.querySelector("[data-action='update-agent']"); tries++) await wait(25);
+    return { posts, closed: () => closed };
+  }
+  const press = (action: string) => act(async () => { button(dom.document, `[data-action='${action}']`).click(); await new Promise((resolve) => setTimeout(resolve, 10)); });
+
+  test("offers no retry: Update asks with the verified revision and posts a plain press", async () => {
+    const { posts } = await open(() => json(202, failed()));
+    expect(dom.document.querySelector("[data-action='retry']")).toBeNull();
+    await press("update");
+    expect(confirmDialog()!.getAttribute("aria-label")).toBe("Update to c0ffee1 (1.11.1)?");
+    expect(confirmDialog()!.querySelector("[data-confirm-lead]")).toBeNull();
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); });
+    expect(posts.map((post) => post.path)).toEqual(["/api/self-update/update"]);
+    expect(Object.keys(posts[0]!.body as object)).toEqual(["key"]);
+  });
+
+  test("an uncertain Update keeps its browser intent across a dialog restart", async () => {
+    const first = await open(async () => { throw new TypeError("connection lost after admission"); });
+    await press("update");
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); await wait(5); });
+    const firstKey = (first.posts[0]!.body as { key: string }).key;
+    act(() => { root!.unmount(); }); root = null; host?.remove(); host = null;
+
+    const second = await open(() => json(202, failed()));
+    await press("update");
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); await wait(5); });
+    expect((second.posts[0]!.body as { key: string }).key).toBe(firstKey);
+    expect(dom.window.localStorage.getItem("delegatus.self-update.intent.v1")).toBeNull();
+  });
+
+  for (const [name, status, live] of [["starts", 202, false], ["opens the live one", 200, true]] as const) {
+    test(`the agent button ${name}: it posts the failed update, closes the panel and goes to that conversation`, async () => {
+      const { posts, closed } = await open(() => json(status, { state: live ? "live" : "launched", conversationId: "conversation_agent" }), () => failed(live));
+      await press("update-agent");
+      expect(confirmDialog()).toBeNull();
+      expect(posts).toEqual([{ path: "/api/self-update/agent", body: { updateId: "deploy_fixture" } }]);
+      expect(closed()).toBe(1);
+      expect(visited).toEqual(["#c=conversation_agent"]);
+    });
+  }
+
+  test("a refused launch stays on the Update card with its reason, and goes nowhere", async () => {
+    const { closed } = await open(() => json(409, { code: "agent-unavailable", error: "No local checkout is available", snapshot: failed() }));
+    await press("update-agent");
+    expect(dom.document.querySelector("[data-section='update'] [data-error='action']")?.textContent).toBe("The agent could not be started: No local checkout is available");
+    expect(closed()).toBe(0);
+    expect(visited).toEqual([]);
+  });
+
+  test("an answer that lands after the panel closed moves nobody", async () => {
+    let answer: (response: Response) => void = () => {};
+    const { closed } = await open(() => new Promise<Response>((resolve) => { answer = resolve; }));
+    await press("update-agent");
+    act(() => root!.unmount());
+    await act(async () => { answer(json(202, { state: "launched", conversationId: "conversation_agent" })); await new Promise((resolve) => setTimeout(resolve, 10)); });
+    root = null;
+    expect(closed()).toBe(0);
+    expect(visited).toEqual([]);
   });
 });
 
@@ -456,6 +550,30 @@ describe("a confirmed action keeps its answer in its own card and on screen", ()
       expect(lines(dom.document.body)).toHaveLength(1);
     });
   }
+
+  test("a verified target entering measurement during confirmation gives a neutral Update result", async () => {
+    viewport = { width: 390, height: 844 };
+    const ready = { ...snapshot("ready"), mode: "managed", managedUpdate: {
+      state: "ready", target: rev(NEW, "1.11.0"), newer: null, delta: null, behind: 1,
+    }, update: idleUpdate(MANAGED_STEPS) } as unknown as Snapshot;
+    const measuring = { ...ready, managedUpdate: { state: "measuring", detail: "artifact run is still active" } } as Snapshot;
+    let posts = 0;
+    globals.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts++;
+        return new Response(JSON.stringify({ code: "no-verified-update", snapshot: measuring }), { status: 409, headers: { "content-type": "application/json" } });
+      }
+      return json(200, ready);
+    }) as typeof fetch;
+    await mount(<SelfUpdateDialog onClose={() => {}} />);
+    for (let tries = 0; tries < 40 && !dom.document.querySelector("[data-action='update']"); tries++) await wait(25);
+    await act(async () => { button(dom.document, "[data-action='update']").click(); });
+    await act(async () => { button(confirmDialog(), "[data-action='confirm-apply']").click(); });
+    await wait(30);
+    expect(posts).toBe(1);
+    expect(dom.document.querySelector("[data-selection='measuring']")).not.toBeNull();
+    expect(dom.document.querySelector("[data-section='update'] [data-error='action']")).toBeNull();
+  });
 
   /* The Update card's answer, at every size where the dialog scrolls. The
      confirmation scrolls to the card before the answer exists, and the answer

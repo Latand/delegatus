@@ -1,6 +1,6 @@
 import { boundedRelayPrompt, RelayMandatoryPromptTooLargeError, requiredRelayMessageIds, type RelayPromptCuts } from "./promptBudget";
 import { assertStructuredTextEnvelope, MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
-import { OWNER_QUOTA_SWITCH_PREFIX, readOwnerQuotaFailure, selectOwnerQuotaAccount, switchOwnerQuotaAccount, type OwnerQuotaCut, type OwnerQuotaRetry } from "./ownerQuota";
+import { OWNER_QUOTA_SWITCH_PREFIX, privateOwnerQuotaRequest, readOwnerQuotaFailure, selectOwnerQuotaAccount, switchOwnerQuotaAccount, type OwnerQuotaCut, type OwnerQuotaRetry } from "./ownerQuota";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
 import { projectRootForCwd } from "@/lib/scanner/describe";
 import { projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
@@ -28,13 +28,14 @@ import { resolveConversationAlias, type AgentRegistry, type RegistryFile } from 
 import { captureProcessIdentity, processIdentityMayOwn } from "@/lib/processIdentity";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { spawnNoticeFinalMessage, transcriptErrorFromRecords } from "@/lib/spawnNotice/production";
-import { scrubOwnerOutput } from "./ownerOutput";
+import { assertOwnerAnswerSafe, OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
-import { guestOwnerHandoffEvidence, ownerRelayAuthorized, ownerRelayHandoffOutcome } from "./ownerAuthority";
+import { ownerHandoffEvidence, ownerRelayAuthorized } from "./ownerAuthority";
 import { ownerRequestLanguage, projectQuestionFor, projectQuestionText } from "./ownerProjectQuestion";
 import type { RelayLanguage } from "./spokenProjects";
 import { noteRelayOutcome } from "./activity";
-import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer } from "./protocol";
+import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer, type RelayServiceStatus } from "./protocol";
+import { markRelayServiceNoticeWithheld, markRelayServiceReply } from "./serviceStatus";
 import type { OwnerInstruction } from "./profile";
 import type { RelayTargetSettings } from "./store";
 import { json, promptConversationMessage } from "./prompt";
@@ -71,7 +72,9 @@ export function cloudOwnerDirectory(project: string | null, selected?: string): 
 export class OwnerContinuationRefused extends Error {
   constructor() { super("The conversation project directory is unavailable"); }
 }
-export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
+export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation & { firstMessagePending?: boolean; initialMessageOperationId?: string; finalTextChanged?: boolean; finalTextWithheld?: true;
+  /** finalText is this turn's own final assistant message, read within the turn's transcript bounds. */
+  finalTextTurnBound?: true; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
 
 function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction): string[] {
   if (request.input.respond_to !== owner.messageId || !callableReads(request).some(tool => tool.name === "get_media")) return [];
@@ -302,16 +305,47 @@ export function ownerTranscriptReply(text: string | null | undefined, firstLineC
   return text.slice(opening.index + opening[0].length, closing.index).replace(/^\r?\n/u, "");
 }
 
-function scrubObservedOwnerText(text: string): { text: string; changed: boolean } {
+/** Unframed text can answer only without a frame attempt or a control line. */
+function unframedOwnerReply(text: string): boolean {
+  return !/<\/?relay_reply>/u.test(text) && !text.split(/\r?\n/u).some(line => ["[ignore]", "[handoff]"].includes(line.trim()));
+}
+
+/** A turn that submitted no other outcome answers with its own final assistant
+ * message. Only a turn-bounded read qualifies, so narration, drafts, tool output
+ * and an earlier turn's text never become the reply. A malformed frame or a
+ * misplaced control keeps the turn unanswered. */
+export function ownerTurnFinalReply(observed: Pick<OwnerTurnObservation, "finalText" | "finalTextTurnBound">, firstLineControl = false): string | null {
+  const framed = ownerTranscriptReply(observed.finalText, firstLineControl);
+  const text = observed.finalText;
+  if (framed !== null || !observed.finalTextTurnBound || !text?.trim()) return framed;
+  return unframedOwnerReply(text) ? text : null;
+}
+
+function scrubObservedOwnerText(text: string): { text: string; changed: boolean; withheld: boolean } {
   const selected = ownerTranscriptReply(text);
   if (selected === null || selected === "[ignore]" || selected === "[handoff]") {
     const clean = scrubOwnerOutput(text);
-    return { text: clean, changed: clean !== text };
+    // An unframed final message can be the group answer too (ownerTurnFinalReply).
+    // Judge it on the raw text like a framed reply and keep no part of it.
+    let withheld = false;
+    if (selected === null && text.trim() && unframedOwnerReply(text)) {
+      try { assertOwnerAnswerSafe(text, clean); }
+      catch (error) { if (!(error instanceof OwnerAnswerWithheld)) throw error; withheld = true; }
+    }
+    if (withheld) return { text: "[redacted]", changed: true, withheld };
+    return { text: clean, changed: clean !== text, withheld: false };
   }
   const clean = scrubOwnerOutput(selected);
+  // The framed reply is the group answer. Judge it on the raw text: a scrub
+  // that masks a truncated credential would hide the cut from ownerAnswer.
+  let withheld = false;
+  try { assertOwnerAnswerSafe(selected, clean); }
+  catch (error) { if (!(error instanceof OwnerAnswerWithheld)) throw error; withheld = true; }
   const firstLine = text.split(/\r?\n/u).map(line => line.trim()).find(Boolean);
   const control = firstLine === "[ignore]" || firstLine === "[handoff]" ? `${firstLine}\n` : "";
-  return { text: `${control}<relay_reply>\n${clean}\n</relay_reply>`, changed: clean !== selected };
+  // A withheld reply keeps no part of the value in the observation either.
+  const body = withheld ? "[redacted]" : clean;
+  return { text: `${control}<relay_reply>\n${body}\n</relay_reply>`, changed: body !== selected, withheld };
 }
 
 type OwnerClosingOptions = { hideTools?: boolean; handoffOnly?: boolean; structuredAnswer?: boolean };
@@ -386,7 +420,9 @@ export function ownerInitialCursor(request: ExternalRelayRequest, owner: OwnerIn
 export function ownerAnswer(text: string | null, request: ExternalRelayRequest, owner: OwnerInstruction, credentials: readonly string[] = [], handoffControl = false,
   parts: OwnerAnswerParts | null = sealOwnerAnswer(request.request_id) ?? null): ExternalRelayDecision | null {
   const original = parts?.mentions?.length ? text ?? "" : text?.trim() ?? "";
-  const scrub = (value: string) => scrubOwnerOutput(value, credentials);
+  // Every scrub on this path also refuses a credential it cannot prove gone:
+  // the answer is posted to the group, so the run fails with no answer.
+  const scrub = (value: string) => scrubOwnerAnswerText(value, credentials);
   const scrubbed = scrub(original);
   const caps = answerCapabilities(request, "");
   const singleLine = request.delivery === "guest";
@@ -422,25 +458,59 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
   return { action: "reply", text: points.length > caps.plainMax ? points.slice(0, caps.plainMax - 1).join("") + "…" : answer, reply_to: request.delivery === "guest" ? null : owner.messageId };
 }
 
+/** The relay gives this install no private owner channel: owner_delivery and
+ * every completion address the triggering chat. A service notice is therefore
+ * posted only in the owner's direct chat, by the rule that keeps a quota result
+ * local everywhere else. */
+function ownerDirectChat(request: ExternalRelayRequest): boolean {
+  return request.delivery !== "guest" && privateOwnerQuotaRequest(request);
+}
+
+/** Elsewhere the notice is withheld with a journal record. A guest claim
+ * cannot complete silently (ignore is refused there), so it carries no answer. */
+function withheldOwnerNotice(request: ExternalRelayRequest, code: RelayServiceStatus["code"]): ExternalRelayAnswer | null {
+  console.info("External relay owner notice withheld", JSON.stringify({ event: "relay_owner_notice_withheld", requestId: request.request_id,
+    code, chatType: request.chat?.type ?? null, guest: request.delivery === "guest" }));
+  return request.delivery === "guest" ? null : markRelayServiceNoticeWithheld({ action: "ignore", text: "", reply_to: null });
+}
+
 function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, handoffAccepted: boolean) {
   const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
   if (handoffAccepted) return ownerAnswer(ukrainian ? "Передано оркестратору проєкту." : "Handed off to the project seat.", request, owner, [], false, null);
-  const explanation = ukrainian
+  if (!ownerDirectChat(request)) return withheldOwnerNotice(request, "missing_outcome");
+  const useUkrainian = (owner.serviceLanguage ?? (ukrainian ? "uk" : "en")) === "uk";
+  const explanation = useUkrainian
     ? "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз."
     : "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
-  const compact = ukrainian ? "Без звіту. Повтори." : "No report. Retry.";
-  return ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
+  const compact = useUkrainian ? "Без звіту. Повтори." : "No report. Retry.";
+  const answer = ownerAnswer(Array.from(explanation).length <= request.answer.max_chars ? explanation : compact, request, owner, [], false, null);
+  return markRelayServiceReply(answer, "missing_outcome", owner.serviceLanguage);
 }
 
-function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, receipt: ReturnType<typeof ownerRelayHandoffOutcome>, relayId: string | null) {
+type HandoffEvidence = ReturnType<typeof ownerHandoffEvidence> | undefined;
+type HandoffStatus = NonNullable<NonNullable<HandoffEvidence>["handoffOutcome"]>["status"];
+
+function unconfirmedHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, outcome: HandoffStatus | undefined, attempted?: boolean) {
+  const language = owner.serviceLanguage ?? ownerRequestLanguage(request, owner);
+  const status = (code: RelayServiceStatus["code"], text: Record<RelayLanguage, string>) =>
+    markRelayServiceReply(ownerAnswer(text[language], request, owner, [], false, null), code, owner.serviceLanguage);
+  if (outcome === "uncertain") return status("handoff_uncertain", { uk: "Не вдалося підтвердити доставку запиту оркестратору.",
+    ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
+  if (outcome === undefined && attempted === true) return status("handoff_no_receipt", { uk: "Спроба передачі завершилася без квитанції від Delegatus.",
+    ru: "Попытка передачи завершилась без квитанции от Delegatus.", en: "The handoff attempt ended without a receipt from Delegatus." });
+  return null;
+}
+
+function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, evidence: HandoffEvidence, relayId: string | null,
+  failure?: OwnerTurnDiagnostic) {
+  const receipt = evidence?.handoffOutcome;
+  const status = unconfirmedHandoffAnswer(request, owner, receipt?.status, evidence?.guestHandoffAttempted);
+  if (status) return status;
+  if (!receipt) return failure ? ownerFailureAnswer(request, owner, failure) : ownerMissingOutcomeAnswer(request, owner, false);
   const language = ownerRequestLanguage(request, owner);
   const reply = (text: Record<RelayLanguage, string>) => ownerAnswer(text[language], request, owner, [], false, null);
-  if (receipt?.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
+  if (receipt.status === "accepted") return reply({ uk: "Delegatus прийняв запит для передачі оркестратору проєкту.",
     ru: "Delegatus принял запрос для передачи оркестратору проекта.", en: "Delegatus accepted the request for delivery to the project seat." });
-  if (receipt?.status === "uncertain") return reply({ uk: "Не вдалося підтвердити доставку запиту оркестратору.",
-    ru: "Не удалось подтвердить доставку запроса оркестратору.", en: "Delivery to the project seat could not be confirmed." });
-  if (!receipt) return reply({ uk: "Спроба передачі завершилася без квитанції від Delegatus.",
-    ru: "Попытка передачи завершилась без квитанции от Delegatus.", en: "The handoff attempt ended without a receipt from Delegatus." });
   switch (receipt.code) {
     case "project_required":
     case "ambiguous_project":
@@ -486,8 +556,13 @@ function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boo
   return ukrainian ? "Не вдалося доставити продовження. Подробиці є в панелі чатів реле." : "Conversation continuation delivery failed. See the relay chats panel for details.";
 }
 
-export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, credentials: readonly string[] = []): ExternalRelayAnswer | null {
-  const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
+export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic,
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): ExternalRelayAnswer | null {
+  if (handoffStatus === "uncertain") {
+    const handoff = unconfirmedHandoffAnswer(request, owner, handoffStatus);
+    if (handoff) return handoff;
+  }
+  const ukrainian = (owner.serviceLanguage ?? (/[а-яіїєґ]/iu.test(owner.text) ? "uk" : "en")) === "uk";
   // Diagnostics stay in durable custody and the journal. They may contain
   // internal exception names and are never suitable as chat copy.
   const oversized = diagnostic.promptBudget?.kind === "mandatory_core_too_large";
@@ -519,17 +594,24 @@ export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerIn
   const text = Array.from(clean).length <= caps.plainMax ? clean : Array.from(scrubOwnerOutput(compact, credentials)).slice(0, caps.plainMax).join("");
   // A failure reply carries no answer parts the interrupted agent staged.
   const answer = checkedAnswerV2({ action: "reply", text, reply_to: owner.messageId, ...(caps.rich ? { format: "plain", buttons: [] } : {}) }, request, caps, { handoff: false, ignore: false });
-  return answer?.action === "reply" ? answer : null;
+  return markRelayServiceReply(answer, "no_answer", owner.serviceLanguage);
 }
 
 /** What durable custody keeps of a failure: its diagnostic and, when the
  * request admits one, the scrubbed reply that recovery after a restart may
  * still send before the request deadline. */
 export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, deadlineAt: number,
-  credentials: readonly string[] = []): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
+  credentials: readonly string[] = [], handoffStatus?: HandoffStatus): Pick<NonNullable<RunRecord["ownerTurn"]>, "diagnostic" | "failureReply"> {
   let answer: ExternalRelayAnswer | null = null;
-  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials); } catch { /* The diagnostic alone stays readable. */ }
-  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString() } } : {}) };
+  try { answer = ownerFailureAnswer(request, owner, diagnostic, credentials, handoffStatus); } catch { /* The diagnostic alone stays readable. */ }
+  return { diagnostic, ...(answer && Number.isFinite(deadlineAt) ? { failureReply: { answer, until: new Date(deadlineAt).toISOString(),
+    ...(handoffStatus === "uncertain" ? { handoffUncertain: true as const } : {}) } } : {}) };
+}
+
+/** Recovery can retain wording from the previous attempt without using its
+ * receipt to grant authority on the current attempt. */
+export function ownerFailureHandoffStatus(turn: RunRecord["ownerTurn"]): HandoffStatus | undefined {
+  return turn?.handoffOutcome?.status ?? (turn?.priorHandoffUncertain || turn?.failureReply?.handoffUncertain ? "uncertain" : undefined);
 }
 
 export interface OwnerRunPorts {
@@ -780,9 +862,9 @@ export function ownerStopRetryDelayMs(baseMs: number, failures: number): number 
 const OWNER_STOP_LEDGER_WAIT_MS = 0;
 export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">, progressSteps = false,
   allowSilentTerminal = true, detectQuota = true): Promise<OwnerTurnObservation> {
-  let finalTextChanged = false;
+  let finalTextChanged = false, finalTextWithheld = false;
   const finalMessage = (child: string) => spawnNoticeFinalMessage(child, text => {
-    const result = scrubObservedOwnerText(text); finalTextChanged ||= result.changed; return result.text;
+    const result = scrubObservedOwnerText(text); finalTextChanged ||= result.changed; finalTextWithheld ||= result.withheld; return result.text;
   }, { preserveWhitespace: true });
   let observed: OwnerTurnObservation = { ...await observeSpawnedTurn(run, sources, finalMessage), firstMessagePending: false };
   if (observed.state === "ended" && observed.conversationId) {
@@ -790,7 +872,7 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
     observed = { ...observed, finalText: terminal.text };
     if (terminal.error) observed.turnError = terminal.error;
     const selected = terminal.text === null ? null : scrubObservedOwnerText(terminal.text);
-    if (selected) { observed.finalText = selected.text; finalTextChanged ||= selected.changed; }
+    if (selected) { observed.finalText = selected.text; observed.finalTextTurnBound = true; finalTextChanged ||= selected.changed; finalTextWithheld ||= selected.withheld; }
   }
   const receipt = sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
   if (receipt) observed.initialMessageOperationId = `spawn_message_${receipt.launchId}`;
@@ -857,6 +939,7 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
     }
   }
   if (finalTextChanged) observed.finalTextChanged = true;
+  if (finalTextWithheld) observed.finalTextWithheld = true;
   if (progressSteps && observed.conversationId) Object.assign(observed, readOwnerStepObservation(sources.registry(), observed.conversationId));
   const terminalOwner = initialOperationId ? sources.registry().deliverySnapshotForOperation(initialOperationId).deliveryOperationOwners[initialOperationId] : null;
   if (!arrived && receipt?.state === "failed" && terminalOwner?.terminalDisposition === "unverified") {
@@ -987,8 +1070,8 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   // Select a framed reply before scrubbing so credentials in narration cannot
   // erase a clean answer. Unframed text remains subject to the existing checks.
   const final = scrubObservedOwnerText(transcript.reply.text);
-  return { state: "ended", conversationId: id, finalText: final.text,
-    ...(final.changed ? { finalTextChanged: true } : {}), firstMessagePending: false };
+  return { state: "ended", conversationId: id, finalText: final.text, finalTextTurnBound: true,
+    ...(final.changed ? { finalTextChanged: true } : {}), ...(final.withheld ? { finalTextWithheld: true as const } : {}), firstMessagePending: false };
 }
 
 const OWNER_TURN_SCAN_LIMIT = 64 * 1024 * 1024;
@@ -1068,6 +1151,7 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
         const userAt = Date.parse(String(row.timestamp ?? ""));
         if (!Number.isFinite(userAt) || userAt < sentAt) return { reply: null, error: null, terminal: false };
         if (assistant && assistant.ts < userAt) assistant = null;
+        if (assistant && engine === "codex" && codexCommentaryFinal(reverseRecords, assistant, userAt)) assistant = null;
         if (!assistant) {
           silentUserAt = userAt;
           if (engine === "claude") {
@@ -1087,6 +1171,28 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
     }
     return { reply: null, error: null, terminal: false };
   } finally { await fd.close(); }
+}
+
+/** The text of a Codex assistant message record, with its phase. */
+function codexAssistantMessage(record: Record<string, unknown>): { text: string; phase: unknown } | null {
+  const payload = record.payload as Record<string, unknown> | undefined;
+  if (payload?.type === "agent_message" && typeof payload.message === "string") return { text: payload.message, phase: payload.phase };
+  if (payload?.type !== "message" || payload.role !== "assistant" || !Array.isArray(payload.content)) return null;
+  const text = (payload.content as { text?: unknown }[]).map(part => typeof part?.text === "string" ? part.text : "").join("");
+  return { text, phase: payload.phase };
+}
+
+/** True when a turn's task_complete text is its last assistant message and
+ * that message is commentary: progress narration, never the turn's answer.
+ * reverseRecords runs newest first; only this turn's records are read. */
+function codexCommentaryFinal(reverseRecords: Record<string, unknown>[], final: { text: string; ts: number }, userAt: number): boolean {
+  for (const record of reverseRecords) {
+    const at = Date.parse(String(record.timestamp ?? ""));
+    if (!Number.isFinite(at) || at > final.ts || at < userAt) continue;
+    const message = codexAssistantMessage(record);
+    if (message) return message.phase === "commentary" && message.text.trim() === final.text.trim();
+  }
+  return false;
 }
 
 async function readOwnerTurnTranscriptTerminal(conversationId: string | undefined, expectedConversationId: string,
@@ -1307,7 +1413,8 @@ type OwnerRunInput = {
   request: ExternalRelayRequest; owner: OwnerInstruction; target: RelayTargetSettings;
   accountId: string | null; hardCapMs: number; ports?: OwnerRunPorts; deadline?: RelayRequestDeadline;
   authorize?: () => void; credentials?: readonly string[];
-  handoffOutcome?: () => NonNullable<NonNullable<RunRecord["ownerTurn"]>["handoffOutcome"]>["status"] | undefined;
+  /** Receipt status from the previous attempt for recovery reply generation. */
+  priorHandoffStatus?: HandoffStatus;
   handoffOnly?: boolean;
   inboundContext?: string;
   preparedPrompt?: PreparedOwnerPrompt;
@@ -1351,7 +1458,9 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     diagnostic = value;
     if (!journaled) console.error("Owner relay turn failed", JSON.stringify({ requestId: input.request.request_id, conversationId: turn.conversationId ?? null, diagnostic }));
     input.onDiagnostic?.(diagnostic);
-    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials);
+    const evidence = custody && input.owner.entry?.tier === "owner" ? ownerHandoffEvidence(custody) : undefined;
+    const handoffStatus = evidence ? evidence.handoffOutcome?.status ?? input.priorHandoffStatus : undefined;
+    failureCustody = ownerFailureCustody(input.request, input.owner, diagnostic, deadline.at, input.credentials, handoffStatus);
     if (custody?.ownerTurn && !custody.ownerTurn.diagnostic) custody = { ...custody, ownerTurn: { ...custody.ownerTurn, ...failureCustody } };
   };
   const diagnose = (source: OwnerTurnDiagnostic["source"], reason: unknown, details: Partial<Omit<OwnerTurnDiagnostic, "source" | "message">> = {}) =>
@@ -1759,8 +1868,8 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           catch { /* Preserve the primary send failure when proof, deadline or retry fails. */ }
           diagnose("observation", reason);
           if (guestSeatHandoff) {
-            const receipt = custody && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id);
-            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null, custody?.relayId ?? null));
+            const evidence = custody && ownerHandoffEvidence(custody);
+            finish("done", guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null, diagnostic));
             break;
           }
           cancel("failed"); break;
@@ -1771,23 +1880,38 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         input.onProgress?.(firstMessagePending ? { queued: true } : { currentTool: observed.currentTool, writingAnswer: observed.writingAnswer || observed.state === "ended" });
         if (observed.state === "ended") {
           const parts = sealOwnerAnswer(input.request.request_id);
+          // The observer judged the raw reply, framed or a turn-bound unframed
+          // final message; its scrubbed copy can no longer show that a
+          // credential was cut, so refuse it here.
+          const observedReply = (reply: string | null) => {
+            if (observed.finalTextWithheld && reply !== null && reply !== "[ignore]" && reply !== "[handoff]") throw new OwnerAnswerWithheld();
+            return reply;
+          };
+          const evidence = custody && (guestSeatHandoff || input.owner.entry?.tier === "owner") ? ownerHandoffEvidence(custody) : undefined;
           if (guestSeatHandoff) {
-            const evidence = custody && guestOwnerHandoffEvidence(custody);
-            const receipt = evidence?.handoffOutcome ?? null;
-            const clarification = !receipt && evidence?.guestHandoffAttempted === false
-              ? ownerAnswer(ownerTranscriptReply(observed.finalText, true), input.request, input.owner, input.credentials, false, null)
+            const clarification = !evidence?.handoffOutcome && evidence?.guestHandoffAttempted === false
+              ? ownerAnswer(observedReply(ownerTurnFinalReply(observed, true)), input.request, input.owner, input.credentials, false, null)
               : null;
             finish("done", clarification?.action === "reply" ? clarification
-              : guestSeatHandoffAnswer(input.request, input.owner, receipt, custody?.relayId ?? null));
+              : guestSeatHandoffAnswer(input.request, input.owner, evidence, custody?.relayId ?? null));
             break;
           }
-          const handoff = input.handoffOutcome?.();
-          const text = parts?.text ?? ownerTranscriptReply(observed.finalText, input.request.delivery === "guest" || handoff !== undefined);
+          const handoff = evidence?.handoffOutcome?.status;
+          const outcome = evidence ? handoff ?? input.priorHandoffStatus : undefined;
+          const firstLineControl = input.request.delivery === "guest" || handoff !== undefined;
+          // relay_answer parts or a handoff outcome own the reply; otherwise the
+          // turn's unframed final message is the answer.
+          const submitted = !!parts && (parts.text !== undefined || parts.attachments.length > 0 || parts.buttons.length > 0 || !!parts.mentions?.length);
+          const text = parts?.text ?? observedReply(outcome === undefined && !submitted
+            ? ownerTurnFinalReply(observed, firstLineControl) : ownerTranscriptReply(observed.finalText, firstLineControl));
           if (text !== null && parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
           const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoff !== undefined, parts ?? null);
           const handoffAccepted = !answer && !text?.trim() && input.request.delivery !== "guest"
-            && input.owner.entry?.tier === "owner" && !!custody && handoff === "accepted";
-          finish("done", !answer || answer.action === "ignore" ? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted) : answer);
+            && input.owner.entry?.tier === "owner" && outcome === "accepted";
+          finish("done", !answer || answer.action === "ignore"
+            ? unconfirmedHandoffAnswer(input.request, input.owner, outcome, evidence?.guestHandoffAttempted)
+              ?? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted)
+            : answer);
           break;
         }
         await new Promise<void>(r => {

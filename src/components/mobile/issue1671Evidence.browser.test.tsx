@@ -1008,6 +1008,21 @@ describe("runtime idle performance", () => {
   }, 180_000);
 });
 
+describe("self-update verified version and agent recovery", () => {
+  browserTest("each selection, a failure and a live agent fit the phone in en and uk, light and dark", async () => {
+    const { captureUpdateRecoveryFrames } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "update-recovery-phone");
+    const served = await serveEvidenceFixture(out, "src/components/mobile/issue1671Evidence.fixture.tsx");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"], ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const result = await captureUpdateRecoveryFrames(browser, served.base, out, [390, 360], "conversation_running");
+      expect(result.failures).toEqual([]);
+      expect(result.frames).toBe(2 * 2 * 2 * 12);
+    } finally { await browser.close(); sockets.close(); served.stop(); }
+  }, 600_000);
+});
+
 describe("self-update reload notice", () => {
   browserTest("a phone page open across a release switch offers a visible reload button", async () => {
     const { base, stop } = await serveFixture();
@@ -8626,6 +8641,31 @@ describe("Legatus identity on the phone (slice 14a)", () => {
       }
       fs.writeFileSync(path.join(out, "readings-phone-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
       if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
+describe("blocked seat recovery alarm on the phone", () => {
+  /*
+   * The phone twin of the desktop case in `kanbanBoard.browser.test.tsx`: the
+   * alarm on the delegatus seat's card, on Legatus's card and Legatus's alarm on
+   * the delegatus board and on the Overview, at 390 and 560 px, with the same readings, a click on
+   * its action read for its visible result, and a check that nothing is
+   * written. Frames go to `$LLV_EVIDENCE_DIR/seat-recovery-alarm/phone/`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its touch-size action on the project's seat card and on Legatus's card", async () => {
+    const { captureSeatRecoveryAlarms } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "phone");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-phone-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, true, [390, 560],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
     } finally { await browser.close(); server.stop(); }
   }, 900_000);
 });

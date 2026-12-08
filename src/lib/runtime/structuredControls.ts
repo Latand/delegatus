@@ -4,7 +4,7 @@ import { fencePendingSends } from "./sendSettlement";
 import { ownsItsSettlement, registryReceiptsForConversation } from "@/lib/agent/registry";
 import { cancelSeatQuotaOnControl } from "@/lib/monitor/seatQuotaRecovery";
 import { structuredHostsEnabled } from "./flags";
-import { agentRegistry, type AgentRegistry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type StructuredHostColumns } from "@/lib/agent/registry";
 import { reconfigurationFromBody, type AgentReconfiguration } from "@/lib/agent/reconfigure";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -51,6 +51,9 @@ export type StructuredControlResult =
       caller can tell "this engine cannot" from "this attempt failed", and no
       prompt-based fallback is ever offered in its place. */
   | { status: 409; body: { error: string; code: "unsupported-capability"; capability: RuntimeControlCapability } }
+  /** Provider recovery proved that admission changed before the command reached
+      the runtime journal. The caller may refresh custody and retry safely. */
+  | { status: 409; body: { ok: false; outcome: "failed"; code: "provider_recovery_admission_refused"; error: string } }
   /** Picking the account it runs on once a message engaged the pick (#1846): too late to take back here. */
   | { status: 409; body: { error: string; code: "switch-applying"; applying: string } }
   /** The calling process has no structured control channel at all (no
@@ -66,6 +69,14 @@ export const RUNTIME_HOST_UNAVAILABLE_CODE = "runtime-host-unavailable";
 
 const STRUCTURED_CONTROL_ACTIONS = new Set(["interrupt", "kill", "reconfigure", "compact"]);
 
+function entryForProviderLaunch(entries: Record<string, AgentRegistryEntry>, engine: AgentRegistryEntry["key"]["engine"],
+  generationId: string, launchId?: string, sessionId?: string, transcriptPath?: string): boolean {
+  if (!launchId && !sessionId && !transcriptPath) return true;
+  const entry = entries[sessionKeyId({ engine, sessionId: generationId })];
+  return Boolean(entry && (!launchId || entry.structuredHostOperationId === launchId)
+    && (!sessionId || generationId === sessionId) && (!transcriptPath || entry.artifactPath === transcriptPath));
+}
+
 export interface StructuredControlRequest {
   path: string;
   conversationId: string;
@@ -73,6 +84,8 @@ export interface StructuredControlRequest {
   operationId?: string;
   onlyIfIdle?: import("./contracts").RuntimeIdleKillFence;
   providerRecovery?: import("./contracts").RuntimeProviderRecoveryRef;
+  /** Rechecks caller-owned native turn and delivery proof at command admission. */
+  admissionGuard?: () => Promise<boolean>;
   reconfiguration?: Partial<AgentReconfiguration>;
   /** The caller compared a full fenced profile, including fields outside the legacy shape. */
   profileChanged?: boolean;
@@ -312,10 +325,17 @@ export async function dispatchStructuredControl(
   // Use one snapshot for the generation, custody and send cohort.
   const conversation = snapshot.conversations[selectedConversation.id];
   const generation = conversation?.generations.at(-1);
+  const providerLaunchCurrent = () => !request.providerRecovery
+    || Boolean(generation && entryForProviderLaunch(snapshot.entries, conversation?.engine, generation.id,
+      request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath));
   if (!explicitKill && generation?.id !== selectedConversation.generations.at(-1)?.id) {
     return { status: 409, body: { error: "conversation generation changed before control admission" } };
   }
   if (!conversation || !generation) return null;
+  if (!providerLaunchCurrent()) return request.providerRecovery
+    ? { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+      error: "provider recovery launch changed before command admission" } }
+    : { status: 409, body: { error: "provider recovery launch changed before command admission" } };
   let targets: RuntimeKillTarget[] | undefined;
   if (explicitKill) {
     targets = [];
@@ -650,6 +670,29 @@ export async function dispatchStructuredControl(
             };
     dependencies.authorizeReconfigure?.();
     assertSwitchCurrent?.();
+    if (request.providerRecovery) {
+      if (request.admissionGuard && !(await request.admissionGuard())) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery turn or delivery proof changed before command dispatch" } };
+      }
+      // The caller's proof can yield while registry ownership changes.
+      const latest = registry.readOnlySnapshot();
+      const latestConversation = latest.conversations[conversation.id];
+      const latestGeneration = latestConversation?.generations.at(-1);
+      if (latestGeneration?.id !== generation.id || !entryForProviderLaunch(latest.entries, conversation.engine, generation.id,
+        request.providerRecovery.launchId, request.providerRecovery.sessionId, request.providerRecovery.transcriptPath)) {
+        return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+          error: "provider recovery launch changed before command dispatch" } };
+      }
+      if (request.admissionGuard) {
+        const latestEntry = latest.entries[sessionKeyId(sessionKey)];
+        if (!latestEntry || latestEntry.claimOwner !== entry?.claimOwner || latestEntry.claimEpoch !== entry?.claimEpoch
+          || latestEntry.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch) {
+          return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+            error: "provider recovery writer changed before command dispatch" } };
+        }
+      }
+    }
     const result = await client.command(command);
     if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")
       && ["pending", "queued", "delivering", "applying", "delivered"].includes(result.receipt.status)) {

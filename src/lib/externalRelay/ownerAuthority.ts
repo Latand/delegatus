@@ -97,23 +97,15 @@ export function liveOwnerRelayProject(conversationId: string): string | null {
   return store?.relays.find(relay => relay.id === run?.relayId)?.targets.find(target => target.id === run?.targetId)?.project ?? null;
 }
 
-export function ownerRelayHandoffOutcome(relayId: string, targetId: string, requestId: string) {
-  return readOwnerHandoffTurn(relayId, targetId, requestId)?.handoffOutcome ?? null;
-}
-
-function readOwnerHandoffTurn(relayId: string, targetId: string, requestId: string, expected?: Pick<RunRecord, "leaseId" | "conversationId" | "ownerTurn">) {
+export function ownerHandoffEvidence(expected: RunRecord) {
   try {
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     if (ledger.v !== 1) return null;
-    const run = ledger.runs.find(run => run.requestId === requestId && run.relayId === relayId && run.targetId === targetId);
-    if (expected && (run?.leaseId !== expected.leaseId || run?.conversationId !== expected.conversationId
-      || run?.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId)) return null;
-    return run?.ownerTurn ?? null;
+    const run = ledger.runs.find(run => run.requestId === expected.requestId && run.relayId === expected.relayId && run.targetId === expected.targetId);
+    if (!run || run.leaseId !== expected.leaseId || run.conversationId !== expected.conversationId
+      || run.ownerTurn?.clientAttemptId !== expected.ownerTurn?.clientAttemptId) return null;
+    return run.ownerTurn ?? null;
   } catch { return null; }
-}
-
-export function guestOwnerHandoffEvidence(run: RunRecord) {
-  return readOwnerHandoffTurn(run.relayId, run.targetId, run.requestId, run);
 }
 
 /** Persist the actual Viewer handoff result on the live owner request. */
@@ -315,18 +307,26 @@ export function ownerRelayFailureReplyAuthorized(relayId: string, targetId: stri
 /** The fixed deadline notice may precede stop confirmation. It grants no
  * execution authority and still requires current request/relay settings. */
 export function ownerRelayStatusReplyAuthorized(relayId: string, targetId: string, requestId: string, body: ExternalRelayCompletion, plainMax: number): boolean {
-  return isOwnerRequestTimeoutReply(body, plainMax) && ownerRelayReplyAuthorized(relayId, targetId, requestId, "status");
+  return ownerRelayReplyAuthorized(relayId, targetId, requestId, { body, plainMax });
 }
 
-function ownerRelayReplyAuthorized(relayId: string, targetId: string, requestId: string, reply: "agent" | "status" | "failure"): boolean {
+function ownerRelayReplyAuthorized(relayId: string, targetId: string, requestId: string,
+  reply: "agent" | "failure" | { body: ExternalRelayCompletion; plainMax: number }): boolean {
   try {
     const store = JSON.parse(fs.readFileSync(externalRelayFile("relays"), "utf8")) as RelayStore;
     const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
     const run = ledger.runs.find(r => r.requestId === requestId && r.relayId === relayId && r.targetId === targetId);
-    return store.v === 1 && ledger.v === 1 && !!run?.ownerTurn
-      && (reply !== "agent" || !guestOwnerTurn(run.ownerTurn) || run.ownerTurn.seatHandoff === true)
-      && (!run.ownerTurn.cancel || reply === "status" || reply === "failure" && (run.ownerTurn.confirmed === true || !!run.ownerTurn.quarantinedAt) && !!run.ownerTurn.diagnostic)
-      && ownerRunSettingsAllow(run, store);
+    const turn = run?.ownerTurn;
+    if (store.v !== 1 || ledger.v !== 1 || !run || !turn || !ownerRunSettingsAllow(run, store)) return false;
+    if (typeof reply === "object") {
+      const { body, plainMax } = reply;
+      const context = turn.context;
+      return body.outcome === "answered" && body.lease_id === run.leaseId
+        && isOwnerRequestTimeoutReply(body, plainMax, context?.serviceLanguage)
+        && (!context || body.answer.reply_to === (guestOwnerTurn(turn) ? null : context.messageId));
+    }
+    return (reply !== "agent" || !guestOwnerTurn(turn) || turn.seatHandoff === true)
+      && (!turn.cancel || reply === "failure" && (turn.confirmed === true || !!turn.quarantinedAt) && !!turn.diagnostic);
   } catch { return false; }
 }
 

@@ -52,6 +52,8 @@ import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_EN
 
 export type PreservedProvisionRef = { ref: string; sha: string; unpublishedCommits: number };
 export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } | { ok: false; error: string }) & {
+  /** A bounded privacy metadata rewrite was proven from the published ancestor. */
+  metadataRewrite?: true;
   preservedLocalRef?: PreservedProvisionRef;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
@@ -1245,20 +1247,21 @@ export async function pipelineWorktreeChanges(
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
-async function compareStageTrees(pipeline: Pipeline, head: string, accepted: string, exec: ExecPort,
+async function compareStageTrees(pipeline: Pick<Pipeline, "worktreeDir">, head: string, accepted: string, exec: ExecPort,
   options: { parents?: string[]; resolvedTree?: string; resolvedCommit?: string; candidate?: string } = {}): Promise<ExecResult & { resolutionPaths?: string[]; resolutionPreserved?: boolean }> {
   const objects = (await exec("git", ["rev-parse", "--git-path", "objects"], pipeline.worktreeDir));
   if (objects.code !== 0) return objects;
   let proof: string | undefined;
   try {
-    proof = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
-    fs.mkdirSync(path.join(proof, "objects", "info"), { recursive: true });
-    fs.mkdirSync(path.join(proof, "refs"));
-    fs.mkdirSync(path.join(proof, "info"));
-    fs.writeFileSync(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
-    fs.writeFileSync(path.join(proof, "config"), "[core]\n\tbare = true\n");
-    fs.writeFileSync(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
-    fs.writeFileSync(path.join(proof, "info", "attributes"), "* merge=text\n");
+    proof = await fs.promises.mkdtemp(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
+    await fs.promises.mkdir(path.join(proof, "objects", "info"), { recursive: true });
+    await fs.promises.mkdir(path.join(proof, "refs"));
+    await fs.promises.mkdir(path.join(proof, "info"));
+    await fs.promises.writeFile(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
+    const format = head.length === 64 ? "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" : "";
+    await fs.promises.writeFile(path.join(proof, "config"), `[core]\n\tbare = true\n${format}`);
+    await fs.promises.writeFile(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
+    await fs.promises.writeFile(path.join(proof, "info", "attributes"), "* merge=text\n");
     const env = {
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_PARAMETERS: undefined,
@@ -1335,8 +1338,20 @@ async function compareStageTrees(pipeline: Pipeline, head: string, accepted: str
   } catch (error) {
     return { code: 128, stdout: "", stderr: `isolating the accepted content comparison: ${String(error)}` };
   } finally {
-    if (proof) fs.rmSync(proof, { recursive: true, force: true });
+    if (proof) await fs.promises.rm(proof, { recursive: true, force: true });
   }
+}
+
+/** The lane's final content is present when merging it into the base tip
+ * succeeds and leaves the base tip's tree unchanged. */
+export async function pipelineTreeContainsWork(repoDir: string, tip: string, laneHead: string, exec: ExecPort): Promise<boolean> {
+  const literalExec = withLiteralGitObjects(exec);
+  const result = await compareStageTrees({ worktreeDir: repoDir }, tip, laneHead, literalExec);
+  if (result.code === 1) return false;
+  if (result.code !== 0) throw new Error("local Git tree comparison unavailable");
+  const tree = await literalExec("git", ["rev-parse", `${tip}^{tree}`], repoDir);
+  if (tree.code !== 0) throw new Error("local Git base tree unavailable");
+  return result.stdout.split("\0")[0].trim() === tree.stdout.trim();
 }
 
 /** Transfer a pass only across clean main integrations. Ancestry alone also

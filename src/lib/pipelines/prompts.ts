@@ -26,7 +26,7 @@ export function acceptedSkipInputHead(pipeline: Pipeline, activation: PipelineEd
     && attempt.activatedBy.attempt === activation.attempt
     && attempt.activatedBy.edge === activation.edge);
   if (activationAttempts.length > 1 || activationAttempts.some(attempt => attempt.restartContext)) return undefined;
-  return acceptedSha;
+  return pipeline.lastPassedCommit ?? acceptedSha;
 }
 
 export function pipelineDeliveryGuidance(pipeline: Pipeline): string[] {
@@ -179,7 +179,7 @@ export function renderStagePrompt(
     access,
     hostAccess,
     ...baseLine,
-    ...(acceptedSkipHead ? [`Start from exactly commit ${acceptedSkipHead}, verified for the previous stage's skip. Report a failure if the checkout differs.`] : []),
+    ...(acceptedSkipHead ? [`Start from exactly commit ${acceptedSkipHead}, the lane's current accepted revision after the previous stage's skip. Report a failure if the checkout differs.`] : []),
     ...branchContract,
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",

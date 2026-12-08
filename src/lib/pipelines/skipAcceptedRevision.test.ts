@@ -5,6 +5,12 @@ import type { PatchPipelineRequest } from "./types";
 const { patchPipeline, settlePendingRemoteActions } = engineModule;
 const operator = { kind: "operator" } as const;
 
+async function commitAfterRetirement(f: Awaited<ReturnType<typeof fixture>>, ...args: string[]) {
+  const result = await realExec("git", ["-c", "core.hooksPath=/dev/null", "commit", ...args], f.worktree);
+  expect(result.code, result.stderr || result.stdout).toBe(0);
+  return result.stdout.trim();
+}
+
 async function fixture() {
   const f = await realWorktreeLane("accepted skip", [
     { id: "fix", kind: "run", role: { roleId: "builder" }, prompt: "Fix", next: "review" },
@@ -209,7 +215,7 @@ test("a changed checkout cannot launch the reviewer after exact skip settlement"
     expect((await f.admit(f.base)).error).toBeUndefined();
     await settlePendingRemoteActions(f.h.ports);
     expect(f.current()).toMatchObject({ cursor: { stageId: "review", state: "pending" } });
-    await f.git(f.worktree, "commit", "--allow-empty", "-m", "concurrent work");
+    await commitAfterRetirement(f, "--allow-empty", "-m", "concurrent work");
     const moved = await f.git(f.worktree, "rev-parse", "HEAD");
     expect(moved).not.toBe(f.base);
     await tickPipelines([], f.h.ports);
@@ -217,6 +223,36 @@ test("a changed checkout cannot launch the reviewer after exact skip settlement"
       stateDetail: expect.stringContaining(f.base), cursor: { stageId: "review" } });
     expect(f.reviewerInputs()).toHaveLength(0);
     expect(await f.git(f.worktree, "rev-parse", "HEAD")).toBe(moved);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("an accepted repair head after exact skip launches the successor on the current revision", async () => {
+  const f = await fixture();
+  try {
+    expect((await f.admit(f.base)).error).toBeUndefined();
+    await settlePendingRemoteActions(f.h.ports);
+    const skipped = f.current();
+    const skipSha = skipped.runs[0]!.attempts[0]!.acceptedSkipSha;
+    expect(skipSha).toBe(f.base);
+
+    // Model retryTerminalStagePublication accepting the producer's repair commit.
+    fs.writeFileSync(path.join(f.worktree, "repair.txt"), "publication repair\n");
+    await f.git(f.worktree, "add", "repair.txt");
+    await commitAfterRetirement(f, "-m", "publication repair");
+    const repaired = await f.git(f.worktree, "rev-parse", "HEAD");
+    skipped.lastPassedCommit = repaired;
+    skipped.publishedCommit = null;
+    delete skipped.delivery!.operation;
+    savePipelines([skipped]);
+
+    for (let turn = 0; turn < 4; turn++) await tickPipelines([], f.h.ports);
+    const after = f.current();
+    expect(after.lastPassedCommit).toBe(repaired);
+    expect(after.runs[0]!.attempts[0]!.acceptedSkipSha).toBe(skipSha);
+    expect(after.runs[1]!.attempts[0]!.state).toBe("running");
+    expect(f.reviewerInputs()).toHaveLength(1);
+    expect(f.reviewerInputs()[0]?.prompt).toContain(`Start from exactly commit ${repaired}`);
+    expect(f.reviewerInputs()[0]?.prompt).not.toContain(`Start from exactly commit ${skipSha}`);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 }, 60_000);
 
