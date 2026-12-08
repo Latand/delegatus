@@ -15,7 +15,8 @@ const { emptyRepositoryEntry, forgeViewOf } = await import("./src/lib/forge/cach
 const { ForgeAppWriteRefused } = await import("./src/lib/forge/appWrite");
 const scenario = process.env.DELIVERY_CASE;
 const at = "2026-11-01T12:00:00.000Z";
-const now = Date.parse(at) + Number(process.env.DELIVERY_PASS) * 600000;
+const pass = Number(process.env.DELIVERY_PASS);
+const now = Date.parse(at) + pass * 600000 + (scenario.startsWith("archived-owner") && pass > 0 ? 4 * 86400_000 : 0);
 const repo = "acme/widgets";
 const data = { schemaVersion: 1, repositories: { [repo]: emptyRepositoryEntry() } };
 data.repositories[repo].prs["9"] = { url: "https://github.com/acme/widgets/pull/9", headRefName: "pipeline/source", createdAt: at, state: scenario === "closed-batch-wait" ? "closed" : "merged", mergedAt: at, checkedAt: at, closes: [] };
@@ -29,15 +30,18 @@ if (!loadPipelines().length && process.env.DELIVERY_PASS === "0") {
   if (scenario === "legacy-other-base") lane.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "close", state: "skipped", reason: "other-base", at }];
   if (scenario.startsWith("archived-owner")) {
     lane.closedAt = "2026-11-03T12:00:00.000Z";
-    const successor = { ...structuredClone(lane), id: "successor", closedAt: at };
-    successor.delivery = { ...lane.delivery, ownerId: successor.id, epoch: 2, active: false,
-      journal: [{ at, kind: "claim", ownerId: successor.id, epoch: 2, conversationId: null, reason: "target claimed" }] };
+    const settledOwner = (id, epoch, pr) => {
+      const owner = buildPipeline({ id, task: lane.task, taskIds: [], project: lane.project, repoDir: lane.repoDir,
+        stages: lane.stages, srcPath: null, srcConversationId: null, now: at });
+      owner.state = "completed"; owner.closedAt = at; owner.cursor = null;
+      owner.delivery = { ...lane.delivery, ownerId: id, epoch, active: false, target: { ...lane.delivery.target, pr },
+        journal: [{ at, kind: "claim", ownerId: id, epoch, conversationId: null, reason: "target claimed" }] };
+      return owner;
+    };
+    const successor = settledOwner("successor", 2, 9);
     successor.workLinks = [{ ...lane.workLinks[0], part: true }];
     if (process.env.ARCHIVE_BEFORE) successor.issueDelivery = [{ repository: repo, number: 7, pr: 9, mode: "part", state: "noted", at }];
-    const later = { ...structuredClone(successor), id: "later", workLinks: [], issueDelivery: [] };
-    later.delivery = { ...successor.delivery, ownerId: later.id, epoch: 3, target: { ...successor.delivery.target, pr: 10 },
-      journal: [{ at, kind: "claim", ownerId: later.id, epoch: 3, conversationId: null, reason: "target claimed" }] };
-    savePipelines([lane, successor, later]);
+    savePipelines([lane, successor, settledOwner("later", 3, 10)]);
   } else savePipelines([lane]);
 }
 const boundary = issueDeliverySince(Date.parse(at) - 1000);
