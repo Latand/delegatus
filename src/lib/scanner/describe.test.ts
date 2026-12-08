@@ -21,6 +21,7 @@ import {
   parseWorktreeGitdir,
   persistWorktreeMap,
   projectForCwd,
+  projectInfoForOpenCodeSession,
   projectInfoFromCwd,
   projectFromSlug,
   projectRootForCwd,
@@ -282,6 +283,28 @@ test("a Claude worktree keeps its parent project after the checkout is removed",
   expect(fs.existsSync(worktree)).toBe(false);
   expect(projectInfoFromCwd(worktree)).toEqual(live);
   expect(projectForCwd(worktree)).toBe(projectForCwd(repo));
+});
+
+test("a deleted OpenCode worktree still groups under its parent repo", () => {
+  useStateDirectory("deleted-opencode-state");
+  const repository = path.join(SANDBOX, "kiln-ledger");
+  const parent = createRepository(repository);
+  const checkout = path.join(SANDBOX, "opencode", "worktree", "cccccc", "kiln-notes");
+  const cwd = path.join(checkout, "notes");
+  const hint = { checkout, repository };
+  const grouped = {
+    project: parent.project, repo: fs.realpathSync.native(repository), worktree: "kiln-notes",
+  };
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  fs.mkdirSync(cwd, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toBeNull();
+  fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repository, ".git", "worktrees", "kiln-notes")}\n`);
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
+  const linkedRepository = path.join(SANDBOX, "linked-kiln-ledger");
+  fs.symlinkSync(repository, linkedRepository, "junction");
+  expect(projectInfoForOpenCodeSession(cwd, { checkout, repository: linkedRepository })).toMatchObject(grouped);
+  fs.rmSync(checkout, { recursive: true });
+  expect(projectInfoForOpenCodeSession(cwd, hint)).toMatchObject(grouped);
 });
 
 test.each(["native", "Windows"])("a deleted nested checkout inside a Codex worktree groups under the main repo (%s directory flush)", flushMode => {

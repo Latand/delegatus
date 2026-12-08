@@ -1,7 +1,7 @@
 /* The managed Docker install's update (#2007): one Viewer deployment.
 
    The request is the one `POST /api/runtime/deployments` makes
-   (`requestViewerDeployment`): a pinned `revision` (the exact commit the
+   (`requestViewerDeployment`): a pinned `trackedRevision` for a panel update (the exact commit the
    check showed the operator, so what ships is what the changelog described)
    and an idempotency key. The runtime host builds a candidate image, gates
    its health, switches the stable listener to it and, when its own
@@ -69,7 +69,7 @@ export async function requestManagedUpdate(
   trigger: "operator" | "auto" = "operator",
 ): Promise<ManagedRecord> {
   const idempotencyKey = managedIdempotencyKey(target.sha, clientKey);
-  const receipt = await request({ revision: target.sha, idempotencyKey });
+  const receipt = await request({ ...(trigger === "operator" ? { trackedRevision: target.sha } : { revision: target.sha }), idempotencyKey });
   if (receipt.state === "busy") throw new DeploymentBusyError(receipt.deploymentId);
   return {
     deploymentId: receipt.deploymentId,
@@ -202,6 +202,7 @@ export function managedUpdateState(record: ManagedRecord, now: number): UpdateSt
     targetShort: record.targetShort,
     targetVersion: record.targetVersion,
     trigger: record.trigger,
+    retryReason: record.retryReason ?? null,
     deploymentId: record.deploymentId,
     rolledBack: record.phase === "rolled-back",
     ...(record.phase === "rolling-back" ? { rollback: "running" as const } : record.phase === "rolled-back" ? { rollback: "done" as const } : {}),
@@ -218,10 +219,23 @@ export function managedActive(record: ManagedRecord | null): boolean {
 export function readManagedRecord(file: string): ManagedRecord | null {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as ManagedRecord;
-    return typeof parsed.deploymentId === "string" && typeof parsed.target === "string" ? parsed : null;
+    if (typeof parsed.deploymentId !== "string" || typeof parsed.target !== "string") return null;
+    // A saved explicit wait is historical evidence. It no longer holds update custody.
+    return normalizeLegacyArtifactWait(parsed as ManagedRecord & { artifactWait?: { detail?: unknown; since?: unknown } });
   } catch {
     return null;
   }
+}
+
+/** Old explicit-SHA waits can survive only in the host journal. Treat either
+ * persisted shape as a completed historical refusal and release custody. */
+export function normalizeLegacyArtifactWait<T extends ManagedRecord & { artifactWait?: { detail?: unknown; since?: unknown } }>(parsed: T): ManagedRecord {
+  if ((parsed.phase as string) !== "waiting-for-artifact") return parsed;
+  const { artifactWait, ...record } = parsed;
+  return { ...record, phase: "failed", lastStep: parsed.lastStep ?? "image",
+    finishedAt: parsed.finishedAt ?? (typeof artifactWait?.since === "string" ? artifactWait.since : parsed.requestedAt),
+    error: typeof artifactWait?.detail === "string" ? artifactWait.detail : parsed.error ?? "This explicit update was waiting for artifact verification",
+    retryAfter: undefined, retryReason: undefined };
 }
 
 export function writeManagedRecord(file: string, record: ManagedRecord): void {

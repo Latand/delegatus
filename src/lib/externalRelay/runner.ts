@@ -6,7 +6,7 @@ import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
 import { actionOutcomeAnswer } from "./actionOutcome";
 import { CloudFailure, CloudLeaseUnsupported, cloudEnvironment, cloudTransport, runCloudRelay, type CloudTransport } from "./cloud";
-import { scrubOwnerOutput, scrubOwnerReply } from "./ownerOutput";
+import { OwnerAnswerWithheld, scrubOwnerAnswerText, scrubOwnerReply } from "./ownerOutput";
 import { cloudOwnerDirectory, CloudOwnerDirectoryError } from "./ownerRun";
 import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
@@ -53,7 +53,7 @@ import {
 import type { HeadlessReviewRuntime } from "@/lib/agent/headless";
 import { ExternalRelayError } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
-import { authoredRelayServiceStatus, relayServiceLanguage } from "./serviceStatus";
+import { authoredRelayServiceStatus, relayServiceLanguage, relayServiceNoticeWithheld } from "./serviceStatus";
 import { InlineRelayLeaseTransport, RelayLeaseTransport } from "./relayLeaseTransport";
 import { endRequesterLease, openRequesterLease, requesterLeaseActive, type RequesterLease } from "./requesterLease";
 import {
@@ -72,8 +72,8 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext } from "./prompt";
-import { progressForEvent } from "./progress";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
 import { readRelayStepObservation } from "./stepObservation";
 import { markRelayFailureNotice, noteRelayProgress, RELAY_FAILURE_NOTICE_OUTCOME, relayInflightRequests as inflight, relayUnrecordedAcceptances as unrecordedAcceptances } from "./activity";
@@ -366,6 +366,9 @@ export async function runClaimedRequest(
   // True while the body to deliver is a failure or timeout notice composed by
   // this runner. It reaches the service as `answered`; local records name it.
   let failureNotice = false;
+  // The owner turn withheld its service notice outside the owner's direct chat.
+  // Its ignore settles quietly and is never queued for late delivery.
+  let ownerNoticeWithheld = false;
   let ownerIntent: "explicit" | "accepted" | "rejected" | "empty_instruction" | "unavailable" | null = null;
   let answerRoute: "owner-handoff" | "owner-project" | "owner" | "cloud" | "ephemeral" | "prototype" | null = null;
   let answerEngine: string | null = null;
@@ -484,8 +487,9 @@ export async function runClaimedRequest(
       }
       journal.outcome = outcomeLabel(body);
       journal.delivery = "unconfirmed";
-      const finishQuietly = quotaResultStaysLocal && !failureReply
-        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff");
+      const finishQuietly = (quotaResultStaysLocal && !failureReply
+        && (body.outcome === "answered" && !("service" in body.answer) || body.outcome === "declined" && body.reason === "handoff"))
+        || (ownerNoticeWithheld && body.outcome === "answered" && body.answer.action === "ignore");
       recorder?.finish({
         outcome: outcomeLabel(body),
         answer:
@@ -1276,6 +1280,9 @@ export async function runClaimedRequest(
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
       let providerOpened = false;
+      // The run's first streamed message, which the prompt asked for as a
+      // progress note; it is narration and never part of the answer text.
+      let progressNoteText = null as string | null;
       runFinished = false;
       let previousImages = new Set<string>();
       if (caps?.generate && conversation?.sessionId) {
@@ -1353,10 +1360,16 @@ export async function runClaimedRequest(
         }
       }
       const final = rounds === RELAY_TOOL_ROUNDS || !!loop && loop.callsLeft() === 0;
+      // A progress line is requested only where the runner shows it and can
+      // strip it: a local run in notes mode without progress steps. Progress
+      // steps never show the agent's text, and a Codex Cloud round has no note
+      // channel (cloud.ts skips commentary), so neither gets the request.
+      const progressNote = !steps && request.answer.progress === "notes" && !(usingCloud && !cloudFailed && !prototype);
+      const ownerSeatRouting: AnswerPromptOptions["ownerSeatRouting"] = guestOwner && !owner
+        ? ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" : undefined;
       try {
-        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead }, target.engine)
-          : answerPrompt(request, target.engine, guestOwner && !owner
-            ? { ownerSeatRouting: ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" } : undefined);
+        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead, progressNote }, target.engine)
+          : answerPrompt(request, target.engine, { progressNote, ownerSeatRouting });
         const frame = roundPrompt.slice(roundPrompt.lastIndexOf("[Answer with one JSON object"));
         const ownerTarget = target;
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
@@ -1478,6 +1491,7 @@ export async function runClaimedRequest(
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
             onEvent: (event) => {
+              if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
               if (steps) return;
@@ -1521,7 +1535,8 @@ export async function runClaimedRequest(
           ...(owner ? { decode: (text: string) => {
             const control = text.trim();
             if (control === "[ignore]" || control === "[handoff]") return ownerAnswer(control, request, owner!, ownerCredentials);
-            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich);
+            // A withheld reply fails decoding, so the run ends with no answer.
+            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich, true);
           } } : {}),
           onFallback: () => { cloudFailed = true; console.info("External relay Cloud failure confirmed; trying local execution once"); },
           local: async () => {
@@ -1610,6 +1625,10 @@ export async function runClaimedRequest(
       }
       if (ownerParts) { stagedAttachments = ownerParts.parts().attachments; answerDrops.push(...ownerParts.drops); }
       if (!usingCloud || cloudFailed || result.status !== "done") await ownerTools?.close(result.status);
+      // The requested progress line is narration: an answer that repeats it
+      // keeps only the reply, and one that held nothing else has no text.
+      if (!owner && result.status === "done" && progressNoteText !== null)
+        result = { ...result, answer: withoutProgressNote(result.answer, progressNoteText) };
       if (!owner && result.status === "done") {
         const refusal = await checkProviderOpens(result.providerOpens ?? [], rounds, {
           reader: runtime?.pageReader, signal: AbortSignal.any([callAbort.signal, AbortSignal.timeout(Math.max(1, Math.min(20_000, deadline.at - Date.now())))]) });
@@ -1636,10 +1655,18 @@ export async function runClaimedRequest(
       cancelStalledRun();
       if (leaseUnavailable && !ownerExecution) return null;
       const service = authoredRelayServiceStatus(result.answer);
+      ownerNoticeWithheld = !!owner && result.status === "done" && relayServiceNoticeWithheld(result.answer);
       const guest = request.delivery === "guest";
-      if (guest && result.status === "done")
-        result = { ...result, answer: scrubOwnerReply(result.answer, ownerCredentials, true) };
-      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerOutput(text, ownerCredentials) }
+      if (guest && result.status === "done") {
+        // A private reply refuses like a group answer: the run fails with no answer.
+        const done = result;
+        try { result = { ...done, answer: scrubOwnerReply(done.answer, ownerCredentials, true, true) }; }
+        catch (error) {
+          if (!(error instanceof OwnerAnswerWithheld)) throw error;
+          result = { ...done, status: "failed", answer: null };
+        }
+      }
+      const renderOptions = owner || guest ? { scrubPlain: (text: string) => scrubOwnerAnswerText(text, ownerCredentials) }
         : { renderLegacyPlain: true };
       const decision = result?.status === "done"
         ? loop && !final ? checkedRoundV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop.actionSent, ignore: !loop.sawUnknown }, answerDrops) : checkedAnswerV2(result.answer, request, caps!, { ...renderOptions, handoff: !loop?.actionSent && !ownerTools?.actionSent, ignore: !loop?.sawUnknown && !ownerTools?.sawUnknown, stagedAttachments: owner ? stagedAttachments.length : 0 }, answerDrops)

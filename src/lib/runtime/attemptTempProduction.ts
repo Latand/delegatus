@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { RepositoryLinkInventory, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import * as attemptTempFilesystem from "./attemptTempFilesystem";
 import { attributeCopyBeforeRootRetirement, sweepEvidenceCopies } from "./attemptEvidenceCopies";
+import { scratchRootUseCheck } from "./attemptScratchLanes";
 import { agentRegistry } from "@/lib/agent/registry";
 import { finishedAgent } from "./temporaryDataProduction";
 import { stateDatabaseBusy } from "@/lib/state/lockWait";
@@ -29,6 +30,8 @@ const checkoutReads: RetainedCheckoutReads = new Map();
 const ALLOCATION_WINDOW_MS = 5_000;
 /** Root work of one tick, shared by the expiry page and over-cap reclaim. */
 const ROOT_BUDGET_MS = 40_000;
+/** Preparation and at least one small root still get time when reclaim leads. */
+const EXPIRY_RESERVE_MS = 10_000;
 let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates: Map<string, boolean>; paths: readonly string[] } | undefined;
 
 // These steps follow checkout verification. A lane can reach one before it
@@ -250,12 +253,14 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
     let cleanupChildCpuSeconds = 0;
     let sourceAttributedBeforeRetirement = 0;
-    // Roots nothing owns are removed by age and liveness, ahead of the ledger
-    // page, so a ledger that is under its cap cannot leave them on the disk.
+    const accountCpuSeconds = (seconds: number) => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; };
+    // Unattributed scratch goes before legacy discovery, which can add an
+    // ownership marker to a root. Reserve time for registered expiry/reclaim.
     let unregistered: UnregisteredScratchReport | null = null;
     try {
-      unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references, availableBytes: ports.availableBytes,
-        checkoutReads, accountCpuSeconds: seconds => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; } });
+      const budgetMs = attemptTempRemaining() - ROOT_BUDGET_MS;
+      if (budgetMs > 0) unregistered = await runUnregisteredScratchPass(store, { mode, scan: ports.scan, references: ports.references,
+        availableBytes: ports.availableBytes, budgetMs, checkoutReads, checkoutProgress: store, accountCpuSeconds });
     } catch (error) { console.error("[attempt temp] unregistered scratch pass failed", attemptTempFailureDetail(error)); }
     const file = statePath("attempt-temp-report.json");
     const previous = recordedReport(file, mode);
@@ -264,8 +269,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const options: AttemptTempSweepOptions = {
       runBudgetMs: attemptTempRemaining(ROOT_BUDGET_MS),
       state: recordingAttemptTempState(store), authority: attemptScratchAuthority, evidenceAuthority: attemptTempAuthority,
-      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads,
-      accountCpuSeconds: seconds => { if (Number.isFinite(seconds) && seconds > 0) cleanupChildCpuSeconds += seconds; },
+      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store,
+      rootInUse: scratchRootUseCheck(),
+      accountCpuSeconds,
       prepare: async rootRemaining => {
         store.upgradeScratchRetention();
         const end = sweepMonotonicNow() + Math.min(ALLOCATION_WINDOW_MS, rootRemaining());
@@ -329,8 +335,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const rootTimeLeft = () => attemptTempRemaining(Math.max(0, ROOT_BUDGET_MS - (sweepMonotonicNow() - rootsStarted)));
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
-        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads,
-          availableBytes: ports.availableBytes, capBytes, configuredCapBytes, runBudgetMs: rootTimeLeft(), leads,
+        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
+          availableBytes: ports.availableBytes, capBytes, configuredCapBytes,
+          runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
           laneAuthority: (owner, inventory) => attemptTempAuthority(owner, inventory, Date.now, 0, "attempt"),
           beforeRootRetirement: options.beforeRootRetirement, accountCpuSeconds: options.accountCpuSeconds,
@@ -369,9 +376,22 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       (cpu.user + cpu.system) / 1e6 + cleanupChildCpuSeconds);
     // The tick's totals cover both paths; `overCap` keeps its own share.
     const bytes = store.bytes();
-    const classified = new Map([...roots.outcomes, ...overCap?.outcomes ?? []].map(row => [row.directory, row]));
+    // Keep the outcome from the last phase that actually ran for each path:
+    // leading reclaim precedes expiry, while follow-up reclaim comes after it.
+    const classifiedRows = leading
+      ? [...overCap?.outcomes ?? [], ...roots.outcomes]
+      : [...roots.outcomes, ...overCap?.outcomes ?? []];
+    const classified = new Map(classifiedRows.map(row => [row.directory, row]));
     const accounted = [...classified.values()].filter(row => mode === "dry-run" || row.disposition !== "removed").reduce((sum, row) => sum + row.bytes, 0);
-    const report = { ...roots, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
+    const registered = [...classified.values()];
+    const stageScratch = {
+      removed: mode === "on" ? registered.filter(row => row.disposition === "removed").length
+        + (unregistered?.removed ?? 0) + (unregistered?.finishedInterrupted ?? 0) : 0,
+      held: registered.filter(row => row.disposition !== "removed" && row.disposition !== "deferred" && row.reasonCode !== "root_missing").length
+        + (unregistered?.held ?? 0),
+      deferred: registered.filter(row => row.disposition === "deferred").length + (unregistered?.deferredRoots ?? 0),
+    };
+    const report = { ...roots, stageScratch, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
       checked: roots.checked + (overCap?.checked ?? 0),
       removed: roots.removed + (overCap?.removed ?? 0), removedBytes: roots.removedBytes + (overCap?.removedBytes ?? 0),
       reclaimedBytes: roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0), rebound: roots.rebound + (overCap?.rebound ?? 0),

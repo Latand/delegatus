@@ -14,6 +14,9 @@ const [mode, descriptor] = process.argv.slice(2);
 let config = JSON.parse(fs.readFileSync(descriptor, "utf8"));
 let callbackSent = false, callbackSequence = 0, answers = 0;
 const threadId = "gate-reconnect-thread", turnId = "gate-reconnect-turn";
+const callbackParams = () => ({ threadId, turnId, callId: "gate-call", tool: "wait_for_check",
+  ...(config.structured ? { supportedResultFormat: "structuredContent" } : {}),
+  arguments: { log: config.log, reason: "restart check" } });
 if (mode === "engine") {
   const server = http.createServer();
   server.on("connection", socket => socket.on("error", () => {}));
@@ -30,7 +33,7 @@ if (mode === "engine") {
         // Native Codex 0.162.1-0.167.0 never confirms an answered dynamic tool
         // call; only an explicit opt-in sends the confirmation other callbacks get.
         if (config.confirmResolution) send({ method: "serverRequest/resolved", params: { threadId, requestId: message.id } });
-        if (config.duplicate) send({ id: message.id, method: "item/tool/call", params: { threadId, turnId, callId: "gate-call", tool: "wait_for_check", arguments: { log: config.log, reason: "restart check" } } });
+        if (config.duplicate) send({ id: message.id, method: "item/tool/call", params: callbackParams() });
         return;
       }
       if (typeof message.id !== "number") return;
@@ -49,7 +52,7 @@ if (mode === "engine") {
           const callback = () => {
             if (config.noReplay && callbackSent && !config.forceReplay) return;
             callbackSent = true;
-            send({ id: config.noReplay ? "gate-wait" : `gate-wait-${++callbackSequence}`, method: "item/tool/call", params: { threadId, turnId, callId: "gate-call", tool: "wait_for_check", arguments: { log: config.log, reason: "restart check" } } });
+            send({ id: config.noReplay ? "gate-wait" : `gate-wait-${++callbackSequence}`, method: "item/tool/call", params: callbackParams() });
           };
           if (config.ready) {
             const watcher = fs.watch(config.directory, () => {
@@ -91,7 +94,7 @@ if (mode === "engine") {
         process.exit(0);
       }
     } },
-    launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1", requestTimeoutMs: 5_000 });
+    launchBinary: "/fixture/codex", readProtocolVersion: () => config.structured ? "0.174.0" : "0.162.1", requestTimeoutMs: 5_000 });
   try {
     if (mode === "hold" || mode === "crash-dispatch") {
       await new Promise<void>((resolve, reject) => {

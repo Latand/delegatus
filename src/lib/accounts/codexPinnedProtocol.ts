@@ -185,7 +185,13 @@ export class CodexPinnedProtocol {
   assertServerResponse(method: string, result: unknown): void {
     const params = propertySchema(methodSchema(this.pin.schema, "ServerRequest", method), "params")?.$ref;
     if (!params) this.unsupported(method, "server request");
-    this.validate(method, "result", { $ref: params.replace(/Params$/, "Response") }, result);
+    const ref = { $ref: params.replace(/Params$/, "Response") };
+    const response = method === "item/tool/call" ? dereference(this.pin.schema, ref) : undefined;
+    // The dynamic result bundle has typed anyOf branches and a separate oneOf
+    // that counts result keys. Closing the typed branches enforces both rules.
+    const shape = response?.anyOf && response.oneOf
+      ? { oneOf: response.anyOf } : ref;
+    this.validate(method, "result", shape, result);
   }
 
   assertServerRequest(method: string, params: unknown): void {

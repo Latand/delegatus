@@ -687,6 +687,30 @@ export class TelegramBotStore {
 
   /* ---- sends ------------------------------------------------------------ */
 
+  /** Retired approvals recorded the original key but dispatched under a separate one.
+      Only the current caller and destination may recover the confirmed receipt. */
+  retiredDocumentReceipt(conversationId: string | null, clientRequestId: string, chatId: string): SendRow | "uncertain" | null {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_send_confirmations'").get()) return null;
+    const approvals = this.db.query<{ id: string; chat_id: string }, [string | null, string]>(`
+      SELECT id, json_extract(value_json, '$.chatId') AS chat_id FROM file_send_confirmations
+      WHERE json_extract(value_json, '$.kind') = 'document'
+        AND json_extract(value_json, '$.options.conversationId') IS ?1
+        AND json_extract(value_json, '$.options.clientRequestId') = ?2
+        AND json_extract(value_json, '$.state') IN ('approved', 'sent', 'uncertain')
+      LIMIT 2
+    `).all(conversationId, clientRequestId);
+    if (approvals.length === 0) return null;
+    const caller = conversationId ?? "unidentified";
+    const original = this.sendRow(`document:${caller}`, clientRequestId);
+    if (original?.state === "sent" && original.chatId === chatId) return original;
+    const [approval] = approvals;
+    if (!approval || approvals.length !== 1 || approval.chat_id !== chatId) return "uncertain";
+    const receipt = this.sendRow(`confirmed-document:${caller}`, `file-confirmation:${approval.id}`);
+    if (receipt?.state !== "sent" || receipt.chatId !== chatId || !receipt.sentAt
+      || receipt.parts !== 1 || receipt.messageIds.length !== 1 || (receipt.messageIds[0] ?? 0) <= 0) return "uncertain";
+    return receipt;
+  }
+
   /** Claims a send key. A new key, or one whose earlier attempt failed with
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
