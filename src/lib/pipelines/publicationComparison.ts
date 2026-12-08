@@ -40,7 +40,9 @@ function unavailable(result: Partial<ExecResult>): boolean {
 const refuse = (reason: string) => ({ ok: false as const, error: `publication refused because ${reason}` });
 const retry = { ok: false as const, error: PUBLICATION_COMPARISON_UNAVAILABLE, unavailable: true as const };
 
-async function readPullRequestRef(run: GithubRunner, repository: string, number: number, destination: string, remoteSha: string) {
+type PullRequestRefResult = { ok: true; ref: string } | { ok: false; error: string; unavailable?: true };
+
+async function readPullRequestRef(run: GithubRunner, repository: string, number: number, destination: string, remoteSha: string): Promise<PullRequestRefResult> {
   let raw: string;
   try {
     // The repository-qualified endpoint is also how githubRunner selects the
@@ -94,8 +96,13 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
       return runGithubCliRead(args, { cwd, timeout: timeoutMs, maxBuffer: 1_048_576, env: overlay }, {
         platform,
         findBinary,
-        execFile: async (binary, cliArgs, options) => {
-          const result = await exec(binary, cliArgs, cwd, options.env, { timeoutMs: options.timeout, maxOutputBytes: options.maxBuffer });
+        execFile: async (binary: string, cliArgs: string[] = [], options: {
+          cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number;
+        } = {}) => {
+          const result = await exec(binary, cliArgs, cwd, options.env, {
+            timeoutMs: options.timeout ?? timeoutMs,
+            maxOutputBytes: options.maxBuffer ?? 1_048_576,
+          });
           if (result.code !== 0) {
             const missing = result.code === null && /\bENOENT\b/.test(result.stderr);
             throw Object.assign(new Error(result.stderr || "GitHub read failed"), {
@@ -122,7 +129,7 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   if (!appendGitConfigOverride(config, `url.${endpoint}.insteadOf`, alias)) {
     return refuse("the publication comparison remote could not be bound to the ref read");
   }
-  const readTips = async () => {
+  const readTips = async (): Promise<{ tips: Map<string, string> } | { error: { ok: false; error: string; unavailable?: true } }> => {
     const probe = await exec("git", ["ls-remote", "--heads", "--", alias, destination, ref], cwd, config,
       { timeoutMs: REMOTE_READ_TIMEOUT_MS });
     if (probe.code !== 0) return { error: unavailable(probe) ? retry : refuse("the live pull request base tip could not be verified") } as const;

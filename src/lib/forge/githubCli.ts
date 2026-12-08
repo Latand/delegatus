@@ -5,13 +5,21 @@ import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
 
 const execFileAsync = promisify(execFile);
 
+type GithubCliExecFile = (
+  file: string,
+  args: string[],
+  options: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+) => Promise<{ stdout: string; stderr: string }>;
+
 /** Keep the caller's PATH precedence and credential environment, including GH_CONFIG_DIR. */
 export async function runGithubCliRead(
   args: string[],
   options: { cwd?: string; timeout: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
-  { platform = process.platform, execFile: execute = execFileAsync, findBinary = findAgentBinary }:
-    { platform?: NodeJS.Platform; execFile?: typeof execFileAsync; findBinary?: typeof findAgentBinary } = {},
+  { platform = process.platform, execFile, findBinary = findAgentBinary }:
+    { platform?: NodeJS.Platform; execFile?: GithubCliExecFile; findBinary?: typeof findAgentBinary } = {},
 ): Promise<string> {
+  const execute: GithubCliExecFile = execFile ?? ((file, cliArgs, execOptions) =>
+    execFileAsync(file, cliArgs, execOptions));
   try {
     return (await execute("gh", args, options)).stdout;
   } catch (error) {
