@@ -969,8 +969,10 @@
 /* ── How tall an expanded agent conversation is ──────────────────────────── */
 /* Two heights live here, on purpose apart:
    - the orchestrator seat sits above the board, so its default is 75% of the
-     viewport, the same stop its drag handle has (`seatMaxHeight`); a height
-     the operator dragged still wins through --seat-h;
+     viewport; a height the operator dragged wins through --seat-h, up to the
+     stop its drag handle has, twice the default (`seatMaxHeight`,
+     --seat-stop-h). The stop holds here too, so a height kept from a taller
+     window draws at this window's stop and comes back when the window grows;
    - a reader or agent draft inside a task card sits in a column that already
      scrolls, so it takes the viewport minus the bar and the column's chrome
      (100dvh - 180px), and never less than min(700px, 84dvh), which keeps it
@@ -980,6 +982,7 @@
    already fills the viewport. */
 .kb {
   --seat-default-h: 75dvh;
+  --seat-stop-h: max(160px, 150dvh);
   --conv-in-card-h: max(min(620px, 74dvh), max(min(700px, 84dvh), 100dvh - 180px));
 }
 
@@ -1104,7 +1107,8 @@
 
 .kb .seat {
   position: relative; z-index: 3; flex: 0 0 auto; width: calc(100% - 2 * var(--kb-edge)); max-width: 1040px; margin: var(--kb-stack) auto 0;
-  height: var(--seat-h, var(--seat-default-h));
+  --seat-set-h: min(var(--seat-h, var(--seat-default-h)), var(--seat-stop-h));
+  height: var(--seat-set-h);
   border-radius: var(--radius-surface); background: var(--surface-card); border: 1px solid var(--border-default); box-shadow: var(--shadow-1);
   display: flex; flex-direction: column;
 }
@@ -1120,7 +1124,7 @@
    draft is a few lines and a button, and the seat's conversation height left
    it floating in empty space with the columns pushed below the window. The
    seat's own height stays the cap, so rules opened for editing scroll inside. */
-.kb .seat:not(.side):not(.folded):has([data-orchestrator-draft="create"]) { height: auto; max-height: var(--seat-h, var(--seat-default-h)); }
+.kb .seat:not(.side):not(.folded):has([data-orchestrator-draft="create"]) { height: auto; max-height: var(--seat-set-h); }
 /* The seat's rows are the transcript, the control strip and the composer. Who holds the
    seat and its host control ride the header; the turn's status row and the
    live-tail marker repeat the header's state and are left out (the "back to
@@ -1131,10 +1135,13 @@
    the share above left its composer two rows there and a 9 px slit at the
    grip's lower stop (#1734). Here the transcript is what yields, down to 72 px
    and no further, and the form shrinks only past that. What it cannot show
-   then is what `KanbanSeat` adds to the seat as --seat-grow, until the seat is
-   as tall as its grip can make it; the field's own ceiling stops there too
-   (`seatComposerBudget`), so a draft alone never makes the form scroll. */
-.kb .seat:not(.side):not(.folded) { min-height: calc(var(--seat-h, var(--seat-default-h)) + var(--seat-grow)); max-height: max(var(--seat-h, var(--seat-default-h)), var(--seat-default-h)); }
+   then is what `KanbanSeat` adds to the seat as --seat-grow, up to the seat's
+   max-height; the field's own ceiling stops there too (`seatComposerBudget`),
+   so a draft alone never makes the form scroll. A seat the operator dragged
+   grows as far as its grip reaches (--seat-grow-to, which `KanbanSeat` sets
+   with --seat-h to --seat-stop-h); one nobody dragged grows to its default,
+   75% of the window, as it always did. */
+.kb .seat:not(.side):not(.folded) { min-height: calc(var(--seat-set-h) + var(--seat-grow)); max-height: var(--seat-grow-to, max(var(--seat-set-h), var(--seat-default-h))); }
 .kb .seat:not(.side) [data-orchestrator-conversation] > [data-composer-yields] { min-height: 72px; }
 .kb .seat:not(.side) [data-orchestrator-conversation] > form { max-height: none; flex-shrink: 1; min-height: 0; }
 .kb .seat [data-orchestrator-conversation] :is([data-turn-status], [data-live-tail-pill]) { display: none; }
@@ -1152,7 +1159,7 @@
 .kb .seat [data-orchestrator-conversation] :is([data-feed-state], [data-agent-control-strip]),
 .kb .seat [data-orchestrator-conversation] > form { padding-left: var(--inset-seat); padding-right: var(--inset-seat); }
 .kb .seat-head [data-orchestrator-incumbent] { min-width: 0; }
-.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail) { display: none; }
+.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail):not([data-seat-recovery-alarm]) { display: none; }
 /* Two rows when the seat is open: the title, Previous seats and the seat's own
    controls on the first, who holds it and its host control (`.seat-meta`) on
    the second. The head wraps rather than squeezing, so a row that runs out of
@@ -1288,6 +1295,8 @@
 .kb .seat-rail .rail-expand { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border-radius: var(--radius-control); }
 .kb .seat-rail .rail-expand svg { width: 15px; height: 15px; }
 .kb .seat { transition: height var(--motion-base) var(--ease-standard); }
+/* A dragged seat's edge stays under the pointer (KanbanSeat, onGripPointerDown). */
+.kb .seat[data-seat-resizing] { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .kb .seat, .kb .seat.side, .kb .board, .kb .seats-pop .notes-btn svg { transition: none; }
 }

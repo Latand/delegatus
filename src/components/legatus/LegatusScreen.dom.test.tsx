@@ -18,6 +18,7 @@ Object.assign(globalThis, {
   MouseEvent: dom.MouseEvent, KeyboardEvent: dom.KeyboardEvent, PointerEvent: dom.PointerEvent, Event: dom.Event, CustomEvent: dom.CustomEvent,
   localStorage: dom.localStorage, sessionStorage: dom.sessionStorage, MutationObserver: dom.MutationObserver,
   ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+  getComputedStyle: dom.getComputedStyle.bind(dom),
   requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0) as unknown as number,
   cancelAnimationFrame: (id: number) => clearTimeout(id),
   matchMedia: (query: string) => ({ matches: false, media: query, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }),
@@ -497,7 +498,7 @@ test("phone: the Legatus card reads head, facts, «Needs you», then its section
   await until(() => Boolean(host.querySelector("[data-mobile2-legatus-body]")));
   const card = host.querySelector("[data-mobile2-seat-card]")!;
   /* The head: the mark, «Legatus», the state as a dot and its word, the settings. No pill, no context bar. */
-  expect(card.querySelector("[data-legatus-mark]")).not.toBeNull();
+  expect(card.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
   expect(card.textContent).toContain("Legatus");
   const state = card.querySelector("[data-mobile2-seat-state-word]") as HTMLElement;
   expect(state).not.toBeNull();
@@ -518,6 +519,79 @@ test("phone: the Legatus card reads head, facts, «Needs you», then its section
   expect(action.getAttribute("aria-label")).toBe("Needs you · 2");
   expect(body.querySelector("[data-legatus-lines] [data-legatus-tick]")).toBeNull();
   expect(body.querySelector("[data-legatus-lines] [data-legatus-load]")).not.toBeNull();
+});
+
+/** The Legatus seat as running, with its own seat route, its transcript's file and an incident that waits on one form. */
+const LEGATUS_PATH = "/sessions/legatus.jsonl";
+const FORM = `pr_${"a".repeat(32)}`;
+function runningLegatus(incident: LegatusScreenRead["incident"]): { read: LegatusScreenRead; files: FileEntry[] } {
+  const seatFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/orchestrator/seat")) return Response.json({
+      seat: { project: "legatus:install-1", seatEpoch: 1, conversationId: "conversation_legatus", path: LEGATUS_PATH, designatedAt: "2026-12-01T10:00:00Z", state: "active", mandate: "Coordinate the seats.",
+        intent: { clientRequestId: "legatus-start-1", mode: "spawn", launchId: null, error: null } },
+      pending: null, exists: true, viewerMcpRegistered: true });
+    if (url.startsWith("/api/projects/decisions")) return Response.json({ project: "*", decisions: ["Move the release?", "Roll the release back?"].map((title, index) => ({
+      id: index ? FORM : `pr_${"b".repeat(32)}`, title, project: "legatus:install-1", taskId: null, createdAt: `2026-12-01T11:${index ? "20" : "40"}:00.000Z`, source: { conversationId: null }, variants: [],
+      questions: [{ id: "choice", text: title, options: [{ label: "Yes", recommended: true }, { label: "No" }] }] })) });
+    return seatFetch(input, init);
+  }) as typeof fetch;
+  return {
+    read: { project: "legatus:install-1", seat: { conversationId: "conversation_legatus", path: LEGATUS_PATH, engine: "codex", model: "gpt-6.2-sol", designatedAt: "2026-12-01T10:00:00Z" },
+      pending: false, owner: true, orchestrators: [], workers: { running: 14, limit: 30 }, incident },
+    files: [{ path: LEGATUS_PATH, conversationId: "conversation_legatus", project: "legatus:install-1", title: "Legatus", engine: "codex", model: "gpt-6.2-sol",
+      activity: "live", proc: "running", pid: 1, mtime: 1_764_583_000, kind: "session", fmt: "codex", root: "codex-sessions", parent: null, size: 1,
+      lastTurn: { startedAt: 1_764_583_000_000, endedAt: null }, ctx: { pct: 40 } } as unknown as FileEntry],
+  };
+}
+const INCIDENT = { since: "2026-12-01T11:26:00.000Z", what: "Viewer memory grows 1.2 GB an hour.", doing: "holds two new lanes on that server.", form: { reviewId: FORM, title: "Roll the release back?" } };
+
+test("phone: an open incident is its own section under the card's action, takes the state word, and its link opens the blocking form in the column", async () => {
+  const { read, files } = runningLegatus(INCIDENT);
+  const host = await render(<LegatusScreen {...screenProps} files={files} waitingCount={2} phone initial={read} initialSystem={null} />);
+  await until(() => host.querySelector("[data-mobile2-seat-state-word]")?.textContent === "incident" && Boolean(host.querySelector('[data-decision-card="open"]')));
+  const word = host.querySelector("[data-mobile2-seat-state-word]")!;
+  expect(word.getAttribute("data-mobile2-seat-badge")).toBe("danger");
+  expect(word.querySelector(".bg-danger")).not.toBeNull();
+  expect([...host.querySelector("[data-mobile2-legatus-body]")!.children].map((child) => child.hasAttribute("data-legatus-facts") ? "facts" : child.hasAttribute("data-legatus-needs-action") ? "action"
+    : child.hasAttribute("data-legatus-incident") ? "incident" : child.hasAttribute("data-legatus-lines") ? "section" : "?")).toEqual(["facts", "action", "incident", "section"]);
+  const section = host.querySelector("[data-legatus-incident]")!;
+  expect(section.querySelector("[data-legatus-incident-what]")!.textContent).toMatch(/^Incident since .+\. Viewer memory grows 1\.2 GB an hour\.$/);
+  expect(section.querySelector("[data-legatus-incident-doing]")!.textContent).toBe("What Legatus does: holds two new lanes on that server.");
+  /* The newest form is open by default; the link opens the one that blocks, from another tab too. */
+  expect(host.querySelector('[data-decision-card="open"]')!.getAttribute("data-decision-review")).not.toBe(FORM);
+  await click(host.querySelector('[data-decision-tab="reports"]'));
+  await click(section.querySelector("[data-legatus-incident-form]"));
+  await until(() => host.querySelector('[data-decision-card="open"]')?.getAttribute("data-decision-review") === FORM);
+  expect(host.querySelector("[data-decision-sheet]")).toBeNull();
+});
+
+test("desktop: the header is the state and one facts row, the incident stands under it, and its link opens the blocking form in the seat's column", async () => {
+  const { read, files } = runningLegatus(INCIDENT);
+  const host = await render(<LegatusScreen {...screenProps} files={files} waitingCount={2} initial={read} initialSystem={null} />);
+  await until(() => host.querySelector('[data-legatus-seat] [data-orchestrator-badge="incident"]') !== null);
+  const head = host.querySelector("[data-seat-head]")!;
+  expect(head.querySelector(".seat-title .state.failed")!.textContent).toBe("incident");
+  expect(head.querySelector(".seat-meta [data-legatus-facts]")!.textContent).toMatch(/^Tick .*Codexworkers 14 \/ 30$/);
+  expect(head.querySelector("[role=slider], [data-orchestrator-controls]")).toBeNull();
+  expect(head.nextElementSibling!.hasAttribute("data-legatus-incident")).toBe(true);
+  await click(host.querySelector("[data-legatus-incident-form]"));
+  await until(() => host.querySelector('[data-legatus-seat] [data-decision-card="open"]')?.getAttribute("data-decision-review") === FORM);
+});
+
+test("with no open incident there is no section and the seat says its own word; an incident with no form has no link", async () => {
+  const calm = runningLegatus(null);
+  const host = await render(<LegatusScreen {...screenProps} files={calm.files} waitingCount={0} phone initial={calm.read} initialSystem={null} />);
+  await until(() => Boolean(host.querySelector("[data-mobile2-seat-state-word]")));
+  expect(host.querySelector("[data-legatus-incident]")).toBeNull();
+  expect(host.querySelector("[data-mobile2-seat-state-word]")!.textContent).not.toBe("incident");
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const alone = runningLegatus({ ...INCIDENT, form: null });
+  const second = await render(<LegatusScreen {...screenProps} files={alone.files} waitingCount={0} phone initial={alone.read} initialSystem={null} />);
+  await until(() => Boolean(second.querySelector("[data-legatus-incident]")));
+  expect(second.querySelector("[data-legatus-incident-form]")).toBeNull();
 });
 
 test("phone: a seat read that names no seat never turns the Legatus card into a project's create invitation", async () => {

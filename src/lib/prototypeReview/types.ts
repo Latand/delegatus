@@ -80,7 +80,10 @@ export interface PrototypeDecision {
   comment: string;
   at: string;
   /** The person who decided; the background delivery sends in their name. Local only. */
-  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline" };
+  decidedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "agent"; conversationId: string } | { kind: "legatus"; conversationId: string; ruleId?: string; ruleHash?: string; via?: "deadline" };
+  /** Bound to the local report preview and the operator policy in force at approval. */
+  reportOperatorProof?: true;
+  issueReportApproval?: import("@/lib/issueReports/policy").LegatusReportApproval;
   /** Verified relay owner, local only; revalidated against the same member before dispatch. */
   telegramUserId?: string;
   /** Local proof recorded only after the native-association authorization gate. */
@@ -131,6 +134,7 @@ export interface PrototypeReviewRound {
   variants: PrototypeVariant[];
   questions?: PrototypeQuestion[];
   decision?: PrototypeDecision;
+  priorDelegatedReport?: { at: string; revision: number };
   mediaRemovedAt?: string;
   /** Local Telegram receipt. Reasons are codes, never provider descriptions. */
   telegramPost?: PrototypeTelegramPost;
@@ -153,14 +157,14 @@ export interface PrototypeTelegramPost {
   destinationDetail?: OwnerDestinationDetail;
 }
 export interface PrototypeMediaView extends PrototypeMedia { available: boolean; url: string | null }
-export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "critic" | "nativeAssociation" | "decision" | "variants"> {
+export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "critic" | "nativeAssociation" | "priorDelegatedReport" | "decision" | "variants"> {
   /** Enables revocation in the existing Decisions column; contains no kernel proof. */
   nativeAssociationState?: "pending" | "approved" | "refused";
   variants: Array<Omit<PrototypeVariant, "frames" | "videos"> & {
     frames: Array<Omit<PrototypeFrame, "image" | "original"> & { image: PrototypeMediaView; original?: PrototypeMediaView }>;
     videos: Array<{ media: PrototypeMediaView; caption: string }>;
   }>;
-  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
+  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "reportOperatorProof" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
     /** Who decided, on a local read only; the replica never carries it. */
     author?: PrototypeDecisionAuthor };
 }

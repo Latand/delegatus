@@ -20,10 +20,15 @@ import { parseRuntimeCommand } from "./commands";
 import { driveRuntimeSwitch, switchOperationKey } from "@/lib/pipelines/runtimeSwitch";
 import type { PipelinePorts } from "@/lib/pipelines/engine";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { gateCheckTool } from "./gateCheckTool";
+import { cpuOwnerIdentity } from "./signalSandboxContext";
+import { custodyClock, physical } from "../recordedChecks/wire";
 
 const binary = process.env.NATIVE_CODEX_QUEUE_TEST_BINARY;
 
-for (const scenario of ["small", "large", "two-image-turns", "runtime-switch", "runtime-switch-running", "guarded", "guarded-revoked"]) test.skipIf(!binary)(`native runtime: queue edits, canonical dispatch, lost reply and cold recovery (${scenario})`, async () => {
+for (const scenario of ["small", "large", "two-image-turns", "runtime-switch", "runtime-switch-running", "guarded", "guarded-revoked", "dynamic-results"]) test.skipIf(!binary)(scenario === "dynamic-results"
+  ? "native runtime: dynamic-results reach the model through the structured host"
+  : `native runtime: queue edits, canonical dispatch, lost reply and cold recovery (${scenario})`, async () => {
   const largeImages = scenario === "large" || scenario === "two-image-turns";
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "nh-"));
   const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", NODE_ENV: "test" };
@@ -45,7 +50,14 @@ for (const scenario of ["small", "large", "two-image-turns", "runtime-switch", "
     return ref;
   }) : [imageRef];
   const responses: ServerResponse[] = [];
+  const providerInputs: string[] = [];
   const backend = createServer((request, response) => {
+    if (scenario === "dynamic-results") {
+      let input = "";
+      request.setEncoding("utf8");
+      request.on("data", chunk => { input += chunk; });
+      request.on("end", () => { providerInputs.push(input); });
+    }
     request.resume(); response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.write('event: response.created\ndata: {"type":"response.created","response":{"id":"fixture-response"}}\n\n');
     responses.push(response);
@@ -70,6 +82,7 @@ apps = false
 plugins = false
 `);
   const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const dynamicRequests: Array<Record<string, unknown>> = [];
   /** What each spawned CLI did when it went away, for the wait that outlived it. */
   const exits: string[] = [];
   /** The tail of what each CLI said on the way out. Unread, this pipe fills at
@@ -106,14 +119,20 @@ plugins = false
     const methods = new Map<number, string>();
     const inbound = createInterface({ input });
     inbound.on("line", line => {
-      const message = JSON.parse(line); if (typeof message.id === "number") methods.set(message.id, message.method);
+      const message = JSON.parse(line);
+      if (typeof message.id === "number" && typeof message.method === "string") methods.set(message.id, message.method);
       if (message.method) requests.push({ method: message.method, params: message.params ?? {} });
       child.stdin.write(line + "\n");
     });
     input.on("finish", () => child.stdin.end());
     const outbound = createInterface({ input: child.stdout });
     outbound.on("line", line => {
-      const message = JSON.parse(line); const method = methods.get(message.id);
+      const message = JSON.parse(line);
+      // Only replies correlate with our requests. The app-server assigns
+      // callback IDs independently of the IDs used by the host.
+      const method = message.method ? undefined : methods.get(message.id);
+      if (method) methods.delete(message.id);
+      if (scenario === "dynamic-results" && message.method === "item/tool/call") dynamicRequests.push(message.params);
       if (message.id === -1) {
         // This read belongs to the fixture barrier, outside the host's RPCs.
         // An empty queue waits for the real auto-start; a retained queue
@@ -287,6 +306,54 @@ plugins = false
       expect(journal.executeOperation(command).receipt.status).toBe("queued");
       await executor.execute(command); return journal.nativeQueueRead(conversationId).find(e => e.entryId === (extra.entryId ?? id))!;
     };
+    if (scenario === "dynamic-results") {
+      const log = path.join(env.TMPDIR!, "check.log"), ticket = `${log}.gate`;
+      fs.mkdirSync(ticket); fs.writeFileSync(log, "fixture check result\n");
+      const recorder = cpuOwnerIdentity(process.pid);
+      fs.writeFileSync(path.join(ticket, "owner.json"), JSON.stringify(recorder));
+      fs.writeFileSync(path.join(ticket, "completion.json"), JSON.stringify({ recorder, directoryIdentity: physical(ticket), deadlineUptimeMs: custodyClock() + 60_000 }));
+      fs.writeFileSync(path.join(ticket, "exit"), "37\n");
+      const complete = (index: number, output: Array<Record<string, unknown>>) => {
+        for (const [output_index, item] of output.entries()) {
+          responses[index]!.write(`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index, item })}\n\n`);
+        }
+        responses[index]!.end(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "fixture-response", status: "completed", output } })}\n\n`);
+      };
+      const call = (id: string, log: string) => ({
+        id, call_id: id, type: "function_call", name: gateCheckTool.name, arguments: JSON.stringify({ log, reason: "fixture check" }),
+      });
+      expect(await host.send({ id: "gate-exchange", text: "Check the recorded verdict" })).toMatchObject({ outcome: "turn-started" });
+      await until(() => providerInputs.length === 1);
+      expect(providerInputs[0]).toContain(gateCheckTool.name);
+      complete(0, [call("valid-wait", log)]);
+      const nextInput = async (count: number) => {
+        try { await until(() => providerInputs.length >= count); }
+        catch (error) {
+          const trail = options.eventStore.load(threadId).map(event => event.kind === "item" ? [event.kind, event.phase] : [event.kind]);
+          throw new Error(`Provider requests: ${providerInputs.length}, dynamic callbacks: ${dynamicRequests.length}, events: ${JSON.stringify(trail)}`, { cause: error });
+        }
+      };
+      await nextInput(2);
+      expect(providerInputs[1]).toContain("fixture check result");
+      complete(1, [call("refused-wait", "relative.log")]);
+      await nextInput(3);
+      expect(providerInputs[2]).toContain("absolute log");
+      complete(2, []);
+      await until(async () => (await host!.health()).activeTurnRef === null);
+      const version = (await host.health()).protocolVersion;
+      const structured = dynamicRequests[0]?.supportedResultFormat === "structuredContent";
+      if (version === "0.174.0") expect(structured).toBe(true);
+      if (version === "0.172.0" || version === "0.173.0") expect(structured).toBe(false);
+      expect(dynamicRequests.map(request => request.supportedResultFormat)).toEqual(Array(2).fill(structured ? "structuredContent" : undefined));
+      const replies = options.eventStore.load(threadId).flatMap(event =>
+        event.kind === "attention-resolved" && event.codexReceipt?.gateWait?.result ? [event.codexReceipt.gateWait.result] : []);
+      expect(replies).toEqual(structured
+        ? [{ success: true, structuredContent: expect.objectContaining({ code: 37, terminal: true }) },
+          { success: false, errorMessage: expect.stringContaining("absolute log") }]
+        : [{ success: true, contentItems: [{ type: "inputText", text: expect.stringContaining('"code":37') }] },
+          { success: false, contentItems: [{ type: "inputText", text: expect.stringContaining("absolute log") }] }]);
+      return;
+    }
     if (scenario.startsWith("guarded")) {
       const first = await admit("guarded-first", { images: imageRefs });
       expect(first.state).toBe("dispatching");

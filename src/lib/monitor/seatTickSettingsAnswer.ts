@@ -314,7 +314,7 @@ export function seatTickSettingsAnswer(
         retryGuardWakes, intervalEligibility: SEAT_TICK_INTERVAL_ELIGIBILITY },
       switchState: {
         autonomy: { active: autonomyActive(settings.autonomy, now), until: settings.autonomy?.until ?? null },
-        turbo: { active: turboActive(settings.turbo, now), until: settings.turbo?.until ?? null, paid: settings.turbo?.credits.approved ?? false },
+        turbo: { active: turboActive(effective.turbo, now), until: effective.turbo?.until ?? null, paid: effective.turbo?.credits.approved ?? false },
       },
       state, stateError, lastRun, lastDelivery, journalError,
       ...(checkErrorAlarm ? { checkErrorAlarm } : {}),

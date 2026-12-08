@@ -437,6 +437,21 @@ export class TeamStore {
           PRIMARY KEY(revocation_id, id)
         );
       `);
+      // Rotate with the authorization write, including workspace cascades
+      // and writes from a peer Viewer.
+      db.exec("INSERT OR IGNORE INTO meta(key, value) VALUES ('workspace_access_revision', lower(hex(randomblob(16))))");
+      for (const [table, events] of [
+        ["workspace_members", ["INSERT", "UPDATE OF role", "DELETE"]],
+        ["workspace_projects", ["INSERT", "DELETE"]],
+        ["members", ["UPDATE OF role, status"]],
+      ] as const) {
+        for (const event of events) {
+          const action = event.split(" ")[0]!.toLowerCase();
+          const condition = action === "update" ? `WHEN old.role != new.role${table === "members" ? " OR old.status != new.status" : ""}` : "";
+          db.exec(`CREATE TRIGGER IF NOT EXISTS workspace_access_${table}_${action} AFTER ${event} ON ${table} ${condition}
+            BEGIN UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'workspace_access_revision'; END`);
+        }
+      }
       /* A store from before the eviction order knew polls and Start holders
          gains both columns; the index they order by replaces the old one. */
       const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(challenges)").all().map((column) => column.name));
@@ -832,6 +847,10 @@ export class TeamStore {
   putWorkspaceDefaults(id: string, value: unknown): void {
     this.db.query("INSERT INTO workspace_defaults(workspace_id, body) VALUES (?, ?) ON CONFLICT(workspace_id) DO UPDATE SET body = excluded.body")
       .run(id, JSON.stringify(value));
+  }
+
+  workspaceAccessRevision(): string {
+    return this.db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'workspace_access_revision'").get()!.value;
   }
 
   workspaceMemberships(memberId: string): { workspaceId: string; role: "manager" | "member" }[] {

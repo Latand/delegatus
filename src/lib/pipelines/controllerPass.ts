@@ -2,18 +2,19 @@ import { InterruptionJournalBusyError } from "@/lib/runtime/interruptionObligati
 import { CPU_STAGE_POLL_MS } from "@/lib/runtime/cpuAdmission";
 import { isCpuPressureDetail } from "@/lib/runtime/cpuPressure";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { assertOperationLease, awaitLeasedOperation, currentOperationLease } from "@/lib/operationLease";
+import { assertOperationLease, awaitLeasedOperation, currentOperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
 import type { FileEntry } from "@/lib/types";
 import { admitQueuedPipelineCreations } from "./creationQueue";
 import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engine";
-import { pipelineControllerJobLanes, reportProvisioningPhase, takePipelineControllerJobChanges } from "./controllerJobs";
+import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProvisioningPhase, retryControllerCapacityRead, takeControllerCapacityGrants, waitForPipelineControllerJob, takePipelineControllerJobChanges } from "./controllerJobs";
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
-import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, reconcileExcludedProvisioning } from "./provisioningJob";
+import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, startExcludedProvisioningPass } from "./provisioningJob";
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
-import { acknowledgeExcludedProvisioning, controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectExcludedProvisioning, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
+import { controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
 
 export const PIPELINE_CONTROLLER_ATTEMPTS_PER_LANE = 16;
 const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> };
@@ -24,6 +25,10 @@ const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipe
  * fair cursor also observes host/account events without a pipeline write. */
 export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: PipelinePorts): Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> {
   if (owner.__llvPipelineControllerPass) return owner.__llvPipelineControllerPass;
+  let grants: Awaited<ReturnType<typeof takeControllerCapacityGrants>> = [];
+  let preflightGrant: typeof grants[number] | undefined;
+  let selectedWork = false;
+  let delayedRetry = false;
   const pass = awaitLeasedOperation("pipelines.controller-schedule", () => withViewerOperation("pipelines.controller-schedule", async () => {
     // Let the caller's reader work finish its turn before scheduler admission.
     // Capture changes, deadlines and ownership only after this checkpoint.
@@ -32,24 +37,25 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
     const now = suppliedPorts?.provisionClock?.wallMs() ?? (suppliedPorts ? Date.parse(suppliedPorts.now()) : Date.now());
     const admitted = await awaitLeasedOperation("admitQueuedPipelineCreations", () => admitQueuedPipelineCreations());
     const excluded = pendingLanes();
-    const slot = await awaitLeasedOperation("selectExcludedProvisioning", () => selectExcludedProvisioning(now, excluded));
-    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now, excluded, slot ? 3 : 4));
-    if (!slot && !work.length) return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
-    let changed = jobChanged || admitted.length > 0;
     const ports = suppliedPorts ?? defaultPipelinePorts();
-    if (slot) {
-      const row = await awaitLeasedOperation("findControllerPipeline", () => findControllerPipeline(slot.row_key));
-      if (row) {
-        changed = await awaitLeasedOperation("reconcileExcludedProvisioning", () => reconcileExcludedProvisioning(row, ports)) || changed;
-      }
-      await awaitLeasedOperation("acknowledgeExcludedProvisioning", () => acknowledgeExcludedProvisioning(slot, now + 5_000));
-      ports.scheduleTick?.(5_000);
+    startExcludedProvisioningPass(now, ports, pendingLanes);
+    const skipped: string[] = [];
+    grants = await takeControllerCapacityGrants(excluded, skipped);
+    // The existing selector puts the bounded set of grants ahead of the
+    // ordinary walk. Both paths use the same lane and publication fences.
+    const work = await awaitLeasedOperation("selectPipelineControllerWork", () => selectPipelineControllerWork(now,
+      [...excluded, ...skipped, ...deferredControllerCapacityLanes()], 4, grants.map(grant => grant.id)));
+    selectedWork = true;
+    if (!work.length) {
+      return { changed: jobChanged || admitted.length > 0, pendingWork: pendingLanes().length, readyWork: false };
     }
+    let changed = jobChanged || admitted.length > 0;
     for (const item of work) {
       assertOperationLease();
       if (pendingLanes().includes(item.row_key)) continue;
       const laneChanged = await runControllerStopReadLane(item.row_key, ports, async lanePorts => {
         let changed = false;
+        preflightGrant = grants.find(grant => grant.id === item.row_key);
         try {
           // A pass that loses its deadline during lane I/O still moves the
           // scheduler cursor. Only acknowledgment clears its dirty generation.
@@ -63,6 +69,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           if (lane?.state === "provisioning") reportProvisioningPhase(item.row_key, { phase: "scheduler-selected" }, new Date(selectedAt).toISOString());
           const { window, current } = await awaitLeasedOperation("controllerAttemptWindow", () => controllerAttemptWindow(item.row_key, item.attempt_cursor, lane?.cursor?.stageId ?? ""));
           if (await awaitLeasedOperation("controllerPipelineVersion", () => controllerPipelineVersion(item.row_key)) !== version) throw new StateSnapshotChangedError();
+          preflightGrant = undefined;
           const refs = [...window];
           for (const ref of current) if (!refs.some(item => item.position === ref.position)) refs.push(ref);
           refs.sort((left,right) => left.position-right.position);
@@ -105,10 +112,18 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           }
           await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(item, window.at(-1)?.position ?? -1, due));
         } catch (error) {
+          const failedGrant = error instanceof PipelineStoreError || error instanceof StateSnapshotChangedError
+            || error instanceof FileTransactionBusyError ? preflightGrant : undefined;
+          if (failedGrant) {
+            // Keep the queued origin and let the next eligible lane use the grant's slots.
+            preflightGrant = undefined;
+            failedGrant.deferRead();
+            failedGrant.release();
+          }
           if (error instanceof InterruptionJournalBusyError) {
             console.warn("[pipelines] deferring lane; interruption journal is busy");
           } else if (!(error instanceof StateSnapshotChangedError)) {
-            if (!(error instanceof PipelineStoreError)) throw error;
+            if (!(error instanceof PipelineStoreError) && !failedGrant) throw error;
             console.error("[pipelines] deferring lane; registry unreadable", error);
           }
           // A peer still gets its turn; this lane keeps its generation and cursor.
@@ -120,14 +135,25 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
       await yieldToRuntime();
     }
     const pending = pendingLanes();
-    return { changed, pendingWork: pending.length,
-      readyWork: await awaitLeasedOperation("pipelineControllerReady", async () =>
-        await pipelineControllerReady(now, pending) || Boolean(await selectExcludedProvisioning(now, pending))) };
+    const readyWork = await awaitLeasedOperation("pipelineControllerReady", () =>
+      pipelineControllerReady(now, [...pending, ...deferredControllerCapacityLanes()]));
+    return { changed, pendingWork: pending.length, readyWork };
   })).catch(error => {
-    if (error instanceof StateSnapshotChangedError) return { changed: false, pendingWork: pendingLanes().length, readyWork: true };
-    if (!(error instanceof PipelineStoreError)) throw error;
-    console.error("[pipelines] skipping tick; registry unreadable", error);
-    return { changed: false, pendingWork: pendingLanes().length, readyWork: false };
+    const snapshotChanged = error instanceof StateSnapshotChangedError;
+    // The pass lease can expire before the lane reports its read error.
+    if (preflightGrant && error instanceof OperationLeaseExpiredError) retryControllerCapacityRead(preflightGrant.id);
+    if (!selectedWork && (snapshotChanged || error instanceof PipelineStoreError
+      || error instanceof FileTransactionBusyError || error instanceof OperationLeaseExpiredError)) {
+      delayedRetry = true;
+      retryControllerCapacityRead();
+    }
+    if (!(snapshotChanged || error instanceof PipelineStoreError || (!selectedWork && error instanceof FileTransactionBusyError))) throw error;
+    if (!snapshotChanged) console.error("[pipelines] skipping tick; registry unreadable", error);
+    return { changed: false, pendingWork: pendingLanes().length, readyWork: snapshotChanged && selectedWork };
+  }).finally(() => {
+    // A selected settlement may still be preparing its publication handoff.
+    // Return unused grants even if selection failed or the row disappeared.
+    for (const grant of grants) void waitForPipelineControllerJob(grant.id, "settlement").finally(() => grant.release(!delayedRetry));
   });
   owner.__llvPipelineControllerPass = pass;
   const signal = currentOperationLease()?.abort.signal;

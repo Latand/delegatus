@@ -115,11 +115,16 @@ function deliveryDedup(operationId: string): string {
   return createHash("sha256").update(operationId).digest("hex");
 }
 
-test("every native host offers one gate completion callback without opening operator attention", async () => {
+test.each([
+  { version: "0.173.0", format: undefined },
+  { version: "0.174.0", format: undefined },
+  { version: "0.174.0", format: "structuredContent" },
+])("a native gate callback uses the offered result format without operator attention (%j)", async ({ version, format }) => {
   const server = new FakeAppServer("gate-wait-thread");
+  server.autoResolveServerRequests = false;
   const eventStore = new MemoryEventStore();
   const host = await CodexAppServerHost.start({ cwd: metadataState, env: { ...process.env, TMPDIR: metadataState },
-    eventStore, spawnProcess: fakeSpawn(server) });
+    readProtocolVersion: () => version, eventStore, spawnProcess: fakeSpawn(server) });
   try {
     expect((server.requests.find(row => row.method === "thread/start")!.params as { dynamicTools: unknown[] }).dynamicTools).toContainEqual(gateCheckTool);
     await host.send({ id: "gate-opening", text: "run a check" });
@@ -128,7 +133,8 @@ test("every native host offers one gate completion callback without opening oper
     const recorder = cpuOwnerIdentity(process.pid);
     fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify(recorder));
     fs.writeFileSync(path.join(dir, "completion.json"), JSON.stringify({ recorder, directoryIdentity: physical(dir), deadlineUptimeMs: custodyClock() + 60_000 }));
-    const params = { threadId: "gate-wait-thread", turnId: "turn-1", callId: "wait-call", tool: gateCheckTool.name, arguments: { log, reason: "fixture comparator" } };
+    const params = { threadId: "gate-wait-thread", turnId: "turn-1", callId: "wait-call", tool: gateCheckTool.name,
+      ...(format ? { supportedResultFormat: format } : {}), arguments: { log, reason: "fixture comparator" } };
     const reply = new Promise<Record<string, unknown>>(resolve => {
       const listener = (message: Record<string, unknown>) => { if (message.id === "gate-wait") { server.off("client-request", listener); resolve(message); } };
       server.on("client-request", listener);
@@ -138,7 +144,9 @@ test("every native host offers one gate completion callback without opening oper
     expect((await host.health()).pendingAttention).toEqual([]);
     expect(server.requests.filter(row => row.id === "gate-wait")).toHaveLength(0);
     fs.writeFileSync(path.join(dir, "exit"), "37\n");
-    expect((await reply).result).toMatchObject({ success: true });
+    expect((await reply).result).toMatchObject(format
+      ? { success: true, structuredContent: { code: 37, terminal: true } }
+      : { success: true, contentItems: [{ text: expect.stringContaining('"code":37') }] });
     expect(server.requests.filter(row => row.id === "gate-wait")).toHaveLength(1);
     const foreignReply = new Promise<Record<string, unknown>>(resolve => {
       const listener = (message: Record<string, unknown>) => { if (message.id === "foreign-wait") { server.off("client-request", listener); resolve(message); } };
@@ -154,7 +162,15 @@ test("every native host offers one gate completion callback without opening oper
       server.on("client-request", listener);
     });
     server.request("refused-wait", "item/tool/call", { ...params, callId: "refused-call", arguments: { log: "relative.log", reason: "fixture comparator" } });
-    expect((await refusedReply).result).toMatchObject({ success: false });
+    expect((await refusedReply).result).toMatchObject(format
+      ? { success: false, errorMessage: expect.stringContaining("absolute") }
+      : { success: false, contentItems: [{ text: expect.stringContaining("absolute") }] });
+    const invalidReply = new Promise<Record<string, unknown>>(resolve => {
+      const listener = (message: Record<string, unknown>) => { if (message.id === "invalid-format") { server.off("client-request", listener); resolve(message); } };
+      server.on("client-request", listener);
+    });
+    server.request("invalid-format", "item/tool/call", { ...params, supportedResultFormat: "future" });
+    expect(await invalidReply).toMatchObject({ error: { code: -32602 } });
     const events = eventStore.load(host.identity.threadId!);
     const settled = events.filter(event => event.kind === "attention-resolved" && event.codexReceipt?.gateWait);
     expect(settled.map(event => event.kind === "attention-resolved" && [event.codexReceipt!.identity.requestId, event.resolution, event.codexReceipt!.serverResolution?.outcome]))
@@ -342,7 +358,7 @@ test("negotiates provider and per-model capabilities independently of userAgent"
   } finally { await host.release(); }
 });
 
-test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
+test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
   // Exact pins load their own schema; other CLIs stand on a newer real schema above their pin.
   const unpinned: Record<string, { pin: string; schema: string }> = { "0.162.7": { pin: "0.162.1", schema: "0.163.0" }, "0.172.1": { pin: "0.172.0", schema: "0.172.0" } };
   const pin = unpinned[version]?.pin ?? version;
@@ -394,7 +410,7 @@ test("a self-updated CLI with a breaking schema is refused before spawning", asy
     cwd: "/repo", readProtocolVersion: () => "0.162.8", eventStore: new MemoryEventStore(),
     spawnProcess: (...args) => { spawned = true; return fakeSpawn(server)(...args); },
     generateProtocolSchemas: async () => ({ stable: '{"definitions":{}}', experimental: '{"definitions":{}}' }),
-  })).rejects.toThrow("CLI 0.162.8; Supported: 0.172.0, 0.171.0, 0.170.0; cause: not an additive extension of pin 0.162.1");
+  })).rejects.toThrow("CLI 0.162.8; Supported: 0.174.0, 0.173.0, 0.172.0; cause: not an additive extension of pin 0.162.1");
   expect(spawned).toBe(false);
 });
 
