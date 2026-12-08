@@ -333,7 +333,9 @@ function compactLivenessRow(row: AgentLivenessRecord) {
         }
       : row.reason === "question" && row.question
         ? { reason: row.reason, question: row.question }
-      : {}),
+        : row.reason === "claude_api_request_stalled"
+          ? { reason: row.reason, apiRequestAt: row.apiRequestAt }
+          : {}),
     verified: row.verified ?? row.evidenceSource === "transcript",
     ...(row.activity ? { activity: row.activity } : {}),
     ...(row.verified === false || row.evidenceSource !== "transcript" ? {} : { silentForMs: row.silentForMs, stalledForMs: row.stalledForMs }),

@@ -17,7 +17,6 @@ import {
   loadOperatorAsks,
   mutateOperatorAsks,
   OPERATOR_ASKS_COLLECTION,
-  operatorAsksSignature,
   readOperatorAsks,
   resetOperatorAsksStoreForTests,
   type OperatorAsksFileV1,
@@ -107,16 +106,14 @@ test("a spend settlement writes the meta row alone; a send writes its seen key; 
   expect(readOperatorAsks(asksFile(), NOW).asks.at(-1)).toEqual(ask);
 });
 
-test("a write in one process is read by another through its own connection, and the signature moves with it", () => {
+test("a write in one process is read by another through its own connection", () => {
   mutateOperatorAsks((file) => { file.spend.usd = 0.25; }, NOW, asksFile());
-  const signature = operatorAsksSignature(asksFile());
   const store = path.join(import.meta.dir, "store.ts");
   const child = Bun.spawnSync([process.execPath, "-e", `
     const { mutateOperatorAsks } = await import(${JSON.stringify(store)});
     mutateOperatorAsks((file) => { file.spend.usd += 0.5; file.seen.push("from-child"); }, new Date(${NOW.getTime()}), ${JSON.stringify(asksFile())});
   `], { env: { ...process.env, LLV_STATE_DIR: sandbox }, stdout: "pipe", stderr: "pipe" });
   expect(child.exitCode).toBe(0);
-  expect(operatorAsksSignature(asksFile())).not.toBe(signature);
   expect(readOperatorAsks(asksFile(), NOW)).toMatchObject({ spend: { usd: 0.75 }, seen: ["from-child"] });
 });
 

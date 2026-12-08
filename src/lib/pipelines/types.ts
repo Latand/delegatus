@@ -1661,7 +1661,7 @@ export type PatchPipelineRequest = {
   link?: string | number | Array<string | number>;
   /** for attach-link: overrides whether the number is a PR or an issue. */
   kind?: import("@/lib/forge/workLinks").WorkLinkKind;
-  /** attach-link only: true marks partial delivery, false clears it. */
+  /** attach-link only: true marks partial delivery, false marks full delivery. */
   part?: boolean;
   /** Creator transcript used by set-src. */
   srcPath?: string;

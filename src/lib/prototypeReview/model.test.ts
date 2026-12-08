@@ -59,6 +59,21 @@ test("a summary an older installation replicated, still naming a round a later d
 });
 
 
+test("an open round another installation answers is no form here: the board's summary says so and no notice counts it", () => {
+  const waiting = [round("r-remote", "Release notes links", "2026-10-02T00:00:00Z", false)];
+  const summary = prototypeReviewSummary(waiting)!;
+  /* The linked install's replica: its summary still names the waiting round. */
+  const replica = { ...task([]), prototypeReviews: undefined, machine: "a".repeat(8) + "-0000-4000-8000-" + "b".repeat(12),
+    prototypeReviewReplica: { summary, rounds: [] } } as unknown as BoardTask;
+  const [board] = withPrototypeReviewSummaries([replica]);
+  expect(board!.prototypeReview).toMatchObject({ waitingReviewId: "r-remote", elsewhere: true });
+  expect(prototypeReviewNotices([board as BoardTask])).toEqual([]);
+  /* The same round held here still waits, and counts once. */
+  const [local] = withPrototypeReviewSummaries([task(waiting)]);
+  expect(local!.prototypeReview?.elsewhere).toBeUndefined();
+  expect(prototypeReviewNotices([local as BoardTask]).map(notice => notice.reviewId)).toEqual(["r-remote"]);
+});
+
 test("questionnaire summaries and notices ask for answers and record an answered decision", () => {
   const questions = [{ id: "first", text: "Where?", options: [{ label: "Here", recommended: true }, { label: "There" }] }];
   const questionRound = { ...round("a", "Before work", "2026-10-01T00:00:00Z", false), variants: [], questions };

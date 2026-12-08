@@ -252,6 +252,8 @@ export interface EngineHost {
   /** The broker persists per-input native identity even with admission off.
       Queue attempts must keep observed turn fences out of payload identity. */
   readonly usesNativeInputIdentity?: boolean;
+  /** The host's resume is held by unresolved native arrival or turn recovery. */
+  readonly resumeDeliveryUnresolved?: boolean;
   /** How a host without steer takes a message meant for its running turn.
       `interrupt`: the delivery queue interrupts that turn and sends the
       message as the next one (Copilot's ACP has no steer). Absent keeps the
@@ -280,7 +282,7 @@ export interface EngineHost {
   /** Applies an in-place model/effort change while the host is idle, without restarting the child. */
   reconfigure?(settings: { model?: string | null; effort?: string | null }): Promise<void>;
   reconcileAgentStateTerminal?(turnRef: string, nativeId: string | null, at: number, outcome?: "completed" | "interrupted" | "error"): boolean;
-  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
+  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; lastActivityAt?: number; attentionUnverified?: boolean; terminalPending?: boolean };
   agentControlState?(): import("@/lib/agentState/control").HostControlFacts;
   /** In-memory request identity, including replacements that reuse a ref. */
   agentAttentionRequest?(id: string): object | undefined;
