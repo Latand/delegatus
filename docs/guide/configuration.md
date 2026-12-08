@@ -38,12 +38,11 @@ clients as `LLV_VIEWER_PORT`.
 
 ### Stopping everything
 
-Agent hosts start detached, so that a running agent survives a restart of
-Delegatus. Ctrl-C therefore leaves them running. `delegatus stop --all` stops
-this install's launcher, which stops the web app and the runtime host. Then
-it stops every agent host the agent registry records, together with the
-processes under each host. **Stop Delegatus** in the app menu (⋯; on a phone,
-under Settings) asks first and then runs the same stop. On a team install
+Agent hosts start detached so a Viewer restart or release handoff can keep
+them running. Ctrl-C fully stops the launcher and the agent hosts it owns.
+`delegatus stop --all` also stops recorded agent hosts and their processes
+after a crash. **Stop Delegatus** in the app menu (⋯; on a phone, under
+Settings) asks first and then runs the same stop. On a team install
 only the owner sees it. Its report goes to `stop-all.log` in the state
 folder, because the page stops answering soon after.
 
