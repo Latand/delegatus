@@ -640,6 +640,7 @@ test("snapshot exposes the canonical projected runtime model", () => {
       turn: "running",
       provenance: "structured",
       revision: 3,
+      sessionStatusEventSeq: 1,
       attentionIds: ["attention-one"],
       recentReceipts: [],
       nativeTurnClaims: [],
