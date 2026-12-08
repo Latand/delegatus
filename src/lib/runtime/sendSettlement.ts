@@ -696,13 +696,22 @@ async function recipientStillWorking(
     // A retained journal row alone cannot keep a departed writer alive.
     if (entry?.artifactPath !== generation.path || !entry?.structuredHost?.process
       || processIdentityStatus(entry.structuredHost.process) !== "alive") return false;
+    const writerEpoch = entry.structuredHost.writerClaimEpoch;
+    const expectedWriter = entry.claimOwner && entry.claimEpoch === writerEpoch
+      ? `${entry.claimOwner}:${writerEpoch}` : null;
+    if (!expectedWriter) return false;
     if (!client?.readSession || processIdentityStatus(entry.structuredHost.process) !== "alive") return false;
     // The journal's current generation and turn fold outlive the Viewer writer
     // mark. A terminal native event can close the turn while that mark still
     // says running, so settlement must use the keyed central session directly.
     const session = await readRuntimeSession(client, { conversationId: subject.conversationId });
     return session?.sessionKey.engine === conversation.engine && session.sessionKey.sessionId === generation.id
-      && session.turn !== "idle" && session.turn !== "unknown" && session.activeTurnId !== null;
+      && session.writerClaim === expectedWriter
+      && session.writerStatus?.writerClaim === expectedWriter
+      && session.writerStatus.sessionKey.engine === conversation.engine
+      && session.writerStatus.sessionKey.sessionId === generation.id
+      && session.turn !== "idle" && session.turn !== "unknown" && session.activeTurnId !== null
+      && session.writerStatus.turn === session.turn && session.writerStatus.activeTurnId === session.activeTurnId;
   }, ports.readMs ?? SEND_SETTLEMENT_READ_MS, "recipient turn evidence is unavailable");
   ports.assertActive?.();
   const observedAt = (ports.now ?? Date.now)();
