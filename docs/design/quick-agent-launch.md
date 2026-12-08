@@ -248,9 +248,9 @@ beside `route.test.ts:134`. Use isolated `HOME`, `XDG_CONFIG_HOME`, `TMPDIR` and
 |---|---|
 | B1 | `src/components/ProjectRail.tsx`: a 1 px `bg-border` line after the system group, with 6 px above and below, as the phone's `MobileSheetDivider` draws it. The group's own bottom margin moved from 4 to 6 px for it. |
 | B1 test | `src/components/ProjectRail.system.dom.test.tsx`: order, one line outside the group, no `aria-current` on New agent, the numbers in the project rows' columns, filtering and pinning, uk and en, 1280 and 390 px. |
-| B2, desktop | `src/components/kanban/kanbanBoard.browser.test.tsx`, the block «the sidebar group under Overview». It adds the fixture option `longName` to `src/components/attention/needsYouPanel.fixture.tsx`. |
-| B2, phone | `src/components/mobile/issue1671Evidence.browser.test.tsx`, the block «the sidebar group under Overview on the phone». The phone rows are read here, beside the Legatus screen's own case, over the same fixture. |
-| B4 | `src/app/api/spawn/route.test.ts`, the two cases «a quick launch with no project…» and «the same quick launch under a parent…». |
+| B2, desktop | `src/components/kanban/kanbanBoard.browser.test.tsx`, the block «the sidebar group under Overview». It adds the fixture option `longName` to `src/components/attention/needsYouPanel.fixture.tsx`, which stamps the long name on the second project's conversations, as the scanner stamps `projectName`; the rail and the phone sheet title a project from those. The case reads the long row's own lines: at least two, inside the row, clear of its numbers, and the whole name in the row's title. |
+| B2, phone | `src/components/mobile/issue1671Evidence.browser.test.tsx`, the block «the sidebar group under Overview on the phone». The phone rows are read here, beside the Legatus screen's own case, over the same fixture. The long row's label stays inside the row and ends before its trailing words, and the row's accessible name carries the whole name. |
+| B4 | `src/app/api/spawn/route.test.ts`, the two cases «a quick launch with no project…» and «the same quick launch under a parent…». The expected folder is the home the test process started with: Bun reads `HOME` once at startup, and the route expands `~` through `os.homedir()`. |
 | B3 | Not done here. #4777 was open and unmerged when this lane built, and `NewAgentHost` is not on main, so its `VIEWS` list is not here to extend. The lane that merges second adds 768 and 600 px (§7). |
 
 The evidence cases run under the drivers' own gates (`LLV_KANBAN_BROWSER_TEST=1`

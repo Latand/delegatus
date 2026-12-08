@@ -54383,7 +54383,8 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
             };
             const icon = (row: Element | null) => {
               const mark = row?.querySelector("svg, img") ?? null;
-              return mark ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...box(mark) } : null;
+              const markBox = box(mark);
+              return mark && markBox ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...markBox } : null;
             };
             const needsLeft = (row: Element | null) => {
               const slot = row?.querySelector('[data-rail-slot="needs"]') ?? null;
@@ -54403,6 +54404,29 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
             const after = line?.nextElementSibling ?? null;
             const lineStyle = line ? getComputedStyle(line) : null;
             const names = [...rail.querySelectorAll("[data-rail-name]")];
+            /* The long name's own text, without the numbers that float beside it: each line it wraps to,
+               the row it sits in, the name's clamp box and the numbers' box. */
+            const rectOf = (rect: DOMRect) => ({ left: round(rect.left), right: round(rect.right), top: round(rect.top), bottom: round(rect.bottom) });
+            const longRow = [...rail.querySelectorAll("[data-rail-row]")].find((element) => element.querySelector("[data-rail-name]")?.textContent?.includes("shop-web-storefront")) ?? null;
+            const longRowReading = (() => {
+              const nameElement = longRow?.querySelector("[data-rail-name]") ?? null;
+              const button = longRow?.querySelector("[data-rail-project]") ?? null;
+              if (!longRow || !nameElement || !button) return null;
+              const walker = document.createTreeWalker(nameElement, NodeFilter.SHOW_TEXT);
+              let text: Node | null = null;
+              for (let node = walker.nextNode(); node && !text; node = walker.nextNode()) if (node.textContent?.includes("shop-web-storefront")) text = node;
+              if (!text) return null;
+              const range = document.createRange();
+              range.selectNodeContents(text);
+              const nameBox = box(nameElement)!;
+              const lines = [...range.getClientRects()].filter((rect) => rect.width > 0).map(rectOf);
+              return {
+                row: box(button)!, name: nameBox, lines,
+                numbers: box(longRow.querySelector('[data-rail-slot="age"]')?.parentElement ?? null),
+                title: button.getAttribute("title"),
+                clamped: lines.some((line) => line.bottom > nameBox.bottom + 0.5),
+              };
+            })();
             return {
               overview: row("[data-rail-overview]"),
               legatus: row("[data-rail-legatus]"),
@@ -54422,6 +54446,7 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
                 return Math.min(...[...range.getClientRects()].map((rect) => rect.left));
               }))) : null,
               longName: names.map((element) => element.textContent ?? "").find((text) => text.includes("shop-web-storefront")) ?? null,
+              longRow: longRowReading,
               railScrollsSideways: round(Math.max(rail.scrollWidth - rail.clientWidth, nav ? nav.scrollWidth - nav.clientWidth : 0)),
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
@@ -54460,8 +54485,20 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
           const current = { overview: reading.overview.current, legatus: reading.legatus.current, newAgent: reading.newAgent.current };
           const expected = { overview: state === "overview" ? "page" : null, legatus: state === "legatus" ? "page" : null, newAgent: null };
           if (JSON.stringify(current) !== JSON.stringify(expected)) fail(`aria-current ${JSON.stringify(current)}, expected ${JSON.stringify(expected)}`);
-          /* The long name wraps inside the rail. */
-          if (!reading.longName) fail("the long project name is not in the rail");
+          /* The long name wraps inside its row and clear of its own numbers. The rail clamps a name at two
+             lines and keeps the whole name in the row's title; `clamped` records whether this one reached it. */
+          if (!reading.longName || !reading.longRow) fail("the long project name is not in the rail");
+          else {
+            const long = reading.longRow;
+            if (long.lines.length < 2) fail(`the long name stands on ${long.lines.length} line(s), so the rail never wrapped it`);
+            for (const line of long.lines) {
+              if (line.left < long.row.left - 0.5 || line.right > long.row.right + 0.5) fail(`a line of the long name runs ${JSON.stringify(line)} outside its row ${JSON.stringify(long.row)}`);
+              const visible = line.top < long.name.bottom - 0.5;
+              const overlaps = long.numbers && line.left < long.numbers.right - 0.5 && line.right > long.numbers.left + 0.5 && line.top < long.numbers.bottom - 0.5 && line.bottom > long.numbers.top + 0.5;
+              if (visible && overlaps) fail(`a line of the long name ${JSON.stringify(line)} runs under its numbers ${JSON.stringify(long.numbers)}`);
+            }
+            if (!long.title?.includes("shop-web-storefront-checkout-and-fulfilment-service")) fail(`the row's title reads «${long.title}»`);
+          }
           if (reading.railScrollsSideways > 0.5 || reading.sideways > 0) fail(`scrolls sideways: rail ${reading.railScrollsSideways} px, page ${reading.sideways} px`);
           await page.locator("aside[data-project-rail]").screenshot({ path: path.join(OUT, `rail-${name}.png`) });
           if (width === 768) await page.screenshot({ path: path.join(OUT, `page-${name}.png`) });

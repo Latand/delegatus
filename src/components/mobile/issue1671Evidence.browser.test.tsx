@@ -17082,6 +17082,8 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
               if (label) range.selectNodeContents(label);
               const rects = label ? [...range.getClientRects()] : [];
               const mark = element?.querySelector("svg, img") ?? null;
+              /* The icon is read only from a measured box, so its edges are numbers. */
+              const markBox = box(mark);
               return {
                 box: box(element), current: element?.getAttribute("aria-current") ?? null,
                 label: label ? {
@@ -17089,7 +17091,7 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
                   textLeft: round(Math.min(...rects.map((rect) => rect.left))),
                   cut: round(Math.max(...rects.map((rect) => rect.right)) - label.getBoundingClientRect().right),
                 } : null,
-                icon: mark ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...box(mark) } : null,
+                icon: mark && markBox ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...markBox } : null,
                 number: element?.querySelector("[data-rail-needs]")?.textContent?.replace(/\D+/g, "") ?? null,
               };
             };
@@ -17099,7 +17101,26 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
             const line = add?.nextElementSibling ?? null;
             const after = line?.nextElementSibling ?? null;
             const lineStyle = line ? getComputedStyle(line) : null;
+            /* The long name's row: its label gives way with an ellipsis and the trailing words keep their size,
+               so the label, the trailing words' own text and the row are read apart. */
+            const longRow = document.querySelector('[data-mobile2-project="shop-web"]');
+            const longLabel = longRow?.querySelector("span.truncate") ?? null;
+            const longTrailing = longLabel?.nextElementSibling ?? null;
+            const trailingText = (() => {
+              if (!longTrailing) return null;
+              const range = document.createRange();
+              range.selectNodeContents(longTrailing);
+              const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+              return rects.length ? { left: round(Math.min(...rects.map((rect) => rect.left))), right: round(Math.max(...rects.map((rect) => rect.right))) } : null;
+            })();
+            const longRowBox = box(longRow);
+            const longLabelBox = box(longLabel);
             return {
+              longRow: longRow && longLabel && longRowBox && longLabelBox ? {
+                row: longRowBox, label: longLabelBox, trailing: box(longTrailing), trailingText,
+                text: longLabel.textContent ?? "", ariaLabel: longRow.getAttribute("aria-label"),
+                truncated: longLabel.scrollWidth > longLabel.clientWidth,
+              } : null,
               overview: row('[data-mobile2-project="__overview__"]'),
               legatus: row("[data-mobile2-legatus]"),
               newAgent: row("[data-mobile2-new-agent]"),
@@ -17111,6 +17132,7 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
                 gapBelow: line && after ? round(after.getBoundingClientRect().top - line.getBoundingClientRect().bottom) : null,
               },
               sheet: box(sheet),
+              sheetBody: box(body),
               sheetSideways: body ? round(body.scrollWidth - body.clientWidth) : null,
               longName: (body?.textContent ?? "").includes("shop-web-storefront"),
               sideways: document.documentElement.scrollWidth - innerWidth,
@@ -17128,7 +17150,8 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
             if (spread(rows.map((entry) => entry.box!.height)) > 0.5) fail(`the rows stand ${JSON.stringify(rows.map((entry) => entry.box!.height))} px tall`);
             if (spread(rows.map((entry) => entry.box!.left)) > 0.5) fail(`the rows start at ${JSON.stringify(rows.map((entry) => entry.box!.left))}`);
             if (spread(rows.map((entry) => entry.label!.textLeft)) > 0.5) fail(`the labels start at ${JSON.stringify(rows.map((entry) => entry.label!.textLeft))}`);
-            if (rows.some((entry) => !entry.icon) || spread(rows.map((entry) => entry.icon!.left)) > 0.5) fail(`the icons stand at ${JSON.stringify(rows.map((entry) => entry.icon?.left ?? null))}`);
+            const iconLefts = rows.flatMap((entry) => entry.icon ? [entry.icon.left] : []);
+            if (iconLefts.length !== rows.length || spread(iconLefts) > 0.5) fail(`the icons stand at ${JSON.stringify(rows.map((entry) => entry.icon?.left ?? null))}`);
             for (const entry of rows) if (entry.label!.cut > 0.5) fail(`«${entry.label!.text}» runs ${entry.label!.cut} px past its box`);
           }
           if (reading.legatus.label?.text !== translate(lang, "legatus.rail.row") || reading.newAgent.label?.text !== translate(lang, "legatus.rail.newAgent")) fail(`the labels read «${reading.legatus.label?.text}» and «${reading.newAgent.label?.text}»`);
@@ -17145,10 +17168,29 @@ describe("the sidebar group under Overview on the phone (docs/design/quick-agent
           const current = { overview: reading.overview.current, legatus: reading.legatus.current, newAgent: reading.newAgent.current };
           const expected = { overview: state === "overview" ? "true" : null, legatus: state === "legatus" ? "true" : null, newAgent: null };
           if (JSON.stringify(current) !== JSON.stringify(expected)) fail(`aria-current ${JSON.stringify(current)}, expected ${JSON.stringify(expected)}`);
-          if (!reading.longName) fail("the long project name is not in the sheet");
+          if (!reading.longName || !reading.longRow) fail("the long project name is not in the sheet");
+          else {
+            /* The label stays inside its row and ends before the trailing words, whose text stays whole on the screen;
+               the row's accessible name carries the whole project name whether or not the label gave way. */
+            const long = reading.longRow;
+            const fullName = "shop-web-storefront-checkout-and-fulfilment-service";
+            if (long.text !== fullName) fail(`the long row's label reads «${long.text}»`);
+            if (long.label.left < long.row.left - 0.5 || long.label.right > long.row.right + 0.5) fail(`the long label ${JSON.stringify(long.label)} leaves its row ${JSON.stringify(long.row)}`);
+            if (!long.trailing || !long.trailingText) fail("the long row has no trailing words");
+            else {
+              if (long.label.right > long.trailing.left + 0.5) fail(`the long label ends at ${long.label.right}, over the trailing words at ${long.trailing.left}`);
+              if (long.trailingText.right > long.row.right + 0.5 || long.trailingText.right > reading.viewport.width + 0.5) fail(`the trailing words run to ${long.trailingText.right} in a row ending at ${long.row.right}`);
+            }
+            if (!long.ariaLabel?.includes(fullName)) fail(`the long row is announced «${long.ariaLabel}»`);
+          }
           if (!reading.sheet || reading.sheet.left < -0.5 || reading.sheet.right > reading.viewport.width + 0.5 || reading.sheet.bottom > reading.viewport.height + 0.5) fail(`the sheet stands ${JSON.stringify(reading.sheet)} in ${JSON.stringify(reading.viewport)}`);
           if ((reading.sheetSideways ?? 0) > 0.5 || reading.sideways > 0) fail(`scrolls sideways: sheet ${reading.sheetSideways} px, page ${reading.sideways} px`);
           await page.screenshot({ path: path.join(out, `${base}.png`) });
+          /* Where the long name's row stands below the sheet's fold, a second frame shows it whole. */
+          if (reading.longRow && reading.sheetBody && reading.longRow.row.bottom > reading.sheetBody.bottom + 0.5) {
+            await page.locator('[data-mobile2-project="shop-web"]').scrollIntoViewIfNeeded();
+            await page.screenshot({ path: path.join(out, `${base}-long-name.png`) });
+          }
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
