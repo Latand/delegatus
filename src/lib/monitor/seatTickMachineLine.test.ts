@@ -48,11 +48,13 @@ test("a seat wake carries the machine line, and a pressure episode is one agenda
   let pressure = observeMemoryPressure(reading(29, 8.3e9), null, new Date(NOW).toISOString(), memoryThresholds({}));
   rig.deps.sources!.memoryPressure = () => pressure;
   rig.deps.sources!.tempSweep = () => sweep as never;
+  rig.deps.sources!.attemptTempSweep = () => ({ at: sweep.at, removed: 8, held: 5, deferred: 2 });
 
   expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("wake");
   const first = rig.sent.at(-1)!.text;
   expect(first).toContain("Machine memory: RAM 20.0 GiB of 64.0 GiB used; swap 29.0 GiB of 32.0 GiB (91%)");
   expect(first).toContain("removed 3 stray directories");
+  expect(first).toContain("Last stage scratch sweep at 2026-11-26T09:58:00.000Z: 8 removed, 5 held, 2 deferred.");
   expect(first).toContain("Memory pressure: RAM 20.0 GiB");
 
   // The next wake, same episode, still shows the line but not the item again.
