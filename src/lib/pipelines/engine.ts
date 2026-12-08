@@ -7358,7 +7358,7 @@ async function commitPassedStage(
     const clean = head.ok && /^[0-9a-f]{40}$/.test(head.sha)
       ? await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv())
       : null;
-    await parkStage(pushRefusal, clean?.code === 0 && !clean.stdout.trim() ? head.sha : null);
+    await parkStage(pushRefusal, head.ok && clean?.code === 0 && !clean.stdout.trim() ? head.sha : null);
     return;
   }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
