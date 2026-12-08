@@ -493,3 +493,14 @@ test("owner continuation retains negotiated formatting beside service-tool guida
   expect(refreshed.prompt).toContain("relay_answer");
   expect(refreshed.prompt).toContain("relay_service_tools");
 });
+
+test("a progress line is requested only where the runner shows it as a note", () => {
+  const notes = requestSchema.parse(sampleRequest);
+  const none = requestSchema.parse({ ...sampleRequest, answer: { ...sampleRequest.answer, progress: "none" } });
+  const round = { results: [], callsLeft: 8, final: false };
+  // Progress steps never show the agent's text, so a notes request asks for nothing more.
+  expect(answerPrompt(notes, "claude")).toBe(answerPrompt(none, "claude"));
+  expect(toolRoundPrompt(notes, 1, round, "codex")).toBe(toolRoundPrompt(none, 1, round, "codex"));
+  expect(answerPrompt(notes, "claude", { progressNote: true })).not.toBe(answerPrompt(notes, "claude"));
+  expect(toolRoundPrompt(notes, 1, { ...round, progressNote: true }, "codex")).not.toBe(toolRoundPrompt(notes, 1, round, "codex"));
+});

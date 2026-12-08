@@ -718,6 +718,31 @@ test("heartbeats continue through silence, newest progress is sent, completion f
   }
 });
 
+test.each(["repeated", "only"] as const)("the requested progress line never reaches the answer text (%s)", async kind => {
+  const completed: { outcome?: string; reason?: string; answer?: { text?: string } }[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) {
+      completed.push(body as typeof completed[number]);
+      return { body: { status: "accepted", duplicate: false } };
+    }
+    return { body: { status: "ok" } };
+  });
+  const note = "Writing a short reply.";
+  const text = kind === "repeated" ? `${note}\n\nHi there` : note;
+  const script = stub(`const a=process.argv.slice(2);await Bun.stdin.text();console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(note)}}}));await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:${JSON.stringify(text)},reply_to:'m1'}));`);
+  try {
+    const paired = relay(`${server.origin}/v1`);
+    const outcome = await runClaimedRequest(paired, { ...sampleRequest, request_id: `progress-note-${kind}` }, undefined, { command: script });
+    if (kind === "repeated") expect(outcome).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Hi there", reply_to: "m1" } });
+    else expect(outcome).toMatchObject({ outcome: "failed", reason: "invalid_answer" });
+    expect(completed).toHaveLength(1);
+    expect(JSON.stringify(completed[0])).not.toContain(note);
+    expect(readRunLedger().runs).toEqual([]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("a queued step crossing a grid point sends the overdue regular heartbeat immediately", async () => {
   const sends: { at: number; seq: number; label?: string }[] = [];
   let queuedAckAt = 0;

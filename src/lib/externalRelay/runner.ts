@@ -72,8 +72,8 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext } from "./prompt";
-import { progressForEvent } from "./progress";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
 import { readRelayStepObservation } from "./stepObservation";
 import { markRelayFailureNotice, noteRelayProgress, RELAY_FAILURE_NOTICE_OUTCOME, relayInflightRequests as inflight, relayUnrecordedAcceptances as unrecordedAcceptances } from "./activity";
@@ -1280,6 +1280,9 @@ export async function runClaimedRequest(
       if (executionExpired && Date.now() >= executionDeadline) return await finishOwnerTimeout(started);
       if (!ownerExecution && Date.now() >= deadline.at) return await finish(declined(leaseId, "busy"));
       let providerOpened = false;
+      // The run's first streamed message, which the prompt asked for as a
+      // progress note; it is narration and never part of the answer text.
+      let progressNoteText = null as string | null;
       runFinished = false;
       let previousImages = new Set<string>();
       if (caps?.generate && conversation?.sessionId) {
@@ -1357,10 +1360,16 @@ export async function runClaimedRequest(
         }
       }
       const final = rounds === RELAY_TOOL_ROUNDS || !!loop && loop.callsLeft() === 0;
+      // A progress line is requested only where the runner shows it and can
+      // strip it: a local run in notes mode without progress steps. Progress
+      // steps never show the agent's text, and a Codex Cloud round has no note
+      // channel (cloud.ts skips commentary), so neither gets the request.
+      const progressNote = !steps && request.answer.progress === "notes" && !(usingCloud && !cloudFailed && !prototype);
+      const ownerSeatRouting: AnswerPromptOptions["ownerSeatRouting"] = guestOwner && !owner
+        ? ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" : undefined;
       try {
-        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead }, target.engine)
-          : answerPrompt(request, target.engine, guestOwner && !owner
-            ? { ownerSeatRouting: ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" } : undefined);
+        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead, progressNote }, target.engine)
+          : answerPrompt(request, target.engine, { progressNote, ownerSeatRouting });
         const frame = roundPrompt.slice(roundPrompt.lastIndexOf("[Answer with one JSON object"));
         const ownerTarget = target;
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
@@ -1482,6 +1491,7 @@ export async function runClaimedRequest(
             ...(caps?.generate ? { imageGeneration: { readableRoot: conversation?.cwd ?? path.join(loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir, "cwd"), ...(inbound?.files.length ? { readableMediaRoot: path.dirname(inbound.files[0]!.path) } : {}) } } : {}),
             runtime,
             onEvent: (event) => {
+              if (event.type === "note" && progressNote && progressNoteText === null) progressNoteText = event.text;
               if (event.type === "provider_open" && !event.open.search) providerOpened = true;
               if (event.type === "note" && providerOpened && !owner) return;
               if (steps) return;
@@ -1615,6 +1625,10 @@ export async function runClaimedRequest(
       }
       if (ownerParts) { stagedAttachments = ownerParts.parts().attachments; answerDrops.push(...ownerParts.drops); }
       if (!usingCloud || cloudFailed || result.status !== "done") await ownerTools?.close(result.status);
+      // The requested progress line is narration: an answer that repeats it
+      // keeps only the reply, and one that held nothing else has no text.
+      if (!owner && result.status === "done" && progressNoteText !== null)
+        result = { ...result, answer: withoutProgressNote(result.answer, progressNoteText) };
       if (!owner && result.status === "done") {
         const refusal = await checkProviderOpens(result.providerOpens ?? [], rounds, {
           reader: runtime?.pageReader, signal: AbortSignal.any([callAbort.signal, AbortSignal.timeout(Math.max(1, Math.min(20_000, deadline.at - Date.now())))]) });
