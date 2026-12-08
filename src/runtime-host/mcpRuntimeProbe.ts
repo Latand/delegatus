@@ -155,20 +155,20 @@ async function probeRequest<T>(
   timeout: number,
   deadline: number,
   request: (options: RequestOptions) => Promise<T>,
+  abort = Number.isFinite(deadline) ? new AbortController() : undefined,
 ): Promise<T> {
   const startedAt = performance.now();
   const remaining = Math.ceil(deadline - startedAt);
   if (startedAt >= deadline) throw probeTimeout(name, startedAt);
-  const abort = Number.isFinite(remaining) ? new AbortController() : undefined;
-  // The SDK starts its initialization timer after starting the transport.
-  // The absolute readiness deadline includes that startup time.
   const timer = abort && setTimeout(() => abort.abort(), remaining);
   try {
     const result = await request({ timeout: Math.min(timeout, remaining), signal: abort?.signal });
     if (performance.now() >= deadline) throw probeTimeout(name, startedAt);
     return result;
   } catch (error) {
-    if (requestTimedOut(error) || abort?.signal.aborted) throw probeTimeout(name, startedAt);
+    if (requestTimedOut(error) || abort?.signal.aborted || performance.now() >= deadline) {
+      throw probeTimeout(name, startedAt);
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -204,12 +204,15 @@ export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<
   if (options.healthProbeCapability) {
     environment[MCP_HEALTH_PROBE_CAPABILITY_ENV] = options.healthProbeCapability;
   }
+  const initializeAbort = options.candidateReadiness ? new AbortController() : undefined;
   const transport = new McpProbeStdioTransport({
     command: options.command,
     args: options.args,
     cwd: options.cwd,
     env: environment,
-    ...(options.healthProbeAdmissions ? { healthAdmissions: options.healthProbeAdmissions } : {}),
+    healthAdmissions: options.healthProbeAdmissions,
+    // The SDK applies its signal to initialize after the transport has started.
+    startup: initializeAbort ? { signal: initializeAbort.signal, deadline: probeDeadline } : undefined,
   });
   const client = new Client({ name: "viewer-deployment-mcp-probe", version: "1.0.0" });
   let processReady = false;
@@ -218,7 +221,7 @@ export async function probeMcpRuntime(options: McpRuntimeProbeOptions): Promise<
   let boardSnapshot = false;
   let evidence: ViewerMcpRuntimeHealthEvidence;
   try {
-    await probeRequest("initialize", timeout, probeDeadline, (request) => client.connect(transport, request));
+    await probeRequest("initialize", timeout, probeDeadline, (request) => client.connect(transport, request), initializeAbort);
     processReady = true;
     if (transport.pid !== null) options.onProcessReady?.(transport.pid);
     const listed = await probeRequest("tools/list", timeout, probeDeadline, (request) => client.listTools(undefined, request));

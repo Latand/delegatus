@@ -315,7 +315,8 @@ constant changes to what the run shows; nothing else does.
 | Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback, as today, with "live-work handoff incomplete: adopted `<a>` of `<t>` live hosts" |
 
 The candidate MCP probe shares a 60-second readiness deadline from launch
-through `board_snapshot`. Initialization, tool discovery and
+through `board_snapshot`. The deadline also bounds the admission channel
+setup and the wait for the child to spawn. Initialization, tool discovery and
 `deployment_status` each retain a 15-second request cap within that deadline.
 The board read and any catalog warmup retries spend the remaining time. An
 MCP timeout reports the request and its elapsed wait.
