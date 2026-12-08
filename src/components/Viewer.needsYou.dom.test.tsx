@@ -41,6 +41,10 @@ setKanbanCardsOpenByDefault(true);
  * («Готово») and a seated project's worker questions count nowhere, a
  * seatless project's worker question still counts, and the done feed still
  * sounds a failed deploy.
+ *
+ * Since 2026-12-04 (operator) «Needs you» holds forms only, and a parked lane
+ * marks nothing anywhere: not the header, not its card or column, not N or F.
+ * Its stop goes to its project's seat.
  */
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -334,8 +338,6 @@ async function press(key: string): Promise<void> {
     (dom.document.body as unknown as HTMLElement).dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true }) as unknown as Event);
   });
 }
-/** Whether the board's convergence has seeded `path` as a root. */
-const seeded = (path: string) => boardWrites.some((mutation) => mutation.kind === "reconcile-roots" && mutation.roots.includes(path));
 /** The funnel beside the island's chip: the Overview's, since a project's bar holds it in its filter menu. */
 const filterControl = (host: HTMLElement) => host.querySelector("[data-attention-filter]");
 /** The rail's needs-you count for a project, 0 when its row shows none. */
@@ -359,14 +361,15 @@ const focused = (host: HTMLElement, id: string) => {
   return target !== null && (dom.document.activeElement as unknown) === target;
 };
 
-test("desktop: a lane parked on a decision is no form: the island, the tab title, the rail and the column count and list nothing, and its card still marks it", async () => {
+test("desktop: a lane parked on a decision is no form: the island, the tab title, the rail, the column and its card count and list nothing", async () => {
   const host = await mountOn(LEDGER);
 
   expect(islandCount(host)).toBe(0);
   expect(dom.document.title).toBe(PRODUCT_NAME);
-  /* The board marks the lane, its card and its column, as before. */
-  expect(card(host, LEDGER_CARD)?.getAttribute("data-attention")).toBe("needs");
-  expect(host.querySelector('.column[data-status="assigned"] .needs.num')?.getAttribute("data-count")).toBe("1");
+  /* The stop is its seat's: the card says it in grey and the column draws no ⚠. */
+  expect(card(host, LEDGER_CARD)).not.toBeNull();
+  expect(card(host, LEDGER_CARD)!.hasAttribute("data-attention")).toBe(false);
+  expect(host.querySelector('.column[data-status="assigned"] .needs.num')).toBeNull();
   expect(railNeeds(host, LEDGER)).toBe(0);
 
   /* The muted press still opens the Legatus column, which lists forms only. */
@@ -416,24 +419,12 @@ test("desktop: the N key on another project's board stays on that board", async 
   expect(host.querySelector("[data-kanban-board]")).not.toBeNull();
 });
 
-test("desktop: the N key walks the same list and reaches the lane", async () => {
-  const host = await mountOn(LEDGER);
-
-  await press("n");
-  await until(() => focused(host, LEDGER_CARD));
-});
-
-test("desktop: after a jump to the lane the board still seeds a conversation the next scan brings", async () => {
+test("desktop: the N key reaches no parked lane: nothing on the board waits on the operator", async () => {
   const host = await mountOn(LEDGER);
   await press("n");
-  await until(() => focused(host, LEDGER_CARD));
-
-  /* The lane's focus request stays behind once its card is revealed; it must
-     not hold the board's membership in place. */
-  const fresh = "/sessions/ledger-fresh.jsonl";
-  laterFiles = [conversation(fresh, LEDGER, "Fresh look at the ledger totals")];
-  await rescan();
-  await until(() => seeded(fresh));
+  await act(async () => { await Bun.sleep(60); });
+  expect(focused(host, LEDGER_CARD)).toBe(false);
+  expect(dom.localStorage.getItem("llvProject")).toBe(LEDGER);
 });
 
 /** The funnel's own state, as the board reads it: one attribute on <main>. */
@@ -445,46 +436,19 @@ async function needsRow(host: HTMLElement): Promise<HTMLButtonElement> {
   return host.querySelector("[data-bar-filter-needs]") as HTMLButtonElement;
 }
 
-test("desktop: with only a lane waiting the bar's filter offers «Needs you», F presses it, and the lane's card stays lit while the quiet one is not", async () => {
+test("desktop: with only a lane parked the bar's «Needs you» row is inert and F sets nothing", async () => {
   const host = await mountOn(LEDGER);
   expect(islandCount(host)).toBe(0);
-  /* On a project the chip stands alone in the row: the funnel is the first row of the filter. */
   expect(filterControl(host)).toBeNull();
-  expect(host.querySelector("header.bar [data-attention-count]")).not.toBeNull();
   const funnel = await needsRow(host);
-  expect(funnel.disabled).toBe(false);
-  expect(funnel.getAttribute("aria-checked")).toBe("false");
-  expect(funnel.getAttribute("aria-keyshortcuts")).toBe("F");
-  expect(filterOn(host)).toBe(false);
-
+  expect(funnel.disabled).toBe(true);
   await press("f");
-  expect((await needsRow(host)).getAttribute("aria-checked")).toBe("true");
-  expect(filterOn(host)).toBe(true);
-  /* The attribute the stylesheet keys on: the lane's card carries it, the
-     quiet card on the same board does not. */
-  expect(card(host, LEDGER_CARD)?.getAttribute("data-attention")).toBe("needs");
-  expect(card(host, QUIET_CARD)).not.toBeNull();
-  expect(card(host, QUIET_CARD)!.hasAttribute("data-attention")).toBe(false);
-  /* The filter's icon says the board is narrowed, in its mark and in its name. */
-  const toggle = host.querySelector("header.bar [data-bar-filter-toggle]")!;
-  expect(toggle.querySelector("[data-bar-filter-dot]")).not.toBeNull();
-  expect(toggle.getAttribute("aria-label")).toBe(en("dash.filterOn"));
-
-  await press("f");
-  expect((await needsRow(host)).getAttribute("aria-checked")).toBe("false");
   expect(filterOn(host)).toBe(false);
-  expect(toggle.querySelector("[data-bar-filter-dot]")).toBeNull();
-  expect(toggle.getAttribute("aria-label")).toBe(en("dash.filter"));
-
-  /* The row is a button too. */
-  await click(await needsRow(host));
-  expect(filterOn(host)).toBe(true);
+  expect(card(host, LEDGER_CARD)!.hasAttribute("data-attention")).toBe(false);
 });
 
 test("desktop: a question in the operator's own session lights its own card under the filter and stays off «Needs you»", async () => {
   const host = await mountOn(LEDGER);
-  await press("f");
-  expect(filterOn(host)).toBe(true);
   const asking = "/sessions/ledger-asking.jsonl";
   laterFiles = [conversation(asking, LEDGER, "Planner of the ledger cutover", {
     activity: "idle", proc: null, lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 },
@@ -496,9 +460,11 @@ test("desktop: a question in the operator's own session lights its own card unde
   /* The operator is already in that conversation: its card says so, and the
      button counts forms only, neither it nor the lane (operator, 2026-12-04). */
   expect(islandCount(host)).toBe(0);
-  /* The state survives the re-render the scan caused. */
+  /* The question lights its card, so the filter is offered; the lane's card stays dim. */
+  await press("f");
   expect(filterOn(host)).toBe(true);
   expect((await needsRow(host)).getAttribute("aria-checked")).toBe("true");
+  expect(card(host, LEDGER_CARD)!.hasAttribute("data-attention")).toBe(false);
 });
 
 test("desktop: on a board where nothing waits the «Needs you» row is inert and F sets nothing, though another project's lane waits", async () => {
@@ -512,45 +478,18 @@ test("desktop: on a board where nothing waits the «Needs you» row is inert and
   expect(filterOn(host)).toBe(false);
 });
 
-test("desktop: the Overview offers the filter for any project's lane", async () => {
+test("desktop: the Overview offers no filter for a parked lane", async () => {
   dom.localStorage.setItem("llvProject", "__overview__");
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   mounted = root;
   await act(async () => { root.render(<Viewer />); });
-  await until(() => filterControl(host as unknown as HTMLElement) !== null);
+  await until(() => Boolean(host.querySelector("[data-rail-overview][aria-current='page']")));
+  await act(async () => { await Bun.sleep(100); });
   await press("f");
-  expect(filterOn(host as unknown as HTMLElement)).toBe(true);
-});
-
-/* Dismiss is a row of the card's ⋯ (docs/design/calm-task-cards-build.md §2.2). */
-async function dismissOnCard(host: HTMLElement): Promise<void> {
-  await click(host.querySelector(`[data-menu="${LEDGER_CARD}"]`));
-  await click(dom.document.querySelector('.menu [data-cm-item="dismissFlag"]') as unknown as HTMLElement | null);
-}
-
-test("desktop: once the last waiting item is dismissed the filter turns itself off", async () => {
-  const host = await mountOn(LEDGER);
-  await press("f");
-  expect(filterOn(host)).toBe(true);
-
-  await dismissOnCard(host);
-  await until(() => !card(host, LEDGER_CARD)?.hasAttribute("data-attention"));
-  expect((await needsRow(host)).disabled).toBe(true);
-  expect(filterOn(host)).toBe(false);
-});
-
-test("desktop: a lane dismissed on its card leaves the board's mark, and the island, which never counted it, stays at 0", async () => {
-  const host = await mountOn(LEDGER);
-  expect(islandCount(host)).toBe(0);
-
-  await dismissOnCard(host);
-  await until(() => !card(host, LEDGER_CARD)?.hasAttribute("data-attention"));
-  expect(islandCount(host)).toBe(0);
-  expect(posted).toHaveLength(1);
-  expect(dom.document.title).toBe(PRODUCT_NAME);
-  expect(railNeeds(host, LEDGER)).toBe(0);
+  expect(filterControl(host as unknown as HTMLElement)).toBeNull();
+  expect(filterOn(host as unknown as HTMLElement)).toBe(false);
 });
 
 test("desktop: a lane already dismissed for this decision counts 0", async () => {
@@ -578,7 +517,7 @@ test("phone: a stopped lane draws no ⚠, before and after it is dismissed", asy
   expect(phoneBadge(again)).toBe(0);
 });
 
-test("phone: with a form waiting, the ⚠ sheet's funnel dims the cards that do not wait, and the lane's shell stays lit", async () => {
+test("phone: with a form waiting, the ⚠ sheet's funnel dims the cards that do not wait, the parked lane's among them", async () => {
   phone = true;
   /* Another project's seat asks one form, so the ⚠ stands; the lane is on this board. */
   seatDecisions = [{ id: "prototype:pr_atlas_one", project: ATLAS, taskId: null, reviewId: "pr_atlas_one", title: "Atlas question", createdAt: iso(1_700),
@@ -603,11 +542,11 @@ test("phone: with a form waiting, the ⚠ sheet's funnel dims the cards that do 
   /* The sheet stays open: the pressed funnel is what shows it took. */
   expect(dom.document.querySelector("[data-mobile2-sheet='attention']")).not.toBeNull();
 
+  /* The form is another project's; the parked lane is its seat's, so no card here stays lit. */
   const lit = shells().filter((shell) => shell.getAttribute("data-attention") === "needs");
   const quiet = shells().filter((shell) => !shell.hasAttribute("data-attention"));
-  expect(lit).toHaveLength(1);
-  expect(lit[0]!.textContent).toContain("Reconcile the ledger export");
-  expect(quiet.length).toBeGreaterThanOrEqual(1);
+  expect(lit).toHaveLength(0);
+  expect(quiet.some((shell) => (shell.textContent ?? "").includes("Reconcile the ledger export"))).toBe(true);
   expect(quiet.some((shell) => (shell.textContent ?? "").includes("Tidy the ledger glossary"))).toBe(true);
 
   await click(pressed);
@@ -716,8 +655,8 @@ test("desktop: nine forms beside a stopped lane read 9 on the header, the tab ti
     const host = await mountOn(LEDGER);
     await until(() => islandCount(host) === 9);
     expect(dom.document.title).toBe(`(9) ${PRODUCT_NAME}`);
-    /* The lane still marks its card on the board. */
-    expect(card(host, LEDGER_CARD)?.getAttribute("data-attention")).toBe("needs");
+    /* The lane marks nothing: its card stands in grey. */
+    expect(card(host, LEDGER_CARD)!.hasAttribute("data-attention")).toBe(false);
     await openNeedsYou(host);
     expect([tabCount(host), railLegatus(host), railNeeds(host, LEDGER)]).toEqual([9, 9, 4]);
     await until(() => host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list") === "9");

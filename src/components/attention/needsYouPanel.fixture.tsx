@@ -23,7 +23,7 @@
  *   &chat=long            Legatus's chat holds twenty earlier exchanges before
  *                         its last ones, more than its seat shows at once
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
- *   &stopped=long         the parked lanes have stood for days, so a row's
+ *   &stopped=long         the parked lanes have stood for days, so a card's
  *                         stopped age reads in days
  *   &alarm=               a blocked seat recovery on the delegatus seat and on Legatus's:
  *                         `unfinished` (the previous session did not end), `failed`
@@ -57,6 +57,8 @@
  *                         its card stays hidden across a reload, as the server keeps it
  *   &asks=none            with `scenario=stops`: no form and no request, five
  *                         stopped lanes alone, which no counter reads
+ *   &asks=one             with `scenario=stops`: one form beside five stopped
+ *                         lanes and no request; answering it takes it away
  */
 import { createRoot } from "react-dom/client";
 
@@ -659,7 +661,9 @@ if (params.get("scenario") === "hidden-lane") {
 
 /* ── ?scenario=stops: «Needs you» holds forms only, beside stopped lanes (docs/design/needs-attention.md) ── */
 const STOPS = params.get("scenario") === "stops";
-const STOPS_ASKS = params.get("asks") !== "none";
+/* `asks=none` keeps the five stops alone; `asks=one` adds the one form; otherwise the sixth stop, the form and two requests. */
+const STOPS_ASKS = params.get("asks") !== "none" && params.get("asks") !== "one";
+const STOPS_FORM = params.get("asks") !== "none";
 const DISSERTATION = "dissertation";
 const secretRequests: SecretRequestView[] = [];
 const STOPS_KEY = "llv:fixture-stops-dismissed";
@@ -705,7 +709,7 @@ if (STOPS) {
     secret("1", S, "PAYMENTS_WEBHOOK_SECRET", "/repo/shop-web/.env.local", 15 * MIN, say("Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині", "The payment service key, to check refunds on the test shop")),
     secret("2", B, "BOT_TOKEN", "/repo/tg-bot/.env", 55 * MIN, say("Токен тестового бота", "The test bot token")),
   );
-  if (STOPS_ASKS) seatDecisions.push({ id: "prototype:pr_stops_form", project: S, taskId: null, reviewId: "pr_stops_form", createdAt: iso(12 * MIN), asks: "questions",
+  if (STOPS_FORM) seatDecisions.push({ id: "prototype:pr_stops_form", project: S, taskId: null, reviewId: "pr_stops_form", createdAt: iso(12 * MIN), asks: "questions",
     title: say("Яким провайдером розстрочки користуватися?", "Which instalment provider should we use?"), source: { conversationId: null }, target: { kind: "seat-decision", project: S, reviewId: "pr_stops_form" } });
 }
 
@@ -930,6 +934,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
+  /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */
+  if (STOPS && url.pathname === "/api/projects/decisions" && method === "POST") {
+    const body = JSON.parse(String(init?.body)) as { project: string; reviewId: string };
+    const at = seatDecisions.findIndex((notice) => notice.reviewId === body.reviewId);
+    if (at >= 0) seatDecisions.splice(at, 1);
+    return json({ project: body.project, decisions: legatusDecisions(body.project), secretRequests });
+  }
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
     return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")), ...(STOPS ? { secretRequests } : {}) });

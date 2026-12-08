@@ -944,3 +944,18 @@ test("the cross-project list reads every project's forms, names each one's autho
   expect(posts[1]).toMatchObject({ project: "project-b", reviewId: otherSeat.id });
   expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("2");
 });
+
+test("a task round named after its task names only its project above its title, so the title says the name once", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const named = { ...taskDecision(), title: "Self-update  window" };
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "*", decisions: [named] }))) as unknown as typeof fetch;
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: () => "Alpha" }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  const origin = host.querySelector(`[data-decision-row="${TASK}"] [data-decision-origin], [data-decision-review="${TASK}"] [data-decision-origin]`)!;
+  expect(origin.textContent).toBe("Alpha");
+});

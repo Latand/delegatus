@@ -23621,10 +23621,13 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
   /* «Needs you» holds forms only (docs/design/needs-attention.md; operator, 2026-12-04). `?legatus=empty&scenario=stops`
      puts six stopped lanes, two secret requests and one form on the installation: the column lists the form and the two
      requests, each request in two lines that open into its entry form, and the island, the tab, the rail and the phone's
-     ⚠ all say 3. `&asks=none` leaves five stopped lanes and nothing to answer: every counter says nothing, the desktop's
-     «Needs you» stays muted and opens an empty column, and the phone draws no ⚠. No card in the column hides. */
+     ⚠ all say 3. `&asks=one` leaves one form beside five stopped lanes: every counter says 1, and answering the form
+     takes them all to 0. `&asks=none` leaves five stopped lanes and nothing to answer: every counter says nothing, the
+     desktop's «Needs you» stays muted and opens an empty column, and the phone draws no ⚠. No card in the column hides,
+     and in every scene the project's board marks no stopped lane as waiting on the operator: no ⚠ on a column, no
+     amber card, no «Answer», no need badge; the stop is told in grey. */
   const STOPS_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "needs-you-cards");
-  browserTest("needs-you forms only: three forms beside six stopped lanes, and nothing beside five", async () => {
+  browserTest("needs-you forms only: three forms beside six stopped lanes, one form answered beside five, and nothing beside five", async () => {
     const work = path.resolve(".artifacts/needs-you-cards-bundle");
     fs.mkdirSync(work, { recursive: true });
     fs.mkdirSync(STOPS_OUT, { recursive: true });
@@ -23634,11 +23637,11 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     const failures: string[] = [];
     const LANE_TITLES = ["Payment reminders in the bot", "Нагадування в боті про оплату", "Catalogue search with filters", "Пошук по каталогу з фільтрами"];
     try {
-      for (const scene of ["forms", "none"] as const) for (const width of [1440, 1000, 440, 390] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+      for (const scene of ["forms", "one", "none"] as const) for (const width of [1440, 1000, 440, 390] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const phone = width < 600;
         const height = phone ? 844 : 900;
         const name = `${scene}-${width}-${lang}-${theme}`;
-        const url = `${server.base}?lang=${lang}&legatus=empty&scenario=stops${scene === "none" ? "&asks=none" : ""}`;
+        const url = `${server.base}?lang=${lang}&legatus=empty&scenario=stops${scene === "forms" ? "" : `&asks=${scene}`}`;
         const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", phone);
         const fail = (what: string) => failures.push(`${name}: ${what}`);
         const scope = phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]";
@@ -23694,9 +23697,71 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             }) : [],
           };
         }, { scope, phone, titles: LANE_TITLES });
+        /* The project's board under the bar: a stopped lane's card waits in grey and asks nothing of the operator. */
+        const held = translate(lang, "cardState.waiting.stop", { why: "" }).trim();
+        const readBoard = () => page.evaluate(({ phone, owes, held }) => {
+          const board = document.querySelector<HTMLElement>(phone ? "[data-phone-kanban]" : "[data-kanban-board]");
+          const all = (selector: string) => (board ? board.querySelectorAll<HTMLElement>(selector).length : 0);
+          const text = board?.innerText ?? "";
+          return {
+            drawn: Boolean(board),
+            lit: all(phone ? '[data-phone-card][data-needs="1"], [data-phone-card-shell][data-attention="needs"]' : '.card[data-attention="needs"]'),
+            columnNeeds: all(phone ? "[data-phone-tab-needs]" : ".column .needs.num"),
+            answers: all("[data-card-answer], [data-phone-card-answer]"),
+            badges: all("[data-phone-card-badge]"),
+            owes: owes.filter((word) => text.includes(word)),
+            held: board ? [...board.querySelectorAll<HTMLElement>('[data-card-state="waiting"]')].filter((node) => (node.textContent ?? "").startsWith(held)).length : 0,
+          };
+        }, { phone, owes: [translate(lang, "cardState.you.plain")], held });
         try {
           await settle();
-          if (scene === "forms") {
+          const board = await readBoard();
+          readings[`${name}-board`] = board;
+          if (!board.drawn) fail("the project's board is not drawn");
+          else {
+            if (board.lit || board.columnNeeds || board.answers || board.badges || board.owes.length) fail(`a stopped lane waits on the operator on the board ${JSON.stringify(board)}`);
+            if (board.held < 1) fail(`no card tells its lane's stop in grey ${JSON.stringify(board)}`);
+          }
+          await shot("0-board");
+          if (scene === "one") {
+            const before = await read();
+            readings[`${name}-closed`] = before;
+            if (before.island !== 1 || (before.rail ?? 1) !== 1) fail(`the counters read ${JSON.stringify([before.island, before.rail])} with one form`);
+            if (!before.title.startsWith("(1) ")) fail(`the tab title reads ${before.title}`);
+            if (phone && !before.phoneEntry) fail("the phone draws no ⚠ with one form");
+            if (!phone && before.islandMuted !== false) fail("the desktop's «Needs you» is muted with one form");
+            await shot("1-closed");
+            await openList();
+            const listed = await read();
+            readings[`${name}-list`] = listed;
+            if (listed.tab !== 1 || listed.listed !== 1) fail(`the list reads ${JSON.stringify([listed.tab, listed.listed])}, wanted 1`);
+            if (listed.cards.length || listed.questions !== 1) fail(`the list holds ${listed.cards.length} requests and ${listed.questions} forms, wanted the one form`);
+            if (listed.hides || listed.laneWords.length) fail(`a stopped lane or a hide control stands in the list ${JSON.stringify([listed.hides, listed.laneWords])}`);
+            await shot("2-list");
+            /* Answering the one form takes it away, and every counter with it. */
+            await page.locator(`${scope} [data-decision-row="pr_stops_form"]`).first().click();
+            const form = page.locator(`${scope} [data-decision-card="open"][data-decision-review="pr_stops_form"]`);
+            await form.waitFor({ timeout: 10_000 });
+            await form.locator('[data-prototype-option="choice:1"]').click();
+            await form.locator("[data-decision-send]").scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            await shot("3-form-open");
+            await form.locator("[data-decision-send]").click();
+            const cleared = await page.waitForFunction((phone) => (phone
+              ? !document.querySelector("[data-mobile2-attention-count]")
+              : Boolean(document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero"))), phone, { timeout: 30_000 }).then(() => true, () => false);
+            if (!cleared) fail("answering the one form left a counter standing");
+            if (phone && await page.locator('[data-mobile2-sheet="attention"] [data-mobile2-close]').count()) await page.locator('[data-mobile2-sheet="attention"] [data-mobile2-close]').first().click().catch(() => {});
+            await page.waitForTimeout(400);
+            const after = await read();
+            readings[`${name}-answered`] = after;
+            if (after.island !== 0 || (after.rail ?? 0) !== 0) fail(`after the answer the counters read ${JSON.stringify([after.island, after.rail])}`);
+            if (/^\(\d+\) /.test(after.title)) fail(`after the answer the tab title reads ${after.title}`);
+            if (phone && after.phoneEntry) fail("after the answer the phone still draws a ⚠");
+            if (!phone && after.islandMuted !== true) fail("after the answer the desktop's «Needs you» is not muted");
+            if (after.listed !== null && after.listed > 0) fail(`after the answer the list still holds ${after.listed}`);
+            await shot("4-answered");
+          } else if (scene === "forms") {
             await openList();
             const first = await read();
             readings[`${name}-list`] = first;
@@ -23725,6 +23790,11 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             await entry.scrollIntoViewIfNeeded();
             await page.waitForTimeout(200);
             if (!(await entry.locator('input[type="password"]').isVisible())) fail("the opened request shows no entry field");
+            /* Its explanation wraps whole over the field: no ellipsis, nothing past its box. */
+            const reason = await entry.locator("[data-secret-reason]").evaluate((node) => ({
+              text: node.textContent ?? "", cut: getComputedStyle(node).textOverflow === "ellipsis" || node.scrollWidth > node.clientWidth + 0.5 }));
+            readings[`${name}-secret-reason`] = reason;
+            if (reason.cut || !reason.text) fail(`the opened request's explanation is cut: «${reason.text}»`);
             await shot("3-secret-open");
             /* A reload asks for the same scene and reads the same three. */
             await page.goto("about:blank");
@@ -28917,7 +28987,7 @@ describe("«Готово» above the report log", () => {
  * slice 1), over the needs-you fixture's `scenario=forms`: the real Viewer
  * with 631 unaccepted finished items, seats that answer their workers' and
  * lanes' waits, and N waiting forms. Normal is the operator's 9, empty is 0,
- * busy is 27. Every state at every desktop width the slice names and one
+ * two is 2, busy is 27. Every state at every desktop width the slice names and one
  * between each pair, in uk and en, light and dark: the header button at N and
  * at zero (muted, no number), the panel with form rows only and no «Готово»,
  * and the seat's decisions tab, strip and folded-seat chip equal to the
@@ -28930,7 +29000,7 @@ describe("«Needs you» counts the forms that wait", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.join(out, "bundle-root"), "src/components/attention/needsYouPanel.fixture.tsx");
     const browser = await chromium.launch(LAUNCH);
-    const STATES = [["normal", 9], ["empty", 0], ["busy", 27]] as const;
+    const STATES = [["normal", 9], ["empty", 0], ["two", 2], ["busy", 27]] as const;
     const WIDTHS = [1440, 1220, 1000, 884, 768, 664] as const;
     const readings: Record<string, unknown>[] = [];
     const failures: string[] = [];
@@ -39703,53 +39773,6 @@ describe("idle seat interval eligibility", () => {
   }, 120_000);
 });
 
-
-describe("stopped lanes show their age in «Needs you»", () => {
-  browserTest("the Legatus column and the phone's sheet say how long each parked lane has stood, in both languages and themes", async () => {
-    const out = path.join(os.tmpdir(), `llv-stopped-needs-you-${process.pid}`); fs.mkdirSync(out, { recursive: true });
-    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "needs-you"); fs.mkdirSync(evidence, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/attention/needsYouPanel.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const readings: unknown[] = [];
-    const failures: string[] = [];
-    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
-    try {
-      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1024, 1440]) {
-        const phone = width === 390;
-        const tag = `${width}-${lang}-${theme}`;
-        /* The two parked lanes stand in two projects; «Needs you» lists every project's waits in one list. */
-        const url = `${server.base}?lang=${lang}&stopped=long${phone ? "&overview=1" : ""}`;
-        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
-        try {
-          await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-          const toast = page.locator("[data-attention-toast-dismiss]");
-          if (phone) { await page.locator('[data-mobile2-open="attention"]').first().click(); await page.locator('[data-mobile2-sheet="attention"]').waitFor(); }
-          else { await page.locator("[data-attention-count]").click(); await page.locator("[data-legatus-column]").waitFor(); }
-          const laneAges = page.locator(`${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-legatus-wait="pipeline"] [data-attention-age]`);
-          await laneAges.first().waitFor();
-          while (await toast.count()) await toast.first().click();
-          await page.waitForTimeout(250);
-          const ages = await laneAges.evaluateAll(nodes => nodes.map(node => {
-            const box = node.getBoundingClientRect();
-            const clipped = node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline";
-            return { words: node.textContent ?? "", left: box.left, right: box.right, clipped };
-          }));
-          /* The fixture's oldest lane has stood 22 days; another three days. */
-          const expected = lang === "uk" ? ["стоїть 22 д", "стоїть 3 д"] : ["stopped 22d", "stopped 3d"];
-          for (const words of expected) check(ages.some(age => age.words.includes(words)), `${tag}: no lane row reads «${words}»: ${ages.map(age => age.words).join(" | ")}`);
-          for (const age of ages) check(!age.clipped && age.left >= -1 && age.right <= width + 1, `${tag}: «${age.words}» is cut (${Math.round(age.left)}–${Math.round(age.right)} of ${width})`);
-          await page.screenshot({ path: path.join(evidence, `${tag}.png`) });
-          const oldest = laneAges.filter({ hasText: expected[0]! }).first();
-          if (await oldest.count()) { await oldest.evaluate(node => node.scrollIntoView({ block: "center" })); await page.waitForTimeout(150); await page.screenshot({ path: path.join(evidence, `${tag}-oldest.png`) }); }
-          check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
-          readings.push({ name: tag, width, lang, theme, ages });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
 
 describe("operator-selected needs-you rules", () => {
   browserTest("completed reports and reversible prototype hiding at 1440 and 390", async () => {

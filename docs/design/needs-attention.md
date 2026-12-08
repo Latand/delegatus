@@ -40,9 +40,13 @@ Everything below was read on `main` at the merge of #2107.
 > that stopped wakes its project's seat when it parks, a lane the operator
 > created by hand included (`laneRoute` in `src/lib/attention/routing.ts`); a
 > worker's question goes to its seat; a failed launch, an operator's undelivered
-> message and the update decision stay on their own card or dialog. The stop
-> cards, their hide button and the «Asks you» classifier described below are
-> gone; the sections that describe them record the design as it was built.
+> message and the update decision stay on their own card or dialog. On the
+> board a stopped lane's card says its stop in grey («Lane on hold: …»,
+> `laneState` in `src/components/kanban/cardState.ts`) and asks nothing: its
+> column draws no ⚠, the card offers no «Answer» and no need badge, and the N
+> key and the F filter pass it by; its lane actions stay in the card's ⋯. The
+> stop cards, their hide button and the «Asks you» classifier described below
+> are gone; the sections that describe them record the design as it was built.
 
 ## 1. How "needs you" is decided today
 

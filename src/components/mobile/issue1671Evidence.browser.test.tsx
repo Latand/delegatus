@@ -9117,7 +9117,7 @@ describe("attention cues stay off the main thread beside the composer", () => {
  * slice 1) on the phone, over the needs-you fixture's `scenario=forms` on the
  * Overview, where the ⚠ badge counts every project: 631 unaccepted finished
  * items, seats that answer their workers' and lanes' waits, and N forms.
- * Normal is 9, empty is 0 (the badge is not drawn), busy is 27. At 560, 390
+ * Normal is 9, empty is 0 (the badge is not drawn), two is 2, busy is 27. At 560, 390
  * and one width between, in uk and en, light and dark: the badge, its name,
  * and the sheet with form rows only, no «Dismiss» and no «Готово», scrolled to
  * its last row; then the project board, whose ⚠ badge and seat card chip,
@@ -9130,7 +9130,7 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.join(out, "bundle-root"), "src/components/attention/needsYouPanel.fixture.tsx");
     const browser = await launchChromium();
-    const STATES = [["normal", 9], ["empty", 0], ["busy", 27]] as const;
+    const STATES = [["normal", 9], ["empty", 0], ["two", 2], ["busy", 27]] as const;
     const WIDTHS = [560, 475, 390] as const;
     const readings: Record<string, unknown>[] = [];
     const failures: string[] = [];
@@ -9239,7 +9239,17 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
               const visible = rows.filter((row) => { const box = row.getBoundingClientRect(); return box.bottom > bodyBox.top && box.top < bodyBox.bottom; });
               const whole = (row: HTMLElement | undefined) => { if (!row) return null; const box = row.getBoundingClientRect(); return box.top >= bodyBox.top - 0.5 && box.bottom <= bodyBox.bottom + 0.5 && box.left >= 0 && box.right <= innerWidth; };
               const origins = rows.map((row) => row.querySelector("[data-decision-origin]")?.getAttribute("data-decision-origin") ?? null);
+              /* One name per surface: the sheet's head does not repeat its tab, and a row's line above its title does not repeat the title. */
+              const head = root.querySelector<HTMLElement>("[data-mobile2-sheet-header] h2");
+              const said = (node: Element | null) => (node?.textContent ?? "").replace(/\s+/g, " ").trim();
+              const repeated = [...list.querySelectorAll<HTMLElement>("[data-decision-row]")].filter((row) => {
+                const origin = said(row.querySelector("[data-decision-origin]"));
+                const title = said(row.querySelector("[data-decision-origin]")?.parentElement?.lastElementChild ?? null);
+                return Boolean(origin && title && origin.includes(title));
+              }).length;
               return {
+                headShown: Boolean(head && head.getBoundingClientRect().width > 1),
+                repeated,
                 listed: Number(list.getAttribute("data-decision-list") ?? "-1"),
                 rows: rows.length,
                 otherRows: list.querySelectorAll("[data-legatus-wait]").length,
@@ -9258,6 +9268,8 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
             check(opened.done === 0, "«Готово» in the sheet");
             check(opened.firstWhole !== false, "the first row is whole");
             check(opened.right <= width + 0.5, `the sheet reaches ${opened.right}`);
+            check(!opened.headShown, "the sheet's head repeats «Needs you» over its tab");
+            check(opened.repeated === 0, `${opened.repeated} rows repeat their title in the line above it`);
             await page.screenshot({ path: path.join(out, `${frame}-sheet.png`) });
             let end: unknown = null;
             if (opened.scrolls) {

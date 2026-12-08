@@ -14,8 +14,7 @@ import type { FileEntry } from "@/lib/types";
  * Every phone door into a task opens the task screen (#2072 slice 5,
  * docs/design/phone-kanban.md §3.5, §3.7), mounted through the real dashboard:
  *
- *   - a card in the columns, and a card pinned because its pipeline waits on
- *     the operator;
+ *   - a card in the columns, and a card whose pipeline parked on a decision;
  *   - the ⋯ › Tasks list, which is still there after ‹ from the task;
  *   - a pipeline screen's linked tasks;
  *   - a task link a conversation carries (`llv:mcp-navigate`).
@@ -224,12 +223,12 @@ async function back(root: HTMLElement): Promise<void> {
   await settle();
 }
 
-test("a column card opens the task screen, and a card pinned by its pipeline's decision does too; ‹ returns to the board", async () => {
+test("a column card opens the task screen, and a card whose pipeline parked on a decision does too; ‹ returns to the board", async () => {
   const root = await board();
-  /* The decision pins t-data first in Assigned, with the warning edge. */
-  const pinned = q(root, '[data-phone-card="task:t-data"]')!;
-  expect(pinned.getAttribute("data-needs")).toBe("1");
-  click(pinned);
+  /* The parked lane is its seat's: t-data stands in Assigned without a need. */
+  const parked = q(root, '[data-phone-card="task:t-data"]')!;
+  expect(parked.getAttribute("data-needs")).toBeNull();
+  click(parked);
   expect(await waitFor(() => onTask(root, "t-data"))).toBe(true);
   expect(top()).toEqual({ kind: "task", id: "t-data" });
   noOldEditor(root);

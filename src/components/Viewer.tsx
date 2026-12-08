@@ -1433,20 +1433,23 @@ function ViewerApp() {
 
   /* N never leaves the current project (D4): the same items and order the
      global list holds, conversations and lanes, taken off its memo. */
+  /* What a board lights: a parked lane lights no card, since its stop is its
+     seat's (operator, 2026-12-04), so N and F walk and narrow to the rest. */
+  const boardLit = useMemo(() => boardWaits.filter((entry) => entry.kind !== "pipeline"), [boardWaits]);
   const projectEntries = useMemo(
-    () => (project === OVERVIEW ? [] : boardWaits.filter((entry) => attentionEntryProject(entry) === project)),
-    [boardWaits, project],
+    () => (project === OVERVIEW ? [] : boardLit.filter((entry) => attentionEntryProject(entry) === project)),
+    [boardLit, project],
   );
 
   /* The phone's ⚠ counts the same list as the header's «Needs you», every
      project's waiting forms, and opens the Legatus column as a sheet
      (docs/design/legatus/build-plan.md, slice 4). */
-  /* The filter is offered while anything on the board on screen waits, a
-     parked lane (#2129) included: that card is what stays lit. Scoped to the
-     board, so it never offers to dim a board where nothing would stay lit.
-     The boards read it from one attribute on <main> (globals.css), so
+  /* The filter is offered while anything on the board on screen waits on
+     the operator; a parked lane lights no card, so it offers nothing. Scoped
+     to the board, so it never offers to dim a board where nothing would stay
+     lit. The boards read it from one attribute on <main> (globals.css), so
      flipping it re-renders none of them. */
-  const needsOnlyAvailable = (project === OVERVIEW ? boardWaits : projectEntries).length > 0;
+  const needsOnlyAvailable = (project === OVERVIEW ? boardLit : projectEntries).length > 0;
   /* eslint-disable-next-line react-hooks/set-state-in-effect */
   useEffect(() => {
     if (!needsOnlyAvailable) setNeedsOnly(false);

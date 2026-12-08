@@ -5,8 +5,6 @@ import { createRoot } from "react-dom/client";
 
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
-import { translate } from "@/lib/i18n";
-import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
@@ -207,13 +205,13 @@ async function until(check: () => boolean, maxMs = 5_000): Promise<void> {
   }
 }
 
-/** The lane's card where the columns pin what needs the operator. */
+/** The lane's card where the columns pin what needs the operator: a parked lane never is. */
 const row = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card-pipeline="${id}"][data-needs="1"]`) as HTMLElement | null;
-/** Any card of the lane, pinned or not. */
+/** Any card of the lane. */
 const card = (host: HTMLElement, id: string) => host.querySelector(`[data-phone-kanban] [data-phone-card-pipeline="${id}"]`) as HTMLElement | null;
 const sheetAction = (key: string) => dom.document.querySelector(`[data-phone-card-sheet] [data-phone-card-action="${key}"]`) as unknown as HTMLElement;
 const badge = (host: HTMLElement) => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? null;
-/* The inbox tab's count of the lanes waiting on someone: the board's own mark, which «Needs you» no longer counts. */
+/* The inbox tab's ⚠: what waits on the operator there, which a parked lane never adds to. */
 const tabNeeds = (host: HTMLElement) => host.querySelector("[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")?.textContent ?? null;
 const receiptText = () => dom.document.querySelector("[data-mobile2-receipt]")?.textContent ?? "";
 
@@ -228,72 +226,58 @@ async function hold(target: HTMLElement): Promise<void> {
   act(() => { press("pointerup"); });
 }
 
-test("phone: Dismiss takes a lane out of the pin and the tab's count on the tap, and a refused dismissal puts both back; the bar's ⚠ counts forms and stays away", async () => {
+test("phone: a parked lane pins nothing and holds to Close lane alone, and the bar's ⚠ counts forms and stays away", async () => {
   const host = await mountViewer();
-  await until(() => row(host, "p-a") !== null && row(host, "p-b") !== null);
-  /* Two stopped lanes and no form: «Needs you» holds nothing, so the bar draws no ⚠. */
+  await until(() => card(host, "p-a") !== null && card(host, "p-b") !== null);
+  /* Two stopped lanes and no form: «Needs you» holds nothing (operator,
+     2026-12-04), so neither the bar nor the tab draws a ⚠, and no lane pins. */
   expect(badge(host)).toBeNull();
-
-  let refuse: (() => void) | null = null;
-  dismissalReply = () => new Promise<Response>((resolve) => {
-    refuse = () => resolve(new Response(JSON.stringify({ ok: false, error: "the lane moved on" }), { status: 409 }));
-  });
-  await hold(row(host, "p-a")!);
-  act(() => sheetAction("dismiss").click());
-
-  /* The server has not answered, and the pin and the count moved together:
-     the lane still stands in Inbox, with nothing asked of the operator. */
-  expect(dismissals).toEqual([{ target: { kind: "subjects", subjects: [{ kind: "pipeline", pipelineId: "p-a", laneMovedAt: laneMovedAt(PIPELINES[0]!) }] }, undo: false, surface: "phone" }]);
-  expect(pipelinePatches).toEqual([]);
+  expect(tabNeeds(host)).toBeNull();
   expect(row(host, "p-a")).toBeNull();
-  expect(card(host, "p-a")).not.toBeNull();
-  expect(badge(host)).toBeNull();
-  expect(tabNeeds(host)).toBe("1");
+  expect(row(host, "p-b")).toBeNull();
 
-  await until(() => refuse !== null);
-  await act(async () => { refuse!(); await Bun.sleep(20); });
-  await until(() => row(host, "p-a") !== null);
-  expect(tabNeeds(host)).toBe("2");
-  expect(badge(host)).toBeNull();
-  expect(receiptText()).toContain("the lane moved on");
+  await hold(card(host, "p-a")!);
+  expect(dom.document.querySelector('[data-phone-card-sheet] [data-phone-card-action="dismiss"]')).toBeNull();
+  expect(sheetAction("closeLane")).not.toBeNull();
+  expect(dismissals).toEqual([]);
 });
 
-test("phone: Close lane leaves the board and the tab's count on the tap, sends nothing inside its receipt, and Restore brings both back", async () => {
+test("phone: Close lane leaves the board on the tap, sends nothing inside its receipt, and Restore brings it back", async () => {
   const host = await mountViewer();
-  await until(() => row(host, "p-a") !== null && row(host, "p-b") !== null);
-  expect(tabNeeds(host)).toBe("2");
+  await until(() => card(host, "p-a") !== null && card(host, "p-b") !== null);
+  expect(tabNeeds(host)).toBeNull();
 
-  await hold(row(host, "p-b")!);
+  await hold(card(host, "p-b")!);
   act(() => sheetAction("closeLane").click());
   expect(card(host, "p-b")).toBeNull();
-  expect(tabNeeds(host)).toBe("1");
+  expect(tabNeeds(host)).toBeNull();
   await act(async () => { await Bun.sleep(40); });
   expect(pipelinePatches).toEqual([]);
 
   act(() => (dom.document.querySelector('[data-mobile2-receipt-undo="restore"]') as unknown as HTMLElement).click());
-  expect(row(host, "p-b")).not.toBeNull();
-  expect(tabNeeds(host)).toBe("2");
+  expect(card(host, "p-b")).not.toBeNull();
+  expect(tabNeeds(host)).toBeNull();
   await act(async () => { await Bun.sleep(40); });
   expect(pipelinePatches).toEqual([]);
 });
 
-test("phone: a Close lane that has gone out stays off the board and the tab's count until it is answered, a second one keeps the first gone, and a refused one comes back saying why", async () => {
+test("phone: a Close lane that has gone out stays off the board until it is answered, a second one keeps the first gone, and a refused one comes back saying why", async () => {
   const host = await mountViewer();
-  await until(() => row(host, "p-a") !== null && row(host, "p-b") !== null);
-  expect(tabNeeds(host)).toBe("2");
+  await until(() => card(host, "p-a") !== null && card(host, "p-b") !== null);
+  expect(tabNeeds(host)).toBeNull();
   const answers: Array<(response: Response) => void> = [];
   pipelineReply = () => new Promise<Response>((resolve) => { answers.push(resolve); });
 
-  await hold(row(host, "p-a")!);
+  await hold(card(host, "p-a")!);
   act(() => sheetAction("closeLane").click());
   /* A second Close lane inside the first one's window sends the first. */
-  await hold(row(host, "p-b")!);
+  await hold(card(host, "p-b")!);
   act(() => sheetAction("closeLane").click());
   await until(() => answers.length === 1);
   expect(pipelinePatches).toEqual([{ action: "close" }]);
   expect(card(host, "p-a")).toBeNull();
   expect(card(host, "p-b")).toBeNull();
-  expect([null, "0"]).toContain(tabNeeds(host));
+  expect(tabNeeds(host)).toBeNull();
 
   /* The second window runs out: that close goes out too, and neither lane
      comes back while the server stops their hosts. */
@@ -302,7 +286,7 @@ test("phone: a Close lane that has gone out stays off the board and the tab's co
   await act(async () => { await Bun.sleep(40); });
   expect(card(host, "p-a")).toBeNull();
   expect(card(host, "p-b")).toBeNull();
-  expect([null, "0"]).toContain(tabNeeds(host));
+  expect(tabNeeds(host)).toBeNull();
 
   /* The server closes the first: its echo and the next scan both say closed. */
   served = served.map((pipeline) => (pipeline.id === "p-a" ? { ...pipeline, state: "closed", closedAt: iso(0) } as Pipeline : pipeline));
@@ -318,43 +302,8 @@ test("phone: a Close lane that has gone out stays off the board and the tab's co
     answers[1]!(new Response(JSON.stringify({ error: "the lane is still publishing" }), { status: 409 }));
     await Bun.sleep(40);
   });
-  await until(() => row(host, "p-b") !== null);
+  await until(() => card(host, "p-b") !== null);
   expect(card(host, "p-a")).toBeNull();
-  expect(tabNeeds(host)).toBe("1");
+  expect(tabNeeds(host)).toBeNull();
   expect(receiptText()).toContain("the lane is still publishing");
-});
-
-test("phone: a lane dismissed before that parked again is cleared for this decision with one request, and stays gone once the server answers", async () => {
-  /* Dismissed an hour before the round that parked it again, so it is back
-     in Needs you. The engine now stamps every dismissal with its own instant,
-     so there is nothing to clear first. */
-  let stored = { ...lane("p-a", "Fast conversation switching"), dismissedAt: iso(7_000) } as Pipeline;
-  served = [stored, PIPELINES[1]!];
-  const host = await mountViewer();
-  await until(() => row(host, "p-a") !== null && row(host, "p-b") !== null);
-  expect(tabNeeds(host)).toBe("2");
-  let answer: (() => void) | null = null;
-  dismissalReply = () => new Promise<Response>((resolve) => {
-    answer = () => {
-      const at = new Date().toISOString();
-      stored = { ...stored, dismissedAt: at, dismissedBy: { kind: "operator", surface: "phone" } } as Pipeline;
-      served = [stored, PIPELINES[1]!];
-      resolve(Response.json({ ok: true, dismissed: [{ kind: "pipeline", pipelineId: "p-a" }], alreadyClear: [], at, by: { kind: "operator", surface: "phone" }, undo: false }));
-    };
-  });
-
-  await hold(row(host, "p-a")!);
-  act(() => sheetAction("dismiss").click());
-  await until(() => answer !== null);
-  expect(dismissals).toHaveLength(1);
-  expect(pipelinePatches).toEqual([]);
-  expect(row(host, "p-a")).toBeNull();
-  expect(tabNeeds(host)).toBe("1");
-
-  /* The answer stamps this decision, so the next read keeps the lane cleared. */
-  await act(async () => { answer!(); await Bun.sleep(40); });
-  expect(Date.parse(stored.dismissedAt!)).toBeGreaterThan(Date.parse(iso(3_600)));
-  expect(row(host, "p-a")).toBeNull();
-  expect(tabNeeds(host)).toBe("1");
-  expect(receiptText()).toContain(translate("en", "needs.dismissedReceipt", { title: "Fast conversation switching" }));
 });

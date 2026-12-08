@@ -169,7 +169,7 @@ test("a request that closed meanwhile is named in the status line", async () => 
   }
 });
 
-test("the card shows one line of reason and folds the rest; a format hint appears only for an invalid value", async () => {
+test("the card shows the reason's first line whole and folds the rest; a format hint appears only for an invalid value", async () => {
   const long = { ...request, purpose: "First line of the reason.\nSecond line with more detail." };
   globalThis.fetch = Object.assign(async () => answer([long]), { preconnect: realFetch.preconnect });
   const host = await render();
@@ -183,6 +183,8 @@ test("the card shows one line of reason and folds the rest; a format hint appear
   expect(details.open).toBe(false);
   expect(details.textContent).toContain("/workspace/service/.env");
   expect(details.textContent).toContain("Second line with more detail.");
+  /* Said once: the first line stands over the field, and «Details» holds only what follows it. */
+  expect(details.textContent).not.toContain("First line of the reason.");
   expect(card.querySelector("[data-secret-private]")?.getAttribute("title")).toBe("The value stays out of chat, logs and Telegram.");
   const input = card.querySelector<HTMLInputElement>("input")!;
   expect(card.querySelector("[data-secret-hint]")).toBeNull();

@@ -133,6 +133,8 @@ export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, 
     <MobileSheet
       name="attention"
       title={t("decisions.tab")}
+      /* The column's own tab names it with its count, directly below: the head does not say it twice. */
+      titleHidden
       onClose={onClose}
       expandable
       extra={onToggleFilter ? (

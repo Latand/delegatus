@@ -945,7 +945,7 @@ test("phone: switching project through the project sheet paints the revisited bo
   expect(probe.snapshot().mounts.BranchPane ?? 0).toBe(1);
 });
 
-test("phone: workers' questions and a stopped lane are no forms: the bar draws no ⚠, and the board under it still marks its own project's two", async () => {
+test("phone: workers' questions and a stopped lane are no forms: the bar draws no ⚠, and the board under it marks its own project's question alone", async () => {
   /* The ⚠ counts what the desktop's «Needs you» counts, the forms that wait
      for an answer (operator, 2026-12-04). A worker's question stays on its
      card, and a lane waiting on a decision goes to its seat. */
@@ -974,8 +974,9 @@ test("phone: workers' questions and a stopped lane are no forms: the bar draws n
 
   const host = await mountViewer("alpha");
   await until(() => onBoard(host) && boardRow(host, "/sessions/alpha/waiting.jsonl") !== null);
-  /* The board under the bar still shows its own project's two. */
-  await until(() => host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]').length === 2);
+  /* The board under the bar marks its own project's question; the stopped lane is its seat's. */
+  await until(() => host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]').length === 1);
+  expect(host.querySelector('[data-phone-kanban] [data-phone-card-pipeline="pipeline_alpha_lane"]')?.getAttribute("data-needs") ?? null).toBeNull();
   expect(host.querySelector('[data-phone-card-agent="/sessions/beta/waiting.jsonl"]')).toBeNull();
   expect(host.querySelector("[data-mobile2-open='attention']")).toBeNull();
   expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
