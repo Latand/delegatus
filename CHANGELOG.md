@@ -17,6 +17,10 @@ compatibility raises the major version.
   ([#4558]).
 
 ### Changed
+- **Agents send Telegram files directly to allowlisted chats.** Excel
+  workbooks with formulas and other calculated content go through regular
+  inspection. A detected credential blocks the send and tells the agent the
+  class and line.
 - **Disk cleanup stays out of your way.** One sweep worker per install does
   every filesystem walk, at low CPU and disk priority, under memory and time
   caps. A cleanup pass that removed nothing and failed waits 1 h, then 4 h,

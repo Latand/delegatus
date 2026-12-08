@@ -192,6 +192,10 @@ test("an unchanged stream heartbeat does not render its reader again", async () 
   expect(host.querySelector("output")?.getAttribute("data-error")).not.toBe("");
   flushSync(() => subscriber.onChunk({ data: "", start: 6, offset: 6, size: 6 }));
   expect(host.querySelector("output")?.getAttribute("data-error")).toBe("");
+  flushSync(() => subscriber.onChunk({ error: "path not allowed" }));
+  expect(host.querySelector("output")?.getAttribute("data-error")).toBe("path not allowed");
+  flushSync(() => subscriber.onChunk({ data: "", start: 6, offset: 6, size: 6 }));
+  expect(host.querySelector("output")?.getAttribute("data-error")).toBe("");
   expect(host.querySelector("output")?.textContent).toBe("first");
 });
 

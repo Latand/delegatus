@@ -79,7 +79,6 @@ snapshots load one ownership resolver for the whole batch.
 | `/team` | Any signed-in member, including one with no workspace. |
 | `/team/workspaces/[id]` | Owner or member of that workspace. |
 | `/sign-in`, `/join/[code]` | Existing read-only sign-in pages; their action endpoints retain their own checks. |
-| `/telegram-file-confirmation` | Signed-in workspace member; its installation endpoints remain owner-only. |
 | `/_next/static/*`, `/brand/*`, icons and manifest | Existing static assets; Host checks remain. |
 
 ## API route inventory
@@ -302,7 +301,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/telegram` | GET, POST | owner |
 | `/api/telegram/bot` | GET, POST | owner |
 | `/api/telegram/bot/agent` | GET, POST | owner |
-| `/api/telegram/bot/confirmation` | GET, POST | owner |
 | `/api/telegram/reports` | GET, POST | owner |
 | `/api/telemetry` | GET, PUT | owner |
 | `/api/timeline` | GET | project |
