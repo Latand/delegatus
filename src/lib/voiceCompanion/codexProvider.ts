@@ -26,8 +26,7 @@ type VoiceAccount = { id: string; kind: "managed" | "legacy"; home: string; auth
  * names them as its v1 list, and a V3 start validates against the same set. */
 export const CODEX_V3_VOICES = ["juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove"] as const;
 export type CodexVoice = typeof CODEX_V3_VOICES[number];
-/** The operator's pick (2026-10-11) from greetings recorded in each V3 voice. Named
- * on every start, so a change of Codex's own default leaves it as it is. */
+/** The companion default for clients that accept a per-call voice override. */
 export const CODEX_VOICE: CodexVoice = "cove";
 export interface CodexVoiceOptions {
   accounts?(): readonly VoiceAccount[];
@@ -68,9 +67,9 @@ export function codexVoiceThread(cwd: string, compactPrompt = true, memory = "",
     dynamicTools: [...COMPANION_TOOL_REGISTRY.map(({ name, description, parameters }) => ({ type: "function", name, description, inputSchema: parameters })), ...snapshotCodexTools(tools)],
     developerInstructions: instructions, ...(compactPrompt ? { environments: [], baseInstructions: instructions } : {}) };
 }
-export function codexVoiceStart(threadId: string, locale: Locale, sdp: string, projectName?: string, voice: CodexVoice = CODEX_VOICE, memory = "", tools: VoiceToolSnapshot = EMPTY_VOICE_TOOLS, clock = "") {
+export function codexVoiceStart(threadId: string, locale: Locale, sdp: string, projectName?: string, voice: CodexVoice | null = CODEX_VOICE, memory = "", tools: VoiceToolSnapshot = EMPTY_VOICE_TOOLS, clock = "") {
   return { threadId, version: "v3", model: "gpt-live-1-codex", outputModality: "audio", transport: { type: "webrtc", sdp: sdp.replace(/\r?\n/g, "\r\n") },
-    clientManagedHandoffs: false, prompt: liveInstructions(locale, projectName, memory, tools, clock), voice };
+    clientManagedHandoffs: false, prompt: liveInstructions(locale, projectName, memory, tools, clock), ...(voice === null ? {} : { voice }) };
 }
 export function codexVoiceContext(threadId: string, text: string) {
   return { threadId, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] };
@@ -192,7 +191,8 @@ export class CodexLiveProvider implements LiveProvider {
         }
       });
       try {
-        await client.request("thread/realtime/start", codexVoiceStart(id, locale, sdp, projectName, this.options.voice, memory, tools, clock));
+        const voice = client.hasRequestField("thread/realtime/start", "voice") ? this.options.voice : null;
+        await client.request("thread/realtime/start", codexVoiceStart(id, locale, sdp, projectName, voice, memory, tools, clock));
         const answerSdp = await answer;
         if (active.failed || active.stopping) throw new CodexVoiceError("PROVIDER_ERROR");
         return { id, sdp: answerSdp, timelineStart: active.createdAt };

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { LIST_ANSWER_BYTES } from "./listAnswers";
 
-type Metadata = { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string };
+type Metadata = { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
 export type Source<T> = { filename: string; read: (id: string) => T | null; database?: Database | null };
 export type BoardScope = { project: string; ids: string[]; query: string; updatedSince: string; queryIds?: string[];
   statuses?: string[]; states?: string[]; placement?: string; priorities?: string[]; openOnly?: boolean; includeClosed?: boolean };
@@ -56,7 +56,7 @@ export class BoardSelection {
       CASE WHEN json_extract(value_json,'$.priority') IN ('high','low') THEN json_extract(value_json,'$.priority') ELSE 'normal' END AS priority,
       (json_extract(value_json,'$.${this.collection === "flows" ? "closedAt" : "hiddenAt"}') IS NOT NULL) AS hidden,
       ${this.collection === "flows" ? "''" : `json_extract(value_json,'$.${task ? "text" : "task"}')`} AS text,
-      COALESCE(json_extract(value_json,'$.taskIds'),'[]') AS links
+      CASE WHEN json_type(value_json,'$.taskIds')='array' THEN json_extract(value_json,'$.taskIds') END AS links
       FROM state_rows WHERE collection = ? ${task ? "AND row_key GLOB 't:*'" : ""}
       AND json_type(value_json,'$.id')='text'
       AND json_type(value_json,'$.project')='text'
@@ -72,12 +72,20 @@ export class BoardSelection {
   private put(row: Metadata, source: Database) {
     this.work.metadataRows++;
     this.remove(row.id);
-    this.db.query("INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)").run(row.id, row.time, row.project, row.status, row.placement, row.priority, row.hidden, row.text.toLowerCase());
-    const add = this.db.query("INSERT OR IGNORE INTO terms VALUES (?,?)");
-    for (const term of grams(row.text.toLowerCase())) add.run(term, row.id);
-    if (this.collection === "pipelines") for (const task of parseSqliteJson(row.links, source) as string[]) {
-      this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)").run(task, row.id);
+    const text = row.text.toLowerCase();
+    if (this.collection === "pipelines") {
+      // The record reader rejects these retained rows. Remove their old
+      // postings on replay and keep them out of totals, pages and task links.
+      if (row.links === null) return;
+      const taskIds: unknown = parseSqliteJson(row.links, source);
+      if (!Array.isArray(taskIds) || !taskIds.every(task => typeof task === "string")
+        || new Set(taskIds).size !== taskIds.length) return;
+      const addLink = this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)");
+      for (const task of taskIds) addLink.run(task, row.id);
     }
+    this.db.query("INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)").run(row.id, row.time, row.project, row.status, row.placement, row.priority, row.hidden, text);
+    const add = this.db.query("INSERT OR IGNORE INTO terms VALUES (?,?)");
+    for (const term of grams(text)) add.run(term, row.id);
   }
   sync(snapshot?: Database | null, project = "") {
     const Database = sqliteDatabase();
@@ -103,7 +111,9 @@ export class BoardSelection {
         if (updates.some(update => !update.changes.length)) {
           this.work.rebuilds++;
           this.db.exec("DELETE FROM rows; DELETE FROM terms; DELETE FROM links;");
-          const projectKeys = project ? [project, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === project)] : [];
+          // Hot pipelines share one index across project pages and unscoped task links.
+          const indexedScope = this.collection === "pipelines" && this.collections.length === 1 ? "" : project;
+          const projectKeys = indexedScope ? [indexedScope, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === indexedScope)] : [];
           const readRows = source.query<Metadata, SQLQueryBindings[]>(this.metadataSql(projectKeys));
           // Active rows take precedence, as they do in the by-id reader.
           for (const collection of [...this.collections].reverse()) {
@@ -227,12 +237,12 @@ export class BoardSelection {
       candidates = candidates.slice(0, limit);
     } else {
       this.sync(source.database, scope.project);
-      const { where, values } = this.where(scope);
-      total = this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM rows WHERE ${where}`).get(...values)!.n;
+      const { from, where, values } = this.where(scope);
+      total = this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM ${from} WHERE ${where}`).get(...values)!.n;
       const after = boundary ? " AND (time < ? OR (time = ? AND id < ?))" : "";
       const bindings: SQLQueryBindings[] = boundary ? [...values, boundary.time, boundary.time, boundary.id] : values;
-      remaining = boundary ? this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM rows WHERE ${where}${after}`).get(...bindings)!.n : total;
-      candidates = this.db.query<{ id: string; time: string; project: string }, SQLQueryBindings[]>(`SELECT id,time,project FROM rows WHERE ${where}${after} ORDER BY time DESC,id DESC LIMIT ?`).all(...bindings, limit);
+      remaining = boundary ? this.db.query<{ n: number }, SQLQueryBindings[]>(`SELECT count(*) AS n FROM ${from} WHERE ${where}${after}`).get(...bindings)!.n : total;
+      candidates = this.db.query<{ id: string; time: string; project: string }, SQLQueryBindings[]>(`SELECT id,time,project FROM ${from} WHERE ${where}${after} ORDER BY time DESC,id DESC LIMIT ?`).all(...bindings, limit);
     }
     const rows: Row[] = [];
     let bytes = 2, last: { id: string; time: string } | undefined;
@@ -240,11 +250,12 @@ export class BoardSelection {
       let record = keyed.get(candidate.id);
       if (!record) { this.work.recordReads++; record = source.read(candidate.id) ?? undefined; }
       if (!record) continue;
-      // A malformed active row can shadow an archived row with the same id in
-      // the by-id reader. Never project that fallback under the active row's
-      // indexed project or count it as an admissible page result.
       const sourceRow = record as Record<string, unknown>;
-      if (sourceRow.id !== candidate.id || sourceRow.project !== candidate.project
+      // The pipeline store revives canonical project keys. Keep the guard
+      // against archived fallbacks from a different project with the same id.
+      const sameProject = sourceRow.project === candidate.project
+        || (this.collection === "pipelines" && sourceRow.project === this.projects.canonical(candidate.project));
+      if (sourceRow.id !== candidate.id || !sameProject
         || !matches(sourceRow, scope, this.collection, this.projects.canonical)) continue;
       const row = project(record), size = Buffer.byteLength(JSON.stringify(row)) + 1;
       if (rows.length && bytes + size > LIST_ANSWER_BYTES) break;
@@ -257,6 +268,7 @@ export class BoardSelection {
   }
   private where(scope: BoardScope) {
     const clauses = ["1"], values: SQLQueryBindings[] = [];
+    let from = "rows";
     const set = (column: string, items: string[]) => {
       if (items.length) { clauses.push(`${column} IN (${items.map(() => "?").join(",")})`); values.push(...items); }
     };
@@ -271,12 +283,19 @@ export class BoardSelection {
       set("id", scope.queryIds);
       if (!scope.queryIds.length) clauses.push("0");
     } else if (scope.query) {
-      const terms = [...grams(scope.query, Math.min(3, scope.query.length))];
-      // Pick the narrowest indexed posting; verify literal substring semantics.
-      const term = terms.sort((a, b) => this.termCount(a) - this.termCount(b))[0]!;
-      clauses.push("id IN (SELECT id FROM terms WHERE term=?) AND instr(text,?) > 0"); values.push(term, scope.query);
+      if (scope.project && this.collection === "pipelines" && this.collections.length === 1) {
+        // The hot index spans projects. Seek the project's rows and aliases
+        // before testing titles so unrelated projects add no search work.
+        from = "rows INDEXED BY row_project";
+      } else {
+        const terms = [...grams(scope.query, Math.min(3, scope.query.length))];
+        // Pick the narrowest indexed posting, then verify the exact substring.
+        const term = terms.sort((a, b) => this.termCount(a) - this.termCount(b))[0]!;
+        clauses.push("id IN (SELECT id FROM terms WHERE term=?)"); values.push(term);
+      }
+      clauses.push("instr(text,?) > 0"); values.push(scope.query);
     }
-    return { where: clauses.join(" AND "), values };
+    return { from, where: clauses.join(" AND "), values };
   }
   private termCount(term: string) { return this.db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM terms WHERE term=?").get(term)!.n; }
 }
